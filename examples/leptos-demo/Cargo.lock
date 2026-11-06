@@ -4001,7 +4001,6 @@ dependencies = [
  "js-sys",
  "rsqlite-vfs",
  "sqlcipher-src 422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2",
- "sqlite3mc-src",
  "wasm-bindgen",
 ]
 
@@ -4018,12 +4017,6 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
 ]
-
-[[package]]
-name = "sqlite3mc-src"
-version = "208.0.0+sqlite3mc-2.8.0-sqlite-3.54.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f66b8c77e5e072e11de15aabd96ca0569f57dd0f405cb12a63460f7e695d503d"
 
 [[package]]
 name = "sqlparser"
