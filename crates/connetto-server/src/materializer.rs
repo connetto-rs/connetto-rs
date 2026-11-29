@@ -160,6 +160,10 @@ pub enum MaterializerError {
     /// live shape no longer matches the catalog (R107 decision 6).
     #[error("subscription reads the refused table `{0}`")]
     RefusedRead(String),
+    /// A client subscription reads a column the caller's kind holds no
+    /// `SELECT` on (R108).
+    #[error("subscription reads what its caller's kind may not: {0:?}")]
+    NotGranted(crate::kind_grants::NotGranted),
     /// A database read the engine drove through its connector failed for one
     /// subscription, carrying the class the session's three dispositions act
     /// on (R89 decision 1).
@@ -606,6 +610,9 @@ where
     /// Postgres as SQL the classifier reads. `None` for a deployment serving no
     /// membership term, where a subscription never names the caller.
     caller: Option<CallerMappings>,
+    /// The request parameter the translation reads the cap's bot list under,
+    /// which a caller's registration states so the read rule folds the cap.
+    bot_list_parameter: Option<String>,
     audit_tables: Vec<(TableId, &'static str)>,
     storage_layouts: HashMap<SubscriptionId, StorageLayout>,
     computed_columns: HashMap<SubscriptionId, Vec<ColumnType>>,
@@ -620,6 +627,31 @@ where
     reads: HashMap<SubscriptionId, Vec<TableId>>,
     rules_generation: u64,
     rules_snapshots: HashMap<SubscriptionId, u64>,
+    /// What each caller kind's role holds on every served table, read from
+    /// the last live database the server followed. `None` before one is
+    /// followed or for a deployment mapping no caller, where the database
+    /// alone answers.
+    grants: Option<crate::kind_grants::KindGrants>,
+}
+
+/// The caller a subscription is planned for.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestCaller<'a> {
+    /// The kind whose role the subscription reads as.
+    pub kind: CallerKind,
+    /// The text the caller's connections bind as [`connetto_core::BOT_LIST_SETTING`].
+    pub bot_list: &'a str,
+}
+
+impl RequestCaller<'static> {
+    /// A person of `kind`, whose connections bind the wildcard.
+    #[must_use]
+    pub const fn person(kind: CallerKind) -> Self {
+        Self {
+            kind,
+            bot_list: connetto_core::BOT_LIST_WILDCARD,
+        }
+    }
 }
 
 /// How the client's caller functions reverse translate into the session
@@ -634,8 +666,6 @@ pub struct CallerMappings {
     /// The role each kind's reads run as, which subql plans each membership
     /// term for.
     kind_roles: KindRoles,
-    /// The role connetto's own filters run as.
-    reader_role: String,
 }
 
 impl CallerMappings {
@@ -660,7 +690,6 @@ impl CallerMappings {
             )?),
             subjects_setting: Key::SETTING,
             kind_roles: kind_roles.clone(),
-            reader_role: reader_role.to_owned(),
         })
     }
 
@@ -695,6 +724,7 @@ impl Materializer<ParserDB, RuntimeWritableCatalog> {
             write: RuntimeWritableCatalog::default(),
             translator: None,
             caller: None,
+            bot_list_parameter: None,
             connector: crate::reexec::NoConnector,
             audit_tables: &[],
             policy_reads: Vec::new(),
@@ -709,6 +739,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             write,
             translator,
             caller,
+            bot_list_parameter,
             connector,
             audit_tables,
             policy_reads,
@@ -740,6 +771,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             shapes: Arc::new(shapes),
             write,
             caller,
+            bot_list_parameter,
             audit_tables: private_tables,
             storage_layouts: HashMap::new(),
             computed_columns: HashMap::new(),
@@ -749,11 +781,12 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             reads: HashMap::new(),
             rules_generation: 0,
             rules_snapshots: HashMap::new(),
+            grants: None,
         })
     }
 
-    /// Register a subscription from a caller of `kind`'s SQLite-dialect
-    /// `SELECT` and its bind values.
+    /// Register a subscription from `caller`'s SQLite-dialect `SELECT` and its
+    /// bind values.
     ///
     /// The query is reverse translated to Postgres against this materializer's
     /// catalog with its `?` and `?N` placeholders mapped to `$N`, and the
@@ -773,14 +806,21 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
     pub fn register_sqlite(
         &mut self,
         consumer_id: u64,
-        kind: CallerKind,
+        caller: RequestCaller<'_>,
         sqlite_sql: &str,
         binds: &[SqliteValue],
         budget: ReadBudget,
     ) -> Result<SqliteRegistration, MaterializerError> {
         let pg_sql = self.translate_subscription_sql(sqlite_sql)?;
-        let registration =
-            self.register_translated(consumer_id, Some(kind), &pg_sql, binds, None, budget, None)?;
+        let registration = self.register_translated(
+            consumer_id,
+            Some(caller),
+            &pg_sql,
+            binds,
+            None,
+            budget,
+            None,
+        )?;
         Ok(SqliteRegistration {
             registration,
             pg_sql,
@@ -841,6 +881,7 @@ where
     write: W,
     translator: Option<Translator>,
     caller: Option<CallerMappings>,
+    bot_list_parameter: Option<String>,
     connector: C,
     audit_tables: &'static [&'static str],
     policy_reads: Vec<rls2fga::types::PolicyReads>,
@@ -854,6 +895,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             pg_ddl,
             translator,
             caller,
+            bot_list_parameter,
             connector,
             audit_tables,
             policy_reads,
@@ -864,6 +906,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             write,
             translator,
             caller,
+            bot_list_parameter,
             connector,
             audit_tables,
             policy_reads,
@@ -883,6 +926,13 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     #[must_use]
     pub fn with_caller(mut self, caller: CallerMappings) -> Self {
         self.caller = Some(caller);
+        self
+    }
+
+    /// The request parameter the translation reads the cap's bot list under.
+    #[must_use]
+    pub fn with_bot_list_parameter(mut self, parameter: Option<&str>) -> Self {
+        self.bot_list_parameter = parameter.map(str::to_owned);
         self
     }
 
@@ -910,6 +960,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             write,
             translator,
             caller,
+            bot_list_parameter,
             audit_tables,
             policy_reads,
             ..
@@ -919,6 +970,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             write,
             translator,
             caller,
+            bot_list_parameter,
             connector,
             audit_tables,
             policy_reads,
@@ -1158,29 +1210,36 @@ where
         &self.shapes
     }
 
-    /// A request for `sql`, planned for the role a caller of `kind` reads
-    /// as, the reader for a filter of connetto's own when `kind` is `None`,
-    /// or for no role when the deployment maps no caller.
+    /// A request for `sql` stating `requester`'s bot list, planned for the
+    /// role its kind reads as, or for no role when the deployment maps no
+    /// caller. A filter of connetto's own has no `requester` and states
+    /// neither a list nor a role.
     fn request(
         &self,
         consumer_id: u64,
-        kind: Option<CallerKind>,
+        requester: Option<RequestCaller<'_>>,
         sql: &str,
     ) -> SubscriptionRequest<DefaultIds, Postgres> {
-        let request = SubscriptionRequest::new(consumer_id, sql);
+        let mut request = SubscriptionRequest::new(consumer_id, sql);
+        let Some(requester) = requester else {
+            return request;
+        };
+        if let Some(parameter) = self.bot_list_parameter.as_deref() {
+            request = request.request_value(
+                parameter,
+                crate::capability::bot_list_entries(requester.bot_list),
+            );
+        }
         match &self.caller {
-            Some(caller) => request.acting_role(match kind {
-                Some(kind) => caller.kind_roles.role(kind),
-                None => caller.reader_role.as_str(),
-            }),
+            Some(caller) => request.acting_role(caller.kind_roles.role(requester.kind)),
             None => request,
         }
     }
 
     /// Register a subscription for `consumer_id` from a SQL `SELECT`, planned
-    /// for a signed-in caller, with a generous default read budget. Tests and
+    /// for a signed-in person, with a generous default read budget. Tests and
     /// doc examples only: a session registers through
-    /// [`Self::register_translated`] with its caller's kind and tier budget.
+    /// [`Self::register_translated`] with its caller and tier budget.
     ///
     /// A row subscription returns [`Registration::Row`] with its
     /// [`SubscriptionId`]. Every other accepted shape returns
@@ -1197,24 +1256,33 @@ where
     ) -> Result<Registration, MaterializerError> {
         self.register_request(
             consumer_id,
-            self.request(consumer_id, Some(CallerKind::Authenticated), select_sql),
+            self.request(
+                consumer_id,
+                Some(RequestCaller::person(CallerKind::Authenticated)),
+                select_sql,
+            ),
             ReadBudget::new(core::time::Duration::from_secs(5)),
+            None,
         )
     }
 
     /// Register one built [`SubscriptionRequest`], classifying the engine's
     /// tier into a [`Registration`]. `budget` bounds every database read the
-    /// engine will ever run for this subscription.
+    /// engine will ever run for this subscription, and `reader` names the
+    /// caller's kind and the tables the statement reads, whose privileges the
+    /// registration is checked against.
     fn register_request(
         &mut self,
         consumer_id: u64,
         request: SubscriptionRequest<DefaultIds, Postgres>,
         budget: ReadBudget,
+        reader: Option<(CallerKind, &[TableId])>,
     ) -> Result<Registration, MaterializerError> {
         self.register_request_with(
             consumer_id,
             request,
             crate::reexec::ConnettoReadSetup::of(budget),
+            reader,
         )
     }
 
@@ -1222,16 +1290,29 @@ where
     /// engine's tier into a [`Registration`]. The setup is stored as the
     /// subscription's auth context and re-presented to the connector on every
     /// read, which is what carries a per-viewer identity (R85).
+    ///
+    /// A registration reading a column the caller's kind holds no `SELECT` on
+    /// is withdrawn and refused, since `PostgreSQL` would refuse its reads.
     fn register_request_with<R>(
         &mut self,
         consumer_id: u64,
         request: R,
         setup: crate::reexec::ConnettoReadSetup,
+        reader: Option<(CallerKind, &[TableId])>,
     ) -> Result<Registration, MaterializerError>
     where
         R: subql::RegistrationRequest<DefaultIds, Postgres>,
     {
         let registered = self.engine.register(request, setup)?;
+        if let (Some((kind, tables)), Some(grants)) = (reader, &self.grants)
+            && let Err(refusal) = tables.iter().try_for_each(|table| {
+                grants.read(kind, *table, registered.columns_read.get(*table))
+            })
+        {
+            self.engine
+                .unregister_subscription(registered.subscription_id);
+            return Err(MaterializerError::NotGranted(refusal));
+        }
         let subscription_id = registered.subscription_id;
         let needs_layout = match &registered.tier {
             Tier::InProcess(served) => served.aggregate_bootstrap.is_some(),
@@ -1403,9 +1484,30 @@ where
         rules: Arc<R>,
         policy_reads: &[rls2fga::types::PolicyReads],
     ) {
+        self.follow_grants(&*rules);
         self.engine.follow_access_rules(rules);
         self.policy_readers = PolicyReaders::of(policy_reads, &self.catalog);
         self.rules_generation = self.rules_generation.wrapping_add(1);
+    }
+
+    /// Read what each caller kind's role holds from `live`, which every later
+    /// subscription and write is checked against.
+    pub(crate) fn follow_grants<R: DatabaseLike>(&mut self, live: &R) {
+        self.grants = self.caller.as_ref().map(|caller| {
+            crate::kind_grants::KindGrants::of(&self.catalog, live, &caller.kind_roles)
+        });
+    }
+
+    /// The first op of `plan` a caller of `kind` holds no privilege for.
+    pub(crate) fn write_not_granted(
+        &self,
+        plan: &WritePlan,
+        kind: CallerKind,
+    ) -> Option<crate::kind_grants::NotGranted> {
+        let grants = self.grants.as_ref()?;
+        plan.ops
+            .iter()
+            .find_map(|op| grants.write(kind, op.table_id, &op.write).err())
     }
 
     /// Registrations whose initial read belongs to an earlier generation.
@@ -2225,14 +2327,16 @@ where
         Ok(())
     }
 
-    /// Parse a Zstd-compressed mutation upload into schema-resolved ops.
+    /// Parse a Zstd-compressed mutation upload from a caller of `kind` into
+    /// schema-resolved ops.
     ///
     /// Classifies each op, extracts its primary key and, for version-bearing
     /// updates and deletes, the read that detects a stale-version conflict.
-    /// Rejects a mutation whose target table is not writable, whose table
-    /// shape disagrees with the catalog's, or an update or delete uploaded as
-    /// a patchset (patchsets carry no prior image, so a conflict cannot be
-    /// detected).
+    /// An insert's `NULL` in a column `kind` holds no `INSERT` on is left
+    /// unassigned (R108 decision 8). Rejects a mutation whose target table is
+    /// not writable, whose table shape disagrees with the catalog's, or an
+    /// update or delete uploaded as a patchset (patchsets carry no prior
+    /// image, so a conflict cannot be detected).
     ///
     /// # Errors
     ///
@@ -2240,7 +2344,11 @@ where
     /// [`MaterializerError::Parse`] when the bytes are not a diffset,
     /// [`MaterializerError::NotWritable`], [`MaterializerError::SchemaMismatch`],
     /// or [`MaterializerError::MissingVersion`].
-    pub(crate) fn plan_write(&self, payload_zstd: &[u8]) -> Result<WritePlan, MaterializerError> {
+    pub(crate) fn plan_write(
+        &self,
+        payload_zstd: &[u8],
+        kind: CallerKind,
+    ) -> Result<WritePlan, MaterializerError> {
         let bytes = decompress(payload_zstd)?;
         let parsed = ParsedDiffSet::parse(&bytes)
             .map_err(|err| MaterializerError::Parse(format!("{err}")))?;
@@ -2255,6 +2363,11 @@ where
                 for op in diff.iter() {
                     ops.push(self.plan_patchset_op(&op)?);
                 }
+            }
+        }
+        if let Some(grants) = &self.grants {
+            for op in &mut ops {
+                grants.unassign_ungranted_nulls(kind, op.table_id, &mut op.write);
             }
         }
         Ok(WritePlan { ops })
@@ -2587,9 +2700,9 @@ where
     /// rebuilt from resolved names (R63).
     ///
     /// `subscriber` and `subjects` state the caller the registration will
-    /// carry, because a complete classified read rule describes one more
-    /// caller-reading term than the filter names, and with the caller unstated
-    /// the rule keeps query-only matching.
+    /// carry, and `caller` its bot list, because a complete classified read
+    /// rule describes one more caller-reading term than the filter names, and
+    /// with the caller unstated the rule keeps query-only matching.
     ///
     /// # Errors
     ///
@@ -2599,14 +2712,14 @@ where
     pub fn describe_terms(
         &self,
         consumer_id: u64,
-        kind: CallerKind,
+        caller: RequestCaller<'_>,
         pg_sql: &str,
         binds: &[SqliteValue],
         subscriber: Option<PgValue<Postgres>>,
         subjects: Vec<PgValue<Postgres>>,
     ) -> Result<Vec<subql::term::TermDescription>, MaterializerError> {
         let mut request = self
-            .request(consumer_id, Some(kind), pg_sql)
+            .request(consumer_id, Some(caller), pg_sql)
             .binds(wire_binds(binds));
         if subscriber.is_some() || !subjects.is_empty() {
             if let Some(subscriber) = subscriber {
@@ -2621,8 +2734,8 @@ where
 
     /// Register a pre-translated Postgres `SELECT`, optionally seeded with the
     /// caller's subjects and the values its membership terms currently admit,
-    /// planned for the role a caller of `kind` reads as, or for the reader
-    /// itself when `kind` is `None`, for a filter of connetto's own.
+    /// planned for `caller`, or for no role when `caller` is `None`, a filter
+    /// of connetto's own.
     ///
     /// The seed rides the registration itself because subql maintains the
     /// membership sets from the change stream only after it. A membership term
@@ -2651,12 +2764,12 @@ where
     /// Does not panic in practice. The `viewer.expect` on the retry path is reached only when the `viewer.is_some()` match arm condition is true, which guarantees `viewer` is `Some`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the consumer, its kind, the query, its binds, the seed, the budget and the viewer are independent inputs of one registration"
+        reason = "the consumer, its caller, the query, its binds, the seed, the budget and the viewer are independent inputs of one registration"
     )]
     pub fn register_translated(
         &mut self,
         consumer_id: u64,
-        kind: Option<CallerKind>,
+        caller: Option<RequestCaller<'_>>,
         pg_sql: &str,
         binds: &[SqliteValue],
         seed: Option<TermSeed>,
@@ -2686,28 +2799,31 @@ where
         }
         let retry_seed = viewer.as_ref().and_then(|_| seed.clone());
         let request = self
-            .request(consumer_id, kind, pg_sql)
+            .request(consumer_id, caller, pg_sql)
             .binds(wire_binds(binds));
-        let registered = match self.register_request(consumer_id, seeded(request, seed), budget) {
-            Err(MaterializerError::Register(subql::RegisterError::AggregatorOnRlsTable {
-                ..
-            })) if viewer.is_some() => {
-                let setup = viewer.expect("matched Some above");
-                let request = self
-                    .request(consumer_id, kind, pg_sql)
-                    .binds(wire_binds(binds));
-                let mut registered = self.register_request_with(
-                    consumer_id,
-                    seeded(request, retry_seed).database_reads_per_consumer(),
-                    setup,
-                )?;
-                if let Registration::Computed(capture) = &mut registered {
-                    capture.per_viewer = true;
+        let reader = caller.map(|caller| (caller.kind, reads.as_slice()));
+        let registered =
+            match self.register_request(consumer_id, seeded(request, seed), budget, reader) {
+                Err(MaterializerError::Register(subql::RegisterError::AggregatorOnRlsTable {
+                    ..
+                })) if viewer.is_some() => {
+                    let setup = viewer.expect("matched Some above");
+                    let request = self
+                        .request(consumer_id, caller, pg_sql)
+                        .binds(wire_binds(binds));
+                    let mut registered = self.register_request_with(
+                        consumer_id,
+                        seeded(request, retry_seed).database_reads_per_consumer(),
+                        setup,
+                        reader,
+                    )?;
+                    if let Registration::Computed(capture) = &mut registered {
+                        capture.per_viewer = true;
+                    }
+                    registered
                 }
-                registered
-            }
-            other => other?,
-        };
+                other => other?,
+            };
         let sub_id = registered.subscription_id();
         self.reads.insert(sub_id, reads);
         Ok(registered)
@@ -3655,8 +3771,8 @@ mod membership_term_tests {
     /// The reader role the test deployments create, and their roles document.
     const READER: &str = connetto_test_harness::FIXTURE_READER;
     const ROLES: &str = connetto_test_harness::FIXTURE_ROLES;
-    /// The kind every test caller acts as, a signed-in user.
-    const KIND: CallerKind = CallerKind::Authenticated;
+    /// The caller most tests register as, a signed-in person.
+    const PERSON: RequestCaller<'static> = RequestCaller::person(CallerKind::Authenticated);
 
     fn materializer(caller: Option<CallerMappings>) -> Materializer {
         let translator = Translated::of::<String, crate::defaults::ConnettoDefaults>(
@@ -3715,7 +3831,7 @@ mod membership_term_tests {
             "the mapping must rewrite the caller, got {pg_sql}"
         );
         let terms = mat
-            .describe_terms(1, KIND, &pg_sql, &[], None, Vec::new())
+            .describe_terms(1, PERSON, &pg_sql, &[], None, Vec::new())
             .expect("the canonical shape describes");
         let [term] = terms.as_slice() else {
             panic!("one canonical term describes, got {terms:?}");
@@ -3759,7 +3875,7 @@ mod membership_term_tests {
         };
         let registration = match mat.register_translated(
             1,
-            Some(KIND),
+            Some(PERSON),
             &pg_sql,
             &[],
             Some(seed),
@@ -3772,46 +3888,79 @@ mod membership_term_tests {
         assert!(matches!(registration, Registration::Row(_)));
     }
 
-    // The term is planned for the role the caller's kind acts as, so a
-    // membership table whose read rules leave that role every row serves the
-    // term as a table without row-level security does.
-    #[test]
-    fn a_membership_table_open_to_the_reader_serves_the_term() {
-        let open_members = format!(
+    /// The motivating policies with the membership table under row-level
+    /// security whose rules leave every role every row.
+    fn open_members() -> String {
+        format!(
             "{POLICIES}\nALTER TABLE project_members ENABLE ROW LEVEL SECURITY;\nCREATE POLICY project_members_open ON project_members FOR ALL USING (true) WITH CHECK (true);"
-        );
-        let unguarded = materializer_over(POLICIES);
-        let mut guarded = materializer_over(&open_members);
-        let pg_sql = guarded
-            .translate_subscription_sql(CLIENT_SQL)
-            .expect("the caller function reverse translates");
-        let expected = unguarded
-            .describe_terms(1, KIND, &pg_sql, &[], None, Vec::new())
-            .expect("the term describes without row-level security");
-        let described = guarded
-            .describe_terms(1, KIND, &pg_sql, &[], None, Vec::new())
-            .unwrap_or_else(|err| panic!("an open membership table must serve, got {err}"));
-        assert_eq!(described, expected);
-        let seed = TermSeed {
+        )
+    }
+
+    /// The seed of subscriber `alice`, a member of project 7.
+    fn alice_seed() -> TermSeed {
+        TermSeed {
             subscriber: Some(PgValue::String("alice".to_owned())),
             subjects: Vec::new(),
             term_values: vec![(
                 vec!["project_id".to_owned()],
                 vec![(PgValue::String("alice".to_owned()), vec![PgValue::Int(7)])],
             )],
-        };
+        }
+    }
+
+    // The term is planned for the role the caller's kind acts as, so a
+    // membership table whose read rules leave that role every row serves the
+    // term as a table without row-level security does.
+    #[test]
+    fn a_membership_table_open_to_the_reader_serves_the_term() {
+        let unguarded = materializer_over(POLICIES);
+        let mut guarded = materializer_over(&open_members());
+        let pg_sql = guarded
+            .translate_subscription_sql(CLIENT_SQL)
+            .expect("the caller function reverse translates");
+        let expected = unguarded
+            .describe_terms(1, PERSON, &pg_sql, &[], None, Vec::new())
+            .expect("the term describes without row-level security");
+        let described = guarded
+            .describe_terms(1, PERSON, &pg_sql, &[], None, Vec::new())
+            .unwrap_or_else(|err| panic!("an open membership table must serve, got {err}"));
+        assert_eq!(described, expected);
         let registration = guarded
             .register_translated(
                 1,
-                Some(KIND),
+                Some(PERSON),
                 &pg_sql,
                 &[],
-                Some(seed),
+                Some(alice_seed()),
                 ReadBudget::new(core::time::Duration::from_secs(5)),
                 None,
             )
             .unwrap_or_else(|err| panic!("an open membership table must register, got {err}"));
         assert!(matches!(registration, Registration::Row(_)));
+    }
+
+    // A registration without a caller, one of connetto's own filters, states
+    // no role, so subql refuses a term reading through row-level security even
+    // where the rules leave every role every row.
+    #[test]
+    fn a_registration_without_a_caller_states_no_role() {
+        let mut guarded = materializer_over(&open_members());
+        let pg_sql = guarded
+            .translate_subscription_sql(CLIENT_SQL)
+            .expect("the caller function reverse translates");
+        match guarded.register_translated(
+            1,
+            None,
+            &pg_sql,
+            &[],
+            Some(alice_seed()),
+            ReadBudget::new(core::time::Duration::from_secs(5)),
+            None,
+        ) {
+            Err(MaterializerError::Register(subql::RegisterError::MembershipTermRefused(_))) => {}
+            Err(err) => panic!("the term must be refused for want of a role, got {err}"),
+            Ok(_) => panic!("a term planned for no role registered through row-level security"),
+        }
     }
 
     // subql requires the subscriber for any filter naming a term, which is
@@ -3825,7 +3974,7 @@ mod membership_term_tests {
             .expect("translates");
         let refused = mat.register_translated(
             1,
-            Some(KIND),
+            Some(PERSON),
             &pg_sql,
             &[],
             None,
@@ -3867,7 +4016,7 @@ mod membership_term_tests {
         assert!(
             mat.register_sqlite(
                 1,
-                KIND,
+                PERSON,
                 CLIENT_SQL,
                 &[],
                 ReadBudget::new(core::time::Duration::from_secs(5))
@@ -3886,7 +4035,7 @@ mod membership_term_tests {
         assert!(
             mat.describe_terms(
                 1,
-                KIND,
+                PERSON,
                 "SELECT * FROM docs WHERE project_id > 5",
                 &[],
                 None,
@@ -3897,7 +4046,7 @@ mod membership_term_tests {
             "a comparison against a literal is not a membership subquery"
         );
         let joined = "SELECT * FROM docs WHERE project_id IN (SELECT pm.project_id FROM project_members pm JOIN docs d ON d.project_id = pm.project_id WHERE pm.user_id = current_setting('app.user_id', true))";
-        let described = mat.describe_terms(1, KIND, joined, &[], None, Vec::new());
+        let described = mat.describe_terms(1, PERSON, joined, &[], None, Vec::new());
         assert!(
             matches!(described, Err(MaterializerError::Register(_))),
             "a subquery joining a second table is outside the shape subql compiles, \
@@ -3915,30 +4064,37 @@ mod membership_term_tests {
          );";
     const OWN_QUERY: &str = "SELECT * FROM items";
 
+    /// A materializer over the catalog the server classifies, cap included.
     fn own_materializer() -> Materializer {
-        let translated = Translated::of::<String, crate::defaults::ConnettoDefaults>(
-            connetto_translate::Documents::new(OWN_DDL, OWN_POLICIES, ROLES, READER),
-            true,
-        )
-        .expect("the own-shape policy translates");
+        let documents = connetto_translate::Documents::new(OWN_DDL, OWN_POLICIES, ROLES, READER);
+        let translated =
+            Translated::of::<String, crate::defaults::ConnettoDefaults>(documents, true)
+                .expect("the own-shape policy translates");
+        let naming = translated.naming();
         let (_, translator, _) = translated.into_parts();
-        let catalog = format!("{OWN_DDL}\n{OWN_POLICIES}");
+        let catalog = crate::schema::catalog::<crate::defaults::ConnettoDefaults>(documents, true)
+            .expect("the cap generates");
         Materializer::builder(&catalog)
             .with_translator(translator)
             .with_caller(mapping())
+            .with_bot_list_parameter(naming.bot_list_parameter())
             .build()
             .expect("the catalog parses")
     }
 
-    /// The rule's term seeds the caller the session will state, so the seam
-    /// registers the way `register_subscription` does once the rule's term
-    /// describes.
+    /// Register [`OWN_QUERY`] the way `register_subscription` does, seeding
+    /// the caller once the rule's term describes.
     fn own_registration(
         mat: &mut Materializer,
         consumer_id: u64,
         identity: &str,
         keys: &[&str],
+        bot_list: &str,
     ) -> Registration {
+        let caller = RequestCaller {
+            kind: CallerKind::Authenticated,
+            bot_list,
+        };
         let subscriber = PgValue::String(identity.to_owned());
         let subjects: Vec<PgValue<Postgres>> = keys
             .iter()
@@ -3947,34 +4103,43 @@ mod membership_term_tests {
         let terms = mat
             .describe_terms(
                 consumer_id,
-                KIND,
+                caller,
                 OWN_QUERY,
                 &[],
                 Some(subscriber.clone()),
                 subjects.clone(),
             )
-            .expect("the rule's term describes");
-        let seed = TermSeed {
+            .expect("the query describes");
+        let seed = (!terms.is_empty()).then(|| TermSeed {
             subscriber: Some(subscriber),
             subjects,
             term_values: Vec::new(),
-        };
-        let registration = mat
-            .register_translated(
-                consumer_id,
-                Some(KIND),
-                OWN_QUERY,
-                &[],
-                Some(seed),
-                ReadBudget::new(core::time::Duration::from_secs(5)),
-                None,
-            )
-            .expect("the registration folds the rule");
-        assert!(
-            !terms.is_empty(),
-            "the rule describes its caller-reading term"
-        );
-        registration
+        });
+        mat.register_translated(
+            consumer_id,
+            Some(caller),
+            OWN_QUERY,
+            &[],
+            seed,
+            ReadBudget::new(core::time::Duration::from_secs(5)),
+            None,
+        )
+        .expect("the query registers")
+    }
+
+    /// The consumers one dispatched `items` insert by `owner` reaches, in order.
+    async fn own_reached(mat: &mut Materializer, owner: &str) -> Vec<u64> {
+        let dispatched = mat
+            .dispatch(&own_event(owner))
+            .await
+            .expect("the dispatch runs");
+        let mut consumers: Vec<u64> = dispatched
+            .patches
+            .iter()
+            .map(|patch| patch.consumer_id)
+            .collect();
+        consumers.sort_unstable();
+        consumers
     }
 
     fn own_event(owner: &str) -> PgChangeEvent {
@@ -3986,57 +4151,39 @@ mod membership_term_tests {
         PgChangeEvent::new(change, PgCommitPosition::new(PgLsn(1), PgXid(1), 1))
     }
 
-    /// A query naming no caller term still folds the table's rule, and the
-    /// dispatch then reaches only the callers the row admits. Against the
-    /// engine without the fold the same registration is one shared predicate
-    /// every insert matches, so every consumer below receives.
+    /// A query naming no caller term folds the table's rule, the cap settled
+    /// by each caller's bot list, and the dispatch then reaches only the
+    /// callers the row admits. Without the fold the same registration is one
+    /// shared predicate every insert matches, so every consumer below receives.
     #[tokio::test]
     async fn a_read_rule_folds_into_a_plain_query() {
         let mut mat = own_materializer();
-        let registration = own_registration(&mut mat, 1, "alice", &["team:a"]);
-        assert!(matches!(registration, Registration::Row(_)));
-        let registration = own_registration(&mut mat, 2, "bob", &[]);
-        assert!(matches!(registration, Registration::Row(_)));
-
-        let dispatched = mat
-            .dispatch(&own_event("alice"))
-            .await
-            .expect("the dispatch runs");
-        let consumers: Vec<u64> = dispatched
-            .patches
-            .iter()
-            .map(|patch| patch.consumer_id)
-            .collect();
-        assert_eq!(consumers, [1], "the row admits alice alone");
-
-        let dispatched = mat
-            .dispatch(&own_event("team:a"))
-            .await
-            .expect("the dispatch runs");
-        let consumers: Vec<u64> = dispatched
-            .patches
-            .iter()
-            .map(|patch| patch.consumer_id)
-            .collect();
-        assert_eq!(consumers, [1], "the row names a subject only alice holds");
-
-        let dispatched = mat
-            .dispatch(&own_event("bob"))
-            .await
-            .expect("the dispatch runs");
-        let consumers: Vec<u64> = dispatched
-            .patches
-            .iter()
-            .map(|patch| patch.consumer_id)
-            .collect();
-        assert_eq!(consumers, [2], "the row names bob's identity");
-
-        let dispatched = mat
-            .dispatch(&own_event("carol"))
-            .await
-            .expect("the dispatch runs");
+        for (consumer_id, identity, keys, bot_list) in [
+            (1, "alice", &["team:a"][..], "*"),
+            (2, "bob", &[], "*"),
+            (3, "alice", &[], "items:insert"),
+            (4, "alice", &[], "items:insert,items:read"),
+        ] {
+            let registration = own_registration(&mut mat, consumer_id, identity, keys, bot_list);
+            assert!(matches!(registration, Registration::Row(_)));
+        }
+        assert_eq!(
+            own_reached(&mut mat, "alice").await,
+            [1, 4],
+            "the row admits alice and the bot of hers that lists the read"
+        );
+        assert_eq!(
+            own_reached(&mut mat, "team:a").await,
+            [1],
+            "the row names a subject only alice holds"
+        );
+        assert_eq!(
+            own_reached(&mut mat, "bob").await,
+            [2],
+            "the row names bob's identity"
+        );
         assert!(
-            dispatched.patches.is_empty(),
+            own_reached(&mut mat, "carol").await.is_empty(),
             "the row admits no registered caller"
         );
     }
@@ -4054,7 +4201,7 @@ mod membership_term_tests {
             let terms = mat
                 .describe_terms(
                     consumer_id,
-                    KIND,
+                    PERSON,
                     QUERY,
                     &[],
                     Some(subscriber.clone()),
@@ -4073,7 +4220,7 @@ mod membership_term_tests {
             let registration = mat
                 .register_translated(
                     consumer_id,
-                    Some(KIND),
+                    Some(PERSON),
                     QUERY,
                     &[],
                     Some(seed),
@@ -4322,7 +4469,7 @@ mod audit_privacy_tests {
             materializer
                 .register_sqlite(
                     2,
-                    CallerKind::Authenticated,
+                    RequestCaller::person(CallerKind::Authenticated),
                     "SELECT * FROM catalog.\"Audit.Space\".\"Receipt.Log\"",
                     &[],
                     ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -4347,7 +4494,7 @@ mod audit_privacy_tests {
         assert!(matches!(
             materializer.register_sqlite(
                 1,
-                CallerKind::Authenticated,
+                RequestCaller::person(CallerKind::Authenticated),
                 sql,
                 &[],
                 ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -4395,7 +4542,7 @@ mod write_column_tests {
     fn plan(bytes: &[u8]) -> PlannedWrite {
         let payload = compress(bytes).expect("compress");
         let mut plan = materializer()
-            .plan_write(&payload)
+            .plan_write(&payload, connetto_core::CallerKind::Authenticated)
             .expect("the upload plans");
         assert_eq!(plan.ops.len(), 1);
         plan.ops.remove(0).write
@@ -4576,7 +4723,7 @@ mod drift_refusal_tests {
     ) -> Result<Registration, MaterializerError> {
         materializer.register_translated(
             consumer_id,
-            Some(CallerKind::Authenticated),
+            Some(RequestCaller::person(CallerKind::Authenticated)),
             sql,
             &[],
             None,
