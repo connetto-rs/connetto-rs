@@ -41,8 +41,8 @@ use pg2sqlite::prelude::ReverseTranslator;
 use rls2fga::translator::Translator;
 use sql_traits::structs::TargetName;
 use sqlite_diff_rs::{
-    ChangesetOp, ChangesetUpdatePairExt, DiffOps, DynTable, Indirect, ParsedDiffSet, PatchDelete,
-    PatchSet, PatchsetOp, SchemaWithPK, TableSchema, Value,
+    ChangesetOp, ChangesetUpdatePairExt, DiffOps, DynTable, Indirect, Insert, ParsedDiffSet,
+    PatchDelete, PatchSet, PatchsetFormat, PatchsetOp, SchemaWithPK, TableSchema, Update, Value,
 };
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, GroupByExpr, Ident, ObjectNamePart, Select, SelectItem,
@@ -72,6 +72,7 @@ use subql::{
 
 use crate::catalog_shapes::CatalogShapes;
 use crate::drift::{PolicyReaders, RefusedSet, weakens_identity};
+use crate::kind_grants::NotGranted;
 use crate::reexec::ReadBudget;
 
 use crate::oplog::ChangeRecord;
@@ -358,8 +359,9 @@ pub(crate) struct PlannedOp {
 pub(crate) struct PlannedConflict {
     /// Table carrying the version column.
     pub table: String,
-    /// The table's catalog columns as a `SELECT` list, which the conflicting
-    /// row's re-read projects.
+    /// The table's catalog columns as a `SELECT` list, each one the writer's
+    /// client copy hides read as `NULL`, which the conflicting row's re-read
+    /// projects.
     pub select_list: Arc<str>,
     /// Version column name.
     pub version_column: String,
@@ -518,6 +520,9 @@ struct Encoded {
     payload: Vec<u8>,
     /// The compressed departure notice, for an update only, since only an update moves a row out of a window.
     departure: Option<Vec<u8>>,
+    /// The compressed patchset for each distinct set of columns a partial
+    /// reader's client copy shows of the event's table (R108 decision P2).
+    narrowed: Vec<(Arc<[ColumnId]>, Vec<u8>)>,
 }
 
 /// What one drain of the queued reads delivered, and the failure that
@@ -632,6 +637,9 @@ where
     /// followed or for a deployment mapping no caller, where the database
     /// alone answers.
     grants: Option<crate::kind_grants::KindGrants>,
+    /// The row subscriptions whose caller's kind shows some table only in
+    /// part, by consumer, each with its subscription and that kind.
+    partial_readers: HashMap<u64, (SubscriptionId, CallerKind)>,
 }
 
 /// The caller a subscription is planned for.
@@ -746,8 +754,11 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         } = builder;
         let catalog = ParserDB::parse::<PostgreSqlDialect>(&pg_ddl)
             .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
-        let shapes = CatalogShapes::of(&catalog)
+        let mut shapes = CatalogShapes::of(&catalog)
             .map_err(|err| MaterializerError::Catalog(err.to_string()))?;
+        if let Some(caller) = &caller {
+            shapes = shapes.showing(&catalog, &caller.kind_roles);
+        }
         let mut private_tables = Vec::with_capacity(audit_tables.len());
         for name in audit_tables {
             let id = catalog_helpers::table_id::<Postgres, _>(&catalog, name).ok_or_else(|| {
@@ -782,6 +793,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             rules_generation: 0,
             rules_snapshots: HashMap::new(),
             grants: None,
+            partial_readers: HashMap::new(),
         })
     }
 
@@ -811,7 +823,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         binds: &[SqliteValue],
         budget: ReadBudget,
     ) -> Result<SqliteRegistration, MaterializerError> {
-        let pg_sql = self.translate_subscription_sql(sqlite_sql)?;
+        let pg_sql = self.translate_subscription_sql(sqlite_sql, Some(caller.kind))?;
         let registration = self.register_translated(
             consumer_id,
             Some(caller),
@@ -831,22 +843,32 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
     /// that `subql` parses, using this materializer's catalog for
     /// schema-aware translation. Placeholders translate as syntax, values
     /// never enter the SQL: SQLite `?` and `?N` become Postgres `$N`, with
-    /// bare `?` numbered by SQLite's own assignment rule.
+    /// bare `?` numbered by SQLite's own assignment rule. A row query from a
+    /// caller of `kind` reads the columns that kind's client copy shows.
     ///
     /// # Errors
     ///
     /// [`MaterializerError::Translate`] when the query does not parse as a
     /// single SQLite statement or cannot be reverse translated (a named
-    /// parameter form such as `:name` is one such case).
+    /// parameter form such as `:name` is one such case), and
+    /// [`MaterializerError::NotGranted`] when `kind`'s client copy cannot
+    /// hold the rows it asks for.
     pub fn translate_subscription_sql(
         &self,
         sqlite_sql: &str,
+        kind: Option<CallerKind>,
     ) -> Result<String, MaterializerError> {
         let mut pg = translate_select(&self.catalog, self.caller.as_ref(), sqlite_sql)?;
         if let Some(error) = private_relations(&pg, &self.catalog, &self.audit_tables) {
             return Err(error);
         }
-        widen_column_subset(&self.catalog, &self.shapes, &mut pg);
+        let version = |table| {
+            let name = catalog_helpers::table_name::<Postgres, _>(&self.catalog, table)?;
+            let version = self.write.version_column(&name)?;
+            catalog_helpers::column_id::<Postgres, _>(&self.catalog, table, version.name())
+        };
+        widen_column_subset(&self.catalog, &self.shapes, &mut pg, kind, version)
+            .map_err(MaterializerError::NotGranted)?;
         Ok(pg.to_string())
     }
 
@@ -1421,6 +1443,8 @@ where
         self.rules_snapshots.remove(&sub_id);
         self.storage_layouts.remove(&sub_id);
         self.computed_columns.remove(&sub_id);
+        self.partial_readers
+            .retain(|_, (subscription, _)| *subscription != sub_id);
         self.engine.unregister_subscription(sub_id)
     }
 
@@ -1876,7 +1900,7 @@ where
         // No fold, no patch. The session asks the row verdict and ends the
         // callers it reaches, and the record keeps the event as a marker.
         let (patches, refused) = match &encoded {
-            Some(encoded) => (Self::patches_for(event, &matched, encoded), Vec::new()),
+            Some(encoded) => (self.patches_for(event, &matched, encoded), Vec::new()),
             None => (
                 Vec::new(),
                 matched.iter().map(|target| target.consumer_id).collect(),
@@ -1949,11 +1973,58 @@ where
         } else {
             None
         };
-        Ok(Encoded { payload, departure })
+        let mut narrowed: Vec<(Arc<[ColumnId]>, Vec<u8>)> = Vec::new();
+        // A delete carries only the key, which every copy shows.
+        if !self.partial_readers.is_empty() && !matches!(event.kind(), EventKind::Delete) {
+            let table = event.table_id(&self.catalog);
+            for kind in CallerKind::ALL {
+                if let Some(shown) = self.shapes.shown(kind, table)
+                    && !narrowed.iter().any(|(columns, _)| columns == shown)
+                {
+                    let bytes = compress(&narrow(&folded, shown)?.build())?;
+                    narrowed.push((Arc::clone(shown), bytes));
+                }
+            }
+        }
+        Ok(Encoded {
+            payload,
+            departure,
+            narrowed,
+        })
     }
 
-    /// The patch each matched consumer receives, sharing one payload.
+    /// The compressed patchset `event` folds to, every column outside
+    /// `shown` set to `NULL`, as a catch-up sends it to a client copy
+    /// showing only `shown` (R108 decision P7).
+    ///
+    /// # Errors
+    ///
+    /// [`MaterializerError::Emit`] when the event cannot be folded, and
+    /// [`MaterializerError::Compression`] on a compression failure.
+    pub(crate) fn narrowed_patch(
+        &self,
+        event: &PgChangeEvent,
+        shown: &[ColumnId],
+    ) -> Result<Vec<u8>, MaterializerError> {
+        let (folded, _) = self.fold(event)?;
+        Ok(compress(&narrow(&folded, shown)?.build())?)
+    }
+
+    /// The columns `consumer`'s client copy shows of `event`'s table, when it
+    /// shows only some.
+    pub(crate) fn shown_to(
+        &self,
+        event: &PgChangeEvent,
+        consumer: u64,
+    ) -> Option<&Arc<[ColumnId]>> {
+        let (_, kind) = self.partial_readers.get(&consumer)?;
+        self.shapes.shown(*kind, event.table_id(&self.catalog))
+    }
+
+    /// The patch each matched consumer receives, sharing one payload per
+    /// distinct set of columns its client copy shows.
     fn patches_for(
+        &self,
         event: &PgChangeEvent,
         matched: &[PatchTarget],
         encoded: &Encoded,
@@ -1967,13 +2038,21 @@ where
             .iter()
             .map(|target| {
                 let bytes = match (target.departure, encoded.departure.as_ref()) {
-                    (true, Some(notice)) => notice.clone(),
-                    _ => encoded.payload.clone(),
+                    (true, Some(notice)) => notice,
+                    _ => self
+                        .shown_to(event, target.consumer_id)
+                        .and_then(|shown| {
+                            encoded
+                                .narrowed
+                                .iter()
+                                .find(|(columns, _)| columns == shown)
+                        })
+                        .map_or(&encoded.payload, |(_, bytes)| bytes),
                 };
                 crate::counters::add(&crate::counters::FANOUT_PAYLOAD_BYTES, payload_len);
                 MatchedPatch {
                     consumer_id: target.consumer_id,
-                    payload_zstd: bytes,
+                    payload_zstd: bytes.clone(),
                     cursor: cursor.clone(),
                     departure: target.departure && encoded.departure.is_some(),
                 }
@@ -2365,9 +2444,12 @@ where
                 }
             }
         }
-        if let Some(grants) = &self.grants {
-            for op in &mut ops {
+        for op in &mut ops {
+            if let Some(grants) = &self.grants {
                 grants.unassign_ungranted_nulls(kind, op.table_id, &mut op.write);
+            }
+            if let Some(conflict) = &mut op.conflict {
+                conflict.select_list = Arc::clone(self.shapes.select_list_for(kind, op.table_id));
             }
         }
         Ok(WritePlan { ops })
@@ -2825,6 +2907,12 @@ where
                 other => other?,
             };
         let sub_id = registered.subscription_id();
+        if let (Registration::Row(_), Some(caller)) = (&registered, caller)
+            && self.shapes.shows_part(caller.kind)
+        {
+            self.partial_readers
+                .insert(consumer_id, (sub_id, caller.kind));
+        }
         self.reads.insert(sub_id, reads);
         Ok(registered)
     }
@@ -3022,58 +3110,119 @@ pub(crate) fn translate_select(
         .map_err(|err| MaterializerError::Translate(format!("{err}")))
 }
 
-/// Rewrite a select list naming only plain columns to the catalog's
-/// columns of the table it reads.
+/// Rewrite a row query's select list to the columns of the table it reads
+/// that the caller's client copy shows.
 ///
-/// The replica holds the application's whole table, so a subscription naming
-/// fewer columns still has to bring whole rows, or the left-out columns land
-/// empty and the changes to them alone never arrive. The client runs the
-/// query as written against its replica, which keeps the columns the caller
-/// asked for. Naming the catalog's columns keeps the stored `SELECT` at the
-/// catalog's shape when the live table gains a column, so the snapshot's
-/// inner query and the engine's re-execution carry the catalog's column
-/// list. Aggregates, groupings, `DISTINCT` and expressions keep their own
-/// list, and a table the catalog cannot hold to one catalog entry keeps the
-/// wildcard.
-fn widen_column_subset(catalog: &ParserDB, shapes: &CatalogShapes, statement: &mut Statement) {
+/// The replica holds the application's table as the caller's kind sees it,
+/// so a subscription naming fewer columns still has to bring those whole
+/// rows, or the left-out columns land empty and the changes to them alone
+/// never arrive. The client runs the query as written against its replica,
+/// which keeps the columns the caller asked for. Naming the catalog's
+/// columns keeps the stored `SELECT` at the catalog's shape when the live
+/// table gains a column, so the snapshot's inner query and the engine's
+/// re-execution carry the catalog's column list.
+///
+/// For a `kind` whose copy shows every column, a list of plain columns
+/// widens to the catalog's columns and a wildcard stays. For a `kind` whose
+/// copy shows only some (R108 decision P10), a wildcard or a list of plain
+/// columns it shows both narrow to the columns it shows. Aggregates,
+/// groupings, `DISTINCT` and expressions keep their own list, and a table
+/// the catalog cannot hold to one catalog entry keeps the wildcard.
+///
+/// # Errors
+///
+/// [`NotGranted::Named`] when a row query from `kind` names a column its
+/// copy hides, or reads a table whose key or `version` column the copy
+/// hides, since the copy could neither hold the rows nor tell them apart.
+fn widen_column_subset(
+    catalog: &ParserDB,
+    shapes: &CatalogShapes,
+    statement: &mut Statement,
+    kind: Option<CallerKind>,
+    version: impl Fn(TableId) -> Option<ColumnId>,
+) -> Result<(), NotGranted> {
     let Statement::Query(query) = statement else {
-        return;
+        return Ok(());
     };
     let SetExpr::Select(select) = query.body.as_mut() else {
-        return;
+        return Ok(());
     };
     let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(exprs, mods)
         if exprs.is_empty() && mods.is_empty());
     let distinct = matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_)));
     if grouped || distinct || select.having.is_some() {
-        return;
+        return Ok(());
     }
-    let plain = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
-    let all_plain = !select.projection.is_empty()
-        && select.projection.iter().all(|item| match item {
-            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => plain(expr),
-            SelectItem::Wildcard(_)
-            | SelectItem::QualifiedWildcard(..)
-            | SelectItem::ExprWithAliases { .. } => false,
-        });
-    if !all_plain {
-        return;
-    }
-    let projection = match catalog_columns(catalog, shapes, select) {
-        Some(columns) if !columns.is_empty() => columns,
-        _ => vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
+    let plain = |expr: &Expr| match expr {
+        Expr::Identifier(ident) => Some(ident.clone()),
+        Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+        _ => None,
     };
-    select.projection = projection;
+    let named: Option<Vec<Ident>> = if select.projection.is_empty() {
+        None
+    } else {
+        select
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    plain(expr)
+                }
+                SelectItem::Wildcard(_)
+                | SelectItem::QualifiedWildcard(..)
+                | SelectItem::ExprWithAliases { .. } => None,
+            })
+            .collect()
+    };
+    let wildcard = matches!(
+        select.projection.as_slice(),
+        [SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)]
+    );
+    if named.is_none() && !wildcard {
+        return Ok(());
+    }
+    let table = single_table(catalog, select);
+    let partial = kind
+        .zip(table)
+        .and_then(|(kind, table)| Some((kind, table, Arc::clone(shapes.shown(kind, table)?))));
+    let Some((kind, table, shown)) = partial else {
+        if named.is_some() {
+            select.projection = match table {
+                Some(table) if !shapes.shape(table).column_names().is_empty() => {
+                    columns(shapes, table, None)
+                }
+                _ => vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
+            };
+        }
+        return Ok(());
+    };
+    let reads = |column: ColumnId| shown.binary_search(&column).is_ok();
+    let names_shown = named.iter().flatten().all(|ident| {
+        catalog_helpers::column_id_for_name::<Postgres, _>(
+            catalog,
+            table,
+            &ident.value,
+            ident.quote_style.is_some(),
+        )
+        .is_some_and(reads)
+    });
+    let mut identifying = shapes
+        .shape(table)
+        .primary_key_columns()
+        .filter_map(|column| ColumnId::try_from(column).ok())
+        .chain(version(table));
+    if !names_shown || !identifying.all(reads) {
+        return Err(NotGranted::Named {
+            table: catalog_helpers::table_name::<Postgres, _>(catalog, table).unwrap_or_default(),
+            kind,
+        });
+    }
+    select.projection = columns(shapes, table, Some(&shown));
+    Ok(())
 }
 
-/// The catalog's columns of the one table a select reads, as projection
-/// items in catalog order, or `None` when the select reads no single table
-/// the catalog knows.
-fn catalog_columns(
-    catalog: &ParserDB,
-    shapes: &CatalogShapes,
-    select: &Select,
-) -> Option<Vec<SelectItem>> {
+/// The one table a select reads, when the catalog knows it.
+fn single_table(catalog: &ParserDB, select: &Select) -> Option<TableId> {
     let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
         return None;
     };
@@ -3083,21 +3232,86 @@ fn catalog_columns(
     let TableFactor::Table { name, .. } = relation else {
         return None;
     };
-    let table_id = name
-        .0
+    name.0
         .last()
         .and_then(ObjectNamePart::as_ident)
-        .and_then(|ident| catalog_helpers::table_id::<Postgres, _>(catalog, &ident.value))?;
-    Some(
-        shapes
-            .shape(table_id)
-            .column_names()
-            .iter()
-            .map(|name| {
-                SelectItem::UnnamedExpr(Expr::Identifier(Ident::with_quote('"', name.as_str())))
-            })
-            .collect(),
-    )
+        .and_then(|ident| catalog_helpers::table_id::<Postgres, _>(catalog, &ident.value))
+}
+
+/// The catalog's columns of `table` as projection items in catalog order,
+/// only those of `shown` when given.
+fn columns(shapes: &CatalogShapes, table: TableId, shown: Option<&[ColumnId]>) -> Vec<SelectItem> {
+    (0..)
+        .zip(shapes.shape(table).column_names())
+        .filter(|(column, _)| shown.is_none_or(|shown| shown.binary_search(column).is_ok()))
+        .map(|(_, name): (ColumnId, _)| {
+            SelectItem::UnnamedExpr(Expr::Identifier(Ident::with_quote('"', name.as_str())))
+        })
+        .collect()
+}
+
+/// `folded` with every column outside `shown` set to `NULL`, as a client
+/// copy holding only `shown` stores the row (R108 decision P1). A delete
+/// carries only the key and passes unchanged, and an update leaves the
+/// columns it left undefined undefined.
+///
+/// # Errors
+///
+/// [`MaterializerError::Emit`] when an op names a column its table lacks.
+fn narrow(folded: &WirePatchSet, shown: &[ColumnId]) -> Result<WirePatchSet, MaterializerError> {
+    let keeps = |column: usize| {
+        ColumnId::try_from(column).is_ok_and(|column| shown.binary_search(&column).is_ok())
+    };
+    let emit = |err: sqlite_diff_rs::Error| MaterializerError::Emit(err.to_string());
+    let mut narrowed = WirePatchSet::new();
+    for op in folded.iter() {
+        narrowed = match op {
+            PatchsetOp::Insert {
+                table,
+                values,
+                indirect,
+            } => {
+                let mut insert = Insert::from(table.clone());
+                for (column, value) in values.iter().enumerate() {
+                    insert = if keeps(column) {
+                        insert.set(column, value.clone())
+                    } else {
+                        insert.set_null(column)
+                    }
+                    .map_err(emit)?;
+                }
+                narrowed.insert(insert.indirect(indirect))
+            }
+            PatchsetOp::Update {
+                table,
+                pk,
+                entries,
+                indirect,
+            } => {
+                let mut update = Update::<_, PatchsetFormat, String, Vec<u8>>::from(table.clone());
+                for (column, ((), new)) in entries.iter().enumerate() {
+                    // The key rides beside the entries, and every copy shows it.
+                    let key = table
+                        .primary_key_index(column)
+                        .and_then(|position| pk.get(position));
+                    update = match (key, new) {
+                        (Some(value), _) => update.set(column, value.clone()),
+                        (None, Some(value)) if keeps(column) => update.set(column, value.clone()),
+                        (None, Some(_)) => update.set_null(column),
+                        (None, None) => Ok(update),
+                    }
+                    .map_err(emit)?;
+                }
+                narrowed.update(update.indirect(indirect))
+            }
+            PatchsetOp::Delete {
+                table,
+                pk,
+                indirect,
+            } => narrowed.delete(PatchDelete::new(table.clone(), pk.to_vec()).indirect(indirect)),
+        };
+    }
+    Ok(narrowed)
 }
 
 /// `SELECT EXISTS(...)` row from Postgres, which yields a boolean.
@@ -3385,26 +3599,112 @@ mod registry_write_tests {
 mod widen_tests {
     //! Which subscription shapes the server widens to the catalog's columns.
 
-    use subql::ParserDB;
+    use connetto_core::{CallerKind, KindRoles};
+    use subql::{ColumnId, ParserDB};
 
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
     use super::widen_column_subset;
     use crate::catalog_shapes::CatalogShapes;
+    use crate::kind_grants::NotGranted;
 
-    fn widened(sql: &str) -> String {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
-            "CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, owner TEXT); \
-             CREATE TABLE pages (id INT PRIMARY KEY, label TEXT);",
-        )
+    const TABLES: &str = "CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, owner TEXT); \
+         CREATE TABLE pages (id INT PRIMARY KEY, label TEXT);";
+
+    /// `sql` widened for `kind` against a catalog whose roles document
+    /// declares `anon` and `authenticated` and ends with `grants`, `docs`
+    /// carrying `version` as its version column.
+    fn widened_as(
+        grants: &str,
+        sql: &str,
+        kind: Option<CallerKind>,
+        version: Option<ColumnId>,
+    ) -> Result<String, NotGranted> {
+        let catalog = ParserDB::parse::<PostgreSqlDialect>(&format!(
+            "{TABLES}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
+        ))
         .expect("the test catalog parses");
         let mut statement = Parser::parse_sql(&PostgreSqlDialect {}, sql)
             .expect("the test SQL parses")
             .remove(0);
-        let shapes = CatalogShapes::of(&catalog).expect("the test catalog names its columns");
-        widen_column_subset(&catalog, &shapes, &mut statement);
-        statement.to_string()
+        let shapes = CatalogShapes::of(&catalog)
+            .expect("the test catalog names its columns")
+            .showing(&catalog, KindRoles::defaults());
+        widen_column_subset(&catalog, &shapes, &mut statement, kind, |_| version)?;
+        Ok(statement.to_string())
+    }
+
+    fn widened(sql: &str) -> String {
+        widened_as("", sql, None, None).expect("nothing is refused without a kind")
+    }
+
+    fn refused(kind: CallerKind) -> Result<String, NotGranted> {
+        Err(NotGranted::Named {
+            table: "docs".to_owned(),
+            kind,
+        })
+    }
+
+    const ANON_READS_ID_AND_TITLE: &str = "GRANT SELECT (id, title) ON docs TO anon;\n\
+         GRANT SELECT ON docs TO authenticated;";
+
+    /// Every column, or plain columns its copy shows, widen to the columns
+    /// the kind's copy shows, while another kind keeps the whole table.
+    #[test]
+    fn a_row_query_widens_to_the_columns_the_kinds_copy_shows() {
+        let anon = Some(CallerKind::Anon);
+        assert_eq!(
+            widened_as(ANON_READS_ID_AND_TITLE, "SELECT * FROM docs", anon, None),
+            Ok("SELECT \"id\", \"title\" FROM docs".to_owned()),
+        );
+        assert_eq!(
+            widened_as(
+                ANON_READS_ID_AND_TITLE,
+                "SELECT d.title FROM docs AS d WHERE d.id = $1",
+                anon,
+                None,
+            ),
+            Ok("SELECT \"id\", \"title\" FROM docs AS d WHERE d.id = $1".to_owned()),
+        );
+        assert_eq!(
+            widened_as(
+                ANON_READS_ID_AND_TITLE,
+                "SELECT * FROM docs",
+                Some(CallerKind::Authenticated),
+                None,
+            ),
+            Ok("SELECT * FROM docs".to_owned()),
+        );
+    }
+
+    /// A query naming a column the kind's copy hides is refused, as is a row
+    /// query on a table whose key or version column the copy hides.
+    #[test]
+    fn a_row_query_the_kinds_copy_cannot_hold_is_refused() {
+        let anon = Some(CallerKind::Anon);
+        assert_eq!(
+            widened_as(
+                ANON_READS_ID_AND_TITLE,
+                "SELECT id, owner FROM docs",
+                anon,
+                None
+            ),
+            refused(CallerKind::Anon),
+        );
+        assert_eq!(
+            widened_as(
+                "GRANT SELECT (title, owner) ON docs TO anon;",
+                "SELECT * FROM docs",
+                anon,
+                None,
+            ),
+            refused(CallerKind::Anon),
+        );
+        assert_eq!(
+            widened_as(ANON_READS_ID_AND_TITLE, "SELECT * FROM docs", anon, Some(2)),
+            refused(CallerKind::Anon),
+        );
     }
 
     /// Plain columns, aliased or qualified by the table read, widen to the
@@ -3457,6 +3757,103 @@ mod widen_tests {
         ] {
             assert_eq!(widened(sql), sql, "{sql} keeps its own list");
         }
+    }
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    //! What a client copy showing only some columns receives of a change.
+
+    use std::sync::Arc;
+
+    use pg_walstream::{ChangeEvent, ColumnValue, Lsn, ReplicaIdentity, RowData};
+    use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use subql::ParserDB;
+    use subql::emit::pgoutput_patchset_builder;
+
+    use super::narrow;
+
+    /// One cell a client receives, [`None`] for a column an update leaves undefined.
+    type Cell = Option<Value<String, Vec<u8>>>;
+
+    /// One row of `docs`, every column as text.
+    fn row(id: &str, title: &str, owner: &str) -> RowData {
+        let mut data = RowData::with_capacity(3);
+        data.push(Arc::from("id"), ColumnValue::text(id));
+        data.push(Arc::from("title"), ColumnValue::text(title));
+        data.push(Arc::from("owner"), ColumnValue::text(owner));
+        data
+    }
+
+    /// `change` folded, narrowed to `docs`' key and title, and read back as
+    /// the key and the cells a client receives.
+    fn narrowed(change: ChangeEvent) -> (Vec<Value<String, Vec<u8>>>, Vec<Cell>) {
+        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, owner TEXT);",
+        )
+        .expect("catalog parses");
+        let folded = pgoutput_patchset_builder(&catalog, &[change]).expect("event folds");
+        let bytes: Vec<u8> = narrow(&folded, &[0, 1]).expect("event narrows").build();
+        let ParsedDiffSet::Patchset(patchset) = ParsedDiffSet::parse(&bytes).expect("parses")
+        else {
+            panic!("expected a patchset");
+        };
+        let operations: Vec<_> = patchset.iter().collect();
+        let [operation] = operations.as_slice() else {
+            panic!("expected one operation, got {operations:?}");
+        };
+        match operation {
+            PatchsetOp::Insert { values, .. } => (
+                vec![values[0].clone()],
+                values.iter().cloned().map(Some).collect(),
+            ),
+            PatchsetOp::Update { pk, entries, .. } => (
+                pk.to_vec(),
+                entries.iter().map(|((), new)| new.clone()).collect(),
+            ),
+            PatchsetOp::Delete { pk, .. } => (pk.to_vec(), Vec::new()),
+        }
+    }
+
+    /// An insert carries the shown columns and `NULL` in the hidden one.
+    #[test]
+    fn an_insert_hides_the_columns_the_copy_does_not_show() {
+        let (key, cells) = narrowed(ChangeEvent::insert(
+            "public",
+            "docs",
+            0,
+            row("1", "draft", "alice"),
+            Lsn::new(1),
+        ));
+        assert_eq!(key, [Value::Integer(1)]);
+        assert_eq!(
+            cells,
+            [
+                Some(Value::Integer(1)),
+                Some(Value::Text("draft".to_owned())),
+                Some(Value::Null),
+            ]
+        );
+    }
+
+    /// An update keeps its key, carries a shown column it changed, and sets
+    /// a hidden column it changed to `NULL`.
+    #[test]
+    fn an_update_keeps_its_key_and_hides_what_the_copy_does_not_show() {
+        let (key, cells) = narrowed(ChangeEvent::update(
+            "public",
+            "docs",
+            0,
+            Some(row("1", "draft", "alice")),
+            row("1", "final", "bob"),
+            ReplicaIdentity::Full,
+            vec![Arc::from("id")],
+            Lsn::new(1),
+        ));
+        assert_eq!(key, [Value::Integer(1)]);
+        assert_eq!(cells[1], Some(Value::Text("final".to_owned())));
+        assert_eq!(cells[2], Some(Value::Null));
     }
 }
 
@@ -3824,7 +4221,7 @@ mod membership_term_tests {
     fn a_seeded_membership_term_registers() {
         let mut mat = materializer(Some(mapping()));
         let pg_sql = mat
-            .translate_subscription_sql(CLIENT_SQL)
+            .translate_subscription_sql(CLIENT_SQL, None)
             .expect("the caller function reverse translates");
         assert!(
             pg_sql.contains("current_setting"),
@@ -3916,7 +4313,7 @@ mod membership_term_tests {
         let unguarded = materializer_over(POLICIES);
         let mut guarded = materializer_over(&open_members());
         let pg_sql = guarded
-            .translate_subscription_sql(CLIENT_SQL)
+            .translate_subscription_sql(CLIENT_SQL, None)
             .expect("the caller function reverse translates");
         let expected = unguarded
             .describe_terms(1, PERSON, &pg_sql, &[], None, Vec::new())
@@ -3946,7 +4343,7 @@ mod membership_term_tests {
     fn a_registration_without_a_caller_states_no_role() {
         let mut guarded = materializer_over(&open_members());
         let pg_sql = guarded
-            .translate_subscription_sql(CLIENT_SQL)
+            .translate_subscription_sql(CLIENT_SQL, None)
             .expect("the caller function reverse translates");
         match guarded.register_translated(
             1,
@@ -3970,7 +4367,7 @@ mod membership_term_tests {
     fn an_unseeded_term_is_refused_at_registration() {
         let mut mat = materializer(Some(mapping()));
         let pg_sql = mat
-            .translate_subscription_sql(CLIENT_SQL)
+            .translate_subscription_sql(CLIENT_SQL, None)
             .expect("translates");
         let refused = mat.register_translated(
             1,
@@ -4391,7 +4788,7 @@ mod audit_privacy_tests {
             .build()
             .expect("marker catalog");
         assert!(matches!(
-            materializer.translate_subscription_sql("SELECT * FROM connetto_policy_changes"),
+            materializer.translate_subscription_sql("SELECT * FROM connetto_policy_changes", None),
             Err(MaterializerError::AuditRead(table))
                 if table == crate::epoch::POLICY_CHANGES_TABLE
         ));
@@ -4434,12 +4831,12 @@ mod audit_privacy_tests {
             "WITH receipts AS (SELECT * FROM private_receipts) SELECT * FROM receipts",
         ] {
             assert!(matches!(
-                materializer.translate_subscription_sql(sql),
+                materializer.translate_subscription_sql(sql, None),
                 Err(MaterializerError::AuditRead(table)) if table == "private_receipts"
             ));
         }
         materializer
-            .translate_subscription_sql("SELECT * FROM docs")
+            .translate_subscription_sql("SELECT * FROM docs", None)
             .expect("application tables remain readable");
         materializer
             .register_translated(
@@ -4457,13 +4854,13 @@ mod audit_privacy_tests {
             "SELECT * FROM docs WHERE id IN (SELECT id FROM \"Audit.Space\".\"Receipt.Log\")",
         ] {
             assert!(matches!(
-                materializer.translate_subscription_sql(sql),
+                materializer.translate_subscription_sql(sql, None),
                 Err(MaterializerError::AuditRead(table))
                     if table == "\"Audit.Space\".\"Receipt.Log\""
             ));
         }
         materializer
-            .translate_subscription_sql("SELECT * FROM \"Receipt.Log\"")
+            .translate_subscription_sql("SELECT * FROM \"Receipt.Log\"", None)
             .expect("the same leaf in the application schema is public");
         assert!(
             materializer

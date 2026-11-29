@@ -7,22 +7,24 @@
 //! discloses nothing. A `REVOKE` the marker row carries ends that kind's live
 //! subscriptions on the table and leaves every other kind serving.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use connetto_core::CallerKind;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, MutationHeader, MutationPatch, MutationRejectReason,
     SUBSCRIPTION_REFUSED, Subscribe, SubscriptionNotGranted, SubscriptionSpec,
 };
-use connetto_core::traits::Transport as _;
+use connetto_core::traits::{IncomingFrame, Transport as _};
 use connetto_server::epoch::POLICY_CHANGES_TRIGGER_DDL;
 use connetto_test_harness::server_fixture::PG_SERIAL;
-use connetto_test_harness::{Fixture, RowValue, insert_changeset};
+use connetto_test_harness::{FIXTURE_ROLES, Fixture, RowValue, insert_changeset};
 use diesel_async::RunQueryDsl as _;
+use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 
 use super::lifecycle::{admin_pool, next_control};
 use super::live_rules::{
-    Client, NEVER, Running, next_live_patch, replacement, setup, snapshot, subscribe,
+    Client, NEVER, Running, next_live_bytes, next_live_patch, replacement, setup, snapshot,
+    snapshot_patches, subscribe,
 };
 
 /// Leave `anon` reading `orders` and nothing on `keep`, while `authenticated`
@@ -397,4 +399,218 @@ async fn a_revoke_at_the_marker_ends_that_kinds_aggregate() {
     fixture
         .exec("DROP EVENT TRIGGER connetto_policy_changes_trigger")
         .await;
+}
+
+const SIGNED_IN_READS_KEY_AND_QUANTITY: [&str; 2] = [
+    "REVOKE ALL ON orders FROM authenticated",
+    "GRANT SELECT (id, quantity) ON orders TO authenticated",
+];
+
+/// Run `statements` on the live database and start a server whose roles
+/// document, which every kind's client copy is translated from, ends with
+/// them too.
+async fn start_granting(fixture: &Fixture, statements: &[&str]) -> Running {
+    for statement in statements {
+        fixture.exec(statement).await;
+    }
+    let roles = format!("{FIXTURE_ROLES}\n{};", statements.join(";\n"));
+    Running::start_with_roles(fixture, &roles).await
+}
+
+/// One cell of a patch, [`None`] for a column an update leaves undefined.
+type Cell = Option<Value<String, Vec<u8>>>;
+
+/// The rows `patches` insert or update, by order id, each as the cells it
+/// carries in catalog order.
+fn rows(patches: &[Vec<u8>]) -> BTreeMap<i64, Vec<Cell>> {
+    let mut rows = BTreeMap::new();
+    for patch in patches {
+        let decoded = zstd::decode_all(patch.as_slice()).expect("decompress patch");
+        let ParsedDiffSet::Patchset(patchset) =
+            ParsedDiffSet::parse(&decoded).expect("parse patch")
+        else {
+            panic!("expected patchset");
+        };
+        for operation in patchset.iter() {
+            let (key, cells): (_, Vec<Cell>) = match operation {
+                PatchsetOp::Insert { values, .. } => {
+                    (values.first(), values.iter().cloned().map(Some).collect())
+                }
+                PatchsetOp::Update { pk, entries, .. } => (
+                    pk.first(),
+                    entries.iter().map(|((), new)| new.clone()).collect(),
+                ),
+                PatchsetOp::Delete { .. } => continue,
+            };
+            let Some(Value::Integer(id)) = key else {
+                panic!("unexpected key {key:?}");
+            };
+            rows.insert(*id, cells);
+        }
+    }
+    rows
+}
+
+/// Order `id` as a kind reading only its key and quantity receives it.
+fn key_and_quantity(id: i64, quantity: i64) -> Vec<Cell> {
+    vec![
+        Some(Value::Integer(id)),
+        Some(Value::Null),
+        Some(Value::Integer(quantity)),
+        Some(Value::Null),
+    ]
+}
+
+/// The next live patch of each of `subscriptions`, in any order.
+async fn live_patches(client: &mut Client, subscriptions: &[&str]) -> BTreeMap<String, Vec<u8>> {
+    let mut patches = BTreeMap::new();
+    while patches.len() < subscriptions.len() {
+        let (subscription, patch) = next_live_bytes(client).await;
+        assert!(
+            subscriptions.contains(&subscription.as_str()),
+            "a live patch for {subscription}",
+        );
+        patches.insert(subscription, patch);
+    }
+    patches
+}
+
+/// A kind whose client copy shows only some columns of a table receives
+/// those columns and `NULL` for the rest, whether it asked for every column
+/// or for some of the ones it reads, and is refused a query naming a column
+/// its copy hides.
+#[tokio::test]
+async fn a_kind_reading_part_of_a_table_receives_its_columns_and_null_for_the_rest() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    let server = start_granting(&fixture, &SIGNED_IN_READS_KEY_AND_QUANTITY).await;
+
+    let mut signed_in = server.connect_signed_in("partial-reader").await;
+    subscribe(&mut signed_in, "every-column", "orders").await;
+    assert_eq!(
+        rows(&snapshot_patches(&mut signed_in, "every-column").await.0),
+        BTreeMap::from([(1, key_and_quantity(1, 1)), (2, key_and_quantity(2, 2))]),
+    );
+    subscribe_to(
+        &mut signed_in,
+        "some-columns",
+        "SELECT id FROM orders WHERE quantity > 1",
+    )
+    .await;
+    assert_eq!(
+        rows(&snapshot_patches(&mut signed_in, "some-columns").await.0),
+        BTreeMap::from([(2, key_and_quantity(2, 2))]),
+    );
+    subscribe_to(&mut signed_in, "hidden", "SELECT id, status FROM orders").await;
+    assert_eq!(
+        next_control(&mut signed_in).await,
+        not_granted("hidden", "orders", CallerKind::Authenticated),
+    );
+
+    let both = ["every-column", "some-columns"];
+    fixture
+        .exec("INSERT INTO orders VALUES (3, 4.5, 3, 'new')")
+        .await;
+    for (subscription, patch) in live_patches(&mut signed_in, &both).await {
+        assert_eq!(
+            rows(&[patch]),
+            BTreeMap::from([(3, key_and_quantity(3, 3))]),
+            "{subscription} receives the insert",
+        );
+    }
+    fixture
+        .exec("UPDATE orders SET price = 9.0, quantity = 4 WHERE id = 2")
+        .await;
+    for (subscription, patch) in live_patches(&mut signed_in, &both).await {
+        assert_eq!(
+            rows(&[patch]),
+            BTreeMap::from([(2, key_and_quantity(2, 4))]),
+            "{subscription} receives the update",
+        );
+    }
+    drop(signed_in);
+    server.stop().await;
+}
+
+/// A row subscription is refused to a kind whose client copy hides a key
+/// column, since its rows could not be told apart.
+#[tokio::test]
+async fn a_kind_whose_copy_hides_the_key_is_refused_its_rows() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    let server = start_granting(
+        &fixture,
+        &[
+            "REVOKE ALL ON orders FROM authenticated",
+            "GRANT SELECT (quantity, status) ON orders TO authenticated",
+        ],
+    )
+    .await;
+
+    let mut signed_in = server.connect_signed_in("keyless-reader").await;
+    subscribe(&mut signed_in, "orders", "orders").await;
+    assert_eq!(
+        next_control(&mut signed_in).await,
+        not_granted("orders", "orders", CallerKind::Authenticated),
+    );
+    drop(signed_in);
+    server.stop().await;
+}
+
+/// A client resuming from its cursor catches up on what it missed with only
+/// the columns its copy shows.
+#[tokio::test]
+async fn a_catchup_sends_a_partial_reader_only_its_columns() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    let server = start_granting(&fixture, &SIGNED_IN_READS_KEY_AND_QUANTITY).await;
+
+    let mut offline = server.connect_signed_in("partial-offline").await;
+    subscribe(&mut offline, "orders", "orders").await;
+    let (_, cursor) = snapshot_patches(&mut offline, "orders").await;
+    drop(offline);
+    let mut observer = server.connect_signed_in("partial-observer").await;
+    subscribe(&mut observer, "orders", "orders").await;
+    snapshot_patches(&mut observer, "orders").await;
+    fixture
+        .exec("INSERT INTO orders VALUES (3, 4.5, 3, 'new')")
+        .await;
+    let (_, live) = next_live_bytes(&mut observer).await;
+    assert_eq!(rows(&[live]), BTreeMap::from([(3, key_and_quantity(3, 3))]));
+
+    let mut resumed = server
+        .connect_signed_in_from("partial-offline", cursor)
+        .await;
+    subscribe(&mut resumed, "orders", "orders").await;
+    let mut caught_up = Vec::new();
+    loop {
+        match resumed
+            .recv()
+            .await
+            .expect("receive")
+            .expect("open transport")
+        {
+            IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
+                caught_up.push(patch.patchset_zstd);
+            }
+            IncomingFrame::Control(ControlMessage::SnapshotEnd(end)) => {
+                assert_eq!(end.sub_id, "orders");
+                break;
+            }
+            IncomingFrame::Control(ControlMessage::RevocationUpdate(_)) => {}
+            other => panic!("unexpected catchup frame {other:?}"),
+        }
+    }
+    assert_eq!(
+        rows(&caught_up),
+        BTreeMap::from([(3, key_and_quantity(3, 3))])
+    );
+    drop((resumed, observer));
+    server.stop().await;
 }

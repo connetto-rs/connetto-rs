@@ -35,7 +35,7 @@ fn reverse_translates_a_dialect_divergent_function() {
     // SQLite `unicode(x)` reverse-translates to Postgres `ascii(x)`, proving the
     // translation actually fires and is dialect-aware rather than a passthrough.
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE unicode(name) > 65")
+        .translate_subscription_sql("SELECT * FROM t WHERE unicode(name) > 65", None)
         .expect("translate")
         .to_lowercase();
     assert!(
@@ -51,7 +51,7 @@ fn reverse_translates_a_dialect_divergent_function() {
 #[test]
 fn translates_plain_placeholders_to_numbered_parameters() {
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE amount > ? AND name = ?")
+        .translate_subscription_sql("SELECT * FROM t WHERE amount > ? AND name = ?", None)
         .expect("translate");
     assert!(
         pg.contains("$1") && pg.contains("$2"),
@@ -66,7 +66,7 @@ fn translates_plain_placeholders_to_numbered_parameters() {
 #[test]
 fn numbered_placeholders_keep_their_index_and_may_repeat() {
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE amount > ?1 AND id < ?1")
+        .translate_subscription_sql("SELECT * FROM t WHERE amount > ?1 AND id < ?1", None)
         .expect("translate");
     assert_eq!(
         pg.matches("$1").count(),
@@ -80,7 +80,7 @@ fn mixed_placeholders_follow_the_sqlite_assignment_rule() {
     // A bare `?` takes one greater than the largest index assigned so far, so
     // `?` after `?2` becomes `$3`.
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE amount > ?2 AND id < ?")
+        .translate_subscription_sql("SELECT * FROM t WHERE amount > ?2 AND id < ?", None)
         .expect("translate");
     assert!(
         pg.contains("$2") && pg.contains("$3"),
@@ -91,7 +91,7 @@ fn mixed_placeholders_follow_the_sqlite_assignment_rule() {
 #[test]
 fn placeholder_inside_string_literal_is_not_a_bind() {
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE name = '?'")
+        .translate_subscription_sql("SELECT * FROM t WHERE name = '?'", None)
         .expect("translate");
     assert!(
         pg.contains("'?'"),
@@ -291,7 +291,7 @@ fn every_aggregate_survives_the_reverse_translation() {
     ] {
         let query = format!("SELECT {name}(amount) FROM t");
         let pg = mat
-            .translate_subscription_sql(&query)
+            .translate_subscription_sql(&query, None)
             .unwrap_or_else(|err| panic!("{name} has to survive the translation: {err}"));
         assert!(
             pg.to_uppercase().contains(name),
@@ -327,7 +327,7 @@ fn the_subject_set_reach_reverses_to_the_membership_it_came_from() {
         .expect("the catalog parses");
     let reach = subject_set_reach("current_app_subjects", "member", ',');
     let pg = materializer
-        .translate_subscription_sql(&format!("SELECT * FROM members WHERE {reach}"))
+        .translate_subscription_sql(&format!("SELECT * FROM members WHERE {reach}"), None)
         .expect("the mirror's own spelling has to translate");
     assert!(
         pg.contains("member = ANY(string_to_array(current_setting('app.subjects'), ','))"),

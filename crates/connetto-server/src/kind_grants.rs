@@ -221,6 +221,18 @@ impl KindGrants {
         }
     }
 
+    /// The columns of `table` `kind` reads when it reads some of them and
+    /// not all, sorted. [`None`] when it reads every column or none.
+    pub(crate) fn shown(&self, kind: CallerKind, table: TableId) -> Option<&[ColumnId]> {
+        let grants = self.tables.get(&table)?;
+        match &grants.kinds[kind.index()].select {
+            Columns::Some(ids) if !ids.is_empty() && ids.len() < usize::from(grants.columns) => {
+                Some(ids)
+            }
+            Columns::Table | Columns::Some(_) => None,
+        }
+    }
+
     /// Whether `kind` may make `write` on `table`.
     pub(crate) fn write(
         &self,

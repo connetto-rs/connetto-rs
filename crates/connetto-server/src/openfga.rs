@@ -26,6 +26,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::catalog_shapes::{ShownColumns, shown_columns};
 use crate::schema::ConnettoSchema;
 use connetto_core::auth::{KindRoles, Principal};
 use diesel::QueryableByName;
@@ -46,7 +47,6 @@ use rls2fga::translator::Translator;
 use rls2fga::types::{
     NoteSeverity, Record, RecordContextValue, RelationShapes, ReplayScope, TranslationNote,
 };
-use subql::ParserDB;
 use subql::backend::{Postgres, Value};
 use subql::visibility::openfga::{OpenFgaError, OpenFgaPolicy, Reconciled, WithdrawnFact};
 use subql::visibility::policy::{RequestValues, RowPolicy, Subject};
@@ -56,6 +56,7 @@ use subql::visibility::store::{
     StoreDiffError, UncoveredReason,
 };
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
+use subql::{ColumnId, ParserDB, TableId};
 
 use crate::counters::{AUTHORIZATION_CALLS, add};
 use crate::reach::GrantReach;
@@ -145,6 +146,10 @@ pub struct SubjectNaming {
     /// The PostgreSQL role each kind of caller acts as, which every check
     /// states as the caller's acting role.
     kind_roles: KindRoles,
+    /// The columns each kind's client copy shows of a table it shows only in
+    /// part, which a watcher of that kind reads of the table, kept from the
+    /// deployment's documents across every translation (R108 decision P10).
+    shown: Arc<ShownColumns>,
 }
 
 impl SubjectNaming {
@@ -167,6 +172,7 @@ impl SubjectNaming {
         shapes: &Shapes<ParserDB>,
         relations: &[RelationShapes],
         kind_roles: &KindRoles,
+        shown: Arc<ShownColumns>,
     ) -> Self {
         let subjects_parameter = shapes
             .required_parameters()
@@ -198,6 +204,7 @@ impl SubjectNaming {
             bot_list_parameter,
             gated_keys,
             kind_roles: kind_roles.clone(),
+            shown,
         }
     }
 
@@ -335,6 +342,16 @@ where
     /// person, so it rides every check instead of being stored as a fact.
     fn acting_role(&self) -> Option<&str> {
         Some(self.naming.kind_roles.role(self.principal.kind()))
+    }
+
+    /// A row subscription reads exactly the columns its kind's client copy
+    /// shows, since the server widens it to them, so the check asks the
+    /// column grants of those alone.
+    fn columns_read(&self, table: TableId) -> Option<&[ColumnId]> {
+        self.naming
+            .shown
+            .get(&(self.principal.kind(), table))
+            .map(|columns| &**columns)
     }
 
     fn request_value(&self, parameter: &str, out: &mut RequestValues) -> bool {
@@ -668,7 +685,8 @@ pub struct Translated {
     policy_tables: Vec<String>,
     reach: Arc<GrantReach>,
     outputs: Arc<rls2fga::translator::Outputs>,
-    resolve_subjects: fn(&Shapes<ParserDB>, &[RelationShapes], &KindRoles) -> SubjectNaming,
+    resolve_subjects:
+        fn(&Shapes<ParserDB>, &[RelationShapes], &KindRoles, Arc<ShownColumns>) -> SubjectNaming,
     kind_roles: KindRoles,
     /// The tables each policy reads, which a weakened replica identity
     /// refuses together with the table it weakened on (R107 decision 10).
@@ -764,6 +782,7 @@ impl Translated {
         // Walked here rather than where it is first read, so a model this
         // cannot follow refuses the boot beside every other startup refusal.
         let reach = GrantReach::of(&model, &naming, answers)?;
+        let shown = Arc::new(shown_columns(&catalog, documents.kind_roles()));
         // Built once and kept, so the guard below judges the very index the
         // change path will use rather than a copy of it.
         let shapes = Arc::new(
@@ -787,6 +806,7 @@ impl Translated {
             &shapes,
             &relations,
             documents.kind_roles(),
+            shown,
         ));
 
         Ok(Self {

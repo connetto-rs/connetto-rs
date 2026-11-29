@@ -74,6 +74,20 @@ impl Running {
             helper,
             fixture.admin_url(),
             fixture.fga_url().await,
+            FIXTURE_ROLES,
+        )
+        .await
+    }
+
+    /// A server whose kinds' client copies are translated from `roles`.
+    pub(super) async fn start_with_roles(fixture: &Fixture, roles: &str) -> Self {
+        Self::start_over(
+            fixture,
+            NEVER,
+            false,
+            fixture.admin_url(),
+            fixture.fga_url().await,
+            roles,
         )
         .await
     }
@@ -84,6 +98,7 @@ impl Running {
         helper: bool,
         owner_url: &str,
         authorization_url: &str,
+        roles: &str,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address").to_string();
@@ -101,7 +116,7 @@ impl Running {
             ServerSchema::new(
                 format!("{PG_DDL}\n{KEEP_DDL}"),
                 policies,
-                FIXTURE_ROLES,
+                roles.to_owned(),
                 FIXTURE_READER,
             ),
             TokenKeys::from_pem(
@@ -154,6 +169,11 @@ impl Running {
     /// A connection holding no login, so it acts as the anonymous kind.
     pub(super) async fn connect_anonymous(&self, identity: &str) -> Client {
         self.connect_as(identity, None, None).await
+    }
+
+    /// A signed-in connection carrying the run's token that resumes from `cursor`.
+    pub(super) async fn connect_signed_in_from(&self, identity: &str, cursor: Cursor) -> Client {
+        self.connect(identity, Some(cursor)).await
     }
 
     /// A signed-in connection carrying the run's token.
@@ -315,12 +335,27 @@ fn inserted_ids(bytes: &[u8]) -> BTreeSet<i64> {
 }
 
 pub(super) async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeSet<i64>, Cursor) {
+    let (patches, cursor) = snapshot_patches(client, subscription).await;
+    (
+        patches
+            .iter()
+            .flat_map(|patch| inserted_ids(patch))
+            .collect(),
+        cursor,
+    )
+}
+
+/// Every compressed patch of the snapshot `client` receives for `subscription`, and its cursor.
+pub(super) async fn snapshot_patches(
+    client: &mut Client,
+    subscription: &str,
+) -> (Vec<Vec<u8>>, Cursor) {
     tokio::time::timeout(BOUND, async {
         let ControlMessage::SnapshotBegin(begin) = next_control(client).await else {
             panic!("expected snapshot begin");
         };
         assert_eq!(begin.sub_id, subscription);
-        let mut identities = BTreeSet::new();
+        let mut patches = Vec::new();
         loop {
             match client
                 .recv()
@@ -330,7 +365,7 @@ pub(super) async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeS
             {
                 IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) => {
                     assert_eq!(patch.sub_id, subscription);
-                    identities.extend(inserted_ids(&patch.patchset_zstd));
+                    patches.push(patch.patchset_zstd);
                     client
                         .send_control(ControlMessage::AckCredits(AckCredits { credits: 1 }))
                         .await
@@ -338,7 +373,7 @@ pub(super) async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeS
                 }
                 IncomingFrame::Control(ControlMessage::SnapshotEnd(end)) => {
                     assert_eq!(end.sub_id, subscription);
-                    return (identities, end.cursor);
+                    return (patches, end.cursor);
                 }
                 other => panic!("unexpected snapshot frame {other:?}"),
             }
@@ -597,6 +632,13 @@ async fn unsupported_live_policy_refuses_only_its_table() {
 /// The ids the next live patch of `subscription` inserts, passing over
 /// revocation updates.
 pub(super) async fn next_live_patch(client: &mut Client, subscription: &str) -> BTreeSet<i64> {
+    let (sub_id, patch) = next_live_bytes(client).await;
+    assert_eq!(sub_id, subscription);
+    inserted_ids(&patch)
+}
+
+/// The subscription and the compressed patch of the next live patch `client` receives.
+pub(super) async fn next_live_bytes(client: &mut Client) -> (String, Vec<u8>) {
     tokio::time::timeout(BOUND, async {
         loop {
             match client
@@ -606,8 +648,7 @@ pub(super) async fn next_live_patch(client: &mut Client, subscription: &str) -> 
                 .expect("open transport")
             {
                 IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
-                    assert_eq!(patch.sub_id, subscription);
-                    return inserted_ids(&patch.patchset_zstd);
+                    return (patch.sub_id, patch.patchset_zstd);
                 }
                 IncomingFrame::Control(ControlMessage::RevocationUpdate(_)) => {}
                 other => panic!("unexpected live frame {other:?}"),
@@ -756,6 +797,7 @@ async fn authorization_outage_holds_a_rules_follow_and_resumes_before_later_rows
         false,
         fixture.admin_url(),
         &authorization_url,
+        FIXTURE_ROLES,
     )
     .await;
     let (mut client, _) = initial(&fixture, &server, "authorization-outage").await;
@@ -790,7 +832,15 @@ async fn database_outage_during_fact_reconciliation_holds_and_resumes_the_follow
     setup(&fixture, false).await;
     let (mut authorization, authorization_url) = relay_to(fixture.fga_url().await).await;
     let (mut database, owner_url) = relay_to(fixture.admin_url()).await;
-    let server = Running::start_over(&fixture, NEVER, false, &owner_url, &authorization_url).await;
+    let server = Running::start_over(
+        &fixture,
+        NEVER,
+        false,
+        &owner_url,
+        &authorization_url,
+        FIXTURE_ROLES,
+    )
+    .await;
     let (mut client, _) = initial(&fixture, &server, "database-outage").await;
     tokio::time::timeout(BOUND, authorization.stop())
         .await
@@ -835,6 +885,7 @@ async fn shutdown_abandons_a_held_follow_without_restoring_authorization() {
         false,
         fixture.admin_url(),
         &authorization_url,
+        FIXTURE_ROLES,
     )
     .await;
     let (mut client, _) = initial(&fixture, &server, "shutdown-follow").await;
