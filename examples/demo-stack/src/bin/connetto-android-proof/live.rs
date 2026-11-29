@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
@@ -19,7 +21,7 @@ use connetto_test_harness::step;
 use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::RunQueryDsl as _;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader, Lines, ReadBuf};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::{Instant, timeout_at};
 
@@ -27,10 +29,32 @@ const TRACE_BOUND: Duration = Duration::from_secs(30);
 const ROWS: &str = "Array.from(document.querySelectorAll('table')).find(table => table.querySelector('thead')?.textContent === 'idquantity')?.querySelectorAll('tbody tr') || []";
 const IDENTIFIERS: &str = "Array.from(rows, row => row.querySelector('code').title)";
 
+/// Records bytes before line decoding, including incomplete and invalid lines.
+struct RecordedOutput<Reader> {
+    reader: Reader,
+    evidence: std::fs::File,
+}
+
+impl<Reader: AsyncRead + Unpin> AsyncRead for RecordedOutput<Reader> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let previous = buffer.filled().len();
+        match Pin::new(&mut self.reader).poll_read(context, buffer) {
+            Poll::Ready(Ok(())) => {
+                Poll::Ready(self.evidence.write_all(&buffer.filled()[previous..]))
+            }
+            result => result,
+        }
+    }
+}
+
 /// A bounded logcat stream with its complete native channel evidence.
 pub(super) struct LiveTrace {
     _process: Child,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: Lines<BufReader<RecordedOutput<ChildStdout>>>,
     evidence: std::fs::File,
     model: TraceModel,
     marker: u64,
@@ -39,6 +63,8 @@ pub(super) struct LiveTrace {
 impl LiveTrace {
     /// Attach to the logcat buffer cleared before the app launched.
     pub(super) fn start(device: &Device, evidence: &Path) -> Result<Self> {
+        let raw = std::fs::File::create(evidence.join("live-logcat.raw.log"))?;
+        let errors = std::fs::File::create(evidence.join("live-logcat.stderr.log"))?;
         let mut process = Command::new("adb")
             .args([
                 "-s",
@@ -51,13 +77,17 @@ impl LiveTrace {
                 "*:S",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(errors))
             .kill_on_drop(true)
             .spawn()?;
         let output = process.stdout.take().context("logcat stdout")?;
         Ok(Self {
             _process: process,
-            lines: BufReader::new(output).lines(),
+            lines: BufReader::new(RecordedOutput {
+                reader: output,
+                evidence: raw,
+            })
+            .lines(),
             evidence: std::fs::File::create(evidence.join("live-channel.jsonl"))?,
             model: TraceModel::default(),
             marker: 0,
@@ -80,11 +110,28 @@ impl LiveTrace {
     pub(super) async fn mark(&mut self, device: &Device) -> Result<usize> {
         self.marker += 1;
         let marker = format!("connetto-live-proof-{}", self.marker);
-        let deadline = Instant::now() + TRACE_BOUND;
-        device
+        let started = Instant::now();
+        let deadline = started + TRACE_BOUND;
+        eprintln!("live trace marker {marker} requested");
+        let command = device
             .adb(&["shell", "log", "-t", "CONNETTO_PROOF", &marker])
-            .await?;
-        while self.next(deadline).await? != marker {}
+            .await;
+        eprintln!(
+            "live trace marker {marker} command_elapsed={:?} success={}",
+            started.elapsed(),
+            command.is_ok()
+        );
+        command.with_context(|| format!("emitting {marker}"))?;
+        while self
+            .next(deadline)
+            .await
+            .with_context(|| format!("waiting for {marker} after {:?}", started.elapsed()))?
+            != marker
+        {}
+        eprintln!(
+            "live trace marker {marker} consumed_elapsed={:?}",
+            started.elapsed()
+        );
         Ok(self.model.events.len())
     }
 
@@ -493,4 +540,54 @@ async fn insert_proof_order(pg_url: &str) -> Result<()> {
         .execute(&mut connection)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn records_unterminated_output_before_a_line_is_available() -> Result<()> {
+        let evidence = tempfile::NamedTempFile::new()?;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let output = RecordedOutput {
+            reader,
+            evidence: evidence.reopen()?,
+        };
+        let mut lines = BufReader::with_capacity(4, output).lines();
+        writer.write_all(b"marker\r\n\nunfinished").await?;
+        assert_eq!(lines.next_line().await?.as_deref(), Some("marker"));
+        assert_eq!(lines.next_line().await?.as_deref(), Some(""));
+        poll_fn(|context| {
+            assert!(Pin::new(&mut lines).poll_next_line(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(std::fs::read(evidence.path())?, b"marker\r\n\nunfinished");
+        writer.write_all(b"\n").await?;
+        assert_eq!(lines.next_line().await?.as_deref(), Some("unfinished"));
+        assert_eq!(std::fs::read(evidence.path())?, b"marker\r\n\nunfinished\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn records_output_that_line_decoding_rejects() -> Result<()> {
+        let evidence = tempfile::NamedTempFile::new()?;
+        let output = RecordedOutput {
+            reader: std::io::Cursor::new(b"\xff\n"),
+            evidence: evidence.reopen()?,
+        };
+        let error = BufReader::new(output)
+            .lines()
+            .next_line()
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(evidence.path())?, b"\xff\n");
+        Ok(())
+    }
 }
