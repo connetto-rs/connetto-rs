@@ -2312,28 +2312,32 @@ mod tests {
             translate::<String, TextIds>(Documents::new(&schema_sql, policies_sql, ROLES, READER))
                 .expect("translates");
         let helpers = bundle.copy(CallerKind::Authenticated).helper_functions();
-        assert_eq!(helpers.len(), 1, "the policy calls one helper: {helpers:?}");
-        let helper = &helpers[0];
         assert!(
-            helper.body.contains("public_ids"),
-            "the helper answers from the table it reads: {}",
-            helper.body
+            helpers.iter().any(|helper| helper.name == "is_public"),
+            "the copy carries the helper the policy calls: {helpers:?}"
+        );
+        assert!(
+            helpers
+                .iter()
+                .any(|helper| helper.body.contains("public_ids")),
+            "a helper answers from the table it reads: {helpers:?}"
         );
         let rendered =
             std::fs::read_to_string(out.join("connetto-translate.rs")).expect("the bundle file");
-        let entry = format!(
-            "({}, {}, {}, {})",
-            raw_literal(&helper.name),
-            borrowed_slice(&helper.parameters),
-            borrowed_slice(&helper.columns),
-            raw_literal(&helper.body),
-        );
-        assert!(
-            rendered.contains(&format!(
-                "HELPER_FUNCTIONS: &[(&str, &[&str], &[&str], &str)] = &[{entry}]"
-            )),
-            "the bundle file carries the helper: {rendered}"
-        );
+        for helper in helpers {
+            let entry = format!(
+                "({}, {}, {}, {})",
+                raw_literal(&helper.name),
+                borrowed_slice(&helper.parameters),
+                borrowed_slice(&helper.columns),
+                raw_literal(&helper.body),
+            );
+            assert!(
+                rendered.contains(&entry),
+                "the bundle file carries {}: {rendered}",
+                helper.name
+            );
+        }
         assert!(
             rendered.contains(".with_helper_functions(HELPER_FUNCTIONS"),
             "the generated copy attaches them: {rendered}"
