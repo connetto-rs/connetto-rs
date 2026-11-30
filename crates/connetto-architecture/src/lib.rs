@@ -33,4 +33,5 @@ chapter!(file_handling, "18-file-handling.md");
 chapter!(device_to_device, "19-device-to-device.md");
 chapter!(deployment, "20-deployment.md");
 chapter!(clocks, "21-clocks.md");
+chapter!(end_to_end_encryption, "22-end-to-end-encryption.md");
 chapter!(subql, "subql.md");

@@ -73,6 +73,7 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 | [R111](#r111-a-durable-replica-where-opfs-is-refused) | blocked | the JSPI IndexedDB VFS upstream in `sqlite-wasm-rs` | A durable browser replica on IndexedDB through JSPI where OPFS is refused, memory kept only where JSPI is missing |  |  |
 | [R112](#r112-an-apple-peer-to-peer-link) | not started |  | A link between Apple devices over Apple's peer-to-peer Wi-Fi, for an all-Apple group with no hotspot host and no shared network, after its gate run and open points |  |  |
 | [R113](#r113-tests-that-wait-on-events) | blocked | Refreshed dependency graph | CI-backed sequential test and event-hook fixes, ranked by downstream impact and observed flakiness, with targeted repetition only | | |
+| [R119](#r119-end-to-end-encryption-a-design) | not started |  | A design, end-to-end encrypted user data that only the user and the principals they share it with can read, with [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as its normative record and the build phases derived from it |  |  |
 | [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 2 to 5, the browser on `sqlite-wasm-rs` 0.6 and then on SQLCipher, one open contract, the capability and hardening proof, and SQLCipher 4.20.0 |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402) |
 | R117 | done |  | Aggregate values, group keys and computed rows carried and rested in the replica's storage encoding, one `STRICT` table per statistic, decoded through diesel's `FromSql` into any type a generated model loads, and grouped watches over local tables answered by re-execution | The Docker-gated [typed_statistics.rs](../crates/connetto-client/tests/it/typed_statistics.rs), a uuid group key, a `BYTEA` key whose two values differ only in invalid UTF-8 and a `max` over a `TimestampUTC` column decoding into the application's types on a fresh subscribe, after a reconnect and after an offline restart, each resting byte-identical to the replica's rows of its column | [#597](https://github.com/connetto-rs/connetto-rs/pull/597), [#604](https://github.com/connetto-rs/connetto-rs/pull/604), [#606](https://github.com/connetto-rs/connetto-rs/pull/606) |
 | R0 | done | | The always-on change-path counters in `counters.rs` and the `fanout_load` harness that priced the dispatch loop, with the ceiling measured as one sequential visibility round trip per subscriber per event and the lock wait at zero | [fanout_counters.rs](../crates/connetto-test-harness/tests/it/fanout_counters.rs), [fanout_load.rs](../crates/connetto-test-harness/tests/it/fanout_load.rs) | |
@@ -1397,6 +1398,82 @@ Use CI history as the source of flakiness evidence. After an edit, hammer only t
 ### Done when
 
 No wait in the workspace synchronises on a timer except sites carrying an `expect` and a reason, the clippy guard refuses a new one, and each converted test passes its targeted repetition run.
+
+---
+
+## R119: end-to-end encryption, a design
+
+**Status.** NOT STARTED. Minted 2026-11-29 with the maintainer as a design, the way R24, R25 and R30 were. Its deliverable is [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as the normative record, every open point below settled there, and the build phases derived from it.
+
+**Blocked on** nothing.
+
+**Changes state.** None, since a design writes no code. Each derived phase names its own, and one touching connetto-schema's core or R74's enrolment tables carries R118 or R74 as a dependency while either is unfinished.
+
+### Purpose
+
+Protected user data must be readable only by the user and by whoever the user shares it with. Today every row and every file chunk is plaintext to the server process, the database, its backups, its standbys and its operators, and the replica is encrypted only at rest on the device ([chapter 14](../docs/architecture/14-at-rest-encryption.md)). This phase designs encryption on the user's devices, so the server stores and relays ciphertext and never holds a key that opens it, and a compromised server learns no sealed plaintext.
+
+### Decisions, taken with the maintainer on 2026-11-29
+
+Chapter 22 carries each as a **Decided** statement.
+
+1. **The adversary is the server.** A sealed value is readable only by the user and the principals the user shared its key with. The server, its database, its backups and its operators hold only ciphertext, wrapped keys and public keys.
+2. **The key tables live in connetto-schema's core.** Every deployment on the standard schema has them, and rls2fga and pg2sqlite translate their policies like those of any other core table.
+3. **No cryptography runs on the server.** No `pgcrypto` or `pgsodium` call encrypts or decrypts sealed data, and no key that opens sealed data reaches the server, its logs or its SQL.
+4. **Declared columns of a sealed resource are sealed.** The schema declares which columns can be sealed. A resource is marked sealed when it is created and stays sealed, its declared columns are ciphertext, and it is never granted to `everyone` or `signed_in`, so public material stays plaintext and moderatable on the server.
+5. **Every defence against a compromised server is in scope.** Signed grants and memberships, signed wraps and writes, key transparency for public keys, and rollback and fork detection.
+6. **Files are in scope.** A sealed resource's files are sealed with it.
+7. **Bots reach sealed data by an explicit share.** An installation has its own key pair and opens a sealed resource only once it is shared with that installation, like any user. A delegated agent (R99 decision 9) never receives a user's keys.
+8. **The browser seals.** The web client seals and opens like a native one and publishes a WAICT integrity manifest, so a browser enforcing WAICT refuses modified code. Chapter 22 states that a browser without it trusts whatever code the server serves.
+9. **Recovery is an offline recovery code plus a synced passkey.** A user who loses every device, the code and the passkey loses the sealed data, and no key escrow exists on the server.
+10. **A user fetches the public keys of the principals the user can already name in a grant**, so key lookup reveals nothing granting does not.
+11. **Abuse is answered by franked reports and a share cap.** A recipient reports sealed content with a franking proof that the reported principal sent it, operators act on reports through R36's bans, and a cap the deployment sets bounds how many principals and links a sealed resource reaches. No device scans content before sealing it.
+
+### The design this phase starts from
+
+The shape presented to the maintainer on 2026-11-29, following Jazz groups, Keyhive, Proton Drive and Matrix cross-signing, which chapter 22 records as proposed until this phase settles it.
+
+- Every grantee that can hold keys, a user, an installation, a team, an organization or a link, has a key pair per epoch. `everyone` and `signed_in` hold none.
+- Every device of a user or an installation has an encryption key and a signing key, certified by a device the principal already trusts.
+- Every resource has a symmetric key per epoch.
+- Each wrap table mirrors a table the core already has. A principal's private key is sealed to its devices, a team or organization key to its members after `memberships`, `team_members` and `team_parents`, a resource key to a grantee after `grants`, and a child resource key under its parent's after `resource_parents` and the project of an ownable.
+- A sealed column carries its key epoch, its ciphertext under XChaCha20-Poly1305 with the table, row, column and epoch as associated data, its author device and a signature.
+- A removal of access marks the affected keys due for rotation through a trigger, and the marker reaches clients through subql. The next client allowed to share mints the next epoch, wraps it to the remaining holders and re-wraps the descendants. A removed party keeps what it already decrypted.
+
+### Open points
+
+Settled with the maintainer one at a time, each recorded in chapter 22 with its rejected alternatives.
+
+1. **Where the client seals.** The sync layer seals on upload and opens on arrival, so the replica keeps plaintext under the replica key and local queries, pg2sqlite's local policy checks and search keep working, or the replica keeps ciphertext and the application opens values.
+2. **How authorization is signed.** Signing devices and signatures on the `grants`, `memberships` and `team_members` rows themselves, or a separate signed log, and how the rows R118 decision 8 has triggers derive are signed.
+3. **Readers and writers.** Both roles hold the same key, so only signatures checked against the signed grant history keep a reader from writing a sealed value other clients accept.
+4. **Device keys.** A P-256 key in the same chip as R74's signing key, used through HPKE's DHKEM(P-256), or an X25519 key in the stores of R51 to R53 and R71, and whether shares wrap to a principal key each device unwraps or to every device.
+5. **Key transparency and fork detection.** Which log, who audits it, and how rollback and fork detection hold under R77's offline exchange between peers.
+6. **Share links.** R118 decision 3 makes a minted link key the `share_links` id. A sealed resource also needs a decryption secret in the link's URL fragment, which the server never receives, and the link grantee's key pair derived from it.
+7. **The share cap.** What it counts, direct grantees, links, or the principals reached through teams and organizations, and its default.
+8. **Franking.** Which writes carry a franking commitment and how a report reaches the operators and R36.
+9. **Archives and restores.** What R26's `connetto-local-data` archive carries for sealed data and keys, and what a restore under chapter 20 does to key epochs and wraps.
+10. **Files.** Per-file keys and ciphertext chunks stop the file server from assembling plaintext, serving `Range` through the manifest and tagging responses with the plaintext hash ([chapter 18](../docs/architecture/18-file-handling.md)), and shrink deduplication to chunks sharing a key. R79's peer media carries the same chunks.
+11. **Server features over sealed columns.** Policies, `CHECK` constraints, triggers, subql filters and the server aggregates of R82 to R85 cannot read a sealed value. Which of them the build refuses over a sealed column, and the SQLippy rules that report them, among them a public-key table writable by another principal, a wrap insertable without the share right, and any server-side encrypt or decrypt call.
+12. **Large groups.** One wrap per member costs a row per member on every rotation. Per-member wraps, MLS (RFC 9420) or Keyhive's BeeKEM.
+13. **Recovery details.** The recovery code's form, passkey sync on each platform, and how a recovered user re-enrols devices.
+14. **WAICT.** Which browsers enforce it when the design lands, and how a deployment publishes its manifest.
+
+### Slices
+
+The research comes first, each open point checked against the specification or source of the systems that settled it, Jazz, Keyhive, Proton Drive, Matrix, Messenger's Labyrinth and franking, MLS and WAICT, never against an assumption about them (Step zero). Then one pull request each, in this order.
+
+1. **One per settled open point.** Each open point, once settled with the maintainer, lands in chapter 22 as a **Decided** statement with its rejected alternatives, and leaves this section in the same pull request.
+2. **The event table.** Chapter 22 gains, before any build phase is minted, the full table of every event that grants or removes access against every key it touches and the job each event triggers.
+3. **The build phases.** The plan gains the build phases with their blockers, `Changes state` lines and their own slices, provisionally the core tables, the client key crate, sealing in the sync layer, rotation, signed authorization with key transparency, sealed files, the SQLippy rules and every demo, the Tauri and Leptos demos first.
+
+### Proof
+
+Chapter 22 carries a decision for every open point and the event table, and every cryptographic choice cites the specification or crate source it was checked against.
+
+### Done when
+
+No open point remains in this section, chapter 22 is the normative record, and the build phases stand in the Status table.
 
 ---
 
