@@ -632,9 +632,15 @@ async fn unsupported_live_policy_refuses_only_its_table() {
 /// The ids the next live patch of `subscription` inserts, passing over
 /// revocation updates.
 pub(super) async fn next_live_patch(client: &mut Client, subscription: &str) -> BTreeSet<i64> {
+    inserted_ids(&next_live_payload(client, subscription).await)
+}
+
+/// The compressed patchset of the next live patch of `subscription`, passing
+/// over revocation updates.
+pub(super) async fn next_live_payload(client: &mut Client, subscription: &str) -> Vec<u8> {
     let (sub_id, patch) = next_live_bytes(client).await;
     assert_eq!(sub_id, subscription);
-    inserted_ids(&patch)
+    patch
 }
 
 /// The subscription and the compressed patch of the next live patch `client` receives.

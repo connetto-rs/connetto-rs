@@ -21,10 +21,11 @@ use connetto_test_harness::{FIXTURE_ROLES, Fixture, RowValue, insert_changeset};
 use diesel_async::RunQueryDsl as _;
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 
+use super::failure_arms::patch_ops;
 use super::lifecycle::{admin_pool, next_control};
 use super::live_rules::{
-    Client, NEVER, Running, next_live_bytes, next_live_patch, replacement, setup, snapshot,
-    snapshot_patches, subscribe,
+    Client, NEVER, Running, next_live_bytes, next_live_patch, next_live_payload, replacement,
+    setup, snapshot, snapshot_patches, subscribe,
 };
 
 /// Leave `anon` reading `orders` and nothing on `keep`, while `authenticated`
@@ -155,6 +156,48 @@ async fn a_kind_is_refused_a_subscription_to_a_table_it_cannot_read() {
         "another kind holding the grant reads the same table",
     );
     drop((anonymous, signed_in));
+    server.stop().await;
+}
+
+/// A caller with no login follows every live change to a row a policy shows
+/// everybody, as its snapshot does.
+#[tokio::test]
+async fn a_caller_with_no_login_follows_a_policy_showing_everybody() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    let server = Running::start(&fixture, NEVER, false).await;
+
+    let mut anonymous = server.connect_anonymous("public-reader").await;
+    subscribe(&mut anonymous, "orders", "orders").await;
+    assert_eq!(
+        snapshot(&mut anonymous, "orders").await.0,
+        BTreeSet::from([1, 2]),
+    );
+    for (statement, expected) in [
+        (
+            "INSERT INTO orders VALUES (3, 4.5, 3, 'new')",
+            "insert orders 3",
+        ),
+        (
+            "UPDATE orders SET status = 'changed' WHERE id = 3",
+            "update orders 3",
+        ),
+        (
+            "UPDATE orders SET quantity = 0 WHERE id = 3",
+            "delete orders 3",
+        ),
+        ("DELETE FROM orders WHERE id = 2", "delete orders 2"),
+    ] {
+        fixture.exec(statement).await;
+        assert_eq!(
+            patch_ops(&next_live_payload(&mut anonymous, "orders").await),
+            vec![expected.to_owned()],
+            "{statement}",
+        );
+    }
+    drop(anonymous);
     server.stop().await;
 }
 

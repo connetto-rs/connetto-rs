@@ -883,7 +883,7 @@ fn replica_membership_ids(replica: &mut SqliteConnection) -> Vec<i32> {
 
 /// The operations one live patch carries, in order: an indirect delete is
 /// the membership move-out's signature, a plain delete the row verdict's.
-fn patch_ops(payload_zstd: &[u8]) -> Vec<String> {
+pub(super) fn patch_ops(payload_zstd: &[u8]) -> Vec<String> {
     let bytes = zstd::decode_all(payload_zstd).expect("decompress the live patch");
     let ParsedDiffSet::Patchset(set) = ParsedDiffSet::parse(&bytes).expect("parse the patchset")
     else {

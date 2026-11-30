@@ -70,6 +70,7 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
+use rls2fga::types::identity::encode_part;
 use sha2::{Digest, Sha256};
 use sqlite_diff_rs::{
     DiffOps, Indirect, ParsedDiffSet, PatchDelete, PatchSet, PatchsetOp, TableSchema,
@@ -2067,7 +2068,7 @@ where
         GrantHolder::Everybody => true,
         GrantHolder::Person(person) => principal
             .identity()
-            .is_some_and(|identity| identity.user_id.to_string() == *person),
+            .is_some_and(|identity| encode_part(&identity.user_id.to_string()) == *person),
         GrantHolder::Subject(subject) => principal
             .capabilities()
             .iter()
@@ -12821,6 +12822,21 @@ mod tests {
             !concerns(&caller(None, &["key:a"]), &holder),
             "a key is not a person, so an identity move leaves it alone"
         );
+    }
+
+    /// A move naming a person reaches that person when the model escapes its
+    /// id, as rls2fga does for an id outside its plain characters.
+    #[test]
+    fn a_person_move_reaches_an_id_the_model_escapes() {
+        for user in ["a+b@example.com", "*"] {
+            let holder =
+                GrantHolder::Person(rls2fga::types::identity::encode_part(user).into_owned());
+            assert!(concerns(&caller(Some(user), &[]), &holder), "{user}");
+            assert!(
+                !concerns(&caller(Some("alice"), &[]), &holder),
+                "{user}'s grant says nothing about alice's"
+            );
+        }
     }
 
     /// A wildcard carrying nothing still reaches every subscriber, which is
