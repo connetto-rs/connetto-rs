@@ -51,7 +51,7 @@ enum Columns {
 
 impl Columns {
     fn of<Live: DatabaseLike, Served: DatabaseLike>(
-        held: &ColumnPrivilege<'_, Live::Column>,
+        held: &ColumnPrivilege<&Live::Column>,
         served: &Served,
         table: TableId,
     ) -> Self {

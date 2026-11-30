@@ -208,6 +208,10 @@ pub struct MatchedPatch {
     /// exists and merely left this consumer's window. The session layer does
     /// not put one through the read filter, per R44.
     pub departure: bool,
+    /// Whether the consumer kept the row in its window through an update
+    /// that changed only columns its client copy hides, so the payload tells
+    /// it nothing when it could also see the row before (R108 decision P4).
+    pub unseen: bool,
 }
 
 /// A runtime version column: a column resolved by name at run time.
@@ -511,6 +515,8 @@ pub struct Dispatched {
 struct PatchTarget {
     consumer_id: u64,
     departure: bool,
+    /// The update kept the row in the consumer's window.
+    kept: bool,
 }
 
 /// An event's wire encodings, the fold built before the engine applies it so a
@@ -520,9 +526,19 @@ struct Encoded {
     payload: Vec<u8>,
     /// The compressed departure notice, for an update only, since only an update moves a row out of a window.
     departure: Option<Vec<u8>>,
-    /// The compressed patchset for each distinct set of columns a partial
-    /// reader's client copy shows of the event's table (R108 decision P2).
-    narrowed: Vec<(Arc<[ColumnId]>, Vec<u8>)>,
+    /// The patchset for each distinct set of columns a partial reader's
+    /// client copy shows of the event's table (R108 decision P2).
+    narrowed: Vec<NarrowedPayload>,
+}
+
+/// One event's patchset as a client copy showing only `columns` receives it.
+struct NarrowedPayload {
+    /// Sorted.
+    columns: Arc<[ColumnId]>,
+    /// Compressed.
+    bytes: Vec<u8>,
+    /// The event is an update changing only columns outside `columns`.
+    unseen: bool,
 }
 
 /// What one drain of the queued reads delivered, and the failure that
@@ -1890,11 +1906,24 @@ where
         consumers.extend_from_slice(engine.deleted());
         consumers.sort_unstable();
         consumers.dedup();
+        // A consumer the update keeps in its window, reported updated and not
+        // inserted, already holds the row (R108 decision P4).
+        let kept: HashSet<u64> = if matches!(event.kind(), EventKind::Update) {
+            engine
+                .updated()
+                .iter()
+                .filter(|consumer| !engine.inserted().contains(consumer))
+                .copied()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let matched: Vec<PatchTarget> = consumers
             .into_iter()
             .map(|consumer_id| PatchTarget {
                 consumer_id,
                 departure: departing.contains(&consumer_id),
+                kept: kept.contains(&consumer_id),
             })
             .collect();
         // No fold, no patch. The session asks the row verdict and ends the
@@ -1973,16 +2002,26 @@ where
         } else {
             None
         };
-        let mut narrowed: Vec<(Arc<[ColumnId]>, Vec<u8>)> = Vec::new();
+        let mut narrowed: Vec<NarrowedPayload> = Vec::new();
         // A delete carries only the key, which every copy shows.
         if !self.partial_readers.is_empty() && !matches!(event.kind(), EventKind::Delete) {
             let table = event.table_id(&self.catalog);
+            let changed = Self::fully_imaged_changes(event, &self.catalog, table);
             for kind in CallerKind::ALL {
                 if let Some(shown) = self.shapes.shown(kind, table)
-                    && !narrowed.iter().any(|(columns, _)| columns == shown)
+                    && !narrowed.iter().any(|payload| payload.columns == *shown)
                 {
                     let bytes = compress(&narrow(&folded, shown)?.build())?;
-                    narrowed.push((Arc::clone(shown), bytes));
+                    let unseen = changed.as_ref().is_some_and(|changed| {
+                        changed
+                            .iter()
+                            .all(|column| shown.binary_search(column).is_err())
+                    });
+                    narrowed.push(NarrowedPayload {
+                        columns: Arc::clone(shown),
+                        bytes,
+                        unseen,
+                    });
                 }
             }
         }
@@ -1991,6 +2030,35 @@ where
             departure,
             narrowed,
         })
+    }
+
+    /// The columns of `table` that `event` changes, when it is an update
+    /// carrying the whole previous image, so every column is known changed
+    /// or not. [`None`] for anything else, for an update changing nothing,
+    /// and for one naming a column the catalog does not know.
+    fn fully_imaged_changes(
+        event: &PgChangeEvent,
+        catalog: &DB,
+        table: TableId,
+    ) -> Option<Vec<ColumnId>> {
+        let pg_walstream::EventType::Update {
+            old_data: Some(old),
+            new_data,
+            replica_identity: pg_walstream::ReplicaIdentity::Full,
+            ..
+        } = &event.change().event_type
+        else {
+            return None;
+        };
+        // A column the new image leaves out is an unchanged TOAST value.
+        let changed = new_data
+            .iter()
+            .filter(|(name, value)| old.get(name) != Some(*value))
+            .map(|(name, _)| {
+                catalog_helpers::column_id_for_name::<Postgres, _>(catalog, table, name, true)
+            })
+            .collect::<Option<Vec<ColumnId>>>()?;
+        (!changed.is_empty()).then_some(changed)
     }
 
     /// The compressed patchset `event` folds to, every column outside
@@ -2037,17 +2105,15 @@ where
         matched
             .iter()
             .map(|target| {
+                let narrowed = self.shown_to(event, target.consumer_id).and_then(|shown| {
+                    encoded
+                        .narrowed
+                        .iter()
+                        .find(|payload| payload.columns == *shown)
+                });
                 let bytes = match (target.departure, encoded.departure.as_ref()) {
                     (true, Some(notice)) => notice,
-                    _ => self
-                        .shown_to(event, target.consumer_id)
-                        .and_then(|shown| {
-                            encoded
-                                .narrowed
-                                .iter()
-                                .find(|(columns, _)| columns == shown)
-                        })
-                        .map_or(&encoded.payload, |(_, bytes)| bytes),
+                    _ => narrowed.map_or(&encoded.payload, |payload| &payload.bytes),
                 };
                 crate::counters::add(&crate::counters::FANOUT_PAYLOAD_BYTES, payload_len);
                 MatchedPatch {
@@ -2055,6 +2121,9 @@ where
                     payload_zstd: bytes.clone(),
                     cursor: cursor.clone(),
                     departure: target.departure && encoded.departure.is_some(),
+                    unseen: target.kept
+                        && !target.departure
+                        && narrowed.is_some_and(|payload| payload.unseen),
                 }
             })
             .collect()

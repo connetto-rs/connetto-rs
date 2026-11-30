@@ -190,9 +190,9 @@ impl SubjectNaming {
         if let Some(parameter) = subjects_parameter.as_deref() {
             for entry in relations {
                 if let Some(gate) = entry
-                    .caller_gate
-                    .as_ref()
-                    .filter(|gate| gate.request_parameter == parameter)
+                    .caller_gates
+                    .iter()
+                    .find(|gate| gate.request_parameter == parameter)
                 {
                     gated_keys.insert(entry.relation.as_str().to_owned(), gate.context_key.clone());
                 }

@@ -477,8 +477,8 @@ async fn live_patches(client: &mut Client, subscriptions: &[&str]) -> BTreeMap<S
 
 /// A kind whose client copy shows only some columns of a table receives
 /// those columns and `NULL` for the rest, whether it asked for every column
-/// or for some of the ones it reads, and is refused a query naming a column
-/// its copy hides.
+/// or for some of the ones it reads, is refused a query naming a column its
+/// copy hides, and is told nothing of a change to hidden columns alone.
 #[tokio::test]
 async fn a_kind_reading_part_of_a_table_receives_its_columns_and_null_for_the_rest() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
@@ -528,6 +528,21 @@ async fn a_kind_reading_part_of_a_table_receives_its_columns_and_null_for_the_re
             rows(&[patch]),
             BTreeMap::from([(2, key_and_quantity(2, 4))]),
             "{subscription} receives the update",
+        );
+    }
+    // The next patch each subscription receives is the visible change, so the
+    // hidden one before it sent nothing.
+    fixture
+        .exec("UPDATE orders SET price = 7.0, status = 'hidden' WHERE id = 2")
+        .await;
+    fixture
+        .exec("UPDATE orders SET quantity = 5 WHERE id = 2")
+        .await;
+    for (subscription, patch) in live_patches(&mut signed_in, &both).await {
+        assert_eq!(
+            rows(&[patch]),
+            BTreeMap::from([(2, key_and_quantity(2, 5))]),
+            "{subscription} receives only the visible update",
         );
     }
     drop(signed_in);
