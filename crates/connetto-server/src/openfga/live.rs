@@ -192,6 +192,7 @@ impl Translated {
             &shapes,
             translation.relations(),
             &self.kind_roles,
+            Arc::clone(&self.subjects.shown),
         ));
         let translated = Self {
             shapes,

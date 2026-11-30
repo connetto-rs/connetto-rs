@@ -1,4 +1,7 @@
 #![doc = include_str!("../README.md")]
+// Proving the spawned ingest loop `Send` walks the session's whole fan-out
+// future, which nests deeper than the default 128.
+#![recursion_limit = "256"]
 
 use std::collections::VecDeque;
 use std::process::Command;

@@ -77,10 +77,10 @@ use sqlite_diff_rs::{
 };
 use subql::backend::{CdcEvent, Postgres, ScalarFamily, Value as PgValue};
 use subql::term::{TermCaller, TermDescription};
-use subql::visibility::transition::{Transition, TransitionError, Transitions, transitions};
+use subql::visibility::transition::{Entry, Transition, TransitionError, Transitions, transitions};
 use subql::visibility::{EventRow, RowWrite, Verdict, VisibilityPolicy};
 use subql::{
-    AdvanceCursorError, CdcSource, Checkpoint, DatabaseLike, DriftSignal, EventKind,
+    AdvanceCursorError, CdcSource, Checkpoint, ColumnId, DatabaseLike, DriftSignal, EventKind,
     Incompatibility, OpaqueCheckpoint, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
     PgXid, RefusalView, RefusedTables, Seen, SourceItem, SubscriptionId, TableId, TableLike,
 };
@@ -2625,6 +2625,51 @@ fn fail_wave<Id, Key>(members: &mut [Member<Id, Key>], err: &SessionError) -> Wa
     WaveFailed
 }
 
+/// One record's patch narrowed to the columns a client copy shows, or why
+/// folding it failed.
+type NarrowedPatch = Result<Vec<u8>, String>;
+
+/// The patch of one record for each member whose client copy shows only some
+/// columns of the record's table, by member index.
+type Narrowed = HashMap<usize, NarrowedPatch>;
+
+/// The patch of `event` for each member of `reached` that keeps the row and
+/// whose client copy shows only some columns of its table, folded once per
+/// distinct set of columns (R108 decisions P2 and P7). A delete carries only
+/// the key and a departing member receives the departure notice, so neither
+/// needs one.
+fn narrowed_for<C: ReadConnector, Id, Key>(
+    materializer: &Materializer<ParserDB, RuntimeWritableCatalog, C>,
+    event: &PgChangeEvent,
+    members: &[Member<Id, Key>],
+    reached: &[(usize, bool)],
+) -> Narrowed {
+    let mut narrowed = Narrowed::new();
+    if event.kind() == EventKind::Delete {
+        return narrowed;
+    }
+    let mut built: Vec<(Arc<[ColumnId]>, NarrowedPatch)> = Vec::new();
+    for &(at, departing) in reached {
+        if departing {
+            continue;
+        }
+        let Some(shown) = materializer.shown_to(event, members[at].enrollment.consumer_id) else {
+            continue;
+        };
+        let bytes = if let Some((_, bytes)) = built.iter().find(|(columns, _)| columns == shown) {
+            bytes.clone()
+        } else {
+            let bytes = materializer
+                .narrowed_patch(event, shown)
+                .map_err(|err| err.to_string());
+            built.push((Arc::clone(shown), bytes.clone()));
+            bytes
+        };
+        narrowed.insert(at, bytes);
+    }
+    narrowed
+}
+
 /// Fronts a shared [`Materializer`], routes CDC output to sessions, and runs the
 /// write path against a visibility policy, the Postgres write target, and a
 /// re-execution connector for aggregate subscriptions.
@@ -4303,6 +4348,48 @@ where
         Ok(())
     }
 
+    /// What each of `watchers` is sent of `event`, and when `kept_matters`,
+    /// whether each held the row before and still sees it. That second answer
+    /// costs a policy question about the previous version, so it is empty
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::transition_refusal`] makes of a policy that could not answer.
+    async fn judge(
+        &self,
+        event: &PgChangeEvent,
+        watchers: &[Arc<Principal<Id, Key>>],
+        kept_matters: bool,
+    ) -> Result<(Vec<Transition>, Vec<bool>), SessionError> {
+        if watchers.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let catalog = self.catalog.as_ref();
+        let refused = |err| self.transition_refusal(event, err);
+        if !kept_matters {
+            let mut verdicts = Transitions::new();
+            transitions(&self.auth, event, catalog, watchers, &mut verdicts)
+                .await
+                .map_err(refused)?;
+            return Ok((verdicts.get().to_vec(), Vec::new()));
+        }
+        let mut entries = Transitions::<Entry>::default();
+        transitions(&self.auth, event, catalog, watchers, &mut entries)
+            .await
+            .map_err(refused)?;
+        Ok(entries
+            .get()
+            .iter()
+            .map(|entry| match entry {
+                Entry::Nothing => (Transition::Nothing, false),
+                Entry::Enter => (Transition::Deliver, false),
+                Entry::Keep => (Transition::Deliver, true),
+                Entry::Withdraw => (Transition::Withdraw, false),
+            })
+            .unzip())
+    }
+
     /// Decide what one event does to every matched caller's copy of the row, and
     /// send it (R6, the two-check form).
     ///
@@ -4351,21 +4438,15 @@ where
             }
             return Ok(());
         }
-        let mut verdicts = Transitions::new();
+        // An update changing only columns a caller's copy hides is news only to
+        // a caller gaining the row (R108 decision P4).
+        let tells_kept = deliveries.iter().any(|(patch, _)| patch.unseen);
+        let (answers, kept) = match self.judge(event, &watchers, tells_kept).await {
+            Ok(judged) => judged,
+            Err(err) => return Err((err, deliveries)),
+        };
         if !watchers.is_empty() {
-            if let Err(err) = transitions(
-                &self.auth,
-                event,
-                self.catalog.as_ref(),
-                &watchers,
-                &mut verdicts,
-            )
-            .await
-            {
-                return Err((self.transition_refusal(event, err), deliveries));
-            }
-            self.ask_second_opinion(event, &watchers, verdicts.get())
-                .await;
+            self.ask_second_opinion(event, &watchers, &answers).await;
         }
 
         // What a caller who may no longer see the row receives. **A delete's own
@@ -4375,30 +4456,32 @@ where
         // Built once per event when it is needed at all, exactly as the departure
         // notice is, because the bytes carry a table and a key and nothing
         // caller-specific.
-        let withdrawal = if event.kind() == EventKind::Delete
-            || !verdicts.get().contains(&Transition::Withdraw)
-        {
-            None
-        } else {
-            let built = counters::timed_lock(&self.materializer)
-                .await
-                .withdrawal_patch(event);
-            match built {
-                Ok(Some(bytes)) => Some(bytes),
-                Ok(None) => {
-                    let err = MaterializerError::Emit(
-                        "a row has to be taken back from a caller and the event folded to no \
+        let withdrawal =
+            if event.kind() == EventKind::Delete || !answers.contains(&Transition::Withdraw) {
+                None
+            } else {
+                let built = counters::timed_lock(&self.materializer)
+                    .await
+                    .withdrawal_patch(event);
+                match built {
+                    Ok(Some(bytes)) => Some(bytes),
+                    Ok(None) => {
+                        let err = MaterializerError::Emit(
+                            "a row has to be taken back from a caller and the event folded to no \
                          operation to take it back with"
-                            .to_owned(),
-                    );
-                    return Err((err.into(), deliveries));
+                                .to_owned(),
+                        );
+                        return Err((err.into(), deliveries));
+                    }
+                    Err(err) => return Err((err.into(), deliveries)),
                 }
-                Err(err) => return Err((err.into(), deliveries)),
-            }
-        };
+            };
 
-        let mut pending = deliveries.into_iter().zip(verdicts.get().iter().copied());
-        while let Some(((patch, route), verdict)) = pending.next() {
+        let mut pending = deliveries
+            .into_iter()
+            .zip(answers.iter().copied())
+            .enumerate();
+        while let Some((at, ((patch, route), verdict))) = pending.next() {
             // R44's departure notice is no longer exempt from the visibility
             // question, and retiring that exemption is R6's decision 6. The
             // exemption existed because a denied subscriber would otherwise be
@@ -4406,6 +4489,11 @@ where
             // now answers properly. What it cost was the notice carrying a key to
             // a caller who could never see the row.
             if verdict == Transition::Nothing {
+                continue;
+            }
+            // A caller that held the row and still sees it learns nothing from
+            // a change to columns its copy hides, so nothing tells it one happened.
+            if patch.unseen && kept.get(at) == Some(&true) {
                 continue;
             }
             let cursor = self.stamp_opaque(&patch.cursor);
@@ -4431,7 +4519,7 @@ where
                 }
                 Err(err) => {
                     let mut unsent = vec![(patch, route)];
-                    unsent.extend(pending.map(|(delivery, _)| delivery));
+                    unsent.extend(pending.map(|(_, (delivery, _))| delivery));
                     return Err((err.into(), unsent));
                 }
             }
@@ -9294,9 +9382,18 @@ where
                 let server_row = if pk_columns.is_empty() {
                     None
                 } else {
+                    let select_list = self
+                        .shapes
+                        .select_list_named(
+                            self.catalog.as_ref(),
+                            table,
+                            Some(state.principal.kind()),
+                        )
+                        .map_err(|err| SessionError::WriteTarget(err.to_string()))?;
                     self.target
                         .settled_conflict_row(
                             &state.principal,
+                            select_list,
                             table,
                             version_column,
                             pk_columns,
@@ -9998,7 +10095,7 @@ where
             kind: state.principal.kind(),
             bot_list: &bot_list,
         };
-        let pg_sql = materializer.translate_subscription_sql(&sub.spec.query)?;
+        let pg_sql = materializer.translate_subscription_sql(&sub.spec.query, Some(caller.kind))?;
         // The rule's caller-reading term only describes when the caller is stated.
         let subscriber = state
             .principal
@@ -10437,7 +10534,7 @@ where
         // under the running server stays out of the mirror read.
         let columns = self
             .shapes
-            .select_list_named(self.catalog.as_ref(), &member.table)
+            .select_list_named(self.catalog.as_ref(), &member.table, None)
             .map_err(|err| SessionError::Snapshot(err.to_string()))?;
         let predicate = mirror_predicate(
             member,
@@ -11624,6 +11721,7 @@ where
         let missed = matches!(before, Before::Missed(_));
         for chunk in records.chunks(CATCHUP_MATCH_CHUNK) {
             let mut reached: Vec<Vec<(usize, bool)>> = Vec::with_capacity(chunk.len());
+            let mut narrowed: Vec<Narrowed> = Vec::with_capacity(chunk.len());
             {
                 let Some(mut materializer) = self
                     .catchup_work(
@@ -11643,25 +11741,31 @@ where
                             return Err(fail_wave(members, &SessionError::from(err)));
                         }
                     };
-                    reached.push(
-                        matched
-                            .into_iter()
-                            .filter_map(|(consumer, departing)| {
-                                let at = *index.get(&consumer)?;
-                                let member = &members[at];
-                                let wanted = if missed {
-                                    member.wants_missed(position)
-                                } else {
-                                    member.wants(position)
-                                };
-                                wanted.then_some((at, departing))
-                            })
-                            .collect(),
-                    );
+                    let record_reached: Vec<(usize, bool)> = matched
+                        .into_iter()
+                        .filter_map(|(consumer, departing)| {
+                            let at = *index.get(&consumer)?;
+                            let member = &members[at];
+                            let wanted = if missed {
+                                member.wants_missed(position)
+                            } else {
+                                member.wants(position)
+                            };
+                            wanted.then_some((at, departing))
+                        })
+                        .collect();
+                    narrowed.push(narrowed_for(
+                        &materializer,
+                        record.event(),
+                        members,
+                        &record_reached,
+                    ));
+                    reached.push(record_reached);
                 }
             }
-            for (record, reached) in chunk.iter().zip(reached) {
-                self.deliver_record(members, record, reached, before).await;
+            for ((record, reached), narrowed) in chunk.iter().zip(reached).zip(narrowed) {
+                self.deliver_record(members, record, reached, &narrowed, before)
+                    .await;
                 before = match before {
                     Before::Missed(_) => Before::Missed(Some(record.position())),
                     Before::Gap(_) => Before::Gap(record.position()),
@@ -11673,17 +11777,20 @@ where
 
     /// Ask the visibility question once for every member `record` reaches and send each its payload (R6, the two-check form).
     ///
-    /// A delivered record goes out as the patch logged with it, as R44's
-    /// marked departure notice when the row left a member's window, or as the
-    /// withdrawal that takes it back, each built at most once per record. A
-    /// marker record asks the same question, and only the members whose
-    /// transition would have sent bytes are refused. A member whose send budget
-    /// has no room for the record leaves the wave after `before`.
+    /// A delivered record goes out as the patch logged with it, or as
+    /// `narrowed` holds it for a member whose client copy shows only some
+    /// columns, as R44's marked departure notice when the row left a member's
+    /// window, or as the withdrawal that takes it back, each built at most
+    /// once per record. A marker record asks the same question, and only the
+    /// members whose transition would have sent bytes are refused. A member
+    /// whose send budget has no room for the record leaves the wave after
+    /// `before`.
     async fn deliver_record(
         &self,
         members: &mut [Member<Id, Key>],
         record: &ChangeRecord,
         mut reached: Vec<(usize, bool)>,
+        narrowed: &Narrowed,
         before: Before,
     ) {
         reached.retain(|(at, _)| members[*at].is_open());
@@ -11753,7 +11860,10 @@ where
                         Some(Err(detail)) => Err(detail.clone()),
                     }
                 }
-                Transition::Deliver => Ok(payload.to_vec()),
+                Transition::Deliver => match narrowed.get(&at) {
+                    Some(built) => built.clone(),
+                    None => Ok(payload.to_vec()),
+                },
                 // A delete's own patch already is the withdrawal, so only an update pays a second fold.
                 Transition::Withdraw if event.kind() == EventKind::Delete => Ok(payload.to_vec()),
                 Transition::Withdraw => {
@@ -12375,7 +12485,7 @@ mod tests {
                 .build()
                 .expect("the catalog parses");
             let pg_sql = materializer
-                .translate_subscription_sql(&format!("SELECT * FROM docs WHERE {filter}"))
+                .translate_subscription_sql(&format!("SELECT * FROM docs WHERE {filter}"), None)
                 .expect("the caller function reverse translates");
             let terms = materializer
                 .describe_terms(
