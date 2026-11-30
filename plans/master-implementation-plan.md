@@ -74,6 +74,7 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 | [R112](#r112-an-apple-peer-to-peer-link) | not started |  | A link between Apple devices over Apple's peer-to-peer Wi-Fi, for an all-Apple group with no hotspot host and no shared network, after its gate run and open points |  |  |
 | [R113](#r113-tests-that-wait-on-events) | blocked | Refreshed dependency graph | CI-backed sequential test and event-hook fixes, ranked by downstream impact and observed flakiness, with targeted repetition only | | |
 | [R119](#r119-end-to-end-encryption-a-design) | not started |  | A design, end-to-end encrypted user data that only the user and the principals they share it with can read, with [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as its normative record and the build phases derived from it |  |  |
+| [R120](#r120-disk-encryption-for-a-deployment) | not started |  | At-rest protection for everything a deployment holds, researched and documented in chapter 20, the recipe shipped as `examples/demo-stack` scripts a CI job runs on a VM, and a startup refusal of an unencrypted location unless the deployment acknowledges it |  |  |
 | [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 2 to 5, the browser on `sqlite-wasm-rs` 0.6 and then on SQLCipher, one open contract, the capability and hardening proof, and SQLCipher 4.20.0 |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402) |
 | R117 | done |  | Aggregate values, group keys and computed rows carried and rested in the replica's storage encoding, one `STRICT` table per statistic, decoded through diesel's `FromSql` into any type a generated model loads, and grouped watches over local tables answered by re-execution | The Docker-gated [typed_statistics.rs](../crates/connetto-client/tests/it/typed_statistics.rs), a uuid group key, a `BYTEA` key whose two values differ only in invalid UTF-8 and a `max` over a `TimestampUTC` column decoding into the application's types on a fresh subscribe, after a reconnect and after an offline restart, each resting byte-identical to the replica's rows of its column | [#597](https://github.com/connetto-rs/connetto-rs/pull/597), [#604](https://github.com/connetto-rs/connetto-rs/pull/604), [#606](https://github.com/connetto-rs/connetto-rs/pull/606) |
 | R0 | done | | The always-on change-path counters in `counters.rs` and the `fanout_load` harness that priced the dispatch loop, with the ceiling measured as one sequential visibility round trip per subscriber per event and the lock wait at zero | [fanout_counters.rs](../crates/connetto-test-harness/tests/it/fanout_counters.rs), [fanout_load.rs](../crates/connetto-test-harness/tests/it/fanout_load.rs) | |
@@ -1474,6 +1475,63 @@ Chapter 22 carries a decision for every open point and the event table, and ever
 ### Done when
 
 No open point remains in this section, chapter 22 is the normative record, and the build phases stand in the Status table.
+
+---
+
+## R120: disk encryption for a deployment
+
+**Status.** NOT STARTED. Minted 2026-11-29 with the maintainer.
+
+**Blocked on** nothing.
+
+**Changes state.** Client tables, none. Server tables, none. Wire messages, none. Archive format, none. The server's settings gain the acknowledgement of an unencrypted location.
+
+### Purpose
+
+[Chapter 20](../docs/architecture/20-deployment.md#what-a-deployment-holds) lists everything a deployment holds, its Postgres cluster, the chunk store and the key files, and says nothing about protecting any of it at rest. A copied disk, snapshot or backup today hands over every row and every file chunk, and with `CONNETTO_JWT_PRIVATE_KEY_FILE` and `CONNETTO_CONTENT_KEY` whoever holds the copy can mint tokens and content tickets for any user. This phase researches current practice, documents what an operator does for every artifact of that table, ships the recipe as scripts, and has the server refuse an unencrypted location.
+
+### Decisions, taken with the maintainer on 2026-11-29
+
+1. **A key that opens data lives only in RAM.** At rest it exists only wrapped, under a TPM or a key management service that answers to the machine's identity, so a copied disk carries neither the key nor a credential that fetches it.
+2. **The server refuses an unencrypted location unless the deployment acknowledges it.** At startup the server checks the block devices under its key files, its chunk store and a local `PGDATA`, and refuses to start over an unencrypted one unless the deployment acknowledges that location with a reason, the pattern of R118 decision 9.
+3. **The recipe ships as scripts.** `examples/demo-stack` carries the full-disk encryption, swap and core-dump setup as scripts, and a CI job runs them on a QEMU VM with a software TPM (`swtpm`).
+
+### Starting position
+
+The host's full-disk encryption protects the server at rest, LUKS2 on Linux unlocked through the TPM (`systemd-cryptenroll`) or a Tang server (Clevis), or the cloud provider's disk encryption under a customer-managed key, in preference to database TDE (`pg_tde`) or `pgcrypto`. It protects copies taken away from the running host and does nothing against an attacker on the live host, which is R119's adversary. The research confirms or overturns this.
+
+### Questions the research answers
+
+Each answer cites primary sources, vendor documentation, manual pages and standards.
+
+1. **Unlock methods.** TPM2 under which PCR policy (Secure Boot state, `systemd-pcrlock`, signed PCR 11 policies), Tang, a passphrase over SSH in the initramfs, and what each leaves open among a cloned disk, a stolen whole machine and a tampered boot chain.
+2. **Cloud hosts.** What each major provider's disk encryption under a customer-managed key protects, what the provider can still read, and what confidential VMs (SEV-SNP, TDX) add.
+3. **Paths from RAM to disk.** Swap, core dumps, kernel crash dumps, hibernation, VM memory snapshots and `/tmp`, how each is closed and how an operator checks it is closed.
+4. **What Postgres writes beyond its tables.** WAL, temporary files, the logical decoding spill files under `pg_replslot` for connetto's slot, and server logs carrying statements or bound parameters (`log_statement`, `log_parameter_max_length`, `auto_explain`).
+5. **Backups and standbys.** pgBackRest's repository encryption, WAL-G's, encrypted `pg_dump` output, the chunk store's own backup, object-store encryption, and standbys on their own encrypted disks.
+6. **Key files.** How `CONNETTO_JWT_PRIVATE_KEY_FILE`, `CONNETTO_CONTENT_KEY`, the device issuer key and the provider client secrets reach the process with no plaintext copy on disk, through systemd credentials encrypted to the TPM (`LoadCredentialEncrypted=`), Vault or OpenBao, or a cloud secret manager.
+7. **TDE.** What `pg_tde` and the commercial TDE servers add over full-disk encryption, recorded so a deployment knows when it would want one.
+8. **Decommissioning.** Destroying a disk's key slots so a retired disk needs no wipe.
+
+### Open points
+
+1. **What the check does where it cannot see the device.** An object-store chunk store, a Postgres on another host, an overlay filesystem inside a container and a non-Linux host each hide the block device, and a key held on `tmpfs` or as a systemd credential is on no disk at all.
+
+### Slices
+
+The research comes first, notes answering each question with their sources, untracked like every research document. Then one pull request each, in this order.
+
+1. **The chapter 20 section.** A column in its artifact table naming what protects each artifact at rest and how an operator checks it, the Linux recipe, the cloud notes, the checklist of paths from RAM to disk with the command that checks each, and backups, linked from chapter 14 so the client and server halves of at-rest protection point at each other.
+2. **The startup check.** The check and its acknowledgement setting on `ServerBuilder`, in the configuration style R37 set, proven by the loop-device refusal below.
+3. **The recipe.** The `examples/demo-stack` scripts and the CI job running them, proven by the clone test below.
+
+### Proof
+
+The CI job applies the scripts on a QEMU VM with `swtpm`. A copy of its disk attached to a second VM fails to unlock, a forced crash of the server process leaves no core dump, and swap holds no plaintext page. The server started over a key file on an unencrypted loop device refuses, starts once that location is acknowledged, and starts unacknowledged on the encrypted VM. Every claim in the section cites its source.
+
+### Done when
+
+Chapter 20 says for every artifact of its table how it is protected at rest and how an operator checks it, the CI job passes the clone test, and the server refuses every unacknowledged unencrypted location it can see.
 
 ---
 

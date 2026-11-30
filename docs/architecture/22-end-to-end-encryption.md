@@ -1,6 +1,6 @@
 # 22: End-to-end encryption
 
-This chapter owns sealed data, the user data only its owner and the principals it is shared with can read, and nobody running the deployment can. Nothing in it is built. [R119](../../plans/master-implementation-plan.md#r119-end-to-end-encryption-a-design) is the design phase that completes it, and the phases that build it derive from that design. A statement marked **Decided** was taken with the maintainer, one marked **Proposed** is the starting shape R119 settles, and the questions still open are listed in R119. How a replica is encrypted on its device is [14-at-rest-encryption.md](14-at-rest-encryption.md).
+This chapter owns sealed data, the user data only its owner and the principals it is shared with can read, and nobody running the deployment can. Nothing in it is built. [R119](../../plans/master-implementation-plan.md#r119-end-to-end-encryption-a-design) is the design phase that completes it, and the phases that build it derive from that design. A statement marked **Decided** was taken with the maintainer, one marked **Proposed** is the starting shape R119 settles, and the questions still open are listed in R119. How a replica is encrypted on its device is [14-at-rest-encryption.md](14-at-rest-encryption.md), and how a deployment protects what it stores is [20-deployment.md](20-deployment.md#encrypting-what-a-deployment-holds-at-rest).
 
 ## The adversary
 

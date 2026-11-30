@@ -25,7 +25,7 @@ How connetto works, one chapter per question. Start with the [overview](00-overv
 | [17 Fan-out](17-fan-out.md) | How one change event reaches many subscribers and what stays proportional to their number |
 | [18 File handling](18-file-handling.md) | File identity, chunking, the encrypted stores, tickets, availability and the abuse surface |
 | [19 Device to device](19-device-to-device.md) | Offline collaboration between devices, certificates, the per-device frontier, the link, the exchange and the provisional tier |
-| [20 Deployment](20-deployment.md) | What a deployment holds, what a restore does to connected clients, erasing a person, running the server and the replication slot |
+| [20 Deployment](20-deployment.md) | What a deployment holds, encrypting it at rest, what a restore does to connected clients, erasing a person, running the server and the replication slot |
 | [21 Clocks](21-clocks.md) | Which clock every timer reads, what each does across a suspend, and the skew between machines |
 | [22 End-to-end encryption](22-end-to-end-encryption.md) | Sealed data only its owner and the principals it is shared with can read, the keys, removing access, recovery, the browser, files and abuse |
 

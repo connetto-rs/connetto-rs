@@ -152,6 +152,14 @@
       <text x="230" y="76" text-anchor="middle" font-size="8.5" fill="#555">bots by explicit share, recovery code and passkey, franked reports and a share cap</text>
     </g>
 
+    <!-- ===== Disk encryption for a deployment (R120, planned) ===== -->
+    <g transform="translate(35, 1330)">
+      <rect width="460" height="58" rx="6" fill="#FFEBEE" stroke="#EF5350" stroke-width="1.5" />
+      <text x="230" y="18" text-anchor="middle" font-size="12" font-weight="700" fill="#C62828">Disk encryption for a deployment, R120 (chapter 20)</text>
+      <text x="230" y="34" text-anchor="middle" font-size="8.5" fill="#555">PGDATA, WAL, backups, the chunk store and key files encrypted at rest, keys only in RAM</text>
+      <text x="230" y="48" text-anchor="middle" font-size="8.5" fill="#555">the server refuses an unencrypted location unless acknowledged, demo-stack scripts in CI</text>
+    </g>
+
     <!-- ==================== connetto-server ==================== -->
     <rect x="537" y="60" width="326" height="1318" rx="8" fill="#E8F5E9" stroke="#4CAF50" stroke-width="1.5" />
     <rect x="537" y="60" width="5" height="1318" rx="2" fill="#4CAF50" />
