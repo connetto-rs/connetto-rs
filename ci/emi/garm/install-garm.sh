@@ -3,8 +3,8 @@
 # Runs as ci-runner, needs no root. Re-runnable: it keeps existing secrets and the database.
 set -euo pipefail
 
-GARM_VERSION=v0.2.1
-PROVIDER_VERSION=v0.1.5
+GARM_VERSION=v0.2.2
+PROVIDER_VERSION=v0.1.6
 BRIDGE_IP=10.77.0.1
 GARM_PORT=9997
 home=$HOME/garm
@@ -29,7 +29,7 @@ echo "== GARM $GARM_VERSION, garm-cli and the Incus provider $PROVIDER_VERSION, 
 fetch garm "$GARM_VERSION" garm-linux-amd64.tgz "$home/bin"
 fetch garm "$GARM_VERSION" garm-cli-linux-amd64.tgz "$home/bin"
 fetch garm-provider-incus "$PROVIDER_VERSION" garm-provider-incus-linux-amd64.tgz "$home/providers.d"
-"$home/bin/garm" -version || true
+"$home/bin/garm" --version || true
 
 echo "== secrets, generated once"
 [ -f "$home/jwt-secret" ] || head -c 48 /dev/urandom | base64 | tr -d '\n/+=' > "$home/jwt-secret"
@@ -89,14 +89,6 @@ instance_type = "virtual-machine"
 include_default_profile = true
 secure_boot = true
 graceful_stop_timeout = 10
-
-# The provider refuses to start with no remote. Runners boot from the local ci-ubuntu-2404 image.
-[image_remotes]
-  [image_remotes.images]
-  addr = "https://images.linuxcontainers.org"
-  public = true
-  protocol = "simplestreams"
-  skip_verify = false
 EOF
 chmod 0600 "$home/config.toml" "$home/garm-provider-incus.toml"
 
@@ -107,7 +99,7 @@ Description=GARM, GitHub Actions runner manager for connetto CI
 After=network-online.target
 
 [Service]
-ExecStart=$home/bin/garm -config $home/config.toml
+ExecStart=$home/bin/garm --config $home/config.toml
 Restart=always
 RestartSec=5s
 

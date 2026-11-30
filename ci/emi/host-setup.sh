@@ -424,8 +424,10 @@ if [ "$MEMBER" = emi ]; then
     limits.cpu="$((EMI_CPUS + COMMONS_CPUS))" \
     limits.virtual-machines="$((EMI_VMS + COMMONS_VMS))" \
     limits.containers=0
-  # Incus 7.0.1 refuses to launch the project's own published images while this option is set (upstream/incus-restricted-image-servers-blocks-local-images.md).
-  incus project unset "$PROJECT" restricted.images.servers
+  # Incus 7.0.2 is the first to launch a project's own published images under this option (lxc/incus#4196).
+  dpkg --compare-versions "$(dpkg-query -W -f '${Version}' incus)" ge 1:7.0.2 \
+    || { echo "Incus below 7.0.2 refuses the CI images with restricted.images.servers set, upgrade both members first" >&2; exit 1; }
+  incus project set "$PROJECT" restricted.images.servers=images.linuxcontainers.org
 
   log "Profiles: default (disk, network), ci-light, ci-heavy, $PHONE_PROFILE and $HANDS_ON_PROFILE (size and caches)"
   incus profile device show default --project "$PROJECT" | grep -q '^root:' \
