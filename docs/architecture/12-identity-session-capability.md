@@ -213,6 +213,8 @@ Determinism is the feature here. It is what lets a resumed session find its own 
 
 The two leaks pull in opposite directions. Per-identity replicas leak which identities used the device through their filenames. A shared store leaks what was accessed through its contents. Turning sharing off does not buy access-pattern privacy against a local attacker, it only removes one of two disclosures. An application that genuinely needs privacy against someone holding the device needs a user-supplied secret, and that is a different design from either switch position.
 
+None of this protects data from the server. Everything a replica holds is plaintext to the server, its database and its operators, and data only its owner and the principals it is shared with can read is [22-end-to-end-encryption.md](22-end-to-end-encryption.md)'s subject.
+
 ## Where authorization happens
 
 This chapter stops at the boundary. [08-authorization.md](08-authorization.md) owns which caller may see or write which row, and the split it records is short. A snapshot is a set-shaped question Postgres RLS answers permanently, a write is a point-shaped question the authorization service answers, and both are compiled from one source by `rls2fga`.
