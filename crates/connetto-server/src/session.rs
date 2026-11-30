@@ -796,6 +796,13 @@ impl SessionConfig {
         self
     }
 
+    #[cfg_attr(
+        not(feature = "test-seams"),
+        expect(
+            clippy::unused_self,
+            reason = "the test-seams clock replacing the system time is read through self"
+        )
+    )]
     fn key_expiry_now(&self) -> SystemTime {
         #[cfg(feature = "test-seams")]
         if let Some(clock) = &self.key_expiry_clock {
