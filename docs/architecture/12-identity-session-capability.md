@@ -126,7 +126,7 @@ Revocation of a share is quieter still. A capability is withdrawn by deleting th
 
 ## A caller with no identity
 
-A caller with no identity reads whatever the deployment's policy shows a caller with no identity, and writes when a capability authorizes it and not otherwise.
+A caller with no identity reads whatever the deployment's policy shows a caller with no identity, and writes when a capability authorizes it and not otherwise. The authorization model names it `user:*`, which only a grant to everybody admits, so its live changes follow the same rows its snapshot shows. `a_caller_with_no_login_follows_a_policy_showing_everybody` in [`kind_grants.rs`](../../crates/connetto-server/tests/it/kind_grants.rs) asserts it.
 
 Its local copy is in memory, always, with no opt-in. `Replica::in_memory()` is SQLite's own `:memory:` and carries no key, because there is nothing at rest to key. There is no third choice.
 

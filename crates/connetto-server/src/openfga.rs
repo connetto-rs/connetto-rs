@@ -123,6 +123,9 @@ fn asks_a_question(path: &str) -> bool {
 pub struct SubjectNaming {
     /// The model's type for a person, so an identity is named `user:alice`.
     user_type: String,
+    /// What a caller with no identity is named, `user:*`, which only a grant to
+    /// everybody admits.
+    everybody: String,
     /// The condition parameter the deployment's share-key setting became.
     ///
     /// [`None`] when the model carries no grant a caller's own values complete,
@@ -194,6 +197,7 @@ impl SubjectNaming {
         }
         Self {
             user_type: Self::USER_TYPE.to_owned(),
+            everybody: format!("{}:{}", Self::USER_TYPE, Self::WILDCARD_KEY),
             subjects_parameter,
             bot_list_parameter,
             gated_keys,
@@ -320,13 +324,15 @@ where
     Key: CapabilityKey,
 {
     fn subjects(&self) -> impl Iterator<Item = Cow<'_, str>> {
-        // A caller with no identity is named by nothing. Its share keys reach
-        // the model as request values rather than as names, because rls2fga
-        // renders a held key as a condition over the wildcard.
-        self.principal
-            .identity()
-            .into_iter()
-            .map(|identity| Cow::Owned(format!("{}:{}", self.naming.user_type, identity.user_id)))
+        // Share keys reach the model as request values rather than as names,
+        // because rls2fga renders a held key as a condition over the wildcard.
+        core::iter::once(
+            self.principal
+                .identity()
+                .map_or(Cow::Borrowed(self.naming.everybody.as_str()), |identity| {
+                    Cow::Owned(format!("{}:{}", self.naming.user_type, identity.user_id))
+                }),
+        )
     }
 
     /// rls2fga gates every relation on the acting role, PUBLIC policies
