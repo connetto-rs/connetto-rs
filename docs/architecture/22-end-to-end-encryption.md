@@ -14,7 +14,7 @@ This chapter owns sealed data, the user data only its owner and the principals i
 
 **Decided (2026-11-29).** The schema declares which columns can be sealed, and a resource is marked sealed when it is created and stays sealed. The declared columns of a sealed resource's rows are ciphertext on the wire, in Postgres and in every backup. A sealed resource is never granted to `everyone` or `signed_in`, so public material stays plaintext on the server, where it can be moderated.
 
-The server cannot read a sealed value, so no policy, `CHECK` constraint, trigger, subql filter or server-side aggregate can depend on one. Which of these the build refuses over a sealed column, and the SQLippy rules that report them, are open in R119.
+The server cannot read a sealed value, so no policy, `CHECK` constraint, trigger, subql filter or server-side aggregate can depend on one. Which of these the build refuses over a sealed column, and the `SQLippy` rules that report them, are open in R119.
 
 ## Keys
 
