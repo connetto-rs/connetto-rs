@@ -597,6 +597,12 @@ async fn unsupported_live_policy_refuses_only_its_table() {
 /// The ids the next live patch of `subscription` inserts, passing over
 /// revocation updates.
 pub(super) async fn next_live_patch(client: &mut Client, subscription: &str) -> BTreeSet<i64> {
+    inserted_ids(&next_live_payload(client, subscription).await)
+}
+
+/// The compressed patchset of the next live patch of `subscription`, passing
+/// over revocation updates.
+pub(super) async fn next_live_payload(client: &mut Client, subscription: &str) -> Vec<u8> {
     tokio::time::timeout(BOUND, async {
         loop {
             match client
@@ -607,7 +613,7 @@ pub(super) async fn next_live_patch(client: &mut Client, subscription: &str) -> 
             {
                 IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
                     assert_eq!(patch.sub_id, subscription);
-                    return inserted_ids(&patch.patchset_zstd);
+                    return patch.patchset_zstd;
                 }
                 IncomingFrame::Control(ControlMessage::RevocationUpdate(_)) => {}
                 other => panic!("unexpected live frame {other:?}"),
