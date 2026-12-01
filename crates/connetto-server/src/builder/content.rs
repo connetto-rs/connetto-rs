@@ -398,6 +398,10 @@ fn carried_audit<D: crate::schema::ConnettoSchema>(
 /// The no-op shape of [`build`] for a server built without the `content`
 /// feature. A configured deployment still hears about it.
 #[cfg(not(feature = "content"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the server awaits the content build, which connects its pools"
+)]
 pub(crate) async fn build<D: crate::schema::ConnettoSchema>(
     settings: Option<ContentSettings>,
     _owner_url: &str,

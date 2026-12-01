@@ -78,6 +78,11 @@ impl FileSource {
 }
 
 #[cfg(not(feature = "content"))]
+#[expect(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    reason = "the callers await the content build's methods, which read the store"
+)]
 impl FileSource {
     pub(super) async fn manifest(
         &self,
