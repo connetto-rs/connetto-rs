@@ -14516,10 +14516,19 @@ mod tests {
     #[cfg(feature = "device-identity")]
     fn number_retirement_inverts_acknowledged_derived_rows() {
         let mut connection = acknowledged_derived_writer();
+        connection.track_relay_notices();
         connection
             .retire_number(WriterRef::Number(7))
             .expect("retire");
         assert_retired_derived_rows(&mut connection);
+        assert_eq!(
+            connection.take_relay_notices(),
+            vec![RelayNotice::WritesSettled {
+                writer: WriterRef::Number(7),
+                through_seq: 2,
+                before_patch: false,
+            }]
+        );
     }
 
     #[test]

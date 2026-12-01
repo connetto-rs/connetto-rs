@@ -4547,9 +4547,22 @@ async fn patchless_commit(published: &[&str]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_subscription_marks_the_writer_frontier_before_snapshot_rows() {
+    snapshot_frontier(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_subscription_marks_its_frontier_before_snapshot_and_resnapshot_rows() {
+    snapshot_frontier(true).await;
+}
+
+async fn snapshot_frontier(device_writer: bool) {
     tokio::time::timeout(Duration::from_secs(90), async {
         let fixture = Fixture::acquire().await;
         seed_notes(&fixture).await;
+        let store = Enrolments::new(&fixture).await;
+        let device = store
+            .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
+            .await;
         let catalog = streaming_writer_catalog();
         let manager = ManagerBuilder::new(
             Materializer::builder(&catalog)
@@ -4565,15 +4578,42 @@ async fn a_new_subscription_marks_the_writer_frontier_before_snapshot_rows() {
                 .expect("write target"),
         )
         .build();
+        assert!(
+            manager
+                .install_device_enrolment(Arc::new(store.installable()))
+                .is_ok()
+        );
         let (transport, client) = loopback();
         let serving = tokio::spawn(manager.clone().serve(transport));
         let mut author = Client::new(client);
-        let number = author
-            .handshake_with("snapshot-author", "user:alice")
-            .await
-            .writer
-            .expect("writer grant")
-            .number;
+        let writer = if device_writer {
+            let (challenge, _) = author
+                .handshake_challenge_writing(
+                    "snapshot-device",
+                    &["user:alice"],
+                    None,
+                    WriterRequest::Device,
+                    None,
+                )
+                .await;
+            let answer = author
+                .bind_device(
+                    "snapshot-bind",
+                    device.1,
+                    device.0.signature(&challenge.nonce),
+                )
+                .await;
+            assert_eq!(answer.outcome, WriterOutcome::Bound { frontier: 0 });
+            WriterRef::Device(device.1)
+        } else {
+            let number = author
+                .handshake_with("snapshot-author", "user:alice")
+                .await
+                .writer
+                .expect("writer grant")
+                .number;
+            WriterRef::Number(number)
+        };
         author.upload(1, insert_changeset(2, "two", "t1")).await;
         expect_applied(&mut author, 1).await;
         author.subscribe("notes", "SELECT * FROM notes").await;
@@ -4584,10 +4624,7 @@ async fn a_new_subscription_marks_the_writer_frontier_before_snapshot_rows() {
         let ControlMessage::WritesSettled(marker) = author.next_control().await else {
             panic!("expected snapshot frontier");
         };
-        assert_eq!(
-            marker.writer,
-            connetto_core::messages::WriterRef::Number(number)
-        );
+        assert_eq!(marker.writer, writer);
         assert_eq!(marker.through_seq, 1);
         assert!(marker.before_patch);
         assert!(matches!(
@@ -4625,7 +4662,7 @@ async fn a_new_subscription_marks_the_writer_frontier_before_snapshot_rows() {
         let ControlMessage::WritesSettled(marker) = author.next_control().await else {
             panic!("expected resnapshot frontier");
         };
-        assert_eq!(marker.writer, WriterRef::Number(number));
+        assert_eq!(marker.writer, writer);
         assert_eq!(marker.through_seq, 2);
         assert!(marker.before_patch);
         assert!(matches!(
@@ -4733,4 +4770,100 @@ async fn catchup_marks_the_writer_frontier_before_replayed_rows() {
     })
     .await
     .expect("catchup frontier deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offline_provenance_writer_does_not_interrupt_another_sessions_live_patches() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let fixture = Fixture::acquire().await;
+        seed_notes(&fixture).await;
+        fixture.start_replication(&["notes"]).await;
+        let store = Enrolments::new(&fixture).await;
+        let device = store
+            .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
+            .await;
+        let catalog = streaming_writer_catalog();
+        let manager = writing_manager_with_catalog(
+            fixture.admin(),
+            Arc::new(RequestGuard::default()),
+            Some(store.installable()),
+            SessionConfig::default(),
+            &catalog,
+        );
+        let (transport, client) = loopback();
+        let observer_task = tokio::spawn(manager.clone().serve(transport));
+        let mut observer = Client::new(client);
+        observer
+            .handshake_with("offline-observer", "user:alice#offline-observer")
+            .await;
+        observer.subscribe("notes", "SELECT * FROM notes").await;
+        observer.expect_snapshot("notes").await;
+        let (transport, client) = loopback();
+        let carrier_task = tokio::spawn(manager.clone().serve(transport));
+        let mut carrier = Client::new(client);
+        carrier
+            .handshake_with("offline-carrier", "user:alice#offline-carrier")
+            .await;
+        for sequence in [1, 2] {
+            carrier
+                .upload_with_provenance(
+                    sequence,
+                    insert_changeset(
+                        i64::try_from(sequence + 1).expect("row number"),
+                        "carried",
+                        "t1",
+                    ),
+                    Some(Provenance {
+                        writer: WriterRef::Device(device.1),
+                        seq: sequence,
+                        secret: None,
+                    }),
+                )
+                .await;
+            expect_applied(&mut carrier, sequence).await;
+        }
+        carrier.close().await;
+        carrier_task
+            .await
+            .expect("carrier task")
+            .expect("carrier session");
+        let catalog = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&catalog)
+            .expect("catalog");
+        let configuration = subql::PgStreamingConfig::new(
+            fixture.admin_url(),
+            connetto_test_harness::SLOT,
+            connetto_test_harness::PUBLICATION,
+        );
+        let mut source = subql::PgStreamingCdcSource::connect(configuration, catalog)
+            .await
+            .expect("stream");
+        let ingest_manager = manager.clone();
+        let mut ingest =
+            tokio::spawn(async move { ingest_manager.ingest(&mut source, &mut |_| {}).await });
+        let mut patches = 0;
+        while patches < 2 {
+            let frame = tokio::select! {
+                result = &mut ingest => panic!("ingest ended {result:?}"),
+                frame = observer.recv() => frame,
+            };
+            match frame {
+                Some(IncomingFrame::Bulk(connetto_core::messages::BulkMessage::LivePatch(
+                    patch,
+                ))) => {
+                    assert_eq!(patch.sub_id, "notes");
+                    patches += 1;
+                }
+                Some(IncomingFrame::Control(ControlMessage::RevocationUpdate(_))) => {}
+                other => panic!("expected notes live patch, got {other:?}"),
+            }
+        }
+        observer.close().await;
+        observer_task
+            .await
+            .expect("observer task")
+            .expect("observer session");
+        ingest.abort();
+    })
+    .await
+    .expect("offline provenance deadline");
 }

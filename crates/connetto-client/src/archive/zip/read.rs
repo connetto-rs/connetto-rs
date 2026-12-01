@@ -731,6 +731,16 @@ mod tests {
         assert_eq!(read_back.pending, pending);
         assert_eq!(read_back.derived_marks, archive.derived_marks);
         assert_eq!(read_back.held_overlays, archive.held_overlays);
+        let mut directory =
+            zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("archive directory");
+        let overlay_start = directory
+            .by_name(super::super::super::HELD_OVERLAYS)
+            .expect("held overlays")
+            .data_start();
+        let mut bounded = vec![0; usize::try_from(overlay_start).expect("buffer size") - 1];
+        let outcome =
+            super::super::write::start(std::io::Cursor::new(bounded.as_mut_slice()), &archive);
+        assert!(matches!(outcome, Err(crate::ClientError::Export(_))));
         let (expected_entries, expected_cursors) = peer_fixture();
         assert_eq!(read_back.peer_entries, expected_entries);
         assert_eq!(read_back.peer_cursors, expected_cursors);
@@ -919,6 +929,28 @@ mod tests {
             "must use zstd",
         );
         assert_invalid_entries(&json!([]), &[("undeclared", b"")], "not declared");
+        for kind in [
+            "rows",
+            "pending",
+            "peer-entries",
+            "peer-cursors",
+            "held-overlays",
+        ] {
+            assert_invalid_entries(
+                &json!([{"kind": kind, "path": "wrong-path", "encoding": "zstd"}]),
+                &[("wrong-path", b"")],
+                &format!("archive entry wrong-path contradicts kind {kind}"),
+            );
+        }
+        assert_invalid_entries(
+            &json!([{
+                "kind": "held-overlays",
+                "path": super::super::super::HELD_OVERLAYS,
+                "encoding": "zstd"
+            }]),
+            &[(super::super::super::HELD_OVERLAYS, b"invalid zstd")],
+            "Unknown frame descriptor",
+        );
     }
 
     /// A file that is not one of ours is refused by name rather than parsed.

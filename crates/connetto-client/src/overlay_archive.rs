@@ -489,4 +489,211 @@ mod tests {
             (Some("number:2".into()), Some(2), false)
         );
     }
+
+    #[test]
+    fn malformed_overlay_owners_are_refused_without_restoring_rows() {
+        let mut source = database();
+        insert(&mut source, 1, 7, false);
+        for (writer, sequence) in [
+            (None, Some(7)),
+            (Some("number:1".to_owned()), None),
+            (Some("unknown:1".to_owned()), Some(7)),
+            (Some("number:1".to_owned()), Some(0)),
+            (Some("number:1".to_owned()), Some(-1)),
+        ] {
+            let bytes = export_tags(
+                &mut source,
+                &[(
+                    "sample_overlay".to_owned(),
+                    "(\"id\" IS 1)".to_owned(),
+                    writer,
+                    sequence,
+                )],
+            )
+            .expect("encode malformed owner");
+            let mut target = database();
+            let error = import_held(&mut target, &bytes).expect_err("refuse owner");
+            assert!(
+                matches!(error, ClientError::Import(message) if message == "invalid overlay ownership tag")
+            );
+            assert_eq!(
+                sample_overlay::table
+                    .count()
+                    .get_result::<i64>(&mut target)
+                    .expect("rows"),
+                0
+            );
+            assert_eq!(
+                _connetto_overlay_tags::table
+                    .count()
+                    .get_result::<i64>(&mut target)
+                    .expect("tags"),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn an_archived_owner_without_its_row_is_refused_atomically() {
+        let mut source = SqliteConnection::establish(":memory:").expect("archive");
+        source.batch_execute(
+            "CREATE TABLE _connetto_overlay_tags (tbl TEXT NOT NULL, key TEXT NOT NULL, writer TEXT, seq INTEGER, PRIMARY KEY (tbl, key));",
+        ).expect("archive schema");
+        let mut session = source.create_session().expect("capture archive");
+        session.attach_by_name(TAGS).expect("capture ownership");
+        diesel::insert_into(_connetto_overlay_tags::table)
+            .values((
+                _connetto_overlay_tags::tbl.eq("sample_overlay"),
+                _connetto_overlay_tags::key.eq("(\"id\" IS 1)"),
+                _connetto_overlay_tags::writer.eq("number:1"),
+                _connetto_overlay_tags::seq.eq(7),
+            ))
+            .execute(&mut source)
+            .expect("dangling owner");
+        let bytes = session.patchset().expect("archive bytes");
+        let mut target = database();
+        let error = import_held(&mut target, &bytes).expect_err("refuse missing row");
+        assert!(
+            matches!(error, ClientError::Import(message) if message == "overlay ownership tag has no matching row")
+        );
+        assert_eq!(
+            _connetto_overlay_tags::table
+                .count()
+                .get_result::<i64>(&mut target)
+                .expect("tags"),
+            0
+        );
+    }
+
+    #[test]
+    fn an_overlay_archive_cannot_change_the_receiving_primary_key() {
+        let mut source = database();
+        insert(&mut source, 1, 7, false);
+        let bytes = export_entry(&mut source, "number:1", 7).expect("export");
+        let mut target = database();
+        target.batch_execute(
+            "DROP TABLE sample_overlay; CREATE TABLE sample_overlay (id INTEGER NOT NULL, payload BLOB PRIMARY KEY NOT NULL, title TEXT NOT NULL, tombstone INTEGER NOT NULL);",
+        ).expect("different key");
+        let error = import_entry(&mut target, &bytes, "number:2", 1).expect_err("refuse key");
+        assert!(
+            matches!(error, ClientError::Import(message) if message == "overlay primary key differs from its schema")
+        );
+        assert_eq!(
+            sample_overlay::table
+                .count()
+                .get_result::<i64>(&mut target)
+                .expect("rows"),
+            0
+        );
+        assert_eq!(
+            _connetto_overlay_tags::table
+                .count()
+                .get_result::<i64>(&mut target)
+                .expect("tags"),
+            0
+        );
+    }
+
+    #[test]
+    fn an_overlay_archive_constraint_failure_rolls_back_rows_and_owners() {
+        let mut source = database();
+        insert(&mut source, 1, 7, false);
+        insert(&mut source, 2, 7, false);
+        let bytes = export_entry(&mut source, "number:1", 7).expect("export");
+        let mut target = database();
+        target.batch_execute(
+            "DROP TABLE sample_overlay; CREATE TABLE sample_overlay (id INTEGER PRIMARY KEY NOT NULL CHECK (id <> 2), payload BLOB NOT NULL, title TEXT NOT NULL, tombstone INTEGER NOT NULL);",
+        ).expect("receiving constraint");
+        insert(&mut target, 3, 8, false);
+        assert!(import_entry(&mut target, &bytes, "number:2", 11).is_err());
+        assert_eq!(
+            sample_overlay::table
+                .select(sample_overlay::id)
+                .load::<i64>(&mut target)
+                .expect("rows"),
+            vec![3]
+        );
+        assert_eq!(
+            _connetto_overlay_tags::table
+                .select((_connetto_overlay_tags::writer, _connetto_overlay_tags::seq))
+                .load::<(Option<String>, Option<i64>)>(&mut target)
+                .expect("owners"),
+            vec![(Some("number:1".to_owned()), Some(8))]
+        );
+    }
+
+    #[test]
+    fn malformed_overlay_bytes_leave_existing_rows_and_owners_intact() {
+        let mut target = database();
+        insert(&mut target, 3, 8, false);
+        assert!(import_held(&mut target, b"not a captured overlay").is_err());
+        assert_eq!(
+            sample_overlay::table
+                .select(sample_overlay::id)
+                .load::<i64>(&mut target)
+                .expect("rows"),
+            vec![3]
+        );
+        assert_eq!(
+            _connetto_overlay_tags::table
+                .select((_connetto_overlay_tags::writer, _connetto_overlay_tags::seq))
+                .load::<(Option<String>, Option<i64>)>(&mut target)
+                .expect("owners"),
+            vec![(Some("number:1".to_owned()), Some(8))]
+        );
+    }
+
+    #[test]
+    fn nullable_real_overlay_values_survive_archive_restore() {
+        diesel::table! {
+            nullable_overlay (id) {
+                id -> BigInt,
+                amount -> Nullable<Double>,
+            }
+        }
+        let make_database = || {
+            let mut connection = database();
+            connection
+                .batch_execute(
+                    "CREATE TABLE nullable_overlay (id INTEGER PRIMARY KEY NOT NULL, amount REAL);",
+                )
+                .expect("nullable overlay");
+            diesel::insert_into(_connetto_overlays::table)
+                .values((
+                    _connetto_overlays::logical.eq("nullable"),
+                    _connetto_overlays::physical.eq("nullable_backing"),
+                    _connetto_overlays::overlay.eq("nullable_overlay"),
+                ))
+                .execute(&mut connection)
+                .expect("registry");
+            connection
+        };
+        let mut source = make_database();
+        for (identity, amount) in [(1_i64, None), (2, Some(1.25_f64))] {
+            diesel::insert_into(nullable_overlay::table)
+                .values((
+                    nullable_overlay::id.eq(identity),
+                    nullable_overlay::amount.eq(amount),
+                ))
+                .execute(&mut source)
+                .expect("row");
+            diesel::insert_into(_connetto_overlay_tags::table)
+                .values((
+                    _connetto_overlay_tags::tbl.eq("nullable_overlay"),
+                    _connetto_overlay_tags::key.eq(format!("(\"id\" IS {identity})")),
+                    _connetto_overlay_tags::writer.eq("number:1"),
+                    _connetto_overlay_tags::seq.eq(7),
+                ))
+                .execute(&mut source)
+                .expect("owner");
+        }
+        let bytes = export_entry(&mut source, "number:1", 7).expect("export");
+        let mut target = make_database();
+        import_entry(&mut target, &bytes, "number:2", 11).expect("restore");
+        let rows = nullable_overlay::table
+            .order(nullable_overlay::id)
+            .load::<(i64, Option<f64>)>(&mut target)
+            .expect("restored values");
+        assert_eq!(rows, vec![(1, None), (2, Some(1.25))]);
+    }
 }

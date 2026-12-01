@@ -2656,3 +2656,110 @@ async fn conn_attach_silent(conn: &mut ConnettoConnection<Wire>) {
     conn.attach(Wire::default().silent()).await.expect("attach");
     drain(conn).await;
 }
+
+#[tokio::test]
+async fn mutation_writer_names_the_next_offline_and_connected_write() {
+    let directory = tempdir().expect("directory");
+    let mut connection = open(&directory).await;
+    assert_eq!(connection.mutation_writer(), WriterRef::Number(0));
+    write(&mut connection, 1);
+    connection.push().await.expect("offline queue");
+    assert_eq!(connection.unsynced()[0].writer, WriterRef::Number(0));
+    connection
+        .attach(Wire::default().grant(17, 0).silent())
+        .await
+        .expect("attach");
+    assert_eq!(connection.mutation_writer(), WriterRef::Number(17));
+    write(&mut connection, 2);
+    connection.push().await.expect("connected queue");
+    assert!(
+        connection
+            .unsynced()
+            .iter()
+            .all(|entry| entry.writer == WriterRef::Number(17))
+    );
+}
+
+#[cfg(feature = "device-identity")]
+#[tokio::test]
+async fn mutation_answers_before_device_binding_are_protocol_errors() {
+    for (answer, message) in [
+        (
+            ControlMessage::MutationApplied(MutationApplied { client_seq: 1 }),
+            "an application answer arrived without a bound writer",
+        ),
+        (
+            ControlMessage::MutationReject(MutationReject {
+                client_seq: 1,
+                reason: MutationRejectReason::Indeterminate,
+            }),
+            "a deferral arrived without a bound writer",
+        ),
+        (
+            ControlMessage::MutationReject(MutationReject {
+                client_seq: 1,
+                reason: MutationRejectReason::Unauthorized,
+            }),
+            "a refusal arrived without a bound writer",
+        ),
+    ] {
+        let directory = tempdir().expect("directory");
+        let mut connection = open(&directory).await;
+        let (leaf, issuer, _) = mint_device_certificate("tester");
+        store_certificate(&mut connection, &leaf, &issuer);
+        write(&mut connection, 1);
+        connection.push().await.expect("device queue");
+        let transport = Wire::default();
+        connection
+            .attach(transport.clone())
+            .await
+            .expect("device attach");
+        assert_eq!(connection.bound_writer(), None);
+        transport
+            .log
+            .lock()
+            .outbox
+            .push_back(IncomingFrame::Control(answer));
+        assert!(
+            matches!(pump_to_error(&mut connection).await, ClientError::Protocol(detail) if detail == message)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_settlement_beyond_storage_range_reports_a_protocol_input_failure() {
+    let directory = tempdir().expect("directory");
+    let mut connection = open(&directory).await;
+    let transport = Wire::default();
+    connection.attach(transport.clone()).await.expect("attach");
+    transport
+        .log
+        .lock()
+        .outbox
+        .push_back(IncomingFrame::Control(ControlMessage::WritesSettled(
+            connetto_core::messages::WritesSettled {
+                writer: WriterRef::Number(1),
+                through_seq: u64::MAX,
+                before_patch: false,
+            },
+        )));
+    assert!(matches!(
+        pump_to_error(&mut connection).await,
+        ClientError::Session(message) if message == "sequence overflows storage"
+    ));
+    assert_eq!(connection.unsynced(), [] as [UnsyncedWrite; 0]);
+}
+
+#[tokio::test]
+async fn a_number_frontier_beyond_storage_range_refuses_attach() {
+    let directory = tempdir().expect("directory");
+    let mut connection = open(&directory).await;
+    connection
+        .attach(Wire::default())
+        .await
+        .expect("first attach");
+    assert!(matches!(
+        connection.attach(Wire::default().grant(1, u64::MAX)).await,
+        Err(ClientError::Session(message)) if message == "sequence overflows storage"
+    ));
+}

@@ -502,6 +502,36 @@ async fn a_rebuild_stores_a_split_tables_older_entry_under_its_wire_name() {
     );
 }
 
+#[tokio::test]
+async fn a_split_replica_without_rollback_metadata_rebuilds_its_pending_write() {
+    let directory = tempdir().expect("directory");
+    {
+        let mut connection = open(&directory, split_schema(1)).await.expect("open");
+        connection
+            .batch_execute("INSERT INTO t VALUES (1)")
+            .expect("write");
+        connection.push().await.expect("queue");
+        connection
+            .conn()
+            .batch_execute("DROP TABLE _connetto_rollback")
+            .expect("older metadata");
+    }
+    let mut connection = open(&directory, schema(2, V2_DDL)).await.expect("rebuild");
+    let changeset: Vec<u8> = pending::table
+        .select(pending::changeset)
+        .first(connection.conn())
+        .expect("retained write");
+    let mut parsed = ParsedDiffSet::parse(&changeset).expect("changeset");
+    let mut names = Vec::new();
+    parsed.rename_tables(|name| {
+        names.push(name.to_owned());
+        None
+    });
+    assert_eq!(names, ["t"]);
+    assert_eq!(connection.unsynced().len(), 1);
+    assert_eq!(connection.unsynced()[0].major, Major::new(1));
+}
+
 /// The number of rows `table` holds.
 #[cfg(feature = "peer")]
 fn count(conn: &mut ConnettoConnection<FakeTransport>, table: &str) -> i64 {

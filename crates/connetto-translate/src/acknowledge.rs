@@ -402,4 +402,94 @@ mod tests {
             .check(&warnings)
             .expect("both acknowledged");
     }
+
+    #[test]
+    fn object_acknowledgements_identify_the_refused_place_and_the_stale_place() {
+        for (object, place, description) in [
+            (
+                DeclaredObject::View {
+                    name: "recent_notes".to_owned(),
+                },
+                WarningPlace::view("recent_notes"),
+                "view recent_notes",
+            ),
+            (
+                DeclaredObject::Index {
+                    table: "notes".to_owned(),
+                    name: "notes_created".to_owned(),
+                },
+                WarningPlace::index("notes", "notes_created"),
+                "index notes_created on notes",
+            ),
+            (
+                DeclaredObject::Policy {
+                    table: "notes".to_owned(),
+                    name: "notes_read".to_owned(),
+                },
+                WarningPlace::policy("notes", "notes_read"),
+                "policy notes_read on notes",
+            ),
+            (
+                DeclaredObject::Trigger {
+                    table: "notes".to_owned(),
+                    name: "notes_audit".to_owned(),
+                },
+                WarningPlace::trigger("notes", "notes_audit"),
+                "trigger notes_audit on notes",
+            ),
+        ] {
+            let expression = cast_in(Some(object.clone()));
+            let mut declaration = expression.clone();
+            let TranslationWarning::LossyDowngrade { location, .. } = &mut declaration else {
+                panic!("downgrade fixture");
+            };
+            *location = DowngradeLocation::Object(object);
+            for warning in [expression, declaration] {
+                let refused = Acknowledgements::new()
+                    .check(std::slice::from_ref(&warning))
+                    .expect_err("unacknowledged object");
+                assert_eq!(refused.unacknowledged, std::slice::from_ref(&warning));
+                assert!(
+                    refused
+                        .to_string()
+                        .contains(&format!("unless {description} is acknowledged"))
+                );
+                let acknowledged =
+                    Acknowledgements::new().with(place.clone(), "timestamps are ISO text");
+                acknowledged
+                    .check(std::slice::from_ref(&warning))
+                    .expect("matching object");
+                assert_eq!(
+                    acknowledged.reason_for(&warning),
+                    Some("timestamps are ISO text")
+                );
+                let stale = acknowledged.check(&[]).expect_err("warning disappeared");
+                assert_eq!(stale.unacknowledged, [] as [TranslationWarning; 0]);
+                assert_eq!(stale.unfulfilled, std::slice::from_ref(&place));
+                assert!(stale.to_string().contains(&format!(
+                    "the acknowledgement of {description}, which no warning holds"
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_downgrade_has_no_acknowledgeable_place() {
+        let mut warning = column_downgrade();
+        let TranslationWarning::LossyDowngrade { location, .. } = &mut warning else {
+            panic!("downgrade fixture");
+        };
+        *location = DowngradeLocation::Script;
+        let acknowledged =
+            Acknowledgements::new().with(WarningPlace::column("notes", "code"), "two-letter codes");
+        let refused = acknowledged
+            .check(std::slice::from_ref(&warning))
+            .expect_err("script has no place");
+        assert_eq!(acknowledged.reason_for(&warning), None);
+        assert_eq!(refused.unacknowledged, [warning]);
+        assert_eq!(refused.unfulfilled, [WarningPlace::column("notes", "code")]);
+        let diagnostic = refused.to_string();
+        assert!(diagnostic.contains("no place to acknowledge"));
+        assert!(diagnostic.contains("the acknowledgement of column notes.code"));
+    }
 }

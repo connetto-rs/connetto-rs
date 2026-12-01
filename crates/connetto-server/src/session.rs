@@ -12778,6 +12778,28 @@ mod tests {
         assert_eq!(queue.admit(1), Admission::Dropped);
     }
 
+    #[tokio::test]
+    async fn a_settlement_survives_subscription_filtering_and_reports_a_disconnected_peer() {
+        let marker = connetto_core::messages::WritesSettled {
+            writer: connetto_core::messages::WriterRef::Number(7),
+            through_seq: 3,
+            before_patch: false,
+        };
+        let mut pending =
+            std::collections::VecDeque::from([super::Deliverable::WritesSettled(marker)]);
+        pending.retain(|delivery| delivery.sub_id() != Some("notes"));
+        assert_eq!(pending.len(), 1);
+        let (mut transport, peer) = crate::loopback();
+        drop(peer);
+        let queue = SendQueue::new(1024);
+        let mut credits = 0;
+        assert!(
+            super::flush(&mut transport, &mut credits, &mut pending, &queue)
+                .await
+                .is_err()
+        );
+    }
+
     /// A replay fills at most half the send budget, its first patch always goes, a refusal leaves live frames their room, and the replay walks again below a quarter or once nothing more can drain.
     #[test]
     fn a_replay_keeps_half_the_send_budget_for_live_frames() {

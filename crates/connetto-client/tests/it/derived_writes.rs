@@ -569,6 +569,72 @@ async fn refused_unmarked_continuations_restore_the_base_without_changing_upload
 }
 
 #[tokio::test]
+async fn refused_row_replacements_restore_the_base_after_derived_settlement() {
+    for queue_before_settlement in [false, true] {
+        let (mut connection, server) = connected().await;
+        let derived = queued(&mut connection).await;
+        connection
+            .batch_execute(
+                "DELETE FROM effects WHERE id IN (10, 31);
+                 INSERT INTO effects VALUES (20, 'application');",
+            )
+            .expect("replace provisional rows");
+        let queued_before = if queue_before_settlement {
+            Some(
+                connection
+                    .push()
+                    .await
+                    .expect("push replacements")
+                    .expect("replacement entry"),
+            )
+        } else {
+            None
+        };
+        let uploaded_before = queued_before.map(|sequence| queued_bytes(&mut connection, sequence));
+        settle(&mut connection, &server, derived, false).await;
+        assert_eq!(
+            effect_rows(&mut connection),
+            vec![(20, "application".to_owned())]
+        );
+        let replacements = match queued_before {
+            Some(sequence) => {
+                assert_eq!(
+                    queued_bytes(&mut connection, sequence),
+                    uploaded_before.expect("captured upload")
+                );
+                sequence
+            }
+            None => connection
+                .push()
+                .await
+                .expect("queue replacements after settlement")
+                .expect("replacement entry"),
+        };
+        server.say(IncomingFrame::Control(ControlMessage::MutationReject(
+            MutationReject {
+                client_seq: replacements,
+                reason: MutationRejectReason::Unauthorized,
+            },
+        )));
+        pump_until(&mut connection, |event| {
+            matches!(event,
+                ClientEvent::MutationRejected { client_seq, .. }
+                    if *client_seq == replacements)
+        })
+        .await;
+        assert_eq!(effect_rows(&mut connection), baseline());
+        assert_eq!(action_ids(&mut connection), vec![1]);
+        assert!(
+            connection
+                .push()
+                .await
+                .expect("no rollback upload")
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn unqueued_continuation_override_is_captured_and_removed_on_applied_or_conflict() {
     for applied in [false, true] {
         let (mut connection, server) = connected().await;
@@ -619,6 +685,98 @@ async fn unqueued_continuation_override_is_captured_and_removed_on_applied_or_co
         .get_result(connection.conn())
         .expect("override count");
         assert_eq!(remaining, 0);
+    }
+}
+
+#[tokio::test]
+async fn separately_settled_rows_preserve_application_batches_on_refusal() {
+    let schema = "
+CREATE TABLE actions (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE TABLE effects (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE TRIGGER derive_action AFTER INSERT ON actions
+WHEN connetto_write_exempt() = 0
+BEGIN
+    SELECT connetto_derived_write(1);
+    UPDATE effects SET label = NEW.label WHERE id = NEW.id;
+    SELECT connetto_derived_write(-1);
+END;";
+    for queue_before_settlement in [false, true] {
+        for cancel_first_row in [false, true] {
+            let (mut connection, server) = connected_with(schema).await;
+            let mut sequences = Vec::new();
+            for identifier in [10, 20] {
+                insert_action(&mut connection, identifier);
+                sequences.push(
+                    connection
+                        .push()
+                        .await
+                        .expect("push derivation")
+                        .expect("entry"),
+                );
+            }
+            if cancel_first_row {
+                diesel::update(effects::table.find(10))
+                    .set(effects::label.eq("waiting"))
+                    .execute(connection.conn())
+                    .expect("cancel first derived image");
+            } else {
+                diesel::update(effects::table)
+                    .set(effects::label.eq("application"))
+                    .execute(connection.conn())
+                    .expect("application batch");
+            }
+            let queued = if queue_before_settlement {
+                Some(
+                    connection
+                        .push()
+                        .await
+                        .expect("push application batch")
+                        .expect("entry"),
+                )
+            } else {
+                None
+            };
+            for sequence in sequences {
+                settle(&mut connection, &server, sequence, false).await;
+            }
+            assert_eq!(
+                effect_rows(&mut connection),
+                if cancel_first_row {
+                    baseline()
+                } else {
+                    vec![
+                        (10, "application".to_owned()),
+                        (20, "application".to_owned()),
+                    ]
+                }
+            );
+            let sequence = match queued {
+                Some(sequence) => sequence,
+                None => connection
+                    .push()
+                    .await
+                    .expect("push application batch")
+                    .expect("entry"),
+            };
+            server.say(IncomingFrame::Control(ControlMessage::MutationReject(
+                MutationReject {
+                    client_seq: sequence,
+                    reason: MutationRejectReason::Unauthorized,
+                },
+            )));
+            pump_until(&mut connection, |event| {
+                matches!(event, ClientEvent::MutationRejected { client_seq, .. } if *client_seq == sequence)
+            })
+            .await;
+            assert_eq!(effect_rows(&mut connection), baseline());
+            assert!(
+                connection
+                    .push()
+                    .await
+                    .expect("no rollback upload")
+                    .is_none()
+            );
+        }
     }
 }
 
@@ -898,6 +1056,42 @@ async fn resync_reapplies_pending_derived_insert_update_delete() {
 }
 
 #[tokio::test]
+async fn resync_reapplies_unsent_private_derived_effects() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    insert_action(&mut connection, 1);
+    assert_eq!(
+        connection.unsynced(),
+        [] as [connetto_client::UnsyncedWrite; 0]
+    );
+    server.say(IncomingFrame::Control(ControlMessage::FullResyncRequired(
+        FullResyncRequired {
+            sub_id: "effects".to_owned(),
+            reason: FullResyncReason::CursorBeyondHistory,
+        },
+    )));
+    send_snapshot(&server, &[(10, "waiting"), (20, "retained")], 2);
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::SnapshotEnd { sub_id, .. } if sub_id == "effects"),
+    )
+    .await;
+    assert_eq!(effect_rows(&mut connection), provisional());
+    assert_eq!(action_ids(&mut connection), vec![1]);
+    assert_eq!(
+        connection.unsynced(),
+        [] as [connetto_client::UnsyncedWrite; 0]
+    );
+    let sequence = connection
+        .push()
+        .await
+        .expect("push")
+        .expect("unsent write");
+    settle(&mut connection, &server, sequence, false).await;
+    assert_eq!(effect_rows(&mut connection), baseline());
+}
+
+#[tokio::test]
 async fn resync_drops_acknowledged_derived_rows_without_reapplying_them() {
     let (mut connection, server) = connected().await;
     subscribe_effects(&mut connection, &server).await;
@@ -1105,4 +1299,36 @@ async fn restarted_replica_inverts_unacknowledged_derived_rows_on_attach() {
     acknowledge(&mut connection, &server, sequence).await;
     assert_eq!(effect_rows(&mut connection), baseline());
     assert_eq!(action_ids(&mut connection), vec![1]);
+}
+
+#[tokio::test]
+async fn an_oversized_before_patch_mark_refuses_the_snapshot_without_applying_rows() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    let sequence = queued(&mut connection).await;
+    server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
+        connetto_core::messages::WritesSettled {
+            writer: connection.bound_writer().expect("writer"),
+            through_seq: u64::MAX,
+            before_patch: true,
+        },
+    )));
+    send_snapshot(&server, &[(10, "server replacement")], 2);
+    let failure = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match connection.pump_one().await {
+                Err(error) => break error,
+                Ok(ClientEvent::Closed) => panic!("missing snapshot error"),
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("OVERSIZED-SETTLEMENT-PATCH deadline");
+    assert!(matches!(
+        failure,
+        connetto_client::ClientError::Session(message) if message == "sequence overflows storage"
+    ));
+    assert_eq!(effect_rows(&mut connection), provisional());
+    assert_eq!(connection.unsynced()[0].seq, sequence);
 }

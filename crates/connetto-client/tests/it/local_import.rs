@@ -601,3 +601,218 @@ struct Count {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     rows: i64,
 }
+
+pub(super) fn rewrite_archive_entry(
+    archive: &[u8],
+    path: &str,
+    mut rewrite: impl FnMut(Vec<u8>) -> Vec<u8>,
+) -> Vec<u8> {
+    use std::io::{Cursor, Read as _, Write as _};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(archive)).expect("archive");
+    let mut target = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut replaced = false;
+    for index in 0..source.len() {
+        let mut entry = source.by_index(index).expect("entry");
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("read entry");
+        if entry.name() == path {
+            bytes = rewrite(bytes);
+            replaced = true;
+        }
+        target
+            .start_file(entry.name(), zip::write::SimpleFileOptions::default())
+            .expect("start entry");
+        target.write_all(&bytes).expect("write entry");
+    }
+    assert!(replaced);
+    target.finish().expect("finish archive").into_inner()
+}
+
+#[tokio::test]
+async fn malformed_archived_derived_bytes_roll_back_primary_and_device_only_rows() {
+    let schema = format!(
+        "{SYNCED_DDL}
+         CREATE TABLE effects (id INTEGER PRIMARY KEY);
+         CREATE TRIGGER derive AFTER INSERT ON items
+         WHEN NOT connetto_write_exempt() BEGIN
+             SELECT connetto_derived_write(1);
+             INSERT INTO effects VALUES (NEW.id);
+             SELECT connetto_derived_write(-1);
+         END;"
+    );
+    let mut source = device(&schema, TIER_DDL, "alice").await;
+    write_offline(
+        &mut source,
+        "INSERT INTO drafts VALUES (1, 'draft'); INSERT INTO items VALUES (1, 'item', NULL)",
+    )
+    .await;
+    let derived: Vec<u8> = diesel::select(diesel::dsl::sql::<diesel::sql_types::Binary>(
+        "(SELECT changeset FROM _connetto_derived LIMIT 1)",
+    ))
+    .get_result(source.conn.conn())
+    .expect("captured derived bytes");
+    let archive = source
+        .conn
+        .export_local_data(ExportScope::Unsynced, Vec::new())
+        .expect("export");
+    let malformed = rewrite_archive_entry(&archive, "pending.changesets", |bytes| {
+        let mut pending = zstd::decode_all(bytes.as_slice()).expect("pending bytes");
+        let offset = pending
+            .windows(derived.len())
+            .position(|window| window == derived)
+            .expect("derived field");
+        pending[offset] = 0;
+        zstd::encode_all(pending.as_slice(), 3).expect("compress pending")
+    });
+    let mut target = device(&schema, TIER_DDL, "alice").await;
+    let plan = target
+        .conn
+        .import_local_data(std::io::Cursor::new(malformed))
+        .expect("plan accepts the declared queue");
+    assert!(matches!(
+        target
+            .conn
+            .apply_import(&plan, &ImportChoices::keeping_the_file()),
+        Err(ClientError::Import(_))
+    ));
+    assert_eq!(drafts(&mut target.conn), [] as [DraftRow; 0]);
+    assert_eq!(items(&mut target.conn), [] as [ItemRow; 0]);
+    assert!(queued(&mut target.conn).is_empty());
+}
+
+#[tokio::test]
+async fn an_archived_settlement_beyond_storage_range_restores_nothing() {
+    let mut source = device(SYNCED_DDL, TIER_DDL, "alice").await;
+    write_offline(&mut source, "INSERT INTO items VALUES (1, 'item', NULL)").await;
+    let archive = source
+        .conn
+        .export_local_data(ExportScope::Unsynced, Vec::new())
+        .expect("export");
+    let malformed = rewrite_archive_entry(&archive, "manifest.json", |bytes| {
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).expect("manifest");
+        manifest["derived_marks"] = serde_json::to_value(vec![(
+            connetto_core::messages::WriterRef::Number(1),
+            u64::MAX,
+        )])
+        .expect("marks");
+        serde_json::to_vec(&manifest).expect("encode manifest")
+    });
+    let mut target = device(SYNCED_DDL, TIER_DDL, "alice").await;
+    let plan = target
+        .conn
+        .import_local_data(std::io::Cursor::new(malformed))
+        .expect("plan");
+    assert!(matches!(
+        target.conn.apply_import(&plan, &ImportChoices::keeping_the_file()),
+        Err(ClientError::Session(message)) if message == "sequence overflows storage"
+    ));
+    assert_eq!(items(&mut target.conn), [] as [ItemRow; 0]);
+    assert!(queued(&mut target.conn).is_empty());
+}
+
+async fn reject_imported_patchset(derived: bool) {
+    use connetto_core::messages::{ControlMessage, MutationReject, MutationRejectReason};
+    use connetto_core::traits::IncomingFrame;
+    use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
+
+    let mut source = device(SYNCED_DDL, TIER_DDL, "alice").await;
+    write_offline(
+        &mut source,
+        "INSERT INTO items VALUES (1, 'uploaded', NULL)",
+    )
+    .await;
+    let archive = source
+        .conn
+        .export_local_data(ExportScope::Unsynced, Vec::new())
+        .expect("export");
+    let table = SimpleTable::new("items", &[("id", ""), ("label", ""), ("payload", "")], &[0]);
+    let patchset = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+        .insert(
+            Insert::from(table)
+                .set(0, Value::Integer(1))
+                .unwrap()
+                .set(1, Value::Text("local".to_owned()))
+                .unwrap()
+                .set(2, Value::Null)
+                .unwrap(),
+        )
+        .build();
+    let altered = rewrite_archive_entry(&archive, "pending.changesets", |bytes| {
+        let mut pending = zstd::decode_all(bytes.as_slice()).expect("pending");
+        if derived {
+            let empty_fields = pending.len() - 17;
+            assert!(pending[empty_fields..].iter().all(|byte| *byte == 0));
+            pending.truncate(empty_fields);
+            pending.extend_from_slice(&u64::try_from(patchset.len()).unwrap().to_be_bytes());
+            pending.extend_from_slice(&patchset);
+            pending.extend_from_slice(&0_u64.to_be_bytes());
+            pending.push(0);
+        } else {
+            assert_eq!(pending.pop(), Some(0));
+            pending.push(1);
+            pending.extend_from_slice(&u64::try_from(patchset.len()).unwrap().to_be_bytes());
+            pending.extend_from_slice(&patchset);
+        }
+        zstd::encode_all(pending.as_slice(), 3).expect("compress pending")
+    });
+    let mut target = device(SYNCED_DDL, TIER_DDL, "alice").await;
+    let plan = target
+        .conn
+        .import_local_data(std::io::Cursor::new(altered))
+        .expect("plan");
+    target
+        .conn
+        .apply_import(&plan, &ImportChoices::keeping_the_file())
+        .expect("restore patchset");
+    let restored_label = if derived { "uploaded" } else { "local" };
+    assert_eq!(items(&mut target.conn)[0].label, restored_label);
+    let sequence = target.conn.unsynced()[0].seq;
+    if derived {
+        write_offline(&mut target, "UPDATE items SET label = 'later' WHERE id = 1").await;
+    }
+    target
+        .conn
+        .attach(FakeTransport::accepting_then_delivering([
+            IncomingFrame::Control(ControlMessage::MutationReject(MutationReject {
+                client_seq: sequence,
+                reason: MutationRejectReason::Unauthorized,
+            })),
+        ]))
+        .await
+        .expect("attach");
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match target.conn.pump_one().await {
+                Err(error) => break error,
+                Ok(connetto_client::ClientEvent::Closed) => panic!("missing refusal"),
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("IMPORTED-PATCHSET-REFUSAL deadline");
+    let expected = if derived {
+        "a derived capture is not a changeset"
+    } else {
+        "inverting rejected changeset"
+    };
+    assert!(
+        matches!(&failure, ClientError::Apply(message) if message.contains(expected)),
+        "{failure:?}"
+    );
+    assert_eq!(
+        items(&mut target.conn)[0].label,
+        if derived { "later" } else { restored_label }
+    );
+}
+
+#[tokio::test]
+async fn an_imported_local_patchset_reports_its_missing_inverse_on_refusal() {
+    reject_imported_patchset(false).await;
+}
+
+#[tokio::test]
+async fn an_imported_derived_patchset_reports_its_missing_inverse_on_refusal() {
+    reject_imported_patchset(true).await;
+}

@@ -267,6 +267,145 @@ async fn derived_shared_insert_update_delete_are_identity_local_and_before_trigg
 }
 
 #[tokio::test]
+async fn overlay_writes_report_logical_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    connection.take_changed();
+    derive(&mut connection).await;
+    assert_eq!(rows(&mut connection), provisional());
+    let changed = connection.take_changed();
+    assert!(changed.iter().any(|table| table == "actions"));
+    assert!(changed.iter().any(|table| table == "effects"));
+    assert!(
+        changed
+            .iter()
+            .all(|table| !table.ends_with("_rls_pg2sqlite_overlay"))
+    );
+}
+
+#[tokio::test]
+async fn carrying_an_overlay_entry_preserves_its_rows_until_the_new_writers_mark() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    derive(&mut connection).await;
+    server.say(IncomingFrame::Control(ControlMessage::FatalError(
+        connetto_core::messages::FatalError::new(
+            connetto_core::messages::FatalErrorReason::WriterRetired,
+        ),
+    )));
+    pump_until(&mut connection, |event| {
+        matches!(event, ClientEvent::ServerClosed { .. })
+    })
+    .await;
+    let replacement = Script::default();
+    let IncomingFrame::Control(ControlMessage::HandshakeAck(mut answer)) = support::handshake_ack()
+    else {
+        unreachable!()
+    };
+    answer.writer.as_mut().expect("grant").number = 7;
+    replacement.say(IncomingFrame::Control(ControlMessage::HandshakeAck(answer)));
+    connection
+        .attach(replacement.clone())
+        .await
+        .expect("new writer");
+    assert_eq!(rows(&mut connection), provisional());
+    assert_eq!(
+        connection.unsynced()[0].writer,
+        connetto_core::messages::WriterRef::Number(7)
+    );
+    settle(&mut connection, &replacement, 1).await;
+    assert_eq!(rows(&mut connection), baseline());
+}
+
+#[tokio::test]
+async fn archive_restore_preserves_overlay_rows_and_the_local_backing_inverse() {
+    let source_directory = tempfile::tempdir().unwrap();
+    let (mut source, source_server) = open(
+        source_directory.path(),
+        support::SharedKeys::default(),
+        "alice",
+    )
+    .await;
+    seed(&mut source, &source_server).await;
+    diesel::update(effects::table.filter(effects::id.eq(10)))
+        .set(effects::label.eq("backing-local"))
+        .execute(source.conn())
+        .unwrap();
+    diesel::insert_into(actions::table)
+        .values(actions::id.eq(1))
+        .execute(source.conn())
+        .unwrap();
+    diesel::update(effects::table.filter(effects::id.eq(10)))
+        .set(effects::label.eq("application"))
+        .execute(source.conn())
+        .unwrap();
+    source.push().await.unwrap().unwrap();
+    let archive = source
+        .export_local_data(connetto_client::ExportScope::Unsynced, Vec::new())
+        .unwrap();
+    let target_directory = tempfile::tempdir().unwrap();
+    let (mut target, target_server) = open(
+        target_directory.path(),
+        support::SharedKeys::default(),
+        "alice",
+    )
+    .await;
+    seed(&mut target, &target_server).await;
+    let plan = target
+        .import_local_data(std::io::Cursor::new(archive))
+        .unwrap();
+    let restored = target
+        .apply_import(&plan, &connetto_client::ImportChoices::keeping_the_file())
+        .unwrap();
+    assert_eq!(restored.writes_restored, 1);
+    assert_eq!(rows(&mut target), rows(&mut source));
+    let replacement = Script::default();
+    let IncomingFrame::Control(ControlMessage::HandshakeAck(mut answer)) = support::handshake_ack()
+    else {
+        unreachable!()
+    };
+    answer.writer.as_mut().expect("grant").number = 7;
+    replacement.say(IncomingFrame::Control(ControlMessage::HandshakeAck(answer)));
+    target
+        .attach(replacement.clone())
+        .await
+        .expect("restored writer");
+    let sequence = target.unsynced()[0].seq;
+    refuse(&mut target, &replacement, sequence).await;
+    assert_eq!(rows(&mut target), baseline());
+}
+
+#[tokio::test]
+async fn departure_inverts_multiple_local_backing_images_newest_first() {
+    for queue_last in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let keys = support::SharedKeys::default();
+        let (mut alice, _) = open(directory.path(), keys.clone(), "alice").await;
+        let (mut bob, server) = open(directory.path(), keys, "bob").await;
+        seed(&mut bob, &server).await;
+        for (identifier, label) in [(1, "first"), (2, "second")] {
+            diesel::update(effects::table.filter(effects::id.eq(10)))
+                .set(effects::label.eq(label))
+                .execute(alice.conn())
+                .unwrap();
+            diesel::insert_into(actions::table)
+                .values(actions::id.eq(identifier))
+                .execute(alice.conn())
+                .unwrap();
+            if identifier == 1 || queue_last {
+                alice.push().await.unwrap().unwrap();
+            }
+        }
+        alice.leave_shared_store(true).unwrap();
+        assert_eq!(rows(&mut bob), baseline());
+    }
+}
+
+#[tokio::test]
 async fn refused_shared_derivation_drops_only_the_authors_overlay() {
     let directory = tempfile::tempdir().unwrap();
     let keys = support::SharedKeys::default();
@@ -895,13 +1034,14 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
         directory: &std::path::Path,
         keys: support::SharedKeys,
         owner: &str,
+        policies: &str,
     ) -> (ConnettoConnection<Script>, Script) {
         let definition = format!("{SCHEMA}\nALTER TABLE effects ENABLE ROW LEVEL SECURITY;");
         let schema = SyncSchema::new(
             connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
                 connetto_translate::Documents::new(
                     &definition,
-                    POLICIES,
+                    policies,
                     connetto_test_harness::FIXTURE_ROLES,
                     connetto_test_harness::FIXTURE_READER,
                 ),
@@ -925,10 +1065,16 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
     }
 
     async fn fixture() -> Fixture {
+        fixture_with_policies(POLICIES).await
+    }
+
+    async fn fixture_with_policies(policies: &str) -> Fixture {
         let directory = tempfile::tempdir().unwrap();
         let keys = support::SharedKeys::default();
-        let (mut receiver, server) = open_policy(directory.path(), keys.clone(), "alice").await;
-        let (mut observer, observer_server) = open_policy(directory.path(), keys, "bob").await;
+        let (mut receiver, server) =
+            open_policy(directory.path(), keys.clone(), "alice", policies).await;
+        let (mut observer, observer_server) =
+            open_policy(directory.path(), keys, "bob", policies).await;
         seed(&mut observer, &observer_server).await;
         let sequence = derive(&mut receiver).await;
         assert_eq!(rows(&mut receiver), provisional());
@@ -1054,6 +1200,65 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
     }
 
     #[tokio::test]
+    async fn peer_insert_cannot_replace_a_row_whose_deletion_is_denied() {
+        let policies = POLICIES.replace(
+            "FOR DELETE USING (true)",
+            "FOR DELETE USING (current_setting('app.user_id', true) = 'alice')",
+        );
+        let mut fixture = fixture_with_policies(&policies).await;
+        let [body] = captured(
+            AUTHOR_SCHEMA,
+            [&|connection| {
+                diesel::insert_into(effects::table)
+                    .values((
+                        effects::id.eq(10),
+                        effects::label.eq("peer-replacement"),
+                        effects::stamp.eq("stamped"),
+                    ))
+                    .execute(connection.conn())
+                    .unwrap();
+            }],
+        )
+        .await;
+        assert!(matches!(
+            apply(&mut fixture.receiver, &body),
+            PeerApplyOutcome::Refused { .. }
+        ));
+        assert_eq!(rows(&mut fixture.receiver), provisional());
+        assert_eq!(rows(&mut fixture.observer), baseline());
+        settle(&mut fixture.receiver, &fixture.server, fixture.sequence).await;
+        assert_eq!(rows(&mut fixture.receiver), baseline());
+        assert_no_upload(&mut fixture).await;
+    }
+
+    #[tokio::test]
+    async fn retracting_a_peer_update_restores_shared_rows_beneath_the_overlay() {
+        let mut fixture = fixture().await;
+        let body = update_body(10, "peer-new").await;
+        assert!(matches!(
+            apply(&mut fixture.receiver, &body),
+            PeerApplyOutcome::Applied { .. }
+        ));
+        fixture
+            .receiver
+            .retract_peer_entry(
+                &author("overlay-peer", "peer-writer", Some("*")),
+                &connetto_core::exchange::Retraction {
+                    seq: 7,
+                    cause: connetto_core::exchange::RetractCause::Conflict,
+                },
+            )
+            .unwrap();
+        let mut expected = baseline();
+        expected[0].2 = "stamped".to_owned();
+        assert_eq!(rows(&mut fixture.receiver), provisional());
+        assert_eq!(rows(&mut fixture.observer), expected);
+        settle(&mut fixture.receiver, &fixture.server, fixture.sequence).await;
+        assert_eq!(rows(&mut fixture.receiver), expected);
+        assert_no_upload(&mut fixture).await;
+    }
+
+    #[tokio::test]
     async fn policy_denied_peer_update_preserves_overlay_and_shared_row() {
         let mut fixture = fixture().await;
         let body = update_body(10, "forbidden").await;
@@ -1089,4 +1294,42 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
         assert_eq!(rows(&mut fixture.observer), expected);
         assert_no_upload(&mut fixture).await;
     }
+}
+
+#[tokio::test]
+async fn malformed_held_overlay_archive_leaves_the_receiving_identity_unchanged() {
+    let source_directory = tempfile::tempdir().unwrap();
+    let (mut source, source_server) = open(
+        source_directory.path(),
+        support::SharedKeys::default(),
+        "alice",
+    )
+    .await;
+    seed(&mut source, &source_server).await;
+    let sequence = derive(&mut source).await;
+    acknowledge(&mut source, &source_server, sequence).await;
+    let archive = source
+        .export_local_data(connetto_client::ExportScope::Unsynced, Vec::new())
+        .unwrap();
+    let malformed =
+        super::local_import::rewrite_archive_entry(&archive, "held-overlays.patchset", |_| {
+            zstd::encode_all(b"invalid patchset".as_slice(), 3).unwrap()
+        });
+    let target_directory = tempfile::tempdir().unwrap();
+    let (mut target, target_server) = open(
+        target_directory.path(),
+        support::SharedKeys::default(),
+        "alice",
+    )
+    .await;
+    seed(&mut target, &target_server).await;
+    let plan = target
+        .import_local_data(std::io::Cursor::new(malformed))
+        .expect("plan");
+    assert!(matches!(
+        target.apply_import(&plan, &connetto_client::ImportChoices::keeping_the_file()),
+        Err(connetto_client::ClientError::Import(_))
+    ));
+    assert_eq!(rows(&mut target), baseline());
+    assert_eq!(target.unsynced(), [] as [connetto_client::UnsyncedWrite; 0]);
 }

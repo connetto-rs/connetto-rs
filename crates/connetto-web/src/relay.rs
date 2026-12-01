@@ -80,8 +80,8 @@ use connetto_client::reconnect::{ReconnectPolicy, Sleeper, TransportFactory};
 use connetto_client::{
     AffectedRow, ClientError, ClientEvent, ConnettoConnection, DrainTimer, ExportScope,
     GateAskOutcome, GateController, GateSink, ImportChoices, ImportOutcome, KeepaliveTimer,
-    PolicyTables, Refused, RelayNotice, ResendTimer, ShareKeyTimer, SystemClock, WriterGrant, WriterRequest,
-    replay_aborting, replica_schema, subscription_is_aggregate, subscription_tables,
+    PolicyTables, Refused, RelayNotice, ResendTimer, ShareKeyTimer, SystemClock, WriterGrant,
+    WriterRequest, replay_aborting, replica_schema, subscription_is_aggregate, subscription_tables,
 };
 use connetto_core::messages::{
     AggregateChange, AggregateColumns, AggregateUpdate, BulkMessage, ConflictRow, ControlMessage,
@@ -6988,18 +6988,19 @@ mod tests {
                 .get_mut(&(super::WriterRef::Number(1), 10))
                 .expect("route")
                 .acknowledged = true;
+            let forwards_status = matches!(
+                &event,
+                connetto_client::ClientEvent::SyncStatus(
+                    connetto_core::messages::SyncStatus::Connected
+                )
+            );
             super::handle_worker_event(&mut worker, &mut state, event).expect("boundary");
-            if matches!(
-                state.sync_status,
-                connetto_core::messages::SyncStatus::Connected
-            ) {
+            if forwards_status {
                 assert!(matches!(
                     author.try_recv().expect("connection status"),
-                    super::TabOut::Control(
-                        connetto_core::messages::ControlMessage::SyncStatus(
-                            connetto_core::messages::SyncStatus::Connected
-                        )
-                    )
+                    super::TabOut::Control(connetto_core::messages::ControlMessage::SyncStatus(
+                        connetto_core::messages::SyncStatus::Connected
+                    ))
                 ));
             }
             assert!(author.try_recv().is_err());
