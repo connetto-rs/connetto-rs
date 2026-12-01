@@ -883,7 +883,7 @@ fn replica_membership_ids(replica: &mut SqliteConnection) -> Vec<i32> {
 
 /// The operations one live patch carries, in order: an indirect delete is
 /// the membership move-out's signature, a plain delete the row verdict's.
-fn patch_ops(payload_zstd: &[u8]) -> Vec<String> {
+pub(super) fn patch_ops(payload_zstd: &[u8]) -> Vec<String> {
     let bytes = zstd::decode_all(payload_zstd).expect("decompress the live patch");
     let ParsedDiffSet::Patchset(set) = ParsedDiffSet::parse(&bytes).expect("parse the patchset")
     else {
@@ -1040,17 +1040,21 @@ async fn flip_scenario(label: &str, statements: &[FlipStatement]) {
 /// authorization path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_column_visibility_flip_must_withdraw_the_row() {
-    flip_scenario("the no-column flip, the update first", &FLIP_UPDATE_FIRST).await;
+    Box::pin(flip_scenario(
+        "the no-column flip, the update first",
+        &FLIP_UPDATE_FIRST,
+    ))
+    .await;
 }
 
 /// The same flip, the membership leaving before the no-op update, which the
 /// row path answers against a store that already moved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_column_flip_withdraws_the_row_when_the_membership_leaves_first() {
-    flip_scenario(
+    Box::pin(flip_scenario(
         "the no-column flip, the membership first",
         &FLIP_DELETE_FIRST,
-    )
+    ))
     .await;
 }
 
@@ -1058,5 +1062,9 @@ async fn a_no_column_flip_withdraws_the_row_when_the_membership_leaves_first() {
 /// subscribed table in the transaction at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_membership_leave_alone_withdraws_the_row() {
-    flip_scenario("the membership leave alone", &FLIP_DELETE_ALONE).await;
+    Box::pin(flip_scenario(
+        "the membership leave alone",
+        &FLIP_DELETE_ALONE,
+    ))
+    .await;
 }

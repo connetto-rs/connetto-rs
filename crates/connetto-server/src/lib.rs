@@ -56,6 +56,7 @@ pub mod epoch;
 pub mod fence;
 pub mod guard;
 mod key_filter;
+pub mod kind_grants;
 mod manager_builder;
 pub mod materializer;
 pub mod openfga;
@@ -133,8 +134,9 @@ pub use manager_builder::ManagerBuilder;
 pub use materializer::MaterializerBuilder;
 pub use materializer::{
     CallerMappings, ComputedCapture, ComputedChange, Dispatched, Drained, FoldSeeded, MatchedPatch,
-    Materializer, MaterializerError, ReadConnector, Registration, RuntimeVersionColumn,
-    RuntimeWritableCatalog, RuntimeWritableCatalogBuilder, SeedPlan, SqliteRegistration,
+    Materializer, MaterializerError, ReadConnector, Registration, RequestCaller,
+    RuntimeVersionColumn, RuntimeWritableCatalog, RuntimeWritableCatalogBuilder, SeedPlan,
+    SqliteRegistration,
 };
 pub use oplog::{
     CHANGE_OP_TYPE, CatchupDecision, ChangeOp, ChangeOpSql, ChangeRecord, Commits, InMemoryOplog,

@@ -20,6 +20,10 @@ SCCACHE_VERSION=v0.18.0
 WASM_PACK_VERSION=0.14.0
 CACHE=/srv/cache
 
+echo "== No apt run of the system's own, which would hold apt's locks while a job's apt-get waits on them"
+systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+systemctl mask --now apt-daily.service apt-daily-upgrade.service
+
 echo "== packages"
 apt-get update
 apt-get install -y --no-install-recommends \

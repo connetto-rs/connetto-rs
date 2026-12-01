@@ -13,7 +13,7 @@ use connetto_server::builder::{
     Database, OidcProvider, OpenFga, ServerBuilder, ServerSchema, TokenKeys,
 };
 use connetto_server::epoch::POLICY_CHANGES_TRIGGER_DDL;
-use connetto_server::{OidcProviderConfig, WebSocketTransport};
+use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::relay::Relay;
 use connetto_test_harness::server_fixture::{
     PG_DDL, PG_SERIAL, exec, mint_token, reset_fixture, served_major, signing_keys, with_user_url,
@@ -30,7 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::lifecycle::{BOUND, admin_pool, next_control, wait_ready};
 
-const NEVER: Duration = Duration::from_secs(3600);
+pub(super) const NEVER: Duration = Duration::from_secs(3600);
 const KEEP_DDL: &str = "CREATE TABLE keep (id INT PRIMARY KEY, body TEXT, order_id INT);";
 const POLICY: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n\
     CREATE POLICY orders_live ON orders USING (quantity > 0);";
@@ -52,9 +52,9 @@ fn policies(helper: bool) -> String {
     }
 }
 
-type Client = WebSocketTransport<TcpStream>;
+pub(super) type Client = WebSocketTransport<TcpStream>;
 
-struct Running {
+pub(super) struct Running {
     address: String,
     token: String,
     user: String,
@@ -67,13 +67,27 @@ struct Running {
 }
 
 impl Running {
-    async fn start(fixture: &Fixture, interval: Duration, helper: bool) -> Self {
+    pub(super) async fn start(fixture: &Fixture, interval: Duration, helper: bool) -> Self {
         Self::start_over(
             fixture,
             interval,
             helper,
             fixture.admin_url(),
             fixture.fga_url().await,
+            FIXTURE_ROLES,
+        )
+        .await
+    }
+
+    /// A server whose kinds' client copies are translated from `roles`.
+    pub(super) async fn start_with_roles(fixture: &Fixture, roles: &str) -> Self {
+        Self::start_over(
+            fixture,
+            NEVER,
+            false,
+            fixture.admin_url(),
+            fixture.fga_url().await,
+            roles,
         )
         .await
     }
@@ -84,6 +98,7 @@ impl Running {
         helper: bool,
         owner_url: &str,
         authorization_url: &str,
+        roles: &str,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address").to_string();
@@ -101,7 +116,7 @@ impl Running {
             ServerSchema::new(
                 format!("{PG_DDL}\n{KEEP_DDL}"),
                 policies,
-                FIXTURE_ROLES,
+                roles.to_owned(),
                 FIXTURE_READER,
             ),
             TokenKeys::from_pem(
@@ -114,6 +129,7 @@ impl Running {
         .publication(PUBLICATION)
         .oplog_table(OPLOG_TABLE)
         .drift_reconciliation(interval)
+        .writable(RuntimeWritableCatalog::builder().writable("orders").build())
         .oidc_providers(vec![OidcProvider::Generic(
             OidcProviderConfig::new(
                 MOCK_OAUTH_PROVIDER,
@@ -147,15 +163,41 @@ impl Running {
     }
 
     async fn connect(&self, identity: &str, cursor: Option<Cursor>) -> Client {
+        self.connect_as(identity, Some(&self.token), cursor).await
+    }
+
+    /// A connection holding no login, so it acts as the anonymous kind.
+    pub(super) async fn connect_anonymous(&self, identity: &str) -> Client {
+        self.connect_as(identity, None, None).await
+    }
+
+    /// A signed-in connection carrying the run's token that resumes from `cursor`.
+    pub(super) async fn connect_signed_in_from(&self, identity: &str, cursor: Cursor) -> Client {
+        self.connect(identity, Some(cursor)).await
+    }
+
+    /// A signed-in connection carrying the run's token.
+    pub(super) async fn connect_signed_in(&self, identity: &str) -> Client {
+        self.connect(identity, None).await
+    }
+
+    async fn connect_as(
+        &self,
+        identity: &str,
+        token: Option<&str>,
+        cursor: Option<Cursor>,
+    ) -> Client {
         tokio::time::timeout(BOUND, async {
             let stream = TcpStream::connect(&self.address).await.expect("connect");
             let mut client =
                 WebSocketTransport::connect(&format!("ws://{}/sync", self.address), stream)
                     .await
                     .expect("websocket");
-            let mut handshake = Handshake::new(PROTOCOL_VERSION, identity)
-                .with_major(served_major())
-                .with_grant(Grant::new(&self.token));
+            let mut handshake =
+                Handshake::new(PROTOCOL_VERSION, identity).with_major(served_major());
+            if let Some(token) = token {
+                handshake = handshake.with_grant(Grant::new(token));
+            }
             if let Some(cursor) = cursor {
                 handshake = handshake
                     .with_cursor(cursor)
@@ -179,7 +221,7 @@ impl Running {
         .expect("bounded connection")
     }
 
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         self.shutdown
             .take()
             .expect("shutdown sender")
@@ -229,7 +271,7 @@ impl Drop for Running {
     }
 }
 
-async fn setup(fixture: &Fixture, helper: bool) {
+pub(super) async fn setup(fixture: &Fixture, helper: bool) {
     let pool = admin_pool(fixture).await;
     exec(
         &pool,
@@ -264,7 +306,7 @@ async fn setup(fixture: &Fixture, helper: bool) {
     fixture.provision_auth_tables().await;
 }
 
-async fn subscribe(client: &mut Client, subscription: &str, table: &str) {
+pub(super) async fn subscribe(client: &mut Client, subscription: &str, table: &str) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
             sub_id: subscription.to_owned(),
@@ -292,13 +334,28 @@ fn inserted_ids(bytes: &[u8]) -> BTreeSet<i64> {
         .collect()
 }
 
-async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeSet<i64>, Cursor) {
+pub(super) async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeSet<i64>, Cursor) {
+    let (patches, cursor) = snapshot_patches(client, subscription).await;
+    (
+        patches
+            .iter()
+            .flat_map(|patch| inserted_ids(patch))
+            .collect(),
+        cursor,
+    )
+}
+
+/// Every compressed patch of the snapshot `client` receives for `subscription`, and its cursor.
+pub(super) async fn snapshot_patches(
+    client: &mut Client,
+    subscription: &str,
+) -> (Vec<Vec<u8>>, Cursor) {
     tokio::time::timeout(BOUND, async {
         let ControlMessage::SnapshotBegin(begin) = next_control(client).await else {
             panic!("expected snapshot begin");
         };
         assert_eq!(begin.sub_id, subscription);
-        let mut identities = BTreeSet::new();
+        let mut patches = Vec::new();
         loop {
             match client
                 .recv()
@@ -308,7 +365,7 @@ async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeSet<i64>, Cu
             {
                 IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) => {
                     assert_eq!(patch.sub_id, subscription);
-                    identities.extend(inserted_ids(&patch.patchset_zstd));
+                    patches.push(patch.patchset_zstd);
                     client
                         .send_control(ControlMessage::AckCredits(AckCredits { credits: 1 }))
                         .await
@@ -316,7 +373,7 @@ async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeSet<i64>, Cu
                 }
                 IncomingFrame::Control(ControlMessage::SnapshotEnd(end)) => {
                     assert_eq!(end.sub_id, subscription);
-                    return (identities, end.cursor);
+                    return (patches, end.cursor);
                 }
                 other => panic!("unexpected snapshot frame {other:?}"),
             }
@@ -326,7 +383,7 @@ async fn snapshot(client: &mut Client, subscription: &str) -> (BTreeSet<i64>, Cu
     .expect("bounded snapshot")
 }
 
-async fn replacement(client: &mut Client, subscription: &str) -> BTreeSet<i64> {
+pub(super) async fn replacement(client: &mut Client, subscription: &str) -> BTreeSet<i64> {
     let ControlMessage::FullResyncRequired(resync) = next_control(client).await else {
         panic!("expected authorization replacement");
     };
@@ -563,6 +620,31 @@ async fn unsupported_live_policy_refuses_only_its_table() {
     fixture
         .exec("INSERT INTO keep VALUES (2, 'still flowing')")
         .await;
+    assert_eq!(
+        next_live_patch(&mut client, "keep").await,
+        BTreeSet::from([2]),
+        "sibling keeps flowing",
+    );
+    drop(client);
+    server.stop().await;
+}
+
+/// The ids the next live patch of `subscription` inserts, passing over
+/// revocation updates.
+pub(super) async fn next_live_patch(client: &mut Client, subscription: &str) -> BTreeSet<i64> {
+    inserted_ids(&next_live_payload(client, subscription).await)
+}
+
+/// The compressed patchset of the next live patch of `subscription`, passing
+/// over revocation updates.
+pub(super) async fn next_live_payload(client: &mut Client, subscription: &str) -> Vec<u8> {
+    let (sub_id, patch) = next_live_bytes(client).await;
+    assert_eq!(sub_id, subscription);
+    patch
+}
+
+/// The subscription and the compressed patch of the next live patch `client` receives.
+pub(super) async fn next_live_bytes(client: &mut Client) -> (String, Vec<u8>) {
     tokio::time::timeout(BOUND, async {
         loop {
             match client
@@ -572,19 +654,15 @@ async fn unsupported_live_policy_refuses_only_its_table() {
                 .expect("open transport")
             {
                 IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
-                    assert_eq!(patch.sub_id, "keep");
-                    assert_eq!(inserted_ids(&patch.patchset_zstd), BTreeSet::from([2]));
-                    break;
+                    return (patch.sub_id, patch.patchset_zstd);
                 }
                 IncomingFrame::Control(ControlMessage::RevocationUpdate(_)) => {}
-                other => panic!("unexpected sibling frame {other:?}"),
+                other => panic!("unexpected live frame {other:?}"),
             }
         }
     })
     .await
-    .expect("sibling keeps flowing");
-    drop(client);
-    server.stop().await;
+    .expect("a live patch arrives")
 }
 
 #[tokio::test]
@@ -725,6 +803,7 @@ async fn authorization_outage_holds_a_rules_follow_and_resumes_before_later_rows
         false,
         fixture.admin_url(),
         &authorization_url,
+        FIXTURE_ROLES,
     )
     .await;
     let (mut client, _) = initial(&fixture, &server, "authorization-outage").await;
@@ -759,7 +838,15 @@ async fn database_outage_during_fact_reconciliation_holds_and_resumes_the_follow
     setup(&fixture, false).await;
     let (mut authorization, authorization_url) = relay_to(fixture.fga_url().await).await;
     let (mut database, owner_url) = relay_to(fixture.admin_url()).await;
-    let server = Running::start_over(&fixture, NEVER, false, &owner_url, &authorization_url).await;
+    let server = Running::start_over(
+        &fixture,
+        NEVER,
+        false,
+        &owner_url,
+        &authorization_url,
+        FIXTURE_ROLES,
+    )
+    .await;
     let (mut client, _) = initial(&fixture, &server, "database-outage").await;
     tokio::time::timeout(BOUND, authorization.stop())
         .await
@@ -804,6 +891,7 @@ async fn shutdown_abandons_a_held_follow_without_restoring_authorization() {
         false,
         fixture.admin_url(),
         &authorization_url,
+        FIXTURE_ROLES,
     )
     .await;
     let (mut client, _) = initial(&fixture, &server, "shutdown-follow").await;

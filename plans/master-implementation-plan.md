@@ -67,12 +67,14 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 | [R80](#r80-peer-sync-in-every-demo) | in progress | R108 slice 3 and R118 slices 1 to 7, for slice 3 and every slice after it | The camp flow in every native-capable demo on Android, iOS, iPadOS, macOS and Linux, the demo's schema on connetto-schema with generated models, and the grown phone and home runs. Windows is outside it |  | [#550](https://github.com/connetto-rs/connetto-rs/pull/550), [#560](https://github.com/connetto-rs/connetto-rs/pull/560) |
 | R107 | done |  | The expand and contract procedure for a major change, the old major's sunset sent on every handshake acknowledgement and enforced at its instant, a running server refusing only the tables whose live shape or replica identity no longer matches its catalog, live and from its first connect, and a server that follows every change of a table's live policies, reached helpers and grants, marked in the stream by `connetto_policy_changes` and its optional event trigger, by replacing every subscription over the changed table | The Docker-gated [catalog_reads.rs](../crates/connetto-server/tests/it/catalog_reads.rs), an added nullable column leaving the old major's reads and writes in its catalog's shape, [sunset.rs](../crates/connetto-client/tests/it/sunset.rs), the sunset raised as an event and enforced on the next handshake and on a live connection, [drift_refusal.rs](../crates/connetto-server/tests/it/drift_refusal.rs), a dropped column refusing only its table, live, before boot and through reconciliation, and [live_rules.rs](../crates/connetto-server/tests/it/live_rules.rs), a tightened policy replacing a subscriber's rows and judging later events under it, a helper change followed at its commit through the event trigger and within a reconciliation interval without one, an untranslatable live policy refusing only its table, and a client offline across a change resyncing, whether the change came at runtime or between processes | [#369](https://github.com/connetto-rs/connetto-rs/pull/369), [#397](https://github.com/connetto-rs/connetto-rs/pull/397), [#581](https://github.com/connetto-rs/connetto-rs/pull/581), [#596](https://github.com/connetto-rs/connetto-rs/pull/596), [#616](https://github.com/connetto-rs/connetto-rs/pull/616) |
 | [R107-MySQL](#r107-mysql-refused-tables-on-mysql-and-mariadb) | not started |  | subql's drift guard on MySQL and MariaDB, through a Maxwell change source and a live read over `my_diesel` |  |  |
-| [R108](#r108-caller-kinds-as-database-roles) | in progress | sql-traits' privileges and effective policies for both translators, and rls2fga translating R107's live model, for slices 3 to 5. R99, for the bot kinds | Caller kinds as database roles, every startup refusal before OpenFGA, five flat kind roles switched per transaction, grants per kind read from the live database, and a client copy per kind |  | [#498](https://github.com/connetto-rs/connetto-rs/pull/498), [#609](https://github.com/connetto-rs/connetto-rs/pull/609), [#614](https://github.com/connetto-rs/connetto-rs/pull/614) |
+| [R108](#r108-caller-kinds-as-database-roles) | in progress | R99, for the bot kinds | Caller kinds as database roles, every startup refusal before OpenFGA, five flat kind roles switched per transaction, grants per kind read from the live database, and a client copy per kind |  | [#498](https://github.com/connetto-rs/connetto-rs/pull/498), [#609](https://github.com/connetto-rs/connetto-rs/pull/609), [#614](https://github.com/connetto-rs/connetto-rs/pull/614), [#622](https://github.com/connetto-rs/connetto-rs/pull/622), [#629](https://github.com/connetto-rs/connetto-rs/pull/629) |
 | [R118](#r118-connetto-on-the-standard-schema) | not started | R108 slice 3, for slices 5 to 8 | connetto translating and serving connetto-schema per kind, its core modelling bots and agents and its connetto layer holding every connetto table, share keys on share links, the verified email bound, and connetto-schema as the one bot registry |  |  |
 | [R110](#r110-a-session-bound-by-provider-staleness) | not started |  | Session lifetime bounded by the time since the identity provider last confirmed the user, replacing the fixed idle window and ceiling |  |  |
 | [R111](#r111-a-durable-replica-where-opfs-is-refused) | blocked | the JSPI IndexedDB VFS upstream in `sqlite-wasm-rs` | A durable browser replica on IndexedDB through JSPI where OPFS is refused, memory kept only where JSPI is missing |  |  |
 | [R112](#r112-an-apple-peer-to-peer-link) | not started |  | A link between Apple devices over Apple's peer-to-peer Wi-Fi, for an all-Apple group with no hotspot host and no shared network, after its gate run and open points |  |  |
 | [R113](#r113-tests-that-wait-on-events) | blocked | Refreshed dependency graph | CI-backed sequential test and event-hook fixes, ranked by downstream impact and observed flakiness, with targeted repetition only | | |
+| [R119](#r119-end-to-end-encryption-a-design) | not started |  | A design, end-to-end encrypted user data that only the user and the principals they share it with can read, with [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as its normative record and the build phases derived from it |  |  |
+| [R120](#r120-disk-encryption-for-a-deployment) | not started |  | At-rest protection for everything a deployment holds, researched and documented in chapter 20, the recipe shipped as `examples/demo-stack` scripts a CI job runs on a VM, and a startup refusal of an unencrypted location unless the deployment acknowledges it |  |  |
 | [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 2 to 5, the browser on `sqlite-wasm-rs` 0.6 and then on SQLCipher, one open contract, the capability and hardening proof, and SQLCipher 4.20.0 |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402) |
 | R117 | done |  | Aggregate values, group keys and computed rows carried and rested in the replica's storage encoding, one `STRICT` table per statistic, decoded through diesel's `FromSql` into any type a generated model loads, and grouped watches over local tables answered by re-execution | The Docker-gated [typed_statistics.rs](../crates/connetto-client/tests/it/typed_statistics.rs), a uuid group key, a `BYTEA` key whose two values differ only in invalid UTF-8 and a `max` over a `TimestampUTC` column decoding into the application's types on a fresh subscribe, after a reconnect and after an offline restart, each resting byte-identical to the replica's rows of its column | [#597](https://github.com/connetto-rs/connetto-rs/pull/597), [#604](https://github.com/connetto-rs/connetto-rs/pull/604), [#606](https://github.com/connetto-rs/connetto-rs/pull/606) |
 | R0 | done | | The always-on change-path counters in `counters.rs` and the `fanout_load` harness that priced the dispatch loop, with the ceiling measured as one sequential visibility round trip per subscriber per event and the lock wait at zero | [fanout_counters.rs](../crates/connetto-test-harness/tests/it/fanout_counters.rs), [fanout_load.rs](../crates/connetto-test-harness/tests/it/fanout_load.rs) | |
@@ -1161,10 +1163,11 @@ Every caller reaches Postgres through connetto's one reader role, and a policy t
 
 1. **Refusals before OpenFGA.** Step 1. Merged.
 2. **One deployment description.** Step 2, in two pull requests. The first builds the description from the roles document and hands it to both translators, and waits on subql's follow-up to rls2fga's acting roles, which every check now states. The second is the preflight refusals of the reader role. Merged as [#498](https://github.com/connetto-rs/connetto-rs/pull/498) and [#609](https://github.com/connetto-rs/connetto-rs/pull/609).
-3. **The kind roles.** Steps 3 to 5. In one pull request with slice 4. The two bot kinds take effect once R99 gives bots their logins.
-4. **The client copy per kind.** Step 6. In one pull request with slice 3.
-5. **Refusing what a kind lacks.** Step 7. Needs slices 3 and 4.
+3. **The kind roles.** Steps 3 to 5. Merged with slice 4 as [#622](https://github.com/connetto-rs/connetto-rs/pull/622). The two bot kinds take effect once R99 gives bots their logins.
+4. **The client copy per kind.** Step 6. Merged with slice 3 as [#622](https://github.com/connetto-rs/connetto-rs/pull/622).
+5. **Refusing what a kind lacks.** Step 7. An insert's `NULL` in a column the kind holds no `INSERT` on counts as not assigned, and the server leaves that column out of its `INSERT` through sqlite-diff-rs's `Adapter::omits_from_insert` ([connetto-rs/sqlite-diff-rs#131](https://github.com/connetto-rs/sqlite-diff-rs/pull/131)). Merged as [#629](https://github.com/connetto-rs/connetto-rs/pull/629).
 6. **Unset settings bound empty.** Step 8. Merged as [#614](https://github.com/connetto-rs/connetto-rs/pull/614).
+7. **A kind reading part of a table.** A row subscription from a kind that may `SELECT` only some columns of a table is served with rows narrowed to those columns, in its snapshot, its live patches and its catch-up. The kind's copy stores the columns it cannot read as `NULL`, since pg2sqlite's backing table declares no `NOT NULL` or `CHECK` on them ([connetto-rs/pg2sqlite#559](https://github.com/connetto-rs/pg2sqlite/pull/559)). Waits on pg2sqlite leaving to the server a foreign key into a column the kind cannot read (upstream request `withheld-referenced-column`). A live update touching only hidden columns of a row the subscription keeps sends it nothing, through subql's kept-row verdict ([connetto-rs/subql#357](https://github.com/connetto-rs/subql/pull/357)), and a catch-up still sends the narrowed patch.
 
 ### Steps
 
@@ -1398,6 +1401,139 @@ Use CI history as the source of flakiness evidence. After an edit, hammer only t
 ### Done when
 
 No wait in the workspace synchronises on a timer except sites carrying an `expect` and a reason, the clippy guard refuses a new one, and each converted test passes its targeted repetition run.
+
+---
+
+## R119: end-to-end encryption, a design
+
+**Status.** NOT STARTED. Minted 2026-11-29 with the maintainer as a design, the way R24, R25 and R30 were. Its deliverable is [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as the normative record, every open point below settled there, and the build phases derived from it.
+
+**Blocked on** nothing.
+
+**Changes state.** None, since a design writes no code. Each derived phase names its own, and one touching connetto-schema's core or R74's enrolment tables carries R118 or R74 as a dependency while either is unfinished.
+
+### Purpose
+
+Protected user data must be readable only by the user and by whoever the user shares it with. Today every row and every file chunk is plaintext to the server process, the database, its backups, its standbys and its operators, and the replica is encrypted only at rest on the device ([chapter 14](../docs/architecture/14-at-rest-encryption.md)). This phase designs encryption on the user's devices, so the server stores and relays ciphertext and never holds a key that opens it, and a compromised server learns no sealed plaintext.
+
+### Decisions, taken with the maintainer on 2026-11-29
+
+Chapter 22 carries each as a **Decided** statement.
+
+1. **The adversary is the server.** A sealed value is readable only by the user and the principals the user shared its key with. The server, its database, its backups and its operators hold only ciphertext, wrapped keys and public keys.
+2. **The key tables live in connetto-schema's core.** Every deployment on the standard schema has them, and rls2fga and pg2sqlite translate their policies like those of any other core table.
+3. **No cryptography runs on the server.** No `pgcrypto` or `pgsodium` call encrypts or decrypts sealed data, and no key that opens sealed data reaches the server, its logs or its SQL.
+4. **Declared columns of a sealed resource are sealed.** The schema declares which columns can be sealed. A resource is marked sealed when it is created and stays sealed, its declared columns are ciphertext, and it is never granted to `everyone` or `signed_in`, so public material stays plaintext and moderatable on the server.
+5. **Every defence against a compromised server is in scope.** Signed grants and memberships, signed wraps and writes, key transparency for public keys, and rollback and fork detection.
+6. **Files are in scope.** A sealed resource's files are sealed with it.
+7. **Bots reach sealed data by an explicit share.** An installation has its own key pair and opens a sealed resource only once it is shared with that installation, like any user. A delegated agent (R99 decision 9) never receives a user's keys.
+8. **The browser seals.** The web client seals and opens like a native one and publishes a WAICT integrity manifest, so a browser enforcing WAICT refuses modified code. Chapter 22 states that a browser without it trusts whatever code the server serves.
+9. **Recovery is an offline recovery code plus a synced passkey.** A user who loses every device, the code and the passkey loses the sealed data, and no key escrow exists on the server.
+10. **A user fetches the public keys of the principals the user can already name in a grant**, so key lookup reveals nothing granting does not.
+11. **Abuse is answered by franked reports and a share cap.** A recipient reports sealed content with a franking proof that the reported principal sent it, operators act on reports through R36's bans, and a cap the deployment sets bounds how many principals and links a sealed resource reaches. No device scans content before sealing it.
+
+### The design this phase starts from
+
+The shape presented to the maintainer on 2026-11-29, following Jazz groups, Keyhive, Proton Drive and Matrix cross-signing, which chapter 22 records as proposed until this phase settles it.
+
+- Every grantee that can hold keys, a user, an installation, a team, an organization or a link, has a key pair per epoch. `everyone` and `signed_in` hold none.
+- Every device of a user or an installation has an encryption key and a signing key, certified by a device the principal already trusts.
+- Every resource has a symmetric key per epoch.
+- Each wrap table mirrors a table the core already has. A principal's private key is sealed to its devices, a team or organization key to its members after `memberships`, `team_members` and `team_parents`, a resource key to a grantee after `grants`, and a child resource key under its parent's after `resource_parents` and the project of an ownable.
+- A sealed column carries its key epoch, its ciphertext under XChaCha20-Poly1305 with the table, row, column and epoch as associated data, its author device and a signature.
+- A removal of access marks the affected keys due for rotation through a trigger, and the marker reaches clients through subql. The next client allowed to share mints the next epoch, wraps it to the remaining holders and re-wraps the descendants. A removed party keeps what it already decrypted.
+
+### Open points
+
+Settled with the maintainer one at a time, each recorded in chapter 22 with its rejected alternatives.
+
+1. **Where the client seals.** The sync layer seals on upload and opens on arrival, so the replica keeps plaintext under the replica key and local queries, pg2sqlite's local policy checks and search keep working, or the replica keeps ciphertext and the application opens values.
+2. **How authorization is signed.** Signing devices and signatures on the `grants`, `memberships` and `team_members` rows themselves, or a separate signed log, and how the rows R118 decision 8 has triggers derive are signed.
+3. **Readers and writers.** Both roles hold the same key, so only signatures checked against the signed grant history keep a reader from writing a sealed value other clients accept.
+4. **Device keys.** A P-256 key in the same chip as R74's signing key, used through HPKE's DHKEM(P-256), or an X25519 key in the stores of R51 to R53 and R71, and whether shares wrap to a principal key each device unwraps or to every device.
+5. **Key transparency and fork detection.** Which log, who audits it, and how rollback and fork detection hold under R77's offline exchange between peers.
+6. **Share links.** R118 decision 3 makes a minted link key the `share_links` id. A sealed resource also needs a decryption secret in the link's URL fragment, which the server never receives, and the link grantee's key pair derived from it.
+7. **The share cap.** What it counts, direct grantees, links, or the principals reached through teams and organizations, and its default.
+8. **Franking.** Which writes carry a franking commitment and how a report reaches the operators and R36.
+9. **Archives and restores.** What R26's `connetto-local-data` archive carries for sealed data and keys, and what a restore under chapter 20 does to key epochs and wraps.
+10. **Files.** Per-file keys and ciphertext chunks stop the file server from assembling plaintext, serving `Range` through the manifest and tagging responses with the plaintext hash ([chapter 18](../docs/architecture/18-file-handling.md)), and shrink deduplication to chunks sharing a key. R79's peer media carries the same chunks.
+11. **Server features over sealed columns.** Policies, `CHECK` constraints, triggers, subql filters and the server aggregates of R82 to R85 cannot read a sealed value. Which of them the build refuses over a sealed column, and the SQLippy rules that report them, among them a public-key table writable by another principal, a wrap insertable without the share right, and any server-side encrypt or decrypt call.
+12. **Large groups.** One wrap per member costs a row per member on every rotation. Per-member wraps, MLS (RFC 9420) or Keyhive's BeeKEM.
+13. **Recovery details.** The recovery code's form, passkey sync on each platform, and how a recovered user re-enrols devices.
+14. **WAICT.** Which browsers enforce it when the design lands, and how a deployment publishes its manifest.
+
+### Slices
+
+The research comes first, each open point checked against the specification or source of the systems that settled it, Jazz, Keyhive, Proton Drive, Matrix, Messenger's Labyrinth and franking, MLS and WAICT, never against an assumption about them (Step zero). Then one pull request each, in this order.
+
+1. **One per settled open point.** Each open point, once settled with the maintainer, lands in chapter 22 as a **Decided** statement with its rejected alternatives, and leaves this section in the same pull request.
+2. **The event table.** Chapter 22 gains, before any build phase is minted, the full table of every event that grants or removes access against every key it touches and the job each event triggers.
+3. **The build phases.** The plan gains the build phases with their blockers, `Changes state` lines and their own slices, provisionally the core tables, the client key crate, sealing in the sync layer, rotation, signed authorization with key transparency, sealed files, the SQLippy rules and every demo, the Tauri and Leptos demos first.
+
+### Proof
+
+Chapter 22 carries a decision for every open point and the event table, and every cryptographic choice cites the specification or crate source it was checked against.
+
+### Done when
+
+No open point remains in this section, chapter 22 is the normative record, and the build phases stand in the Status table.
+
+---
+
+## R120: disk encryption for a deployment
+
+**Status.** NOT STARTED. Minted 2026-11-29 with the maintainer.
+
+**Blocked on** nothing.
+
+**Changes state.** Client tables, none. Server tables, none. Wire messages, none. Archive format, none. The server's settings gain the acknowledgement of an unencrypted location.
+
+### Purpose
+
+[Chapter 20](../docs/architecture/20-deployment.md#what-a-deployment-holds) lists everything a deployment holds, its Postgres cluster, the chunk store and the key files, and says nothing about protecting any of it at rest. A copied disk, snapshot or backup today hands over every row and every file chunk, and with `CONNETTO_JWT_PRIVATE_KEY_FILE` and `CONNETTO_CONTENT_KEY` whoever holds the copy can mint tokens and content tickets for any user. This phase researches current practice, documents what an operator does for every artifact of that table, ships the recipe as scripts, and has the server refuse an unencrypted location.
+
+### Decisions, taken with the maintainer on 2026-11-29
+
+1. **A key that opens data lives only in RAM.** At rest it exists only wrapped, under a TPM or a key management service that answers to the machine's identity, so a copied disk carries neither the key nor a credential that fetches it.
+2. **The server refuses an unencrypted location unless the deployment acknowledges it.** At startup the server checks the block devices under its key files, its chunk store and a local `PGDATA`, and refuses to start over an unencrypted one unless the deployment acknowledges that location with a reason, the pattern of R118 decision 9.
+3. **The recipe ships as scripts.** `examples/demo-stack` carries the full-disk encryption, swap and core-dump setup as scripts, and a CI job runs them on a QEMU VM with a software TPM (`swtpm`).
+
+### Starting position
+
+The host's full-disk encryption protects the server at rest, LUKS2 on Linux unlocked through the TPM (`systemd-cryptenroll`) or a Tang server (Clevis), or the cloud provider's disk encryption under a customer-managed key, in preference to database TDE (`pg_tde`) or `pgcrypto`. It protects copies taken away from the running host and does nothing against an attacker on the live host, which is R119's adversary. The research confirms or overturns this.
+
+### Questions the research answers
+
+Each answer cites primary sources, vendor documentation, manual pages and standards.
+
+1. **Unlock methods.** TPM2 under which PCR policy (Secure Boot state, `systemd-pcrlock`, signed PCR 11 policies), Tang, a passphrase over SSH in the initramfs, and what each leaves open among a cloned disk, a stolen whole machine and a tampered boot chain.
+2. **Cloud hosts.** What each major provider's disk encryption under a customer-managed key protects, what the provider can still read, and what confidential VMs (SEV-SNP, TDX) add.
+3. **Paths from RAM to disk.** Swap, core dumps, kernel crash dumps, hibernation, VM memory snapshots and `/tmp`, how each is closed and how an operator checks it is closed.
+4. **What Postgres writes beyond its tables.** WAL, temporary files, the logical decoding spill files under `pg_replslot` for connetto's slot, and server logs carrying statements or bound parameters (`log_statement`, `log_parameter_max_length`, `auto_explain`).
+5. **Backups and standbys.** pgBackRest's repository encryption, WAL-G's, encrypted `pg_dump` output, the chunk store's own backup, object-store encryption, and standbys on their own encrypted disks.
+6. **Key files.** How `CONNETTO_JWT_PRIVATE_KEY_FILE`, `CONNETTO_CONTENT_KEY`, the device issuer key and the provider client secrets reach the process with no plaintext copy on disk, through systemd credentials encrypted to the TPM (`LoadCredentialEncrypted=`), Vault or OpenBao, or a cloud secret manager.
+7. **TDE.** What `pg_tde` and the commercial TDE servers add over full-disk encryption, recorded so a deployment knows when it would want one.
+8. **Decommissioning.** Destroying a disk's key slots so a retired disk needs no wipe.
+
+### Open points
+
+1. **What the check does where it cannot see the device.** An object-store chunk store, a Postgres on another host, an overlay filesystem inside a container and a non-Linux host each hide the block device, and a key held on `tmpfs` or as a systemd credential is on no disk at all.
+
+### Slices
+
+The research comes first, notes answering each question with their sources, untracked like every research document. Then one pull request each, in this order.
+
+1. **The chapter 20 section.** A column in its artifact table naming what protects each artifact at rest and how an operator checks it, the Linux recipe, the cloud notes, the checklist of paths from RAM to disk with the command that checks each, and backups, linked from chapter 14 so the client and server halves of at-rest protection point at each other.
+2. **The startup check.** The check and its acknowledgement setting on `ServerBuilder`, in the configuration style R37 set, proven by the loop-device refusal below.
+3. **The recipe.** The `examples/demo-stack` scripts and the CI job running them, proven by the clone test below.
+
+### Proof
+
+The CI job applies the scripts on a QEMU VM with `swtpm`. A copy of its disk attached to a second VM fails to unlock, a forced crash of the server process leaves no core dump, and swap holds no plaintext page. The server started over a key file on an unencrypted loop device refuses, starts once that location is acknowledged, and starts unacknowledged on the encrypted VM. Every claim in the section cites its source.
+
+### Done when
+
+Chapter 20 says for every artifact of its table how it is protected at rest and how an operator checks it, the CI job passes the clone test, and the server refuses every unacknowledged unencrypted location it can see.
 
 ---
 

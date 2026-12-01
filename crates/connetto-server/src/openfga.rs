@@ -26,6 +26,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::catalog_shapes::{ShownColumns, shown_columns};
 use crate::schema::ConnettoSchema;
 use connetto_core::auth::{KindRoles, Principal};
 use diesel::QueryableByName;
@@ -43,10 +44,10 @@ use openfga_client::tonic::client::GrpcService;
 use openfga_client::tonic::codegen::{Body as ResponseBody, Bytes, StdError, http};
 use rls2fga::generator::tuple_generator::{TupleCondition, TupleRow};
 use rls2fga::translator::Translator;
+use rls2fga::types::identity::encode_part;
 use rls2fga::types::{
     NoteSeverity, Record, RecordContextValue, RelationShapes, ReplayScope, TranslationNote,
 };
-use subql::ParserDB;
 use subql::backend::{Postgres, Value};
 use subql::visibility::openfga::{OpenFgaError, OpenFgaPolicy, Reconciled, WithdrawnFact};
 use subql::visibility::policy::{RequestValues, RowPolicy, Subject};
@@ -56,6 +57,7 @@ use subql::visibility::store::{
     StoreDiffError, UncoveredReason,
 };
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
+use subql::{ColumnId, ParserDB, TableId};
 
 use crate::counters::{AUTHORIZATION_CALLS, add};
 use crate::reach::GrantReach;
@@ -123,6 +125,9 @@ fn asks_a_question(path: &str) -> bool {
 pub struct SubjectNaming {
     /// The model's type for a person, so an identity is named `user:alice`.
     user_type: String,
+    /// What a caller with no identity is named, `user:*`, which only a grant to
+    /// everybody admits.
+    everybody: String,
     /// The condition parameter the deployment's share-key setting became.
     ///
     /// [`None`] when the model carries no grant a caller's own values complete,
@@ -145,6 +150,10 @@ pub struct SubjectNaming {
     /// The PostgreSQL role each kind of caller acts as, which every check
     /// states as the caller's acting role.
     kind_roles: KindRoles,
+    /// The columns each kind's client copy shows of a table it shows only in
+    /// part, which a watcher of that kind reads of the table, kept from the
+    /// deployment's documents across every translation (R108 decision P10).
+    shown: Arc<ShownColumns>,
 }
 
 impl SubjectNaming {
@@ -167,6 +176,7 @@ impl SubjectNaming {
         shapes: &Shapes<ParserDB>,
         relations: &[RelationShapes],
         kind_roles: &KindRoles,
+        shown: Arc<ShownColumns>,
     ) -> Self {
         let subjects_parameter = shapes
             .required_parameters()
@@ -184,9 +194,9 @@ impl SubjectNaming {
         if let Some(parameter) = subjects_parameter.as_deref() {
             for entry in relations {
                 if let Some(gate) = entry
-                    .caller_gate
-                    .as_ref()
-                    .filter(|gate| gate.request_parameter == parameter)
+                    .caller_gates
+                    .iter()
+                    .find(|gate| gate.request_parameter == parameter)
                 {
                     gated_keys.insert(entry.relation.as_str().to_owned(), gate.context_key.clone());
                 }
@@ -194,10 +204,12 @@ impl SubjectNaming {
         }
         Self {
             user_type: Self::USER_TYPE.to_owned(),
+            everybody: format!("{}:{}", Self::USER_TYPE, Self::WILDCARD_KEY),
             subjects_parameter,
             bot_list_parameter,
             gated_keys,
             kind_roles: kind_roles.clone(),
+            shown,
         }
     }
 
@@ -206,6 +218,12 @@ impl SubjectNaming {
     #[must_use]
     pub const fn asks_the_caller(&self) -> bool {
         self.subjects_parameter.is_some() || self.bot_list_parameter.is_some()
+    }
+
+    /// The request parameter the cap's bot-list setting became, `None` when the model never reads it.
+    #[must_use]
+    pub fn bot_list_parameter(&self) -> Option<&str> {
+        self.bot_list_parameter.as_deref()
     }
 
     /// The relations the model gates on the caller's own keys.
@@ -314,13 +332,22 @@ where
     Key: CapabilityKey,
 {
     fn subjects(&self) -> impl Iterator<Item = Cow<'_, str>> {
-        // A caller with no identity is named by nothing. Its share keys reach
-        // the model as request values rather than as names, because rls2fga
-        // renders a held key as a condition over the wildcard.
-        self.principal
-            .identity()
-            .into_iter()
-            .map(|identity| Cow::Owned(format!("{}:{}", self.naming.user_type, identity.user_id)))
+        // Share keys reach the model as request values rather than as names,
+        // because rls2fga renders a held key as a condition over the wildcard.
+        core::iter::once(self.principal.identity().map_or(
+            Cow::Borrowed(self.naming.everybody.as_str()),
+            |identity| {
+                let mut name = format!("{}:{}", self.naming.user_type, identity.user_id);
+                // rls2fga escapes an id outside its plain characters when it
+                // names a row's owner, so the caller is named the same way.
+                let start = self.naming.user_type.len() + 1;
+                if let Cow::Owned(escaped) = encode_part(&name[start..]) {
+                    name.truncate(start);
+                    name.push_str(&escaped);
+                }
+                Cow::Owned(name)
+            },
+        ))
     }
 
     /// rls2fga gates every relation on the acting role, PUBLIC policies
@@ -331,6 +358,16 @@ where
         Some(self.naming.kind_roles.role(self.principal.kind()))
     }
 
+    /// A row subscription reads exactly the columns its kind's client copy
+    /// shows, since the server widens it to them, so the check asks the
+    /// column grants of those alone.
+    fn columns_read(&self, table: TableId) -> Option<&[ColumnId]> {
+        self.naming
+            .shown
+            .get(&(self.principal.kind(), table))
+            .map(|columns| &**columns)
+    }
+
     fn request_value(&self, parameter: &str, out: &mut RequestValues) -> bool {
         if self.naming.subjects_parameter.as_deref() == Some(parameter) {
             // Holding none is an answer. A caller holding no key is granted by no key.
@@ -339,13 +376,10 @@ where
             }
             return true;
         }
-        // One value per entry, as the cap policy's `string_to_array` splits the bound text.
         if self.naming.bot_list_parameter.as_deref() == Some(parameter) {
             let list = crate::capability::bot_list_for(&self.principal);
-            if !list.is_empty() {
-                for entry in list.split(connetto_core::BOT_LIST_SEPARATOR) {
-                    out.push(entry);
-                }
+            for entry in crate::capability::bot_list_entries(&list) {
+                out.push(entry);
             }
             true
         } else {
@@ -665,7 +699,8 @@ pub struct Translated {
     policy_tables: Vec<String>,
     reach: Arc<GrantReach>,
     outputs: Arc<rls2fga::translator::Outputs>,
-    resolve_subjects: fn(&Shapes<ParserDB>, &[RelationShapes], &KindRoles) -> SubjectNaming,
+    resolve_subjects:
+        fn(&Shapes<ParserDB>, &[RelationShapes], &KindRoles, Arc<ShownColumns>) -> SubjectNaming,
     kind_roles: KindRoles,
     /// The tables each policy reads, which a weakened replica identity
     /// refuses together with the table it weakened on (R107 decision 10).
@@ -761,6 +796,7 @@ impl Translated {
         // Walked here rather than where it is first read, so a model this
         // cannot follow refuses the boot beside every other startup refusal.
         let reach = GrantReach::of(&model, &naming, answers)?;
+        let shown = Arc::new(shown_columns(&catalog, documents.kind_roles()));
         // Built once and kept, so the guard below judges the very index the
         // change path will use rather than a copy of it.
         let shapes = Arc::new(
@@ -784,6 +820,7 @@ impl Translated {
             &shapes,
             &relations,
             documents.kind_roles(),
+            shown,
         ));
 
         Ok(Self {
@@ -1477,9 +1514,8 @@ fn bind_key<'a>(
 /// Who a moved fact concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrantHolder {
-    /// One identity, spelled as the deployment spells it, with the model's type
-    /// prefix taken off so the session layer compares it against the identity
-    /// it already holds.
+    /// One identity, spelled as the model names it, escaped by rls2fga's
+    /// [`encode_part`] and with the model's type prefix taken off.
     Person(String),
     /// Everybody subscribed to the reached tables.
     ///
@@ -2244,19 +2280,73 @@ mod tests {
 
     /// Alice's identity, carrying `bot_list` as a bot's session does.
     fn alice_listing(bot_list: Option<connetto_core::bots::BotList>) -> Principal {
+        identified("alice", bot_list)
+    }
+
+    /// The caller signed in as `user`, carrying `bot_list` as a bot's session does.
+    fn identified(user: &str, bot_list: Option<connetto_core::bots::BotList>) -> Principal {
         use connetto_core::SessionId;
         use connetto_core::auth::{AuthContext, Subject, VerifiedSession};
 
-        let handle = SessionId::from_token_hash("alice");
+        let handle = SessionId::from_token_hash(user);
         let mut principal = Principal::unidentified(handle);
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new("alice"),
+                context: AuthContext::new(user),
                 session_id: handle,
                 bot_list,
             }))
             .expect("one identity");
         principal
+    }
+
+    /// A caller sees its own row whatever characters its id holds, and a
+    /// caller with no login is not taken for the one whose id is `*`.
+    #[tokio::test]
+    async fn an_id_outside_the_plain_characters_still_owns_its_row() {
+        use connetto_core::SessionId;
+        use subql::visibility::Verdict;
+
+        let translated = translated(OWN_SHAPE);
+        let model = installed(&translated);
+        let naming = translated.naming();
+        let (shapes, _translator, _reach) = translated.into_parts();
+        let delegate = OpenFgaPolicy::new(
+            Arc::clone(&shapes),
+            OpenFgaServiceClient::new(Never),
+            "store",
+            &model,
+        )
+        .expect("the policy index is usable");
+        let auth: FgaAuth<String, String, Never> = FgaAuth::new(shapes, delegate, naming);
+        let notes = catalog_helpers::table_id::<Postgres, _>(
+            auth.generation.load().inner.shapes().catalog(),
+            "notes",
+        )
+        .expect("notes is in the catalog");
+        let nobody = Arc::new(Principal::unidentified(SessionId::from_token_hash(
+            "nobody",
+        )));
+        for owner in ["a+b@example.com", "o'neil", "*"] {
+            let row = SessionOrderRow {
+                table: notes,
+                owner,
+            };
+            let watchers = [Arc::new(identified(owner, None)), Arc::clone(&nobody)];
+            let mut verdicts = [Verdict::Deny, Verdict::Deny];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                auth.may_see(&row, &watchers, &mut verdicts),
+            )
+            .await
+            .expect("the row is answered locally")
+            .expect("the question succeeds");
+            assert_eq!(
+                verdicts,
+                [Verdict::Allow, Verdict::Deny],
+                "{owner} reads its own row, and a caller with no login does not"
+            );
+        }
     }
 
     /// The cap admits a bot by any one entry of its list, as `string_to_array` splits it.

@@ -701,7 +701,7 @@ fn execute_peer(conn: &mut SqliteConnection, (sql, binds): Rendered) -> Result<b
         Ok(_) => Ok(diesel::select(total_changes()).get_result::<i64>(conn)? > before),
         Err(err) if omit_on_constraint(&err) => Ok(false),
         Err(diesel::result::Error::DatabaseError(_, info))
-            if pg2sqlite::prelude::is_policy_refusal(info.message()) =>
+            if pg2sqlite_runtime::write_guard::guard_refusal(info.message()).is_some() =>
         {
             Ok(false)
         }

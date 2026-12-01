@@ -1,6 +1,6 @@
 # 20: Deployment, backup and restore
 
-This chapter covers what a deployment holds and what each backup carries, what a restore to an earlier point does to connected clients, how a person is erased, and how the server runs and is embedded. A standby promoted behind on lag and a server restored to an earlier point put clients ahead of the server in the same way, which is why both write here. The reconnect log and its retention window are [06-reconnect.md](06-reconnect.md), the authorization store and the bot cap are [08-authorization.md](08-authorization.md), the writer's secrets are [11-authentication.md](11-authentication.md), and the file manifest and chunk split is [18-file-handling.md](18-file-handling.md#server-storage).
+This chapter covers what a deployment holds and what each backup carries, how it is encrypted at rest, what a restore to an earlier point does to connected clients, how a person is erased, and how the server runs and is embedded. A standby promoted behind on lag and a server restored to an earlier point put clients ahead of the server in the same way, which is why both write here. The reconnect log and its retention window are [06-reconnect.md](06-reconnect.md), the authorization store and the bot cap are [08-authorization.md](08-authorization.md), the writer's secrets are [11-authentication.md](11-authentication.md), and the file manifest and chunk split is [18-file-handling.md](18-file-handling.md#server-storage).
 
 ## What a deployment holds
 
@@ -123,6 +123,18 @@ connetto has no erase function. A function erasing over a list of queries could 
 **5. Outside the database.** A backup taken before the erasure holds the person's rows and manifests until its own retention ends, so a restore is followed by this recipe again for every person erased since that backup, and the chunk store's backup the same. The application tells every recipient it disclosed the person's data to, as GDPR Art. 17(2) and Art. 19 require.
 
 **The download's queries can be narrowed in time the same way.** A registered query's predicate can express a window such as CCPA's twelve months, so a deployment answering a request bounded in time registers the bound in the query.
+
+## Encrypting what a deployment holds at rest
+
+Nothing here is built. [R120](../../plans/master-implementation-plan.md#r120-disk-encryption-for-a-deployment) researches current practice and completes this section with what protects every artifact of [the table above](#what-a-deployment-holds) at rest and how an operator checks it.
+
+**Decided (2026-11-29).** A key that opens data lives only in RAM. At rest it exists only wrapped, under a TPM or a key management service that answers to the machine's identity, so a copied disk carries neither the key nor a credential that fetches it.
+
+**Decided (2026-11-29).** The server refuses an unencrypted location unless the deployment acknowledges it. At startup it checks the block devices under its key files, its chunk store and a local `PGDATA`, and refuses to start over an unencrypted one unless the deployment acknowledges that location with a reason.
+
+**Decided (2026-11-29).** `examples/demo-stack` ships the full-disk encryption, swap and core-dump setup as scripts, and CI runs them on a VM with a software TPM.
+
+Encryption at rest protects copies taken away from the running host, a disk, a snapshot or a backup. It does nothing against an attacker on the live host, who reads what the server reads. Data the server must never read is sealed under [22-end-to-end-encryption.md](22-end-to-end-encryption.md).
 
 ## Running the server
 

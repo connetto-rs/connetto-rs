@@ -55,8 +55,8 @@ use connetto_core::messages::{
     RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter, RevocationUpdate,
     RevokeDeviceRequest, SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA, ShareKeysReplaced,
     SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe,
-    SubscriptionSpec, WriterAnswer, WriterGrant, WriterOutcome, WriterRef, WriterRequest,
-    WriterSecret, bot_registration_message, writer_bind_message,
+    SubscriptionNotGranted, SubscriptionSpec, WriterAnswer, WriterGrant, WriterOutcome, WriterRef,
+    WriterRequest, WriterSecret, bot_registration_message, writer_bind_message,
 };
 use connetto_core::messages::{
     CourierAnswer, CourierBody, CourierNotice, CourierNoticeAck, CourierNoticeRow, CourierRange,
@@ -67,22 +67,23 @@ use connetto_core::traits::{
 
 use crate::device_cert::RevokeError;
 use connetto_core::{
-    Backoff, Cursor, Major, PROTOCOL_VERSION, RetryPolicy, SchemaVersion, SessionId,
+    Backoff, CallerKind, Cursor, Major, PROTOCOL_VERSION, RetryPolicy, SchemaVersion, SessionId,
 };
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
+use rls2fga::types::identity::encode_part;
 use sha2::{Digest, Sha256};
 use sqlite_diff_rs::{
     DiffOps, Indirect, ParsedDiffSet, PatchDelete, PatchSet, PatchsetOp, TableSchema,
 };
 use subql::backend::{CdcEvent, Postgres, ScalarFamily, Value as PgValue};
 use subql::term::{TermCaller, TermDescription};
-use subql::visibility::transition::{Transition, TransitionError, Transitions, transitions};
+use subql::visibility::transition::{Entry, Transition, TransitionError, Transitions, transitions};
 use subql::visibility::{EventRow, RowWrite, Verdict, VisibilityPolicy};
 use subql::{
-    AdvanceCursorError, CdcSource, Checkpoint, DatabaseLike, DriftSignal, EventKind,
+    AdvanceCursorError, CdcSource, Checkpoint, ColumnId, DatabaseLike, DriftSignal, EventKind,
     Incompatibility, OpaqueCheckpoint, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
     PgXid, RefusalView, RefusedTables, Seen, SourceItem, SubscriptionId, TableId, TableLike,
 };
@@ -103,6 +104,7 @@ use crate::courier::{
 };
 use crate::fence::{ReadFence, split_snapshot_cursor};
 use crate::guard::RequestGuard;
+use crate::kind_grants::NotGranted;
 use crate::materializer::{
     ComputedCapture, ComputedChange, Dispatched, MatchedPatch, Materializer, MaterializerError,
     PlannedWrite, ReadConnector, Registration, RuntimeWritableCatalog, SeedPlan, TermMove,
@@ -1041,12 +1043,12 @@ pub enum ReconnectEvent<'a> {
 /// lacks permission when the truth is that the server cannot tell makes it stop
 /// retrying and possibly discard the write, which turns a transient outage into
 /// permanent loss.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteVerdict {
     /// Every op is allowed.
     Allowed,
-    /// The policy refused one.
-    Denied,
+    /// The caller's kind or the policy refused one, for this reason.
+    Denied(MutationRejectReason),
     /// The policy could not be reached, so no answer exists yet.
     Undetermined,
 }
@@ -1667,9 +1669,68 @@ enum Outbound {
     Refuse {
         /// The client-facing label of the subscription.
         sub_id: String,
-        /// The fixed phrase the refusal carries.
-        detail: &'static str,
+        /// How the refusal is answered.
+        refusal: Refusal,
     },
+}
+
+/// How a refused or ended subscription is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refusal {
+    /// A fixed phrase, which names nothing (R38).
+    Fixed(&'static str),
+    /// The caller's kind may not read `table`, which some kind's client copy
+    /// carries, so the answer names both (R108).
+    NotGranted {
+        /// The table, by its catalog name.
+        table: String,
+        /// The caller's kind.
+        kind: CallerKind,
+    },
+}
+
+impl Refusal {
+    /// The refusal a failed registration carries, `fallback` for every cause
+    /// but a privilege the caller's kind lacks. A table no kind may read
+    /// answers the plain [`SUBSCRIPTION_REFUSED`], which names nothing.
+    fn of(error: &SubscribeRefusal, fallback: &'static str) -> Self {
+        match error {
+            SubscribeRefusal::Materializer(MaterializerError::NotGranted(NotGranted::Hidden {
+                ..
+            })) => Self::Fixed(SUBSCRIPTION_REFUSED),
+            SubscribeRefusal::Materializer(MaterializerError::NotGranted(NotGranted::Named {
+                table,
+                kind,
+            })) => Self::NotGranted {
+                table: table.clone(),
+                kind: *kind,
+            },
+            _ => Self::Fixed(fallback),
+        }
+    }
+
+    /// The frame answering the subscription labelled `sub_id`.
+    fn frame(self, sub_id: String) -> ControlMessage {
+        match self {
+            Self::Fixed(detail) => ControlMessage::NonFatalError(NonFatalError {
+                related_to: Some(sub_id),
+                detail: detail.to_owned(),
+            }),
+            Self::NotGranted { table, kind } => {
+                ControlMessage::SubscriptionNotGranted(SubscriptionNotGranted {
+                    sub_id,
+                    table,
+                    kind,
+                })
+            }
+        }
+    }
+}
+
+impl From<&'static str> for Refusal {
+    fn from(detail: &'static str) -> Self {
+        Self::Fixed(detail)
+    }
 }
 
 /// Route from a `subql` consumer id back to the owning session's outbound
@@ -2024,7 +2085,7 @@ where
         GrantHolder::Everybody => true,
         GrantHolder::Person(person) => principal
             .identity()
-            .is_some_and(|identity| identity.user_id.to_string() == *person),
+            .is_some_and(|identity| encode_part(&identity.user_id.to_string()) == *person),
         GrantHolder::Subject(subject) => principal
             .capabilities()
             .iter()
@@ -2585,6 +2646,51 @@ fn fail_wave<Id, Key>(members: &mut [Member<Id, Key>], err: &SessionError) -> Wa
         member.end(WaveEnd::Failed(own));
     }
     WaveFailed
+}
+
+/// One record's patch narrowed to the columns a client copy shows, or why
+/// folding it failed.
+type NarrowedPatch = Result<Vec<u8>, String>;
+
+/// The patch of one record for each member whose client copy shows only some
+/// columns of the record's table, by member index.
+type Narrowed = HashMap<usize, NarrowedPatch>;
+
+/// The patch of `event` for each member of `reached` that keeps the row and
+/// whose client copy shows only some columns of its table, folded once per
+/// distinct set of columns (R108 decisions P2 and P7). A delete carries only
+/// the key and a departing member receives the departure notice, so neither
+/// needs one.
+fn narrowed_for<C: ReadConnector, Id, Key>(
+    materializer: &Materializer<ParserDB, RuntimeWritableCatalog, C>,
+    event: &PgChangeEvent,
+    members: &[Member<Id, Key>],
+    reached: &[(usize, bool)],
+) -> Narrowed {
+    let mut narrowed = Narrowed::new();
+    if event.kind() == EventKind::Delete {
+        return narrowed;
+    }
+    let mut built: Vec<(Arc<[ColumnId]>, NarrowedPatch)> = Vec::new();
+    for &(at, departing) in reached {
+        if departing {
+            continue;
+        }
+        let Some(shown) = materializer.shown_to(event, members[at].enrollment.consumer_id) else {
+            continue;
+        };
+        let bytes = if let Some((_, bytes)) = built.iter().find(|(columns, _)| columns == shown) {
+            bytes.clone()
+        } else {
+            let bytes = materializer
+                .narrowed_patch(event, shown)
+                .map_err(|err| err.to_string());
+            built.push((Arc::clone(shown), bytes.clone()));
+            bytes
+        };
+        narrowed.insert(at, bytes);
+    }
+    narrowed
 }
 
 /// Fronts a shared [`Materializer`], routes CDC output to sessions, and runs the
@@ -4160,7 +4266,7 @@ where
                 );
                 let _ = route.tx.send(Outbound::Refuse {
                     sub_id: route.label.clone(),
-                    detail: SUBSCRIPTION_REFUSED,
+                    refusal: Refusal::Fixed(SUBSCRIPTION_REFUSED),
                 });
             }
             applied.refused.clear();
@@ -4271,6 +4377,48 @@ where
         Ok(())
     }
 
+    /// What each of `watchers` is sent of `event`, and when `kept_matters`,
+    /// whether each held the row before and still sees it. That second answer
+    /// costs a policy question about the previous version, so it is empty
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::transition_refusal`] makes of a policy that could not answer.
+    async fn judge(
+        &self,
+        event: &PgChangeEvent,
+        watchers: &[Arc<Principal<Id, Key>>],
+        kept_matters: bool,
+    ) -> Result<(Vec<Transition>, Vec<bool>), SessionError> {
+        if watchers.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let catalog = self.catalog.as_ref();
+        let refused = |err| self.transition_refusal(event, err);
+        if !kept_matters {
+            let mut verdicts = Transitions::new();
+            transitions(&self.auth, event, catalog, watchers, &mut verdicts)
+                .await
+                .map_err(refused)?;
+            return Ok((verdicts.get().to_vec(), Vec::new()));
+        }
+        let mut entries = Transitions::<Entry>::default();
+        transitions(&self.auth, event, catalog, watchers, &mut entries)
+            .await
+            .map_err(refused)?;
+        Ok(entries
+            .get()
+            .iter()
+            .map(|entry| match entry {
+                Entry::Nothing => (Transition::Nothing, false),
+                Entry::Enter => (Transition::Deliver, false),
+                Entry::Keep => (Transition::Deliver, true),
+                Entry::Withdraw => (Transition::Withdraw, false),
+            })
+            .unzip())
+    }
+
     /// Decide what one event does to every matched caller's copy of the row, and
     /// send it (R6, the two-check form).
     ///
@@ -4319,21 +4467,15 @@ where
             }
             return Ok(());
         }
-        let mut verdicts = Transitions::new();
+        // An update changing only columns a caller's copy hides is news only to
+        // a caller gaining the row (R108 decision P4).
+        let tells_kept = deliveries.iter().any(|(patch, _)| patch.unseen);
+        let (answers, kept) = match self.judge(event, &watchers, tells_kept).await {
+            Ok(judged) => judged,
+            Err(err) => return Err((err, deliveries)),
+        };
         if !watchers.is_empty() {
-            if let Err(err) = transitions(
-                &self.auth,
-                event,
-                self.catalog.as_ref(),
-                &watchers,
-                &mut verdicts,
-            )
-            .await
-            {
-                return Err((self.transition_refusal(event, err), deliveries));
-            }
-            self.ask_second_opinion(event, &watchers, verdicts.get())
-                .await;
+            self.ask_second_opinion(event, &watchers, &answers).await;
         }
 
         // What a caller who may no longer see the row receives. **A delete's own
@@ -4343,30 +4485,32 @@ where
         // Built once per event when it is needed at all, exactly as the departure
         // notice is, because the bytes carry a table and a key and nothing
         // caller-specific.
-        let withdrawal = if event.kind() == EventKind::Delete
-            || !verdicts.get().contains(&Transition::Withdraw)
-        {
-            None
-        } else {
-            let built = counters::timed_lock(&self.materializer)
-                .await
-                .withdrawal_patch(event);
-            match built {
-                Ok(Some(bytes)) => Some(bytes),
-                Ok(None) => {
-                    let err = MaterializerError::Emit(
-                        "a row has to be taken back from a caller and the event folded to no \
+        let withdrawal =
+            if event.kind() == EventKind::Delete || !answers.contains(&Transition::Withdraw) {
+                None
+            } else {
+                let built = counters::timed_lock(&self.materializer)
+                    .await
+                    .withdrawal_patch(event);
+                match built {
+                    Ok(Some(bytes)) => Some(bytes),
+                    Ok(None) => {
+                        let err = MaterializerError::Emit(
+                            "a row has to be taken back from a caller and the event folded to no \
                          operation to take it back with"
-                            .to_owned(),
-                    );
-                    return Err((err.into(), deliveries));
+                                .to_owned(),
+                        );
+                        return Err((err.into(), deliveries));
+                    }
+                    Err(err) => return Err((err.into(), deliveries)),
                 }
-                Err(err) => return Err((err.into(), deliveries)),
-            }
-        };
+            };
 
-        let mut pending = deliveries.into_iter().zip(verdicts.get().iter().copied());
-        while let Some(((patch, route), verdict)) = pending.next() {
+        let mut pending = deliveries
+            .into_iter()
+            .zip(answers.iter().copied())
+            .enumerate();
+        while let Some((at, ((patch, route), verdict))) = pending.next() {
             // R44's departure notice is no longer exempt from the visibility
             // question, and retiring that exemption is R6's decision 6. The
             // exemption existed because a denied subscriber would otherwise be
@@ -4374,6 +4518,11 @@ where
             // now answers properly. What it cost was the notice carrying a key to
             // a caller who could never see the row.
             if verdict == Transition::Nothing {
+                continue;
+            }
+            // A caller that held the row and still sees it learns nothing from
+            // a change to columns its copy hides, so nothing tells it one happened.
+            if patch.unseen && kept.get(at) == Some(&true) {
                 continue;
             }
             let cursor = self.stamp_opaque(&patch.cursor);
@@ -4399,7 +4548,7 @@ where
                 }
                 Err(err) => {
                     let mut unsent = vec![(patch, route)];
-                    unsent.extend(pending.map(|(delivery, _)| delivery));
+                    unsent.extend(pending.map(|(_, (delivery, _))| delivery));
                     return Err((err.into(), unsent));
                 }
             }
@@ -5160,7 +5309,7 @@ where
         for (label, tx) in rows {
             let _ = tx.send(Outbound::Refuse {
                 sub_id: label,
-                detail: SUBSCRIPTION_REFUSED_SCHEMA,
+                refusal: Refusal::Fixed(SUBSCRIPTION_REFUSED_SCHEMA),
             });
         }
         for subscription in subscriptions {
@@ -5228,8 +5377,12 @@ where
         boot: crate::rules::BootRules,
     ) -> Result<(), SessionError> {
         match boot {
-            crate::rules::BootRules::Unplannable { changed } => {
-                let refused = self.materializer.lock().await.rules_reach(&changed);
+            crate::rules::BootRules::Unplannable { changed, database } => {
+                let refused = {
+                    let mut materializer = self.materializer.lock().await;
+                    materializer.follow_grants(&*database);
+                    materializer.rules_reach(&changed)
+                };
                 self.refuse_rules_tables(&refused).await
             }
             crate::rules::BootRules::Followed {
@@ -6715,23 +6868,21 @@ where
                     .await?;
             }
             Outbound::RulesSnapshot { sub_id } => {
-                if self.register_again(state, &sub_id, true).await {
-                    self.resnapshot_row(
-                        transport,
-                        state,
-                        &sub_id,
-                        &FullResyncReason::AuthorizationChange,
-                        None,
-                    )
-                    .await?;
-                } else {
-                    self.refuse_subscription(
-                        transport,
-                        state,
-                        &sub_id,
-                        SUBSCRIPTION_REFUSED_SCHEMA,
-                    )
-                    .await?;
+                match self.register_again(state, &sub_id, true).await {
+                    Ok(()) => {
+                        self.resnapshot_row(
+                            transport,
+                            state,
+                            &sub_id,
+                            &FullResyncReason::AuthorizationChange,
+                            None,
+                        )
+                        .await?;
+                    }
+                    Err(refusal) => {
+                        self.refuse_subscription(transport, state, &sub_id, refusal)
+                            .await?;
+                    }
                 }
             }
             Outbound::ReservedResnapshot {
@@ -6758,8 +6909,8 @@ where
                 self.rebootstrap_computed(transport, state, sub_id, retired_id)
                     .await?;
             }
-            Outbound::Refuse { sub_id, detail } => {
-                self.refuse_subscription(transport, state, &sub_id, detail)
+            Outbound::Refuse { sub_id, refusal } => {
+                self.refuse_subscription(transport, state, &sub_id, refusal)
                     .await?;
             }
         }
@@ -6978,27 +7129,28 @@ where
             }
         }
         for label in rows {
-            let instruction = if self.register_again(state, &label, false).await {
-                if let Some(permit) = &reader_permit {
-                    let Some(row) = state.subs.get(&label) else {
-                        continue;
-                    };
-                    Outbound::ReservedResnapshot {
-                        owner: (row.reg.consumer_id, row.reg.sub_id),
-                        sub_id: label,
-                        permit: permit.clone(),
-                    }
-                } else {
-                    Outbound::Resnapshot {
-                        sub_id: label,
-                        reason: FullResyncReason::AuthorizationChange,
+            let instruction = match self.register_again(state, &label, false).await {
+                Ok(()) => {
+                    if let Some(permit) = &reader_permit {
+                        let Some(row) = state.subs.get(&label) else {
+                            continue;
+                        };
+                        Outbound::ReservedResnapshot {
+                            owner: (row.reg.consumer_id, row.reg.sub_id),
+                            sub_id: label,
+                            permit: permit.clone(),
+                        }
+                    } else {
+                        Outbound::Resnapshot {
+                            sub_id: label,
+                            reason: FullResyncReason::AuthorizationChange,
+                        }
                     }
                 }
-            } else {
-                Outbound::Refuse {
+                Err(refusal) => Outbound::Refuse {
                     sub_id: label,
-                    detail: SUBSCRIPTION_REFUSED,
-                }
+                    refusal,
+                },
             };
             let _ = state.outbound.send(instruction);
         }
@@ -7015,19 +7167,26 @@ where
     }
 
     /// Register one row subscription again under the session's current caller
-    /// when its seed holds the subject set, answering whether it can still be
-    /// served.
+    /// when its seed holds the subject set, or under the rules the server
+    /// follows now when `rules_changed`, answering how it is refused when it
+    /// can no longer be served.
     async fn register_again(
         &self,
         state: &mut SessionState<Id, Key>,
         label: &str,
         rules_changed: bool,
-    ) -> bool {
+    ) -> Result<(), Refusal> {
+        // A table refused under new rules says nothing about what the caller named.
+        let fallback = if rules_changed {
+            SUBSCRIPTION_REFUSED_SCHEMA
+        } else {
+            SUBSCRIPTION_REFUSED
+        };
         let Some(row) = state.subs.get(label) else {
-            return false;
+            return Err(Refusal::Fixed(fallback));
         };
         if !rules_changed && !row.reg.reads_subjects {
-            return true;
+            return Ok(());
         }
         let (old_consumer, old_sub) = (row.reg.consumer_id, row.reg.sub_id);
         let consumer_id = self.next_consumer_id();
@@ -7045,18 +7204,18 @@ where
                     }
                     row.reg = reg;
                 }
-                true
+                Ok(())
             }
             Ok(Err(capture)) => {
                 self.materializer
                     .lock()
                     .await
                     .unregister(capture.subscription_id);
-                false
+                Err(Refusal::Fixed(fallback))
             }
             Err(err) => {
-                tracing::warn!(sub_id = %label, error = %err, "a subscription could not be registered under the new share keys");
-                false
+                tracing::warn!(sub_id = %label, error = %err, "a subscription could not be registered again");
+                Err(Refusal::of(&err, fallback))
             }
         }
     }
@@ -7079,7 +7238,7 @@ where
         }
         let sub = owner.remove().sub;
         let consumer_id = self.next_consumer_id();
-        let refused = match self.register_subscription(consumer_id, &sub, state).await {
+        let (refused, refusal) = match self.register_subscription(consumer_id, &sub, state).await {
             Ok(registered) => {
                 let reads_subjects = registered.reads_subjects;
                 match registered.into_row(consumer_id) {
@@ -7097,18 +7256,18 @@ where
                     }
                     Ok(reg) => {
                         self.materializer.lock().await.unregister(reg.sub_id);
-                        "it registered as rows".to_owned()
+                        (
+                            "it registered as rows".to_owned(),
+                            Refusal::Fixed(SUBSCRIPTION_REFUSED),
+                        )
                     }
                 }
             }
-            Err(err) => err.to_string(),
+            Err(err) => (err.to_string(), Refusal::of(&err, SUBSCRIPTION_REFUSED)),
         };
-        tracing::warn!(sub_id = %sub.sub_id, error = %refused, "an aggregate could not be registered under the new share keys");
+        tracing::warn!(sub_id = %sub.sub_id, error = %refused, "an aggregate could not be registered again");
         transport
-            .send_control(ControlMessage::NonFatalError(NonFatalError {
-                related_to: Some(sub.sub_id),
-                detail: SUBSCRIPTION_REFUSED.to_owned(),
-            }))
+            .send_control(refusal.frame(sub.sub_id))
             .await
             .map_err(transport_err)
     }
@@ -8749,7 +8908,12 @@ where
         {
             return Ok(outcome);
         }
-        let plan = match self.materializer.lock().await.plan_write(payload) {
+        let plan = match self
+            .materializer
+            .lock()
+            .await
+            .plan_write(payload, author.kind())
+        {
             Ok(plan) => plan,
             Err(err) => {
                 return self
@@ -8759,11 +8923,9 @@ where
         };
         match self.every_op_authorized(&plan, author).await {
             WriteVerdict::Allowed => {}
-            WriteVerdict::Denied => {
+            WriteVerdict::Denied(reason) => {
                 let _ = self.guard.rejected_write(Self::caller(author));
-                return self
-                    .courier_settle_refusal(author, &settle, MutationRejectReason::Unauthorized)
-                    .await;
+                return self.courier_settle_refusal(author, &settle, reason).await;
             }
             // Settles nothing, so the range re-offers from this entry.
             WriteVerdict::Undetermined => {
@@ -8971,6 +9133,22 @@ where
         plan: &crate::materializer::WritePlan,
         caller: &Arc<Principal<Id, Key>>,
     ) -> WriteVerdict {
+        // The privileges come first, so a refusal PostgreSQL would answer
+        // names the table and the kind rather than reading as a policy denial.
+        let not_granted = self
+            .materializer
+            .lock()
+            .await
+            .write_not_granted(plan, caller.kind());
+        match not_granted {
+            Some(NotGranted::Named { table, kind }) => {
+                return WriteVerdict::Denied(MutationRejectReason::NotGranted { table, kind });
+            }
+            Some(NotGranted::Hidden { .. }) => {
+                return WriteVerdict::Denied(MutationRejectReason::Unauthorized);
+            }
+            None => {}
+        }
         for op in &plan.ops {
             let answer = match &op.write {
                 PlannedWrite::Insert { new, assigned } => {
@@ -9014,7 +9192,7 @@ where
             };
             match answer {
                 Ok(verdict) if verdict.allowed() => {}
-                Ok(_) => return WriteVerdict::Denied,
+                Ok(_) => return WriteVerdict::Denied(MutationRejectReason::Unauthorized),
                 Err(_) => return WriteVerdict::Undetermined,
             }
         }
@@ -9394,8 +9572,13 @@ where
         match outcome {
             SettledOutcome::Applied => self.ack(transport, seq).await,
             SettledOutcome::Rejected(reason) => {
-                if *reason == MutationRejectReason::Unauthorized {
-                    return self.reject_unauthorized(transport, seq, state).await;
+                if matches!(
+                    reason,
+                    MutationRejectReason::Unauthorized | MutationRejectReason::NotGranted { .. }
+                ) {
+                    return self
+                        .reject_refused(transport, seq, reason.clone(), state)
+                        .await;
                 }
                 self.reject(transport, seq, reason.clone()).await
             }
@@ -9409,9 +9592,18 @@ where
                 let server_row = if pk_columns.is_empty() {
                     None
                 } else {
+                    let select_list = self
+                        .shapes
+                        .select_list_named(
+                            self.catalog.as_ref(),
+                            table,
+                            Some(state.principal.kind()),
+                        )
+                        .map_err(|err| SessionError::WriteTarget(err.to_string()))?;
                     self.target
                         .settled_conflict_row(
                             &state.principal,
+                            select_list,
                             table,
                             version_column,
                             pk_columns,
@@ -9563,7 +9755,7 @@ where
             .materializer
             .lock()
             .await
-            .plan_write(&patch.patchset_zstd)
+            .plan_write(&patch.patchset_zstd, state.principal.kind())
         {
             Ok(plan) => plan,
             Err(err) => {
@@ -9575,14 +9767,9 @@ where
         match self.every_op_authorized(&plan, &state.principal).await {
             WriteVerdict::Allowed => {}
             // A genuine denial settles, so a redelivery re-answers it.
-            WriteVerdict::Denied => {
+            WriteVerdict::Denied(reason) => {
                 return self
-                    .settle_and_refuse(
-                        transport,
-                        &settle,
-                        MutationRejectReason::Unauthorized,
-                        state,
-                    )
+                    .settle_and_refuse(transport, &settle, reason, state)
                     .await;
             }
             // The service could not be reached, so nothing settles and the
@@ -9918,23 +10105,24 @@ where
         }
     }
 
-    /// Refuse one write the policy rejected, and report it as an abuse signal.
+    /// Refuse one write the policy or the caller's kind rejected, and report
+    /// it as an abuse signal.
     ///
     /// Naming a row and being told no is the phase's definition of a signal.
     /// This is the one signal no rate limit sits above, so its threshold does
     /// all its own work.
-    async fn reject_unauthorized<T: Transport>(
+    async fn reject_refused<T: Transport>(
         &self,
         transport: &mut T,
         client_seq: u64,
+        reason: MutationRejectReason,
         state: &mut SessionState<Id, Key>,
     ) -> Result<(), SessionError> {
         let reaction = self.guard.rejected_write(Self::caller(&state.principal));
         if reaction == Reaction::Close {
             state.closing = true;
         }
-        self.reject(transport, client_seq, MutationRejectReason::Unauthorized)
-            .await
+        self.reject(transport, client_seq, reason).await
     }
 
     /// Refuse one write the database or the authorization service could not
@@ -10115,8 +10303,12 @@ where
         state: &SessionState<Id, Key>,
     ) -> Result<Registered, SubscribeRefusal> {
         let mut materializer = self.materializer.lock().await;
-        let kind = state.principal.kind();
-        let pg_sql = materializer.translate_subscription_sql(&sub.spec.query)?;
+        let bot_list = crate::capability::bot_list_for(&state.principal);
+        let caller = crate::materializer::RequestCaller {
+            kind: state.principal.kind(),
+            bot_list: &bot_list,
+        };
+        let pg_sql = materializer.translate_subscription_sql(&sub.spec.query, Some(caller.kind))?;
         // The rule's caller-reading term only describes when the caller is stated.
         let subscriber = state
             .principal
@@ -10136,7 +10328,7 @@ where
         let terms = materializer
             .describe_terms(
                 consumer_id,
-                kind,
+                caller,
                 &pg_sql,
                 &sub.spec.binds,
                 subscriber,
@@ -10153,7 +10345,7 @@ where
         let viewer = self.viewer_read_setup(state);
         let registration = materializer.register_translated(
             consumer_id,
-            Some(kind),
+            Some(caller),
             &pg_sql,
             &sub.spec.binds,
             seed,
@@ -10260,6 +10452,20 @@ where
                         related_to: Some(sub.sub_id),
                         detail: SUBSCRIPTION_REFUSED_SCHEMA.to_owned(),
                     }))
+                    .await
+                    .map_err(transport_err)?;
+                return Ok(());
+            }
+            Err(
+                err @ SubscribeRefusal::Materializer(MaterializerError::NotGranted(
+                    NotGranted::Named { .. },
+                )),
+            ) => {
+                // The kind lacks a privilege on a table every client copy
+                // already shows, which is no probe.
+                tracing::warn!(sub_id = %sub.sub_id, error = %err, "subscription reads what its caller's kind may not");
+                transport
+                    .send_control(Refusal::of(&err, SUBSCRIPTION_REFUSED).frame(sub.sub_id))
                     .await
                     .map_err(transport_err)?;
                 return Ok(());
@@ -10541,7 +10747,7 @@ where
         // under the running server stays out of the mirror read.
         let columns = self
             .shapes
-            .select_list_named(self.catalog.as_ref(), &member.table)
+            .select_list_named(self.catalog.as_ref(), &member.table, None)
             .map_err(|err| SessionError::Snapshot(err.to_string()))?;
         let predicate = mirror_predicate(
             member,
@@ -11242,23 +11448,21 @@ where
     }
 
     /// Give up on one subscription: tear the registration down and answer with
-    /// `detail`, one of the fixed phrases (R38).
+    /// `refusal`, one of the fixed phrases (R38) or the privilege its caller's
+    /// kind lacks (R108).
     async fn refuse_subscription<T: Transport>(
         &self,
         transport: &mut T,
         state: &mut SessionState<Id, Key>,
         label: &str,
-        detail: &'static str,
+        refusal: impl Into<Refusal>,
     ) -> Result<(), SessionError> {
         for (consumer_id, sub_id) in take_row_subscription(state, label) {
             self.remove_route(consumer_id).await;
             self.materializer.lock().await.unregister(sub_id);
         }
         transport
-            .send_control(ControlMessage::NonFatalError(NonFatalError {
-                related_to: Some(label.to_owned()),
-                detail: detail.to_owned(),
-            }))
+            .send_control(refusal.into().frame(label.to_owned()))
             .await
             .map_err(transport_err)
     }
@@ -11732,6 +11936,7 @@ where
         let missed = matches!(before, Before::Missed(_));
         for chunk in records.chunks(CATCHUP_MATCH_CHUNK) {
             let mut reached: Vec<Vec<(usize, bool)>> = Vec::with_capacity(chunk.len());
+            let mut narrowed: Vec<Narrowed> = Vec::with_capacity(chunk.len());
             {
                 let Some(mut materializer) = self
                     .catchup_work(
@@ -11751,25 +11956,31 @@ where
                             return Err(fail_wave(members, &SessionError::from(err)));
                         }
                     };
-                    reached.push(
-                        matched
-                            .into_iter()
-                            .filter_map(|(consumer, departing)| {
-                                let at = *index.get(&consumer)?;
-                                let member = &members[at];
-                                let wanted = if missed {
-                                    member.wants_missed(position)
-                                } else {
-                                    member.wants(position)
-                                };
-                                wanted.then_some((at, departing))
-                            })
-                            .collect(),
-                    );
+                    let record_reached: Vec<(usize, bool)> = matched
+                        .into_iter()
+                        .filter_map(|(consumer, departing)| {
+                            let at = *index.get(&consumer)?;
+                            let member = &members[at];
+                            let wanted = if missed {
+                                member.wants_missed(position)
+                            } else {
+                                member.wants(position)
+                            };
+                            wanted.then_some((at, departing))
+                        })
+                        .collect();
+                    narrowed.push(narrowed_for(
+                        &materializer,
+                        record.event(),
+                        members,
+                        &record_reached,
+                    ));
+                    reached.push(record_reached);
                 }
             }
-            for (record, reached) in chunk.iter().zip(reached) {
-                self.deliver_record(members, record, reached, before).await;
+            for ((record, reached), narrowed) in chunk.iter().zip(reached).zip(narrowed) {
+                self.deliver_record(members, record, reached, &narrowed, before)
+                    .await;
                 before = match before {
                     Before::Missed(_) => Before::Missed(Some(record.position())),
                     Before::Gap(_) => Before::Gap(record.position()),
@@ -11781,17 +11992,20 @@ where
 
     /// Ask the visibility question once for every member `record` reaches and send each its payload (R6, the two-check form).
     ///
-    /// A delivered record goes out as the patch logged with it, as R44's
-    /// marked departure notice when the row left a member's window, or as the
-    /// withdrawal that takes it back, each built at most once per record. A
-    /// marker record asks the same question, and only the members whose
-    /// transition would have sent bytes are refused. A member whose send budget
-    /// has no room for the record leaves the wave after `before`.
+    /// A delivered record goes out as the patch logged with it, or as
+    /// `narrowed` holds it for a member whose client copy shows only some
+    /// columns, as R44's marked departure notice when the row left a member's
+    /// window, or as the withdrawal that takes it back, each built at most
+    /// once per record. A marker record asks the same question, and only the
+    /// members whose transition would have sent bytes are refused. A member
+    /// whose send budget has no room for the record leaves the wave after
+    /// `before`.
     async fn deliver_record(
         &self,
         members: &mut [Member<Id, Key>],
         record: &ChangeRecord,
         mut reached: Vec<(usize, bool)>,
+        narrowed: &Narrowed,
         before: Before,
     ) {
         reached.retain(|(at, _)| members[*at].is_open());
@@ -11861,7 +12075,10 @@ where
                         Some(Err(detail)) => Err(detail.clone()),
                     }
                 }
-                Transition::Deliver => Ok(payload.to_vec()),
+                Transition::Deliver => match narrowed.get(&at) {
+                    Some(built) => built.clone(),
+                    None => Ok(payload.to_vec()),
+                },
                 // A delete's own patch already is the withdrawal, so only an update pays a second fold.
                 Transition::Withdraw if event.kind() == EventKind::Delete => Ok(payload.to_vec()),
                 Transition::Withdraw => {
@@ -12490,12 +12707,14 @@ mod tests {
                 .build()
                 .expect("the catalog parses");
             let pg_sql = materializer
-                .translate_subscription_sql(&format!("SELECT * FROM docs WHERE {filter}"))
+                .translate_subscription_sql(&format!("SELECT * FROM docs WHERE {filter}"), None)
                 .expect("the caller function reverse translates");
             let terms = materializer
                 .describe_terms(
                     1,
-                    connetto_core::CallerKind::Authenticated,
+                    crate::materializer::RequestCaller::person(
+                        connetto_core::CallerKind::Authenticated,
+                    ),
                     &pg_sql,
                     &[],
                     None,
@@ -12825,6 +13044,21 @@ mod tests {
             !concerns(&caller(None, &["key:a"]), &holder),
             "a key is not a person, so an identity move leaves it alone"
         );
+    }
+
+    /// A move naming a person reaches that person when the model escapes its
+    /// id, as rls2fga does for an id outside its plain characters.
+    #[test]
+    fn a_person_move_reaches_an_id_the_model_escapes() {
+        for user in ["a+b@example.com", "*"] {
+            let holder =
+                GrantHolder::Person(rls2fga::types::identity::encode_part(user).into_owned());
+            assert!(concerns(&caller(Some(user), &[]), &holder), "{user}");
+            assert!(
+                !concerns(&caller(Some("alice"), &[]), &holder),
+                "{user}'s grant says nothing about alice's"
+            );
+        }
     }
 
     /// A wildcard carrying nothing still reaches every subscriber, which is

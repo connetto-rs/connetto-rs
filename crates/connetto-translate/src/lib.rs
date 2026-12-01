@@ -771,6 +771,7 @@ fn kind_copy<K: CapabilityKey>(
         .collect::<Vec<(String, String)>>();
     let views = view_names(report.script.iter());
     let mut copy = ReplicaCopy::new(replica_ddl, pairs, views)
+        .with_tables(manifest.iter().map(|entry| entry.logical.clone()))
         .with_connection_ddl(connection_ddl)
         .with_helper_functions(helper_functions(report.script))
         .with_shared_tables(shared.iter().cloned());
@@ -1595,6 +1596,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
     format!(
         "/// The replica the kinds holding copy {index} open.\n\
          fn copy_{index}() -> connetto_core::ReplicaCopy {{\n\
+         const TABLES: &[&str] = {};\n\
          const POLICY_TABLES: &[(&str, &str)] = &[{tables}];\n\
          const POLICY_VIEWS: &[&str] = {};\n\
          const SHARED_TABLES: &[&str] = {};\n\
@@ -1604,6 +1606,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
              POLICY_TABLES.iter().copied(),\n\
              POLICY_VIEWS.iter().copied(),\n\
          )\n\
+         .with_tables(TABLES.iter().copied())\n\
          .with_shared_tables(SHARED_TABLES.iter().copied())\n\
          .with_connection_ddl({})\n\
          .with_helper_functions(HELPER_FUNCTIONS.iter().map(\n\
@@ -1615,6 +1618,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
              }},\n\
          )){layout}\n\
          }}\n",
+        borrowed_slice(copy.tables()),
         borrowed_slice(copy.policy_views()),
         borrowed_slice(copy.shared_tables()),
         helper_function_literals(copy),
@@ -2498,28 +2502,32 @@ mod tests {
             translate::<String, TextIds>(Documents::new(&schema_sql, policies_sql, ROLES, READER))
                 .expect("translates");
         let helpers = bundle.copy(CallerKind::Authenticated).helper_functions();
-        assert_eq!(helpers.len(), 1, "the policy calls one helper: {helpers:?}");
-        let helper = &helpers[0];
         assert!(
-            helper.body.contains("public_ids"),
-            "the helper answers from the table it reads: {}",
-            helper.body
+            helpers.iter().any(|helper| helper.name == "is_public"),
+            "the copy carries the helper the policy calls: {helpers:?}"
+        );
+        assert!(
+            helpers
+                .iter()
+                .any(|helper| helper.body.contains("public_ids")),
+            "a helper answers from the table it reads: {helpers:?}"
         );
         let rendered =
             std::fs::read_to_string(out.join("connetto-translate.rs")).expect("the bundle file");
-        let entry = format!(
-            "({}, {}, {}, {})",
-            raw_literal(&helper.name),
-            borrowed_slice(&helper.parameters),
-            borrowed_slice(&helper.columns),
-            raw_literal(&helper.body),
-        );
-        assert!(
-            rendered.contains(&format!(
-                "HELPER_FUNCTIONS: &[(&str, &[&str], &[&str], &str)] = &[{entry}]"
-            )),
-            "the bundle file carries the helper: {rendered}"
-        );
+        for helper in helpers {
+            let entry = format!(
+                "({}, {}, {}, {})",
+                raw_literal(&helper.name),
+                borrowed_slice(&helper.parameters),
+                borrowed_slice(&helper.columns),
+                raw_literal(&helper.body),
+            );
+            assert!(
+                rendered.contains(&entry),
+                "the bundle file carries {}: {rendered}",
+                helper.name
+            );
+        }
         assert!(
             rendered.contains(".with_helper_functions(HELPER_FUNCTIONS"),
             "the generated copy attaches them: {rendered}"

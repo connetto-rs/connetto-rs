@@ -126,7 +126,7 @@ Revocation of a share is quieter still. A capability is withdrawn by deleting th
 
 ## A caller with no identity
 
-A caller with no identity reads whatever the deployment's policy shows a caller with no identity, and writes when a capability authorizes it and not otherwise.
+A caller with no identity reads whatever the deployment's policy shows a caller with no identity, and writes when a capability authorizes it and not otherwise. The authorization model names it `user:*`, which only a grant to everybody admits, so its live changes follow the same rows its snapshot shows. `a_caller_with_no_login_follows_a_policy_showing_everybody` in [`kind_grants.rs`](../../crates/connetto-server/tests/it/kind_grants.rs) asserts it.
 
 Its local copy is in memory, always, with no opt-in. `Replica::in_memory()` is SQLite's own `:memory:` and carries no key, because there is nothing at rest to key. There is no third choice.
 
@@ -218,6 +218,8 @@ The replica file is named `prefix-sha256(canonical(user_id))` truncated to 128 b
 Determinism is the feature here. It is what lets a resumed session find its own replica and its own cursor, and what makes resuming under the wrong identity unrepresentable. Salting would not help against this attacker, who reads the salt too, and neither does encryption under a device-stored key, which the same attacker also reads. Hiding which identities used a device requires a secret the user supplies and the device never stores.
 
 The two leaks pull in opposite directions. Per-identity replicas leak which identities used the device through their filenames. A shared store leaks what was accessed through its contents. Turning sharing off does not buy access-pattern privacy against a local attacker, it only removes one of two disclosures. An application that genuinely needs privacy against someone holding the device needs a user-supplied secret, and that is a different design from either switch position.
+
+None of this protects data from the server. Everything a replica holds is plaintext to the server, its database and its operators, and data only its owner and the principals it is shared with can read is [22-end-to-end-encryption.md](22-end-to-end-encryption.md)'s subject.
 
 ## Where authorization happens
 

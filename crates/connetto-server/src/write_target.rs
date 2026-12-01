@@ -102,15 +102,17 @@ mod visibility {
 
 use connetto_core::auth::Principal;
 use connetto_core::messages::{ConflictRow, WriterSecret};
+use diesel::pg::Pg;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use sqlite_diff_rs::{Adapter, Binder, Value};
 use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::Postgres;
 use subql::patchset::{ApplyError, PgAdapter, apply_diffset_bytes_async_with_catalog};
-use subql::{NoRefusals, ParserDB};
+use subql::{NoRefusals, ParserDB, catalog_helpers};
 
 use crate::audit::ConnettoAuditSchema;
 use crate::capability::{BindingSettings, CallerBinding};
-use crate::catalog_shapes::CatalogShapes;
 use crate::schema::ConnettoSchema;
 use crate::writer_schema::{
     ConnettoWriterSchema, SettlePath, SettledOutcome, SettledRow, WriterRow, writer_secret_hash,
@@ -118,7 +120,8 @@ use crate::writer_schema::{
 use connetto_core::auth::CapabilityKey;
 
 use crate::materializer::{
-    ConflictProbe, MaterializerError, PlannedConflict, ServerRow, WritePlan, probe_conflict_pg,
+    ConflictProbe, MaterializerError, PlannedConflict, PlannedWrite, ServerRow, WritePlan,
+    probe_conflict_pg,
 };
 /// The outcome of committing one mutation upload.
 #[derive(Debug)]
@@ -280,9 +283,6 @@ pub(crate) struct SettleSpec<Id> {
 pub struct PgWriteTarget<D> {
     pool: Pool<AsyncPgConnection>,
     catalog: ParserDB,
-    /// Every catalog table's columns, which a settled conflict's re-read
-    /// projects.
-    shapes: CatalogShapes,
     /// How a policy reads the caller.
     binding: BindingSettings,
     /// The deployment's writer schema, carried only in the type system so
@@ -295,21 +295,17 @@ pub struct PgWriteTarget<D> {
 ///
 /// # Errors
 ///
-/// [`MaterializerError::Catalog`] when the DDL does not parse or cannot name
-/// a table's columns.
+/// [`MaterializerError::Catalog`] when the DDL does not parse.
 pub fn pg_write_target<D: ConnettoSchema>(
     pool: Pool<AsyncPgConnection>,
     pg_ddl: &str,
 ) -> Result<PgWriteTarget<D>, MaterializerError> {
     let catalog = ParserDB::parse::<PostgreSqlDialect>(pg_ddl)
         .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
-    let shapes =
-        CatalogShapes::of(&catalog).map_err(|err| MaterializerError::Catalog(err.to_string()))?;
     Ok(PgWriteTarget {
         binding: BindingSettings::default(),
         pool,
         catalog,
-        shapes,
         _writers: PhantomData,
     })
 }
@@ -341,17 +337,23 @@ impl From<ApplyError> for CommitError {
 }
 
 /// Apply an upload's diffset bytes on `conn`, counting the rows it changed.
+/// An insert leaves out every `NULL` column `plan` left unassigned.
 ///
 /// No drift guard refuses tables on this path, so the view refuses none.
 async fn apply_upload(
     catalog: &ParserDB,
+    plan: &WritePlan,
     bytes: &[u8],
     conn: &mut AsyncPgConnection,
 ) -> Result<usize, CommitError> {
-    let adapter = PgAdapter::new(catalog)
-        .map_err(|e| CommitError::Probe(MaterializerError::Catalog(e.to_string())))?;
+    let unassigned = unassigned_columns(catalog, plan);
+    let adapter = UnassignedNulls {
+        inner: PgAdapter::new(catalog)
+            .map_err(|e| CommitError::Probe(MaterializerError::Catalog(e.to_string())))?,
+        unassigned: &unassigned,
+    };
     Ok(
-        apply_diffset_bytes_async_with_catalog::<subql::backend::Postgres, _, _, _, _, _>(
+        apply_diffset_bytes_async_with_catalog::<Postgres, _, _, _, _, _>(
             catalog,
             bytes,
             &NoRefusals,
@@ -360,6 +362,74 @@ async fn apply_upload(
         )
         .await?,
     )
+}
+
+/// The column ordinals each table's inserts in `plan` leave unassigned,
+/// sorted, keyed by the table's catalog name.
+fn unassigned_columns(catalog: &ParserDB, plan: &WritePlan) -> HashMap<String, Vec<usize>> {
+    let mut unassigned: HashMap<String, Vec<usize>> = HashMap::new();
+    for op in &plan.ops {
+        let PlannedWrite::Insert { new, assigned } = &op.write else {
+            continue;
+        };
+        if assigned.len() == new.len() {
+            continue;
+        }
+        let Some(table) = catalog_helpers::table_name::<Postgres, _>(catalog, op.table_id) else {
+            continue;
+        };
+        let left_out = unassigned.entry(table).or_default();
+        for ordinal in 0..new.len() {
+            if !assigned
+                .iter()
+                .any(|column| usize::from(*column) == ordinal)
+                && let Err(at) = left_out.binary_search(&ordinal)
+            {
+                left_out.insert(at, ordinal);
+            }
+        }
+    }
+    unassigned
+}
+
+/// The catalog's Postgres adapter, leaving out of an insert each `NULL`
+/// column the write plan left unassigned, so the row takes the column's
+/// default and the caller's role needs no `INSERT` on it (R108 decision 8).
+struct UnassignedNulls<'plan, 'db> {
+    inner: PgAdapter<'db, ParserDB>,
+    unassigned: &'plan HashMap<String, Vec<usize>>,
+}
+
+impl<S, B> Adapter<Pg, S, B> for UnassignedNulls<'_, '_>
+where
+    S: AsRef<str> + Sync,
+    B: AsRef<[u8]> + Sync,
+{
+    fn column_name(&self, table_name: &str, column_index: usize) -> &str {
+        Adapter::<Pg, S, B>::column_name(&self.inner, table_name, column_index)
+    }
+
+    fn bind<'value>(
+        &self,
+        table_name: &str,
+        column_index: usize,
+        value: &'value Value<S, B>,
+    ) -> diesel::QueryResult<Box<dyn Binder<Pg> + Send + 'value>> {
+        self.inner.bind(table_name, column_index, value)
+    }
+
+    fn omits_from_insert(
+        &self,
+        table_name: &str,
+        column_index: usize,
+        value: &Value<S, B>,
+    ) -> bool {
+        matches!(value, Value::Null)
+            && self
+                .unassigned
+                .get(table_name)
+                .is_some_and(|columns| columns.binary_search(&column_index).is_ok())
+    }
 }
 
 /// Whether Postgres refused a statement with `42501` (`insufficient_privilege`).
@@ -533,20 +603,16 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     }
 
     /// The current row a re-answered settled conflict reads fresh, under the
-    /// caller's RLS context on the reader pool. A table this deployment's
-    /// catalog no longer declares is refused before a connection is taken.
+    /// caller's RLS context on the reader pool, projecting `select_list`.
     pub(crate) async fn settled_conflict_row<Key: CapabilityKey>(
         &self,
         caller: &Principal<D::Id, Key>,
+        select_list: &str,
         table: &str,
         version_column: &str,
         pk_columns: &[String],
         pk_values: &[crate::writer_schema::StoredValue],
     ) -> Result<Option<ServerRow>, WriteError> {
-        let select_list = self
-            .shapes
-            .select_list_named(&self.catalog, table)
-            .map_err(|err| WriteError::Backend(err.to_string()))?;
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
         CallerBinding::of(caller, &self.binding)
             .apply(&mut conn)
@@ -710,7 +776,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                         return Ok(conflict_outcome(conflict, row));
                     }
                 }
-                let affected = apply_upload(catalog, &bytes, c).await?;
+                let affected = apply_upload(catalog, plan, &bytes, c).await?;
                 if affected < expected {
                     return Err(CommitError::Denied);
                 }
@@ -965,42 +1031,10 @@ fn commit_failure(err: CommitError) -> WriteError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommitError, MaterializerError, WriteError, commit_failure, pg_write_target};
-    use crate::catalog_shapes::unconnected_pool;
-    use crate::defaults::ConnettoDefaults;
+    use super::{CommitError, WriteError, commit_failure};
+    use crate::materializer::MaterializerError;
     use crate::reexec::coded_error;
-    use crate::writer_schema::StoredValue;
-    use connetto_core::SessionId;
-    use connetto_core::auth::Principal;
     use diesel::result::{DatabaseErrorKind, Error};
-
-    /// A settled conflict stored under an earlier deployment can name a table
-    /// this deployment's catalog no longer declares. Its re-read is refused as
-    /// the schema mismatch, before the reader pool is asked for a connection.
-    #[tokio::test]
-    async fn a_settled_conflict_on_an_undeclared_table_is_refused_before_reading() {
-        let target = pg_write_target::<ConnettoDefaults>(
-            unconnected_pool(),
-            "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT, edited_at TEXT);",
-        )
-        .expect("the catalog loads");
-        let caller =
-            Principal::<String, String>::unidentified(SessionId::from_uuid(uuid::Uuid::nil()));
-        let result = target
-            .settled_conflict_row(
-                &caller,
-                "gone",
-                "edited_at",
-                &["id".to_owned()],
-                &[StoredValue::Integer(1)],
-            )
-            .await;
-        let expected = MaterializerError::SchemaMismatch("gone".to_owned()).to_string();
-        assert!(
-            matches!(&result, Err(WriteError::Backend(message)) if *message == expected),
-            "{result:?}"
-        );
-    }
 
     fn db_error(kind: DatabaseErrorKind, message: &str) -> Error {
         Error::DatabaseError(kind, Box::new(message.to_owned()))
