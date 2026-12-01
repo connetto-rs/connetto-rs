@@ -341,6 +341,7 @@ mod tests {
 
     fn database() -> SqliteConnection {
         let mut database = SqliteConnection::establish(":memory:").expect("database");
+        crate::install_helper_tables(&mut database, &[]).expect("helper inventory");
         database
             .batch_execute(crate::overlay::DDL)
             .expect("metadata");
@@ -465,6 +466,7 @@ mod tests {
     #[test]
     fn imported_tags_clear_dirty_without_serializing_it() {
         let mut source = SqliteConnection::establish(":memory:").expect("source");
+        crate::install_helper_tables(&mut source, &[]).expect("helper inventory");
         source.batch_execute(crate::overlay::DDL).expect("metadata");
         source
             .batch_execute(

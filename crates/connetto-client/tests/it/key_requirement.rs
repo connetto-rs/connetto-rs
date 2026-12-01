@@ -47,6 +47,92 @@ fn refused<T>(result: Result<T, ClientError>) -> Vec<String> {
     }
 }
 
+#[test]
+fn translated_full_text_helpers_need_no_application_key_acceptance() {
+    let bundle = connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::Documents::new(
+            "-- connetto:major 1
+             CREATE TABLE documents (id INT PRIMARY KEY, body TEXT NOT NULL);
+             CREATE INDEX documents_search ON documents USING GIN (to_tsvector('english', body));",
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &[],
+    )
+    .expect("translate full text index");
+    let mut connection = ClientBuilder::new(
+        SyncSchema::new(bundle),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(super::support::held("search"))
+    .open_driven()
+    .expect("open full text replica");
+    connection
+        .batch_execute("INSERT INTO documents VALUES (1, 'searchable')")
+        .expect("write indexed document");
+    assert_eq!(connection.take_changed(), ["documents"]);
+}
+
+#[tokio::test]
+async fn local_shadow_tables_are_not_application_tables() {
+    let directory = tempdir().expect("temporary directory");
+    let credential = super::support::held("search");
+    let store = super::support::key_store(&credential).await;
+    let schema = SyncSchema::new(
+        SchemaBundle::new(
+            SOURCE,
+            "",
+            connetto_core::ReplicaCopy::new(
+                KEYED_DDL,
+                Vec::<(String, String)>::new(),
+                Vec::<String>::new(),
+            ),
+            Some("CREATE TABLE drafts (id INTEGER PRIMARY KEY, body TEXT);"),
+        )
+        .expect("build schema"),
+    )
+    .with_unrecorded_tables(["search"]);
+    let mut connection = ClientBuilder::new(
+        schema.clone(),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(credential.clone())
+    .durable(
+        DataDir::new(directory.path().to_path_buf()),
+        store,
+        MemoryRefreshStore::default(),
+    )
+    .open_driven()
+    .await
+    .expect("open local full text tier");
+    connection
+        .batch_execute("CREATE VIRTUAL TABLE connetto_local.search USING fts5(body)")
+        .expect("create local full text storage");
+    drop(connection);
+    let store = super::support::key_store(&credential).await;
+    let connection = ClientBuilder::new(
+        schema,
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(credential)
+    .durable(
+        DataDir::new(directory.path().to_path_buf()),
+        store,
+        MemoryRefreshStore::default(),
+    )
+    .open_driven()
+    .await
+    .expect("reopen local full text tier");
+    let mut tables = connection
+        .local_tables()
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    tables.sort_unstable();
+    assert_eq!(tables, ["drafts", "search"]);
+}
+
 /// The finding: a write to an unkeyed table is captured by nothing, so the
 /// upload carries no trace of it, while the keyed table beside it travels.
 ///

@@ -223,6 +223,7 @@ fn translation_for(pg_ddl: &str) -> (String, Vec<(String, String)>, Vec<String>)
         .translation_manifest(&options())
         .expect("manifest");
     let pairs: Vec<(String, String)> = manifest
+        .tables
         .iter()
         .filter(|entry| entry.wrapper == WrapperKind::RlsView)
         .map(|entry| (entry.logical.clone(), entry.physical.clone()))

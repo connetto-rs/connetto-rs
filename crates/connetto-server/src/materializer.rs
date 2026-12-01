@@ -5089,6 +5089,7 @@ mod drift_refusal_tests {
             table: id(table),
             command: rls2fga::types::PolicyCommand::Select,
             reads: reads.iter().map(|name| id(name)).collect(),
+            guarded_columns: Vec::new(),
             unresolved: Vec::new(),
         }
     }

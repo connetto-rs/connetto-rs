@@ -134,13 +134,14 @@ pub(crate) fn schema_columns(
         #[diesel(sql_type = diesel::sql_types::Text)]
         name: String,
     }
-    // sqlite_master and pragma_table_info are SQLite system objects with no
-    // Diesel table! schema; the schema name is determined at runtime, so the
-    // typed DSL cannot express these queries.
     let tables: Vec<NameRow> = diesel::sql_query(format!(
-        "SELECT name FROM {}.sqlite_master WHERE type = 'table' ORDER BY name",
-        quote_ident(schema)
+        "SELECT name FROM {}.sqlite_master WHERE type = 'table' \
+         AND {} ORDER BY name",
+        quote_ident(schema),
+        crate::WITHOUT_HELPER_TABLES,
     ))
+    .bind::<diesel::sql_types::Text, _>(schema)
+    .bind::<diesel::sql_types::Text, _>(schema)
     .load(db)?;
     let mut out = std::collections::HashMap::new();
     for table in tables {
@@ -257,13 +258,14 @@ pub(crate) fn fingerprint(
 ) -> Result<String, ClientError> {
     let mut digest = Sha256::new();
     for (schema, include) in schemas {
-        // sqlite_master is a SQLite system table with no Diesel table! schema;
-        // the schema name is determined at runtime.
         let rows: Vec<SchemaRow> = diesel::sql_query(format!(
             "SELECT name, sql FROM {}.sqlite_master \
-             WHERE type = 'table' AND sql IS NOT NULL ORDER BY name",
-            quote_ident(schema)
+             WHERE type = 'table' AND sql IS NOT NULL AND {} ORDER BY name",
+            quote_ident(schema),
+            crate::WITHOUT_HELPER_TABLES,
         ))
+        .bind::<diesel::sql_types::Text, _>(schema)
+        .bind::<diesel::sql_types::Text, _>(schema)
         .load(db)?;
         digest.update(schema.as_bytes());
         for row in rows {
@@ -293,6 +295,48 @@ mod tests {
     use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable};
 
     use super::read_rows;
+
+    #[test]
+    fn archive_columns_exclude_sqlite_shadow_tables() {
+        use diesel::{Connection as _, connection::SimpleConnection as _};
+        let mut database = diesel::SqliteConnection::establish(":memory:").expect("open database");
+        crate::install_helper_tables(&mut database, &[]).expect("install helper inventory");
+        database
+            .batch_execute(
+                "CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT);
+                 CREATE VIRTUAL TABLE search USING fts5(body);",
+            )
+            .expect("create full text tables");
+        let columns = super::schema_columns(
+            &mut database,
+            "main",
+            None,
+            &std::collections::HashSet::new(),
+        )
+        .expect("read archive columns");
+        let mut names = columns.keys().map(String::as_str).collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, ["documents", "search"]);
+    }
+
+    #[test]
+    fn archive_fingerprint_excludes_sqlite_shadow_definitions() {
+        use diesel::{Connection as _, connection::SimpleConnection as _};
+        let mut database = diesel::SqliteConnection::establish(":memory:").expect("open database");
+        crate::install_helper_tables(&mut database, &[]).expect("install helper inventory");
+        database
+            .batch_execute("CREATE VIRTUAL TABLE search USING fts5(body)")
+            .expect("create full text tables");
+        let hidden = std::collections::HashSet::new();
+        let before = super::fingerprint(&mut database, &[("main", None)], &hidden)
+            .expect("fingerprint schema");
+        database
+            .batch_execute("ALTER TABLE search_config ADD COLUMN extra TEXT")
+            .expect("extend shadow storage");
+        let after = super::fingerprint(&mut database, &[("main", None)], &hidden)
+            .expect("fingerprint schema");
+        assert_eq!(before, after);
+    }
 
     /// A patchset naming a table with no primary key is refused, naming the table.
     #[test]

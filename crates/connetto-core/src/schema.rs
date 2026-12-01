@@ -228,6 +228,7 @@ pub struct ReplicaCopy {
     shared_layout: Option<SharedLayout>,
     connection_ddl: String,
     helper_functions: Vec<HelperFunction<String>>,
+    helper_tables: Vec<(String, String)>,
 }
 
 /// The generated structural step of one local-tier boundary, from the major
@@ -588,6 +589,7 @@ impl ReplicaCopy {
             shared_layout: None,
             connection_ddl: String::new(),
             helper_functions: Vec::new(),
+            helper_tables: Vec::new(),
         }
     }
 
@@ -651,6 +653,22 @@ impl ReplicaCopy {
             }
         }
         self
+    }
+
+    /// The translation's helper tables as `(schema, name)` pairs.
+    #[must_use]
+    pub fn with_helper_tables(
+        mut self,
+        tables: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.helper_tables = tables.into_iter().collect();
+        self
+    }
+
+    /// The translation's helper tables as `(schema, name)` pairs.
+    #[must_use]
+    pub fn helper_tables(&self) -> &[(String, String)] {
+        &self.helper_tables
     }
 
     /// The translated replica DDL, the SQLite document a client applies when
@@ -772,6 +790,7 @@ pub struct SharedLayout {
     fresh_shared: String,
     reopen: String,
     overlays: Vec<SharedOverlay>,
+    helper_tables: Vec<(String, String)>,
 }
 
 impl SharedLayout {
@@ -790,6 +809,7 @@ impl SharedLayout {
             fresh_shared: fresh_shared.into(),
             reopen: reopen.into(),
             overlays: Vec::new(),
+            helper_tables: Vec::new(),
         }
     }
 
@@ -804,6 +824,22 @@ impl SharedLayout {
     #[must_use]
     pub fn overlays(&self) -> &[SharedOverlay] {
         &self.overlays
+    }
+
+    /// The translation's helper tables as `(schema, name)` pairs.
+    #[must_use]
+    pub fn with_helper_tables(
+        mut self,
+        tables: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.helper_tables = tables.into_iter().collect();
+        self
+    }
+
+    /// The translation's helper tables as `(schema, name)` pairs.
+    #[must_use]
+    pub fn helper_tables(&self) -> &[(String, String)] {
+        &self.helper_tables
     }
 
     /// The program a device runs to open its replica, given whether each file

@@ -107,6 +107,26 @@ fn row(tbl: &str, op: &str, old: Option<&str>, new: Option<&str>) -> Recorded {
     }
 }
 
+#[test]
+fn translated_helper_writes_stay_out_of_capture() {
+    let mut connection = ClientBuilder::new(
+        connetto_client::SyncSchema::new(super::support::helper_bundle()),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(super::support::held("helpers"))
+    .open_driven()
+    .expect("open translated replica");
+    connection
+        .batch_execute("INSERT INTO effects VALUES (1, 'plain')")
+        .expect("write effect");
+    let writes = recorded(&mut connection);
+    assert_ne!(writes, []);
+    assert!(
+        writes.iter().all(|write| write.tbl == "effects_rls"),
+        "captured writes {writes:?}"
+    );
+}
+
 /// Each value keeps its storage class: a real reads back as the same value,
 /// text with a quote stays text, and a blob is stored raw beside its
 /// row with a marker in the JSON. An update records the key and the cells it
