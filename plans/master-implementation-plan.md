@@ -72,7 +72,7 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 | [R110](#r110-a-session-bound-by-provider-staleness) | not started |  | Session lifetime bounded by the time since the identity provider last confirmed the user, replacing the fixed idle window and ceiling |  |  |
 | [R111](#r111-a-durable-replica-where-opfs-is-refused) | blocked | the JSPI IndexedDB VFS upstream in `sqlite-wasm-rs` | A durable browser replica on IndexedDB through JSPI where OPFS is refused, memory kept only where JSPI is missing |  |  |
 | [R112](#r112-an-apple-peer-to-peer-link) | not started |  | A link between Apple devices over Apple's peer-to-peer Wi-Fi, for an all-Apple group with no hotspot host and no shared network, after its gate run and open points |  |  |
-| [R113](#r113-tests-that-wait-on-events) | blocked | Refreshed dependency graph | CI-backed sequential test and event-hook fixes, ranked by downstream impact and observed flakiness, with targeted repetition only | | |
+| [R113](#r113-tests-that-wait-on-events) | in progress |  | CI-backed sequential test and event-hook fixes, ranked by downstream impact and observed flakiness, with targeted repetition only | | |
 | [R119](#r119-end-to-end-encryption-a-design) | not started |  | A design, end-to-end encrypted user data that only the user and the principals they share it with can read, with [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as its normative record and the build phases derived from it |  |  |
 | [R120](#r120-disk-encryption-for-a-deployment) | not started |  | At-rest protection for everything a deployment holds, researched and documented in chapter 20, the recipe shipped as `examples/demo-stack` scripts a CI job runs on a VM, and a startup refusal of an unencrypted location unless the deployment acknowledges it |  |  |
 | [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 2 to 5, the browser on `sqlite-wasm-rs` 0.6 and then on SQLCipher, one open contract, the capability and hardening proof, and SQLCipher 4.20.0 |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402) |
@@ -1355,7 +1355,7 @@ An all-Apple group with no hotspot host and no shared Wi-Fi links and syncs offl
 
 ## R113: tests that wait on events
 
-**Status.** CI evidence collected. Implementation blocked by the refreshed dependency graph.
+**Status.** In progress. The client and server test targets build against the Git dependency tips, shown on 2026-12-01 by a full native run of 2927 tests on `main` merged into PR #617.
 
 **Dependencies.** R78 owns the courier restore and retired-writer proofs. R113 proceeds independently outside those files.
 
@@ -1384,8 +1384,9 @@ Each candidate below is a separate pull request, investigated and completed befo
 4. **Startup sunset notification.** `sunset::the_ack_carries_the_configured_sunset_and_raises_the_event` protects upgrade notifications. One failure in [42291879651](https://github.com/connetto-rs/connetto-rs/actions/runs/42291879651). On `main`, it starts the pump before subscribing to its event stream.
 5. **Keepalive through a locked gate.** `keepalive::the_probe_runs_while_the_gate_is_locked` protects connection continuity while authentication is pending. One failure in [42184627708](https://github.com/connetto-rs/connetto-rs/actions/runs/42184627708), at the launch approval wait. The later ping assertion also uses a fixed sleep. Diagnose the launch failure before attributing it to that sleep.
 6. **Browser photo readiness.** `a_photo_round_trips_through_stage_commit_resolve_and_http_fetch` protects browser media startup. One failure in [42395628048](https://github.com/connetto-rs/connetto-rs/actions/runs/42395628048), reporting readiness stuck at `signed-in`. Establish the missing boot transition before selecting its hook.
-7. **Remaining classified waits.** Extend the CI-backed queue after the named candidates, retaining one test per pull request and ordering by downstream impact followed by observed flakiness.
-8. **The guard.** A separate `disallowed-methods` pull request for `tokio::time::sleep` and `std::thread::sleep`, with each legitimate timer carrying an `expect` and a reason.
+7. **Lifecycle frame waits.** `live_rules::reconciliation_finds_a_helper_change_without_a_marker_event` and `live_rules::live_only_non_key_column_moves_database_queried_facts_and_subscriber_rows` timed out locally on `main` 9f885c4e1 in the unoptimised `test` profile, each passing 18 of 20 sequential runs, and never in CI, which runs the optimised `testfast` and `release` profiles. Each failure received its `FullResyncRequired(AuthorizationChange)` after 10.09 to 16.36 s, because `lifecycle::next_control` declared a 30 s bound and enforced a 10 s receive timeout. The helper enforces the one 30 s bound. No caller relied on the shorter timeout. The callers that loop past unwanted frames re-arm the bound per frame and keep the runner's five-minute termination as their outer limit. No timer or poll sits between the rules installation and the queued `RulesSnapshot`. Instrumented `testfast` runs of both tests put about 0.24 s there in `subql`'s `Engine::follow_access_rules`, which matches the served tables against the followed rules and rebuilds the read rules under the dispatch gate, and the unoptimised profile stretches it to about 4 s. The reconciliation test's delay before the server sees the change is its own one-second reconciliation interval, where time is the subject. After the change, 20 sequential iterations of both tests in the `test` profile passed 40 of 40, the slowest runs taking 48.6 s and 60.8 s.
+8. **Remaining classified waits.** Extend the CI-backed queue after the named candidates, retaining one test per pull request and ordering by downstream impact followed by observed flakiness.
+9. **The guard.** A separate `disallowed-methods` pull request for `tokio::time::sleep` and `std::thread::sleep`, with each legitimate timer carrying an `expect` and a reason.
 
 These are observed failure counts in a selected historical sample, not estimated failure probabilities. Every named test also passed in sampled logs. The failing branches are `feat/r77-s11c-pushed-verdicts`, `feat/r77-s11b-bookkeeping-catalog`, `test/harness-container-slots`, `refactor/fold-harness-and-android-duplicates`, `ci/apt-lock-timeout` and `main`, respectively. Current source was inspected for candidates 1 to 5. Their current runtime behaviour and other branches are unchecked. PR #457 changes different tests and does not discharge candidates 1 or 2.
 
@@ -1395,8 +1396,7 @@ Use CI history as the source of flakiness evidence. After an edit, hammer only t
 
 ### Open points
 
-1. **Dependency graph.** The scoped client test build fails before tests in `pg2sqlite` and `rls2fga-types` after following Git dependency tips. The R108 owner is implementing the deployment API migration and owns upstream request `follow-sql-traits-341` (`57786543-9503-4f1b-b4c5-10bdaeab42de`). R113 waits for those prerequisites without duplicating their work.
-2. **Silence assertions.** Determine the processing boundary for the specific test when its slice is reached.
+1. **Silence assertions.** Determine the processing boundary for the specific test when its slice is reached.
 
 ### Done when
 
