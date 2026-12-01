@@ -326,6 +326,37 @@ async fn a_restore_of_a_settled_write_is_answered_from_the_settled_record() {
     );
 }
 
+async fn next_mutation_answer(socket: &mut BrowserSocket) -> IncomingFrame {
+    use std::future::{Future as _, poll_fn};
+    use std::pin::pin;
+
+    let receive = async {
+        loop {
+            let frame = socket
+                .recv()
+                .await
+                .expect("receive mutation answer")
+                .expect("the connection stays open");
+            if !matches!(
+                frame,
+                IncomingFrame::Control(ControlMessage::WritesSettled(_))
+            ) {
+                return frame;
+            }
+        }
+    };
+    let mut receive = pin!(receive);
+    let mut timeout = pin!(sleep(Duration::from_secs(10)));
+    poll_fn(|context| {
+        assert!(
+            timeout.as_mut().poll(context).is_pending(),
+            "mutation answer timed out"
+        );
+        receive.as_mut().poll(context)
+    })
+    .await
+}
+
 /// A different changeset at a settled (writer, sequence) is refused Forked.
 /// The forged write goes over a raw socket, because the client refuses to send
 /// a changeset the server would fork. The socket presents the direct client's
@@ -426,12 +457,7 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked() {
         .send_bulk(BulkMessage::MutationPatch(MutationPatch::new(1, patchset)))
         .await
         .expect("send the changeset");
-    match socket
-        .recv()
-        .await
-        .expect("recv the refusal")
-        .expect("the connection stays open")
-    {
+    match next_mutation_answer(&mut socket).await {
         IncomingFrame::Control(ControlMessage::MutationReject(MutationReject {
             client_seq,
             reason,
@@ -458,12 +484,7 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked() {
         )))
         .await
         .expect("send the next changeset");
-    match socket
-        .recv()
-        .await
-        .expect("recv the answer")
-        .expect("the connection stays open")
-    {
+    match next_mutation_answer(&mut socket).await {
         IncomingFrame::Control(ControlMessage::MutationApplied(MutationApplied { client_seq })) => {
             assert_eq!(
                 client_seq, 2,
