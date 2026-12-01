@@ -76,6 +76,7 @@ pub enum PeerFrame {
     Pong,
 }
 
+#[cfg(feature = "bluetooth")]
 impl PeerFrame {
     /// The payload-free frame name and article for diagnostics.
     pub(crate) fn named(&self) -> &'static str {
