@@ -136,6 +136,13 @@ pub enum ContentSignerError {
 impl ContentTicketSigner for ContentSigner {
     type Error = ContentSignerError;
 
+    #[cfg_attr(
+        not(feature = "content"),
+        expect(
+            clippy::unused_async_trait_impl,
+            reason = "only the file server's signer awaits"
+        )
+    )]
     async fn mint(
         &self,
         caller: &connetto_core::auth::ContentCaller,
