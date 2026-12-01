@@ -164,24 +164,26 @@ pub(super) async fn wait_ready(base: &str) {
     }
 }
 
-/// The next frame that is a control frame, bounded.
+/// The next frame that is a control frame, bounded by [`BOUND`].
 ///
 /// # Panics
 ///
-/// When the transport closes or stalls before the bound.
+/// When the transport closes or no control frame arrives within the bound.
 pub(super) async fn next_control(client: &mut WebSocketTransport<TcpStream>) -> ControlMessage {
-    let deadline = Instant::now() + BOUND;
-    loop {
-        assert!(Instant::now() < deadline, "the session went quiet");
-        let frame = tokio::time::timeout(Duration::from_secs(10), client.recv())
-            .await
-            .expect("the transport answers")
-            .expect("the transport is open")
-            .expect("the frame decodes");
-        if let IncomingFrame::Control(control) = frame {
-            return control;
+    tokio::time::timeout(BOUND, async {
+        loop {
+            let frame = client
+                .recv()
+                .await
+                .expect("the transport is open")
+                .expect("the frame decodes");
+            if let IncomingFrame::Control(control) = frame {
+                return control;
+            }
         }
-    }
+    })
+    .await
+    .expect("the session went quiet")
 }
 
 /// Open a session on the sync route with `token` and wait for the ack.
