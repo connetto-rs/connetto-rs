@@ -974,29 +974,42 @@ where
     }
 
     /// The replica this build opens as known before signing in, `None` when the account choice needs the user or nothing is stored.
-    async fn replica_target(&self) -> Result<Option<ReplicaTarget>, ClientError> {
-        match &self.kind {
-            SignInKind::Held(credential) => Ok(Some(ReplicaTarget {
+    fn replica_target(
+        &self,
+    ) -> impl Future<Output = Result<Option<ReplicaTarget>, ClientError>> + Send + use<T, C, K, KS>
+    {
+        let held = match &self.kind {
+            SignInKind::Held(credential) => Some(ReplicaTarget {
                 name: credential.replica_name().to_owned(),
                 account: None,
-            })),
+            }),
+            SignInKind::Provider { .. } => None,
+        };
+        #[cfg(feature = "native-auth")]
+        let lookup = match &self.kind {
+            SignInKind::Provider { account, .. } => self
+                .storage
+                .refresh_store()
+                .map(|store| (store, account.clone())),
+            SignInKind::Held(_) => None,
+        };
+        async move {
+            if held.is_some() {
+                return Ok(held);
+            }
             #[cfg(feature = "native-auth")]
-            SignInKind::Provider { account, .. } => {
-                let Some(store) = self.storage.refresh_store() else {
-                    return Ok(None);
-                };
-                let account = match account {
+            if let Some((store, choice)) = lookup {
+                let account = match choice {
                     AccountChoice::LastUsed => remembered_account(store.as_ref()).await?,
-                    AccountChoice::Account(name) => Some(name.clone()),
+                    AccountChoice::Account(name) => Some(name),
                     AccountChoice::New | AccountChoice::Ask => None,
                 };
-                Ok(account.map(|account| ReplicaTarget {
+                return Ok(account.map(|account| ReplicaTarget {
                     name: crate::replica::replica_name_of_account(REPLICA_PREFIX, &account),
                     account: Some(account),
-                }))
+                }));
             }
-            #[cfg(not(feature = "native-auth"))]
-            SignInKind::Provider { .. } => Ok(None),
+            Ok(None)
         }
     }
 

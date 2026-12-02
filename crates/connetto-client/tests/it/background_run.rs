@@ -189,7 +189,8 @@ async fn a_background_run_that_never_reached_a_server_answers_unreached() {
 async fn a_launch_of_the_same_replica_takes_the_running_client_over() {
     let dir = tempdir().expect("a temp dir");
     let keys = SharedKeyStore(Arc::new(MemoryKeyStore::default()));
-    let run = Box::pin(
+    // Both are spawned, since an application drives each from a multi-threaded runtime's task.
+    let run = tokio::spawn(
         NativeClientBuilder::new("ws://127.0.0.1:1", schema())
             .with_dialer(Counted {
                 transport: Some(acking_transport()),
@@ -200,24 +201,23 @@ async fn a_launch_of_the_same_replica_takes_the_running_client_over() {
             .catch_up_in_background(tokio::time::Instant::now() + Duration::from_secs(3600)),
     );
     let launch_dials = Arc::new(AtomicUsize::new(0));
-    let launch = async {
+    let launch_builder = NativeClientBuilder::new("ws://127.0.0.1:1", schema())
+        .with_dialer(Counted {
+            transport: None,
+            dials: Arc::clone(&launch_dials),
+        })
+        .signed_in(credential())
+        .durable(dir.path(), keys.clone(), MemoryRefreshStore::default());
+    let launch = tokio::spawn(async move {
         // The run registers on its first poll, before the launch claims.
         tokio::task::yield_now().await;
-        Box::pin(
-            NativeClientBuilder::new("ws://127.0.0.1:1", schema())
-                .with_dialer(Counted {
-                    transport: None,
-                    dials: Arc::clone(&launch_dials),
-                })
-                .signed_in(credential())
-                .durable(dir.path(), keys.clone(), MemoryRefreshStore::default())
-                .connect(),
-        )
-        .await
-    };
+        Box::pin(launch_builder.connect()).await
+    });
     let (outcome, client) = tokio::time::timeout(BOUND, async { tokio::join!(run, launch) })
         .await
         .expect("the launch and the run end within their bound");
+    let outcome = outcome.expect("the run's task completes");
+    let client = client.expect("the launch's task completes");
     assert_eq!(
         outcome.expect("the run answers"),
         BackgroundOutcome::Adopted

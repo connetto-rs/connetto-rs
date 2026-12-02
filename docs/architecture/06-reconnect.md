@@ -174,7 +174,7 @@ Proven natively by `mismatch_recovery` and `sunset` in [`mismatch_recovery.rs`](
 
 A push or a dropped-messages notice says the server holds changes the client has not fetched, and [`connetto_client::ConnettoClient::catch_up`] acts on it. A connected client probes its link at once instead of waiting out the `probe_after` silence, so a link that died silently drops within `answer_within` and the loop above redials. An offline client ends the running backoff and dials now, under the same reconnect episode, and no sooner than the window a `RateLimited` refusal stated. A pump that stopped stays stopped, since a wake cannot cure what stopped it. The fetch itself is the ordinary resume from the recorded cursor. [`connetto_client::ConnettoClient::back`] does the same on every foreground return.
 
-In the browser [`connetto_web::RelayHub::catch_up`] takes the same call. The worker's visibility tracker makes it on every return, and a page that learned of changes posts a wake on the visibility channel through [`connetto_web::visibility::report_wake`]. The hub's situations table in [09-wasm.md](09-wasm.md#the-worker-hub) lists where a wake is served.
+In the browser `RelayHub::catch_up` in [relay.rs](../../crates/connetto-web/src/relay.rs) takes the same call. The worker's visibility tracker makes it on every return, and a page that learned of changes posts a wake on the visibility channel through `report_wake` in [visibility.rs](../../crates/connetto-web/src/visibility.rs). The hub's situations table in [09-wasm.md](09-wasm.md#the-worker-hub) lists where a wake is served.
 
 Proven natively by `wake` in [`wake.rs`](../../crates/connetto-client/tests/it/wake.rs), and by `hub_wake` in [`hub_wake.rs`](../../crates/connetto-web/tests/hub_wake.rs).
 
