@@ -2590,7 +2590,9 @@ where
             let _ = reply.send(answer);
         }
         HubEvent::Export(scope, reply) => {
-            let _ = reply.send(export_archive(worker, content, scope).await);
+            // The export holds the zip writer across awaits, so it is boxed to keep
+            // that state out of the pump future every embedder awaits.
+            let _ = reply.send(Box::pin(export_archive(worker, content, scope)).await);
         }
         HubEvent::Import(blob, reply) => {
             let _ = reply.send(import_archive(worker, content, blob).await);

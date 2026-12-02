@@ -616,12 +616,13 @@ pub(super) fn rewrite_archive_entry(
         let mut entry = source.by_index(index).expect("entry");
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).expect("read entry");
-        if entry.name() == path {
+        let name = entry.name().expect("entry name").into_owned();
+        if name == path {
             bytes = rewrite(bytes);
             replaced = true;
         }
         target
-            .start_file(entry.name(), zip::write::SimpleFileOptions::default())
+            .start_file(name, zip::write::SimpleFileOptions::default())
             .expect("start entry");
         target.write_all(&bytes).expect("write entry");
     }
