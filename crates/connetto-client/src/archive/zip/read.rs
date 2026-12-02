@@ -192,7 +192,9 @@ fn declared_paths(entries: &[Entry]) -> Result<HashSet<String>, ClientError> {
 fn stored_paths<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Result<HashSet<String>, ClientError> {
     let mut stored = HashSet::new();
     for name in zip.file_names() {
-        let path = name.map_err(read_error)?.into_owned();
+        let path = name
+            .expect("zip decodes every entry name, as UTF-8 or else as CP437")
+            .into_owned();
         if !stored.insert(path.clone()) {
             return Err(ClientError::Import(format!(
                 "the archive repeats entry {path}"
