@@ -560,7 +560,8 @@ fn entry_shapes(bytes: &[u8]) -> Vec<(String, u64, u32)> {
     (0..archive.len())
         .map(|at| {
             let entry = archive.by_index(at).expect("zip entry");
-            (entry.name().to_owned(), entry.size(), entry.crc32())
+            let name = entry.name().expect("entry name").into_owned();
+            (name, entry.size(), entry.crc32())
         })
         .collect()
 }

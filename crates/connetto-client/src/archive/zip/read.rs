@@ -192,7 +192,7 @@ fn declared_paths(entries: &[Entry]) -> Result<HashSet<String>, ClientError> {
 fn stored_paths<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Result<HashSet<String>, ClientError> {
     let mut stored = HashSet::new();
     for name in zip.file_names() {
-        let path = name.to_owned();
+        let path = name.map_err(read_error)?.into_owned();
         if !stored.insert(path.clone()) {
             return Err(ClientError::Import(format!(
                 "the archive repeats entry {path}"
@@ -736,7 +736,8 @@ mod tests {
         let overlay_start = directory
             .by_name(super::super::super::HELD_OVERLAYS)
             .expect("held overlays")
-            .data_start();
+            .data_start()
+            .expect("by_name locates the held overlays data");
         let mut bounded = vec![0; usize::try_from(overlay_start).expect("buffer size") - 1];
         let outcome =
             super::super::write::start(std::io::Cursor::new(bounded.as_mut_slice()), &archive);
@@ -911,7 +912,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Compression method not supported")
+                .contains("must use ZIP Stored compression")
         );
     }
 

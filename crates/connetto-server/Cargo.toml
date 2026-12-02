@@ -78,7 +78,7 @@ pg_walstream = "0.10"
 blake3 = "1"
 bytes = "1"
 tempfile = "3"
-zip = { version = "4.6.1", default-features = false }
+zip = { version = "9.9.0", default-features = false }
 
 # Synchronous lock guarding the SQLite write target (never held across .await).
 parking_lot = "0.12"
