@@ -40,7 +40,7 @@ Each of the two secrets has one trait in `connetto-core`, implemented by every n
 
 Each trait carries an associated `Error`, following [`connetto_core::traits::Transport`]'s, so no shared error type was invented.
 
-The native stores sit on `keyring-core` over the pinned forks `apple-native-keyring-store`, `android-native-keyring-store` and `windows-native-keyring-store`, and on Linux over `linux-keyutils-keyring-store` and the Secret Service over `zbus`.
+The native stores sit on `keyring-core` over the pinned forks `apple-native-keyring-store` and `windows-native-keyring-store`, over the released `android-native-keyring-store`, and on Linux over `linux-keyutils-keyring-store` and the Secret Service over `zbus`.
 
 The account is an argument rather than a field, because one store instance serves every account on both targets. On boot the account is read from the last-used marker ([`connetto_client::auth::remembered_account`], and `remembered_account` in [auth.rs](../../crates/connetto-web/src/auth.rs) in the browser), from an explicit switch target, or is `None` on a first run, which goes straight to an interactive login.
 
