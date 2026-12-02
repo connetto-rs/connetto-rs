@@ -523,6 +523,8 @@ where
     // actually came from the user's own verification.
     let gated = crate::unlock::custody() == connetto_core::custody::Custody::Verified;
     crate::gate::install_worker_gate(&hub, key_store, config.gate, gated);
+    // Every boot hears the tabs' returns and wakes, gated or not.
+    crate::visibility::track_visibility(hub);
     Ok(BootedSession {
         identity: spec.identity,
         session_expires_at: spec.session_expires_at,

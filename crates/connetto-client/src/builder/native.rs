@@ -28,10 +28,13 @@ use crate::PeerError;
 use crate::TransportFactory;
 #[cfg(feature = "native-auth")]
 use crate::auth::{KeyringKeyStore, NativeAuthenticator, remembered_account};
+use crate::builder::background::{
+    self, BackgroundOutcome, Handover, LaunchClaim, RunClient, Started,
+};
 use crate::builder::content::{AttachContent, ContentPlace};
 use crate::builder::core::{
     Base, BoxedDialer, ClientBuilder, CoreClient, CoreDurable, CorePump, CoreSignedIn, DialFailure,
-    Located, ReplicaPlace, base_setters,
+    Located, REPLICA_PREFIX, ReplicaPlace, arm_launch_gate, base_setters, custody_of,
 };
 use crate::builder::gate::Gate;
 use crate::builder::schema::SyncSchema;
@@ -333,7 +336,7 @@ where
         // The refresh token is durable even when the replica is not, so the
         // keyring keeps it gated. No re-check runs without a durable stage.
         let _ = self.storage.arm_gate(true)?;
-        let resolved = resolve_sign_in(self.kind, &self.storage).await?;
+        let resolved = resolve_sign_in(self.kind, &self.storage, Opening::Launch).await?;
         let core = CoreSignedIn {
             base: self.base,
             credential: resolved.credential.clone(),
@@ -886,19 +889,195 @@ where
         Ok(client)
     }
 
-    /// Like [`connect`](Self::connect), but the pump future comes back for
-    /// the application to drive on its own executor.
+    /// Like [`connect`](Self::connect), but the pump future comes back for the application to drive, and a background run on the same replica is taken over after a fresh launch's keyring read.
     ///
     /// # Errors
     ///
     /// [`ClientError`] on a sign-in, key, dial, database, or handshake
-    /// failure.
+    /// failure, [`ClientError::Locked`] when the user dismisses the launch
+    /// prompt, and [`ClientError::ReplicaBusy`] when a background run
+    /// outlives its deadline.
+    pub async fn connect_with_pump(
+        self,
+    ) -> Result<(NativeClient<T, C::Handle>, CorePump), ClientError> {
+        let target = self.replica_target().await?;
+        let path = target
+            .as_ref()
+            .map(|target| replica_path(&self.data_dir, &target.name))
+            .transpose()?;
+        match background::PROCESS.claim_launch(path.as_deref()).await? {
+            LaunchClaim::Beside => self.open(Opening::Launch).await,
+            LaunchClaim::Open(slot) => {
+                let data_dir = self.data_dir.clone();
+                let (client, pump) = self.open(Opening::Launch).await?;
+                let path = match path {
+                    Some(path) => Some(path),
+                    None => client
+                        .signed_in_replica()
+                        .map(|name| replica_path(&data_dir, &name))
+                        .transpose()?,
+                };
+                slot.opened(path, client.client().catch_up_target());
+                let pump: CorePump = Box::pin(async move {
+                    pump.await;
+                    drop(slot);
+                });
+                Ok((client, pump))
+            }
+            LaunchClaim::Adopt(handover) => {
+                let name = target.map(|target| target.name).ok_or_else(|| {
+                    ClientError::Session("an adopted run names no replica".to_owned())
+                })?;
+                self.adopt(handover, &name).await
+            }
+        }
+    }
+
+    /// Catch up after a push in a closed application until `deadline`, never prompting and never starting an interactive login.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] on a key, database or store failure, while the refusals a run expects come back as a [`BackgroundOutcome`].
+    pub async fn catch_up_in_background(
+        self,
+        deadline: tokio::time::Instant,
+    ) -> Result<BackgroundOutcome, ClientError>
+    where
+        C::Handle: Sync,
+        NativeClient<T, C::Handle>: Send + Sync,
+    {
+        let admission = background::PROCESS.admit().await?;
+        // The admission keeps a launch from arming its gate between this check and the run's registration.
+        if background::PROCESS.is_idle() {
+            self.storage.arm_background()?;
+        }
+        let target = match self.replica_target().await {
+            Ok(Some(target)) => target,
+            Ok(None) => return Ok(BackgroundOutcome::NoIdentity),
+            Err(ClientError::Locked) => return Ok(BackgroundOutcome::Gated),
+            Err(err) => return Err(err),
+        };
+        let path = replica_path(&self.data_dir, &target.name)?;
+        background::PROCESS
+            .run_in_background(admission, path, deadline, async move {
+                self.storage.arm_background()?;
+                if let (Some(store), Some(account)) =
+                    (self.storage.refresh_store(), target.account.as_deref())
+                    && store.load(account).await?.is_none()
+                {
+                    return Ok(Started::NoIdentity);
+                }
+                let (client, pump) = self.open(Opening::Background).await?;
+                Ok(Started::Opened(client, pump))
+            })
+            .await
+    }
+
+    /// The replica this build opens as known before signing in, `None` when the account choice needs the user or nothing is stored.
+    async fn replica_target(&self) -> Result<Option<ReplicaTarget>, ClientError> {
+        match &self.kind {
+            SignInKind::Held(credential) => Ok(Some(ReplicaTarget {
+                name: credential.replica_name().to_owned(),
+                account: None,
+            })),
+            #[cfg(feature = "native-auth")]
+            SignInKind::Provider { account, .. } => {
+                let Some(store) = self.storage.refresh_store() else {
+                    return Ok(None);
+                };
+                let account = match account {
+                    AccountChoice::LastUsed => remembered_account(store.as_ref()).await?,
+                    AccountChoice::Account(name) => Some(name.clone()),
+                    AccountChoice::New | AccountChoice::Ask => None,
+                };
+                Ok(account.map(|account| ReplicaTarget {
+                    name: crate::replica::replica_name_of_account(REPLICA_PREFIX, &account),
+                    account: Some(account),
+                }))
+            }
+            #[cfg(not(feature = "native-auth"))]
+            SignInKind::Provider { .. } => Ok(None),
+        }
+    }
+
+    /// Take over the background run's client after a fresh launch's keyring read, closing it when that read fails.
+    async fn adopt(
+        self,
+        handover: Handover,
+        name: &str,
+    ) -> Result<(NativeClient<T, C::Handle>, CorePump), ClientError> {
+        let Handover {
+            client,
+            pump,
+            slot,
+            verdict,
+        } = handover;
+        let Ok(client) = client.downcast::<NativeClient<T, C::Handle>>() else {
+            let _ = verdict.send(false);
+            return Err(ClientError::Session(
+                "a background run of another build holds this replica".to_owned(),
+            ));
+        };
+        let mut client = *client;
+        match self.replay_key_read(&client, name).await {
+            Ok(custody) => {
+                client.core.set_custody(custody);
+                let _ = verdict.send(true);
+                let pump: CorePump = Box::pin(async move {
+                    if let Err(err) = pump.await {
+                        tracing::warn!(error = %err, "an adopted client's pump task failed");
+                    }
+                    drop(slot);
+                });
+                Ok((client, pump))
+            }
+            Err(err) => {
+                client.close().await;
+                let _ = verdict.send(false);
+                Err(err)
+            }
+        }
+    }
+
+    /// Replay a fresh launch's gate arming, key reads and launch prompt, answering the custody they leave.
+    async fn replay_key_read(
+        self,
+        client: &NativeClient<T, C::Handle>,
+        name: &str,
+    ) -> Result<Custody, ClientError> {
+        let platform = self.storage.arm_gate(self.gate.on())?;
+        let mechanism = self.mechanism.or(platform);
+        let place = DataDir(self.data_dir);
+        self.key_store.load(place.locate(name)?.record()).await?;
+        if self.base.schema.shared_layout().is_some() {
+            let shared = place.locate(&crate::shared_store_name(REPLICA_PREFIX))?;
+            self.key_store.load(shared.record()).await?;
+        }
+        let share_key_store = share_keys(self.share_key_store.as_ref(), &self.storage)?;
+        let mut claims: Vec<Custody> = self
+            .storage
+            .refresh_store()
+            .map(|store| store.protection())
+            .into_iter()
+            .collect();
+        claims.push(self.key_store.protection());
+        claims.push(share_key_store.protection());
+        if self.gate.on()
+            && let Some(mechanism) = mechanism
+        {
+            arm_launch_gate(client.client(), self.gate, mechanism).await?;
+        }
+        Ok(custody_of(&claims))
+    }
+
+    /// Open the client for a launch or a background run.
     #[expect(
         clippy::too_many_lines,
         reason = "the device-identity, native-auth and peer seams each add their cfg-forked block"
     )]
-    pub async fn connect_with_pump(
+    async fn open(
         self,
+        opening: Opening,
     ) -> Result<(NativeClient<T, C::Handle>, CorePump), ClientError> {
         #[cfg(feature = "native-auth")]
         let mut this = self;
@@ -924,7 +1103,7 @@ where
             core::mem::take(&mut this.device),
             this.storage.device_service().map(str::to_owned),
         );
-        let (core, resolved, key_store) = this.into_core().await?;
+        let (core, resolved, key_store) = this.into_core(opening).await?;
         #[cfg(feature = "device-identity")]
         let device_keys = service.as_deref().map(|service| device.keys_for(service));
         #[cfg(feature = "device-identity")]
@@ -1291,6 +1470,7 @@ where
     /// shares with the client's teardown.
     async fn into_core(
         self,
+        opening: Opening,
     ) -> Result<
         (
             CoreDurable<T, C, SharedKeys<KS>, DataDir>,
@@ -1299,12 +1479,18 @@ where
         ),
         ClientError,
     > {
-        // The platform's own mechanism, when the storage has one, gates the
-        // secrets before the sign-in first touches them. A mechanism the
-        // application named takes its place.
-        let platform = self.storage.arm_gate(self.gate.on())?;
-        let mechanism = self.mechanism.or(platform);
-        let resolved = resolve_sign_in(self.kind, &self.storage).await?;
+        // The gate is armed before the sign-in first touches the secrets.
+        let mechanism = match opening {
+            Opening::Launch => {
+                let platform = self.storage.arm_gate(self.gate.on())?;
+                self.mechanism.or(platform)
+            }
+            Opening::Background => {
+                self.storage.arm_background()?;
+                None
+            }
+        };
+        let resolved = resolve_sign_in(self.kind, &self.storage, opening).await?;
         let claims = self
             .storage
             .refresh_store()
@@ -2642,7 +2828,67 @@ struct Resolved {
     provider: Option<(NativeSession, Arc<NativeAuthenticator>)>,
 }
 
+/// Whether a build opens for a launch or for a background run, which never
+/// prompts and never starts an interactive login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Launch,
+    Background,
+}
+
+/// The replica a build opens, known before it signs in.
+struct ReplicaTarget {
+    /// The replica name.
+    name: String,
+    /// The stored account a provider sign-in refreshes.
+    account: Option<String>,
+}
+
+/// The registry key of the replica `name` under `data_dir`.
+fn replica_path(data_dir: &std::path::Path, name: &str) -> Result<String, ClientError> {
+    data_dir
+        .join(name)
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ClientError::Session("the replica path is not valid UTF-8".to_owned()))
+}
+
+impl<T, H> RunClient for NativeClient<T, H>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: Display,
+    H: Sync,
+    NativeClient<T, H>: Send + Sync + 'static,
+{
+    fn has_attached(&self) -> bool {
+        self.core.client().has_attached()
+    }
+
+    fn close(&self) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(NativeClient::close(self))
+    }
+
+    fn catch_up_target(&self) -> Arc<dyn crate::live::CatchUpTarget> {
+        self.core.client().catch_up_target()
+    }
+}
+
 impl<T: Transport, C> NativeClient<T, C> {
+    /// The replica the provider session signed into, absent for a held
+    /// credential.
+    fn signed_in_replica(&self) -> Option<String> {
+        #[cfg(feature = "native-auth")]
+        {
+            self.session.as_ref().map(|session| {
+                crate::replica::replica_name_of_account(REPLICA_PREFIX, &session.account)
+            })
+        }
+        #[cfg(not(feature = "native-auth"))]
+        {
+            None
+        }
+    }
+
     /// A client with no session and nothing to forget.
     fn bare(core: CoreClient<T, C>) -> Self {
         Self {
@@ -2673,6 +2919,7 @@ impl<T: Transport, C> NativeClient<T, C> {
 fn resolve_sign_in<K: StorageMarker>(
     kind: SignInKind,
     storage: &K,
+    opening: Opening,
 ) -> impl Future<Output = Result<Resolved, ClientError>> + '_ {
     async move {
         match kind {
@@ -2683,11 +2930,11 @@ fn resolve_sign_in<K: StorageMarker>(
             }),
             #[cfg(feature = "native-auth")]
             provider @ SignInKind::Provider { .. } => {
-                resolve_provider_sign_in(provider, storage).await
+                resolve_provider_sign_in(provider, storage, opening).await
             }
             #[cfg(not(feature = "native-auth"))]
             SignInKind::Provider { .. } => {
-                let _ = storage;
+                let _ = (storage, opening);
                 Err(ClientError::Auth(
                     "a provider sign-in needs the native-auth feature".to_owned(),
                 ))
@@ -2701,6 +2948,7 @@ fn resolve_sign_in<K: StorageMarker>(
 async fn resolve_provider_sign_in<K: StorageMarker>(
     kind: SignInKind,
     storage: &K,
+    opening: Opening,
 ) -> Result<Resolved, ClientError> {
     let SignInKind::Provider {
         origin,
@@ -2748,7 +2996,10 @@ async fn resolve_provider_sign_in<K: StorageMarker>(
         authenticator = authenticator.with_claimed_redirect(uri, session);
     }
     let authenticator = Arc::new(authenticator);
-    let session = authenticator.acquire::<String>().await?;
+    let session = match opening {
+        Opening::Launch => authenticator.acquire::<String>().await?,
+        Opening::Background => authenticator.refresh_access::<String>().await?,
+    };
     let credential = HeldCredential::new(Grant::new(session.access_token), &session.user_id)?
         .with_token_source(authenticator.token_source());
     let native = NativeSession {

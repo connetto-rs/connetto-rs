@@ -120,6 +120,24 @@ impl Environment {
     }
 }
 
+static BACKGROUND: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(parking_lot::Mutex::default);
+
+/// Set whether this service may unlock the desktop collection.
+pub(super) fn background(service: &str, enabled: bool) {
+    let mut services = BACKGROUND.lock();
+    if enabled {
+        services.insert(service.to_owned());
+    } else {
+        services.remove(service);
+    }
+}
+
+/// Whether this service must leave the desktop collection locked.
+fn is_background(service: &str) -> bool {
+    BACKGROUND.lock().contains(service)
+}
+
 /// A store resolved at first use, since reaching one awaits.
 pub(crate) struct Store {
     named: Option<LinuxStore>,
@@ -151,20 +169,20 @@ impl Store {
         }
     }
 
-    async fn opened(&self) -> Result<&Opened, ClientError> {
+    async fn opened(&self, service: &str) -> Result<&Opened, ClientError> {
         self.opened
             .get_or_try_init(|| async {
                 let env = Environment::of_process();
                 match &self.named {
-                    Some(store) => open_named(store, &env).await,
-                    None => detect(&env, secret_service::session_bus().await).await,
+                    Some(store) => open_named(store, &env, service).await,
+                    None => detect(&env, secret_service::session_bus().await, service).await,
                 }
             })
             .await
     }
 
-    pub(crate) async fn backend(&self) -> Result<Backend, ClientError> {
-        Ok(match self.opened().await? {
+    pub(crate) async fn backend(&self, service: &str) -> Result<Backend, ClientError> {
+        Ok(match self.opened(service).await? {
             Opened::SecretService(_) => Backend::SecretService,
             Opened::Sandbox(_) => Backend::SandboxKeyring,
             Opened::Sealed {
@@ -188,7 +206,7 @@ impl Store {
         service: &str,
         name: &str,
     ) -> Result<Option<String>, ClientError> {
-        match self.opened().await? {
+        match self.opened(service).await? {
             Opened::SecretService(store) => store.read(service, name).await,
             Opened::Sandbox(store) => store.read(service, name).await,
             Opened::Sealed { files, .. } => files
@@ -209,7 +227,7 @@ impl Store {
         name: &str,
         secret: &str,
     ) -> Result<(), ClientError> {
-        match self.opened().await? {
+        match self.opened(service).await? {
             Opened::SecretService(store) => store.write(service, name, secret).await,
             Opened::Sandbox(store) => store.write(service, name, secret).await,
             Opened::Sealed { files, .. } => files.write(service, name, secret.as_bytes()),
@@ -220,7 +238,7 @@ impl Store {
     }
 
     pub(crate) async fn clear(&self, service: &str, name: &str) -> Result<(), ClientError> {
-        match self.opened().await? {
+        match self.opened(service).await? {
             Opened::SecretService(store) => store.clear(service, name).await,
             Opened::Sandbox(store) => store.clear(service, name).await,
             Opened::Sealed { files, .. } => files.clear(service, name),
@@ -258,17 +276,25 @@ fn choose(
         .ok_or(SecretStoreError::NoStore { probed: PROBED })
 }
 
-async fn detect(env: &Environment, bus: Option<zbus::Connection>) -> Result<Opened, ClientError> {
+async fn detect(
+    env: &Environment,
+    bus: Option<zbus::Connection>,
+    service: &str,
+) -> Result<Opened, ClientError> {
     match choose(env, bus)? {
         Detected::Sandbox => Ok(Opened::Sandbox(sandbox::Sandbox::open().await?)),
         Detected::Credential(credentials) => open_credential(credentials, env.state.as_deref()),
         Detected::SecretService(bus) => Ok(Opened::SecretService(
-            secret_service::SecretService::open(bus, secret_service::PROMPT_BOUND).await?,
+            secret_service::SecretService::open(bus, secret_service::PROMPT_BOUND, service).await?,
         )),
     }
 }
 
-async fn open_named(store: &LinuxStore, env: &Environment) -> Result<Opened, ClientError> {
+async fn open_named(
+    store: &LinuxStore,
+    env: &Environment,
+    service: &str,
+) -> Result<Opened, ClientError> {
     match store {
         LinuxStore::SecretService => {
             let bus = secret_service::session_bus()
@@ -277,7 +303,8 @@ async fn open_named(store: &LinuxStore, env: &Environment) -> Result<Opened, Cli
                     probed: "the Secret Service",
                 })?;
             Ok(Opened::SecretService(
-                secret_service::SecretService::open(bus, secret_service::PROMPT_BOUND).await?,
+                secret_service::SecretService::open(bus, secret_service::PROMPT_BOUND, service)
+                    .await?,
             ))
         }
         LinuxStore::SandboxKeyring => Ok(Opened::Sandbox(sandbox::Sandbox::open().await?)),

@@ -1,4 +1,4 @@
-//! Tab visibility aggregation for the worker's away-and-return input.
+//! Tab visibility aggregation and page wakes for the worker's relay hub.
 //!
 //! The browser application is away when no tab of the origin is visible, and
 //! back when any tab becomes visible, a closing tab counting as hidden. Each
@@ -7,14 +7,15 @@
 //! the hub and that also names its liveness lock. The worker aggregates the
 //! reports into one `away` moment and one `back` moment for the worker's
 //! gate controller per transition, reading them from the system clock at the
-//! instant the transition happens.
+//! instant the transition happens. Each return also asks the hub to catch
+//! up, and so does a page that learned the server holds changes, through a
+//! wake on the same channel.
 //!
-//! Visibility is not a secret, so a channel shared with other same-origin
-//! scripts is fine. The worker's private port carries nothing of this kind,
-//! because it is the only channel a non-extractable key may cross.
+//! Visibility and wakes are not secrets, so a channel shared with other
+//! same-origin scripts is fine. The worker's private port carries nothing of
+//! this kind, because it is the only channel a non-extractable key may cross.
 
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -22,11 +23,15 @@ use wasm_bindgen::prelude::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{BroadcastChannel, Event, MessageEvent, VisibilityState};
 
-use connetto_client::away::GateController;
 use connetto_client::{Moment, SystemClock};
+
+use crate::relay::RelayHub;
 
 /// The channel carrying tab visibility reports.
 pub const VISIBILITY_CHANNEL: &str = "connetto-visibility";
+
+/// The message a page posts when the server holds changes.
+const WAKE: &str = "wake";
 
 /// One report the worker's visibility tracker receives.
 enum Report {
@@ -43,10 +48,15 @@ enum Report {
         /// The vanished tab's client id.
         tab: String,
     },
+    /// A page learned the server holds changes the worker has not fetched.
+    Wake,
 }
 
-/// Decode one visibility report.
-fn decode(message: &str) -> Option<(String, bool)> {
+/// Decode one report from the channel.
+fn decode(message: &str) -> Option<Report> {
+    if message == WAKE {
+        return Some(Report::Wake);
+    }
     let rest = message.strip_prefix("vis:")?;
     let (tab, state) = rest.rsplit_once(':')?;
     let visible = match state {
@@ -54,7 +64,22 @@ fn decode(message: &str) -> Option<(String, bool)> {
         "h" => false,
         _ => return None,
     };
-    Some((tab.to_owned(), visible))
+    Some(Report::State {
+        tab: tab.to_owned(),
+        visible,
+    })
+}
+
+/// Tell the worker the server holds changes it has not fetched, page side,
+/// as a push or a dropped-messages notice the page received says. The
+/// worker's hub then probes its link or ends its backoff, as
+/// [`RelayHub::catch_up`] does.
+pub fn report_wake() {
+    let Ok(channel) = BroadcastChannel::new(VISIBILITY_CHANNEL) else {
+        tracing::error!("visibility: the visibility channel could not be opened");
+        return;
+    };
+    let _ = channel.post_message(&JsValue::from_str(WAKE));
 }
 
 /// Report this tab's visibility to the worker under `client_id`, tab side.
@@ -109,15 +134,16 @@ pub fn report_visibility(client_id: impl Into<String>) {
 }
 
 /// Aggregate the tabs' visibility into away-and-back moments for the
-/// worker's client, worker side.
+/// worker's hub, worker side, and hand the pages' wakes to it.
 ///
 /// The application is away when no tab of the origin is visible and back when
 /// any tab becomes visible, a closing tab counting as hidden. Each
-/// transition feeds the client one `away` moment and one `back` moment, read
-/// at the instant it happens. A tab's death is learned from its liveness lock
-/// freeing, so a tab that cannot report its own close still counts as
-/// hidden.
-pub fn track_visibility(gate: Rc<GateController>) {
+/// transition feeds the hub's gate one `away` moment and one `back` moment,
+/// read at the instant it happens, and each return also asks the hub to
+/// catch up. A tab's death is learned from its liveness lock freeing, so a
+/// tab that cannot report its own close still counts as hidden. A gate the
+/// boot did not arm ignores its moments.
+pub fn track_visibility(hub: RelayHub) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Report>();
     let Ok(channel) = BroadcastChannel::new(VISIBILITY_CHANNEL) else {
         tracing::error!("visibility: the visibility channel could not be opened");
@@ -129,8 +155,8 @@ pub fn track_visibility(gate: Rc<GateController>) {
             let Some(message) = event.data().as_string() else {
                 return;
             };
-            if let Some((tab, visible)) = decode(&message) {
-                let _ = tx.send(Report::State { tab, visible });
+            if let Some(report) = decode(&message) {
+                let _ = tx.send(report);
             }
         })
     };
@@ -152,12 +178,13 @@ pub fn track_visibility(gate: Rc<GateController>) {
                     if known.insert(tab.clone()) {
                         watch_liveness(tab.clone(), watch_tx.clone());
                     }
-                    set_visibility(&gate, &mut visible, &tab, is_visible);
+                    set_visibility(&hub, &mut visible, &tab, is_visible);
                 }
                 // A closing tab counts as hidden.
                 Report::Dead { tab } => {
-                    set_visibility(&gate, &mut visible, &tab, false);
+                    set_visibility(&hub, &mut visible, &tab, false);
                 }
+                Report::Wake => hub.catch_up(),
             }
         }
     });
@@ -178,14 +205,9 @@ fn watch_liveness(tab: String, tx: tokio::sync::mpsc::UnboundedSender<Report>) {
     });
 }
 
-/// Apply one visibility change, feeding the client the away-and-back
-/// transition moments.
-fn set_visibility(
-    gate: &GateController,
-    visible: &mut HashSet<String>,
-    tab: &str,
-    is_visible: bool,
-) {
+/// Apply one visibility change, feeding the hub's gate the away-and-back
+/// transition moments and asking the hub to catch up on each return.
+fn set_visibility(hub: &RelayHub, visible: &mut HashSet<String>, tab: &str, is_visible: bool) {
     let was_away = visible.is_empty();
     if is_visible {
         visible.insert(tab.to_owned());
@@ -194,8 +216,9 @@ fn set_visibility(
     }
     let is_away = visible.is_empty();
     if was_away && !is_away {
-        gate.back(Moment::now(&SystemClock));
+        hub.gate().back(Moment::now(&SystemClock));
+        hub.catch_up();
     } else if !was_away && is_away {
-        gate.away(Moment::now(&SystemClock));
+        hub.gate().away(Moment::now(&SystemClock));
     }
 }

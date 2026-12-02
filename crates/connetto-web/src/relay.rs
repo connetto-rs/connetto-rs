@@ -323,6 +323,11 @@ enum HubEvent {
     /// The worker's gate state, emitted by the hub's gate controller as it
     /// locks and unlocks.
     Gate(GateState),
+    /// The server holds changes the worker has not fetched, from a tab's
+    /// report or a foreground return. The cycle probes a standing link and a
+    /// recovery wait ends its backoff, as
+    /// [`ConnettoClient::catch_up`](connetto_client::ConnettoClient::catch_up) does.
+    CatchUp,
 }
 
 impl HubEvent {
@@ -629,6 +634,9 @@ struct HubState {
     /// The worker's unsynced work as the tabs were last told it, which a tab
     /// handshaking later hears at once.
     stated_unsynced: UnsyncedWork,
+    /// A wake served away from the cycle, owed a probe at the cycle's next
+    /// turn. A recovery answers it by its own dial.
+    catch_up_owed: bool,
 }
 
 /// One resolve whose ticket request is in flight, kept in the hub state so
@@ -993,6 +1001,15 @@ impl RelayHub {
     /// core drops the tab's state, which closes its transport politely.
     pub fn kill(&self, tab: TabId) {
         let _ = self.events.send(HubEvent::Kill(tab));
+    }
+
+    /// The server holds changes the worker has not fetched, as a push the
+    /// page received says. The hub probes a standing link now, so a link
+    /// that died silently drops within the answer bound and redials, and an
+    /// offline hub ends its backoff and dials now, no sooner than a
+    /// rate-limited refusal's stated window.
+    pub fn catch_up(&self) {
+        let _ = self.events.send(HubEvent::CatchUp);
     }
 
     /// Returns a snapshot of mutations and content files not yet acknowledged.
@@ -1395,6 +1412,20 @@ struct WalkState {
     outbox_wake: bool,
 }
 
+impl WalkState {
+    /// Walk again after an import. An import can restore the chunks a scan in
+    /// progress has already missed, and can leave its own behind when it
+    /// fails part way. A listed orphan can be exactly what the import
+    /// restored, so the list is taken again rather than trusted.
+    fn rewalk_after_import(&mut self) {
+        self.scan = ChunkScan::default();
+        self.unswept = true;
+        self.sweep_waiting = false;
+        self.orphans.clear();
+        self.outbox_wake = true;
+    }
+}
+
 /// Chunks read per integrity turn, small enough that a turn cannot hold the cycle.
 const VERIFY_CHUNK_BUDGET: usize = 8;
 
@@ -1539,6 +1570,9 @@ where
             Ok(AuditTurn::Ready) => {}
             Ok(AuditTurn::Event(event)) => return self.serve_local(event).await,
             Err(error) => return self.serve_upstream(reconnect, Err(error)).await,
+        }
+        if core::mem::take(&mut self.state.catch_up_owed) {
+            return self.catch_up(reconnect).await;
         }
         if let Err(error) = self.worker.process_share_keys(!self.gate.is_locked()).await {
             return self.serve_upstream(reconnect, Err(error)).await;
@@ -1783,6 +1817,27 @@ where
         }
     }
 
+    /// Answer an owed wake: probe the standing link, recovering as from any
+    /// loss when the probe cannot be sent.
+    async fn catch_up<F, S>(
+        &mut self,
+        reconnect: Option<&mut HubReconnect<F, S>>,
+    ) -> Result<bool, RelayError>
+    where
+        U: MaybeSend + 'static,
+        F: TransportFactory<Transport = U>,
+        S: Sleeper,
+    {
+        match self.worker.probe_now().await {
+            Ok(()) if self.worker.is_connected() => Ok(true),
+            Ok(()) => {
+                self.serve_upstream(reconnect, Err(ClientError::NotConnected))
+                    .await
+            }
+            Err(err) => self.serve_upstream(reconnect, Err(err)).await,
+        }
+    }
+
     /// Run the worker's due share-key work, deferring secret writes while locked.
     async fn serve_share_keys(&mut self, fired: Option<ShareKeyTimer>) -> Result<bool, RelayError> {
         self.state.fired_key_timer = fired;
@@ -1897,6 +1952,8 @@ where
         F: TransportFactory<Transport = U>,
         S: Sleeper,
     {
+        // The redial answers a wake still owed.
+        self.state.catch_up_owed = false;
         let mut deferred = VecDeque::new();
         let mut context = RecoveryContext {
             worker: &mut self.worker,
@@ -2594,15 +2651,7 @@ where
         }
         HubEvent::Import(blob, reply) => {
             let _ = reply.send(import_archive(worker, content, blob).await);
-            // An import can restore the chunks a scan in progress has already missed, and
-            // can leave its own behind when it fails part way.
-            walk.scan = ChunkScan::default();
-            walk.unswept = true;
-            walk.sweep_waiting = false;
-            // A listed orphan can be exactly what this import restored, so the list is
-            // taken again rather than trusted.
-            walk.orphans.clear();
-            walk.outbox_wake = true;
+            walk.rewalk_after_import();
         }
         HubEvent::RefusedContent(reply) => {
             let answer = match content {
@@ -2639,6 +2688,8 @@ where
                 restate_identity(worker, state)?;
             }
         }
+        // The cycle probes at its next turn, where a lost link can recover.
+        HubEvent::CatchUp => state.catch_up_owed = true,
     }
     Ok(())
 }
@@ -2851,11 +2902,9 @@ where
         }
         tracing::warn!(attempt, "relay hub upstream reconnecting");
         // A rate-limited refusal from a past attempt states how long the server will take, so the next wait floors on it.
-        let wait = context
-            .min_wait
-            .take()
-            .map_or(backoff, |floor| backoff.max(floor));
-        if !wait_recovery_backoff(context, &mut driver.sleeper, wait).await? {
+        let floor = context.min_wait.take();
+        let wait = floor.map_or(backoff, |floor| backoff.max(floor));
+        if !wait_recovery_backoff(context, &mut driver.sleeper, wait, floor).await? {
             return Ok(false);
         }
         backoff = backoff.saturating_mul(2).min(driver.policy.max_backoff());
@@ -2928,16 +2977,30 @@ where
     }
 }
 
+/// Sleep `backoff` while serving the idle work. A wake ends the sleep, but
+/// never before `floor`, the window a rate-limited refusal stated. A floor
+/// that covers the whole sleep leaves a wake nothing to end.
 async fn wait_recovery_backoff<U, S>(
     context: &mut RecoveryContext<'_, U>,
     sleeper: &mut S,
     backoff: core::time::Duration,
+    floor: Option<core::time::Duration>,
 ) -> Result<bool, RelayError>
 where
     U: Transport,
     U::Error: core::fmt::Display,
     S: Sleeper,
 {
+    let wakeable = floor.is_none_or(|floor| floor < backoff);
+    let floor_sleep = floor.filter(|_| wakeable).map(|floor| sleeper.sleep(floor));
+    let mut floor_passed = floor_sleep.is_none();
+    let floor_wait = async move {
+        if let Some(floor_sleep) = floor_sleep {
+            floor_sleep.await;
+        }
+    };
+    tokio::pin!(floor_wait);
+    let mut woken = false;
     let sleep = sleeper.sleep(backoff);
     tokio::pin!(sleep);
     loop {
@@ -2951,6 +3014,13 @@ where
             let events = &mut *context.events;
             tokio::select! {
                 () = &mut sleep => return Ok(true),
+                () = &mut floor_wait, if !floor_passed => {
+                    floor_passed = true;
+                    if woken {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 event = events.recv() => IdleWake::Event(event),
                 // The walk reads only the replica and the chunk store, so the sleep is
                 // where it belongs rather than a pause until the server returns.
@@ -2960,6 +3030,12 @@ where
             }
         };
         match wake {
+            IdleWake::Event(Some(HubEvent::CatchUp)) if wakeable => {
+                if floor_passed {
+                    return Ok(true);
+                }
+                woken = true;
+            }
             IdleWake::Event(Some(event)) => handle_recovery_event(context, event).await?,
             IdleWake::Event(None) => return Ok(false),
             IdleWake::Walk => {
@@ -3262,6 +3338,10 @@ fn schedule_recovery_event(
     event: HubEvent,
     served: fn(&HubEvent) -> bool,
 ) -> Option<HubEvent> {
+    // The recovery under way answers a wake, so it holds nothing behind it.
+    if matches!(event, HubEvent::CatchUp) {
+        return None;
+    }
     if deferred.is_empty() && served(&event) {
         Some(event)
     } else {

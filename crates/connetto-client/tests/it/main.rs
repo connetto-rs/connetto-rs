@@ -19,6 +19,9 @@ mod bots;
 #[cfg(feature = "native-auth")]
 mod builder_harness;
 
+#[cfg(feature = "native-transport")]
+mod background_run;
+
 mod builder_lifecycle;
 
 mod builder_schema;
@@ -187,6 +190,8 @@ mod uuid_rls_default;
 
 #[cfg(feature = "native-auth")]
 mod verified_topology;
+
+mod wake;
 
 mod write_surface;
 

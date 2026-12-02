@@ -7,6 +7,8 @@
 //! and the web stack lives in connetto-web over the core and the same shared
 //! pieces.
 
+#[cfg(feature = "native-transport")]
+pub(crate) mod background;
 pub mod content;
 pub mod core;
 pub mod gate;
@@ -16,6 +18,8 @@ pub mod schema;
 pub mod sign_in;
 pub mod tuning;
 
+#[cfg(feature = "native-transport")]
+pub use background::BackgroundOutcome;
 pub use content::{AttachContent, ContentPlace};
 pub use core::REPLICA_PREFIX;
 pub use core::{

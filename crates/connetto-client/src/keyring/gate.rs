@@ -114,6 +114,8 @@ enum Mode {
     Open,
     /// Gated and shut by a re-check. Gated access is refused without a prompt.
     Locked,
+    /// Only previously read ungated secrets may be written, without verification.
+    Background,
 }
 
 #[derive(Debug)]
@@ -121,6 +123,7 @@ struct State {
     mode: Mode,
     /// A gated secret this process has touched, which a later prompt reads.
     probe: Option<String>,
+    read_ungated: std::collections::HashSet<String>,
 }
 
 /// The gate over one service's secrets in one platform store.
@@ -141,7 +144,11 @@ impl<B: Backend> SecretGate<B> {
         Self {
             service: service.into(),
             backend,
-            state: Mutex::new(State { mode, probe: None }),
+            state: Mutex::new(State {
+                mode,
+                probe: None,
+                read_ungated: std::collections::HashSet::new(),
+            }),
         }
     }
 
@@ -162,16 +169,27 @@ impl<B: Backend> SecretGate<B> {
     pub(crate) fn configure(&self, gated: bool) {
         let mut state = self.state();
         state.mode = match (gated, state.mode) {
-            (false, Mode::Launch | Mode::Open | Mode::Locked) => Mode::Ungated(NoGate::Offerable),
-            (true, Mode::Ungated(NoGate::Offerable)) => Mode::Launch,
+            (false, Mode::Launch | Mode::Open | Mode::Locked | Mode::Background) => {
+                Mode::Ungated(NoGate::Offerable)
+            }
+            (true, Mode::Ungated(NoGate::Offerable) | Mode::Background) => Mode::Launch,
             (_, mode) => mode,
         };
+        state.read_ungated.clear();
+    }
+
+    /// Restrict this service to ungated secrets without prompting.
+    pub(crate) fn background(&self) {
+        let mut state = self.state();
+        state.mode = Mode::Background;
+        state.read_ungated.clear();
     }
 
     /// The custody these secrets carry.
     pub(crate) fn protection(&self) -> Custody {
         match self.state().mode {
             Mode::Ungated(reason) => Custody::Unverified(reason),
+            Mode::Background => Custody::Unverified(NoGate::Offerable),
             Mode::Launch | Mode::Open | Mode::Locked => Custody::Verified,
         }
     }
@@ -184,7 +202,7 @@ impl<B: Backend> SecretGate<B> {
 
     /// Whether the secrets are behind the platform's verification.
     pub(crate) fn is_gated(&self) -> bool {
-        !matches!(self.state().mode, Mode::Ungated(_))
+        !matches!(self.state().mode, Mode::Ungated(_) | Mode::Background)
     }
 
     /// The storage a secret goes to, opening the store first when it must be
@@ -193,7 +211,7 @@ impl<B: Backend> SecretGate<B> {
         let mode = self.state().mode;
         match mode {
             Mode::Ungated(reason) => Ok(Storage::Ungated(reason)),
-            Mode::Locked => Err(ClientError::Locked),
+            Mode::Locked | Mode::Background => Err(ClientError::Locked),
             Mode::Open => Ok(Storage::Gated),
             Mode::Launch => {
                 if self.backend.opens_explicitly() {
@@ -233,6 +251,19 @@ impl<B: Backend> SecretGate<B> {
         if crate::replica::is_ungated_record(name) {
             return Ok(self.backend.read(&self.service, name, PLAIN)?);
         }
+        {
+            let mut state = self.state();
+            if state.mode == Mode::Background {
+                let secret = self
+                    .backend
+                    .read(&self.service, name, PLAIN)?
+                    .ok_or(ClientError::Locked)?;
+                if !state.read_ungated.contains(name) {
+                    state.read_ungated.insert(name.to_owned());
+                }
+                return Ok(Some(secret));
+            }
+        }
         let storage = self.gated_storage()?;
         let read = match self.backend.read(&self.service, name, storage) {
             Err(Refusal::Unsupported) if storage == Storage::Gated => {
@@ -270,6 +301,16 @@ impl<B: Backend> SecretGate<B> {
     pub(crate) fn write(&self, name: &str, secret: &str) -> Result<(), ClientError> {
         if crate::replica::is_ungated_record(name) {
             return Ok(self.backend.write(&self.service, name, secret, PLAIN)?);
+        }
+        {
+            let state = self.state();
+            if state.mode == Mode::Background {
+                if !state.read_ungated.contains(name) {
+                    return Err(ClientError::Locked);
+                }
+                self.backend.write(&self.service, name, secret, PLAIN)?;
+                return self.backend.clear(&self.service, name, Storage::Gated);
+            }
         }
         let storage = self.gated_storage()?;
         match self.backend.write(&self.service, name, secret, storage) {
@@ -314,7 +355,7 @@ impl<B: Backend> SecretGate<B> {
     /// Shut the gated secrets until the next approval.
     pub(crate) fn lock(&self) {
         let mut state = self.state();
-        if matches!(state.mode, Mode::Ungated(_)) {
+        if matches!(state.mode, Mode::Ungated(_) | Mode::Background) {
             return;
         }
         state.mode = Mode::Locked;
@@ -331,6 +372,7 @@ impl<B: Backend> SecretGate<B> {
         };
         match mode {
             Mode::Ungated(_) | Mode::Open => GateAskOutcome::Approved,
+            Mode::Background => GateAskOutcome::Dismissed,
             Mode::Launch | Mode::Locked => {
                 if mode == Mode::Launch {
                     // iOS lets the context that created an item read it back unasked.
@@ -599,6 +641,119 @@ mod tests {
 
     const TOKEN: &str = "\"alice\"";
     const KEY: &str = "connetto-replica-0123";
+
+    #[test]
+    fn background_reads_plain_secrets_and_rotates_only_read_names() {
+        let (gate, fake) = gate(Script::default());
+        fake.seed(TOKEN, "refresh", super::PLAIN);
+        fake.seed(TOKEN, "gated refresh", Storage::Gated);
+        fake.seed("unread", "plain", super::PLAIN);
+        fake.seed(KEY, "key", Storage::Gated);
+        gate.background();
+        assert!(matches!(
+            gate.write("unread", "replacement"),
+            Err(ClientError::Locked)
+        ));
+        assert_eq!(
+            fake.plain
+                .lock()
+                .expect("lock")
+                .get("unread")
+                .map(|entry| entry.0.as_str()),
+            Some("plain")
+        );
+        assert_eq!(
+            gate.read_token(TOKEN).expect("plain token").as_deref(),
+            Some("refresh")
+        );
+        gate.write(TOKEN, "rotated").expect("rotate plain token");
+        assert_eq!(fake.storage_of(TOKEN), Some(super::PLAIN));
+        assert_eq!(
+            gate.read_token(TOKEN).expect("rotated token").as_deref(),
+            Some("rotated")
+        );
+        assert!(matches!(gate.read(KEY), Err(ClientError::Locked)));
+        assert!(matches!(
+            gate.write(KEY, "replacement"),
+            Err(ClientError::Locked)
+        ));
+        assert_eq!(fake.storage_of(KEY), Some(Storage::Gated));
+        assert!(matches!(gate.read("missing"), Err(ClientError::Locked)));
+        assert!(matches!(
+            gate.write("missing", "key"),
+            Err(ClientError::Locked)
+        ));
+        assert_eq!(fake.storage_of("missing"), None);
+        assert_eq!(fake.prompts(), 0);
+    }
+
+    #[test]
+    fn background_reserved_records_lock_ask_and_clear_never_prompt() {
+        let (gate, fake) = gate(Script::default());
+        fake.seed(TOKEN, "refresh", super::PLAIN);
+        fake.seed(TOKEN, "gated", Storage::Gated);
+        gate.background();
+        gate.write(crate::IDENTITY_RECORD, TOKEN).expect("identity");
+        assert_eq!(
+            gate.read(crate::IDENTITY_RECORD)
+                .expect("identity")
+                .as_deref(),
+            Some(TOKEN)
+        );
+        gate.lock();
+        assert_eq!(gate.ask(), GateAskOutcome::Dismissed);
+        assert_eq!(gate.protection(), Custody::Unverified(NoGate::Offerable));
+        assert!(!gate.is_gated());
+        assert_eq!(
+            gate.read_token(TOKEN).expect("plain token").as_deref(),
+            Some("refresh")
+        );
+        gate.clear(TOKEN).expect("clear both copies");
+        assert_eq!(fake.storage_of(TOKEN), None);
+        assert!(matches!(gate.read_token(TOKEN), Err(ClientError::Locked)));
+        assert_eq!(fake.prompts(), 0);
+        assert_eq!(*fake.closes.lock().expect("lock"), 0);
+    }
+
+    #[test]
+    fn a_gated_launch_adopting_background_moves_plain_secrets_and_asks() {
+        let (gate, fake) = gate(Script::default());
+        fake.seed(KEY, "key", super::PLAIN);
+        gate.background();
+        gate.read(KEY).expect("background key");
+        gate.configure(true);
+        assert_eq!(gate.read(KEY).expect("launch key").as_deref(), Some("key"));
+        assert_eq!(fake.storage_of(KEY), Some(Storage::Gated));
+        assert_eq!(gate.ask(), GateAskOutcome::Approved);
+        assert_eq!(fake.prompts(), 1);
+    }
+
+    #[test]
+    fn an_ungated_launch_adopting_background_can_create_secrets() {
+        let (gate, fake) = gate(Script::default());
+        gate.background();
+        gate.configure(false);
+        assert_eq!(gate.read(KEY).expect("missing key"), None);
+        gate.write(KEY, "key").expect("create plain key");
+        assert_eq!(fake.storage_of(KEY), Some(super::PLAIN));
+        assert_eq!(fake.prompts(), 0);
+    }
+
+    #[test]
+    fn a_background_entry_forgets_names_read_by_an_earlier_run() {
+        let (gate, fake) = gate(Script::default());
+        fake.seed(TOKEN, "refresh", super::PLAIN);
+        fake.script.lock().expect("lock").explicit_open = true;
+        gate.background();
+        gate.read_token(TOKEN).expect("plain token");
+        gate.configure(false);
+        gate.background();
+        assert!(matches!(
+            gate.write(TOKEN, "replacement"),
+            Err(ClientError::Locked)
+        ));
+        assert_eq!(fake.prompts(), 0);
+    }
 
     #[test]
     fn only_the_secrets_are_gated_and_the_reserved_records_never_prompt() {

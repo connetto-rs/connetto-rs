@@ -436,6 +436,13 @@ where
         self.custody
     }
 
+    /// Restate the custody after a launch adopting a background client read
+    /// the secrets through its own gate.
+    #[cfg(feature = "native-transport")]
+    pub(crate) fn set_custody(&mut self, custody: Custody) {
+        self.custody = custody;
+    }
+
     /// End the pump and close the transport while the clones stay alive.
     ///
     /// The pump exits as the last clone's drop would end it. The transport
@@ -1563,18 +1570,7 @@ where
         None => None,
     };
     if let Some((gate, mechanism)) = inputs.gate {
-        // The launch prompt resolves before the client is handed back, as the
-        // browser's boot waits on its unlock, so nothing the application
-        // starts meets the lock. A launch whose sign-in already read the
-        // secrets behind the platform's verification asks nothing more.
-        if !mechanism.is_open() {
-            tracing::debug!(stage = "gate_prompt", "client startup");
-            if mechanism.ask().await == GateAskOutcome::Dismissed {
-                return Err(ClientError::Locked);
-            }
-        }
-        tracing::debug!(stage = "gate_enable", "client startup");
-        client.enable_verified_gate(gate.recheck(), mechanism).await;
+        arm_launch_gate(&client, gate, mechanism).await?;
     }
     let pump: CorePump = Box::pin(pump);
     tracing::debug!(stage = "complete", "client startup");
@@ -1586,6 +1582,35 @@ where
         },
         pump,
     ))
+}
+
+/// Resolve the launch prompt before the client is handed back, as the
+/// browser's boot waits on its unlock, so nothing the application starts
+/// meets the lock, then arm the client's re-check. A launch whose sign-in
+/// already read the secrets behind the platform's verification asks nothing
+/// more.
+///
+/// # Errors
+///
+/// [`ClientError::Locked`] when the user dismisses the prompt.
+pub(crate) async fn arm_launch_gate<T>(
+    client: &ConnettoClient<T>,
+    gate: Gate,
+    mechanism: Arc<dyn GateMechanism>,
+) -> Result<(), ClientError>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: Display,
+{
+    if !mechanism.is_open() {
+        tracing::debug!(stage = "gate_prompt", "client startup");
+        if mechanism.ask().await == GateAskOutcome::Dismissed {
+            return Err(ClientError::Locked);
+        }
+    }
+    tracing::debug!(stage = "gate_enable", "client startup");
+    client.enable_verified_gate(gate.recheck(), mechanism).await;
+    Ok(())
 }
 
 /// The no-content seam. A build that names no content still rides the same

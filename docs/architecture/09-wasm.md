@@ -48,6 +48,7 @@ The hub's core is the `HubEvent` select in [relay.rs](../../crates/connetto-web/
 | `RefusedContent` | Served | Served | Served | Interrupts | Interrupts | Refused |
 | `RetryRefused` | Served | Served | Served | Interrupts | Interrupts | Refused |
 | `Internal` | Served | Served | Served | Interrupts on the replica-answered content frames, else held | Interrupts on the replica-answered content frames, else held | Refused |
+| `CatchUp` | Probed at the cycle's next turn, a probe that cannot be sent recovering as any loss | Ends the sleep, never inside a rate-limited refusal's window | Dropped, the dial answers it | Dropped, the attach answers it | Dropped, the attach answers it | Refused |
 
 An offline stage is a tab completing its full protocol, handshake, subscribe and mutation, against the relay while the upstream is absent. Every `Frame` the relay receives during idle recovery can be answered from local state. A handshake reads the tab's watermark from the replica, a subscribe reads the snapshot from the replica, and a mutation commits to the replica and to `_connetto_pending`, then replays exactly once when the upstream first attaches, under the exactly-once watermark. This is the same contract as the native client's offline write path, and serving frames during idle recovery makes the browser relay a true local peer rather than a proxy that requires a reachable server. The `with_connect_gate` default of `None` does not change any other row of the table.
 
