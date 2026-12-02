@@ -116,6 +116,7 @@ fn orders_mapping() -> (String, String) {
         .translation_manifest(&options())
         .expect("manifest");
     let entry = manifest
+        .tables
         .iter()
         .find(|e| e.logical == "orders")
         .expect("orders entry");

@@ -121,6 +121,25 @@ pub fn bundle(ddl: &str) -> SyncSchema {
     )
 }
 
+/// A translated before trigger with its helper inventory.
+pub fn helper_bundle() -> SchemaBundle {
+    connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::Documents::new(
+            "-- connetto:major 1
+             CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL);
+             CREATE FUNCTION stamp_effect() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN NEW.label := 'stamped'; RETURN NEW; END $$;
+             CREATE TRIGGER effects_stamp BEFORE INSERT OR UPDATE ON effects
+             FOR EACH ROW EXECUTE FUNCTION stamp_effect();",
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &[],
+    )
+    .expect("translate helper fixture")
+}
+
 /// A held credential for `user_id`, minting the standard `user:<user_id>` grant.
 ///
 /// The grant the suite's test grant checker resolves to `user_id`, so the

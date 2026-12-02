@@ -312,12 +312,14 @@ fn connetto_installers() -> SqlFunctions {
 
 /// The RLS split `copy` renames its tables through.
 fn policy_tables_of(copy: &ReplicaCopy) -> PolicyTables {
-    PolicyTables::from_translation(
+    let mut tables = PolicyTables::from_translation(
         copy.policy_tables()
             .iter()
             .map(|(logical, physical)| (logical.as_str(), physical.as_str())),
         copy.policy_views().iter().cloned(),
-    )
+    );
+    tables.helper_tables = copy.helper_tables().to_vec();
+    tables
 }
 
 /// The installer that registers every helper any kind's DDL calls as a

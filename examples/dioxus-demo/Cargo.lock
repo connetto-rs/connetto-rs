@@ -4545,7 +4545,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -6966,7 +6966,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#b2c162d9d52a40dee7b8c0d95a2430d80d1873c9"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#315009a9064ac12e89ac38ac6630c2a6eac68338"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
@@ -6983,7 +6983,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#b2c162d9d52a40dee7b8c0d95a2430d80d1873c9"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#315009a9064ac12e89ac38ac6630c2a6eac68338"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -6993,7 +6993,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#4a1b38c37a68614efee4ef1313bff6bef7cc05ac"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#892287797a87aa337fea642c15b6143e28634895"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -7007,7 +7007,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#4a1b38c37a68614efee4ef1313bff6bef7cc05ac"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#892287797a87aa337fea642c15b6143e28634895"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7020,7 +7020,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#4a1b38c37a68614efee4ef1313bff6bef7cc05ac"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#892287797a87aa337fea642c15b6143e28634895"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7030,7 +7030,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#4a1b38c37a68614efee4ef1313bff6bef7cc05ac"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#892287797a87aa337fea642c15b6143e28634895"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7040,7 +7040,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#4a1b38c37a68614efee4ef1313bff6bef7cc05ac"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#892287797a87aa337fea642c15b6143e28634895"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7050,7 +7050,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#4a1b38c37a68614efee4ef1313bff6bef7cc05ac"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#892287797a87aa337fea642c15b6143e28634895"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7060,7 +7060,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#4a1b38c37a68614efee4ef1313bff6bef7cc05ac"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#892287797a87aa337fea642c15b6143e28634895"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7070,7 +7070,7 @@ dependencies = [
 [[package]]
 name = "pg_walstream"
 version = "0.10.0"
-source = "git+https://github.com/isdaniel/pg-walstream?branch=main#8099d664c1c3d96167875739a7cd6c80afde95a2"
+source = "git+https://github.com/isdaniel/pg-walstream?branch=main#9b048ee92a4ae8908d47eb402b64d67b17ce2c54"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -7634,7 +7634,7 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
- "heck 0.5.0",
+ "heck 0.4.1",
  "itertools 0.13.0",
  "log",
  "multimap",
@@ -7702,7 +7702,7 @@ version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb5cd191fad9142d096efc97c64715db73db4adb60c38ebdf22f5b54cd6ea712"
 dependencies = [
- "heck 0.5.0",
+ "heck 0.4.1",
  "prost",
  "prost-build",
  "prost-types",
@@ -8396,7 +8396,7 @@ dependencies = [
 [[package]]
 name = "rls2fga"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rls2fga?branch=main#841933320cdda85adf58b955edebeaec64567c87"
+source = "git+https://github.com/connetto-rs/rls2fga?branch=main#fda11e2fb49a1ac4f95be73e0c6a9d97764345a5"
 dependencies = [
  "openfga-client",
  "prost",
@@ -8406,13 +8406,14 @@ dependencies = [
  "sql-traits",
  "sql-values 0.7.0",
  "sqlparser",
+ "sqlparser-canonicalize",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rls2fga-types"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rls2fga?branch=main#841933320cdda85adf58b955edebeaec64567c87"
+source = "git+https://github.com/connetto-rs/rls2fga?branch=main#fda11e2fb49a1ac4f95be73e0c6a9d97764345a5"
 dependencies = [
  "serde",
  "sql-values 0.7.0",
@@ -9298,7 +9299,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.5.0",
+ "heck 0.4.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9322,7 +9323,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9383,7 +9384,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#de2af5185f8a1855cc60e361fafefef5f62be1ee"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#3c21e1263a03a7859900ba6abd5990d655caec34"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -9418,7 +9419,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.7.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#bae94959a18b93a01e8deea3a78737a625730d0a"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#0549244ebc89f91fac52c8ea3479bb7963be05c3"
 dependencies = [
  "jiff 0.2.46",
  "thiserror 2.0.21",
@@ -9432,8 +9433,8 @@ checksum = "ab732d48ebf2a1449e94d071b26544f99845834c75c3c210e927ace097b49aa4"
 
 [[package]]
 name = "sqlite-diff-rs"
-version = "0.20.0"
-source = "git+https://github.com/connetto-rs/sqlite-diff-rs?branch=main#86b14a722c74f66296a50c7090bac3aee62fbe90"
+version = "0.20.1"
+source = "git+https://github.com/connetto-rs/sqlite-diff-rs?branch=main#7bab3dd9b1aa5344fd47409db1e7c9919e1acad5"
 dependencies = [
  "diesel",
  "diesel-async",
@@ -9477,7 +9478,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0b9b1212c903945252c3147af7958da54a5c173d"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#540e398ee9df978f3646b9558f3fa55ab201889e"
 dependencies = [
  "log",
  "recursive",
@@ -9488,7 +9489,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#6799024087db72107551bb19f864522670df6eff"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#fb675cfdf1a5c2074f395e90243ec3995c1302e6"
 dependencies = [
  "recursive",
  "seahash",
@@ -9499,7 +9500,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#e9aa5d64fceba20162fb0592e189cdd58b3a68b3"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f9995eb1d61b28de40d18a6641cd5a003d745c7c"
 dependencies = [
  "quine-mc_cluskey",
  "rpds",
@@ -9532,7 +9533,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0b9b1212c903945252c3147af7958da54a5c173d"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#540e398ee9df978f3646b9558f3fa55ab201889e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9566,7 +9567,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9665,7 +9666,7 @@ dependencies = [
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#ee9a6f87687640379fd6ac9c80218b0a5786e51a"
+source = "git+https://github.com/connetto-rs/subql?branch=main#48c543bea9a7bc108c20785bb92a72300b82f6cb"
 dependencies = [
  "arc-swap",
  "async-lock",
@@ -9889,7 +9890,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.52.0",
@@ -10585,7 +10586,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

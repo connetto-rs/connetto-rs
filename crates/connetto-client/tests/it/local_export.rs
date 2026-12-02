@@ -53,6 +53,52 @@ diesel::table! {
     }
 }
 
+#[test]
+fn translated_helper_rows_stay_out_of_export() {
+    use diesel::connection::SimpleConnection as _;
+    let bundle = super::support::helper_bundle();
+    let helper = bundle
+        .copy(connetto_core::auth::CallerKind::Anon)
+        .helper_tables()
+        .iter()
+        .find(|(schema, name)| schema == "main" && name == "effects_pg2sqlite_reentries")
+        .expect("persistent helper")
+        .1
+        .clone();
+    let mut connection = ClientBuilder::new(
+        SyncSchema::new(bundle),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(super::support::held("helpers"))
+    .open_driven()
+    .expect("open translated replica");
+    connection
+        .batch_execute("INSERT INTO effects VALUES (1, 'plain')")
+        .expect("write effect");
+    // The translator supplies this helper's identifier.
+    connection
+        .conn()
+        .batch_execute(&format!(
+            "INSERT INTO \"{}\" (row_id, event) VALUES (77, 'INSERT')",
+            helper.replace('"', "\"\"")
+        ))
+        .expect("retain helper row");
+    let bytes = connection
+        .export_local_data(ExportScope::Everything, Vec::new())
+        .expect("export application rows");
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("open archive");
+    let compressed = zip_entry(&mut archive, "synced.patchset");
+    let bytes = zstd::decode_all(compressed.as_slice()).expect("decompress rows");
+    let rows = ParsedDiffSet::parse(&bytes).expect("parse rows");
+    assert_eq!(
+        rows.table_schemas()
+            .into_iter()
+            .map(sqlite_diff_rs::TableSchema::name)
+            .collect::<Vec<_>>(),
+        ["effects_rls"]
+    );
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
