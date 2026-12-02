@@ -135,7 +135,8 @@ fn credential() -> HeldCredential {
     HeldCredential::new(Grant::new("user:bob"), "bob").expect("the credential holds")
 }
 
-#[tokio::test]
+// The clock is paused so the deadline only passes once the run has nothing left to do, however slow the host.
+#[tokio::test(start_paused = true)]
 async fn a_background_run_that_attached_answers_caught_up_at_its_deadline() {
     let dir = tempdir().expect("a temp dir");
     let dials = Arc::new(AtomicUsize::new(0));
@@ -161,7 +162,7 @@ async fn a_background_run_that_attached_answers_caught_up_at_its_deadline() {
     assert_eq!(dials.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_background_run_that_never_reached_a_server_answers_unreached() {
     let dir = tempdir().expect("a temp dir");
     let outcome = Box::pin(
