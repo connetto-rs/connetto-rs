@@ -905,7 +905,10 @@ where
             .as_ref()
             .map(|target| replica_path(&self.data_dir, &target.name))
             .transpose()?;
-        match background::PROCESS.claim_launch(path.as_deref()).await? {
+        match background::PROCESS
+            .claim_launch::<NativeClient<T, C::Handle>>(path.as_deref())
+            .await?
+        {
             LaunchClaim::Beside => self.open(Opening::Launch).await,
             LaunchClaim::Open(slot) => {
                 let data_dir = self.data_dir.clone();
@@ -1025,13 +1028,11 @@ where
             slot,
             verdict,
         } = handover;
-        let Ok(client) = client.downcast::<NativeClient<T, C::Handle>>() else {
-            let _ = verdict.send(false);
-            return Err(ClientError::Session(
-                "a background run of another build holds this replica".to_owned(),
-            ));
-        };
-        let mut client = *client;
+        let mut client = *client
+            .downcast::<NativeClient<T, C::Handle>>()
+            .unwrap_or_else(|_| {
+                unreachable!("a run hands its client only to a launch of its type")
+            });
         match self.replay_key_read(&client, name).await {
             Ok(custody) => {
                 client.core.set_custody(custody);

@@ -9,7 +9,7 @@
 use core::future::Future;
 use core::pin::Pin;
 use core::time::Duration;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -75,7 +75,7 @@ enum Stage {
 enum Command {
     /// Hand the client over.
     Adopt(oneshot::Sender<Handover>),
-    /// Close for a launch on another replica.
+    /// Close for a launch on another replica or with another client type.
     Preempt,
 }
 
@@ -96,6 +96,8 @@ struct Run {
     stage: Mutex<Stage>,
     deadline: watch::Sender<Instant>,
     commands: mpsc::UnboundedSender<Command>,
+    /// The type of the run's client, which only a launch of the same type adopts.
+    client: TypeId,
     /// The run's answer, an error kept as text so every joined entry gets a copy.
     outcome: watch::Sender<Option<Result<BackgroundOutcome, String>>>,
 }
@@ -233,13 +235,14 @@ impl Registry {
     }
 
     /// Decide how a launch for the replica at `path` goes on, `None` when the
-    /// launch learns its account only by signing in.
+    /// launch learns its account only by signing in, adopting a run only
+    /// when its client is a `Client`.
     ///
     /// # Errors
     ///
     /// [`ClientError::ReplicaBusy`] when a run outlives its deadline by more
     /// than the close bound.
-    pub(crate) async fn claim_launch(
+    pub(crate) async fn claim_launch<Client: 'static>(
         self: &Arc<Self>,
         path: Option<&str>,
     ) -> Result<LaunchClaim, ClientError> {
@@ -272,7 +275,9 @@ impl Registry {
                         ..
                     }) => (
                         Arc::clone(run),
-                        path.is_some() && held.as_deref() == path,
+                        path.is_some()
+                            && held.as_deref() == path
+                            && run.client == TypeId::of::<Client>(),
                         changed,
                     ),
                 }
@@ -328,7 +333,7 @@ impl Registry {
         let mut admission = Some(admission);
         let (run, id, commands) = loop {
             let mut changed = self.changed.subscribe();
-            let decision = self.decide_entry(&path, deadline);
+            let decision = self.decide_entry(&path, deadline, TypeId::of::<Client>());
             drop(admission.take());
             match decision {
                 Entry::Owner(owned) => {
@@ -358,9 +363,9 @@ impl Registry {
         outcome
     }
 
-    /// What a background entry for `path` does with the slot as it stands,
-    /// taking it when it is free.
-    fn decide_entry(&self, path: &str, deadline: Instant) -> Entry {
+    /// What a background entry for `path` with a `client` typed client does
+    /// with the slot as it stands, taking it when it is free.
+    fn decide_entry(&self, path: &str, deadline: Instant, client: TypeId) -> Entry {
         let mut slots = self.slots();
         let Some(slot) = &slots.slot else {
             let (commands_sender, commands) = mpsc::unbounded_channel();
@@ -368,6 +373,7 @@ impl Registry {
                 stage: Mutex::new(Stage::Starting),
                 deadline: watch::channel(deadline).0,
                 commands: commands_sender,
+                client,
                 outcome: watch::channel(None).0,
             });
             let id = Self::take(
@@ -895,7 +901,7 @@ mod tests {
         );
         settle().await;
         let LaunchClaim::Adopt(handover) = registry
-            .claim_launch(Some(REPLICA))
+            .claim_launch::<Fake>(Some(REPLICA))
             .await
             .expect("the claim")
         else {
@@ -946,7 +952,7 @@ mod tests {
         );
         settle().await;
         let LaunchClaim::Adopt(handover) = registry
-            .claim_launch(Some(REPLICA))
+            .claim_launch::<Fake>(Some(REPLICA))
             .await
             .expect("the claim")
         else {
@@ -975,7 +981,10 @@ mod tests {
             opened(client, pump),
         );
         settle().await;
-        let claim = registry.claim_launch(Some(OTHER)).await.expect("the claim");
+        let claim = registry
+            .claim_launch::<Fake>(Some(OTHER))
+            .await
+            .expect("the claim");
         assert!(
             matches!(claim, LaunchClaim::Open(_)),
             "the launch opens once the run closed"
@@ -991,7 +1000,7 @@ mod tests {
     async fn an_entry_beside_a_foreground_client_of_another_replica_opens_nothing() {
         let registry = Arc::new(Registry::new());
         let LaunchClaim::Open(slot) = registry
-            .claim_launch(Some(REPLICA))
+            .claim_launch::<Fake>(Some(REPLICA))
             .await
             .expect("the claim")
         else {
@@ -1015,8 +1024,131 @@ mod tests {
             "another replica's client is not woken"
         );
         assert!(matches!(
-            registry.claim_launch(Some(OTHER)).await.expect("the claim"),
+            registry
+                .claim_launch::<Fake>(Some(OTHER))
+                .await
+                .expect("the claim"),
             LaunchClaim::Beside
+        ));
+    }
+
+    /// A client type other than [`Fake`], whose close and pump never finish.
+    struct Stuck;
+
+    impl RunClient for Stuck {
+        fn has_attached(&self) -> bool {
+            false
+        }
+
+        fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(core::future::pending())
+        }
+
+        fn catch_up_target(&self) -> Arc<dyn CatchUpTarget> {
+            Arc::new(Pokes::default())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_with_another_client_type_closes_the_run_and_opens_its_own() {
+        let registry = Arc::new(Registry::new());
+        let (client, pump, probe) = fake(true);
+        let run = spawn_run(
+            &registry,
+            REPLICA,
+            Instant::now() + Duration::from_secs(30),
+            opened(client, pump),
+        );
+        settle().await;
+        let claim = registry
+            .claim_launch::<Stuck>(Some(REPLICA))
+            .await
+            .expect("the claim");
+        assert!(
+            matches!(claim, LaunchClaim::Open(_)),
+            "the launch opens its own client once the run closed"
+        );
+        assert_eq!(probe.closes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            run.await.expect("the run task").expect("answers"),
+            BackgroundOutcome::CaughtUp
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_that_stops_waiting_for_a_handover_leaves_the_run_its_client() {
+        let registry = Arc::new(Registry::new());
+        let (client, pump, probe) = fake(true);
+        let run = spawn_run(
+            &registry,
+            REPLICA,
+            Instant::now() + Duration::from_secs(30),
+            opened(client, pump),
+        );
+        settle().await;
+        let mut claim = Box::pin(registry.claim_launch::<Fake>(Some(REPLICA)));
+        // One poll sends the adoption request, then the launch gives up.
+        core::future::poll_fn(|context| {
+            assert!(claim.as_mut().poll(context).is_pending());
+            core::task::Poll::Ready(())
+        })
+        .await;
+        drop(claim);
+        settle().await;
+        assert_eq!(
+            probe.closes.load(Ordering::Relaxed),
+            0,
+            "the run kept its client open"
+        );
+        assert!(!registry.is_idle(), "the run holds the slot again");
+        assert_eq!(
+            run.await.expect("the run task").expect("answers"),
+            BackgroundOutcome::CaughtUp
+        );
+        assert!(registry.is_idle());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_behind_a_run_stuck_in_its_close_answers_replica_busy() {
+        let registry = Arc::new(Registry::new());
+        let start = core::future::ready(Ok(Started::Opened(
+            Stuck,
+            Box::pin(core::future::pending()) as CorePump,
+        )));
+        let run = {
+            let registry = Arc::clone(&registry);
+            tokio::spawn(async move {
+                let admission = registry.admit().await?;
+                registry
+                    .run_in_background(
+                        admission,
+                        REPLICA.to_owned(),
+                        Instant::now() + Duration::from_secs(1),
+                        start,
+                    )
+                    .await
+            })
+        };
+        settle().await;
+        let claim = registry.claim_launch::<Stuck>(Some(OTHER)).await;
+        assert!(
+            matches!(claim, Err(ClientError::ReplicaBusy(_))),
+            "the launch stops waiting once the run outlived its deadline"
+        );
+        assert_eq!(
+            run.await.expect("the run task").expect("answers"),
+            BackgroundOutcome::Unreached
+        );
+        assert!(registry.is_idle(), "the stuck run still frees the slot");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_behind_a_held_admission_answers_replica_busy() {
+        let registry = Arc::new(Registry::new());
+        let _held = registry.admit().await.expect("the admission");
+        assert!(matches!(
+            registry.claim_launch::<Fake>(Some(REPLICA)).await,
+            Err(ClientError::ReplicaBusy(_))
         ));
     }
 }

@@ -1082,6 +1082,94 @@ async fn a_provider_build_reports_its_session_and_forgets_its_device() {
     );
 }
 
+/// A refresh store the platform keeps locked.
+struct LockedRefreshStore;
+
+impl RefreshTokenStore for LockedRefreshStore {
+    type Error = ClientError;
+
+    fn load<'a>(&'a self, _account: &'a str) -> RefreshFuture<'a, Option<String>, ClientError> {
+        Box::pin(async { Err(ClientError::Locked) })
+    }
+
+    fn store<'a>(
+        &'a self,
+        _account: &'a str,
+        _token: &'a str,
+    ) -> RefreshFuture<'a, (), ClientError> {
+        Box::pin(async { Err(ClientError::Locked) })
+    }
+
+    fn clear<'a>(&'a self, _account: &'a str) -> RefreshFuture<'a, (), ClientError> {
+        Box::pin(async { Err(ClientError::Locked) })
+    }
+
+    fn accounts(&self) -> RefreshFuture<'_, Vec<String>, ClientError> {
+        Box::pin(async { Err(ClientError::Locked) })
+    }
+
+    fn protection(&self) -> Custody {
+        Custody::Verified
+    }
+}
+
+/// Run a push's background catch-up for a provider build over `sign_in`,
+/// which never reaches an auth or sync server.
+async fn background_outcome<S>(sign_in: StoredAuth<S>) -> connetto_client::BackgroundOutcome
+where
+    S: RefreshTokenStore<Error = ClientError> + Send + Sync + 'static,
+{
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    Box::pin(
+        offline_builder()
+            .signed_in(sign_in.with_browser_opener(no_browser()))
+            .durable(dir.path(), super::support::SharedKeys::default())
+            .catch_up_in_background(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            ),
+    )
+    .await
+    .expect("the run answers")
+}
+
+#[tokio::test]
+async fn a_background_run_with_no_remembered_account_answers_no_identity() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let store = SharedRefreshStore::default();
+    let outcome = background_outcome(
+        Auth::new("http://127.0.0.1:1", MOCK_OAUTH_PROVIDER)
+            .with_account(AccountChoice::LastUsed)
+            .refresh_store(store),
+    )
+    .await;
+    assert_eq!(outcome, connetto_client::BackgroundOutcome::NoIdentity);
+}
+
+#[tokio::test]
+async fn a_background_run_for_an_account_without_a_refresh_token_answers_no_identity() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let store = SharedRefreshStore::default();
+    let outcome = background_outcome(
+        Auth::new("http://127.0.0.1:1", MOCK_OAUTH_PROVIDER)
+            .with_account(AccountChoice::Account("signed-out".to_owned()))
+            .refresh_store(store),
+    )
+    .await;
+    assert_eq!(outcome, connetto_client::BackgroundOutcome::NoIdentity);
+}
+
+#[tokio::test]
+async fn a_background_run_whose_account_store_is_locked_answers_gated() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let outcome = background_outcome(
+        Auth::new("http://127.0.0.1:1", MOCK_OAUTH_PROVIDER)
+            .with_account(AccountChoice::LastUsed)
+            .refresh_store(LockedRefreshStore),
+    )
+    .await;
+    assert_eq!(outcome, connetto_client::BackgroundOutcome::Gated);
+}
+
 /// The default account choice signs back in as the account this device used
 /// last, silently, through the refresh token the first build stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

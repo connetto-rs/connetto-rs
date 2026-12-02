@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use connetto_client::Custody;
 use connetto_client::{
-    BackgroundOutcome, ClientError, Grant, HeldCredential, MemoryKeyStore, MemoryRefreshStore,
-    NativeClientBuilder, SyncSchema, TransportFactory,
+    AttachContent, BackgroundOutcome, ClientError, ClientEvent, ConnettoClient, ContentPlace,
+    Grant, HeldCredential, MemoryKeyStore, MemoryRefreshStore, NativeClientBuilder, SyncSchema,
+    SyncStatus, TransportFactory,
 };
 use connetto_core::messages::{ControlMessage, HandshakeAck, Pong};
 use connetto_core::traits::{IncomingFrame, MaybeSend, ReplicaKeyStore, Transport};
@@ -40,6 +41,11 @@ fn schema() -> SyncSchema {
 /// A server end that acks the handshake and answers probes until the client
 /// closes.
 fn acking_transport() -> LoopbackTransport {
+    counting_transport(Arc::new(AtomicUsize::new(0)))
+}
+
+/// Like [`acking_transport`], counting every probe in `pings`.
+fn counting_transport(pings: Arc<AtomicUsize>) -> LoopbackTransport {
     let (mut server, client_end) = loopback();
     tokio::spawn(async move {
         let Ok(Some(IncomingFrame::Control(ControlMessage::Handshake(_)))) = server.recv().await
@@ -66,6 +72,7 @@ fn acking_transport() -> LoopbackTransport {
         loop {
             match server.recv().await {
                 Ok(Some(IncomingFrame::Control(ControlMessage::Ping(ping)))) => {
+                    pings.fetch_add(1, Ordering::Relaxed);
                     let _ = server
                         .send_control(ControlMessage::Pong(Pong { nonce: ping.nonce }))
                         .await;
@@ -230,5 +237,203 @@ async fn a_launch_of_the_same_replica_takes_the_running_client_over() {
         "the launch dialed nothing"
     );
     client.client().catch_up().await;
+    client.close().await;
+}
+
+/// A key store whose every read the user dismissed.
+struct DismissedKeys;
+
+impl ReplicaKeyStore for DismissedKeys {
+    type Error = ClientError;
+
+    fn load(
+        &self,
+        _name: &str,
+    ) -> impl Future<Output = Result<Option<ReplicaKey>, Self::Error>> + MaybeSend {
+        std::future::ready(Err(ClientError::Locked))
+    }
+
+    fn store(
+        &self,
+        _name: &str,
+        _key: &ReplicaKey,
+    ) -> impl Future<Output = Result<(), Self::Error>> + MaybeSend {
+        std::future::ready(Err(ClientError::Locked))
+    }
+
+    fn clear(&self, _name: &str) -> impl Future<Output = Result<(), Self::Error>> + MaybeSend {
+        std::future::ready(Ok(()))
+    }
+
+    fn protection(&self) -> Custody {
+        Custody::Verified
+    }
+}
+
+#[tokio::test]
+async fn a_launch_whose_key_read_is_dismissed_fails_and_the_run_answers_gated() {
+    let dir = tempdir().expect("a temp dir");
+    let keys = SharedKeyStore(Arc::new(MemoryKeyStore::default()));
+    let run = tokio::spawn(
+        NativeClientBuilder::new("ws://127.0.0.1:1", schema())
+            .with_dialer(Counted {
+                transport: Some(acking_transport()),
+                dials: Arc::new(AtomicUsize::new(0)),
+            })
+            .signed_in(credential())
+            .durable(dir.path(), keys, MemoryRefreshStore::default())
+            .catch_up_in_background(tokio::time::Instant::now() + Duration::from_secs(3600)),
+    );
+    let launch_builder = NativeClientBuilder::new("ws://127.0.0.1:1", schema())
+        .with_dialer(Counted {
+            transport: None,
+            dials: Arc::new(AtomicUsize::new(0)),
+        })
+        .signed_in(credential())
+        .durable(dir.path(), DismissedKeys, MemoryRefreshStore::default());
+    let launch = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        Box::pin(launch_builder.connect()).await
+    });
+    let (outcome, client) = tokio::time::timeout(BOUND, async { tokio::join!(run, launch) })
+        .await
+        .expect("the launch and the run end within their bound");
+    assert!(
+        matches!(
+            client.expect("the launch's task completes"),
+            Err(ClientError::Locked)
+        ),
+        "the launch fails as a fresh launch whose key read was dismissed"
+    );
+    assert_eq!(
+        outcome
+            .expect("the run's task completes")
+            .expect("the run answers"),
+        BackgroundOutcome::Gated
+    );
+}
+
+#[tokio::test]
+async fn a_push_beside_an_open_client_wakes_it_and_answers_foreground() {
+    let dir = tempdir().expect("a temp dir");
+    let keys = SharedKeyStore(Arc::new(MemoryKeyStore::default()));
+    let pings = Arc::new(AtomicUsize::new(0));
+    let (client, pump) = Box::pin(
+        NativeClientBuilder::new("ws://127.0.0.1:1", schema())
+            .with_dialer(Counted {
+                transport: Some(counting_transport(Arc::clone(&pings))),
+                dials: Arc::new(AtomicUsize::new(0)),
+            })
+            .signed_in(credential())
+            .durable(dir.path(), keys.clone(), MemoryRefreshStore::default())
+            .connect_with_pump(),
+    )
+    .await
+    .expect("the launch opens");
+    let mut events = client.client().events();
+    let pump = tokio::spawn(pump);
+    tokio::time::timeout(BOUND, async {
+        while !matches!(
+            events.recv().await,
+            Ok(ClientEvent::SyncStatus(SyncStatus::Connected))
+        ) {}
+    })
+    .await
+    .expect("the launch attaches");
+    let before = pings.load(Ordering::Relaxed);
+
+    let outcome = tokio::time::timeout(
+        BOUND,
+        Box::pin(
+            NativeClientBuilder::new("ws://127.0.0.1:1", schema())
+                .with_dialer(Counted {
+                    transport: None,
+                    dials: Arc::new(AtomicUsize::new(0)),
+                })
+                .signed_in(credential())
+                .durable(dir.path(), keys, MemoryRefreshStore::default())
+                .catch_up_in_background(tokio::time::Instant::now() + BOUND),
+        ),
+    )
+    .await
+    .expect("the entry answers at once")
+    .expect("the entry answers");
+    assert_eq!(outcome, BackgroundOutcome::Foreground);
+    tokio::time::timeout(BOUND, async {
+        while pings.load(Ordering::Relaxed) <= before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the wake probed the open client's link");
+    client.close().await;
+    tokio::time::timeout(BOUND, pump)
+        .await
+        .expect("the pump ends after the close")
+        .expect("the pump task");
+}
+
+/// A content layer that builds nothing, so a build with it has another client type.
+struct NoContent;
+
+impl AttachContent<LoopbackTransport> for NoContent {
+    type Handle = NoContent;
+
+    fn attach(
+        self,
+        _client: ConnettoClient<LoopbackTransport>,
+        _root_key: [u8; 32],
+        _place: ContentPlace,
+    ) -> impl Future<Output = Result<NoContent, ClientError>> + MaybeSend {
+        std::future::ready(Ok(NoContent))
+    }
+}
+
+#[tokio::test]
+async fn a_launch_with_another_client_type_closes_the_run_and_opens_its_own() {
+    let dir = tempdir().expect("a temp dir");
+    let keys = SharedKeyStore(Arc::new(MemoryKeyStore::default()));
+    let run = tokio::spawn(
+        NativeClientBuilder::new("ws://127.0.0.1:1", schema())
+            .with_dialer(Counted {
+                transport: Some(acking_transport()),
+                dials: Arc::new(AtomicUsize::new(0)),
+            })
+            .signed_in(credential())
+            .durable(dir.path(), keys.clone(), MemoryRefreshStore::default())
+            .catch_up_in_background(tokio::time::Instant::now() + Duration::from_secs(3600)),
+    );
+    let launch_dials = Arc::new(AtomicUsize::new(0));
+    let launch_builder = NativeClientBuilder::new("ws://127.0.0.1:1", schema())
+        .with_dialer(Counted {
+            transport: Some(acking_transport()),
+            dials: Arc::clone(&launch_dials),
+        })
+        .with_content(NoContent)
+        .signed_in(credential())
+        .durable(dir.path(), keys, MemoryRefreshStore::default());
+    let launch = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        Box::pin(launch_builder.connect()).await
+    });
+    let (outcome, client) = tokio::time::timeout(BOUND, async { tokio::join!(run, launch) })
+        .await
+        .expect("the launch and the run end within their bound");
+    let client = client
+        .expect("the launch's task completes")
+        .expect("the launch opens its own client");
+    assert!(
+        matches!(
+            outcome
+                .expect("the run's task completes")
+                .expect("the run answers"),
+            BackgroundOutcome::CaughtUp | BackgroundOutcome::Unreached
+        ),
+        "the launch closed the run instead of adopting it"
+    );
+    assert!(
+        launch_dials.load(Ordering::Relaxed) >= 1,
+        "the launch dialed its own link"
+    );
     client.close().await;
 }
