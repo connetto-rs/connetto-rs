@@ -263,7 +263,7 @@ btleplug = { version = "0.13.5", optional = true }
 # Android: the Keystore-backed store of the same family. The NDK ships no
 # OpenSSL headers, so SQLCipher builds its own from source here.
 [target.'cfg(target_os = "android")'.dependencies]
-android-native-keyring-store = { version = "1.0.0", optional = true }
+android-native-keyring-store = { version = "2.0.0", optional = true }
 # The `javax.crypto.Cipher` the gated store hands the unlock prompt (R52), the
 # same jni the store and the Dioxus bridge link.
 jni = { version = "0.21", optional = true }

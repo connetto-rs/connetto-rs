@@ -166,11 +166,6 @@ sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch
 # since this is key custody code.
 apple-native-keyring-store = { git = "https://github.com/LucaCappelletti94/apple-native-keyring-store", rev = "0cbad3f4f8a67491455a838e842476c9b5be07a4" }
 security-framework = { git = "https://github.com/LucaCappelletti94/rust-security-framework", rev = "6ac1b8a3a396d69c9a7fbddc9a9e8b3cc89322c9" }
-# R52, until released: user authentication on named stores (#28) and a lost
-# Keystore key reported with `Store::exists` (#27), both merged upstream, plus
-# a store the app unlocks once per approval and finds and deletes entries in
-# while locked, and the Android 13 expiry refusal, stacked on upstream main.
-android-native-keyring-store = { git = "https://github.com/LucaCappelletti94/android-native-keyring-store", rev = "d82b446a99102f44829d17c39671adffba57a64e" }
 # R53 and R74, until released: the fork's `future` branch, the sealed and
 # Windows Hello store stack merged with the TPM signing key (upstream #19).
 windows-native-keyring-store = { git = "https://github.com/LucaCappelletti94/windows-native-keyring-store", rev = "8a8ffde9913b36bd464c8cd5dd24bf80e39dce37" }
