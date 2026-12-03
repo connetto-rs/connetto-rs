@@ -159,6 +159,7 @@ impl Upstream {
             schema_version: None,
             sunset_at_secs: None,
             courier: false,
+            push: false,
             initial_credits: 64,
             writer: Some(WriterGrant {
                 number: 1,
@@ -250,6 +251,7 @@ impl Transport for Upstream {
                                 ),
                                 sunset_at_secs: None,
                                 courier: false,
+                                push: false,
                                 initial_credits: 64,
                                 writer: (!old).then_some(WriterGrant {
                                     number: 1,

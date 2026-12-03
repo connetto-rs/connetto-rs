@@ -16,6 +16,7 @@ pub mod flow;
 pub mod handshake;
 pub mod mutation;
 pub mod provisional;
+pub mod push;
 pub mod reconnect;
 pub mod registration;
 pub mod share_keys;
@@ -49,6 +50,7 @@ pub use mutation::{
     MutationReject, MutationRejectReason, PriorRefusal, WritesSettled,
 };
 pub use provisional::{PROVISIONAL_ASK_REFUSED, ProvisionalStatus, ProvisionalVerdicts};
+pub use push::{Presence, PushBinding};
 pub use reconnect::{FullResyncReason, FullResyncRequired};
 pub use registration::{
     BOT_REGISTRATION_DOMAIN, BotListEntry, BotRegistered, Challenge, RegisterBot,

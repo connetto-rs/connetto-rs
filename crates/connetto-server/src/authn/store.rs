@@ -219,6 +219,7 @@ mod db {
         pool: Pool<AsyncPgConnection>,
         lifetimes: RefreshLifetimes,
         hooks: Arc<dyn AuthHooks<D>>,
+        push: bool,
     }
 
     impl<D: ConnettoSchema> DbAuthStore<D> {
@@ -234,7 +235,15 @@ mod db {
                 pool,
                 lifetimes,
                 hooks,
+                push: false,
             }
+        }
+
+        /// Deletes push bindings in every session-ending transaction when enabled.
+        #[must_use]
+        pub fn with_push(mut self, enabled: bool) -> Self {
+            self.push = enabled;
+            self
         }
 
         /// The application's hooks, which a caller tells once an event's
@@ -276,6 +285,11 @@ mod db {
                 return Ok(());
             }
             Self::forget(conn, sessions.to_vec()).await?;
+            if self.push {
+                <D::Push as crate::push::ConnettoPushSchema>::forget(conn, sessions)
+                    .await
+                    .map_err(backend)?;
+            }
             self.hooks
                 .sessions_ended(
                     conn,
@@ -702,6 +716,11 @@ mod db {
                     <D::Auth as ConnettoStoreSchema>::forget_every_provider_token(conn)
                         .await
                         .map_err(backend)?;
+                    if self.push {
+                        <D::Push as crate::push::ConnettoPushSchema>::forget_every(conn)
+                            .await
+                            .map_err(backend)?;
+                    }
                     // `D::Id` is neither `Ord` nor `Hash`, and its text form
                     // is the identity it parses back from.
                     let mut accounts: BTreeMap<String, (D::Id, Vec<SessionId>)> = BTreeMap::new();

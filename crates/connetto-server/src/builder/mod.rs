@@ -1390,6 +1390,7 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     drift_reconciliation: Duration,
     sunset: Option<time::OffsetDateTime>,
     courier: bool,
+    push: Option<crate::PushConfig>,
     oplog_config: OplogConfig,
     reader_reserve: ReaderReserve,
     throttle: ThrottleConfig,
@@ -1529,6 +1530,7 @@ impl<Desc> fmt::Debug for Describer<Desc> {
 /// sign-in.
 struct SignInWiring<D: ConnettoSchema> {
     hooks: Arc<dyn AuthHooks<D>>,
+    push: bool,
     describer: Option<Describer<Desc<D>>>,
     /// The server's one audit sink, so every recorder's rows land in the
     /// order the server emitted them.
@@ -1559,6 +1561,7 @@ impl ServerBuilder {
             drift_reconciliation: Duration::from_secs(60),
             sunset: None,
             courier: false,
+            push: None,
             oplog_config: OplogConfig::default(),
             reader_reserve: ReaderReserve::new(),
             throttle: ThrottleConfig::default(),
@@ -1608,6 +1611,7 @@ where
             drift_reconciliation,
             sunset,
             courier,
+            push,
             oplog_config,
             reader_reserve,
             throttle,
@@ -1642,6 +1646,7 @@ where
             drift_reconciliation,
             sunset,
             courier,
+            push,
             oplog_config,
             reader_reserve,
             throttle,
@@ -1734,6 +1739,13 @@ where
     #[must_use]
     pub fn courier(mut self, on: bool) -> Self {
         self.courier = on;
+        self
+    }
+
+    /// Accepts push bindings and renews foreground leases under this policy.
+    #[must_use]
+    pub fn push(mut self, config: crate::PushConfig) -> Self {
+        self.push = Some(config);
         self
     }
 
@@ -1935,6 +1947,7 @@ where
             drift_reconciliation,
             sunset,
             courier,
+            push,
             oplog_config,
             reader_reserve,
             throttle,
@@ -2031,7 +2044,7 @@ where
             .transpose()?;
 
         let pool = build_pool(&database.owner_url, owner_pool_size).await?;
-        require_schema_tables::<D>(&pool, bans, device_identity.is_some()).await?;
+        require_schema_tables::<D>(&pool, bans, device_identity.is_some(), push.is_some()).await?;
         let synced = synced_tables::<D>(&schema.pg_ddl)?;
         require_cap_policies(&pool, &synced).await?;
         let (oplog, lag_watch) = prepare_change_log::<D>(
@@ -2087,6 +2100,7 @@ where
             &auth_config,
             SignInWiring {
                 hooks: hooks.0,
+                push: push.is_some(),
                 describer,
                 audit: Arc::clone(&audit),
             },
@@ -2164,13 +2178,15 @@ where
                     .with_schema_version(Some(write_side.version))
                     .with_schema_major(Some(write_side.major))
                     .with_sunset(sunset)
-                    .with_courier(courier),
+                    .with_courier(courier)
+                    .with_push(push),
             )
             .with_upkeep(write_side.upkeep)
             .with_rules(write_side.rules)
             .with_signer(reader.signer)
             .with_withdrawal_source(write_side.withdrawals)
-            .with_bot_registry(pg_bot_registry::<D>(pool.clone()));
+            .with_bot_registry(pg_bot_registry::<D>(pool.clone()))
+            .with_push_store(crate::push::pg_push_store::<D>(pool.clone()));
             let manager = match write_side.second {
                 Some(second) => manager.with_second_opinion(Arc::new(second)),
                 None => manager,
@@ -2296,14 +2312,16 @@ async fn require_schema_tables<D: ConnettoSchema>(
     pool: &PgPool,
     bans: bool,
     devices: bool,
+    push: bool,
 ) -> Result<(), BuildError> {
-    let members: [(&[&str], bool); 6] = [
+    let members: [(&[&str], bool); 7] = [
         (<D::Auth as ConnettoStoreSchema>::TABLES, true),
         (<D::Writers as ConnettoWriterSchema>::TABLES, true),
         (<D::Bans as ConnettoBanSchema>::TABLES, bans),
         (<D::Audit as ConnettoAuditSchema>::TABLES, true),
         (<D::Enrolments as ConnettoEnrolmentSchema>::TABLES, devices),
         (<D::Bots as ConnettoBotSchema>::TABLES, true),
+        (<D::Push as crate::push::ConnettoPushSchema>::TABLES, push),
     ];
     let required: Vec<Artifact<'_>> = members
         .into_iter()
@@ -2486,7 +2504,8 @@ async fn build_auth<D: ConnettoSchema>(
     config: &AuthConfig,
     wiring: SignInWiring<D>,
 ) -> Result<(Arc<AuthService<D>>, Arc<ProviderRegistry>), BuildError> {
-    let store = DbAuthStore::<D>::new(pool.clone(), config.refresh_lifetimes(), wiring.hooks);
+    let store = DbAuthStore::<D>::new(pool.clone(), config.refresh_lifetimes(), wiring.hooks)
+        .with_push(wiring.push);
     let authority = TokenAuthority::from_ed_pem(&keys.private, &keys.public, config)
         .map_err(BuildError::TokenKeys)?;
     let registry = Arc::new(providers.registry().await?);

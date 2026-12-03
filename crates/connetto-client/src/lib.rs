@@ -119,6 +119,7 @@ mod pending;
 mod presence;
 #[cfg(feature = "peer")]
 pub mod provisional;
+pub mod push;
 pub mod reconnect;
 mod replay;
 pub mod replica;
@@ -4630,6 +4631,7 @@ struct HandshakeOk {
     writer: Option<WriterGrant>,
     schema_version: Option<SchemaVersion>,
     sunset_at_secs: Option<u64>,
+    push: bool,
     /// Whether the deployment accepts courier ranges (R78 decision 1).
     #[cfg(feature = "peer")]
     courier: bool,
@@ -4801,6 +4803,7 @@ where
                 writer: ack.writer,
                 schema_version: ack.schema_version,
                 sunset_at_secs: ack.sunset_at_secs,
+                push: ack.push,
                 #[cfg(feature = "peer")]
                 courier: ack.courier,
                 #[cfg(feature = "device-identity")]
@@ -5027,6 +5030,8 @@ fn declaration_fence_nonce() -> u64 {
 struct Wire<T> {
     transport: T,
     connection_id: String,
+    push: bool,
+    push_attach_pending: bool,
     /// The connection's challenge nonce, the device bind signs it.
     #[cfg(feature = "device-identity")]
     challenge: Option<[u8; 32]>,
@@ -5372,6 +5377,8 @@ const MEMBERSHIP_LABEL_PREFIX: &str = "connetto-membership:";
 pub struct ConnettoConnection<T: Transport> {
     /// The live socket, absent when no server is reachable.
     wire: Option<Wire<T>>,
+    foreground: bool,
+    push_registration: tokio::sync::watch::Receiver<push::Registration>,
     courier_audit: courier_audit::CourierAuditState,
     /// The second wire draining an older major's held work, boxed since it is idle nearly always (R31).
     drain: Box<drain::Drain<T>>,
@@ -6032,6 +6039,17 @@ where
 
         let mut conn = Self {
             wire: None,
+            foreground: {
+                #[cfg(feature = "native-transport")]
+                {
+                    !headless::active()
+                }
+                #[cfg(not(feature = "native-transport"))]
+                {
+                    true
+                }
+            },
+            push_registration: push::subscribe(),
             courier_audit: courier_audit::CourierAuditState::default(),
             run: None,
             attach_replay: AttachReplay::Idle,
@@ -6388,6 +6406,8 @@ where
         self.wire = Some(Wire {
             transport,
             connection_id: ack.connection_id,
+            push: ack.push,
+            push_attach_pending: ack.push,
             #[cfg(feature = "device-identity")]
             challenge: ack.challenge,
             #[cfg(feature = "device-identity")]
@@ -6424,7 +6444,7 @@ where
         // behind any bind so the connection is bound before it retires.
         self.queue_retirements()?;
         self.flush_writer_tasks().await?;
-        self.resume_attach().await?;
+        self.resume_replay().await?;
         // The deployment's courier path stands from the ack, the session's
         // ranges, exclusions and candidates fresh (R78 decision 1).
         #[cfg(feature = "peer")]
@@ -6433,6 +6453,67 @@ where
         // the resync's retained ones beside them when the row owes them.
         #[cfg(feature = "peer")]
         self.plan_provisional_asks().await?;
+        self.finish_push_attach().await?;
+        Ok(())
+    }
+
+    /// Finish the attach's push uploads across a caller's interruption.
+    async fn finish_push_attach(&mut self) -> Result<(), ClientError> {
+        if self
+            .wire
+            .as_ref()
+            .is_some_and(|wire| wire.push_attach_pending)
+        {
+            self.send_push_binding().await?;
+            self.set_presence(self.foreground).await?;
+            if let Some(wire) = self.wire.as_mut() {
+                wire.push_attach_pending = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Send the process's current push binding when the server accepts it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Transport`] when sending fails.
+    pub async fn send_push_binding(&mut self) -> Result<(), ClientError> {
+        if !self.wire.as_ref().is_some_and(|wire| wire.push) {
+            self.push_registration.mark_unchanged();
+            return Ok(());
+        }
+        #[cfg(all(feature = "pushups", not(target_family = "wasm")))]
+        push::refresh_permission().await;
+        let binding = self.push_registration.borrow_and_update().binding();
+        if let Some(binding) = binding {
+            self.send_push_control(ControlMessage::BindPush(binding))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Remember the owner's presence and report it to a push-enabled server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Transport`] when sending fails.
+    pub async fn set_presence(&mut self, foreground: bool) -> Result<(), ClientError> {
+        self.foreground = foreground;
+        self.send_push_control(ControlMessage::Presence(
+            connetto_core::messages::Presence { foreground },
+        ))
+        .await
+    }
+
+    async fn send_push_control(&mut self, message: ControlMessage) -> Result<(), ClientError> {
+        let Some(wire) = self.wire.as_mut().filter(|wire| wire.push) else {
+            return Ok(());
+        };
+        if let Err(error) = wire.transport.send_control(message).await {
+            self.disconnected();
+            return Err(ClientError::Transport(error.to_string()));
+        }
         Ok(())
     }
 
@@ -6456,6 +6537,11 @@ where
     ///
     /// [`ClientError`] when pending mutation or subscription replay fails.
     pub async fn resume_attach(&mut self) -> Result<(), ClientError> {
+        self.resume_replay().await?;
+        self.finish_push_attach().await
+    }
+
+    async fn resume_replay(&mut self) -> Result<(), ClientError> {
         let AttachReplay::Pending { frontier } = self.attach_replay else {
             return Ok(());
         };

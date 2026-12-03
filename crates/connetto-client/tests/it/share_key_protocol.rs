@@ -1134,6 +1134,7 @@ async fn the_pump_closes_the_wire_on_an_unanswered_expiry_deadline() {
                 schema_version: Some(schema().version()),
                 sunset_at_secs: None,
                 courier: false,
+                push: false,
                 initial_credits: 64,
                 writer: Some(WriterGrant {
                     number: 7,

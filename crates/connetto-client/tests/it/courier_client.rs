@@ -89,6 +89,7 @@ fn courier_ack() -> IncomingFrame {
         schema_version: None,
         sunset_at_secs: None,
         courier: true,
+        push: false,
         initial_credits: 64,
         writer: Some(WriterGrant {
             number: 1,

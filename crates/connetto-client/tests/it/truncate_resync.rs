@@ -123,6 +123,7 @@ fn server_scripted(reason: FullResyncReason, seeds: Rows, replacements: Rows) ->
                 schema_version: None,
                 sunset_at_secs: None,
                 courier: false,
+                push: false,
                 initial_credits: 64,
                 writer: Some(connetto_core::messages::WriterGrant {
                     number: 1,
@@ -430,6 +431,7 @@ fn membership_server(declared: usize, steps: &'static [Step]) -> LoopbackTranspo
                 schema_version: None,
                 sunset_at_secs: None,
                 courier: false,
+                push: false,
                 initial_credits: 64,
                 writer: Some(connetto_core::messages::WriterGrant {
                     number: 1,

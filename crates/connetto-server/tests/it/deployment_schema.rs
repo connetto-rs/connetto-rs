@@ -647,6 +647,7 @@ mod app {
         type Writers = AppWriters;
         type Audit = ConnettoAudit;
         type Bans = ConnettoBans;
+        type Push = ConnettoPush;
         type Enrolments = ConnettoEnrolments;
         type Bots = ConnettoBots;
         type Files = connetto_file_server::DefaultFileSchema;

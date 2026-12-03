@@ -2870,8 +2870,12 @@ where
     /// set. Anonymous and gate-less clients ignore it, a locked client's
     /// pending prompt stays pending, and no grace means once per launch.
     pub async fn away(&self, at: Moment) {
-        let _state = self.shared.lock_interrupting().await;
+        let mut state = self.shared.lock_interrupting().await;
         self.shared.gate.away(at);
+        if let Err(error) = state.conn.set_presence(false).await {
+            tracing::debug!(%error, "background presence send failed");
+            self.shared.wake.notify_one();
+        }
     }
 
     /// The application came back at `at`.
@@ -2881,11 +2885,17 @@ where
     /// time away exceeds the grace, or on every return with a zero grace.
     pub async fn back(&self, at: Moment) {
         let mut state = self.shared.lock_interrupting().await;
+        if let Err(error) = state.conn.set_presence(true).await {
+            tracing::debug!(%error, "foreground presence send failed");
+        }
         // Let the pump pick up a started prompt promptly.
         if self.shared.gate.back(at) {
             self.shared.wake.notify_one();
         }
         self.shared.catch_up(&mut state).await;
+        drop(state);
+        #[cfg(all(feature = "pushups", not(target_family = "wasm")))]
+        crate::push::back().await;
     }
 
     /// The server holds changes this client has not fetched, as a push or a
@@ -4252,10 +4262,13 @@ where
     let key_due = AtomicBool::new(false);
     let drain_due = AtomicBool::new(false);
     let courier_due = AtomicBool::new(false);
+    let mut push_registration = conn.push_registration.clone();
+    let push_due = AtomicBool::new(false);
     let cancel = async {
         tokio::select! {
             biased;
             () = wake.notified() => {}
+            _ = push_registration.changed() => push_due.store(true, Ordering::Relaxed),
             () = wait_timer(resend) => resend_due.store(true, Ordering::Relaxed),
             () = wait_timer(keepalive) => ka_due.store(true, Ordering::Relaxed),
             () = wait_timer(key_timer) => key_due.store(true, Ordering::Relaxed),
@@ -4270,6 +4283,11 @@ where
         }
     };
     let stepped = conn.pump_one_or(cancel).await;
+    if push_due.load(Ordering::Relaxed)
+        && let Err(error) = conn.send_push_binding().await
+    {
+        return (Err(error), false, false);
+    }
     if key_due.load(Ordering::Relaxed) {
         *key_timer = None;
     }

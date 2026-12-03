@@ -200,6 +200,8 @@ mod verified_topology;
 
 mod wake;
 
+mod push_binding;
+
 mod write_surface;
 
 mod writer;

@@ -220,6 +220,11 @@ pub struct HandshakeAck {
     /// Absent when off, like `sunset_at_secs`.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub courier: bool,
+    /// Whether the server takes a push binding and presence from this session
+    /// (R101), so a client sends neither to a server that would only drop
+    /// them. Absent when off, like `courier`.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub push: bool,
 }
 
 #[cfg(test)]
@@ -265,6 +270,7 @@ mod tests {
             initial_credits: 64,
             writer: None,
             courier: false,
+            push: false,
         }
     }
 
@@ -330,6 +336,7 @@ mod tests {
     fn the_courier_flag_rides_the_ack_only_when_on() {
         let on = HandshakeAck {
             courier: true,
+            push: false,
             ..ack(None)
         };
         let encoded = rmp_serde::to_vec_named(&on).expect("encode the ack");
@@ -340,5 +347,29 @@ mod tests {
             rmp_serde::to_vec_named(&legacy_ack()).expect("encode the legacy payload"),
             "the flag is on the wire when set"
         );
+    }
+
+    /// An ack from a server taking push bindings carries the flag, and one
+    /// from a server that does not omits it, so a server built before the
+    /// field reads as one without push.
+    #[test]
+    fn the_push_flag_rides_the_ack_only_when_on() {
+        let on = HandshakeAck {
+            push: true,
+            ..ack(None)
+        };
+        let encoded = rmp_serde::to_vec_named(&on).expect("encode the ack");
+        let decoded: HandshakeAck = rmp_serde::from_slice(&encoded).expect("decode the ack");
+        assert_eq!(decoded, on, "the flag rides the ack");
+        assert_ne!(
+            encoded,
+            rmp_serde::to_vec_named(&legacy_ack()).expect("encode the legacy payload"),
+            "the flag is on the wire when set"
+        );
+        let old: HandshakeAck = rmp_serde::from_slice(
+            &rmp_serde::to_vec_named(&legacy_ack()).expect("encode the legacy payload"),
+        )
+        .expect("decode the old payload");
+        assert!(!old.push, "an old server's ack reads as one without push");
     }
 }

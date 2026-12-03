@@ -467,7 +467,7 @@ impl TokenAuthority {
         &self,
         session_id: SessionId,
         issued_at: SystemTime,
-    ) -> Result<String, TokenError> {
+    ) -> Result<connetto_core::traits::ResumeCredential, TokenError> {
         let iat = unix_secs(issued_at)?;
         let claims = ResumeClaims {
             iss: self.issuer.clone(),
@@ -477,8 +477,12 @@ impl TokenAuthority {
             exp: iat.saturating_add(self.resume_ttl.as_secs()),
             knd: ResumeKind::Run,
         };
-        encode(&Header::new(Algorithm::EdDSA), &claims, &self.encoding)
-            .map_err(|err| TokenError::Mint(err.to_string()))
+        let blob = encode(&Header::new(Algorithm::EdDSA), &claims, &self.encoding)
+            .map_err(|error| TokenError::Mint(error.to_string()))?;
+        Ok(connetto_core::traits::ResumeCredential {
+            blob,
+            expires_at: UNIX_EPOCH + Duration::from_secs(claims.exp),
+        })
     }
 
     /// Read the handle out of a resume blob this authority signed.

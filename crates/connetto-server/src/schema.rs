@@ -90,6 +90,8 @@
 //!     type Writers = ConnettoWriters;
 //!     type Audit = ConnettoAudit;
 //!     type Enrolments = ConnettoEnrolments;
+//!     type Push = connetto_server::defaults::ConnettoPush;
+//!     type Bots = connetto_server::defaults::ConnettoBots;
 //! #   #[cfg(feature = "content")]
 //! #   type Files = connetto_file_server::DefaultFileSchema;
 //! }
@@ -113,6 +115,7 @@
 //!     type Bans = ConnettoBans;
 //!     type Enrolments = ConnettoEnrolments;
 //!     type Bots = ConnettoBots;
+//!     type Push = connetto_server::defaults::ConnettoPush;
 //! #   #[cfg(feature = "content")]
 //! #   type Files = connetto_file_server::DefaultFileSchema;
 //! }
@@ -147,6 +150,8 @@ pub trait ConnettoSchema: Send + Sync + 'static {
     type Audit: ConnettoAuditSchema<Id = Self::Id>;
     /// The ban list.
     type Bans: ConnettoBanSchema<Id = Self::Id>;
+    /// The push bindings and foreground leases.
+    type Push: crate::push::ConnettoPushSchema<Id = Self::Id>;
     /// The device enrolments, their certificates and the revocation-list
     /// numbers (R74).
     type Enrolments: ConnettoEnrolmentSchema<Id = Self::Id>;
@@ -209,7 +214,7 @@ pub fn catalog<D: ConnettoSchema>(
 ///
 /// Invoked at module scope with `diesel` and `diesel_async` in scope. The
 /// member structs it emits are `ConnettoAuthSchema`, `ConnettoWriters`,
-/// `ConnettoAudit`, `ConnettoBans`, `ConnettoEnrolments` and `ConnettoBots`,
+/// `ConnettoAudit`, `ConnettoBans`, `ConnettoPush`, `ConnettoEnrolments` and `ConnettoBots`,
 /// and the file member is the file server's `_cfs_` tables. Each descriptor is
 /// the application's own type, destructured field by field, so a field list
 /// that disagrees with it does not compile, and without one it is `()`.
@@ -228,6 +233,7 @@ macro_rules! connetto_schema {
         $crate::connetto_writers_table!($id, $id_sql);
         $crate::connetto_audit_table!($id, $id_sql, $pk, $pk_sql, $ddl);
         $crate::connetto_ban_table!($id, $id_sql);
+        $crate::connetto_push_table!($id, $id_sql);
         $crate::connetto_enrolment_tables!($id, $id_sql; $($($desc)::+ { $($field : $field_sql),* })?);
         $crate::connetto_bots_tables!($id, $id_sql);
 
@@ -241,6 +247,7 @@ macro_rules! connetto_schema {
             type Writers = ConnettoWriters;
             type Audit = ConnettoAudit;
             type Bans = ConnettoBans;
+            type Push = ConnettoPush;
             type Enrolments = ConnettoEnrolments;
             type Bots = ConnettoBots;
             $crate::__connetto_schema_files!();

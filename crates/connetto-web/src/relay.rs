@@ -325,6 +325,10 @@ enum HubEvent {
     Gate(GateState),
     /// Fetch outstanding server changes by probing the link or ending its retry wait.
     CatchUp,
+    /// Bind the device's push token on the upstream connection.
+    PushBinding(connetto_core::messages::PushBinding),
+    /// Whether any tab is visible, reported to a push-enabled server.
+    Presence(bool),
 }
 
 impl HubEvent {
@@ -633,6 +637,7 @@ struct HubState {
     stated_unsynced: UnsyncedWork,
     /// A wake owed a probe at the next cycle turn or answered by recovery.
     catch_up_owed: bool,
+    push_error: Option<ClientError>,
 }
 
 /// One resolve whose ticket request is in flight, kept in the hub state so
@@ -1002,6 +1007,16 @@ impl RelayHub {
     /// Probe the standing link or end its retry wait no sooner than a rate-limited refusal's floor.
     pub fn catch_up(&self) {
         let _ = self.events.send(HubEvent::CatchUp);
+    }
+
+    /// Bind the page's push token on the upstream connection.
+    pub fn bind_push(&self, binding: connetto_core::messages::PushBinding) {
+        let _ = self.events.send(HubEvent::PushBinding(binding));
+    }
+
+    /// Report whether any tab is visible.
+    pub fn set_presence(&self, foreground: bool) {
+        let _ = self.events.send(HubEvent::Presence(foreground));
     }
 
     /// Returns a snapshot of mutations and content files not yet acknowledged.
@@ -1555,6 +1570,9 @@ where
         S: Sleeper,
         CS: Sleeper,
     {
+        if let Some(error) = self.state.push_error.take() {
+            return self.serve_upstream(reconnect, Err(error)).await;
+        }
         match maintain_audits(&mut self.worker, &mut self.state, &mut self.events).await {
             Ok(AuditTurn::Ready) => {}
             Ok(AuditTurn::Event(event)) => return self.serve_local(event).await,
@@ -2568,6 +2586,10 @@ where
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The event dispatcher keeps every hub request in one exhaustive match."
+)]
 async fn handle_hub_event<U>(
     worker: &mut ConnettoConnection<U>,
     state: &mut HubState,
@@ -2681,6 +2703,18 @@ where
         }
         // The cycle probes at its next turn, where a lost link can recover.
         HubEvent::CatchUp => state.catch_up_owed = true,
+        HubEvent::PushBinding(binding) => {
+            connetto_client::push::set_alerts(binding.alerts);
+            connetto_client::push::set_token(binding.token);
+            if let Err(error) = worker.send_push_binding().await {
+                state.push_error = Some(error);
+            }
+        }
+        HubEvent::Presence(foreground) => {
+            if let Err(error) = worker.set_presence(foreground).await {
+                state.push_error = Some(error);
+            }
+        }
     }
     Ok(())
 }
@@ -3356,6 +3390,8 @@ fn recovery_serves_idle(event: &HubEvent) -> bool {
     matches!(
         event,
         HubEvent::Attached(_, _)
+            | HubEvent::PushBinding(_)
+            | HubEvent::Presence(_)
             | HubEvent::Gone(_)
             | HubEvent::Kill(_)
             | HubEvent::Unsynced(_)
@@ -3380,6 +3416,8 @@ fn recovery_interrupts_attach(event: &HubEvent) -> bool {
     matches!(
         event,
         HubEvent::Unsynced(_)
+            | HubEvent::PushBinding(_)
+            | HubEvent::Presence(_)
             | HubEvent::LeaveShared(_, _)
             | HubEvent::Frame(
                 _,
@@ -3745,6 +3783,7 @@ where
                     // prompts its application to update (R107).
                     sunset_at_secs: state.sunset,
                     courier: false,
+                    push: false,
                     initial_credits: INITIAL_CREDITS,
                     writer: Some(WriterGrant {
                         number,
@@ -7202,6 +7241,7 @@ mod tests {
                         schema_version: None,
                         sunset_at_secs: None,
                         courier: false,
+                        push: false,
                         initial_credits: 64,
                         writer: Some(WriterGrant {
                             number: 7,
@@ -7447,6 +7487,7 @@ mod tests {
                     schema_version: Some(version),
                     sunset_at_secs: None,
                     courier: false,
+                    push: false,
                     initial_credits: 64,
                     writer: Some(WriterGrant {
                         number: 7,

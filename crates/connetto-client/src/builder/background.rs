@@ -276,6 +276,19 @@ impl Registry {
         )
     }
 
+    /// The wake targets of every open client.
+    #[cfg(all(feature = "pushups", not(target_family = "wasm")))]
+    pub(crate) fn push_targets(&self) -> Vec<Arc<dyn CatchUpTarget>> {
+        match &self.slots().holder {
+            Holder::Idle => Vec::new(),
+            Holder::Run { run, .. } => run.target.get().cloned().into_iter().collect(),
+            Holder::Foreground(open) => open
+                .iter()
+                .filter_map(|entry| entry.target.clone())
+                .collect(),
+        }
+    }
+
     /// Decide how a launch for the replica at `path` goes on, `None` when the launch learns its account only by signing in, adopting a run only when its client is a `Client`.
     ///
     /// # Errors

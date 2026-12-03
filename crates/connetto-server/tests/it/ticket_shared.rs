@@ -526,7 +526,10 @@ impl HandshakeAuthority for AnsweringAuthority {
         CHECKER.check_grant(grant)
     }
 
-    fn mint_handle(&self, session_id: SessionId) -> Result<String, HandleError> {
+    fn mint_handle(
+        &self,
+        session_id: SessionId,
+    ) -> Result<connetto_core::traits::ResumeCredential, HandleError> {
         CHECKER.mint_handle(session_id)
     }
 

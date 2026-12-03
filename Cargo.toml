@@ -49,6 +49,9 @@ connetto-core = { path = "crates/connetto-core", version = "0.0.0" }
 connetto-exchange = { path = "crates/connetto-exchange", version = "0.0.0" }
 connetto-translate = { path = "crates/connetto-translate", version = "0.0.0" }
 arc-swap = "1.9"
+# The push token a client binds to its session and the server sends to, with
+# its `serde` so it rides the control plane and the binding table.
+pushups-token = { version = "0.1.0", features = ["serde"] }
 
 # axum without its default `tower-log`, which turns on `tracing`'s `log`
 # bridge. The server installs its own tracing subscriber, so the bridge is

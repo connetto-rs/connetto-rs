@@ -47,6 +47,7 @@ async fn refusing_upstream(mut server: LoopbackTransport) {
             schema_version: None,
             sunset_at_secs: None,
             courier: false,
+            push: false,
             initial_credits: 64,
             writer: Some(WriterGrant {
                 number: 1,
