@@ -23,7 +23,6 @@ use connetto_client::away::{GateAskFuture, GateAskOutcome, GateMechanism};
 use crate::auth::IdbKeyStore;
 use crate::relay::RelayHub;
 use crate::unlock::{CEREMONY_TIMEOUT_MS, TabAnswer, ask_unlock, clear_pending_answer};
-use crate::visibility;
 
 /// The browser's gate mechanism over the worker's unlock ceremony.
 pub struct BrowserGateMechanism {
@@ -106,7 +105,8 @@ impl GateMechanism for BrowserGateMechanism {
 /// Takes the build's [`Gate`], whether this boot unlocked through the gate,
 /// and the worker's [`RelayHub`]. When the gate is on and the boot is gated,
 /// the re-check is armed on the hub's gate controller with the browser's
-/// mechanism, the controller's away input is fed by the tabs' visibility,
+/// mechanism, the controller's away input is fed by the tabs' visibility
+/// through [`track_visibility`](crate::visibility::track_visibility),
 /// and its lock states are delivered straight to the hub, which states them
 /// to every tab. The boot's approval leaves the gate open. A return past the
 /// grace asks again, and the tabs learn each state from the hub.
@@ -128,5 +128,4 @@ pub fn install_worker_gate(
         reason = "wasm is single-threaded, so the controller's Arc shares the non-Send mechanism only within this thread"
     )]
     hub.gate().enable(gate.recheck(), Arc::new(mechanism));
-    visibility::track_visibility(Rc::clone(hub.gate()));
 }

@@ -28,10 +28,13 @@ use crate::PeerError;
 use crate::TransportFactory;
 #[cfg(feature = "native-auth")]
 use crate::auth::{KeyringKeyStore, NativeAuthenticator, remembered_account};
+use crate::builder::background::{
+    self, BackgroundOutcome, Handover, LaunchClaim, RunClient, Started,
+};
 use crate::builder::content::{AttachContent, ContentPlace};
 use crate::builder::core::{
     Base, BoxedDialer, ClientBuilder, CoreClient, CoreDurable, CorePump, CoreSignedIn, DialFailure,
-    Located, ReplicaPlace, base_setters,
+    Located, REPLICA_PREFIX, ReplicaPlace, arm_launch_gate, base_setters, custody_of,
 };
 use crate::builder::gate::Gate;
 use crate::builder::schema::SyncSchema;
@@ -301,8 +304,17 @@ where
     pub async fn connect_with_pump(
         self,
     ) -> Result<(NativeClient<T, C::Handle>, CorePump), ClientError> {
+        // An in-memory client names no replica path, so it never adopts and a run on its account closes first.
+        let LaunchClaim::Open(slot) = background::PROCESS
+            .claim_launch::<NativeClient<T, C::Handle>>(None)
+            .await?
+        else {
+            unreachable!("a launch with no replica path never adopts")
+        };
         let (core, resolved) = self.into_core().await?;
-        let (core, pump) = core.connect_with_pump().await?;
+        let (core, pump) = Box::pin(core.connect_unregistered()).await?;
+        slot.opened(None, core.client().catch_up_target());
+        let pump = slot.held_by(pump);
         #[cfg(not(feature = "native-auth"))]
         let _ = resolved;
         Ok((
@@ -333,7 +345,7 @@ where
         // The refresh token is durable even when the replica is not, so the
         // keyring keeps it gated. No re-check runs without a durable stage.
         let _ = self.storage.arm_gate(true)?;
-        let resolved = resolve_sign_in(self.kind, &self.storage).await?;
+        let resolved = resolve_sign_in(self.kind, &self.storage, Opening::Launch).await?;
         let core = CoreSignedIn {
             base: self.base,
             credential: resolved.credential.clone(),
@@ -597,6 +609,9 @@ impl DeviceSetup {
         }
     }
 }
+
+/// What wraps a client's pump with its device and peer tasks.
+type DeviceWrap = Box<dyn FnOnce(CorePump) -> CorePump + Send>;
 
 /// What makes the device keys of any account on this device.
 #[cfg(feature = "device-identity")]
@@ -886,19 +901,266 @@ where
         Ok(client)
     }
 
-    /// Like [`connect`](Self::connect), but the pump future comes back for
-    /// the application to drive on its own executor.
+    /// Like [`connect`](Self::connect), but the pump future comes back for the application to drive, and a background run on the same replica is taken over after a fresh launch's keyring read.
     ///
     /// # Errors
     ///
     /// [`ClientError`] on a sign-in, key, dial, database, or handshake
-    /// failure.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the device-identity, native-auth and peer seams each add their cfg-forked block"
-    )]
+    /// failure, [`ClientError::Locked`] when the user dismisses the launch
+    /// prompt, and [`ClientError::ReplicaBusy`] when a background run
+    /// outlives its deadline.
     pub async fn connect_with_pump(
         self,
+    ) -> Result<(NativeClient<T, C::Handle>, CorePump), ClientError> {
+        let target = self.replica_target().await?;
+        let path = target
+            .as_ref()
+            .map(|target| replica_path(&self.data_dir, &target.name))
+            .transpose()?;
+        match background::PROCESS
+            .claim_launch::<NativeClient<T, C::Handle>>(path.as_deref())
+            .await?
+        {
+            LaunchClaim::Open(slot) => {
+                let data_dir = self.data_dir.clone();
+                let (client, pump) = Box::pin(self.open(Opening::Launch)).await?;
+                let signed_in = client
+                    .signed_in_replica()
+                    .map(|name| replica_path(&data_dir, &name))
+                    .transpose()?;
+                slot.opened(signed_in.or(path), client.client().catch_up_target());
+                Ok((client, slot.held_by(pump)))
+            }
+            LaunchClaim::Adopt(handover) => {
+                let target = target.ok_or_else(|| {
+                    ClientError::Session("an adopted run names no replica".to_owned())
+                })?;
+                Box::pin(self.adopt(handover, target)).await
+            }
+        }
+    }
+
+    /// Catch up after a push in a closed application until `deadline`, never prompting and never starting an interactive login.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] on a key, database or store failure, while the refusals a run expects come back as a [`BackgroundOutcome`].
+    pub async fn catch_up_in_background(
+        self,
+        deadline: tokio::time::Instant,
+    ) -> Result<BackgroundOutcome, ClientError>
+    where
+        C::Handle: Sync,
+        NativeClient<T, C::Handle>: Send + Sync,
+    {
+        crate::headless::scope(self.catch_up_headless(deadline)).await
+    }
+
+    /// The background run inside its no-prompt scope.
+    async fn catch_up_headless(
+        self,
+        deadline: tokio::time::Instant,
+    ) -> Result<BackgroundOutcome, ClientError>
+    where
+        C::Handle: Sync,
+        NativeClient<T, C::Handle>: Send + Sync,
+    {
+        let target = self.replica_target().await;
+        let path = match &target {
+            Ok(Some(target)) => Some(replica_path(&self.data_dir, &target.name)?),
+            Ok(None) | Err(_) => None,
+        };
+        // An open launch client answers the push before any refusal of the run's own sign-in.
+        if let Some(targets) = background::PROCESS.foreground(path.as_deref()) {
+            for target in targets {
+                target.catch_up().await;
+            }
+            return Ok(BackgroundOutcome::Foreground);
+        }
+        let (target, path) = match (target, path) {
+            (Ok(Some(target)), Some(path)) => (target, path),
+            (Ok(_), _) => return Ok(BackgroundOutcome::NoIdentity),
+            (Err(ClientError::Locked), _) => return Ok(BackgroundOutcome::Gated),
+            (Err(error), _) => return Err(error),
+        };
+        #[cfg(feature = "native-auth")]
+        let settle = self.storage.refresh_store().zip(target.account.clone());
+        let outcome = background::PROCESS
+            .run_in_background(path, deadline, async move {
+                if let (Some(store), Some(account)) =
+                    (self.storage.refresh_store(), target.account.as_deref())
+                    && store.load(account).await?.is_none()
+                {
+                    return Ok(Started::NoIdentity);
+                }
+                let (client, pump) = Box::pin(self.open(Opening::Background)).await?;
+                Ok(Started::Opened(client, pump))
+            })
+            .await;
+        // A handler may drop its runtime right after the answer, which would cancel a rotation still in flight.
+        #[cfg(feature = "native-auth")]
+        if let Some((store, account)) = settle
+            && tokio::time::timeout(
+                background::CLOSE_BOUND,
+                crate::auth::await_refresh_idle(&store, &account),
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!("a refresh in flight outlived the background run's close bound");
+        }
+        outcome
+    }
+
+    /// The replica this build opens as known before signing in, `None` when the account choice needs the user or nothing is stored.
+    fn replica_target(
+        &self,
+    ) -> impl Future<Output = Result<Option<ReplicaTarget>, ClientError>> + Send + use<T, C, K, KS>
+    {
+        let held = match &self.kind {
+            SignInKind::Held(credential) => Some(ReplicaTarget {
+                name: credential.replica_name().to_owned(),
+                account: None,
+            }),
+            SignInKind::Provider { .. } => None,
+        };
+        #[cfg(feature = "native-auth")]
+        let lookup = match &self.kind {
+            SignInKind::Provider { account, .. } => self
+                .storage
+                .refresh_store()
+                .map(|store| (store, account.clone())),
+            SignInKind::Held(_) => None,
+        };
+        async move {
+            if held.is_some() {
+                return Ok(held);
+            }
+            #[cfg(feature = "native-auth")]
+            if let Some((store, choice)) = lookup {
+                let account = match choice {
+                    AccountChoice::LastUsed => remembered_account(store.as_ref()).await?,
+                    AccountChoice::Account(name) => Some(name),
+                    AccountChoice::New | AccountChoice::Ask => None,
+                };
+                return Ok(account.map(|account| ReplicaTarget {
+                    name: crate::replica::replica_name_of_account(REPLICA_PREFIX, &account),
+                    account: Some(account),
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    /// Take over the background run's client after a fresh launch's keyring reads and device tasks, closing it when those fail.
+    async fn adopt(
+        self,
+        handover: Handover,
+        target: ReplicaTarget,
+    ) -> Result<(NativeClient<T, C::Handle>, CorePump), ClientError> {
+        #[cfg(feature = "device-identity")]
+        let mut this = self;
+        #[cfg(not(feature = "device-identity"))]
+        let this = self;
+        #[cfg(feature = "device-identity")]
+        let (device, service) = (
+            core::mem::take(&mut this.device),
+            this.storage.device_service().map(str::to_owned),
+        );
+        let Handover {
+            client,
+            mut pump,
+            slot,
+            verdict,
+        } = handover;
+        let mut client = *client
+            .downcast::<NativeClient<T, C::Handle>>()
+            .unwrap_or_else(|_| {
+                unreachable!("a run hands its client only to a launch of its type")
+            });
+        let accepted = async {
+            let custody = this.replay_key_read(&client, &target).await?;
+            client.core.set_custody(custody);
+            // The run started no device task, so the launch starts them as a fresh launch does.
+            #[cfg(feature = "device-identity")]
+            if let Some(service) = service {
+                let keys = device.keys_for(&service).keys(&target.name)?;
+                return Self::start_device_tasks(&mut client, device, keys)
+                    .await
+                    .map(Some);
+            }
+            Ok::<_, ClientError>(None::<DeviceWrap>)
+        };
+        // The pump keeps running, since the reads and the device writer take the client's state lock from it.
+        let accepted = tokio::select! {
+            biased;
+            accepted = accepted => accepted,
+            () = &mut pump => {
+                let _ = verdict.send(false);
+                return Err(ClientError::Session(
+                    "the adopted client's pump ended during the adoption".to_owned(),
+                ));
+            }
+        };
+        match accepted {
+            Ok(wrap) => {
+                let _ = verdict.send(true);
+                let pump = match wrap {
+                    Some(wrap) => wrap(pump),
+                    None => pump,
+                };
+                Ok((client, slot.held_by(pump)))
+            }
+            Err(error) => {
+                background::close_driving(client.close(), pump).await;
+                let _ = verdict.send(false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Replay a fresh launch's gate arming, key, refresh-token and share-key reads and launch prompt, answering the custody they leave.
+    async fn replay_key_read(
+        self,
+        client: &NativeClient<T, C::Handle>,
+        target: &ReplicaTarget,
+    ) -> Result<Custody, ClientError> {
+        let platform = self.storage.arm_gate(self.gate.on())?;
+        let mechanism = self.mechanism.or(platform);
+        let place = DataDir(self.data_dir);
+        self.key_store
+            .load(place.locate(&target.name)?.record())
+            .await?;
+        if self.base.schema.shared_layout().is_some() {
+            let shared = place.locate(&crate::shared_store_name(REPLICA_PREFIX))?;
+            self.key_store.load(shared.record()).await?;
+        }
+        let refresh_store = self.storage.refresh_store();
+        if let (Some(store), Some(account)) = (&refresh_store, target.account.as_deref()) {
+            store.load(account).await?;
+        }
+        let share_key_store = share_keys(self.share_key_store.as_ref(), &self.storage)?;
+        share_key_store
+            .load(&share_key_record(&target.name))
+            .await?;
+        let mut claims: Vec<Custody> = refresh_store
+            .map(|store| store.protection())
+            .into_iter()
+            .collect();
+        claims.push(self.key_store.protection());
+        claims.push(share_key_store.protection());
+        if self.gate.on()
+            && let Some(mechanism) = mechanism
+        {
+            arm_launch_gate(client.client(), self.gate, mechanism).await?;
+        }
+        Ok(custody_of(&claims))
+    }
+
+    /// Open the client for a launch or a background run.
+    async fn open(
+        self,
+        opening: Opening,
     ) -> Result<(NativeClient<T, C::Handle>, CorePump), ClientError> {
         #[cfg(feature = "native-auth")]
         let mut this = self;
@@ -924,12 +1186,14 @@ where
             core::mem::take(&mut this.device),
             this.storage.device_service().map(str::to_owned),
         );
-        let (core, resolved, key_store) = this.into_core().await?;
+        let (core, resolved, key_store) = this.into_core(opening).await?;
         #[cfg(feature = "device-identity")]
         let device_keys = service.as_deref().map(|service| device.keys_for(service));
+        // A background run starts no device or peer task, since those run beyond its no-prompt scope.
         #[cfg(feature = "device-identity")]
         let keys = device_keys
             .as_ref()
+            .filter(|_| opening == Opening::Launch)
             .map(|keys_for| keys_for.keys(resolved.credential.replica_name()))
             .transpose()?;
         #[cfg(feature = "native-auth")]
@@ -957,333 +1221,331 @@ where
         };
         #[cfg(not(feature = "native-auth"))]
         let _ = (resolved, key_store);
-        let (core, pump) = core.connect_with_pump().await?;
-        #[cfg(feature = "peer")]
-        let mut beacon: Option<
-            tokio::sync::watch::Receiver<crate::bluetooth::BeaconState>,
-        > = None;
-        #[cfg(feature = "peer")]
-        let mut nearby: Option<
-            tokio::sync::watch::Receiver<Vec<crate::bluetooth::NearbyHost>>,
-        > = None;
-        #[cfg(feature = "peer")]
-        let mut bt_state: Option<Arc<dyn crate::bluetooth::ReadinessBackend>> = None;
+        let (core, pump) = core.connect_unregistered().await?;
         // The application's JNI access, kept for the permission prompt the
         // panel asks for (R76).
         #[cfg(all(feature = "peer", target_os = "android"))]
         let java = device.java.clone();
+        let client = NativeClient {
+            core,
+            #[cfg(feature = "native-auth")]
+            session,
+            #[cfg(feature = "native-auth")]
+            teardown,
+            #[cfg(feature = "device-identity")]
+            device: None,
+            #[cfg(feature = "peer")]
+            beacon: None,
+            #[cfg(feature = "peer")]
+            nearby: None,
+            #[cfg(feature = "peer")]
+            bt_state: None,
+            #[cfg(all(feature = "peer", target_os = "android"))]
+            java,
+        };
         #[cfg(feature = "device-identity")]
-        let (device, pump) = match keys {
-            Some(keys) => {
-                // Read before the pump runs, so a restarted client reports its
-                // certificate from the moment it is handed back.
-                let held = core.client().stored_certificate().await?;
-                let (kept, lists) = core.client().revocation_inbox().await?;
-                #[cfg(feature = "peer")]
-                let (peer_events, peer_events_rx) = mpsc::unbounded_channel();
-                #[cfg(feature = "peer")]
-                let (hotspot_tx, hotspot_rx) = mpsc::unbounded_channel();
-                #[cfg(feature = "peer")]
-                let (bluetooth_tx, bluetooth_rx) = mpsc::unbounded_channel();
-                #[cfg(feature = "peer")]
-                let node = connetto_peer::Node::new(
-                    connetto_peer::Trust {
-                        roots: device.roots.clone(),
-                        accepted: device.peer_accepted,
-                    },
-                    Arc::new(connetto_peer::SystemClock),
-                    peer_events,
-                )
-                .map_err(|connetto_peer::TrustError::Root { index, .. }| {
-                    ClientError::InvalidDeploymentRoot { index }
-                })?;
-                #[cfg(feature = "peer")]
-                let (discovery_events, discovery_events_rx) = mpsc::unbounded_channel();
-                #[cfg(feature = "peer")]
-                let peer_node = node.clone();
-                #[cfg(feature = "peer")]
-                let peer = Peer {
-                    node: node.clone(),
-                    discovery: platform_discovery(connetto_peer::Discovery::new(
-                        node,
-                        device.peer_autolink,
-                        discovery_events,
-                    )),
-                    listen: device.peer_listen,
-                    events: peer_events_rx,
-                    discovery_events: discovery_events_rx,
-                    #[cfg(all(feature = "peer", target_os = "android"))]
-                    java: device.java.clone(),
-                };
-                let (enroller, handle) = Enroller::new(
-                    Arc::clone(&keys),
-                    device.lifetime,
-                    device.descriptor,
-                    device.roots,
-                    held,
-                    kept,
-                    lists,
-                    #[cfg(feature = "peer")]
-                    peer,
-                    #[cfg(feature = "peer")]
-                    hotspot_tx,
-                    #[cfg(feature = "peer")]
-                    bluetooth_tx,
-                );
-                #[cfg(feature = "peer")]
-                let media = core
-                    .content()
-                    .and_then(|content| C::media_driver(content, || handle.media_port()));
-                core.client()
-                    .with_device_writer(keys, handle.steering())
-                    .await?;
-                let enrolment = core.client().enrolment(enroller);
-                #[cfg(feature = "peer")]
-                let (runner, beacon_rx, nearby_rx, bt_backend) = Box::pin(async {
-                    let backend: Arc<dyn crate::hotspot::HotspotBackend> = {
-                        #[cfg(target_os = "android")]
-                        {
-                            match device.java.clone() {
-                                Some(java) => {
-                                    Arc::new(crate::hotspot::AndroidHotspotBackend::new(java))
-                                }
-                                None => Arc::new(crate::hotspot::UnsupportedBackend),
-                            }
-                        }
-                        #[cfg(any(target_os = "ios", target_os = "macos"))]
-                        {
-                            Arc::new(crate::hotspot::AppleHotspotBackend::new())
-                        }
-                        #[cfg(target_os = "linux")]
-                        {
-                            match connetto_peer::linux::ZbusNm::new().await {
-                                Ok(io) => {
-                                    Arc::new(crate::hotspot::LinuxHotspotBackend::new(Arc::new(io)))
-                                }
-                                Err(err) => {
-                                    tracing::warn!(%err, "the system bus did not stand");
-                                    Arc::new(crate::hotspot::UnsupportedBackend)
-                                }
-                            }
-                        }
-                        #[cfg(not(any(
-                            target_os = "android",
-                            target_os = "ios",
-                            target_os = "linux",
-                            target_os = "macos"
-                        )))]
-                        {
+        let mut client = client;
+        #[cfg(feature = "device-identity")]
+        let pump = match keys {
+            Some(keys) => Self::start_device_tasks(&mut client, device, keys).await?(pump),
+            None => pump,
+        };
+        Ok((client, pump))
+    }
+
+    /// Start the device writer, the enrolment and the peer tasks on an opened client, answering what wraps its pump.
+    #[cfg(feature = "device-identity")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the peer seam and each platform's radios add their cfg-forked block"
+    )]
+    async fn start_device_tasks(
+        client: &mut NativeClient<T, C::Handle>,
+        device: DeviceSetup,
+        keys: Arc<dyn DeviceKeys>,
+    ) -> Result<DeviceWrap, ClientError> {
+        let core = &client.core;
+        let teardown = &client.teardown;
+        // Read before the pump is polled, so a restarted client reports its
+        // certificate from the moment it is handed back.
+        let held = core.client().stored_certificate().await?;
+        let (kept, lists) = core.client().revocation_inbox().await?;
+        #[cfg(feature = "peer")]
+        let (peer_events, peer_events_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "peer")]
+        let (hotspot_tx, hotspot_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "peer")]
+        let (bluetooth_tx, bluetooth_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "peer")]
+        let node = connetto_peer::Node::new(
+            connetto_peer::Trust {
+                roots: device.roots.clone(),
+                accepted: device.peer_accepted,
+            },
+            Arc::new(connetto_peer::SystemClock),
+            peer_events,
+        )
+        .map_err(|connetto_peer::TrustError::Root { index, .. }| {
+            ClientError::InvalidDeploymentRoot { index }
+        })?;
+        #[cfg(feature = "peer")]
+        let (discovery_events, discovery_events_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "peer")]
+        let peer_node = node.clone();
+        #[cfg(feature = "peer")]
+        let peer = Peer {
+            node: node.clone(),
+            discovery: platform_discovery(connetto_peer::Discovery::new(
+                node,
+                device.peer_autolink,
+                discovery_events,
+            )),
+            listen: device.peer_listen,
+            events: peer_events_rx,
+            discovery_events: discovery_events_rx,
+            #[cfg(all(feature = "peer", target_os = "android"))]
+            java: device.java.clone(),
+        };
+        let (enroller, handle) = Enroller::new(
+            Arc::clone(&keys),
+            device.lifetime,
+            device.descriptor,
+            device.roots,
+            held,
+            kept,
+            lists,
+            #[cfg(feature = "peer")]
+            peer,
+            #[cfg(feature = "peer")]
+            hotspot_tx,
+            #[cfg(feature = "peer")]
+            bluetooth_tx,
+        );
+        #[cfg(feature = "peer")]
+        let media = core
+            .content()
+            .and_then(|content| C::media_driver(content, || handle.media_port()));
+        core.client()
+            .with_device_writer(keys, handle.steering())
+            .await?;
+        let enrolment = core.client().enrolment(enroller);
+        #[cfg(feature = "peer")]
+        let (runner, beacon_rx, nearby_rx, bt_backend) = Box::pin(async {
+            let backend: Arc<dyn crate::hotspot::HotspotBackend> = {
+                #[cfg(target_os = "android")]
+                {
+                    match device.java.clone() {
+                        Some(java) => Arc::new(crate::hotspot::AndroidHotspotBackend::new(java)),
+                        None => Arc::new(crate::hotspot::UnsupportedBackend),
+                    }
+                }
+                #[cfg(any(target_os = "ios", target_os = "macos"))]
+                {
+                    Arc::new(crate::hotspot::AppleHotspotBackend::new())
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    match connetto_peer::linux::ZbusNm::new().await {
+                        Ok(io) => Arc::new(crate::hotspot::LinuxHotspotBackend::new(Arc::new(io))),
+                        Err(err) => {
+                            tracing::warn!(%err, "the system bus did not stand");
                             Arc::new(crate::hotspot::UnsupportedBackend)
                         }
-                    };
-                    let port_node = peer_node.clone();
-                    #[cfg(target_os = "android")]
-                    let bind_node = peer_node.clone();
-                    let dial_handle = handle.clone();
-                    let event_sender = core.client().event_sender();
-                    let event_sender_bt = event_sender.clone();
-                    #[cfg(target_os = "android")]
-                    let bind = {
-                        let java = device.java.clone();
-                        Arc::new(
-                            move |subnet: Option<(std::net::Ipv4Addr, u8)>| match subnet {
-                                Some(subnet) => {
-                                    if let Some(java) = &java {
-                                        bind_node.set_socket_prep(Some(Arc::new(
-                                            crate::hotspot::JoinedBind::new(java.clone(), subnet),
-                                        )));
-                                    }
-                                }
-                                None => bind_node.set_socket_prep(None),
-                            },
-                        )
-                    };
-                    #[cfg(not(target_os = "android"))]
-                    let bind = Arc::new(|_| {});
-                    let machine = crate::hotspot::Machine::new(
-                        backend,
-                        device.peer_autolink,
-                        Arc::new(move || port_node.local_addr().map(|addr| addr.port())),
-                        bind,
-                        Arc::new(
-                            move |addr: SocketAddr,
-                                  answer: tokio::sync::oneshot::Sender<
-                                crate::hotspot::DialAnswer,
-                            >| {
-                                let handle = dial_handle.clone();
-                                tokio::spawn(async move {
-                                    let dial = handle.link_peer(addr).await;
-                                    let outcome = crate::hotspot::DialAnswer::of(&dial);
-                                    if let (crate::hotspot::DialAnswer::Failed, Err(err)) =
-                                        (outcome, &dial)
-                                    {
-                                        tracing::debug!(
-                                            %addr,
-                                            ?err,
-                                            "the dial to the joined hotspot's gateway failed"
-                                        );
-                                    }
-                                    let _ = answer.send(outcome);
-                                });
-                            },
-                        ),
-                        Arc::new(move |event: ClientEvent| {
-                            let _ = event_sender.send(event);
-                        }),
-                    );
-                    #[cfg(target_os = "android")]
-                    let (bt_readiness, bt_peripheral, bt_starter) = match device.java.clone() {
-                        Some(java) => {
-                            let backend =
-                                Arc::new(crate::bluetooth::AndroidBluetoothBackend::new(java));
-                            (
-                                Arc::clone(&backend) as Arc<dyn crate::bluetooth::ReadinessBackend>,
-                                Arc::clone(&backend)
-                                    as Arc<dyn crate::bluetooth::PeripheralBackend>,
-                                Some(crate::bluetooth::btleplug_starter(None)),
-                            )
+                    }
+                }
+                #[cfg(not(any(
+                    target_os = "android",
+                    target_os = "ios",
+                    target_os = "linux",
+                    target_os = "macos"
+                )))]
+                {
+                    Arc::new(crate::hotspot::UnsupportedBackend)
+                }
+            };
+            let port_node = peer_node.clone();
+            #[cfg(target_os = "android")]
+            let bind_node = peer_node.clone();
+            let dial_handle = handle.clone();
+            let event_sender = core.client().event_sender();
+            let event_sender_bt = event_sender.clone();
+            #[cfg(target_os = "android")]
+            let bind = {
+                let java = device.java.clone();
+                Arc::new(
+                    move |subnet: Option<(std::net::Ipv4Addr, u8)>| match subnet {
+                        Some(subnet) => {
+                            if let Some(java) = &java {
+                                bind_node.set_socket_prep(Some(Arc::new(
+                                    crate::hotspot::JoinedBind::new(java.clone(), subnet),
+                                )));
+                            }
                         }
-                        None => crate::bluetooth::unsupported_backends(),
-                    };
-                    // Apple devices only join, so no peripheral runs, and the
-                    // central reports the power the readiness reads (R77
-                    // decision 23).
-                    #[cfg(any(target_os = "ios", target_os = "macos"))]
-                    let (bt_readiness, bt_peripheral, bt_starter) = {
-                        let readiness = crate::bluetooth::CentralReadiness::new(
-                            crate::bluetooth::apple_permission,
-                        );
-                        let power = readiness.power_report();
-                        (
-                            Arc::new(readiness) as Arc<dyn crate::bluetooth::ReadinessBackend>,
-                            Arc::new(crate::bluetooth::UnsupportedBackend)
-                                as Arc<dyn crate::bluetooth::PeripheralBackend>,
-                            Some(crate::bluetooth::btleplug_starter(Some(power))),
-                        )
-                    };
-                    #[cfg(target_os = "linux")]
-                    let (bt_readiness, bt_peripheral, bt_starter) = {
-                        match connetto_peer::linux::BluerBluez::new().await {
-                            Ok(io) => {
-                                let backend = Arc::new(
-                                    crate::bluetooth::LinuxBluetoothBackend::new(Arc::new(io)),
+                        None => bind_node.set_socket_prep(None),
+                    },
+                )
+            };
+            #[cfg(not(target_os = "android"))]
+            let bind = Arc::new(|_| {});
+            let machine = crate::hotspot::Machine::new(
+                backend,
+                device.peer_autolink,
+                Arc::new(move || port_node.local_addr().map(|addr| addr.port())),
+                bind,
+                Arc::new(
+                    move |addr: SocketAddr,
+                          answer: tokio::sync::oneshot::Sender<
+                        crate::hotspot::DialAnswer,
+                    >| {
+                        let handle = dial_handle.clone();
+                        tokio::spawn(async move {
+                            let dial = handle.link_peer(addr).await;
+                            let outcome = crate::hotspot::DialAnswer::of(&dial);
+                            if let (crate::hotspot::DialAnswer::Failed, Err(err)) =
+                                (outcome, &dial)
+                            {
+                                tracing::debug!(
+                                    %addr,
+                                    ?err,
+                                    "the dial to the joined hotspot's gateway failed"
                                 );
-                                (
-                                    Arc::clone(&backend)
-                                        as Arc<dyn crate::bluetooth::ReadinessBackend>,
-                                    Arc::clone(&backend)
-                                        as Arc<dyn crate::bluetooth::PeripheralBackend>,
-                                    Some(crate::bluetooth::btleplug_starter(None)),
-                                )
                             }
-                            Err(err) => {
-                                tracing::warn!(%err, "the BlueZ session did not stand");
-                                crate::bluetooth::unsupported_backends()
-                            }
-                        }
-                    };
-                    #[cfg(not(any(
-                        target_os = "android",
-                        target_os = "ios",
-                        target_os = "linux",
-                        target_os = "macos"
-                    )))]
-                    let (bt_readiness, bt_peripheral, bt_starter) =
-                        crate::bluetooth::unsupported_backends();
-                    let bt_state = Arc::clone(&bt_readiness);
-                    let serving_handle = handle.clone();
-                    let join_handle = handle.clone();
-                    let beacon_node = peer_node.clone();
-                    let bt_machine = crate::bluetooth::Machine::new(
-                        bt_readiness,
-                        bt_peripheral,
-                        bt_starter,
-                        beacon_node,
-                        device.bt_scan,
-                        device.bt_autojoin,
-                        device.bt_prompt,
-                        Arc::new({
-                            let handle = serving_handle;
-                            move || handle.peer_serving_fingerprint()
-                        }),
-                        Arc::new(move |offer, reply| {
-                            let handle = join_handle.clone();
-                            tokio::spawn(async move {
-                                let answer = handle.join_hotspot(&offer).await;
-                                let _ = reply.send(answer);
-                            });
-                        }),
-                        Arc::new(move |event: ClientEvent| {
-                            let _ = event_sender_bt.send(event);
-                        }),
-                    );
-                    (
-                        crate::bluetooth::run(machine, hotspot_rx, bt_machine.0, bluetooth_rx),
-                        bt_machine.1,
-                        bt_machine.2,
-                        bt_state,
-                    )
-                })
-                .await;
-                // The wipe waits for the task to find the device's own key
-                // revoked, closes the client while the pump still runs, and
-                // wipes once it ended (R105 decision 10).
-                let revoked = {
-                    let handle = handle.clone();
-                    async move { handle.revoked().await }
-                };
-                let close = {
-                    let client = core.client().clone();
-                    async move { client.close().await }
-                };
-                let wipe = wipe_revoked(core.client().clone(), teardown.clone(), handle.clone());
-                #[cfg(feature = "peer")]
-                let pump: CorePump = Box::pin(with_device_tasks(
-                    pump,
-                    async move {
-                        tokio::join!(enrolment, runner, async {
-                            if let Some(media) = media {
-                                media.await;
-                            }
+                            let _ = answer.send(outcome);
                         });
                     },
-                    revoked,
-                    close,
-                    wipe,
-                ));
-                #[cfg(not(feature = "peer"))]
-                let pump: CorePump =
-                    Box::pin(with_device_tasks(pump, enrolment, revoked, close, wipe));
-                #[cfg(feature = "peer")]
-                {
-                    beacon = Some(beacon_rx);
-                    nearby = Some(nearby_rx);
-                    bt_state = Some(bt_backend);
+                ),
+                Arc::new(move |event: ClientEvent| {
+                    let _ = event_sender.send(event);
+                }),
+            );
+            #[cfg(target_os = "android")]
+            let (bt_readiness, bt_peripheral, bt_starter) = match device.java.clone() {
+                Some(java) => {
+                    let backend = Arc::new(crate::bluetooth::AndroidBluetoothBackend::new(java));
+                    (
+                        Arc::clone(&backend) as Arc<dyn crate::bluetooth::ReadinessBackend>,
+                        Arc::clone(&backend) as Arc<dyn crate::bluetooth::PeripheralBackend>,
+                        Some(crate::bluetooth::btleplug_starter(None)),
+                    )
                 }
-                (Some(handle), pump)
-            }
-            None => (None, pump),
-        };
-        Ok((
-            NativeClient {
-                core,
-                #[cfg(feature = "native-auth")]
-                session,
-                #[cfg(feature = "native-auth")]
-                teardown,
-                #[cfg(feature = "device-identity")]
-                device,
-                #[cfg(feature = "peer")]
-                beacon,
-                #[cfg(feature = "peer")]
-                nearby,
-                #[cfg(feature = "peer")]
+                None => crate::bluetooth::unsupported_backends(),
+            };
+            // Apple devices only join, so no peripheral runs, and the
+            // central reports the power the readiness reads (R77
+            // decision 23).
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            let (bt_readiness, bt_peripheral, bt_starter) = {
+                let readiness =
+                    crate::bluetooth::CentralReadiness::new(crate::bluetooth::apple_permission);
+                let power = readiness.power_report();
+                (
+                    Arc::new(readiness) as Arc<dyn crate::bluetooth::ReadinessBackend>,
+                    Arc::new(crate::bluetooth::UnsupportedBackend)
+                        as Arc<dyn crate::bluetooth::PeripheralBackend>,
+                    Some(crate::bluetooth::btleplug_starter(Some(power))),
+                )
+            };
+            #[cfg(target_os = "linux")]
+            let (bt_readiness, bt_peripheral, bt_starter) = {
+                match connetto_peer::linux::BluerBluez::new().await {
+                    Ok(io) => {
+                        let backend =
+                            Arc::new(crate::bluetooth::LinuxBluetoothBackend::new(Arc::new(io)));
+                        (
+                            Arc::clone(&backend) as Arc<dyn crate::bluetooth::ReadinessBackend>,
+                            Arc::clone(&backend) as Arc<dyn crate::bluetooth::PeripheralBackend>,
+                            Some(crate::bluetooth::btleplug_starter(None)),
+                        )
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "the BlueZ session did not stand");
+                        crate::bluetooth::unsupported_backends()
+                    }
+                }
+            };
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos"
+            )))]
+            let (bt_readiness, bt_peripheral, bt_starter) =
+                crate::bluetooth::unsupported_backends();
+            let bt_state = Arc::clone(&bt_readiness);
+            let serving_handle = handle.clone();
+            let join_handle = handle.clone();
+            let beacon_node = peer_node.clone();
+            let bt_machine = crate::bluetooth::Machine::new(
+                bt_readiness,
+                bt_peripheral,
+                bt_starter,
+                beacon_node,
+                device.bt_scan,
+                device.bt_autojoin,
+                device.bt_prompt,
+                Arc::new({
+                    let handle = serving_handle;
+                    move || handle.peer_serving_fingerprint()
+                }),
+                Arc::new(move |offer, reply| {
+                    let handle = join_handle.clone();
+                    tokio::spawn(async move {
+                        let answer = handle.join_hotspot(&offer).await;
+                        let _ = reply.send(answer);
+                    });
+                }),
+                Arc::new(move |event: ClientEvent| {
+                    let _ = event_sender_bt.send(event);
+                }),
+            );
+            (
+                crate::bluetooth::run(machine, hotspot_rx, bt_machine.0, bluetooth_rx),
+                bt_machine.1,
+                bt_machine.2,
                 bt_state,
-                #[cfg(all(feature = "peer", target_os = "android"))]
-                java,
-            },
-            pump,
-        ))
+            )
+        })
+        .await;
+        // The wipe waits for the task to find the device's own key
+        // revoked, closes the client while the pump still runs, and
+        // wipes once it ended (R105 decision 10).
+        let revoked = {
+            let handle = handle.clone();
+            async move { handle.revoked().await }
+        };
+        let close = {
+            let client = core.client().clone();
+            async move { client.close().await }
+        };
+        let wipe = wipe_revoked(core.client().clone(), teardown.clone(), handle.clone());
+        #[cfg(feature = "peer")]
+        let wrap: DeviceWrap = Box::new(move |pump| {
+            Box::pin(with_device_tasks(
+                pump,
+                async move {
+                    tokio::join!(enrolment, runner, async {
+                        if let Some(media) = media {
+                            media.await;
+                        }
+                    });
+                },
+                revoked,
+                close,
+                wipe,
+            ))
+        });
+        #[cfg(not(feature = "peer"))]
+        let wrap: DeviceWrap = Box::new(move |pump| {
+            Box::pin(with_device_tasks(pump, enrolment, revoked, close, wipe))
+        });
+        client.device = Some(handle);
+        #[cfg(feature = "peer")]
+        {
+            client.beacon = Some(beacon_rx);
+            client.nearby = Some(nearby_rx);
+            client.bt_state = Some(bt_backend);
+        }
+        Ok(wrap)
     }
 
     /// The core durable stage this build is, once its sign-in resolved,
@@ -1291,6 +1553,7 @@ where
     /// shares with the client's teardown.
     async fn into_core(
         self,
+        opening: Opening,
     ) -> Result<
         (
             CoreDurable<T, C, SharedKeys<KS>, DataDir>,
@@ -1299,12 +1562,15 @@ where
         ),
         ClientError,
     > {
-        // The platform's own mechanism, when the storage has one, gates the
-        // secrets before the sign-in first touches them. A mechanism the
-        // application named takes its place.
-        let platform = self.storage.arm_gate(self.gate.on())?;
-        let mechanism = self.mechanism.or(platform);
-        let resolved = resolve_sign_in(self.kind, &self.storage).await?;
+        // The gate is armed before the sign-in first touches the secrets, and a run's scope keeps it as it stands.
+        let mechanism = match opening {
+            Opening::Launch => {
+                let platform = self.storage.arm_gate(self.gate.on())?;
+                self.mechanism.or(platform)
+            }
+            Opening::Background => None,
+        };
+        let resolved = resolve_sign_in(self.kind, &self.storage, opening).await?;
         let claims = self
             .storage
             .refresh_store()
@@ -2642,7 +2908,67 @@ struct Resolved {
     provider: Option<(NativeSession, Arc<NativeAuthenticator>)>,
 }
 
+/// Whether a build opens for a launch or for a background run, which never
+/// prompts and never starts an interactive login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Launch,
+    Background,
+}
+
+/// The replica a build opens, known before it signs in.
+struct ReplicaTarget {
+    /// The replica name.
+    name: String,
+    /// The stored account a provider sign-in refreshes.
+    account: Option<String>,
+}
+
+/// The registry key of the replica `name` under `data_dir`.
+fn replica_path(data_dir: &std::path::Path, name: &str) -> Result<String, ClientError> {
+    data_dir
+        .join(name)
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ClientError::Session("the replica path is not valid UTF-8".to_owned()))
+}
+
+impl<T, H> RunClient for NativeClient<T, H>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: Display,
+    H: Sync,
+    NativeClient<T, H>: Send + Sync + 'static,
+{
+    fn has_attached(&self) -> bool {
+        self.core.client().has_attached()
+    }
+
+    fn close(&self) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(NativeClient::close(self))
+    }
+
+    fn catch_up_target(&self) -> Arc<dyn crate::live::CatchUpTarget> {
+        self.core.client().catch_up_target()
+    }
+}
+
 impl<T: Transport, C> NativeClient<T, C> {
+    /// The replica the provider session signed into, absent for a held
+    /// credential.
+    fn signed_in_replica(&self) -> Option<String> {
+        #[cfg(feature = "native-auth")]
+        {
+            self.session.as_ref().map(|session| {
+                crate::replica::replica_name_of_account(REPLICA_PREFIX, &session.account)
+            })
+        }
+        #[cfg(not(feature = "native-auth"))]
+        {
+            None
+        }
+    }
+
     /// A client with no session and nothing to forget.
     fn bare(core: CoreClient<T, C>) -> Self {
         Self {
@@ -2673,6 +2999,7 @@ impl<T: Transport, C> NativeClient<T, C> {
 fn resolve_sign_in<K: StorageMarker>(
     kind: SignInKind,
     storage: &K,
+    opening: Opening,
 ) -> impl Future<Output = Result<Resolved, ClientError>> + '_ {
     async move {
         match kind {
@@ -2683,11 +3010,11 @@ fn resolve_sign_in<K: StorageMarker>(
             }),
             #[cfg(feature = "native-auth")]
             provider @ SignInKind::Provider { .. } => {
-                resolve_provider_sign_in(provider, storage).await
+                resolve_provider_sign_in(provider, storage, opening).await
             }
             #[cfg(not(feature = "native-auth"))]
             SignInKind::Provider { .. } => {
-                let _ = storage;
+                let _ = (storage, opening);
                 Err(ClientError::Auth(
                     "a provider sign-in needs the native-auth feature".to_owned(),
                 ))
@@ -2701,6 +3028,7 @@ fn resolve_sign_in<K: StorageMarker>(
 async fn resolve_provider_sign_in<K: StorageMarker>(
     kind: SignInKind,
     storage: &K,
+    opening: Opening,
 ) -> Result<Resolved, ClientError> {
     let SignInKind::Provider {
         origin,
@@ -2748,7 +3076,10 @@ async fn resolve_provider_sign_in<K: StorageMarker>(
         authenticator = authenticator.with_claimed_redirect(uri, session);
     }
     let authenticator = Arc::new(authenticator);
-    let session = authenticator.acquire::<String>().await?;
+    let session = match opening {
+        Opening::Launch => authenticator.acquire::<String>().await?,
+        Opening::Background => authenticator.refresh_access::<String>().await?,
+    };
     let credential = HeldCredential::new(Grant::new(session.access_token), &session.user_id)?
         .with_token_source(authenticator.token_source());
     let native = NativeSession {

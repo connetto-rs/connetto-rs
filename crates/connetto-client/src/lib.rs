@@ -93,6 +93,8 @@ mod enrolment;
 mod exchange;
 mod grant_expiry;
 pub mod harden;
+#[cfg(feature = "native-transport")]
+mod headless;
 mod holdings;
 #[cfg(feature = "peer")]
 mod hotspot;
@@ -153,6 +155,8 @@ pub use away::{
     Clock, GateAskFuture, GateAskOutcome, GateController, GateMechanism, GateSink, Moment,
     SystemClock,
 };
+#[cfg(feature = "native-transport")]
+pub use builder::BackgroundOutcome;
 #[cfg(feature = "native-auth")]
 pub use builder::native::NativeSession;
 #[cfg(feature = "native-transport")]
@@ -9477,30 +9481,7 @@ where
                 if !Moment::now(&SystemClock).until(due).is_zero() {
                     return Ok(());
                 }
-                let nonce = self.next_probe_nonce;
-                self.next_probe_nonce += 1;
-                match self
-                    .wire()?
-                    .transport
-                    .send_control(ControlMessage::Ping(Ping { nonce }))
-                    .await
-                {
-                    // The probe send is the anchor a later frame would move.
-                    Ok(()) => {
-                        self.keepalive = KeepalivePhase::Probed {
-                            nonce,
-                            anchor: Moment::now(&SystemClock),
-                        };
-                        self.keepalive_armed += 1;
-                        Ok(())
-                    }
-                    // A probe that cannot be sent is the link dying, dropped
-                    // like any send failure.
-                    Err(e) => {
-                        self.disconnected();
-                        Err(ClientError::Transport(e.to_string()))
-                    }
-                }
+                self.send_probe().await
             }
             KeepalivePhase::Probed { anchor, .. } => {
                 let due = anchor.after(self.config.tuning.answer_within());
@@ -9509,6 +9490,50 @@ where
                 }
                 self.disconnected();
                 Ok(())
+            }
+        }
+    }
+
+    /// Probe the link now instead of when the `probe_after` silence runs out,
+    /// so a link that died silently drops within the `answer_within` bound.
+    ///
+    /// A probe already out keeps its own answer deadline, and a client with
+    /// no socket standing does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Transport`] when the probe cannot be sent.
+    pub async fn probe_now(&mut self) -> Result<(), ClientError> {
+        if !self.is_connected() || matches!(self.keepalive, KeepalivePhase::Probed { .. }) {
+            return Ok(());
+        }
+        self.send_probe().await
+    }
+
+    /// Send one probe and move to its answer deadline, anchored at the send.
+    async fn send_probe(&mut self) -> Result<(), ClientError> {
+        let nonce = self.next_probe_nonce;
+        self.next_probe_nonce += 1;
+        match self
+            .wire()?
+            .transport
+            .send_control(ControlMessage::Ping(Ping { nonce }))
+            .await
+        {
+            // The probe send is the anchor a later frame would move.
+            Ok(()) => {
+                self.keepalive = KeepalivePhase::Probed {
+                    nonce,
+                    anchor: Moment::now(&SystemClock),
+                };
+                self.keepalive_armed += 1;
+                Ok(())
+            }
+            // A probe that cannot be sent is the link dying, dropped like any
+            // send failure.
+            Err(error) => {
+                self.disconnected();
+                Err(ClientError::Transport(error.to_string()))
             }
         }
     }

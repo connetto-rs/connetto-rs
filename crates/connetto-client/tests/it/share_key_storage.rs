@@ -561,10 +561,6 @@ async fn forget_removes_the_share_key_record() {
     )
     .await;
 
-    #[expect(
-        clippy::large_futures,
-        reason = "The startup future is awaited directly without an extra heap allocation."
-    )]
     let client = NativeClientBuilder::new("ws://127.0.0.1:9/", schema())
         .signed_in(credential)
         .durable(dir.path().to_path_buf(), keys, share.clone())

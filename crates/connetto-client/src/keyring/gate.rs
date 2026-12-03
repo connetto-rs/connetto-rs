@@ -128,6 +128,7 @@ pub(crate) struct SecretGate<B> {
     service: String,
     backend: B,
     state: Mutex<State>,
+    read_ungated: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 impl<B: Backend> SecretGate<B> {
@@ -142,9 +143,11 @@ impl<B: Backend> SecretGate<B> {
             service: service.into(),
             backend,
             state: Mutex::new(State { mode, probe: None }),
+            read_ungated: parking_lot::Mutex::default(),
         }
     }
 
+    /// Borrow the shared launch state.
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -157,9 +160,11 @@ impl<B: Backend> SecretGate<B> {
         &self.backend
     }
 
-    /// Apply the application's gate setting. Off keeps the secrets ungated,
-    /// on gates them again unless the platform cannot.
+    /// Apply the launch's gate setting without changing a scoped caller's shared gate.
     pub(crate) fn configure(&self, gated: bool) {
+        if crate::headless::active() {
+            return;
+        }
         let mut state = self.state();
         state.mode = match (gated, state.mode) {
             (false, Mode::Launch | Mode::Open | Mode::Locked) => Mode::Ungated(NoGate::Offerable),
@@ -170,6 +175,9 @@ impl<B: Backend> SecretGate<B> {
 
     /// The custody these secrets carry.
     pub(crate) fn protection(&self) -> Custody {
+        if crate::headless::active() {
+            return Custody::Unverified(NoGate::Offerable);
+        }
         match self.state().mode {
             Mode::Ungated(reason) => Custody::Unverified(reason),
             Mode::Launch | Mode::Open | Mode::Locked => Custody::Verified,
@@ -229,9 +237,21 @@ impl<B: Backend> SecretGate<B> {
         self.read_with(name, Leftover::Drop)
     }
 
+    /// Read the chosen storage with the requested stranded-secret policy.
     fn read_with(&self, name: &str, leftover: Leftover) -> Result<Option<String>, ClientError> {
         if crate::replica::is_ungated_record(name) {
             return Ok(self.backend.read(&self.service, name, PLAIN)?);
+        }
+        if crate::headless::active() {
+            let secret = self
+                .backend
+                .read(&self.service, name, PLAIN)?
+                .ok_or(ClientError::Locked)?;
+            let mut read_ungated = self.read_ungated.lock();
+            if !read_ungated.contains(name) {
+                read_ungated.insert(name.to_owned());
+            }
+            return Ok(Some(secret));
         }
         let storage = self.gated_storage()?;
         let read = match self.backend.read(&self.service, name, storage) {
@@ -271,6 +291,13 @@ impl<B: Backend> SecretGate<B> {
         if crate::replica::is_ungated_record(name) {
             return Ok(self.backend.write(&self.service, name, secret, PLAIN)?);
         }
+        if crate::headless::active() {
+            if !self.read_ungated.lock().contains(name) {
+                return Err(ClientError::Locked);
+            }
+            self.backend.write(&self.service, name, secret, PLAIN)?;
+            return self.backend.clear(&self.service, name, Storage::Gated);
+        }
         let storage = self.gated_storage()?;
         match self.backend.write(&self.service, name, secret, storage) {
             Ok(()) => {
@@ -300,19 +327,26 @@ impl<B: Backend> SecretGate<B> {
         if !crate::replica::is_ungated_record(name) {
             self.backend.clear(&self.service, name, Storage::Gated)?;
         }
-        let mut state = self.state();
-        if state.probe.as_deref() == Some(name) {
-            state.probe = None;
+        self.read_ungated.lock().remove(name);
+        if !crate::headless::active() {
+            let mut state = self.state();
+            if state.probe.as_deref() == Some(name) {
+                state.probe = None;
+            }
         }
         Ok(())
     }
 
+    /// Keep subsequent launch calls in the available ungated storage.
     fn fall_back(&self, reason: NoGate) {
         self.state().mode = Mode::Ungated(reason);
     }
 
     /// Shut the gated secrets until the next approval.
     pub(crate) fn lock(&self) {
+        if crate::headless::active() {
+            return;
+        }
         let mut state = self.state();
         if matches!(state.mode, Mode::Ungated(_)) {
             return;
@@ -325,6 +359,9 @@ impl<B: Backend> SecretGate<B> {
     /// Ask the platform's prompt when the gated secrets are shut, blocking
     /// until it answers.
     pub(crate) fn ask(&self) -> GateAskOutcome {
+        if crate::headless::active() {
+            return GateAskOutcome::Dismissed;
+        }
         let (mode, probe) = {
             let state = self.state();
             (state.mode, state.probe.clone())
@@ -341,6 +378,7 @@ impl<B: Backend> SecretGate<B> {
         }
     }
 
+    /// Open the launch gate through platform verification.
     fn open_through_prompt(&self, probe: Option<&str>) -> GateAskOutcome {
         match self.backend.open(&self.service, probe) {
             Ok(()) => {
@@ -361,6 +399,7 @@ pub(crate) struct KeyringMechanism<B> {
 }
 
 impl<B> KeyringMechanism<B> {
+    /// Wrap a service gate for client rechecks.
     pub(crate) fn new(gate: std::sync::Arc<SecretGate<B>>) -> Self {
         Self { gate }
     }
@@ -378,9 +417,12 @@ impl<B: Backend + 'static> GateMechanism for KeyringMechanism<B> {
     fn ask(&self) -> crate::away::GateAskFuture {
         let gate = std::sync::Arc::clone(&self.gate);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || gate.ask())
-                .await
-                .unwrap_or(GateAskOutcome::Dismissed)
+            let headless = crate::headless::active();
+            tokio::task::spawn_blocking(move || {
+                crate::headless::ACTIVE.sync_scope(headless, || gate.ask())
+            })
+            .await
+            .unwrap_or(GateAskOutcome::Dismissed)
         })
     }
 }
@@ -599,6 +641,191 @@ mod tests {
 
     const TOKEN: &str = "\"alice\"";
     const KEY: &str = "connetto-replica-0123";
+
+    /// Scoped reads permit rotation only for previously read ungated names.
+    #[tokio::test]
+    async fn background_reads_plain_secrets_and_rotates_only_read_names() {
+        let (gate, fake) = gate(Script::default());
+        fake.seed(TOKEN, "refresh", super::PLAIN);
+        fake.seed(TOKEN, "gated refresh", Storage::Gated);
+        fake.seed("unread", "plain", super::PLAIN);
+        fake.seed(KEY, "key", Storage::Gated);
+        crate::headless::scope(async {
+            assert!(matches!(
+                gate.write("unread", "replacement"),
+                Err(ClientError::Locked)
+            ));
+            assert_eq!(
+                fake.plain
+                    .lock()
+                    .expect("lock")
+                    .get("unread")
+                    .map(|entry| entry.0.as_str()),
+                Some("plain")
+            );
+            assert_eq!(
+                gate.read_token(TOKEN).expect("plain token").as_deref(),
+                Some("refresh")
+            );
+            gate.write(TOKEN, "rotated").expect("rotate plain token");
+            assert_eq!(fake.storage_of(TOKEN), Some(super::PLAIN));
+            assert_eq!(
+                gate.read_token(TOKEN).expect("rotated token").as_deref(),
+                Some("rotated")
+            );
+            assert!(matches!(gate.read(KEY), Err(ClientError::Locked)));
+            assert!(matches!(
+                gate.write(KEY, "replacement"),
+                Err(ClientError::Locked)
+            ));
+            assert_eq!(fake.storage_of(KEY), Some(Storage::Gated));
+            assert!(matches!(gate.read("missing"), Err(ClientError::Locked)));
+            assert!(matches!(
+                gate.write("missing", "key"),
+                Err(ClientError::Locked)
+            ));
+            assert_eq!(fake.storage_of("missing"), None);
+            assert_eq!(fake.prompts(), 0);
+        })
+        .await;
+    }
+
+    /// Reserved records and deletion never prompt inside the scope.
+    #[tokio::test]
+    async fn background_reserved_records_lock_ask_and_clear_never_prompt() {
+        let (gate, fake) = gate(Script::default());
+        fake.seed(TOKEN, "refresh", super::PLAIN);
+        fake.seed(TOKEN, "gated", Storage::Gated);
+        crate::headless::scope(async {
+            gate.write(crate::IDENTITY_RECORD, TOKEN).expect("identity");
+            assert_eq!(
+                gate.read(crate::IDENTITY_RECORD)
+                    .expect("identity")
+                    .as_deref(),
+                Some(TOKEN)
+            );
+            gate.lock();
+            assert_eq!(gate.ask(), GateAskOutcome::Dismissed);
+            assert_eq!(gate.protection(), Custody::Unverified(NoGate::Offerable));
+            assert!(gate.is_gated());
+            assert_eq!(
+                gate.read_token(TOKEN).expect("plain token").as_deref(),
+                Some("refresh")
+            );
+            gate.clear(TOKEN).expect("clear both copies");
+            assert_eq!(fake.storage_of(TOKEN), None);
+            assert!(matches!(gate.read_token(TOKEN), Err(ClientError::Locked)));
+            assert_eq!(fake.prompts(), 0);
+            assert_eq!(*fake.closes.lock().expect("lock"), 0);
+        })
+        .await;
+    }
+
+    /// The launch can migrate and unlock immediately after a scoped read.
+    #[tokio::test]
+    async fn a_gated_launch_adopting_background_moves_plain_secrets_and_asks() {
+        let (gate, fake) = gate(Script::default());
+        fake.seed(KEY, "key", super::PLAIN);
+        crate::headless::scope(async {
+            gate.read(KEY).expect("background key");
+        })
+        .await;
+        gate.configure(true);
+        assert_eq!(gate.read(KEY).expect("launch key").as_deref(), Some("key"));
+        assert_eq!(fake.storage_of(KEY), Some(Storage::Gated));
+        assert_eq!(gate.ask(), GateAskOutcome::Approved);
+        assert_eq!(fake.prompts(), 1);
+    }
+
+    /// A scoped miss leaves the launch free to create its own secret.
+    #[tokio::test]
+    async fn an_ungated_launch_adopting_background_can_create_secrets() {
+        let (gate, fake) = gate(Script::default());
+        crate::headless::scope(async {
+            assert!(matches!(gate.read(KEY), Err(ClientError::Locked)));
+            assert!(matches!(
+                gate.write(KEY, "missing"),
+                Err(ClientError::Locked)
+            ));
+        })
+        .await;
+        gate.configure(false);
+        assert_eq!(gate.read(KEY).expect("missing key"), None);
+        gate.write(KEY, "key").expect("create plain key");
+        assert_eq!(fake.storage_of(KEY), Some(super::PLAIN));
+        assert_eq!(fake.prompts(), 0);
+    }
+
+    /// A scoped refusal leaves a launch's locked gate available to unlock.
+    #[tokio::test]
+    async fn a_launch_can_unlock_after_a_scoped_refusal() {
+        let (gate, fake) = gate(Script {
+            explicit_open: true,
+            ..Script::default()
+        });
+        fake.seed(KEY, "key", Storage::Gated);
+        gate.lock();
+        crate::headless::scope(async {
+            assert!(matches!(gate.read(KEY), Err(ClientError::Locked)));
+            assert_eq!(gate.ask(), GateAskOutcome::Dismissed);
+        })
+        .await;
+        assert_eq!(fake.prompts(), 0);
+        assert_eq!(gate.ask(), GateAskOutcome::Approved);
+        assert_eq!(gate.read(KEY).expect("launch key").as_deref(), Some("key"));
+        assert_eq!(fake.prompts(), 1);
+    }
+
+    /// Headless access neither migrates gated copies nor falls back after platform refusal.
+    #[tokio::test]
+    async fn background_preserves_launch_gate_and_stranded_secrets() {
+        for cannot in [None, Some(Cannot::DeviceLock), Some(Cannot::Gate)] {
+            let (gate, fake) = gate(Script {
+                cannot,
+                key_gone: true,
+                explicit_open: true,
+                ..Script::default()
+            });
+            fake.seed(KEY, "gated key", Storage::Gated);
+            fake.seed(TOKEN, "gated token", Storage::Gated);
+            crate::headless::scope(async {
+                gate.configure(false);
+                gate.lock();
+                assert!(matches!(gate.read(KEY), Err(ClientError::Locked)));
+                assert!(matches!(gate.read_token(TOKEN), Err(ClientError::Locked)));
+                assert!(matches!(
+                    gate.write(KEY, "new key"),
+                    Err(ClientError::Locked)
+                ));
+                assert_eq!(gate.ask(), GateAskOutcome::Dismissed);
+                assert_eq!(fake.storage_of(KEY), Some(Storage::Gated));
+                assert_eq!(fake.storage_of(TOKEN), Some(Storage::Gated));
+            })
+            .await;
+            assert!(gate.is_gated());
+            assert_eq!(gate.protection(), Custody::Verified);
+            assert_eq!(fake.prompts(), 0);
+            assert_eq!(*fake.closes.lock().expect("lock"), 0);
+        }
+    }
+
+    /// A mechanism carries the caller's no-prompt policy across its blocking hop.
+    #[tokio::test]
+    async fn background_mechanism_ask_preserves_launch_unlock() {
+        use crate::away::GateMechanism as _;
+        let (gate, fake) = gate(Script {
+            explicit_open: true,
+            ..Script::default()
+        });
+        let mechanism = super::KeyringMechanism::new(Arc::new(gate));
+        assert_eq!(
+            crate::headless::scope(mechanism.ask()).await,
+            GateAskOutcome::Dismissed
+        );
+        assert_eq!(fake.prompts(), 0);
+        assert_eq!(mechanism.ask().await, GateAskOutcome::Approved);
+        assert_eq!(fake.prompts(), 1);
+    }
 
     #[test]
     fn only_the_secrets_are_gated_and_the_reserved_records_never_prompt() {

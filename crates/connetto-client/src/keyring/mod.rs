@@ -94,6 +94,11 @@ impl Keyring {
         }
     }
 
+    /// The service shared by every wrapper over these credentials.
+    pub(crate) fn service(&self) -> &str {
+        &self.service
+    }
+
     /// The store the application named.
     #[cfg(target_os = "linux")]
     pub(crate) fn with_linux_store(service: impl Into<String>, store: LinuxStore) -> Self {
@@ -106,7 +111,7 @@ impl Keyring {
     /// Which Linux store holds these secrets.
     #[cfg(target_os = "linux")]
     pub(crate) async fn backend(&self) -> Result<Backend, ClientError> {
-        self.store.backend().await
+        self.store.backend(&self.service).await
     }
 
     /// The custody the secrets under this service carry.
@@ -153,6 +158,9 @@ impl Keyring {
         )
     )]
     pub(crate) fn take_lost(&self) -> bool {
+        if crate::headless::active() {
+            return false;
+        }
         #[cfg(any(target_os = "android", target_os = "windows"))]
         {
             gated::take_lost(&self.service)
@@ -399,17 +407,19 @@ mod gated {
         Ok(gate)
     }
 
-    /// Run `op` on the service's gate off the async runtime, since a gated
-    /// keychain call blocks while its sheet is up.
-    pub(super) async fn blocking<R, F>(service: &str, op: F) -> Result<R, ClientError>
+    /// Run `operation` off the async runtime with the caller's prompt policy.
+    pub(super) async fn blocking<R, F>(service: &str, operation: F) -> Result<R, ClientError>
     where
         R: Send + 'static,
         F: FnOnce(&Gate) -> Result<R, ClientError> + Send + 'static,
     {
         let gate = gate(service)?;
-        tokio::task::spawn_blocking(move || op(&gate))
-            .await
-            .map_err(|err| ClientError::Auth(format!("keychain task: {err}")))?
+        let headless = crate::headless::active();
+        tokio::task::spawn_blocking(move || {
+            crate::headless::ACTIVE.sync_scope(headless, || operation(&gate))
+        })
+        .await
+        .map_err(|error| ClientError::Auth(format!("keychain task: {error}")))?
     }
 
     /// Give the service's gated store the prompt it opens through.

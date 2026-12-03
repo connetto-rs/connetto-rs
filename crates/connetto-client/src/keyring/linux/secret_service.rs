@@ -81,11 +81,11 @@ pub(super) async fn session_bus() -> Option<zbus::Connection> {
         .then_some(bus)
 }
 
-/// Makes the default collection exist and unlocked, through prompts that are
-/// dismissed once `bound` passes.
+/// Make the default collection available, refusing scoped calls that need a prompt.
 pub(super) async fn ensure_default(
     bus: &zbus::Connection,
     bound: Duration,
+    _service: &str,
 ) -> Result<(), ClientError> {
     let secrets = SecretsProxy::new(bus).await.map_err(dbus_error)?;
     let mut collection = secrets
@@ -93,6 +93,9 @@ pub(super) async fn ensure_default(
         .await
         .map_err(dbus_error)?;
     if collection.as_str() == NONE {
+        if crate::headless::active() {
+            return Err(ClientError::Locked);
+        }
         let properties = HashMap::from([(LABEL_PROPERTY, Value::from(DEFAULT_LABEL))]);
         let (created, prompt) = secrets
             .create_collection(properties, DEFAULT_ALIAS)
@@ -100,7 +103,7 @@ pub(super) async fn ensure_default(
             .map_err(dbus_error)?;
         collection = if created.as_str() == NONE {
             OwnedObjectPath::try_from(run_prompt(bus, prompt, bound).await?)
-                .map_err(|err| backend_error("the created collection", err))?
+                .map_err(|error| backend_error("the created collection", error))?
         } else {
             created
         };
@@ -115,6 +118,9 @@ pub(super) async fn ensure_default(
         .await
         .map_err(dbus_error)?;
     if locked {
+        if crate::headless::active() {
+            return Err(ClientError::Locked);
+        }
         let (_, prompt) = secrets
             .unlock(&[collection.as_ref()])
             .await
@@ -170,8 +176,12 @@ pub(super) struct SecretService {
 }
 
 impl SecretService {
-    pub(super) async fn open(bus: zbus::Connection, bound: Duration) -> Result<Self, ClientError> {
-        ensure_default(&bus, bound).await?;
+    pub(super) async fn open(
+        bus: zbus::Connection,
+        bound: Duration,
+        service: &str,
+    ) -> Result<Self, ClientError> {
+        ensure_default(&bus, bound, service).await?;
         let service = oo7::dbus::Service::new()
             .await
             .map_err(|err| backend_error("the Secret Service", err))?;
@@ -182,8 +192,8 @@ impl SecretService {
         })
     }
 
-    async fn collection(&self) -> Result<oo7::dbus::Collection, ClientError> {
-        ensure_default(&self.bus, self.bound).await?;
+    async fn collection(&self, service: &str) -> Result<oo7::dbus::Collection, ClientError> {
+        ensure_default(&self.bus, self.bound, service).await?;
         self.service
             .default_collection()
             .await
@@ -191,7 +201,7 @@ impl SecretService {
     }
 
     async fn items(&self, service: &str, name: &str) -> Result<Vec<oo7::dbus::Item>, ClientError> {
-        self.collection()
+        self.collection(service)
             .await?
             .search_items(&attributes(service, name))
             .await
@@ -219,7 +229,7 @@ impl SecretService {
         name: &str,
         secret: &str,
     ) -> Result<(), ClientError> {
-        self.collection()
+        self.collection(service)
             .await?
             .create_item(
                 service,

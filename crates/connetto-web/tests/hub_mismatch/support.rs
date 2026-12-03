@@ -43,7 +43,7 @@ pub fn major() -> Major {
 const DDL: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)";
 
 /// The client schema over [`DDL`].
-fn schema() -> SyncSchema {
+pub fn schema() -> SyncSchema {
     SyncSchema::new(
         SchemaBundle::new(
             SOURCE,

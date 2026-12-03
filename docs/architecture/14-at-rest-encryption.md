@@ -168,17 +168,26 @@ While locked, the client has refused the application's reads, writes, new watche
 
 The native keyring keeps a state of its own per service, since the platform store is process-wide.
 
-| Event | ungated (gate off, or the device cannot) | launch (gated, nothing approved yet) | open | locked (a re-check fired) |
-|---|---|---|---|---|
-| reserved record read or written | ungated access | ungated access, no prompt | ungated access | ungated access |
-| first gated access | ungated access | Apple. A read raises the sheet, a create raises none. Android. The unlock ceremony runs first. Approval moves to open, a dismissal returns the refusal and stays here | not reachable | not reachable |
-| gated read or write | ungated access | as above | no prompt, through the shared context or the unlocked store | refused with `ClientError::Locked` and no prompt, so a background token refresh never raises one |
-| gated create refused for no passcode or secure lock | not reachable | fall back to ungated, custody `Unverified(Offerable)` | the same | refused with `Locked` |
-| gated access refused for a missing entitlement, an Android release before 11, or no prompt or owner window | not reachable | fall back to ungated, on macOS in the login keychain, custody `Unverified(Unsupported)` | not reachable | not reachable |
-| a secret found only under the other storage | a key's gated copy is read, prompting once, and moves to the ungated storage, while a refresh token's gated copy is deleted without a prompt and the account signs in again. Dismissed refuses the read, and a copy whose key is gone reads as missing | the ungated copy moves behind the gate with no prompt, and the launch still asks | the same, no prompt | refused with `Locked` |
-| mechanism lock | nothing | move to locked (Apple resets the shared context, Android locks the store) | the same | unchanged |
-| mechanism ask | approved at once | the prompt, read against a gated secret this process touched, approval moves to open | approved at once, no prompt | the prompt again, approval moves to open, a dismissal stays locked |
-| delete, for logout or forgetting the device | both copies go, no prompt | the same | the same | the same |
+| Event | ungated (gate off, or the device cannot) | launch (gated, nothing approved yet) | open | locked (a re-check fired) | background (inside a run's no-prompt scope) |
+|---|---|---|---|---|---|
+| reserved record read or written | ungated access | ungated access, no prompt | ungated access | ungated access | ungated access |
+| first gated access | ungated access | Apple. A read raises the sheet, a create raises none. Android. The unlock ceremony runs first. Approval moves to open, a dismissal returns the refusal and stays here | not reachable | not reachable | not reachable, the run never touches the gated storage |
+| gated read | ungated access | as above | no prompt, through the shared context or the unlocked store | refused with `ClientError::Locked` and no prompt | the ungated storage with no prompt, a miss refuses with `Locked` |
+| gated write | ungated access | as above | no prompt, through the shared context or the unlocked store | refused with `ClientError::Locked` and no prompt | to the ungated storage only for a secret read from there, otherwise refused with `Locked` |
+| gated create refused for no passcode or secure lock | not reachable | fall back to ungated, custody `Unverified(Offerable)` | the same | refused with `Locked` | not reachable |
+| gated access refused for a missing entitlement, an Android release before 11, or no prompt or owner window | not reachable | fall back to ungated, on macOS in the login keychain, custody `Unverified(Unsupported)` | not reachable | not reachable | not reachable |
+| a secret found only under the other storage | a key's gated copy is read, prompting once, and moves to the ungated storage, while a refresh token's gated copy is deleted without a prompt and the account signs in again. Dismissed refuses the read, and a copy whose key is gone reads as missing | the ungated copy moves behind the gate with no prompt, and the launch still asks | the same, no prompt | refused with `Locked` | the gated copy stays where it is and the read refuses with `Locked` |
+| mechanism lock | nothing | move to locked (Apple resets the shared context, Android locks the store) | the same | unchanged | unchanged |
+| mechanism ask | approved at once | the prompt, read against a gated secret this process touched, approval moves to open | approved at once, no prompt | the prompt again, approval moves to open, a dismissal stays locked | dismissed with no prompt |
+| delete, for logout or forgetting the device | both copies go, no prompt | the same | the same | the same | both copies go, no prompt |
+| Linux Secret Service with the default collection locked | the desktop dialog unlocks under a bound, dismissal or timeout refuses | not reachable on Linux | not reachable on Linux | not reachable on Linux | never unlocked, the read refuses with `Locked` |
+| Linux Secret portal in a Flatpak or Snap | the portal opens the sandbox keyring | not reachable on Linux | not reachable on Linux | not reachable on Linux | refused with `Locked` before the portal is asked |
+| a launch adopts the run | not reachable | not reachable | not reachable | not reachable | the scope ends with the run's future, so later calls are launch calls. The launch applies its gate setting and replays its replica-key, refresh-token and share-key reads |
+| the run ends or its future is dropped | not reachable | not reachable | not reachable | not reachable | nothing to restore, the next call outside the scope is a launch call |
+| Apple | ordinary launch access | ordinary launch access | ordinary launch access | ordinary launch access | not reachable, no Apple process runs a headless catch-up |
+| a launch's own call while a run is live | ordinary launch access | ordinary launch access | ordinary launch access | ordinary launch access | outside the scope, follows the launch's own gate |
+
+The no-prompt scope uses only ungated secrets and reports custody `Unverified(Offerable)` on gated platforms. A miss refuses because distinguishing a gated copy from no copy can require a prompt, so the run never mints a replica key or wipes a keyless shared store. The scope leaves the launch gate unchanged, and the run starts no peer or device-identity tasks.
 
 ## Provisioning
 

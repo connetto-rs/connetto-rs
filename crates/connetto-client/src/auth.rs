@@ -122,6 +122,11 @@ fn indexed_without(known: &[String], account: &str) -> Option<Vec<String>> {
 impl RefreshTokenStore for KeyringStore {
     type Error = ClientError;
 
+    /// Identify the keyring service shared by independently constructed stores.
+    fn storage_identity(&self) -> Option<&str> {
+        Some(self.keyring.service())
+    }
+
     /// A token a gated launch left while the gate is now off is deleted
     /// without a prompt, so the account signs in again.
     fn load<'a>(&'a self, account: &'a str) -> RefreshFuture<'a, Option<String>, ClientError> {
@@ -391,6 +396,71 @@ pub struct NativeAuthenticator {
     http: reqwest::Client,
 }
 
+/// One backing store's account refresh lock, retained only while callers hold it.
+struct RefreshFlight {
+    identity: Option<String>,
+    store: std::sync::Weak<dyn RefreshTokenStore<Error = ClientError> + Send + Sync>,
+    account: String,
+    lock: std::sync::Weak<tokio::sync::Mutex<()>>,
+}
+
+/// Share an account's exchange lock across wrappers naming the same backing store.
+fn refresh_lock(
+    store: &Arc<dyn RefreshTokenStore<Error = ClientError> + Send + Sync>,
+    account: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    static FLIGHTS: std::sync::Mutex<Vec<RefreshFlight>> = std::sync::Mutex::new(Vec::new());
+    let mut flights = FLIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    flights.retain(|flight| flight.lock.strong_count() != 0);
+    let identity = store.storage_identity();
+    let weak_store = Arc::downgrade(store);
+    for flight in flights.iter() {
+        let same_store = match (flight.identity.as_deref(), identity) {
+            (Some(held), Some(requested)) => held == requested,
+            (None, None) => flight.store.ptr_eq(&weak_store),
+            _ => false,
+        };
+        if same_store
+            && flight.account == account
+            && let Some(lock) = flight.lock.upgrade()
+        {
+            return lock;
+        }
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    flights.push(RefreshFlight {
+        identity: identity.map(str::to_owned),
+        store: weak_store,
+        account: account.to_owned(),
+        lock: Arc::downgrade(&lock),
+    });
+    lock
+}
+
+/// Acquire one account's refresh unit within the monotonic wait bound.
+async fn refresh_guard(
+    store: &Arc<dyn RefreshTokenStore<Error = ClientError> + Send + Sync>,
+    account: &str,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ClientError> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        refresh_lock(store, account).lock_owned(),
+    )
+    .await
+    .map_err(|error| ClientError::Transport(format!("waiting for token rotation {error}")))
+}
+
+/// Wait until an account's in-flight refresh unit has persisted its rotation.
+pub(crate) async fn await_refresh_idle(
+    store: &Arc<dyn RefreshTokenStore<Error = ClientError> + Send + Sync>,
+    account: &str,
+) -> Result<(), ClientError> {
+    drop(refresh_guard(store, account).await?);
+    Ok(())
+}
+
 impl NativeAuthenticator {
     /// Build over connetto-server's auth base URL (for example
     /// `http://127.0.0.1:8081`), the provider name to log in with, a refresh
@@ -494,30 +564,50 @@ impl NativeAuthenticator {
         Ok(response.into())
     }
 
-    /// The refresh exchange itself: present the stored token, take the rotated
-    /// one, and persist it.
-    ///
-    /// Separate from [`refresh_access`](Self::refresh_access) because
-    /// [`token_source`](Self::token_source) wants only a fresh access token and
-    /// has no id type to decode into, so it must not be forced to name one it
-    /// could then write to the identity record.
+    /// Persist each rotation before another refresh can load it, even when its caller is dropped.
     async fn refresh_tokens<Id: DeserializeOwned>(&self) -> Result<TokenResponse<Id>, ClientError> {
         let account = self
             .account()
             .ok_or_else(|| ClientError::Auth("no account to refresh".to_owned()))?;
-        let refresh = self
-            .store
-            .load(&account)
-            .await?
-            .ok_or_else(|| ClientError::Auth("no stored refresh token".to_owned()))?;
-        let response: TokenResponse<Id> = self
-            .post_json(
-                &format!("{}/auth/refresh", self.server_base),
+        let store = Arc::clone(&self.store);
+        let guard = refresh_guard(&store, &account).await?;
+        let http = self.http.clone();
+        let url = format!("{}/auth/refresh", self.server_base);
+        let headless = crate::headless::active();
+        let exchange = async move {
+            let _guard = guard;
+            let refresh = store
+                .load(&account)
+                .await?
+                .ok_or_else(|| ClientError::Auth("no stored refresh token".to_owned()))?;
+            let response = Self::post(
+                &http,
+                &url,
                 &serde_json::json!({ "refresh_token": refresh }),
             )
             .await?;
-        self.store.store(&account, &response.refresh_token).await?;
-        Ok(response)
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| ClientError::Protocol(format!("decoding {url}: {error}")))?;
+            let response: TokenResponse<serde::de::IgnoredAny> = serde_json::from_slice(&body)
+                .map_err(|error| ClientError::Protocol(format!("decoding {url}: {error}")))?;
+            store.store(&account, &response.refresh_token).await?;
+            Ok::<_, ClientError>((body, url))
+        };
+        // Native authentication requires Tokio's TCP runtime.
+        let (body, url) = tokio::spawn(async move {
+            if headless {
+                crate::headless::scope(exchange).await
+            } else {
+                exchange.await
+            }
+        })
+        .await
+        .map_err(|error| ClientError::Auth(format!("refresh task failed {error}")))??;
+        // Decode the caller's identity outside the task so it need not implement `Send`.
+        serde_json::from_slice(&body)
+            .map_err(|error| ClientError::Protocol(format!("decoding {url}: {error}")))
     }
 
     /// Run the interactive login: open connetto-server's login endpoint, catch
@@ -771,52 +861,49 @@ impl NativeAuthenticator {
                 };
             }
         };
-        let revoke = self
-            .post(
-                &format!("{}/auth/logout", self.server_base),
-                &serde_json::json!({ "refresh_token": refresh }),
-            )
-            .await
-            .map(drop);
+        let revoke = Self::post(
+            &self.http,
+            &format!("{}/auth/logout", self.server_base),
+            &serde_json::json!({ "refresh_token": refresh }),
+        )
+        .await
+        .map(drop);
         SignedOut {
             credential: self.store.clear(&account).await,
             revoke,
         }
     }
 
+    /// Decode a successful token endpoint response.
     async fn post_json<R: DeserializeOwned>(
         &self,
         url: &str,
         body: &serde_json::Value,
     ) -> Result<R, ClientError> {
-        let response = self.post(url, body).await?;
+        let response = Self::post(&self.http, url, body).await?;
         // A decode failure on a success response is a protocol mismatch.
         response
             .json()
             .await
-            .map_err(|err| ClientError::Protocol(format!("decoding {url}: {err}")))
+            .map_err(|error| ClientError::Protocol(format!("decoding {url}: {error}")))
     }
 
-    /// POST `body` and classify the status, leaving the response body to the
-    /// caller (the logout endpoint answers `204` with none at all).
+    /// Post `body` and classify the status before the caller reads the response.
     async fn post(
-        &self,
+        http: &reqwest::Client,
         url: &str,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, ClientError> {
-        // A send failure is a transport condition, retryable on reconnect, not a
-        // rejected credential, so it must not route to a terminal re-login.
-        let response = self
-            .http
+        // Transport failures leave the credential eligible for a reconnect.
+        let response = http
             .post(url)
             .json(body)
             .send()
             .await
-            .map_err(|err| ClientError::Transport(format!("request to {url}: {err}")))?;
+            .map_err(|error| ClientError::Transport(format!("request to {url}: {error}")))?;
         let status = response.status();
         if !status.is_success() {
-            // A 5xx is a transient server fault (retry). A 4xx is a genuine
-            // credential failure (the refresh token is gone), which is terminal.
+            // Server faults permit a retry while credential failures require a login.
             return Err(if status.is_server_error() {
                 ClientError::Transport(format!("{url} returned {status}"))
             } else {
@@ -932,6 +1019,34 @@ mod tests {
     use connetto_core::traits::RefreshTokenStore as _;
     use connetto_core::traits::ReplicaKeyStore as _;
 
+    /// An idle account needs no wait before its runtime can stop.
+    #[tokio::test]
+    async fn an_idle_refresh_drain_is_ready_immediately() {
+        let store: std::sync::Arc<
+            dyn connetto_core::traits::RefreshTokenStore<Error = crate::ClientError> + Send + Sync,
+        > = std::sync::Arc::new(crate::MemoryRefreshStore::default());
+        let mut idle = Box::pin(super::await_refresh_idle(&store, "account"));
+        assert!(matches!(
+            futures_util::poll!(&mut idle),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
+
+    /// A runtime drain waits until its account's refresh unit releases ownership.
+    #[tokio::test]
+    async fn a_refresh_drain_waits_for_the_in_flight_unit() {
+        let store: std::sync::Arc<
+            dyn connetto_core::traits::RefreshTokenStore<Error = crate::ClientError> + Send + Sync,
+        > = std::sync::Arc::new(crate::MemoryRefreshStore::default());
+        let guard = super::refresh_guard(&store, "account").await.unwrap();
+        let mut idle = Box::pin(super::await_refresh_idle(&store, "account"));
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(1), idle)
+            .await
+            .expect("refresh drain exceeded its bound")
+            .expect("the refresh unit completed");
+    }
     fn names(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| (*v).to_owned()).collect()
     }

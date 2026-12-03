@@ -270,7 +270,7 @@ async fn detection_prefers_the_sandbox_then_a_credential_then_the_secret_service
         "a credentials directory without connetto's credential is not a credential"
     );
 
-    let opened = detect(&with_credential, Some(bus))
+    let opened = detect(&with_credential, Some(bus), "")
         .await
         .expect("the credential opens");
     assert!(matches!(
@@ -286,7 +286,7 @@ async fn detection_prefers_the_sandbox_then_a_credential_then_the_secret_service
     );
     assert!(state.path().join(SEALED_DIR).is_dir());
 
-    let err = detect(&environment(false, None, None), None)
+    let err = detect(&environment(false, None, None), None, "")
         .await
         .err()
         .expect("nothing is reachable");
@@ -299,7 +299,7 @@ async fn detection_prefers_the_sandbox_then_a_credential_then_the_secret_service
 #[tokio::test]
 async fn detection_with_only_the_secret_service_goes_through_its_unlock() {
     let (fake, bus) = FakeSecretService::start(Answer::Dismiss).await;
-    let err = detect(&environment(false, None, None), Some(bus))
+    let err = detect(&environment(false, None, None), Some(bus), "")
         .await
         .err()
         .expect("the fake's dialog is dismissed");
@@ -314,10 +314,14 @@ async fn detection_with_only_the_secret_service_goes_through_its_unlock() {
 async fn a_credential_with_no_state_directory_refuses() {
     let credentials = tempfile::tempdir().expect("credentials");
     std::fs::write(credentials.path().join(super::CREDENTIAL), CURRENT).expect("credential");
-    let err = detect(&environment(false, Some(credentials.path()), None), None)
-        .await
-        .err()
-        .expect("a unit with no StateDirectory= refuses");
+    let err = detect(
+        &environment(false, Some(credentials.path()), None),
+        None,
+        "",
+    )
+    .await
+    .err()
+    .expect("a unit with no StateDirectory= refuses");
     assert!(err.to_string().contains("StateDirectory"), "got {err}");
 }
 
@@ -538,10 +542,54 @@ impl Prompt {
     ) -> zbus::Result<()>;
 }
 
+/// Scoped calls cannot create or unlock collections and leave launch calls interactive.
+#[tokio::test]
+async fn background_refuses_a_locked_or_missing_collection_without_prompting() {
+    for has_default in [true, false] {
+        let service = format!("background-collection-{has_default}");
+        let (fake, bus) = FakeSecretService::start_with(Answer::Complete, has_default).await;
+        assert!(matches!(
+            crate::headless::scope(super::secret_service::ensure_default(
+                &bus,
+                Duration::from_secs(5),
+                &service
+            ))
+            .await,
+            Err(ClientError::Locked)
+        ));
+        assert_eq!(fake.calls(), ["ReadAlias"]);
+        super::secret_service::ensure_default(&bus, Duration::from_secs(5), &service)
+            .await
+            .expect("a launch can unlock or create");
+        assert!(fake.calls().contains(&"Prompt".to_owned()));
+    }
+}
+
+/// An unlocked collection stays usable without suppressing a later launch's prompt.
+#[tokio::test]
+async fn background_reads_an_unlocked_collection_without_affecting_other_services() {
+    let service = "background-unlocked-collection";
+    let (fake, bus) = FakeSecretService::start(Answer::Complete).await;
+    fake.state.lock().expect("fake state").locked = false;
+    crate::headless::scope(super::secret_service::ensure_default(
+        &bus,
+        Duration::from_secs(5),
+        service,
+    ))
+    .await
+    .expect("unlocked background collection");
+    assert_eq!(fake.calls(), ["ReadAlias"]);
+    fake.state.lock().expect("fake state").locked = true;
+    super::secret_service::ensure_default(&bus, Duration::from_secs(5), "foreground-other-service")
+        .await
+        .expect("another service can unlock");
+    assert_eq!(fake.calls(), ["ReadAlias", "ReadAlias", "Unlock", "Prompt"]);
+}
+
 #[tokio::test]
 async fn an_unanswered_unlock_is_dismissed_at_the_bound_and_refused() {
     let (fake, bus) = FakeSecretService::start(Answer::Never).await;
-    let err = ensure_default(&bus, Duration::from_millis(200))
+    let err = ensure_default(&bus, Duration::from_millis(200), "")
         .await
         .expect_err("an unanswered dialog refuses");
     assert!(
@@ -554,7 +602,7 @@ async fn an_unanswered_unlock_is_dismissed_at_the_bound_and_refused() {
 #[tokio::test]
 async fn a_dismissed_unlock_is_refused() {
     let (fake, bus) = FakeSecretService::start(Answer::Dismiss).await;
-    let err = ensure_default(&bus, Duration::from_secs(5))
+    let err = ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect_err("a dismissed dialog refuses");
     assert!(
@@ -570,10 +618,10 @@ async fn a_dismissed_unlock_is_refused() {
 #[tokio::test]
 async fn an_answered_unlock_opens_and_a_second_call_needs_no_prompt() {
     let (fake, bus) = FakeSecretService::start(Answer::Complete).await;
-    ensure_default(&bus, Duration::from_secs(5))
+    ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect("unlocked");
-    ensure_default(&bus, Duration::from_secs(5))
+    ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect("already unlocked");
     assert_eq!(fake.calls(), ["ReadAlias", "Unlock", "Prompt", "ReadAlias"]);
@@ -582,7 +630,7 @@ async fn an_answered_unlock_opens_and_a_second_call_needs_no_prompt() {
 #[tokio::test]
 async fn a_missing_default_collection_is_created_through_the_prompt() {
     let (fake, bus) = FakeSecretService::start_with(Answer::Complete, false).await;
-    ensure_default(&bus, Duration::from_secs(5))
+    ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect("created");
     assert_eq!(fake.calls(), ["ReadAlias", "CreateCollection", "Prompt"]);
@@ -592,7 +640,7 @@ async fn a_missing_default_collection_is_created_through_the_prompt() {
 async fn a_prompt_that_never_completes_does_not_stall_a_one_worker_runtime() {
     let (_fake, bus) = FakeSecretService::start(Answer::Never).await;
     let waiting =
-        tokio::spawn(async move { ensure_default(&bus, Duration::from_millis(500)).await });
+        tokio::spawn(async move { ensure_default(&bus, Duration::from_millis(500), "").await });
     let other = tokio::spawn(async { tokio::time::sleep(Duration::from_millis(20)).await });
     tokio::time::timeout(Duration::from_millis(300), other)
         .await
@@ -664,6 +712,7 @@ async fn a_named_credential_that_the_unit_does_not_hand_over_refuses_naming_it()
     let err = super::open_named(
         &super::LinuxStore::SystemdCredential,
         &environment(false, None, None),
+        "",
     )
     .await
     .err()
@@ -689,7 +738,7 @@ async fn a_named_key_file_with_a_previous_key_reseals_and_reports_it_no_longer_n
         super::KeyFile::new(&key, dir.path().join("state")).with_previous(&previous),
     ));
     assert_eq!(
-        store.backend().await.expect("opens"),
+        store.backend("").await.expect("opens"),
         Backend::KeyFile {
             previous_key_needed: false
         }
@@ -712,10 +761,10 @@ async fn a_named_key_file_with_a_previous_key_reseals_and_reports_it_no_longer_n
 #[tokio::test]
 async fn a_service_that_unlocks_without_a_prompt_needs_no_dialog() {
     let (fake, bus) = FakeSecretService::start(Answer::Immediate).await;
-    ensure_default(&bus, Duration::from_secs(5))
+    ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect("unlocked at once");
-    ensure_default(&bus, Duration::from_secs(5))
+    ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect("already unlocked");
     assert_eq!(fake.calls(), ["ReadAlias", "Unlock", "ReadAlias"]);
@@ -724,10 +773,10 @@ async fn a_service_that_unlocks_without_a_prompt_needs_no_dialog() {
 #[tokio::test]
 async fn a_service_that_creates_the_default_without_a_prompt_needs_no_dialog() {
     let (fake, bus) = FakeSecretService::start_with(Answer::Immediate, false).await;
-    ensure_default(&bus, Duration::from_secs(5))
+    ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect("created at once");
-    ensure_default(&bus, Duration::from_secs(5))
+    ensure_default(&bus, Duration::from_secs(5), "")
         .await
         .expect("found the second time");
     assert_eq!(fake.calls(), ["ReadAlias", "CreateCollection", "ReadAlias"]);
@@ -809,7 +858,13 @@ impl PrivateBus {
             .expect("bus address")
             .name("org.freedesktop.portal.Desktop")
             .expect("portal name")
-            .serve_at("/org/freedesktop/portal/desktop", FakePortal { secret })
+            .serve_at(
+                "/org/freedesktop/portal/desktop",
+                FakePortal {
+                    secret,
+                    requests: std::sync::atomic::AtomicUsize::new(0),
+                },
+            )
             .expect("serve the portal")
             .build()
             .await
@@ -826,18 +881,22 @@ impl Drop for PrivateBus {
 
 struct FakePortal {
     secret: Option<Vec<u8>>,
+    requests: std::sync::atomic::AtomicUsize,
 }
 
 #[zbus::interface(name = "org.freedesktop.portal.Secret")]
 impl FakePortal {
+    /// Count portal requests and deliver the configured secret.
     async fn retrieve_secret(
         &self,
-        fd: zbus::zvariant::OwnedFd,
+        descriptor: zbus::zvariant::OwnedFd,
         options: HashMap<String, OwnedValue>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> OwnedObjectPath {
         use std::io::Write as _;
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let token = options
             .get("handle_token")
             .and_then(|value| <&str>::try_from(value).ok())
@@ -850,7 +909,7 @@ impl FakePortal {
         ))
         .expect("request path");
         if let Some(secret) = &self.secret {
-            std::fs::File::from(std::os::fd::OwnedFd::from(fd))
+            std::fs::File::from(std::os::fd::OwnedFd::from(descriptor))
                 .write_all(secret)
                 .expect("hand the secret over");
             connection
@@ -878,6 +937,172 @@ impl FakePortal {
 }
 
 const PORTAL_SECRET: [u8; 64] = [11; 64];
+
+/// A scoped open never asks the portal and a later launch can still ask it.
+#[tokio::test]
+async fn background_never_asks_the_secret_portal() {
+    let bus = PrivateBus::start();
+    let portal = bus.serve_portal(Some(PORTAL_SECRET.to_vec())).await;
+    let client = bus.connect().await;
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("default.keyring");
+    let result = crate::headless::scope(super::sandbox::Sandbox::open_with(
+        &client,
+        Duration::from_secs(5),
+        Some(path.clone()),
+    ))
+    .await;
+    assert!(matches!(result, Err(ClientError::Locked)));
+    let interface = portal
+        .object_server()
+        .interface::<_, FakePortal>("/org/freedesktop/portal/desktop")
+        .await
+        .expect("portal");
+    assert_eq!(
+        interface
+            .get()
+            .await
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let sandbox = super::sandbox::Sandbox::open_with(&client, Duration::from_secs(5), Some(path))
+        .await
+        .expect("launch opens");
+    assert_eq!(
+        interface
+            .get()
+            .await
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let store = super::Store::named(super::LinuxStore::SandboxKeyring);
+    store
+        .opened
+        .set(super::Opened::Sandbox(sandbox))
+        .unwrap_or_else(|_| panic!("fresh store"));
+    crate::headless::scope(async {
+        assert!(matches!(
+            store.read("tokens", crate::IDENTITY_RECORD).await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store
+                .write("tokens", crate::IDENTITY_RECORD, "account")
+                .await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store.clear("tokens", crate::IDENTITY_RECORD).await,
+            Err(ClientError::Locked)
+        ));
+    })
+    .await;
+}
+
+/// Scoped misses neither create a replica key nor remove existing secrets.
+#[tokio::test]
+async fn background_missing_key_never_mints_or_wipes() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = super::Store::named(key_file_store(directory.path(), &[41; 32]));
+    let service = "headless-key";
+    store
+        .write(service, "existing", "retained")
+        .await
+        .expect("seed");
+    crate::headless::scope(async {
+        assert!(matches!(
+            store.read(service, "missing").await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store.write(service, "missing", "new").await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store.write(service, "existing", "unread").await,
+            Err(ClientError::Locked)
+        ));
+        assert_eq!(
+            store
+                .read(service, "existing")
+                .await
+                .expect("read")
+                .as_deref(),
+            Some("retained")
+        );
+        store
+            .write(service, "existing", "rotated")
+            .await
+            .expect("rotate");
+    })
+    .await;
+    assert_eq!(
+        store.read(service, "missing").await.expect("launch miss"),
+        None
+    );
+    assert_eq!(
+        store
+            .read(service, "existing")
+            .await
+            .expect("retained")
+            .as_deref(),
+        Some("rotated")
+    );
+}
+
+/// Scoped reserved records remain writable and deletion removes read authorization.
+#[tokio::test]
+async fn background_reserved_records_and_delete_remain_available() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = super::Store::named(key_file_store(directory.path(), &[42; 32]));
+    let service = "headless-records";
+    store.write(service, "secret", "value").await.expect("seed");
+    crate::headless::scope(async {
+        store
+            .write(service, crate::IDENTITY_RECORD, "account")
+            .await
+            .expect("reserved write");
+        assert_eq!(
+            store
+                .read(service, crate::IDENTITY_RECORD)
+                .await
+                .expect("reserved read")
+                .as_deref(),
+            Some("account")
+        );
+        assert_eq!(
+            store
+                .read(service, "secret")
+                .await
+                .expect("secret")
+                .as_deref(),
+            Some("value")
+        );
+        store.clear(service, "secret").await.expect("delete");
+        assert!(matches!(
+            store.write(service, "secret", "replacement").await,
+            Err(ClientError::Locked)
+        ));
+        store
+            .clear(service, crate::IDENTITY_RECORD)
+            .await
+            .expect("reserved delete");
+        assert_eq!(
+            store
+                .read(service, crate::IDENTITY_RECORD)
+                .await
+                .expect("reserved miss"),
+            None
+        );
+    })
+    .await;
+    assert_eq!(
+        store.read(service, "secret").await.expect("launch miss"),
+        None
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sandbox_keyring_opens_with_the_portals_secret_and_reopens() {
@@ -974,7 +1199,7 @@ async fn session_bus_phase() {
         "named-sandbox" => {
             let store = super::Store::named(super::LinuxStore::SandboxKeyring);
             assert_eq!(
-                store.backend().await.expect("opens"),
+                store.backend("").await.expect("opens"),
                 Backend::SandboxKeyring
             );
             store
@@ -999,14 +1224,14 @@ async fn session_bus_phase() {
             );
         }
         "detected-sandbox" => {
-            let opened = detect(&environment(true, None, None), None)
+            let opened = detect(&environment(true, None, None), None, "")
                 .await
                 .expect("a sandbox opens through the portal");
             assert!(matches!(opened, Opened::Sandbox(_)));
         }
         "no-secret-service" => {
             let store = super::Store::named(super::LinuxStore::SecretService);
-            let err = store.backend().await.expect_err("no session bus refuses");
+            let err = store.backend("").await.expect_err("no session bus refuses");
             assert!(
                 matches!(err, ClientError::SecretStore(SecretStoreError::NoStore { probed }) if probed == "the Secret Service"),
                 "got {err}"
@@ -1115,14 +1340,20 @@ async fn a_secret_service_that_answers_with_errors_refuses() {
         .server(guid)
         .expect("server")
         .p2p()
-        .serve_at("/unrelated", FakePortal { secret: None })
+        .serve_at(
+            "/unrelated",
+            FakePortal {
+                secret: None,
+                requests: std::sync::atomic::AtomicUsize::new(0),
+            },
+        )
         .expect("serve")
         .build();
     let client = zbus::connection::Builder::unix_stream(client).p2p().build();
     let (_server, client) = tokio::join!(server, client);
     let err = tokio::time::timeout(
         Duration::from_secs(5),
-        ensure_default(&client.expect("client"), Duration::from_secs(5)),
+        ensure_default(&client.expect("client"), Duration::from_secs(5), ""),
     )
     .await
     .expect("the error comes back rather than a hang")
@@ -1138,7 +1369,7 @@ async fn a_service_that_hangs_up_mid_prompt_is_refused_as_dismissed() {
     let (fake, bus) = FakeSecretService::start(Answer::Hangup).await;
     let err = tokio::time::timeout(
         Duration::from_secs(5),
-        ensure_default(&bus, Duration::from_secs(5)),
+        ensure_default(&bus, Duration::from_secs(5), ""),
     )
     .await
     .expect("a hang-up ends the wait rather than the bound")
@@ -1286,6 +1517,7 @@ async fn a_named_credential_opens_the_sealed_store_and_bad_state_directories_ref
     let opened = super::open_named(
         &super::LinuxStore::SystemdCredential,
         &environment(false, Some(&credentials), Some(&state)),
+        "",
     )
     .await
     .expect("the named credential opens");
@@ -1303,6 +1535,7 @@ async fn a_named_credential_opens_the_sealed_store_and_bad_state_directories_ref
     let err = super::open_named(
         &super::LinuxStore::SystemdCredential,
         &environment(false, Some(&credentials), Some(&under_file)),
+        "",
     )
     .await
     .err()
@@ -1313,6 +1546,7 @@ async fn a_named_credential_opens_the_sealed_store_and_bad_state_directories_ref
     let err = super::open_named(
         &super::LinuxStore::KeyFile(super::KeyFile::new(&key, &under_file)),
         &environment(false, None, None),
+        "",
     )
     .await
     .err()
@@ -1321,6 +1555,7 @@ async fn a_named_credential_opens_the_sealed_store_and_bad_state_directories_ref
     let err = super::open_named(
         &super::LinuxStore::KeyFile(super::KeyFile::new(dir.path().join("missing.key"), &state)),
         &environment(false, None, None),
+        "",
     )
     .await
     .err()

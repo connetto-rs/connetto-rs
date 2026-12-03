@@ -993,6 +993,10 @@ struct Shared<T: Transport> {
     /// The watch grace every watcher defaults to, cached from the config at
     /// build so the default site and the pump share one value.
     grace: Duration,
+    /// A wake's ask that an offline pump end its backoff and dial now.
+    redial: Redial,
+    /// Whether the link attached to a server at least once in this client's life.
+    attached: AtomicBool,
 }
 
 impl<T: Transport> Shared<T> {
@@ -1014,6 +1018,43 @@ impl<T: Transport> Shared<T> {
                 lock.await
             }
         }
+    }
+
+    /// Answer a wake under the state lock. A standing link is probed now,
+    /// and an offline one asks the reconnect loop to dial now. A pump that
+    /// stopped holds no backoff to end, so the ask goes unheard.
+    async fn catch_up(&self, state: &mut State<T>) {
+        if state.conn.is_connected() {
+            if let Err(err) = state.conn.probe_now().await {
+                tracing::debug!(error = %err, "a wake's probe found the link gone");
+            }
+            // The pump re-arms its keepalive sleep for the probe's deadline.
+            self.wake.notify_one();
+        } else {
+            self.redial.requested.store(true, Ordering::Release);
+            self.redial.notify.notify_waiters();
+        }
+    }
+}
+
+/// A wake target holding no live handle, so the pump still ends with the last client.
+#[cfg(feature = "native-transport")]
+pub(crate) trait CatchUpTarget: Send + Sync {
+    /// Answer a wake as [`ConnettoClient::catch_up`] does.
+    fn catch_up(&self) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+#[cfg(feature = "native-transport")]
+impl<T> CatchUpTarget for Shared<T>
+where
+    T: Transport + Send + 'static,
+    T::Error: core::fmt::Display,
+{
+    fn catch_up(&self) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let mut state = self.lock_interrupting().await;
+            Shared::catch_up(self, &mut state).await;
+        })
     }
 }
 
@@ -1535,6 +1576,7 @@ where
         let wake = Arc::new(Notify::new());
         let (events, _) = broadcast::channel(256);
         let ever_synced = Arc::new(AtomicBool::new(conn.has_ever_synced()));
+        let attached = conn.is_connected();
         // Seeded from what a previous run left declared, so watching the same
         // query again re-claims its record instead of minting a second one for
         // the same text, and so a fresh id can never collide with a stored one.
@@ -1588,6 +1630,8 @@ where
                 wake: Notify::new(),
             },
             grace,
+            redial: Redial::default(),
+            attached: AtomicBool::new(attached),
         });
         let token = Arc::new(ClientToken { wake });
         let driver = pump(Arc::clone(&shared), Arc::downgrade(&token), reconnect);
@@ -2792,11 +2836,45 @@ where
     /// gated, open client clears the pending moment and re-checks when the
     /// time away exceeds the grace, or on every return with a zero grace.
     pub async fn back(&self, at: Moment) {
-        let _state = self.shared.lock_interrupting().await;
+        let mut state = self.shared.lock_interrupting().await;
         // Let the pump pick up a started prompt promptly.
         if self.shared.gate.back(at) {
             self.shared.wake.notify_one();
         }
+        self.shared.catch_up(&mut state).await;
+    }
+
+    /// The server holds changes this client has not fetched, as a push or a
+    /// dropped-messages notice says.
+    ///
+    /// A connected client probes its link now, so a link that died silently
+    /// drops within the answer bound and redials. An offline client ends the
+    /// running backoff and dials now, under the same reconnect episode, and
+    /// no sooner than a rate-limited refusal's stated window. A pump that
+    /// stopped does nothing, since a wake cannot cure what stopped it. Either
+    /// way the client fetches through its ordinary resume from its cursor.
+    pub async fn catch_up(&self) {
+        let mut state = self.shared.lock_interrupting().await;
+        self.shared.catch_up(&mut state).await;
+    }
+
+    /// Whether the link attached to a server at least once since this
+    /// client was built.
+    #[cfg_attr(
+        not(feature = "native-transport"),
+        expect(dead_code, reason = "only the native background run reads it")
+    )]
+    pub(crate) fn has_attached(&self) -> bool {
+        self.shared.attached.load(Ordering::Acquire)
+    }
+
+    /// What answers a wake for this client without keeping its pump alive.
+    #[cfg(feature = "native-transport")]
+    pub(crate) fn catch_up_target(&self) -> Arc<dyn CatchUpTarget>
+    where
+        T: Send,
+    {
+        Arc::clone(&self.shared) as Arc<dyn CatchUpTarget>
     }
 
     /// The application asks the gate to unlock, a retry after a dismissed
@@ -4399,6 +4477,52 @@ fn retry_after(err: &ClientError) -> Option<Duration> {
     }
 }
 
+/// A wake asking an offline pump to end its backoff and dial now.
+#[derive(Default)]
+struct Redial {
+    /// Raised by a wake while offline, lowered when a dial starts, so a wake
+    /// that arrives before the backoff starts still ends it.
+    requested: AtomicBool,
+    notify: Notify,
+}
+
+/// Sleep `wait`, ending early once a wake asks for a redial, but never
+/// before `floor`, the window a rate-limited refusal stated. A floor that
+/// covers the whole wait leaves a wake nothing to end, so that wait is one
+/// plain sleep. Every sleep runs from the call.
+fn redialable<'a, S: Sleeper>(
+    sleeper: &mut S,
+    redial: &'a Redial,
+    wait: Duration,
+    floor: Option<Duration>,
+) -> impl Future<Output = ()> + MaybeSend + use<'a, S> {
+    let wakeable = floor.is_none_or(|floor| floor < wait);
+    let floor_sleep = floor.filter(|_| wakeable).map(|floor| sleeper.sleep(floor));
+    let full = sleeper.sleep(wait);
+    async move {
+        tokio::pin!(full);
+        if !wakeable {
+            return full.await;
+        }
+        if let Some(floor_sleep) = floor_sleep {
+            tokio::select! {
+                () = &mut full => return,
+                () = floor_sleep => {}
+            }
+        }
+        let notified = redial.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if redial.requested.load(Ordering::Acquire) {
+            return;
+        }
+        tokio::select! {
+            () = full => {}
+            () = notified => {}
+        }
+    }
+}
+
 /// Run the reconnect sequence to completion: backoff, fresh transport,
 /// session resume, re-declared subscriptions.
 ///
@@ -4436,16 +4560,19 @@ where
         let Some(wait) = episode.next_wait() else {
             return Recovery::Exhausted;
         };
-        let wait = min_wait.take().map_or(wait, |floor| wait.max(floor));
+        let floor = min_wait.take();
+        let wait = floor.map_or(wait, |floor| wait.max(floor));
         let _ = shared.events.send(ClientEvent::Reconnecting {
             attempt: episode.attempt(),
         });
-        let sleep = driver.sleeper.sleep(wait);
+        let sleep = redialable(&mut driver.sleeper, &shared.redial, wait, floor);
         match serve_offline(shared, sleep, &mut driver.sleeper, alive, key_timer).await {
             Ok(Offline::Due(())) => {}
             Ok(Offline::Closing) => return Recovery::Closing,
             Err(err) => return Recovery::Failed(err),
         }
+        // A wake from here on is answered by this dial.
+        shared.redial.requested.store(false, Ordering::Release);
 
         let dial = driver.factory.connect();
         let transport =
@@ -4469,6 +4596,10 @@ where
                 continue;
             }
         }
+        // A wake that arrived during this dial was answered by it, and must
+        // not cut the backoff of a later outage short.
+        shared.redial.requested.store(false, Ordering::Release);
+        shared.attached.store(true, Ordering::Release);
         // Re-declaring every live subscription under its original id is
         // `attach`'s own job now, from the persisted set, which is the same
         // work a first connection does.
