@@ -125,20 +125,23 @@ impl TransportFactory for Scripted {
     }
 }
 
-/// A pump over a scripted dialer, backoff and all, with the probe counter to
-/// watch.
-async fn running(
-    quiet: Arc<AtomicBool>,
-) -> (ConnettoClient<LoopbackTransport>, Arc<watch::Sender<u32>>) {
+/// A client over a scripted dialer whose pump runs, its event receiver taken
+/// before the pump started so no event goes missing, and the probe count the
+/// server publishes.
+struct Running {
+    _client: ConnettoClient<LoopbackTransport>,
+    events: tokio::sync::broadcast::Receiver<ClientEvent>,
+    pings: Arc<watch::Sender<u32>>,
+}
+
+/// A pump over a scripted dialer, backoff and all.
+async fn running(quiet: Arc<AtomicBool>) -> Running {
     running_offset(quiet, 0).await
 }
 
 /// [`running`] over a server whose pongs carry the probe's nonce plus
 /// `nonce_offset`.
-async fn running_offset(
-    quiet: Arc<AtomicBool>,
-    nonce_offset: u64,
-) -> (ConnettoClient<LoopbackTransport>, Arc<watch::Sender<u32>>) {
+async fn running_offset(quiet: Arc<AtomicBool>, nonce_offset: u64) -> Running {
     let pings = Arc::new(watch::Sender::new(0));
     let dialer = Scripted {
         quiet,
@@ -152,8 +155,14 @@ async fn running_offset(
         .connect_with_pump()
         .await
         .expect("the first dial hands back a transport");
+    let client = running.client().clone();
+    let events = client.events();
     tokio::spawn(pump);
-    (running.client().clone(), pings)
+    Running {
+        _client: client,
+        events,
+        pings,
+    }
 }
 
 /// Read events until `matches` accepts one or the bound runs out, panicking
@@ -185,8 +194,11 @@ async fn next_event(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_upstream_is_dropped_and_the_client_recovers() {
     let quiet = Arc::new(AtomicBool::new(true));
-    let (client, pings) = running(Arc::clone(&quiet)).await;
-    let mut events = client.events();
+    let Running {
+        _client,
+        mut events,
+        pings,
+    } = running(Arc::clone(&quiet)).await;
     let deadline = std::time::Instant::now() + BOUND;
     next_event(&mut events, deadline, "the connection never stood", |e| {
         matches!(e, ClientEvent::SyncStatus(SyncStatus::Connected))
@@ -216,12 +228,15 @@ async fn a_silent_upstream_is_dropped_and_the_client_recovers() {
     .await;
 }
 
-/// A probe answered by its own pong clears, so the link stays up across many
-/// probe bounds and the next silence draws a fresh probe.
+/// A probe answered by its own pong clears, so the link stays up and the next
+/// silence draws a fresh probe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answered_probe_keeps_the_link_and_probes_again() {
-    let (client, pings) = running(Arc::new(AtomicBool::new(false))).await;
-    let mut events = client.events();
+    let Running {
+        _client,
+        mut events,
+        pings,
+    } = running(Arc::new(AtomicBool::new(false))).await;
     next_event(
         &mut events,
         std::time::Instant::now() + BOUND,
@@ -229,22 +244,28 @@ async fn an_answered_probe_keeps_the_link_and_probes_again() {
         |e| matches!(e, ClientEvent::SyncStatus(SyncStatus::Connected)),
     )
     .await;
-    // Six probe bounds, each probe answered well inside the answer bound.
-    let watched = tokio::time::timeout(PROBE_AFTER * 6, async {
+    // A third probe shows the first two were answered and the link returned
+    // to its silence clock, and no drop came in between.
+    let mut drawn = pings.subscribe();
+    tokio::time::timeout(BOUND, async {
         loop {
-            if let ClientEvent::SyncStatus(SyncStatus::Offline) =
-                events.recv().await.expect("the pump is running")
-            {
-                return;
+            tokio::select! {
+                event = events.recv() => assert!(
+                    !matches!(
+                        event.expect("the pump is running"),
+                        ClientEvent::SyncStatus(SyncStatus::Offline)
+                    ),
+                    "an answered probe never drops the link"
+                ),
+                answered = drawn.wait_for(|count| *count >= 3) => {
+                    answered.expect("the scripted server outlives the wait");
+                    return;
+                }
             }
         }
     })
-    .await;
-    assert!(watched.is_err(), "an answered probe never drops the link");
-    assert!(
-        *pings.borrow() >= 2,
-        "the pong returned the link to its silence clock, so it was probed again"
-    );
+    .await
+    .expect("each answered pong returned the link to its silence clock, so it was probed again");
 }
 
 /// A pong carrying another nonce restarts the answer bound but does not
@@ -252,8 +273,11 @@ async fn an_answered_probe_keeps_the_link_and_probes_again() {
 /// is dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pong_with_another_nonce_does_not_answer_the_probe() {
-    let (client, pings) = running_offset(Arc::new(AtomicBool::new(false)), 1_000).await;
-    let mut events = client.events();
+    let Running {
+        _client,
+        mut events,
+        pings,
+    } = running_offset(Arc::new(AtomicBool::new(false)), 1_000).await;
     let deadline = std::time::Instant::now() + BOUND;
     next_event(&mut events, deadline, "the connection never stood", |e| {
         matches!(e, ClientEvent::SyncStatus(SyncStatus::Connected))
