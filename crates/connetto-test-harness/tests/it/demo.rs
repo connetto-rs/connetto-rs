@@ -4,10 +4,6 @@
 //!
 //! The proofs drive two signed-in accounts, alice and bob, of the demo in
 //! `examples/deployment`, whose note rows a team's membership rows settle.
-#![expect(
-    clippy::large_futures,
-    reason = "the signed-in builds hold their whole replica, their futures are large by design"
-)]
 
 use std::net::SocketAddr;
 use std::path::Path;

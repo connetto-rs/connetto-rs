@@ -9,10 +9,6 @@
 //!
 //! Needs Docker, since the fixture starts its own Postgres and authorization
 //! service and the login walks a containerised provider.
-#![expect(
-    clippy::large_futures,
-    reason = "the phase drives two full client lifecycles, its futures are large by design"
-)]
 
 use std::net::SocketAddr;
 use std::path::Path;
