@@ -278,15 +278,7 @@ impl PolicyReaders {
         reads: &[rls2fga::types::PolicyReads],
         catalog: &DB,
     ) -> Self {
-        // rls2fga names a table by the schema and name the database stores.
-        let id = |table: &rls2fga::types::TableId| {
-            let target = TargetName::new(table.name(), true);
-            let target = match table.schema() {
-                Some(schema) => target.with_schema(schema, true),
-                None => target,
-            };
-            subql::catalog_helpers::table_id_for_name::<Postgres, _>(catalog, target)
-        };
+        let id = |table: &rls2fga::types::TableId| policy_table(table, catalog);
         let mut index = Self::default();
         for policy in reads {
             let Some(guarded) = id(&policy.table) else {
@@ -315,6 +307,20 @@ impl PolicyReaders {
             .copied()
             .filter(move |reader| *reader != table)
     }
+}
+
+/// `catalog`'s id of the table rls2fga names, by the schema and name the
+/// database stores.
+pub(crate) fn policy_table<DB: sql_traits::prelude::DatabaseLike>(
+    table: &rls2fga::types::TableId,
+    catalog: &DB,
+) -> Option<subql::TableId> {
+    let target = TargetName::new(table.name(), true);
+    let target = match table.schema() {
+        Some(schema) => target.with_schema(schema, true),
+        None => target,
+    };
+    subql::catalog_helpers::table_id_for_name::<Postgres, _>(catalog, target)
 }
 
 /// Whether `reasons` include a weakened replica identity, which refuses every

@@ -643,6 +643,8 @@ where
     refused: RefusedSet,
     /// The tables whose policies read each table (R107 decision 10).
     policy_readers: PolicyReaders,
+    /// The columns of each table its read policies read.
+    policy_columns: PolicyColumns,
     /// The tables each registered subscription reads, for tearing down every
     /// subscription a refusal reaches.
     reads: HashMap<SubscriptionId, Vec<TableId>>,
@@ -788,6 +790,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             private_tables.push((marker, crate::epoch::POLICY_CHANGES_TABLE));
         }
         let policy_readers = PolicyReaders::of(&policy_reads, &catalog);
+        let policy_columns = PolicyColumns::of(&policy_reads, &catalog);
         let mut engine = SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});
         if let Some(translator) = translator {
             engine = engine.with_translator(translator);
@@ -805,6 +808,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             storage_encoder: StorageEncoder::new(),
             refused: RefusedSet::default(),
             policy_readers,
+            policy_columns,
             reads: HashMap::new(),
             rules_generation: 0,
             rules_snapshots: HashMap::new(),
@@ -1251,7 +1255,10 @@ where
     /// A request for `sql` stating `requester`'s bot list, planned for the
     /// role its kind reads as, or for no role when the deployment maps no
     /// caller. A filter of connetto's own has no `requester` and states
-    /// neither a list nor a role.
+    /// neither a list nor a role. A row query narrowed to the columns a
+    /// kind's copy shows also tracks the columns the table's read policies
+    /// read, since an update to those alone moves the row in or out of view
+    /// (R108 decision P11).
     fn request(
         &self,
         consumer_id: u64,
@@ -1267,6 +1274,9 @@ where
                 parameter,
                 crate::capability::bot_list_entries(requester.bot_list),
             );
+        }
+        if let Some(table) = narrowed_table(&self.catalog, &self.shapes, sql, requester.kind) {
+            request = request.tracked_columns(self.policy_columns.of_table(table, &self.shapes));
         }
         match &self.caller {
             Some(caller) => request.acting_role(caller.kind_roles.role(requester.kind)),
@@ -1527,6 +1537,7 @@ where
         self.follow_grants(&*rules);
         self.engine.follow_access_rules(rules);
         self.policy_readers = PolicyReaders::of(policy_reads, &self.catalog);
+        self.policy_columns = PolicyColumns::of(policy_reads, &self.catalog);
         self.rules_generation = self.rules_generation.wrapping_add(1);
     }
 
@@ -3216,10 +3227,7 @@ fn widen_column_subset(
     let SetExpr::Select(select) = query.body.as_mut() else {
         return Ok(());
     };
-    let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(exprs, mods)
-        if exprs.is_empty() && mods.is_empty());
-    let distinct = matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_)));
-    if grouped || distinct || select.having.is_some() {
+    if !row_select(select) {
         return Ok(());
     }
     let plain = |expr: &Expr| match expr {
@@ -3290,8 +3298,90 @@ fn widen_column_subset(
     Ok(())
 }
 
+/// Whether `select` delivers rows rather than a value per group or a set
+/// of distinct values.
+fn row_select(select: &Select) -> bool {
+    let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(exprs, mods)
+        if exprs.is_empty() && mods.is_empty());
+    let distinct = matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_)));
+    !grouped && !distinct && select.having.is_none()
+}
+
+/// The table `pg_sql` reads when it is a row query projecting plain columns
+/// of one table whose columns `kind`'s copy shows only some of, as
+/// [`widen_column_subset`] leaves such a query.
+fn narrowed_table<DB: DatabaseLike>(
+    catalog: &DB,
+    shapes: &CatalogShapes,
+    pg_sql: &str,
+    kind: CallerKind,
+) -> Option<TableId> {
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, pg_sql).ok()?;
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return None;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let plain = select
+        .projection
+        .iter()
+        .all(|item| matches!(item, SelectItem::UnnamedExpr(Expr::Identifier(_))));
+    if !row_select(select) || !plain {
+        return None;
+    }
+    let table = single_table(catalog, select)?;
+    shapes.shown(kind, table).map(|_| table)
+}
+
+/// The columns of each table that the table's read policies read, as
+/// rls2fga reports them.
+#[derive(Debug, Default)]
+struct PolicyColumns {
+    named: HashMap<TableId, Vec<String>>,
+    /// Tables with a read policy whose reads the schema cannot name, which
+    /// counts as reading every column.
+    every: HashSet<TableId>,
+}
+
+impl PolicyColumns {
+    /// Index the `SELECT` and `ALL` policies of `reads` by the table each
+    /// guards, against `catalog`'s ids.
+    fn of<DB: DatabaseLike>(reads: &[rls2fga::types::PolicyReads], catalog: &DB) -> Self {
+        let mut index = Self::default();
+        for policy in reads {
+            if !matches!(
+                policy.command,
+                rls2fga::types::PolicyCommand::Select | rls2fga::types::PolicyCommand::All
+            ) {
+                continue;
+            }
+            let Some(table) = crate::drift::policy_table(&policy.table, catalog) else {
+                continue;
+            };
+            if policy.unresolved.is_empty() {
+                let named = index.named.entry(table).or_default();
+                named.extend(policy.guarded_columns.iter().cloned());
+                named.sort_unstable();
+                named.dedup();
+            } else {
+                index.every.insert(table);
+            }
+        }
+        index
+    }
+
+    /// The columns of `table` its read policies read.
+    fn of_table(&self, table: TableId, shapes: &CatalogShapes) -> Vec<String> {
+        if self.every.contains(&table) {
+            return shapes.shape(table).column_names().to_vec();
+        }
+        self.named.get(&table).cloned().unwrap_or_default()
+    }
+}
+
 /// The one table a select reads, when the catalog knows it.
-fn single_table(catalog: &ParserDB, select: &Select) -> Option<TableId> {
+fn single_table<DB: DatabaseLike>(catalog: &DB, select: &Select) -> Option<TableId> {
     let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
         return None;
     };
@@ -3826,6 +3916,135 @@ mod widen_tests {
         ] {
             assert_eq!(widened(sql), sql, "{sql} keeps its own list");
         }
+    }
+}
+
+#[cfg(test)]
+mod followed_columns_tests {
+    //! Which columns a partial reader's row subscription follows beside its
+    //! own (R108 decision P11).
+
+    use connetto_core::{CallerKind, KindRoles};
+    use rls2fga::types::{PolicyCommand, PolicyReads, TableId as PolicyTable};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use subql::{ParserDB, catalog_helpers};
+
+    use super::{PolicyColumns, Postgres, narrowed_table};
+    use crate::catalog_shapes::CatalogShapes;
+
+    /// `anon` reads `id` and `title` of `docs`, `authenticated` all of it.
+    const CATALOG: &str = "CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, owner TEXT);\n\
+         CREATE TABLE pages (id INT PRIMARY KEY, label TEXT);\n\
+         CREATE SCHEMA app;\n\
+         CREATE TABLE app.notes (id INT PRIMARY KEY, body TEXT);\n\
+         CREATE ROLE anon NOLOGIN;\n\
+         CREATE ROLE authenticated NOLOGIN;\n\
+         GRANT SELECT (id, title) ON docs TO anon;\n\
+         GRANT SELECT ON docs TO authenticated;";
+
+    fn catalog() -> (ParserDB, CatalogShapes) {
+        let catalog =
+            ParserDB::parse::<PostgreSqlDialect>(CATALOG).expect("the test catalog parses");
+        let shapes = CatalogShapes::of(&catalog)
+            .expect("the test catalog names its columns")
+            .showing(&catalog, KindRoles::defaults());
+        (catalog, shapes)
+    }
+
+    fn table(catalog: &ParserDB, schema: Option<&str>, name: &str) -> subql::TableId {
+        let name = schema.map_or_else(|| name.to_owned(), |schema| format!("{schema}.{name}"));
+        catalog_helpers::table_id::<Postgres, _>(catalog, &name).expect("a test table")
+    }
+
+    /// A policy of `command` on `table` whose clauses read `guarded_columns`,
+    /// or that rls2fga could not resolve when `unresolved` is set.
+    fn policy(
+        table: (Option<&str>, &str),
+        command: PolicyCommand,
+        guarded_columns: &[&str],
+        unresolved: bool,
+    ) -> PolicyReads {
+        let (schema, name) = table;
+        PolicyReads {
+            name: format!("{name}_policy"),
+            table: PolicyTable::from_stored(schema.map(str::to_owned), name.to_owned()),
+            command,
+            reads: Vec::new(),
+            guarded_columns: guarded_columns
+                .iter()
+                .map(|&column| column.to_owned())
+                .collect(),
+            unresolved: if unresolved {
+                vec!["an expression rls2fga cannot name".to_owned()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn only_a_partial_readers_row_query_follows_policy_columns() {
+        let (catalog, shapes) = catalog();
+        let docs = table(&catalog, None, "docs");
+        let narrowed = |sql: &str, kind| narrowed_table(&catalog, &shapes, sql, kind);
+        assert_eq!(
+            narrowed("SELECT \"id\", \"title\" FROM docs", CallerKind::Anon),
+            Some(docs),
+        );
+        assert_eq!(
+            narrowed("SELECT id, title FROM docs", CallerKind::Authenticated),
+            None,
+            "a kind reading the whole table follows its own columns",
+        );
+        for sql in [
+            "SELECT COUNT(*) FROM docs",
+            "SELECT DISTINCT title FROM docs",
+            "SELECT id + 1 FROM docs",
+            "SELECT id FROM docs UNION SELECT id FROM docs",
+            "SELECT id FROM docs; SELECT title FROM docs",
+            "SELECT id FROM pages",
+            "not sql",
+        ] {
+            assert_eq!(narrowed(sql, CallerKind::Anon), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_tables_read_policies_name_the_columns_it_follows() {
+        let (catalog, shapes) = catalog();
+        let columns = PolicyColumns::of(
+            &[
+                policy((None, "docs"), PolicyCommand::Select, &["owner"], false),
+                policy(
+                    (None, "docs"),
+                    PolicyCommand::All,
+                    &["title", "owner"],
+                    false,
+                ),
+                policy((None, "docs"), PolicyCommand::Update, &["id"], false),
+                policy((None, "pages"), PolicyCommand::Select, &[], true),
+                policy(
+                    (Some("app"), "notes"),
+                    PolicyCommand::Select,
+                    &["body"],
+                    false,
+                ),
+                policy((None, "missing"), PolicyCommand::Select, &["id"], true),
+            ],
+            &catalog,
+        );
+        let followed = |schema, name| columns.of_table(table(&catalog, schema, name), &shapes);
+        assert_eq!(
+            followed(None, "docs"),
+            ["owner", "title"],
+            "a write policy moves no row in or out of a reader's view",
+        );
+        assert_eq!(
+            followed(None, "pages"),
+            ["id", "label"],
+            "a policy rls2fga cannot resolve may read any column",
+        );
+        assert_eq!(followed(Some("app"), "notes"), ["body"]);
     }
 }
 

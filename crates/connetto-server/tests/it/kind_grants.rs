@@ -592,6 +592,57 @@ async fn a_kind_reading_part_of_a_table_receives_its_columns_and_null_for_the_re
     server.stop().await;
 }
 
+/// A change to a column a kind's copy hides tells that kind nothing while the
+/// row stays in its view, and still moves the row out of and back into view
+/// when the policy reads that column.
+#[tokio::test]
+async fn a_hidden_column_the_policy_reads_moves_the_row_and_nothing_else() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    let server = start_granting(
+        &fixture,
+        &[
+            "REVOKE ALL ON orders FROM authenticated",
+            "GRANT SELECT (id, status) ON orders TO authenticated",
+        ],
+    )
+    .await;
+    let keys = |patch: Vec<u8>| rows(&[patch]).into_keys().collect::<Vec<_>>();
+
+    let mut signed_in = server.connect_signed_in("status-reader").await;
+    subscribe(&mut signed_in, "orders", "orders").await;
+    snapshot_patches(&mut signed_in, "orders").await;
+    // The next patch is the visible change, so the hidden one before it sent
+    // nothing.
+    fixture
+        .exec("UPDATE orders SET quantity = 5 WHERE id = 2")
+        .await;
+    fixture
+        .exec("UPDATE orders SET status = 'after' WHERE id = 1")
+        .await;
+    assert_eq!(keys(next_live_bytes(&mut signed_in).await.1), [1]);
+
+    fixture
+        .exec("UPDATE orders SET quantity = 0 WHERE id = 2")
+        .await;
+    assert!(
+        keys(next_live_bytes(&mut signed_in).await.1).is_empty(),
+        "the row leaves the caller's view",
+    );
+    fixture
+        .exec("UPDATE orders SET quantity = 4 WHERE id = 2")
+        .await;
+    assert_eq!(
+        keys(next_live_bytes(&mut signed_in).await.1),
+        [2],
+        "the row comes back into the caller's view",
+    );
+    drop(signed_in);
+    server.stop().await;
+}
+
 /// A row subscription is refused to a kind whose client copy hides a key
 /// column, since its rows could not be told apart.
 #[tokio::test]

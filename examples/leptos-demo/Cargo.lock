@@ -4089,7 +4089,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#48c543bea9a7bc108c20785bb92a72300b82f6cb"
+source = "git+https://github.com/connetto-rs/subql?branch=main#93d865e63acc8bdb701eceada8114ba4f35d5501"
 dependencies = [
  "arc-swap",
  "async-lock",
