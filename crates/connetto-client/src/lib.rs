@@ -403,8 +403,9 @@ pub enum ClientError {
     #[error("not connected: this operation needs a server")]
     NotConnected,
     /// A standalone replica refused the operation, since it has no server
-    /// and acts as the identity its snapshot fixed (R121).
-    #[error("refused on a standalone replica: {0}")]
+    /// and acts as the identity its snapshot fixed, or an operation only a
+    /// standalone replica serves met another one (R121).
+    #[error("standalone replica: {0}")]
     Standalone(StandaloneRefusal),
     /// The opening handshake drew no answer within the answer bound, so the
     /// transport is dropped and the dial goes out again.
@@ -1202,9 +1203,11 @@ pub(crate) struct ClientConfig {
     /// Whether this connection mirrors a relay's worker, which holds the share
     /// keys, so a key change travels to the relay instead of committing here.
     relay_mirror: bool,
-    /// Whether the replica was booted from a snapshot with no server, so no
-    /// outbox trigger records a write and every write is final (R121).
-    standalone: bool,
+    /// The seed of the snapshot a standalone replica was booted from, absent
+    /// for a replica with a server. A standalone replica installs no outbox
+    /// trigger, so every write is final, and a reset applies the seed again
+    /// (R121).
+    standalone: Option<Arc<[u8]>>,
     /// The content layer's hooks for its unsent files: an old major's across
     /// a rebuild and its drain (R31), and every one for the unsynced
     /// snapshot. A build that attaches no content uses
@@ -1252,7 +1255,7 @@ impl ClientConfig {
             shared_tables: HashSet::new(),
             connection_ddl: None,
             relay_mirror: false,
-            standalone: false,
+            standalone: None,
             content_hooks: ContentHooks::NONE,
             tier_plan: None,
             unset: connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -1359,17 +1362,18 @@ impl ClientConfig {
         self
     }
 
-    /// Mark the connection as a standalone replica (R121).
+    /// Mark the connection as a standalone replica booted from `seed`
+    /// (R121).
     #[must_use]
-    pub(crate) fn with_standalone(mut self, standalone: bool) -> Self {
-        self.standalone = standalone;
+    pub(crate) fn with_standalone(mut self, seed: Vec<u8>) -> Self {
+        self.standalone = Some(seed.into());
         self
     }
 
     /// The sync status a connection states at open, `Standalone` for a
     /// replica with no server and `Offline` before any server answered.
     fn initial_status(&self) -> SyncStatus {
-        if self.standalone {
+        if self.standalone.is_some() {
             SyncStatus::Standalone
         } else {
             SyncStatus::Offline
@@ -5993,7 +5997,7 @@ where
         // outbox, and the next flush uploads it. A standalone replica records
         // nothing, so a write is final where it commits.
         let dirty = Arc::new(AtomicBool::new(outbox::holds_writes(&mut db)?));
-        if !config.standalone {
+        if config.standalone.is_none() {
             outbox::install(&mut db)?;
             if !config.shared_tables.is_empty() {
                 outbox::install_shared(&mut db, &config.client_id, &config.shared_tables)?;
@@ -10596,7 +10600,7 @@ where
                 return Err(ClientError::UnpushedWrites { tables });
             }
             check_recorded_tables(db, "main", unrecorded)?;
-            if !self.config.standalone {
+            if self.config.standalone.is_none() {
                 outbox::install(db)?;
             }
             internal_tables_in(db, "main", helpers)
@@ -10622,7 +10626,7 @@ where
     /// without a server.
     #[must_use]
     pub const fn has_ever_synced(&self) -> bool {
-        self.last_cursor.is_some() || self.config.standalone
+        self.last_cursor.is_some() || self.config.standalone.is_some()
     }
     /// The writer selected for the next locally queued mutation.
     pub fn mutation_writer(&mut self) -> WriterRef {

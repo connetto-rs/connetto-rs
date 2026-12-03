@@ -593,6 +593,15 @@ fn run_local_scalar<ST, V: Loadable<ST>>(
     Ok(vec![value])
 }
 
+/// Run a local row-shaped query, its binds already inlined, loading each
+/// answer row in the order the query produced it.
+fn run_local_rows<ST, R: Loadable<ST>>(
+    conn: &mut SqliteConnection,
+    inlined: &str,
+) -> Result<Vec<R>, ClientError> {
+    R::load_all(conn, inlined).map_err(|e| ClientError::Session(e.to_string()))
+}
+
 /// Run a local grouped aggregate, its binds already inlined, and load each
 /// group's key `K` from every column but the last and its aggregate `V` from
 /// the last, with the query's own SQL types `KS` and `VS`.
@@ -870,19 +879,25 @@ where
     })
 }
 
+/// The local re-execution of a computed answer, which runs the inlined
+/// statement and loads every answer row in order.
+type RunLocal<X> = fn(&mut SqliteConnection, &str) -> Result<Vec<X>, ClientError>;
+
 /// How a computed watch treats a query over local tables only, for an
-/// answer whose rows are `X`.
+/// answer whose rows are `X`. A standalone replica holds everything its
+/// caller sees, so there every computed answer re-executes locally.
 enum ComputedTier<X> {
-    /// An aggregate, answered by exact local re-execution on change, which
-    /// runs the inlined statement and loads every answer row in order. Each
+    /// An aggregate, answered by exact local re-execution on change. Each
     /// row is filed under its position, as a whole answer rests.
-    Local(fn(&mut SqliteConnection, &str) -> Result<Vec<X>, ClientError>),
+    Local(RunLocal<X>),
     /// Refused, since a complete local tier answers the shape through
     /// `watch`. `kind` names the query in the mixed-tier refusal, `local` is
-    /// the refusal of a query over local tables only.
+    /// the refusal of a query over local tables only, and `run_local`
+    /// answers it on a standalone replica.
     Refused {
         kind: &'static str,
         local: &'static str,
+        run_local: RunLocal<X>,
     },
 }
 
@@ -2038,7 +2053,9 @@ where
     /// subset), and every value, the bootstrap included, arrives as a server
     /// push the client rests in the replica's storage form. Use an `Option`
     /// value type (for example `Option<f64>`) for aggregates that are `null`
-    /// over an empty set, such as `AVG`, `MIN`, and `MAX`.
+    /// over an empty set, such as `AVG`, `MIN`, and `MAX`. A standalone
+    /// replica, which holds everything its caller sees, re-executes the
+    /// query against itself on every change instead.
     ///
     /// This classification recognizes only the built-in family. A custom
     /// aggregate must be driven through the typed
@@ -2192,7 +2209,8 @@ where
     /// this handle is asked for by name and never dispatched to. A whole
     /// answer replaces [`rows`](LiveRows::rows) in the order the server
     /// produced it, and each answer rests in the statistic's resting table so
-    /// an offline restart shows the last synced one.
+    /// an offline restart shows the last synced one. A standalone replica
+    /// re-executes the query against itself on every change instead.
     ///
     /// # Errors
     ///
@@ -2232,6 +2250,7 @@ where
                 ComputedTier::Refused {
                     kind: "query",
                     local: "local query: use watch, a complete local tier answers it as rows",
+                    run_local: run_local_rows::<Q::SqlType, R>,
                 },
             )
             .await?;
@@ -2243,12 +2262,14 @@ where
     ///
     /// A computed answer cannot span the tiers. Over local tables only, an
     /// aggregate is answered by exact local re-execution on change, and any
-    /// other shape is refused with the tier's own message. Over synced
-    /// tables the handle bootstraps from the resting table before
-    /// subscribing, so a same-run late joiner and an offline restart resolve
-    /// through the rested rows rather than a run-local cache (R83 decision
-    /// 3). The bootstrap marks itself seen, so the first `changed()` still
-    /// waits for a real change, like any bootstrap.
+    /// other shape is refused with the tier's own message. A standalone
+    /// replica answers every shape over any table by local re-execution,
+    /// since no server exists to compute one. Over synced tables the handle
+    /// bootstraps from the resting table before subscribing, so a same-run
+    /// late joiner and an offline restart resolve through the rested rows
+    /// rather than a run-local cache (R83 decision 3). The bootstrap marks
+    /// itself seen, so the first `changed()` still waits for a real change,
+    /// like any bootstrap.
     async fn watch_computed<X>(
         &self,
         sql: String,
@@ -2268,26 +2289,30 @@ where
         let mut state = self.shared.lock_interrupting().await;
         state.conn.refuse_withheld(&parsed.tables)?;
 
+        let standalone = state.conn.is_standalone();
         let local_count = parsed
             .tables
             .intersection(state.conn.local_tables())
             .count();
-        if local_count > 0 {
-            let kind = match &tier {
-                ComputedTier::Local(_) => "aggregate",
-                ComputedTier::Refused { kind, .. } => kind,
+        if standalone || local_count > 0 {
+            let (kind, refusal, run_local) = match tier {
+                ComputedTier::Local(run_local) => ("aggregate", None, run_local),
+                ComputedTier::Refused {
+                    kind,
+                    local,
+                    run_local,
+                } => (kind, Some(local), run_local),
             };
-            if local_count != parsed.tables.len() {
-                return Err(ClientError::Session(format!(
-                    "mixed-tier {kind}: a computed answer cannot span local and synced tables"
-                )));
-            }
-            let run_local = match tier {
-                ComputedTier::Local(run_local) => run_local,
-                ComputedTier::Refused { local, .. } => {
-                    return Err(ClientError::Session(local.to_owned()));
+            if !standalone {
+                if local_count != parsed.tables.len() {
+                    return Err(ClientError::Session(format!(
+                        "mixed-tier {kind}: a computed answer cannot span local and synced tables"
+                    )));
                 }
-            };
+                if let Some(refusal) = refusal {
+                    return Err(ClientError::Session(refusal.to_owned()));
+                }
+            }
             let inlined = inline_binds(&sql, &binds)?;
             let publish = Arc::clone(&answer);
             let local = move |conn: &mut ConnettoConnection<T>| -> Result<bool, ClientError> {
@@ -2628,6 +2653,25 @@ where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
         self.with_conn(|conn| conn.write(f)).await?
+    }
+
+    /// Put a standalone replica back to its snapshot and refresh every live
+    /// query reading a table the reset moved, with no reload (R121).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] while the gate is locked, and otherwise what
+    /// [`ConnettoConnection::reset_to_snapshot`] answers.
+    pub async fn reset_to_snapshot(&self) -> Result<(), ClientError> {
+        let mut state = self.shared.lock_interrupting().await;
+        if self.shared.gate.is_locked() {
+            return Err(ClientError::Locked);
+        }
+        state.conn.reset_to_snapshot()?;
+        refresh_changed(&mut state, &self.shared.events);
+        drop(state);
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Commit a share key to the desired set and refresh local visibility.

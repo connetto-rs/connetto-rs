@@ -619,6 +619,29 @@ async fn mixed_tier_aggregate_is_refused_at_registration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_row_query_is_refused_as_a_computed_answer() {
+    let fixture = Fixture::acquire().await;
+    let (_manager, _seen, addr, server) = spawn_server(&fixture, 1).await;
+    let conn = connect_with_tier(addr).await;
+    let (client, pump) = ConnettoClient::with_pump(conn);
+    tokio::spawn(pump);
+
+    let refused = client
+        .watch_rows::<_, (i64,)>(notes::table.select((notes::id,)))
+        .await;
+    let Err(err) = refused else {
+        panic!("a computed row answer over the local tier must be refused");
+    };
+    assert!(
+        err.to_string().contains("local query: use watch"),
+        "the refusal points at watch, got: {err}"
+    );
+
+    drop(client);
+    server.await.expect("join server");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_row_query_subscribes_synced_tables_whole() {
     let fixture = Fixture::acquire().await;
     let (manager, seen, addr, server) = spawn_server(&fixture, 1).await;

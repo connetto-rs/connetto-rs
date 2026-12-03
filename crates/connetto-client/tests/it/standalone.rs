@@ -1,9 +1,14 @@
 //! R121 slice 2: a replica booted from a snapshot with no server, acting as
 //! the snapshot's identity, its writes final where they commit.
 
+use core::future::Future;
+use core::time::Duration;
+use std::collections::HashMap;
+
 use connetto_client::{
-    ClientBuilder, ClientError, ClientEvent, ConnettoClient, ConnettoConnection, LiveQuery,
-    Snapshot, StandaloneRefusal, SyncSchema, SyncStatus,
+    ClientBuilder, ClientError, ClientEvent, ConnettoClient, ConnettoConnection, CoreClient,
+    LiveGroups, LiveQuery, LiveRows, LiveValue, Snapshot, StandaloneRefusal, SyncSchema,
+    SyncStatus,
 };
 use connetto_core::auth::CapabilitySubject;
 use diesel::prelude::*;
@@ -27,6 +32,10 @@ CREATE POLICY orders_select ON orders
 CREATE POLICY orders_insert ON orders
     FOR INSERT
     WITH CHECK (owner_id = current_setting('app.user_id', true));
+
+CREATE POLICY orders_delete ON orders
+    FOR DELETE
+    USING (owner_id = current_setting('app.user_id', true));
 
 CREATE TABLE order_log (
     order_id BIGINT PRIMARY KEY
@@ -259,5 +268,170 @@ async fn a_running_client_reads_the_seed_and_follows_a_write() {
         .expect("the write refreshes the watch in time")
         .expect("the client is alive");
     assert_eq!(live.rows(), owned(&[SEEDED[0], SEEDED[1], (3, ALICE, 1)]));
+    pump.abort();
+}
+
+fn running() -> (CoreClient<Script>, tokio::task::JoinHandle<()>) {
+    let (client, pump) = builder()
+        .standalone(snapshot())
+        .open_with_pump()
+        .expect("the standalone client opens");
+    (client, tokio::spawn(pump))
+}
+
+async fn within(change: impl Future<Output = Result<(), ClientError>>) {
+    tokio::time::timeout(Duration::from_secs(10), change)
+        .await
+        .expect("the change arrives in time")
+        .expect("the client is alive");
+}
+
+#[tokio::test]
+async fn a_count_follows_a_write() {
+    let (client, pump) = running();
+    let client = client.client();
+    let mut count: LiveValue<i64> = client
+        .watch_value(orders::table.count())
+        .await
+        .expect("watch the count");
+    assert_eq!(count.value(), Some(2));
+    client
+        .write(|connection| insert_order(connection, 3, ALICE))
+        .await
+        .expect("alice writes");
+    within(count.changed()).await;
+    assert_eq!(count.value(), Some(3));
+    pump.abort();
+}
+
+#[tokio::test]
+async fn grouped_and_row_answers_follow_a_write() {
+    let (client, pump) = running();
+    let client = client.client();
+    let mut groups: LiveGroups<String, i64> = client
+        .watch_groups(
+            orders::table
+                .group_by(orders::owner_id)
+                .select((orders::owner_id, diesel::dsl::count_star())),
+        )
+        .await
+        .expect("watch the groups");
+    let mut doubled: LiveRows<(i64, i64)> = client
+        .watch_rows(
+            orders::table
+                .select((orders::id, orders::quantity * 2))
+                .order(orders::id),
+        )
+        .await
+        .expect("watch the doubled quantities");
+    assert_eq!(
+        groups.map(),
+        HashMap::from([("alice".to_owned(), 1), ("bob".to_owned(), 1)])
+    );
+    assert_eq!(doubled.rows(), vec![(1, 10), (2, 14)]);
+    client
+        .write(|connection| insert_order(connection, 3, ALICE))
+        .await
+        .expect("alice writes");
+    within(groups.changed()).await;
+    within(doubled.changed()).await;
+    assert_eq!(
+        groups.map(),
+        HashMap::from([("alice".to_owned(), 2), ("bob".to_owned(), 1)])
+    );
+    assert_eq!(doubled.rows(), vec![(1, 10), (2, 14), (3, 2)]);
+    pump.abort();
+}
+
+#[tokio::test]
+async fn a_reset_restores_the_seed_while_live_queries_follow() {
+    let (client, pump) = running();
+    let client = client.client();
+    let mut live: LiveQuery<(i64, String, i64)> = client
+        .watch(orders::table.order(orders::id))
+        .await
+        .expect("watch orders");
+    client
+        .write(|connection| {
+            diesel::delete(orders::table.filter(orders::id.eq(1))).execute(connection)?;
+            insert_order(connection, 3, ALICE)
+        })
+        .await
+        .expect("alice deletes her seeded order and adds one");
+    within(live.changed()).await;
+    assert_eq!(live.rows(), owned(&[SEEDED[1], (3, ALICE, 1)]));
+    client.reset_to_snapshot().await.expect("the reset");
+    within(live.changed()).await;
+    assert_eq!(live.rows(), owned(&SEEDED));
+    let log = client
+        .with_conn(|connection| logged(connection.conn()))
+        .await
+        .expect("read the log");
+    assert!(log.is_empty(), "the derived row went with the reset");
+    pump.abort();
+}
+
+#[test]
+fn a_reset_on_a_replica_with_a_server_is_refused() {
+    let mut connection = builder()
+        .signed_in(support::held(ALICE))
+        .open_driven()
+        .expect("the replica opens");
+    assert!(matches!(
+        connection.reset_to_snapshot(),
+        Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
+    ));
+}
+
+#[test]
+fn a_snapshot_with_no_row_boots_empty_and_resets_empty() {
+    let empty =
+        Snapshot::new(ALICE, schema().version(), seed(&[])).expect("the identity serializes");
+    let mut connection = builder()
+        .standalone(empty)
+        .open_driven()
+        .expect("an empty snapshot opens");
+    assert_eq!(order_rows(connection.conn()), Vec::new());
+    insert_order(connection.conn(), 1, ALICE).expect("alice inserts her own order");
+    connection.reset_to_snapshot().expect("the reset");
+    assert_eq!(
+        order_rows(connection.conn()),
+        Vec::new(),
+        "the reset leaves no row of an empty seed"
+    );
+}
+
+#[test]
+fn a_seed_the_replica_cannot_apply_is_refused_at_open() {
+    let unreadable = zstd::encode_all(&b"not a patchset"[..], 3).expect("compress the bytes");
+    let snapshot =
+        Snapshot::new(ALICE, schema().version(), unreadable).expect("the identity serializes");
+    assert!(matches!(
+        builder().standalone(snapshot).open_driven(),
+        Err(ClientError::Apply(_))
+    ));
+}
+
+#[test]
+fn a_seed_that_does_not_decompress_is_refused_at_open() {
+    let snapshot = Snapshot::new(ALICE, schema().version(), b"not zstd".to_vec())
+        .expect("the identity serializes");
+    assert!(matches!(
+        builder().standalone(snapshot).open_driven(),
+        Err(ClientError::Compression(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_reset_while_the_gate_is_locked_is_refused() {
+    let (client, pump) = running();
+    let client = client.client();
+    client
+        .enable_gate(None, std::sync::Arc::new(support::LockedMechanism::new()))
+        .await;
+    assert!(matches!(
+        client.reset_to_snapshot().await,
+        Err(ClientError::Locked)
+    ));
     pump.abort();
 }
