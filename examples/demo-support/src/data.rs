@@ -245,6 +245,7 @@ pub fn status_label(event: &ClientEvent) -> Option<String> {
         ClientEvent::SyncStatus(status) => Some(match status {
             SyncStatus::Connected => "online".to_owned(),
             SyncStatus::Offline => "offline".to_owned(),
+            SyncStatus::Standalone => "standalone".to_owned(),
         }),
         ClientEvent::NonFatal { related_to, detail } => Some(match related_to {
             Some(id) => format!("non-fatal on {id}: {detail}"),

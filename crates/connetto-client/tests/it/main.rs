@@ -167,6 +167,8 @@ mod shared_writes;
 
 mod sql_functions;
 
+mod standalone;
+
 mod sunset;
 
 mod storage_relay;

@@ -23,7 +23,8 @@ pub use background::BackgroundOutcome;
 pub use content::{AttachContent, ContentPlace};
 pub use core::REPLICA_PREFIX;
 pub use core::{
-    ClientBuilder, CoreClient, CoreDurable, CorePump, CoreSignedIn, Located, ReplicaPlace,
+    ClientBuilder, CoreClient, CoreDurable, CorePump, CoreSignedIn, CoreStandalone, Located,
+    ReplicaPlace,
 };
 pub use gate::Gate;
 pub use schema::{SyncSchema, TierStepRefused};

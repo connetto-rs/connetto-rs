@@ -150,13 +150,23 @@ Once a `MutationConflict` rolls the local write back, the server's authoritative
 
 A connection is constructed without a transport and given one later. `open_driven` takes no transport, `attach` supplies one, and the four values a handshake produces are split in two, a `Run` (session handle, resume token, schema version) that outlives a dropped socket and a `Wire` (transport, connection id) that does not. That split lets the next attach resume rather than restart. Anything that genuinely needs a server answers `ClientError::NotConnected`, while local reads and writes are unaffected and writes queue for the first connection.
 
-**Connection state is one event on the stream the application already reads**, `ClientEvent::SyncStatus`, carrying `Connected` or `Offline`, because a value handed back once cannot report a server arriving minutes later. It defaults to `Offline`, because claiming a server is reachable before one has answered is the single answer that is certainly wrong. The relay forwards it to every tab that has completed its own handshake and states the current value to each new tab right after its ack.
+**Connection state is one event on the stream the application already reads**, `ClientEvent::SyncStatus`, carrying `Connected`, `Offline` or `Standalone`, because a value handed back once cannot report a server arriving minutes later. It defaults to `Offline`, because claiming a server is reachable before one has answered is the single answer that is certainly wrong. The relay forwards it to every tab that has completed its own handshake and states the current value to each new tab right after its ack.
 
 **An empty result says which kind of empty it is.** `LiveQuery::never_synced()` is true only while the query reads synced tables and no server has ever answered. It is always false for a query over device-private tables alone. It is driven from the replica's cursor rather than the live query refresh, because a first sync that delivers no rows refreshes nothing.
 
 **A subscription can be declared with no server.** It is recorded in the replica and sent on the first connection, so `watch` works while the transport is down. A pump with no socket parks rather than failing, the same as an idle socket.
 
 **A fault that stops the pump is announced.** A disconnect is the reconnect driver's to recover, while a local fault ends the pump with or without a driver. That end queues the last writes, closes the transport, and emits `ClientEvent::Stopped` followed by `ClientEvent::Closed`, so every wait keyed on `Closed` settles. Every live handle's `changed()` then returns `ClientError::Stopped`, while its last rows stay readable and `with_conn` keeps serving the replica.
+
+## A replica with no server
+
+A demo served as static files has no server, yet its components read and write through the replica as they do against a deployment (R121). `ClientBuilder::standalone(snapshot)` moves a build to `CoreStandalone`, whose replica is the signed-in copy acting as the identity a [`Snapshot`](../../crates/connetto-client/src/standalone.rs) names. A snapshot carries the caller value, the replica name derived from the identity's serde encoding as a `HeldCredential` derives it, the bundle version and one zstd patchset of rows under their logical names, the bytes a server's `SnapshotPatch` carries. A snapshot of another bundle version is refused with `StandaloneRefusal::AnotherBundle`.
+
+**The seed lands as a first sync does.** `open_driven()` and `open_with_pump()` open a fresh in-memory replica through the ordinary open path and apply the seed rewritten onto the physical tables, under the write exemption with the server-wins resolver, so no policy judges a seeded row and no translated trigger fires for one. The dialer is never called, and the shared store is off.
+
+**A write is final where it commits.** A standalone connection installs no outbox trigger, so a write the replica's policies and triggers accept commits and nothing records it. A row a trigger derives stays as the trigger computed it, `push()` queues nothing and `unsynced_work()` stays empty. `has_ever_synced()` is true, so `LiveQuery::never_synced()` is false over the seeded rows.
+
+**What needs a server is refused.** The connection states `SyncStatus::Standalone` at open and never changes it. `attach`, a share-key change and an archive import answer `ClientError::Standalone` with `StandaloneRefusal::Server`, `ShareKeys` and `Import`, and a subscription is recorded and never sent.
 
 ## Framework adapters
 
