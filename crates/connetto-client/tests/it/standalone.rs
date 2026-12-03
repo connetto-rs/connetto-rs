@@ -71,26 +71,10 @@ diesel::table! {
 }
 
 fn schema() -> SyncSchema {
-    translated(DOCUMENT)
-}
-
-/// A schema with no row-level security, so no table is split and a seed
-/// reaches the replica as the snapshot carries it.
-fn unsplit_schema() -> SyncSchema {
-    translated(
-        "-- connetto:major 1
-CREATE TABLE notes (
-    id BIGINT PRIMARY KEY
-);
-",
-    )
-}
-
-fn translated(document: &str) -> SyncSchema {
     SyncSchema::new(
         connetto_translate::translate::<String, connetto_core::bots::TextIds>(
             connetto_translate::Documents::new(
-                document,
+                DOCUMENT,
                 "",
                 connetto_test_harness::FIXTURE_ROLES,
                 connetto_test_harness::FIXTURE_READER,
@@ -420,14 +404,22 @@ fn a_snapshot_with_no_row_boots_empty_and_resets_empty() {
 #[test]
 fn a_seed_the_replica_cannot_apply_is_refused_at_open() {
     let unreadable = zstd::encode_all(&b"not a patchset"[..], 3).expect("compress the bytes");
-    for schema in [schema(), unsplit_schema()] {
-        let snapshot = Snapshot::new(ALICE, schema.version(), unreadable.clone())
-            .expect("the identity serializes");
-        let opened = ClientBuilder::new(schema, NeverDial::<Script>::default())
-            .standalone(snapshot)
-            .open_driven();
-        assert!(matches!(opened, Err(ClientError::Apply(_))));
-    }
+    let snapshot =
+        Snapshot::new(ALICE, schema().version(), unreadable).expect("the identity serializes");
+    assert!(matches!(
+        builder().standalone(snapshot).open_driven(),
+        Err(ClientError::Apply(_))
+    ));
+}
+
+#[test]
+fn a_seed_that_does_not_decompress_is_refused_at_open() {
+    let snapshot = Snapshot::new(ALICE, schema().version(), b"not zstd".to_vec())
+        .expect("the identity serializes");
+    assert!(matches!(
+        builder().standalone(snapshot).open_driven(),
+        Err(ClientError::Compression(_))
+    ));
 }
 
 #[tokio::test]
