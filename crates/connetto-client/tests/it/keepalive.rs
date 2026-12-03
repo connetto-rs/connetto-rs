@@ -21,6 +21,7 @@ use connetto_core::messages::{
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, LoopbackTransport, loopback};
 use tempfile::tempdir;
+use tokio::sync::watch;
 
 const DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, label TEXT);";
 
@@ -68,11 +69,12 @@ fn tuning() -> SyncTuning {
 
 /// A dialer that opens a fresh scripted server on every attempt. While
 /// `quiet` is set the server answers the handshake and the one snapshot and
-/// then holds its silence, counting the probes it draws. Otherwise it answers
-/// every probe with a pong whose nonce is the probe's plus `nonce_offset`.
+/// then holds its silence, publishing the count of the probes it draws.
+/// Otherwise it answers every probe with a pong whose nonce is the probe's
+/// plus `nonce_offset`.
 struct Scripted {
     quiet: Arc<AtomicBool>,
-    pings: Arc<AtomicU32>,
+    pings: Arc<watch::Sender<u32>>,
     nonce_offset: u64,
 }
 
@@ -101,7 +103,7 @@ impl TransportFactory for Scripted {
                     };
                     match frame {
                         IncomingFrame::Control(ControlMessage::Ping(ping)) => {
-                            pings.fetch_add(1, Ordering::Relaxed);
+                            pings.send_modify(|count| *count += 1);
                             if !quiet.load(Ordering::Acquire) {
                                 server
                                     .send_control(ControlMessage::Pong(Pong {
@@ -125,7 +127,9 @@ impl TransportFactory for Scripted {
 
 /// A pump over a scripted dialer, backoff and all, with the probe counter to
 /// watch.
-async fn running(quiet: Arc<AtomicBool>) -> (ConnettoClient<LoopbackTransport>, Arc<AtomicU32>) {
+async fn running(
+    quiet: Arc<AtomicBool>,
+) -> (ConnettoClient<LoopbackTransport>, Arc<watch::Sender<u32>>) {
     running_offset(quiet, 0).await
 }
 
@@ -134,8 +138,8 @@ async fn running(quiet: Arc<AtomicBool>) -> (ConnettoClient<LoopbackTransport>, 
 async fn running_offset(
     quiet: Arc<AtomicBool>,
     nonce_offset: u64,
-) -> (ConnettoClient<LoopbackTransport>, Arc<AtomicU32>) {
-    let pings = Arc::new(AtomicU32::new(0));
+) -> (ConnettoClient<LoopbackTransport>, Arc<watch::Sender<u32>>) {
+    let pings = Arc::new(watch::Sender::new(0));
     let dialer = Scripted {
         quiet,
         pings: Arc::clone(&pings),
@@ -198,7 +202,7 @@ async fn a_silent_upstream_is_dropped_and_the_client_recovers() {
     )
     .await;
     assert!(
-        pings.load(Ordering::Acquire) >= 1,
+        *pings.borrow() >= 1,
         "the probe went out into the silence before the drop"
     );
     // The upstream wakes on the redial, and the client is connected again.
@@ -238,7 +242,7 @@ async fn an_answered_probe_keeps_the_link_and_probes_again() {
     .await;
     assert!(watched.is_err(), "an answered probe never drops the link");
     assert!(
-        pings.load(Ordering::Acquire) >= 2,
+        *pings.borrow() >= 2,
         "the pong returned the link to its silence clock, so it was probed again"
     );
 }
@@ -263,7 +267,7 @@ async fn a_pong_with_another_nonce_does_not_answer_the_probe() {
     )
     .await;
     assert!(
-        pings.load(Ordering::Acquire) >= 1,
+        *pings.borrow() >= 1,
         "the probe went out and drew the stale pong before the drop"
     );
 }
@@ -540,7 +544,7 @@ async fn steps_without_a_frame_keep_the_armed_keepalive_sleep() {
     let counted = Arc::clone(&sleeps);
     let dialer = Scripted {
         quiet: Arc::new(AtomicBool::new(false)),
-        pings: Arc::new(AtomicU32::new(0)),
+        pings: Arc::new(watch::Sender::new(0)),
         nonce_offset: 0,
     };
     // The default probe bound outlasts the test, so no probe or pong moves
@@ -786,7 +790,7 @@ async fn a_first_attach_refused_for_a_rebased_writer_starts_offline_and_redials(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_probe_runs_while_the_gate_is_locked() {
     connetto_core::logging::install(std::io::stdout, "connetto_client::builder=debug");
-    let pings = Arc::new(AtomicU32::new(0));
+    let pings = Arc::new(watch::Sender::new(0));
     let mechanism = super::support::LockedMechanism::new();
     let mut connecting = tokio::spawn({
         let pings = Arc::clone(&pings);
@@ -848,11 +852,13 @@ async fn the_probe_runs_while_the_gate_is_locked() {
     )
     .await;
     mechanism.until_asked(2).await;
-    let before = pings.load(Ordering::Acquire);
-    tokio::time::sleep(PROBE_AFTER * 4).await;
-    assert!(
-        pings.load(Ordering::Acquire) > before,
-        "the probe went out while the gate was locked and asking"
-    );
+    // The probe is the keepalive's own timer, so the test waits on the server
+    // drawing it rather than on the timer.
+    let mut drawn = pings.subscribe();
+    let before = *drawn.borrow_and_update();
+    tokio::time::timeout(BOUND, drawn.wait_for(|count| *count > before))
+        .await
+        .expect("the probe went out while the gate was locked and asking")
+        .expect("the scripted server outlives the wait");
     mechanism.resolve(GateAskOutcome::Approved);
 }
