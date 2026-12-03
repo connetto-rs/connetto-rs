@@ -75,6 +75,7 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 | [R113](#r113-tests-that-wait-on-events) | in progress |  | CI-backed sequential test and event-hook fixes, ranked by downstream impact and observed flakiness, with targeted repetition only | | |
 | [R119](#r119-end-to-end-encryption-a-design) | not started |  | A design, end-to-end encrypted user data that only the user and the principals they share it with can read, with [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as its normative record and the build phases derived from it |  |  |
 | [R120](#r120-disk-encryption-for-a-deployment) | not started |  | At-rest protection for everything a deployment holds, researched and documented in chapter 20, the recipe shipped as `examples/demo-stack` scripts a CI job runs on a VM, and a startup refusal of an unencrypted location unless the deployment acknowledges it |  |  |
+| [R121](#r121-a-standalone-replica-with-no-server) | not started |  | A replica booted from a build-time snapshot as a fixed identity with no server, its writes final where they commit, kept in OPFS with a reset, a call writing as a scripted colleague, and the native snapshot builder, for a static demo on GitHub Pages |  |  |
 | [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 2 to 5, the browser on `sqlite-wasm-rs` 0.6 and then on SQLCipher, one open contract, the capability and hardening proof, and SQLCipher 4.20.0 |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402) |
 | R117 | done |  | Aggregate values, group keys and computed rows carried and rested in the replica's storage encoding, one `STRICT` table per statistic, decoded through diesel's `FromSql` into any type a generated model loads, and grouped watches over local tables answered by re-execution | The Docker-gated [typed_statistics.rs](../crates/connetto-client/tests/it/typed_statistics.rs), a uuid group key, a `BYTEA` key whose two values differ only in invalid UTF-8 and a `max` over a `TimestampUTC` column decoding into the application's types on a fresh subscribe, after a reconnect and after an offline restart, each resting byte-identical to the replica's rows of its column | [#597](https://github.com/connetto-rs/connetto-rs/pull/597), [#604](https://github.com/connetto-rs/connetto-rs/pull/604), [#606](https://github.com/connetto-rs/connetto-rs/pull/606) |
 | R0 | done | | The always-on change-path counters in `counters.rs` and the `fanout_load` harness that priced the dispatch loop, with the ceiling measured as one sequential visibility round trip per subscriber per event and the lock wait at zero | [fanout_counters.rs](../crates/connetto-test-harness/tests/it/fanout_counters.rs), [fanout_load.rs](../crates/connetto-test-harness/tests/it/fanout_load.rs) | |
@@ -1535,6 +1536,89 @@ The CI job applies the scripts on a QEMU VM with `swtpm`. A copy of its disk att
 ### Done when
 
 Chapter 20 says for every artifact of its table how it is protected at rest and how an operator checks it, the CI job passes the clone test, and the server refuses every unacknowledged unencrypted location it can see.
+
+---
+
+## R121: a standalone replica with no server
+
+**Status.** NOT STARTED. Requested on 2026-12-03 by the APS procedure runner components (`earth-metabolome-initiative/aps-ui-components`, decisions D28 to D30 of its `plans/procedure-runner.md`), and designed with the maintainer the same day.
+
+**Blocked on** nothing.
+
+**Changes state.** Client tables, `_connetto_standalone` holding the snapshot a replica was seeded from. Server tables, none. Wire messages, `SyncStatus` gains `Standalone`, which bumps `PROTOCOL_VERSION`. Archive format, none, and an import into a standalone replica is refused.
+
+### Purpose
+
+A demo served as static files, as GitHub Pages serves them, has no connetto server, yet its components read through `use_live` and write through the replica as they do against a deployment. Today a client with no reachable server keeps every write pending forever, answers no aggregate, cannot start from rows nobody delivered, and has no way to show another person's writes arriving. This phase boots a replica from a snapshot built at build time, acting as a fixed identity, with every write final once the replica's policies and triggers accept it, and lets the page script a colleague whose writes arrive the way the server's rows do.
+
+### Decisions, taken with the maintainer
+
+1. **The snapshot is a seed applied like a first sync.** It carries the identity, the bundle's version and one zstd patchset of the seeded rows under their logical names, the bytes a server sends as `SnapshotPatch`. A boot opens a fresh replica from the build's own DDL through the ordinary open path, under a key minted on the device, then applies the seed under the write exemption with the server-wins resolver. A whole database image was rejected, because a durable replica is ciphertext under a key that does not exist at build time.
+2. **The colleague writes under the write exemption.** A call runs the application's Diesel statements with the caller functions answering the colleague, a user or an app installation, and the exemption raised, so row-level security is skipped as it is for every row a server delivers while the deployment's own triggers, the claim lock among them, still run and can refuse. Its rows reach live queries as any change does and are never the visitor's pending writes. Judging them by the colleague's own policies was rejected, because a replica holds one kind's policy copy and a tab's mirror lacks the colleague's grant rows.
+3. **The colleague runs in the worker, woken by committed changes.** In the browser the application registers its script from its worker entry point, and the script is woken by the first boot, its own timers and every committed write of the visitor. A UI event that writes nothing wakes nothing, so no tab-to-worker request carries script events.
+4. **A changed seed merges and a changed schema resets.** The replica records the snapshot it was seeded from. A snapshot whose seed changed under the same bundle version applies the difference as a delivery, every row of the new seed landing with the server-wins resolver and every row the old seed held and the new one dropped deleted, so the visitor's other rows stay. A snapshot of another bundle version resets the replica to it, since rows of the old shape cannot be carried and nothing is unsynced.
+5. **Standalone is a status of its own.** `SyncStatus::Standalone` is stated at open and never changes, so a component tells a demo apart from a lost server, shows the colleague's markers live, and marks nothing pending.
+
+### Design
+
+**The identity.** A standalone build names the values the replica binds for its caller, the caller function, the subject set, `NULL` for a caller holding no key, and the bot list, the wildcard for a person, under the signed-in copy. The snapshot carries them with the replica name, derived from the identity's serde encoding as a held credential's is. The colleague's identity names the same three values.
+
+**Writes are final where they commit.** A standalone connection installs no outbox triggers, so a write the replica's policies and triggers accept commits and nothing records it. A server-derived write a trigger brackets (R118 decision 8) stays as the trigger computed it, since no server will derive it again. The shared store is off, its tables living in `main` as a relay mirror's do, because one identity has nothing to share and an overlay exists only to wait for the server. `unsynced_work` is empty, so the components' pending marks never appear.
+
+**Every answer is local.** A replica with no server holds everything its caller sees, so `watch_value`, `watch_groups` and `watch_rows` re-execute against the replica on change, the path a device-private aggregate already takes. A subscription is recorded and never sent. A call that needs a server answers `ClientError::NotConnected` as it does offline, and a share-key change, an archive import and a forget are refused with `ClientError::Standalone`.
+
+**Reset.** A reset deletes every synced row and every tier row in one transaction under the exemption, applies the seed again, and refreshes every live query, with no reload.
+
+**The snapshot builder.** A native function in `connetto-client` opens a standalone replica of the bundle in memory with an empty seed, runs the application's seed closure through the colleague call, as many identities as the seed names, captures a session patchset over every synced table, renames it to logical names and returns the encoded snapshot. A build script or an `xtask` calls it and writes the bytes the page includes.
+
+**The browser.** `WebClientBuilder::standalone(snapshot)` boots the worker as a signed-in durable boot does, OPFS where the browser allows it and memory where it refuses, minting the replica key in the key store at first boot with the gate off. The hub is the terminal authority for the synced tier as it already is for the device-private tier, so a tab's synced mutation is applied, acknowledged and fanned out at once, with what the worker's triggers wrote. The boot hands the worker entry point a handle whose calls run the colleague's statements between hub requests and whose stream yields each committed change, and a tab resets through a request the hub serves.
+
+### Every event in every situation
+
+At boot, by what the replica entry holds.
+
+| Situation | Boot |
+|---|---|
+| No replica | Fresh open, seed applied, snapshot recorded, `Standalone` stated |
+| Seeded from this snapshot | Opened as it is |
+| Seeded from another seed under this bundle version | The seed difference applied as a delivery (decision 4), snapshot recorded |
+| Seeded under another bundle version or major | Wiped, then booted as with no replica |
+| A replica that is no standalone one | Refused with `ClientError::Standalone`, since its unsynced writes would be lost |
+| A replica whose key is gone | Wiped, then booted as with no replica, since nothing in it is unsynced |
+| OPFS refused | In memory, booted as with no replica on every load |
+
+While running, by event.
+
+| Event | Native or worker connection | Browser tab |
+|---|---|---|
+| Visitor write | Judged by the replica's policies and triggers, committed, nothing recorded, live queries refreshed | Sent to the hub, judged and committed there, acknowledged at once, its effect fanned out to every tab reading a touched table |
+| Colleague call | One transaction, caller functions answering the colleague, exemption up, triggers running, caller restored after commit or failure, live queries refreshed | Runs in the worker only, its effect fanned out like a visitor write |
+| Aggregate or re-executed row watch | Answered from the replica on every change | Answered from the mirror, which subscribes the tables the query reads |
+| Reset | Rows deleted and the seed applied in one transaction, live queries refreshed | A request the hub serves, fanned out as a full resync to every tab |
+| Share-key change, import, forget | Refused with `ClientError::Standalone` | Refused with `ClientError::Standalone` |
+| A call needing a server | `ClientError::NotConnected` | `ClientError::NotConnected` |
+| Tab attach | Not reachable | `Standalone` stated after the tab's acknowledgement with its identity |
+| Close or reload | The replica stays, durable or not by the storage chosen | The worker's replica stays |
+
+### Slices
+
+One pull request each, in this order, each recording its part in chapters 09 and 13.
+
+1. **This record.**
+2. **The standalone connection.** The snapshot type, `ClientBuilder::standalone` and its in-memory terminals, the seed applied at a fresh open, writes final where they commit, and `SyncStatus::Standalone` with the wire bump. Proven natively over a seed patchset the test builds, a visitor write a policy refuses refused, an accepted write leaving `unsynced_work` empty, a trigger-derived row kept, and every seeded row read back.
+3. **Local answers and reset.** Aggregates and re-executed row watches answered from the replica, and reset. Proven by a `watch_value` count following a write, and a reset restoring a seeded row the visitor deleted while live queries follow.
+4. **The colleague call and the snapshot builder**, the builder seeding through the call. Proven by a claim trigger stamping the colleague as editor, the visitor's caller restored after a failing call, a trigger refusing the colleague's write to a field the visitor holds, and a built snapshot booting with every row the seed closure wrote.
+5. **The durable standalone replica.** The durable stage, the recorded snapshot and every boot row of the table above. Proven natively over a file, one test per row.
+6. **The browser boot.** `WebClientBuilder::standalone` over OPFS and the memory fallback, and the hub as the synced tier's authority, with a `wasm-smoke` suite booting a snapshot, writing from a tab and reloading.
+7. **The worker's colleague and the tab's reset.** The worker handle and its change stream, the reset request, and the Leptos proof below.
+
+### Proof
+
+A Leptos page in the `wasm-smoke` suite boots a standalone snapshot with no network, reads every seeded row through `use_live`, writes as the visitor, keeps its rows across a reload until a reset, and shows a worker-side colleague's rows through the same live query.
+
+### Done when
+
+A static page boots a standalone snapshot in OPFS or in memory, writes with no pending mark, survives a reload and a redeploy by the rules above, resets on request, and shows a scripted colleague's writes live.
 
 ---
 
