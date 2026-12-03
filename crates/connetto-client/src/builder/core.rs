@@ -913,11 +913,11 @@ where
         );
         let config = fold_config_aspects(config, base.share_keys)
             .with_optional_content_hooks(base.content_hooks)
-            .with_standalone(true);
+            .with_standalone(seed);
         let tier = base.schema.local_tier_ddl().map(str::to_owned);
         let replica = in_memory_replica(tier.as_deref());
         let mut connection = open_driven_core(&replica, &base.schema, &config, true, None, None)?;
-        connection.apply_seed(&seed)?;
+        connection.apply_seed()?;
         Ok(connection)
     }
 }

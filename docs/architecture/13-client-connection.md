@@ -168,6 +168,10 @@ A demo served as static files has no server, yet its components read and write t
 
 **What needs a server is refused.** The connection states `SyncStatus::Standalone` at open and never changes it. `attach`, a share-key change and an archive import answer `ClientError::Standalone` with `StandaloneRefusal::Server`, `ShareKeys` and `Import`, and a subscription is recorded and never sent.
 
+**Every answer is local.** A standalone replica holds everything its caller sees, so `watch_value`, `watch_groups` and `watch_rows` re-execute their query against the replica on every change to a table it reads, the path a device-private aggregate takes, whatever tier the tables belong to.
+
+**A reset puts the snapshot back.** `reset_to_snapshot()` deletes every row of every application table in the replica and its device-private tier, then applies the seed again, in one transaction under the write exemption with foreign keys checked at the commit. `ConnettoClient::reset_to_snapshot()` then refreshes every live query reading a table the reset moved, with no reload. A replica with a server refuses it with `StandaloneRefusal::NotStandalone`.
+
 ## Framework adapters
 
 Every adapter crate gives a component one hook, `use_live(&source, spec)`, which follows a `LiveSpec` descriptor from a `LiveSource` and yields the spec's snapshot, `Vec<R>` for a row query, `Option<V>` for a scalar aggregate and a map for a grouped one, beside the error that ended it. A `ConnettoClient` is a source. The hook captures its arguments on first render, so a component remounts to follow another spec.
