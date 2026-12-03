@@ -382,3 +382,46 @@ fn a_reset_on_a_replica_with_a_server_is_refused() {
         Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
     ));
 }
+
+#[test]
+fn a_snapshot_with_no_row_boots_empty_and_resets_empty() {
+    let empty =
+        Snapshot::new(ALICE, schema().version(), seed(&[])).expect("the identity serializes");
+    let mut connection = builder()
+        .standalone(empty)
+        .open_driven()
+        .expect("an empty snapshot opens");
+    assert_eq!(order_rows(connection.conn()), Vec::new());
+    insert_order(connection.conn(), 1, ALICE).expect("alice inserts her own order");
+    connection.reset_to_snapshot().expect("the reset");
+    assert_eq!(
+        order_rows(connection.conn()),
+        Vec::new(),
+        "the reset leaves no row of an empty seed"
+    );
+}
+
+#[test]
+fn a_seed_the_replica_cannot_apply_is_refused_at_open() {
+    let unreadable = zstd::encode_all(&b"not a patchset"[..], 3).expect("compress the bytes");
+    let snapshot =
+        Snapshot::new(ALICE, schema().version(), unreadable).expect("the identity serializes");
+    assert!(matches!(
+        builder().standalone(snapshot).open_driven(),
+        Err(ClientError::Apply(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_reset_while_the_gate_is_locked_is_refused() {
+    let (client, pump) = running();
+    let client = client.client();
+    client
+        .enable_gate(None, std::sync::Arc::new(support::LockedMechanism::new()))
+        .await;
+    assert!(matches!(
+        client.reset_to_snapshot().await,
+        Err(ClientError::Locked)
+    ));
+    pump.abort();
+}

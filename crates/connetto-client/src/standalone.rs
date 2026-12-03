@@ -108,13 +108,13 @@ where
     /// Apply the snapshot's seed as a first sync applies a server's
     /// snapshot, rewritten onto the physical tables and landing under the
     /// write exemption with the server-wins resolver, so no policy judges a
-    /// seeded row and no translated trigger fires for one. A replica with a
-    /// server holds no seed and applies nothing.
+    /// seeded row and no translated trigger fires for one.
     ///
     /// # Errors
     ///
-    /// [`ClientError`] when the seed does not decompress or the replica
-    /// cannot apply it.
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::NotStandalone`]
+    /// on a replica with a server, and [`ClientError`] when the seed does not
+    /// decompress or the replica cannot apply it.
     pub(crate) fn apply_seed(&mut self) -> Result<(), ClientError> {
         let seed = self.physical_seed()?;
         let _exempt = ExemptWrites::raise(&self.write_flags);
@@ -133,9 +133,6 @@ where
     /// on a replica with a server, and [`ClientError`] when a row cannot be
     /// deleted or the seed cannot be applied, with nothing changed.
     pub fn reset_to_snapshot(&mut self) -> Result<(), ClientError> {
-        if !self.is_standalone() {
-            return Err(ClientError::Standalone(StandaloneRefusal::NotStandalone));
-        }
         let seed = self.physical_seed()?;
         let tier = self.tier_schema.map(|_| LOCAL_SCHEMA);
         let _exempt = ExemptWrites::raise(&self.write_flags);
@@ -170,11 +167,19 @@ where
     }
 
     /// The seed the config holds, decompressed and rewritten onto the
-    /// physical tables, absent when there is none or it holds no row.
+    /// physical tables, absent when it holds no row.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::NotStandalone`]
+    /// on a replica with a server, and [`ClientError`] when the seed does not
+    /// decompress or does not rewrite onto the physical tables.
     fn physical_seed(&self) -> Result<Option<Vec<u8>>, ClientError> {
-        let Some(seed) = &self.config.standalone else {
-            return Ok(None);
-        };
+        let seed = self
+            .config
+            .standalone
+            .as_ref()
+            .ok_or(ClientError::Standalone(StandaloneRefusal::NotStandalone))?;
         let bytes = zstd::decode_all(&seed[..])?;
         if bytes.is_empty() {
             return Ok(None);
