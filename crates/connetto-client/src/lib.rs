@@ -123,6 +123,7 @@ pub mod reconnect;
 mod replay;
 pub mod replica;
 pub mod share_keys;
+mod standalone;
 mod subscriptions;
 mod tier_migration;
 
@@ -170,7 +171,8 @@ pub use builder::sign_in::{AccountChooser, Keyring, KeyringAuth, StoredAuth};
 pub use builder::sign_in::{NativeSignIn, NoKeyring};
 pub use builder::{
     AttachContent, ClientBuilder, ContentPlace, CoreClient, CoreDurable, CorePump, CoreSignedIn,
-    Gate, Located, REPLICA_PREFIX, ReplicaPlace, SyncSchema, SyncTuning, TierStepRefused,
+    CoreStandalone, Gate, Located, REPLICA_PREFIX, ReplicaPlace, SyncSchema, SyncTuning,
+    TierStepRefused,
 };
 pub use cipher::{ReplicaKey, UnlockError};
 pub use drain::DrainTimer;
@@ -201,6 +203,7 @@ pub use replica::{
     Encrypted, IDENTITY_RECORD, InMemory, Replica, ReplicaStorage, Tier, decode_identity,
     device_key_record, encode_identity, is_reserved_record, replica_db_name, shared_store_name,
 };
+pub use standalone::{Snapshot, StandaloneRefusal};
 pub use teardown::WipePart;
 use tier_migration::TierPlan;
 pub use tier_migration::{TierFailure, TierStep, TierStepError};
@@ -399,6 +402,10 @@ pub enum ClientError {
     /// meets this keeps working and retries when a transport arrives.
     #[error("not connected: this operation needs a server")]
     NotConnected,
+    /// A standalone replica refused the operation, since it has no server
+    /// and acts as the identity its snapshot fixed (R121).
+    #[error("refused on a standalone replica: {0}")]
+    Standalone(StandaloneRefusal),
     /// The opening handshake drew no answer within the answer bound, so the
     /// transport is dropped and the dial goes out again.
     #[error("the handshake drew no answer within the answer bound")]
@@ -1195,6 +1202,9 @@ pub(crate) struct ClientConfig {
     /// Whether this connection mirrors a relay's worker, which holds the share
     /// keys, so a key change travels to the relay instead of committing here.
     relay_mirror: bool,
+    /// Whether the replica was booted from a snapshot with no server, so no
+    /// outbox trigger records a write and every write is final (R121).
+    standalone: bool,
     /// The content layer's hooks for its unsent files: an old major's across
     /// a rebuild and its drain (R31), and every one for the unsynced
     /// snapshot. A build that attaches no content uses
@@ -1242,6 +1252,7 @@ impl ClientConfig {
             shared_tables: HashSet::new(),
             connection_ddl: None,
             relay_mirror: false,
+            standalone: false,
             content_hooks: ContentHooks::NONE,
             tier_plan: None,
             unset: connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -1346,6 +1357,23 @@ impl ClientConfig {
     pub(crate) fn with_relay_mirror(mut self, relay_mirror: bool) -> Self {
         self.relay_mirror = relay_mirror;
         self
+    }
+
+    /// Mark the connection as a standalone replica (R121).
+    #[must_use]
+    pub(crate) fn with_standalone(mut self, standalone: bool) -> Self {
+        self.standalone = standalone;
+        self
+    }
+
+    /// The sync status a connection states at open, `Standalone` for a
+    /// replica with no server and `Offline` before any server answered.
+    fn initial_status(&self) -> SyncStatus {
+        if self.standalone {
+            SyncStatus::Standalone
+        } else {
+            SyncStatus::Offline
+        }
     }
 
     /// Schema version for staleness detection, or `None` to opt out.
@@ -5808,8 +5836,8 @@ where
         resume: Option<Cursor>,
     ) -> Result<Self, ClientError> {
         let mut conn = Self::open_inner(replica, Boot::Fresh(sqlite_ddl), config, resume)?;
-        conn.notices
-            .push_back(ClientEvent::SyncStatus(SyncStatus::Offline));
+        let status = config.initial_status();
+        conn.notices.push_back(ClientEvent::SyncStatus(status));
         Ok(conn)
     }
 
@@ -5833,8 +5861,8 @@ where
         resume: Option<Cursor>,
     ) -> Result<Self, ClientError> {
         let mut conn = Self::open_inner(replica, Boot::Existing(sqlite_ddl), config, resume)?;
-        conn.notices
-            .push_back(ClientEvent::SyncStatus(SyncStatus::Offline));
+        let status = config.initial_status();
+        conn.notices.push_back(ClientEvent::SyncStatus(status));
         Ok(conn)
     }
 
@@ -5962,11 +5990,14 @@ where
         let apply_staging: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
         let apply_counting = Arc::new(AtomicBool::new(false));
         // A write a previous run committed and never pushed is still in the
-        // outbox, and the next flush uploads it.
+        // outbox, and the next flush uploads it. A standalone replica records
+        // nothing, so a write is final where it commits.
         let dirty = Arc::new(AtomicBool::new(outbox::holds_writes(&mut db)?));
-        outbox::install(&mut db)?;
-        if !config.shared_tables.is_empty() {
-            outbox::install_shared(&mut db, &config.client_id, &config.shared_tables)?;
+        if !config.standalone {
+            outbox::install(&mut db)?;
+            if !config.shared_tables.is_empty() {
+                outbox::install_shared(&mut db, &config.client_id, &config.shared_tables)?;
+            }
         }
         let schema_open = Arc::new(AtomicBool::new(false));
         outbox::guard_schema(&mut db, &schema_open);
@@ -6284,7 +6315,10 @@ where
     /// [`ClientError`] on a transport or handshake failure. The connection
     /// keeps whatever it had, so a caller can try again with another
     /// transport, and one that had nothing stays usable for local reads.
+    /// [`ClientError::Standalone`] on a standalone replica, which has no
+    /// server.
     pub async fn attach(&mut self, mut transport: T) -> Result<(), ClientError> {
+        self.refuse_standalone(StandaloneRefusal::Server)?;
         self.derived_settlements.clear();
         let now = clock::now_secs(&mut self.db)?;
         // Durable authorization is loaded before the first handshake.
@@ -10004,6 +10038,7 @@ where
         subject: &CapabilitySubject<K>,
     ) -> Result<(), ClientError> {
         self.refuse_relay_mirror_change()?;
+        self.refuse_standalone(StandaloneRefusal::ShareKeys)?;
         self.add_rendered_share_key(grant, subject.key().to_string())
             .await
             .map(drop)
@@ -10019,6 +10054,7 @@ where
         subject: &CapabilitySubject<K>,
     ) -> Result<(), ClientError> {
         self.refuse_relay_mirror_change()?;
+        self.refuse_standalone(StandaloneRefusal::ShareKeys)?;
         self.remove_rendered_share_key(&subject.key().to_string())
             .await
             .map(drop)
@@ -10035,6 +10071,7 @@ where
         change: &ShareKeyChange,
     ) -> Result<bool, ClientError> {
         self.refuse_relay_mirror_change()?;
+        self.refuse_standalone(StandaloneRefusal::ShareKeys)?;
         match change {
             ShareKeyChange::Add { grant, subject } => {
                 self.add_rendered_share_key(grant, subject.clone()).await
@@ -10559,7 +10596,9 @@ where
                 return Err(ClientError::UnpushedWrites { tables });
             }
             check_recorded_tables(db, "main", unrecorded)?;
-            outbox::install(db)?;
+            if !self.config.standalone {
+                outbox::install(db)?;
+            }
             internal_tables_in(db, "main", helpers)
         })?;
         self.internal_tables
@@ -10573,7 +10612,8 @@ where
         self.last_cursor.as_ref()
     }
 
-    /// Whether this replica has ever received data from a server.
+    /// Whether this replica has ever received data from a server, or from the
+    /// snapshot a standalone replica was booted from.
     ///
     /// False on a first run that has never reached one. An empty read then
     /// means the rows were never fetched, not that there are none, and only
@@ -10582,7 +10622,7 @@ where
     /// without a server.
     #[must_use]
     pub const fn has_ever_synced(&self) -> bool {
-        self.last_cursor.is_some()
+        self.last_cursor.is_some() || self.config.standalone
     }
     /// The writer selected for the next locally queued mutation.
     pub fn mutation_writer(&mut self) -> WriterRef {
@@ -11477,10 +11517,13 @@ where
     /// format or version, one made under a different schema, one belonging to
     /// another account, a queue longer than this build holds, or a table this
     /// build does not have.
+    /// [`ClientError::Standalone`] on a standalone replica, whose writes have
+    /// no server to go to.
     pub fn import_local_data<R: std::io::Read + std::io::Seek>(
         &mut self,
         source: R,
     ) -> Result<ImportPlan<R>, ClientError> {
+        self.refuse_standalone(StandaloneRefusal::Import)?;
         let (archive, reader) = archive::open(source)?;
         validate_archive_compat(
             &archive,

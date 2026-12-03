@@ -24,6 +24,10 @@ pub enum SyncStatus {
     /// queued writes go up when one arrives.
     #[default]
     Offline,
+    /// No server exists. The replica was booted from a snapshot, its writes
+    /// are final where they commit and nothing is ever pending. Stated at
+    /// open and never changed.
+    Standalone,
 }
 
 /// Why live delivery has paused.

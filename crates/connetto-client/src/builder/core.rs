@@ -41,6 +41,7 @@ use crate::replica::provision_replica_key;
 use crate::share_keys::{
     ErasedShareKeyStore, ShareKeyPersistence, ShareKeySet, ShareKeyStore, share_key_record,
 };
+use crate::standalone::{Snapshot, StandaloneRefusal};
 use crate::{AccessTokenSource, ClientConfig, ClientError, ConnettoConnection, ContentHooks};
 use crate::{GateAskOutcome, GateMechanism};
 
@@ -680,6 +681,25 @@ where
             share_key_store: None,
         }
     }
+
+    /// Boot from `snapshot` with no server, moving the build to the
+    /// standalone stage, whose replica is the signed-in copy acting as the
+    /// snapshot's identity (R121).
+    ///
+    /// The dialer is never called. The shared store is off, its tables
+    /// living in the replica, since one identity has nothing to share.
+    #[must_use]
+    pub fn standalone(mut self, snapshot: Snapshot) -> CoreStandalone<T> {
+        self.base.schema = self
+            .base
+            .schema
+            .acting_as(CallerKind::Authenticated)
+            .with_shared_store(false);
+        CoreStandalone {
+            base: self.base,
+            snapshot,
+        }
+    }
 }
 
 /// The signed-in stage of a platform-neutral build, with a credential named
@@ -827,6 +847,78 @@ where
             replica: DrivenReplica::InMemory,
             share_key_store: None,
         }
+    }
+}
+
+/// The standalone stage of a platform-neutral build, a replica booted from a
+/// snapshot with no server (R121).
+///
+/// The replica acts as the snapshot's identity, a write its policies and
+/// triggers accept is final where it commits, and the connection states
+/// [`SyncStatus::Standalone`](connetto_core::messages::SyncStatus::Standalone).
+/// The terminals open in memory, so every open starts from the seed.
+pub struct CoreStandalone<T: Transport> {
+    base: Base<T, ()>,
+    snapshot: Snapshot,
+}
+
+impl<T> CoreStandalone<T>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: Display,
+{
+    /// Open in memory, returning the running client beside the pump future
+    /// that keeps it running. The pump dials nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_driven`](Self::open_driven).
+    pub fn open_with_pump(self) -> Result<(CoreClient<T>, CorePump), ClientError> {
+        let (client, pump) = ConnettoClient::with_pump(self.open_driven()?);
+        Ok((
+            CoreClient {
+                client,
+                content: None,
+                custody: Custody::Ephemeral,
+            },
+            Box::pin(pump),
+        ))
+    }
+
+    /// Open in memory with the seed applied, returning the unstarted
+    /// connection for a caller that drives it frame by frame.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::AnotherBundle`]
+    /// when the snapshot was built for another bundle, and [`ClientError`] on
+    /// a database failure or a seed the replica cannot apply.
+    pub fn open_driven(self) -> Result<ConnettoConnection<T>, ClientError> {
+        let Self { base, snapshot } = self;
+        let (caller, replica_name, bundle, seed) = snapshot.into_parts();
+        let build = base.schema.version();
+        if bundle != build {
+            return Err(ClientError::Standalone(StandaloneRefusal::AnotherBundle {
+                snapshot: bundle,
+                build,
+            }));
+        }
+        let config = build_config(
+            &base.schema,
+            &base.tuning,
+            &replica_name,
+            None,
+            Some(&caller),
+            Custody::Ephemeral,
+        );
+        let config = fold_config_aspects(config, base.share_keys)
+            .with_optional_content_hooks(base.content_hooks)
+            .with_standalone(true);
+        let tier = base.schema.local_tier_ddl().map(str::to_owned);
+        let replica = in_memory_replica(tier.as_deref());
+        let mut connection = open_driven_core(&replica, &base.schema, &config, true, None, None)?;
+        connection.apply_seed(&seed)?;
+        Ok(connection)
     }
 }
 
