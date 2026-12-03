@@ -81,12 +81,11 @@ pub(super) async fn session_bus() -> Option<zbus::Connection> {
         .then_some(bus)
 }
 
-/// Makes the default collection exist and unlocked, through prompts that are
-/// dismissed once `bound` passes.
+/// Make the default collection available, refusing scoped calls that need a prompt.
 pub(super) async fn ensure_default(
     bus: &zbus::Connection,
     bound: Duration,
-    service: &str,
+    _service: &str,
 ) -> Result<(), ClientError> {
     let secrets = SecretsProxy::new(bus).await.map_err(dbus_error)?;
     let mut collection = secrets
@@ -94,7 +93,7 @@ pub(super) async fn ensure_default(
         .await
         .map_err(dbus_error)?;
     if collection.as_str() == NONE {
-        if super::is_background(service) {
+        if crate::headless::active() {
             return Err(ClientError::Locked);
         }
         let properties = HashMap::from([(LABEL_PROPERTY, Value::from(DEFAULT_LABEL))]);
@@ -104,7 +103,7 @@ pub(super) async fn ensure_default(
             .map_err(dbus_error)?;
         collection = if created.as_str() == NONE {
             OwnedObjectPath::try_from(run_prompt(bus, prompt, bound).await?)
-                .map_err(|err| backend_error("the created collection", err))?
+                .map_err(|error| backend_error("the created collection", error))?
         } else {
             created
         };
@@ -119,7 +118,7 @@ pub(super) async fn ensure_default(
         .await
         .map_err(dbus_error)?;
     if locked {
-        if super::is_background(service) {
+        if crate::headless::active() {
             return Err(ClientError::Locked);
         }
         let (_, prompt) = secrets

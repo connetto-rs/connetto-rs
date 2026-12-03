@@ -23,20 +23,26 @@ pub(super) struct Sandbox {
 }
 
 impl Sandbox {
+    /// Open the portal-backed keyring for an interactive caller.
     pub(super) async fn open() -> Result<Self, ClientError> {
+        if crate::headless::active() {
+            return Err(ClientError::Locked);
+        }
         let bus = zbus::Connection::session()
             .await
-            .map_err(|err| backend_error("the session bus", err))?;
+            .map_err(|error| backend_error("the session bus", error))?;
         Self::open_with(&bus, super::secret_service::PROMPT_BOUND, keyring_path()).await
     }
 
-    /// The keyring at `path`, opened with the secret the portal on `bus` hands
-    /// over within `bound`.
+    /// Open the keyring at `path` with the portal's secret within `bound`.
     pub(super) async fn open_with(
         bus: &zbus::Connection,
         bound: Duration,
         path: Option<PathBuf>,
     ) -> Result<Self, ClientError> {
+        if crate::headless::active() {
+            return Err(ClientError::Locked);
+        }
         let path = path.ok_or_else(|| {
             SecretStoreError::Backend(
                 "the sandbox has no data directory for its keyring".to_owned(),
@@ -58,10 +64,14 @@ impl Sandbox {
         Ok(sandbox)
     }
 
+    /// Reopen the file while refusing scoped sandbox access.
     async fn keyring(&self) -> Result<UnlockedKeyring, ClientError> {
+        if crate::headless::active() {
+            return Err(ClientError::Locked);
+        }
         UnlockedKeyring::load(&self.path, self.secret.clone())
             .await
-            .map_err(|err| backend_error("the sandbox keyring", err))
+            .map_err(|error| backend_error("the sandbox keyring", error))
     }
 
     pub(super) async fn read(

@@ -24,6 +24,7 @@ CREATE TABLE notes (id INT PRIMARY KEY, label TEXT);";
 /// The bound every wait in these tests runs under.
 const BOUND: Duration = Duration::from_secs(10);
 
+/// The schema every build in these tests syncs.
 fn schema() -> SyncSchema {
     SyncSchema::new(
         connetto_translate::translate::<String, connetto_core::bots::TextIds>(
@@ -138,6 +139,7 @@ impl ReplicaKeyStore for SharedKeyStore {
     }
 }
 
+/// The held credential every build in these tests signs in with.
 fn credential() -> HeldCredential {
     HeldCredential::new(Grant::new("user:bob"), "bob").expect("the credential holds")
 }

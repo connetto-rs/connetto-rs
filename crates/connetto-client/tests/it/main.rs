@@ -86,6 +86,9 @@ mod mutation_replay;
 #[cfg(feature = "native-auth")]
 mod native_auth;
 
+#[cfg(feature = "native-auth")]
+mod refresh_cancel;
+
 mod never_synced;
 
 mod offline_start;

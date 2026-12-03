@@ -183,6 +183,11 @@ pub trait RefreshTokenStore {
     /// Store-specific error.
     type Error: core::fmt::Debug + core::fmt::Display + Send + Sync + 'static;
 
+    /// A globally unique backing-store identity shared by independent wrappers, or `None` to use each wrapper's identity.
+    fn storage_identity(&self) -> Option<&str> {
+        None
+    }
+
     /// The token stored for `account`, or `None` when none was stored.
     ///
     /// # Errors

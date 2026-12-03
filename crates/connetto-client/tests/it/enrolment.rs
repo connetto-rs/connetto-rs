@@ -91,6 +91,7 @@ const APP_CLOCK_BEHIND: &str = "r74-clock-behind";
 const APP_CLOCK_AHEAD: &str = "r74-clock-ahead";
 const APP_ATTESTATION: &str = "r74-attestation";
 const APP_LOST_KEY: &str = "r74-lost-key";
+const APP_ADOPTED: &str = "pushup-adopted";
 #[cfg(feature = "peer")]
 const APP_PEER_A: &str = "r76-peer-a";
 #[cfg(feature = "peer")]
@@ -183,6 +184,7 @@ async fn enrolment_phase() {
         "clock-ahead" => Box::pin(clock_ahead()).await,
         "attestation" => Box::pin(attestation()).await,
         "lost-key" => Box::pin(lost_key()).await,
+        "adopted" => Box::pin(adopted()).await,
         #[cfg(feature = "peer")]
         "peer" => Box::pin(peer_report()).await,
         "wd-tail-bind" => Box::pin(wd_tail_bind()).await,
@@ -1545,6 +1547,72 @@ async fn restart() {
     let records = records(&fixture).await;
     assert_eq!(records.len(), 1, "the restart re-enrols nothing");
     second.close().await;
+}
+
+/// A launch that adopts a background run starts the device tasks the run left out.
+#[test]
+fn an_adopting_launch_starts_the_device_tasks_the_run_left_out() {
+    run_phase("adopted");
+}
+
+async fn adopted() {
+    let fixture = Fixture::acquire().await;
+    let (base, service, _idp) = spawn_auth(&fixture).await;
+    let (addr, _server) = sync_server(&fixture, &service, DeviceCertConfig::new(issuer())).await;
+    let dir = tempdir().expect("a data directory");
+
+    let (client, pump) = Box::pin(
+        signed_in(
+            addr,
+            fresh_login(&base, APP_ADOPTED, "enrol-user"),
+            dir.path(),
+        )
+        .connect_with_pump(),
+    )
+    .await
+    .expect("the signed-in build connects");
+    let pump = tokio::spawn(pump);
+    let first = wait_for_certificate(&client, BOUND)
+        .await
+        .expect("the enrolment grants");
+    client.close().await;
+    tokio::time::timeout(BOUND, pump)
+        .await
+        .expect("the first launch's pump ends after its close")
+        .expect("the pump task");
+
+    let run = tokio::spawn(
+        signed_in(addr, last_used(&base, APP_ADOPTED), dir.path())
+            .catch_up_in_background(tokio::time::Instant::now() + BOUND),
+    );
+    // The run registers once its stored-account read returns, long before this sleep ends.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (adopted, pump) =
+        Box::pin(signed_in(addr, last_used(&base, APP_ADOPTED), dir.path()).connect_with_pump())
+            .await
+            .expect("the launch adopts the running client");
+    assert_eq!(
+        tokio::time::timeout(BOUND, run)
+            .await
+            .expect("the run answers within its bound")
+            .expect("the run task")
+            .expect("the run answers"),
+        connetto_client::BackgroundOutcome::Adopted
+    );
+    let held = adopted
+        .device_certificate()
+        .expect("the adopting launch started the device tasks");
+    assert_eq!(
+        held.serial(),
+        first.serial(),
+        "the stored certificate is held"
+    );
+    let pump = tokio::spawn(pump);
+    adopted.close().await;
+    tokio::time::timeout(BOUND, pump)
+        .await
+        .expect("the adopted pump ends after its close")
+        .expect("the pump task");
 }
 
 /// A build whose server is unreachable refuses the reissue as offline and

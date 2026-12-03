@@ -1170,6 +1170,29 @@ async fn a_background_run_whose_account_store_is_locked_answers_gated() {
     assert_eq!(outcome, connetto_client::BackgroundOutcome::Gated);
 }
 
+#[tokio::test]
+async fn a_background_entry_beside_an_open_client_answers_foreground_before_its_own_refusals() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let credential = connetto_client::HeldCredential::new(Grant::new("user:open"), "open")
+        .expect("the credential holds");
+    let (client, pump) = Box::pin(offline_builder().signed_in(credential).connect_with_pump())
+        .await
+        .expect("the in-memory client opens");
+    let pump = tokio::spawn(pump);
+    let outcome = background_outcome(
+        Auth::new("http://127.0.0.1:1", MOCK_OAUTH_PROVIDER)
+            .with_account(AccountChoice::LastUsed)
+            .refresh_store(SharedRefreshStore::default()),
+    )
+    .await;
+    assert_eq!(outcome, connetto_client::BackgroundOutcome::Foreground);
+    client.close().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), pump)
+        .await
+        .expect("the pump ends after the close")
+        .expect("the pump task");
+}
+
 /// The default account choice signs back in as the account this device used
 /// last, silently, through the refresh token the first build stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

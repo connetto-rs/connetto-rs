@@ -120,28 +120,12 @@ impl Environment {
     }
 }
 
-static BACKGROUND: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(parking_lot::Mutex::default);
-
-/// Set whether this service may unlock the desktop collection.
-pub(super) fn background(service: &str, enabled: bool) {
-    let mut services = BACKGROUND.lock();
-    if enabled {
-        services.insert(service.to_owned());
-    } else {
-        services.remove(service);
-    }
-}
-
-/// Whether this service must leave the desktop collection locked.
-fn is_background(service: &str) -> bool {
-    BACKGROUND.lock().contains(service)
-}
-
 /// A store resolved at first use, since reaching one awaits.
 pub(crate) struct Store {
     named: Option<LinuxStore>,
     opened: tokio::sync::OnceCell<Opened>,
+    read_ungated:
+        parking_lot::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 }
 
 enum Opened {
@@ -155,30 +139,42 @@ enum Opened {
 }
 
 impl Store {
+    /// Resolve the platform store at its first operation.
     pub(crate) fn detect() -> Self {
         Self {
             named: None,
             opened: tokio::sync::OnceCell::new(),
+            read_ungated: parking_lot::Mutex::default(),
         }
     }
 
+    /// Resolve the named store at its first operation.
     pub(crate) fn named(store: LinuxStore) -> Self {
         Self {
             named: Some(store),
             opened: tokio::sync::OnceCell::new(),
+            read_ungated: parking_lot::Mutex::default(),
         }
     }
 
+    /// Resolve the store while refusing sandbox access inside the no-prompt scope.
     async fn opened(&self, service: &str) -> Result<&Opened, ClientError> {
-        self.opened
+        let opened = self
+            .opened
             .get_or_try_init(|| async {
-                let env = Environment::of_process();
+                let environment = Environment::of_process();
                 match &self.named {
-                    Some(store) => open_named(store, &env, service).await,
-                    None => detect(&env, secret_service::session_bus().await, service).await,
+                    Some(store) => open_named(store, &environment, service).await,
+                    None => {
+                        detect(&environment, secret_service::session_bus().await, service).await
+                    }
                 }
             })
-            .await
+            .await?;
+        if crate::headless::active() && matches!(opened, Opened::Sandbox(_)) {
+            return Err(ClientError::Locked);
+        }
+        Ok(opened)
     }
 
     pub(crate) async fn backend(&self, service: &str) -> Result<Backend, ClientError> {
@@ -201,12 +197,13 @@ impl Store {
         })
     }
 
+    /// Read a record while refusing scoped secret misses.
     pub(crate) async fn read(
         &self,
         service: &str,
         name: &str,
     ) -> Result<Option<String>, ClientError> {
-        match self.opened(service).await? {
+        let secret = match self.opened(service).await? {
             Opened::SecretService(store) => store.read(service, name).await,
             Opened::Sandbox(store) => store.read(service, name).await,
             Opened::Sealed { files, .. } => files
@@ -216,39 +213,73 @@ impl Store {
             Opened::Keyutils(store) => match keyutils_entry(store, service, name)?.get_password() {
                 Ok(secret) => Ok(Some(secret)),
                 Err(keyring_core::Error::NoEntry) => Ok(None),
-                Err(err) => Err(backend_error("keyutils load", err)),
+                Err(error) => Err(backend_error("keyutils load", error)),
             },
+        }?;
+        if crate::headless::active() && !crate::replica::is_ungated_record(name) {
+            let secret = secret.ok_or(ClientError::Locked)?;
+            let mut services = self.read_ungated.lock();
+            if let Some(names) = services.get_mut(service) {
+                if !names.contains(name) {
+                    names.insert(name.to_owned());
+                }
+            } else {
+                services.insert(
+                    service.to_owned(),
+                    std::collections::HashSet::from([name.to_owned()]),
+                );
+            }
+            return Ok(Some(secret));
         }
+        Ok(secret)
     }
 
+    /// Store a record, permitting scoped secret writes only after an ungated read.
     pub(crate) async fn write(
         &self,
         service: &str,
         name: &str,
         secret: &str,
     ) -> Result<(), ClientError> {
+        if crate::headless::active()
+            && !crate::replica::is_ungated_record(name)
+            && !self
+                .read_ungated
+                .lock()
+                .get(service)
+                .is_some_and(|names| names.contains(name))
+        {
+            return Err(ClientError::Locked);
+        }
         match self.opened(service).await? {
             Opened::SecretService(store) => store.write(service, name, secret).await,
             Opened::Sandbox(store) => store.write(service, name, secret).await,
             Opened::Sealed { files, .. } => files.write(service, name, secret.as_bytes()),
             Opened::Keyutils(store) => keyutils_entry(store, service, name)?
                 .set_password(secret)
-                .map_err(|err| backend_error("keyutils store", err)),
+                .map_err(|error| backend_error("keyutils store", error)),
         }
     }
 
+    /// Delete a record and its scoped write permission.
     pub(crate) async fn clear(&self, service: &str, name: &str) -> Result<(), ClientError> {
-        match self.opened(service).await? {
+        let result = match self.opened(service).await? {
             Opened::SecretService(store) => store.clear(service, name).await,
             Opened::Sandbox(store) => store.clear(service, name).await,
             Opened::Sealed { files, .. } => files.clear(service, name),
             Opened::Keyutils(store) => {
                 match keyutils_entry(store, service, name)?.delete_credential() {
                     Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-                    Err(err) => Err(backend_error("keyutils clear", err)),
+                    Err(error) => Err(backend_error("keyutils clear", error)),
                 }
             }
+        };
+        if result.is_ok()
+            && let Some(names) = self.read_ungated.lock().get_mut(service)
+        {
+            names.remove(name);
         }
+        result
     }
 }
 

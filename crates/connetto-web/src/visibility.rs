@@ -70,10 +70,7 @@ fn decode(message: &str) -> Option<Report> {
     })
 }
 
-/// Tell the worker the server holds changes it has not fetched, page side,
-/// as a push or a dropped-messages notice the page received says. The
-/// worker's hub then probes its link or ends its backoff, as
-/// [`RelayHub::catch_up`] does.
+/// Tell the worker to fetch server changes through [`RelayHub::catch_up`].
 pub fn report_wake() {
     let Ok(channel) = BroadcastChannel::new(VISIBILITY_CHANNEL) else {
         tracing::error!("visibility: the visibility channel could not be opened");

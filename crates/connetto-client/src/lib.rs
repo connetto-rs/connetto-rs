@@ -93,6 +93,8 @@ mod enrolment;
 mod exchange;
 mod grant_expiry;
 pub mod harden;
+#[cfg(feature = "native-transport")]
+mod headless;
 mod holdings;
 #[cfg(feature = "peer")]
 mod hotspot;

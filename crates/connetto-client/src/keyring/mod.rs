@@ -94,6 +94,11 @@ impl Keyring {
         }
     }
 
+    /// The service shared by every wrapper over these credentials.
+    pub(crate) fn service(&self) -> &str {
+        &self.service
+    }
+
     /// The store the application named.
     #[cfg(target_os = "linux")]
     pub(crate) fn with_linux_store(service: impl Into<String>, store: LinuxStore) -> Self {
@@ -153,6 +158,9 @@ impl Keyring {
         )
     )]
     pub(crate) fn take_lost(&self) -> bool {
+        if crate::headless::active() {
+            return false;
+        }
         #[cfg(any(target_os = "android", target_os = "windows"))]
         {
             gated::take_lost(&self.service)
@@ -399,17 +407,19 @@ mod gated {
         Ok(gate)
     }
 
-    /// Run `op` on the service's gate off the async runtime, since a gated
-    /// keychain call blocks while its sheet is up.
-    pub(super) async fn blocking<R, F>(service: &str, op: F) -> Result<R, ClientError>
+    /// Run `operation` off the async runtime with the caller's prompt policy.
+    pub(super) async fn blocking<R, F>(service: &str, operation: F) -> Result<R, ClientError>
     where
         R: Send + 'static,
         F: FnOnce(&Gate) -> Result<R, ClientError> + Send + 'static,
     {
         let gate = gate(service)?;
-        tokio::task::spawn_blocking(move || op(&gate))
-            .await
-            .map_err(|err| ClientError::Auth(format!("keychain task: {err}")))?
+        let headless = crate::headless::active();
+        tokio::task::spawn_blocking(move || {
+            crate::headless::ACTIVE.sync_scope(headless, || operation(&gate))
+        })
+        .await
+        .map_err(|error| ClientError::Auth(format!("keychain task: {error}")))?
     }
 
     /// Give the service's gated store the prompt it opens through.
@@ -458,12 +468,6 @@ mod gated {
             .is_gated()
             .then(|| Arc::new(KeyringMechanism::new(gate)) as Arc<dyn GateMechanism>))
     }
-
-    /// Restrict the service to its ungated secrets without a mechanism.
-    pub(super) fn arm_background(service: &str) -> Result<(), ClientError> {
-        gate(service)?.background();
-        Ok(())
-    }
 }
 
 /// Apply the application's gate setting to `service`'s secrets and hand back
@@ -506,47 +510,7 @@ pub(crate) fn arm_gate(
     )))]
     {
         let _ = (service, on);
-        #[cfg(target_os = "linux")]
-        linux::background(service, false);
         Ok(None)
-    }
-}
-
-/// Restrict `service` to secret access that never prompts.
-#[cfg_attr(
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-        target_os = "windows"
-    )),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "only the gated platforms can fail to open the store"
-    )
-)]
-pub(crate) fn arm_background(service: &str) -> Result<(), ClientError> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-        target_os = "windows"
-    ))]
-    {
-        gated::arm_background(service)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-        target_os = "windows"
-    )))]
-    {
-        #[cfg(target_os = "linux")]
-        linux::background(service, true);
-        #[cfg(not(target_os = "linux"))]
-        let _ = service;
-        Ok(())
     }
 }
 

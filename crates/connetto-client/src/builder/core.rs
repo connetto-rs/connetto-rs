@@ -712,6 +712,16 @@ where
     pub async fn connect_with_pump(
         self,
     ) -> Result<(CoreClient<T, C::Handle>, CorePump), ClientError> {
+        #[cfg(feature = "native-transport")]
+        return registered(None, Box::pin(self.connect_unregistered())).await;
+        #[cfg(not(feature = "native-transport"))]
+        self.connect_unregistered().await
+    }
+
+    /// [`connect_with_pump`](Self::connect_with_pump) for a caller that holds the process registry entry itself.
+    pub(crate) async fn connect_unregistered(
+        self,
+    ) -> Result<(CoreClient<T, C::Handle>, CorePump), ClientError> {
         let (name, caller, login, token_source) = self.credential.into_parts();
         let tier = self.base.schema.local_tier_ddl().map(str::to_owned);
         let replica = in_memory_replica(tier.as_deref());
@@ -969,13 +979,26 @@ where
     /// [`ClientError`] on a key, dial, database, or handshake failure, and
     /// [`ClientError::ReplicaKeyMissing`] when the store holds no key for an
     /// existing replica, or for a fresh one on a platform that cannot mint.
+    pub async fn connect_with_pump(
+        self,
+    ) -> Result<(CoreClient<T, C::Handle>, CorePump), ClientError> {
+        #[cfg(feature = "native-transport")]
+        {
+            let path = self.place.locate(self.credential.replica_name())?.url;
+            registered(Some(path), Box::pin(self.connect_unregistered())).await
+        }
+        #[cfg(not(feature = "native-transport"))]
+        self.connect_unregistered().await
+    }
+
+    /// [`connect_with_pump`](Self::connect_with_pump) for a caller that holds the process registry entry itself.
     #[tracing::instrument(
         name = "client_startup",
         level = "debug",
         skip_all,
         fields(startup_id = tracing::field::Empty)
     )]
-    pub async fn connect_with_pump(
+    pub(crate) async fn connect_unregistered(
         self,
     ) -> Result<(CoreClient<T, C::Handle>, CorePump), ClientError> {
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -1582,6 +1605,28 @@ where
         },
         pump,
     ))
+}
+
+/// Open a client through `open` while holding an entry in the process registry, keyed by the replica at `path`.
+#[cfg(feature = "native-transport")]
+async fn registered<T, H>(
+    path: Option<String>,
+    open: impl Future<Output = Result<(CoreClient<T, H>, CorePump), ClientError>>,
+) -> Result<(CoreClient<T, H>, CorePump), ClientError>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: Display,
+    H: 'static,
+{
+    let super::background::LaunchClaim::Open(slot) = super::background::PROCESS
+        .claim_launch::<CoreClient<T, H>>(path.as_deref())
+        .await?
+    else {
+        unreachable!("a run only hands over a native client")
+    };
+    let (client, pump) = open.await?;
+    slot.opened(path, client.client().catch_up_target());
+    Ok((client, slot.held_by(pump)))
 }
 
 /// Resolve the launch prompt before the client is handed back, as the

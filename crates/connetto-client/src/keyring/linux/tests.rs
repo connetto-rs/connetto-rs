@@ -542,18 +542,22 @@ impl Prompt {
     ) -> zbus::Result<()>;
 }
 
+/// Scoped calls cannot create or unlock collections and leave launch calls interactive.
 #[tokio::test]
 async fn background_refuses_a_locked_or_missing_collection_without_prompting() {
     for has_default in [true, false] {
         let service = format!("background-collection-{has_default}");
         let (fake, bus) = FakeSecretService::start_with(Answer::Complete, has_default).await;
-        super::background(&service, true);
         assert!(matches!(
-            super::secret_service::ensure_default(&bus, Duration::from_secs(5), &service).await,
+            crate::headless::scope(super::secret_service::ensure_default(
+                &bus,
+                Duration::from_secs(5),
+                &service
+            ))
+            .await,
             Err(ClientError::Locked)
         ));
         assert_eq!(fake.calls(), ["ReadAlias"]);
-        super::background(&service, false);
         super::secret_service::ensure_default(&bus, Duration::from_secs(5), &service)
             .await
             .expect("a launch can unlock or create");
@@ -561,22 +565,25 @@ async fn background_refuses_a_locked_or_missing_collection_without_prompting() {
     }
 }
 
+/// An unlocked collection stays usable without suppressing a later launch's prompt.
 #[tokio::test]
 async fn background_reads_an_unlocked_collection_without_affecting_other_services() {
     let service = "background-unlocked-collection";
     let (fake, bus) = FakeSecretService::start(Answer::Complete).await;
-    super::background(service, true);
     fake.state.lock().expect("fake state").locked = false;
-    super::secret_service::ensure_default(&bus, Duration::from_secs(5), service)
-        .await
-        .expect("unlocked background collection");
+    crate::headless::scope(super::secret_service::ensure_default(
+        &bus,
+        Duration::from_secs(5),
+        service,
+    ))
+    .await
+    .expect("unlocked background collection");
     assert_eq!(fake.calls(), ["ReadAlias"]);
     fake.state.lock().expect("fake state").locked = true;
     super::secret_service::ensure_default(&bus, Duration::from_secs(5), "foreground-other-service")
         .await
         .expect("another service can unlock");
     assert_eq!(fake.calls(), ["ReadAlias", "ReadAlias", "Unlock", "Prompt"]);
-    super::background(service, false);
 }
 
 #[tokio::test]
@@ -851,7 +858,13 @@ impl PrivateBus {
             .expect("bus address")
             .name("org.freedesktop.portal.Desktop")
             .expect("portal name")
-            .serve_at("/org/freedesktop/portal/desktop", FakePortal { secret })
+            .serve_at(
+                "/org/freedesktop/portal/desktop",
+                FakePortal {
+                    secret,
+                    requests: std::sync::atomic::AtomicUsize::new(0),
+                },
+            )
             .expect("serve the portal")
             .build()
             .await
@@ -868,18 +881,22 @@ impl Drop for PrivateBus {
 
 struct FakePortal {
     secret: Option<Vec<u8>>,
+    requests: std::sync::atomic::AtomicUsize,
 }
 
 #[zbus::interface(name = "org.freedesktop.portal.Secret")]
 impl FakePortal {
+    /// Count portal requests and deliver the configured secret.
     async fn retrieve_secret(
         &self,
-        fd: zbus::zvariant::OwnedFd,
+        descriptor: zbus::zvariant::OwnedFd,
         options: HashMap<String, OwnedValue>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> OwnedObjectPath {
         use std::io::Write as _;
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let token = options
             .get("handle_token")
             .and_then(|value| <&str>::try_from(value).ok())
@@ -892,7 +909,7 @@ impl FakePortal {
         ))
         .expect("request path");
         if let Some(secret) = &self.secret {
-            std::fs::File::from(std::os::fd::OwnedFd::from(fd))
+            std::fs::File::from(std::os::fd::OwnedFd::from(descriptor))
                 .write_all(secret)
                 .expect("hand the secret over");
             connection
@@ -920,6 +937,172 @@ impl FakePortal {
 }
 
 const PORTAL_SECRET: [u8; 64] = [11; 64];
+
+/// A scoped open never asks the portal and a later launch can still ask it.
+#[tokio::test]
+async fn background_never_asks_the_secret_portal() {
+    let bus = PrivateBus::start();
+    let portal = bus.serve_portal(Some(PORTAL_SECRET.to_vec())).await;
+    let client = bus.connect().await;
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("default.keyring");
+    let result = crate::headless::scope(super::sandbox::Sandbox::open_with(
+        &client,
+        Duration::from_secs(5),
+        Some(path.clone()),
+    ))
+    .await;
+    assert!(matches!(result, Err(ClientError::Locked)));
+    let interface = portal
+        .object_server()
+        .interface::<_, FakePortal>("/org/freedesktop/portal/desktop")
+        .await
+        .expect("portal");
+    assert_eq!(
+        interface
+            .get()
+            .await
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let sandbox = super::sandbox::Sandbox::open_with(&client, Duration::from_secs(5), Some(path))
+        .await
+        .expect("launch opens");
+    assert_eq!(
+        interface
+            .get()
+            .await
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let store = super::Store::named(super::LinuxStore::SandboxKeyring);
+    store
+        .opened
+        .set(super::Opened::Sandbox(sandbox))
+        .unwrap_or_else(|_| panic!("fresh store"));
+    crate::headless::scope(async {
+        assert!(matches!(
+            store.read("tokens", crate::IDENTITY_RECORD).await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store
+                .write("tokens", crate::IDENTITY_RECORD, "account")
+                .await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store.clear("tokens", crate::IDENTITY_RECORD).await,
+            Err(ClientError::Locked)
+        ));
+    })
+    .await;
+}
+
+/// Scoped misses neither create a replica key nor remove existing secrets.
+#[tokio::test]
+async fn background_missing_key_never_mints_or_wipes() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = super::Store::named(key_file_store(directory.path(), &[41; 32]));
+    let service = "headless-key";
+    store
+        .write(service, "existing", "retained")
+        .await
+        .expect("seed");
+    crate::headless::scope(async {
+        assert!(matches!(
+            store.read(service, "missing").await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store.write(service, "missing", "new").await,
+            Err(ClientError::Locked)
+        ));
+        assert!(matches!(
+            store.write(service, "existing", "unread").await,
+            Err(ClientError::Locked)
+        ));
+        assert_eq!(
+            store
+                .read(service, "existing")
+                .await
+                .expect("read")
+                .as_deref(),
+            Some("retained")
+        );
+        store
+            .write(service, "existing", "rotated")
+            .await
+            .expect("rotate");
+    })
+    .await;
+    assert_eq!(
+        store.read(service, "missing").await.expect("launch miss"),
+        None
+    );
+    assert_eq!(
+        store
+            .read(service, "existing")
+            .await
+            .expect("retained")
+            .as_deref(),
+        Some("rotated")
+    );
+}
+
+/// Scoped reserved records remain writable and deletion removes read authorization.
+#[tokio::test]
+async fn background_reserved_records_and_delete_remain_available() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = super::Store::named(key_file_store(directory.path(), &[42; 32]));
+    let service = "headless-records";
+    store.write(service, "secret", "value").await.expect("seed");
+    crate::headless::scope(async {
+        store
+            .write(service, crate::IDENTITY_RECORD, "account")
+            .await
+            .expect("reserved write");
+        assert_eq!(
+            store
+                .read(service, crate::IDENTITY_RECORD)
+                .await
+                .expect("reserved read")
+                .as_deref(),
+            Some("account")
+        );
+        assert_eq!(
+            store
+                .read(service, "secret")
+                .await
+                .expect("secret")
+                .as_deref(),
+            Some("value")
+        );
+        store.clear(service, "secret").await.expect("delete");
+        assert!(matches!(
+            store.write(service, "secret", "replacement").await,
+            Err(ClientError::Locked)
+        ));
+        store
+            .clear(service, crate::IDENTITY_RECORD)
+            .await
+            .expect("reserved delete");
+        assert_eq!(
+            store
+                .read(service, crate::IDENTITY_RECORD)
+                .await
+                .expect("reserved miss"),
+            None
+        );
+    })
+    .await;
+    assert_eq!(
+        store.read(service, "secret").await.expect("launch miss"),
+        None
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sandbox_keyring_opens_with_the_portals_secret_and_reopens() {
@@ -1157,7 +1340,13 @@ async fn a_secret_service_that_answers_with_errors_refuses() {
         .server(guid)
         .expect("server")
         .p2p()
-        .serve_at("/unrelated", FakePortal { secret: None })
+        .serve_at(
+            "/unrelated",
+            FakePortal {
+                secret: None,
+                requests: std::sync::atomic::AtomicUsize::new(0),
+            },
+        )
         .expect("serve")
         .build();
     let client = zbus::connection::Builder::unix_stream(client).p2p().build();
