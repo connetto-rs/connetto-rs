@@ -8,7 +8,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use connetto_client::{
@@ -20,16 +20,22 @@ use connetto_core::messages::ControlMessage;
 use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::{IncomingFrame, MaybeSend, ReplicaKeyStore, Transport};
 use connetto_server::openfga::{GrantMove, StoreUpkeep, UpkeepError};
-use parking_lot::Mutex;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// A gate mechanism that stays locked and asks a prompt the test holds.
 #[derive(Clone)]
 pub struct LockedMechanism {
     open: Arc<AtomicBool>,
-    asks: Arc<AtomicU32>,
-    senders: Arc<Mutex<Vec<oneshot::Sender<GateAskOutcome>>>>,
+    prompts: Arc<watch::Sender<Prompts>>,
+}
+
+/// The prompts a [`LockedMechanism`] was asked, published together so a
+/// counted prompt is always one the test can resolve.
+#[derive(Default)]
+struct Prompts {
+    asked: u32,
+    pending: Vec<oneshot::Sender<GateAskOutcome>>,
 }
 
 impl LockedMechanism {
@@ -38,28 +44,32 @@ impl LockedMechanism {
     pub fn new() -> Self {
         Self {
             open: Arc::new(AtomicBool::new(false)),
-            asks: Arc::new(AtomicU32::new(0)),
-            senders: Arc::new(Mutex::new(Vec::new())),
+            prompts: Arc::new(watch::Sender::new(Prompts::default())),
         }
     }
 
-    /// Wait until the mechanism was asked `count` times, at most five seconds.
+    /// Wait until the mechanism was asked `count` times, failing after five
+    /// seconds.
     pub async fn until_asked(&self, count: u32) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while self.asks.load(Ordering::Acquire) < count {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
+        let mut prompts = self.prompts.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            prompts.wait_for(|prompts| prompts.asked >= count),
+        )
         .await
-        .expect("the mechanism is asked in time");
+        .expect("the mechanism is asked in time")
+        .expect("the mechanism outlives the wait");
     }
 
-    /// Resolve the pending prompt with the given outcome.
+    /// Resolve the latest pending prompt with the given outcome.
     pub fn resolve(&self, outcome: GateAskOutcome) {
-        let mut senders = self.senders.lock();
-        if let Some(sender) = senders.pop() {
-            sender.send(outcome).expect("the pump holds the prompt");
-        }
+        let mut latest = None;
+        self.prompts
+            .send_modify(|prompts| latest = prompts.pending.pop());
+        latest
+            .expect("a prompt is pending")
+            .send(outcome)
+            .expect("the pump holds the prompt");
     }
 }
 
@@ -73,9 +83,11 @@ impl GateMechanism for LockedMechanism {
     }
 
     fn ask(&self) -> GateAskFuture {
-        self.asks.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = oneshot::channel();
-        self.senders.lock().push(tx);
+        self.prompts.send_modify(|prompts| {
+            prompts.pending.push(tx);
+            prompts.asked += 1;
+        });
         Box::pin(async move { rx.await.unwrap_or(GateAskOutcome::Dismissed) })
     }
 }
