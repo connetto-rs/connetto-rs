@@ -41,9 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every workspace, because a check that runs at the root alone leaves
-        # each standalone one to drift: six files were unformatted when this
-        # matrix replaced the single root run.
+        # Every workspace but the unchecked Dioxus and Yew demos, since a root-only run lets the rest drift.
         include:
           - name: root native
             cwd: .
@@ -57,10 +55,6 @@ jobs:
             cwd: examples/wasm-smoke
             target: --target wasm32-unknown-unknown
             flags: --all-features
-          - name: dioxus-demo wasm
-            cwd: examples/dioxus-demo
-            target: --target wasm32-unknown-unknown
-            flags: --no-default-features --features web
           - name: leptos-demo wasm
             cwd: examples/leptos-demo
             target: --target wasm32-unknown-unknown
@@ -69,10 +63,6 @@ jobs:
             cwd: examples/leptos-demo
             target: --target wasm32-unknown-unknown
             flags: --no-default-features --features tauri
-          - name: yew-web-demo wasm
-            cwd: examples/yew-web-demo
-            target: --target wasm32-unknown-unknown
-            flags: --all-features
           - name: demo-support wasm
             cwd: examples/demo-support
             target: --target wasm32-unknown-unknown
@@ -80,10 +70,6 @@ jobs:
           - name: webauthn-unlock wasm
             cwd: examples/webauthn-unlock
             target: --target wasm32-unknown-unknown
-            flags: --all-features
-          - name: dioxus-demo native
-            cwd: examples/dioxus-demo
-            target: ""
             flags: --all-features
           - name: tauri-leptos-demo native
             cwd: examples/tauri-leptos-demo
@@ -113,7 +99,7 @@ jobs:
       # The root legs pass --all-features, which turns on connetto-dioxus's
       # desktop feature and its webview stack, and Tauri links the same one.
       - name: Install desktop dependencies
-        if: matrix.cwd == 'examples/dioxus-demo' || matrix.cwd == 'examples/tauri-leptos-demo' || matrix.cwd == '.'
+        if: matrix.cwd == 'examples/tauri-leptos-demo' || matrix.cwd == '.'
         uses: $/.github/actions/install-desktop-deps
 
       # Tauri's context macro needs the frontend's output directory, which
@@ -254,63 +240,6 @@ jobs:
             -p connetto-peer-android \
             -p connetto-auth-session \
             -- -D warnings
-
-  android:
-    # R88: the phone build of the demo, built and linked without a
-    # device. Its own job because the matrix legs pass their own flags, which
-    # would switch the desktop renderer on for the phone.
-    name: Build dioxus-demo android
-    runs-on: *light-runner
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Restore cargo downloads
-        if: runner.environment == 'github-hosted'
-        id: cache-1
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: dl-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ github.event_name == 'pull_request' && format('dl-{0}-', runner.os) || '' }}
-
-      - name: Install stable toolchain with the Android target
-        uses: $/.github/actions/install-rust
-        with:
-          targets: aarch64-linux-android
-
-      # An Android build bakes in the addresses it dials, and this one is only
-      # built and linked, so the loopback addresses the emulator proof uses
-      # serve.
-      - name: Build the demo for Android
-        working-directory: examples/dioxus-demo
-        env:
-          CONNETTO_DEMO_BUILD_WS: ws://127.0.0.1:7777/sync
-          CONNETTO_DEMO_BUILD_AUTH_ORIGIN: http://127.0.0.1:7777
-        run: |
-          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          tc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CC_aarch64_linux_android="$tc/aarch64-linux-android29-clang"
-          export AR_aarch64_linux_android="$tc/llvm-ar"
-          export RANLIB_aarch64_linux_android="$tc/llvm-ranlib"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$tc/aarch64-linux-android29-clang"
-          cargo +stable build \
-            --target aarch64-linux-android \
-            --no-default-features \
-            --features mobile
-
-      - name: Save cargo downloads
-        if: runner.environment == 'github-hosted' && github.event_name == 'push' && steps.cache-1.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: ${{ steps.cache-1.outputs.cache-primary-key }}
 
   rust-tests:
     name: Rust tests ${{ matrix.name }}

@@ -267,6 +267,66 @@ async fn derived_shared_insert_update_delete_are_identity_local_and_before_trigg
 }
 
 #[tokio::test]
+async fn before_trigger_writes_report_only_the_application_table() {
+    let server = Script::default();
+    server.say(support::handshake_ack());
+    let schema = SyncSchema::new(
+        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+            connetto_translate::Documents::new(
+                SCHEMA,
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+            &[],
+        )
+        .expect("translate before trigger"),
+    );
+    let mut connection = ClientBuilder::new(schema, support::Once::new(server))
+        .signed_in(support::held("alice"))
+        .connect_driven()
+        .await
+        .expect("open replica");
+    connection.take_changed();
+    diesel::insert_into(effects::table)
+        .values((
+            effects::id.eq(1),
+            effects::label.eq("plain"),
+            effects::stamp.eq("unstamped"),
+        ))
+        .execute(connection.conn())
+        .expect("insert stamped effect");
+    assert_eq!(connection.take_changed(), ["effects"]);
+    assert_eq!(
+        rows(&mut connection),
+        [(1, "plain".into(), "stamped".into())]
+    );
+    let (client, pump) = connetto_client::ConnettoClient::with_pump(connection);
+    let pump = tokio::spawn(pump);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut query: connetto_client::LiveQuery<(i64, String, String)> = client
+            .watch(effects::table.order(effects::id))
+            .await
+            .expect("watch stamped effects");
+        client
+            .write(|database| {
+                diesel::update(effects::table.find(1))
+                    .set(effects::label.eq("refreshed"))
+                    .execute(database)
+            })
+            .await
+            .expect("update effect 1");
+        while query.rows() != [(1, "refreshed".into(), "stamped".into())] {
+            query.changed().await.expect("refresh effect 1");
+        }
+        client.close().await;
+        pump.await.expect("join live pump");
+    })
+    .await
+    .expect("effect 1 refresh and shutdown complete");
+}
+
+#[tokio::test]
 async fn overlay_writes_report_logical_changes() {
     let directory = tempfile::tempdir().unwrap();
     let (mut connection, server) =
@@ -275,14 +335,9 @@ async fn overlay_writes_report_logical_changes() {
     connection.take_changed();
     derive(&mut connection).await;
     assert_eq!(rows(&mut connection), provisional());
-    let changed = connection.take_changed();
-    assert!(changed.iter().any(|table| table == "actions"));
-    assert!(changed.iter().any(|table| table == "effects"));
-    assert!(
-        changed
-            .iter()
-            .all(|table| !table.ends_with("_rls_pg2sqlite_overlay"))
-    );
+    let mut changed = connection.take_changed();
+    changed.sort();
+    assert_eq!(changed, ["actions", "effects"]);
 }
 
 #[tokio::test]

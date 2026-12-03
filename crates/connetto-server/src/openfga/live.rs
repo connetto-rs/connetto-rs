@@ -578,6 +578,7 @@ mod tests {
                 .iter()
                 .map(|table| rls2fga::types::TableId::from_stored(None, (*table).to_owned()))
                 .collect(),
+            guarded_columns: Vec::new(),
             unresolved: Vec::new(),
         }
     }

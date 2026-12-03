@@ -3,6 +3,8 @@
 //! Feature gates that lived as file-level `#![cfg]` attributes now live on the
 //! `mod` declarations here.
 
+#![recursion_limit = "256"]
+
 mod aggregate_relay;
 
 mod apply_behaviour;

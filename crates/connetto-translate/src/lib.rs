@@ -639,7 +639,7 @@ impl<'a> Documents<'a> {
 pub fn translate<K: CapabilityKey, Id: BotRegistryIdSql>(
     documents: Documents<'_>,
 ) -> Result<SchemaBundle, SchemaError> {
-    translated::<K, Id>(documents, &[], &[]).map(|report| report.bundle)
+    translated::<K, Id>(documents, &[], None).map(|report| report.bundle)
 }
 
 /// A translated deployment and every warning pg2sqlite raised translating its
@@ -661,7 +661,7 @@ pub struct TranslationReport {
 pub fn translate_with_report<K: CapabilityKey, Id: BotRegistryIdSql>(
     documents: Documents<'_>,
 ) -> Result<TranslationReport, SchemaError> {
-    translated::<K, Id>(documents, &[], &[])
+    translated::<K, Id>(documents, &[], None)
 }
 
 /// Translate a deployment's source documents with connetto's fixed options,
@@ -683,19 +683,15 @@ pub fn translate_shared<K: CapabilityKey, Id: BotRegistryIdSql>(
     shared: &[&str],
 ) -> Result<SchemaBundle, SchemaError> {
     let shared = shared_tables::<Id>(documents.schema, shared)?;
-    translated::<K, Id>(documents, &shared, &[]).map(|report| report.bundle)
+    translated::<K, Id>(documents, &shared, None).map(|report| report.bundle)
 }
 
-/// The shared step behind [`translate`], [`translate_with_report`],
-/// [`translate_shared`] and [`emit`]: translate the synced tier once per
-/// kind, compile each copy's layout when `shared` is non-empty, and give
-/// every copy the local tier's `tier_functions` beside its own helpers. The
-/// warnings are the unshared translations', since the shared translation
-/// places the same tables elsewhere.
+/// Translate each caller's synced tier and carry the local tier's helpers.
+/// Warnings describe the unshared translations.
 fn translated<K: CapabilityKey, Id: BotRegistryIdSql>(
     documents: Documents<'_>,
     shared: &[String],
-    tier_functions: &[HelperFunction<String>],
+    tier: Option<&TranslatedTier>,
 ) -> Result<TranslationReport, SchemaError> {
     let schema_sql = with_registry::<Id>(documents.schema);
     let policies_sql = documents.policies;
@@ -713,14 +709,19 @@ fn translated<K: CapabilityKey, Id: BotRegistryIdSql>(
     let mut distinct: Vec<std::sync::Arc<ReplicaCopy>> = Vec::with_capacity(CallerKind::ALL.len());
     let mut held = Vec::with_capacity(CallerKind::ALL.len());
     let mut warnings: Vec<TranslationWarning> = Vec::new();
+    let tier_helpers = tier.map_or(&[][..], |tier| tier.helpers.as_slice());
     for kind in CallerKind::ALL {
-        let (copy, kind_warnings) = kind_copy::<K>(&translator, documents, kind, shared)?;
+        let (copy, kind_warnings) =
+            kind_copy::<K>(&translator, documents, kind, shared, tier_helpers)?;
         for warning in kind_warnings {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
         }
-        let copy = copy.with_helper_functions(tier_functions.iter().cloned());
+        let copy = copy.with_helper_functions(
+            tier.into_iter()
+                .flat_map(|tier| tier.functions.iter().cloned()),
+        );
         let copy = if let Some(seen) = distinct.iter().find(|seen| ***seen == copy) {
             std::sync::Arc::clone(seen)
         } else {
@@ -748,6 +749,7 @@ fn kind_copy<K: CapabilityKey>(
     documents: Documents<'_>,
     kind: CallerKind,
     shared: &[String],
+    tier_helpers: &[(String, String)],
 ) -> Result<(ReplicaCopy, Vec<TranslationWarning>), SchemaError> {
     let options = kind_options::<K>(
         documents.reader_role,
@@ -765,13 +767,17 @@ fn kind_copy<K: CapabilityKey>(
         .translation_manifest(&options)
         .map_err(|err| SchemaError::Translate(err.to_string()))?;
     let pairs = manifest
+        .tables
         .iter()
         .filter(|entry| entry.wrapper == WrapperKind::RlsView)
         .map(|entry| (entry.logical.clone(), entry.physical.clone()))
         .collect::<Vec<(String, String)>>();
     let views = view_names(report.script.iter());
     let mut copy = ReplicaCopy::new(replica_ddl, pairs, views)
-        .with_tables(manifest.iter().map(|entry| entry.logical.clone()))
+        .with_tables(manifest.tables.iter().map(|entry| entry.logical.clone()))
+        .with_helper_tables(
+            helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
+        )
         .with_connection_ddl(connection_ddl)
         .with_helper_functions(helper_functions(report.script))
         .with_shared_tables(shared.iter().cloned());
@@ -784,7 +790,7 @@ fn kind_copy<K: CapabilityKey>(
         let manifest = translator
             .translation_manifest(&shared_options)
             .map_err(|err| SchemaError::Translate(err.to_string()))?;
-        let overlays = manifest.into_iter().filter_map(|entry| {
+        let overlays = manifest.tables.into_iter().filter_map(|entry| {
             entry
                 .overlay
                 .zip(entry.shared_write)
@@ -792,12 +798,31 @@ fn kind_copy<K: CapabilityKey>(
                     SharedOverlay::new(entry.logical, entry.physical, overlay, shared_write)
                 })
         });
-        let layout = shared_layout(&shared_report.script)?.with_overlays(overlays);
+        let layout = shared_layout(&shared_report.script)?
+            .with_overlays(overlays)
+            .with_helper_tables(
+                helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
+            );
         copy = copy
             .with_shared_layout(layout)
             .with_helper_functions(helper_functions(shared_report.script));
     }
     Ok((copy, report.warnings))
+}
+
+/// The helper inventory with each placement resolved to its SQLite schema.
+fn helper_tables(
+    helpers: Vec<pg2sqlite::prelude::HelperTable>,
+    main_schema: &'static str,
+) -> impl Iterator<Item = (String, String)> {
+    helpers.into_iter().map(move |helper| {
+        let schema = match helper.placement {
+            pg2sqlite::prelude::Placement::Main => main_schema,
+            pg2sqlite::prelude::Placement::Attached => "connetto_shared",
+            pg2sqlite::prelude::Placement::Temp => "temp",
+        };
+        (schema.to_owned(), helper.name)
+    })
 }
 
 /// `schema_sql` with every column `REFERENCES` and table `FOREIGN KEY` clause
@@ -987,7 +1012,7 @@ pub fn export_tier(
     let schema_sql = std::fs::read_to_string(schema)?;
     let tier_sql = std::fs::read_to_string(tier)?;
     let major = connetto_core::Major::declared_in(&schema_sql)?;
-    let (tier_ddl, _) = translate_tier(&tier_sql)?;
+    let tier_ddl = translate_tier(&tier_sql)?.ddl;
     let path = dir.join(format!("{major}.sql"));
     let existing = match std::fs::read_to_string(&path) {
         Ok(existing) => Some(existing),
@@ -1016,6 +1041,12 @@ pub fn export_tier(
     Ok(ExportOutcome { path })
 }
 
+struct TranslatedTier {
+    ddl: String,
+    functions: Vec<HelperFunction<String>>,
+    helpers: Vec<(String, String)>,
+}
+
 /// The translated local tier one source document holds, validated against a
 /// throwaway SQLite database the same way the build validates it, and the
 /// helpers it calls.
@@ -1023,7 +1054,7 @@ pub fn export_tier(
 /// # Errors
 ///
 /// As [`translate`], with [`SchemaError::Sqlite`] for the local tier.
-fn translate_tier(tier_sql: &str) -> Result<(String, Vec<HelperFunction<String>>), SchemaError> {
+fn translate_tier(tier_sql: &str) -> Result<TranslatedTier, SchemaError> {
     let options = options();
     let tier = parsed_documents(tier_sql, "")?;
     let report = tier
@@ -1031,7 +1062,14 @@ fn translate_tier(tier_sql: &str) -> Result<(String, Vec<HelperFunction<String>>
         .map_err(|err| SchemaError::Translate(err.to_string()))?;
     let ddl = statements_to_ddl(report.script.iter());
     validate(&ddl, "local tier")?;
-    Ok((ddl, helper_functions(report.script).collect()))
+    let manifest = tier
+        .translation_manifest(&options)
+        .map_err(|error| SchemaError::Translate(error.to_string()))?;
+    Ok(TranslatedTier {
+        ddl,
+        functions: helper_functions(report.script).collect(),
+        helpers: helper_tables(manifest.helpers, "connetto_local").collect(),
+    })
 }
 
 /// The helpers `script` calls as table-valued functions, as a bundle carries them.
@@ -1173,15 +1211,12 @@ pub(crate) fn emit_to<K: CapabilityKey, Id: BotRegistryIdSql>(
         )),
         None => None,
     };
-    let tier_functions = tier
-        .as_ref()
-        .map_or(&[][..], |(_, (_, functions))| functions);
     let report = translated::<K, Id>(
         Documents::new(&schema_sql, &policies_sql, &roles_sql, reader_role)
             .with_kind_roles(kind_roles)
             .with_unset_settings(unset_settings),
         &shared,
-        tier_functions,
+        tier.as_ref().map(|(_, translated)| translated),
     )?;
     for warning in &report.warnings {
         let line = match acknowledged.reason_for(warning) {
@@ -1193,10 +1228,10 @@ pub(crate) fn emit_to<K: CapabilityKey, Id: BotRegistryIdSql>(
     }
     acknowledged.check(&report.warnings)?;
     let mut bundle = report.bundle;
-    if let Some((tier, (tier_ddl, _))) = tier {
-        let history = boundary::tier_history(tier.history(), bundle.major(), &tier_ddl)?;
+    if let Some((tier, translated)) = tier {
+        let history = boundary::tier_history(tier.history(), bundle.major(), &translated.ddl)?;
         bundle = bundle
-            .with_local_tier(tier_ddl)
+            .with_local_tier(translated.ddl)
             .with_tier_history(history)?;
     }
     std::fs::write(out_dir.join("connetto-cap-policies.sql"), &cap)?;
@@ -1585,12 +1620,13 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
         .join(", ");
     let layout = copy.shared_layout().map_or_else(String::new, |layout| {
         format!(
-            "\n.with_shared_layout(connetto_core::SharedLayout::new({}, {}, {}, {}).with_overlays([{}]))",
+            "\n.with_shared_layout(connetto_core::SharedLayout::new({}, {}, {}, {}).with_overlays([{}]).with_helper_tables([{}]))",
             raw_literal(layout.sql(true, true)),
             raw_literal(layout.sql(true, false)),
             raw_literal(layout.sql(false, true)),
             raw_literal(layout.sql(false, false)),
             overlay_literals(layout),
+            helper_table_literals(layout.helper_tables()),
         )
     });
     format!(
@@ -1608,6 +1644,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
          )\n\
          .with_tables(TABLES.iter().copied())\n\
          .with_shared_tables(SHARED_TABLES.iter().copied())\n\
+         .with_helper_tables([{}])\n\
          .with_connection_ddl({})\n\
          .with_helper_functions(HELPER_FUNCTIONS.iter().map(\n\
              |&(name, parameters, columns, body)| connetto_core::HelperFunction {{\n\
@@ -1623,8 +1660,24 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
         borrowed_slice(copy.shared_tables()),
         helper_function_literals(copy),
         raw_literal(copy.replica_ddl()),
+        helper_table_literals(copy.helper_tables()),
         raw_literal(copy.connection_ddl()),
     )
+}
+
+/// The helper inventory as owned `(schema, name)` expressions.
+fn helper_table_literals(tables: &[(String, String)]) -> String {
+    tables
+        .iter()
+        .map(|(schema, name)| {
+            format!(
+                "({}.to_owned(), {}.to_owned())",
+                raw_literal(schema),
+                raw_literal(name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `copy`'s helpers as the entries of the `HELPER_FUNCTIONS` slice literal.
@@ -2421,7 +2474,7 @@ mod tests {
         (
             [schema, policies, roles],
             tier,
-            translate_tier(tier_sql).expect("the tier translates").0,
+            translate_tier(tier_sql).expect("the tier translates").ddl,
         )
     }
 
@@ -2570,6 +2623,60 @@ mod tests {
         assert!(rendered.contains("connetto_core::TierHistory::new("));
         assert!(rendered.contains("connetto_core::Major::new(1)"));
         assert!(rendered.contains("the build step generated this history"));
+    }
+
+    #[test]
+    fn emit_carries_local_tier_helper_table_inventory() {
+        let directory = tempfile::tempdir().expect("scratch directory");
+        let (sources, tier, _) = emit_inputs(directory.path(), 1);
+        let source_sql = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE FUNCTION stamp_note() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN NEW.body := 'stamped'; RETURN NEW; END $$;
+            CREATE TRIGGER notes_stamp BEFORE INSERT OR UPDATE ON notes
+            FOR EACH ROW EXECUTE FUNCTION stamp_note();";
+        std::fs::write(&tier, source_sql).expect("write local source");
+        let history = directory.path().join("tier_history");
+        std::fs::create_dir_all(&history).expect("create history");
+        std::fs::write(
+            history.join("1.sql"),
+            translate_tier(source_sql)
+                .expect("translate local source")
+                .ddl,
+        )
+        .expect("write local history");
+        let output = directory.path().join("out");
+        std::fs::create_dir_all(&output).expect("create output");
+        emit_to::<String, TextIds>(
+            paths(&sources),
+            READER,
+            KindRoles::defaults(),
+            ALWAYS,
+            &UNACKNOWLEDGED,
+            Some(&TierSource::new(&tier, &history)),
+            &[],
+            &output,
+        )
+        .expect("emit local inventory");
+        let manifest = parsed_documents(source_sql, "")
+            .expect("parse local source")
+            .translation_manifest(&options())
+            .expect("inventory local helpers");
+        let helpers = helper_tables(manifest.helpers, "main")
+            .map(|(schema, name)| {
+                (
+                    if schema == "main" {
+                        "connetto_local".to_owned()
+                    } else {
+                        schema
+                    },
+                    name,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(helpers, []);
+        let generated = std::fs::read_to_string(output.join("connetto-translate.rs"))
+            .expect("read generated bundle");
+        assert!(generated.contains(&helper_table_literals(&helpers)));
     }
 
     /// A tier whose history directory is absent refuses the build.

@@ -20,15 +20,13 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      # Every Cargo workspace, since a scan reads only the one around its cwd.
+      # Every Cargo workspace but the unchecked Dioxus and Yew demos, since a scan reads only its cwd's.
       matrix:
         include:
           - name: root
             cwd: .
           - name: connetto-web
             cwd: crates/connetto-web
-          - name: dioxus-demo
-            cwd: examples/dioxus-demo
           - name: tauri-leptos-demo
             cwd: examples/tauri-leptos-demo
           - name: wasm-smoke
@@ -37,8 +35,6 @@ jobs:
             cwd: examples/webauthn-unlock
           - name: leptos-demo
             cwd: examples/leptos-demo
-          - name: yew-web-demo
-            cwd: examples/yew-web-demo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

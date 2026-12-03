@@ -2636,7 +2636,9 @@ where
             let _ = reply.send(answer);
         }
         HubEvent::Export(scope, reply) => {
-            let _ = reply.send(export_archive(worker, content, scope).await);
+            // The export holds the zip writer across awaits, so it is boxed to keep
+            // that state out of the pump future every embedder awaits.
+            let _ = reply.send(Box::pin(export_archive(worker, content, scope)).await);
         }
         HubEvent::Import(blob, reply) => {
             let _ = reply.send(import_archive(worker, content, blob).await);
@@ -4008,7 +4010,9 @@ where
             let session_err =
                 |err: diesel_sqlite_session::SessionError| TabApplyError::Session(err.to_string());
             let mut record = conn.create_session_on(LOCAL_SCHEMA).map_err(session_err)?;
-            record.attach_all().map_err(session_err)?;
+            for table in &state.local_tables {
+                record.attach_by_name(table).map_err(session_err)?;
+            }
             replay_aborting(conn, changeset, &|_| LOCAL_SCHEMA)?;
             // Taken before the watermark write, which lives in the same schema.
             record.changeset().map_err(session_err)?
@@ -8821,6 +8825,27 @@ mod tests {
         }
         ops.sort_unstable();
         ops
+    }
+
+    #[wasm_bindgen_test]
+    fn local_mutation_capture_excludes_full_text_shadow_rows() {
+        let (mut worker, mut state, _author, mut sibling) = folders_hub();
+        worker
+            .conn()
+            .batch_execute(
+                "CREATE VIRTUAL TABLE connetto_local.search USING fts5(body);
+                 CREATE TRIGGER connetto_local.index_notes AFTER INSERT ON notes BEGIN
+                     INSERT INTO search(rowid, body) VALUES (NEW.id, 'indexed');
+                 END;",
+            )
+            .expect("install local search index");
+        let changeset = mirror_changeset(|mirror| {
+            mirror
+                .batch_execute("INSERT INTO notes VALUES (12, 1)")
+                .expect("insert note 12");
+        });
+        author_writes(&mut worker, &mut state, &changeset);
+        assert_eq!(delivered(&mut sibling), [("notes".to_owned(), "insert")]);
     }
 
     /// Whether `rx` holds a refusal.

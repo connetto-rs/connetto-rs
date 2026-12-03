@@ -455,7 +455,7 @@ fn unzip(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
             let mut file = archive.by_index(index).expect("an entry");
             let mut content = Vec::new();
             io::Read::read_to_end(&mut file, &mut content).expect("read the entry");
-            (file.name().to_owned(), content)
+            (file.name().expect("an entry name").into_owned(), content)
         })
         .collect()
 }

@@ -120,7 +120,7 @@ serde_json = "1"
 # unconditional on every target including wasm, so the zip itself only frames
 # them. An earlier comment here claimed wasm had no compressor, which was never
 # true: the whole wire protocol compresses with zstd there.
-zip = { version = "4.6.1", default-features = false }
+zip = { version = "9.9.0", default-features = false }
 # The replica file an identity owns is named from a SHA-256 over the id's own
 # serde encoding, so identity never reaches the filename through `Display`.
 sha2 = "0.10"
@@ -187,7 +187,7 @@ pg2sqlite-runtime = { git = "https://github.com/connetto-rs/pg2sqlite", branch =
 # Native: SQLCipher built by libsqlite3-sys from `sqlcipher-src` in place of
 # diesel's vanilla amalgamation (R21).
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-libsqlite3-sys = { version = ">=0.39, <0.40", features = ["bundled-sqlcipher"] }
+libsqlite3-sys = { version = ">=0.40, <0.41", features = ["bundled-sqlcipher"] }
 
 # The away/return re-check (R94) measures time away from the sleep-counting
 # monotonic clock: CLOCK_BOOTTIME on Linux and Android, CLOCK_MONOTONIC on
@@ -240,7 +240,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"], 
 # ships no OpenSSL, so SQLCipher builds its own from source as on Android.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = { version = "1.1.0", optional = true }
-libsqlite3-sys = { version = ">=0.39, <0.40", features = [
+libsqlite3-sys = { version = ">=0.40, <0.41", features = [
   "bundled-sqlcipher-vendored-openssl",
 ] }
 
@@ -278,7 +278,7 @@ ipnet = "2.12"
 connetto-peer-android = { path = "../connetto-peer-android", optional = true }
 # The streams btleplug's central answers with (R76 decision 22).
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
-libsqlite3-sys = { version = ">=0.39, <0.40", features = [
+libsqlite3-sys = { version = ">=0.40, <0.41", features = [
   "bundled-sqlcipher-vendored-openssl",
 ] }
 

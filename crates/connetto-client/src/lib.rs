@@ -926,6 +926,7 @@ pub struct PolicyTables {
     /// Every view the translation emitted, which is what the replica's own
     /// catalogue is checked against at open.
     views: HashSet<String>,
+    helper_tables: Vec<(String, String)>,
 }
 
 impl PolicyTables {
@@ -1214,6 +1215,13 @@ pub(crate) struct ClientConfig {
 }
 
 impl ClientConfig {
+    fn helper_tables(&self) -> &[(String, String)] {
+        self.shared_layout.as_deref().map_or(
+            self.policy_tables.helper_tables.as_slice(),
+            connetto_core::schema::SharedLayout::helper_tables,
+        )
+    }
+
     /// Build a config for a client with the given id, no login, no share keys,
     /// no schema version, no custom SQL functions, and no split tables.
     #[must_use]
@@ -2575,8 +2583,11 @@ struct SchemaTableRow {
 fn local_tier_tables(db: &mut SqliteConnection) -> Result<HashSet<String>, ClientError> {
     let rows: Vec<SchemaTableRow> = diesel::sql_query(format!(
         "SELECT name FROM {LOCAL_SCHEMA}.sqlite_master WHERE type = 'table' \
-         AND name NOT LIKE 'sqlite_%' AND name NOT GLOB '_connetto*'"
+         AND name NOT LIKE 'sqlite_%' AND name NOT GLOB '_connetto*' \
+         AND {WITHOUT_HELPER_TABLES}"
     ))
+    .bind::<diesel::sql_types::Text, _>(LOCAL_SCHEMA)
+    .bind::<diesel::sql_types::Text, _>(LOCAL_SCHEMA)
     .load(db)?;
     Ok(rows
         .into_iter()
@@ -2826,6 +2837,36 @@ fn is_internal_table(name: &str) -> bool {
     sqlite_own || name.starts_with("_connetto")
 }
 
+type TablesBySchema = HashMap<String, HashSet<String>>;
+
+/// The helper and shadow tables SQLite stores in `schema`.
+fn internal_tables_in(
+    database: &mut SqliteConnection,
+    schema: &str,
+    helpers: &[(String, String)],
+) -> Result<HashSet<String>, ClientError> {
+    #[derive(diesel::QueryableByName)]
+    struct CatalogTable {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        name: String,
+        #[diesel(sql_type = diesel::sql_types::Text, column_name = "type")]
+        kind: String,
+    }
+    // The typed DSL cannot express SQLite's schema-qualified pragma.
+    let tables: Vec<CatalogTable> =
+        diesel::sql_query(format!("PRAGMA {}.table_list", quote_ident(schema))).load(database)?;
+    Ok(tables
+        .into_iter()
+        .filter(|table| {
+            table.kind == "shadow"
+                || helpers.iter().any(|(placement, name)| {
+                    placement.eq_ignore_ascii_case(schema) && name.eq_ignore_ascii_case(&table.name)
+                })
+        })
+        .map(|table| table.name)
+        .collect())
+}
+
 /// The schema an export's empty twins live under while the row patchset is
 /// taken. Its own name because the relay attaches a `blank` of its own to this
 /// same connection, and two attachments cannot share one name.
@@ -2971,6 +3012,10 @@ fn key_columns(
     Ok(rows.first().map_or(0, |row| row.key_columns))
 }
 
+const WITHOUT_HELPER_TABLES: &str = "name COLLATE NOCASE NOT IN \
+     (SELECT table_name FROM temp._connetto_helper_tables WHERE schema_name = ?) \
+     AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema = ? AND type = 'shadow')";
+
 /// The tables of one schema, in creation order, each with the DDL SQLite kept.
 fn schema_ddl_rows(
     db: &mut SqliteConnection,
@@ -2978,9 +3023,11 @@ fn schema_ddl_rows(
 ) -> Result<Vec<SchemaDdlRow>, ClientError> {
     diesel::sql_query(format!(
         "SELECT name, sql FROM {}.sqlite_master \
-         WHERE type = 'table' AND sql IS NOT NULL ORDER BY rowid",
+         WHERE type = 'table' AND sql IS NOT NULL AND {WITHOUT_HELPER_TABLES} ORDER BY rowid",
         quote_ident(source_schema)
     ))
+    .bind::<diesel::sql_types::Text, _>(source_schema)
+    .bind::<diesel::sql_types::Text, _>(source_schema)
     .load(db)
     .map_err(ClientError::from)
 }
@@ -4832,7 +4879,7 @@ async fn timer_wait(remaining: Duration) {
 /// unsynced snapshot reads those tables and the live refresh never sees them.
 fn install_change_tracker(
     conn: &mut SqliteConnection,
-    changed: &Arc<Mutex<HashSet<String>>>,
+    changed: &Arc<Mutex<TablesBySchema>>,
     staging: &Arc<Mutex<HashMap<String, u64>>>,
     counting: &Arc<AtomicBool>,
     unsynced_moved: &Arc<AtomicBool>,
@@ -4845,7 +4892,14 @@ fn install_change_tracker(
     conn.on_update(
         SqliteUpdateRouter::new().on_any(SqliteChangeOps::ALL, move |event| {
             if let Ok(mut tables) = sink.lock() {
-                tables.insert(event.table_name.to_owned());
+                if let Some(names) = tables.get_mut(event.db_name) {
+                    names.insert(event.table_name.to_owned());
+                } else {
+                    tables.insert(
+                        event.db_name.to_owned(),
+                        HashSet::from([event.table_name.to_owned()]),
+                    );
+                }
             }
             if outbox_tables.contains(&event.table_name) {
                 moved.store(true, Ordering::Relaxed);
@@ -5371,7 +5425,8 @@ pub struct ConnettoConnection<T: Transport> {
     schema_open: Arc<AtomicBool>,
     /// Names of tables whose rows changed since the last drain, from the
     /// connection's update hook (local writes and server patches alike).
-    changed: Arc<Mutex<HashSet<String>>>,
+    changed: Arc<Mutex<TablesBySchema>>,
+    internal_tables: TablesBySchema,
     /// Raised whenever the unsynced snapshot may have moved: a write to a
     /// table it reads, a send, a deferral or a relayed snapshot. Taken by
     /// whoever follows the snapshot.
@@ -5530,6 +5585,38 @@ fn attach_shared_store<S: ReplicaStorage>(
     Ok(fresh)
 }
 
+diesel::table! {
+    /// Translation-owned tables excluded from application catalogs.
+    _connetto_helper_tables (schema_name, table_name) {
+        /// SQLite attachment containing the helper.
+        schema_name -> Text,
+        /// Exact identifier supplied by the translation manifest.
+        table_name -> Text,
+    }
+}
+
+fn install_helper_tables(
+    database: &mut SqliteConnection,
+    helpers: &[(String, String)],
+) -> Result<(), ClientError> {
+    database.batch_execute(
+        "CREATE TEMP TABLE _connetto_helper_tables (
+            schema_name TEXT NOT NULL,
+            table_name TEXT NOT NULL,
+            PRIMARY KEY (schema_name, table_name)
+        )",
+    )?;
+    for (schema, name) in helpers {
+        diesel::insert_into(_connetto_helper_tables::table)
+            .values((
+                _connetto_helper_tables::schema_name.eq(schema),
+                _connetto_helper_tables::table_name.eq(name),
+            ))
+            .execute(database)?;
+    }
+    Ok(())
+}
+
 /// Execute the single layout selected for the account and shared files.
 fn install_storage_layout(
     db: &mut SqliteConnection,
@@ -5543,12 +5630,15 @@ fn install_storage_layout(
         db.batch_execute(holdings::SHARED_HOLDING_DDL)?;
         db.batch_execute(presence::PRESENCE_DDL)?;
         presence::join(db, config)?;
-        check_recorded_tables(db, SHARED_SCHEMA, &config.unrecorded_tables)?;
     } else if fresh_main {
         let (Boot::Fresh(ddl) | Boot::Existing(ddl)) = boot;
         db.batch_execute(ddl)?;
     } else if let Some(ddl) = &config.connection_ddl {
         db.batch_execute(ddl)?;
+    }
+    install_helper_tables(db, config.helper_tables())?;
+    if config.shared_layout.is_some() {
+        check_recorded_tables(db, SHARED_SCHEMA, &config.unrecorded_tables)?;
     }
     Ok(())
 }
@@ -5856,7 +5946,18 @@ where
         let peer_next_position = peer::load_next_position(&mut db)?;
         #[cfg(feature = "device-identity")]
         let retired_keys = load_retired_keys(&mut db)?;
-        let changed: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let changed = Arc::new(Mutex::new(TablesBySchema::new()));
+        let helpers = config.helper_tables();
+        let mut internal_tables = TablesBySchema::new();
+        for schema in ["main", "temp"]
+            .into_iter()
+            .chain(config.shared_layout.as_ref().map(|_| SHARED_SCHEMA))
+        {
+            internal_tables.insert(
+                schema.to_owned(),
+                internal_tables_in(&mut db, schema, helpers)?,
+            );
+        }
         let applied_rows: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
         let apply_staging: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
         let apply_counting = Arc::new(AtomicBool::new(false));
@@ -5934,6 +6035,7 @@ where
             write_flags,
             schema_open,
             changed,
+            internal_tables,
             unsynced_moved,
             relayed_unsynced: UnsyncedWork::default(),
             applied_rows,
@@ -6050,6 +6152,10 @@ where
             Tier::Create { path, ddl } => self.create_tier(path, Some(ddl), key)?,
         }
         self.local_tables = local_tier_tables(&mut self.db)?;
+        self.internal_tables.insert(
+            LOCAL_SCHEMA.to_owned(),
+            internal_tables_in(&mut self.db, LOCAL_SCHEMA, self.config.helper_tables())?,
+        );
         // The tier needs keys as much as the replica does: a browser tab reads
         // a tier table through a session diff the relay takes, so an unkeyed
         // one delivers nothing to a sibling tab (R62).
@@ -9856,7 +9962,15 @@ where
         self.changed
             .lock()
             .expect("the changed-tables lock")
-            .extend(tables);
+            .entry("main".to_owned())
+            .or_default()
+            .extend(tables.into_iter().filter(|name| {
+                !is_internal_table(name)
+                    && !self
+                        .internal_tables
+                        .get("main")
+                        .is_some_and(|tables| tables.contains(name))
+            }));
         Ok(())
     }
 
@@ -10436,7 +10550,8 @@ where
         let unrecorded = &self.config.unrecorded_tables;
         let shared = &self.config.shared_tables;
         let _open = outbox::SchemaWindow::new(&self.schema_open);
-        self.db.transaction(|db| {
+        let helpers = self.config.helper_tables();
+        let internal_tables = self.db.transaction(|db| {
             outbox::drop_triggers(db)?;
             db.batch_execute(sql)?;
             let tables = outbox::stranded_tables(db, shared)?;
@@ -10444,8 +10559,12 @@ where
                 return Err(ClientError::UnpushedWrites { tables });
             }
             check_recorded_tables(db, "main", unrecorded)?;
-            outbox::install(db)
-        })
+            outbox::install(db)?;
+            internal_tables_in(db, "main", helpers)
+        })?;
+        self.internal_tables
+            .insert("main".to_owned(), internal_tables);
+        Ok(())
     }
 
     /// The highest resume cursor applied so far, if any.
@@ -12490,12 +12609,20 @@ where
         let main = schema_cookie(&mut self.db, "main")?;
         if main != self.main_schema {
             check_recorded_tables(&mut self.db, "main", &self.config.unrecorded_tables)?;
+            self.internal_tables.insert(
+                "main".to_owned(),
+                internal_tables_in(&mut self.db, "main", self.config.helper_tables())?,
+            );
             self.main_schema = main;
         }
         if let Some(seen) = self.tier_schema {
             let tier = schema_cookie(&mut self.db, LOCAL_SCHEMA)?;
             if tier != seen {
                 check_recorded_tables(&mut self.db, LOCAL_SCHEMA, &self.config.unrecorded_tables)?;
+                self.internal_tables.insert(
+                    LOCAL_SCHEMA.to_owned(),
+                    internal_tables_in(&mut self.db, LOCAL_SCHEMA, self.config.helper_tables())?,
+                );
                 self.tier_schema = Some(tier);
             }
         }
@@ -12792,7 +12919,15 @@ where
         self.changed
             .lock()
             .expect("the changed-tables lock")
-            .extend(tables);
+            .entry("main".to_owned())
+            .or_default()
+            .extend(tables.into_iter().filter(|name| {
+                !is_internal_table(name)
+                    && !self
+                        .internal_tables
+                        .get("main")
+                        .is_some_and(|tables| tables.contains(name))
+            }));
         Ok(())
     }
 
@@ -12806,11 +12941,18 @@ where
             .shared_layout
             .as_ref()
             .map_or(&[][..], |layout| layout.overlays());
+        let internal_tables = &self.internal_tables;
         let mut named: Vec<String> = self
             .changed
             .lock()
             .map(|mut set| {
-                set.drain()
+                set.iter_mut()
+                    .flat_map(|(schema, names)| {
+                        let excluded = internal_tables.get(schema);
+                        names.drain().filter(move |name| {
+                            !excluded.is_some_and(|tables| tables.contains(name))
+                        })
+                    })
                     .filter(|name| !is_internal_table(name))
                     .map(|name| match tables.logical(&name) {
                         Some(logical) => logical.to_owned(),
@@ -14311,6 +14453,39 @@ mod tests {
     const DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY)";
 
     #[test]
+    fn helper_inventory_uses_placement_and_sqlite_shadow_types() {
+        let mut database = SqliteConnection::establish(":memory:").expect("open database");
+        database
+            .batch_execute(
+                "CREATE TABLE marker (id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE marker (id INTEGER PRIMARY KEY);
+                 CREATE TABLE effects_pg2sqlite_reentries (id INTEGER PRIMARY KEY);
+                 CREATE VIRTUAL TABLE search USING fts5(body);",
+            )
+            .expect("create tables");
+        let helpers = [("TEMP".to_owned(), "MARKER".to_owned())];
+        let mut main = internal_tables_in(&mut database, "main", &helpers)
+            .expect("read main inventory")
+            .into_iter()
+            .collect::<Vec<_>>();
+        main.sort();
+        assert_eq!(
+            main,
+            [
+                "search_config",
+                "search_content",
+                "search_data",
+                "search_docsize",
+                "search_idx"
+            ]
+        );
+        assert_eq!(
+            internal_tables_in(&mut database, "temp", &helpers).expect("read temp inventory"),
+            HashSet::from(["marker".to_owned()])
+        );
+    }
+
+    #[test]
     fn derived_capture_separates_rows_and_resets_after_failed_trigger() {
         let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY);
             CREATE TABLE audit (id INTEGER PRIMARY KEY);
@@ -14974,6 +15149,7 @@ mod tests {
             // A record naming a table that exists nowhere, built the way the
             // export builds one.
             let mut other = SqliteConnection::establish(":memory:").expect("scratch");
+            install_helper_tables(&mut other, &[]).expect("helper inventory");
             other
                 .batch_execute(
                     "CREATE TABLE ghosts (id INTEGER PRIMARY KEY, body TEXT);
