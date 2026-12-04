@@ -74,6 +74,8 @@ mod enrolment_store;
 
 mod revocation;
 
+mod restore_revocation;
+
 mod session_record;
 
 mod session_contract;
