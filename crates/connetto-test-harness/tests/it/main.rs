@@ -23,6 +23,8 @@ mod fanout_load;
 mod grant_withdrawal;
 mod interleaved_commit;
 
+mod kind_write;
+
 mod membership_term;
 
 mod outage;
