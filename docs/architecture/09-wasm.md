@@ -81,6 +81,8 @@ The replica is a `SQLite` file, encrypted with the page codec on both backends. 
 
 When the browser refuses OPFS, the client boots the full topology on an in-memory replica. A Firefox private window refuses `getDirectory` with a `SecurityError`, which is the case the code names. The session gets a working, encrypted client, but the replica, the queued writes and the device-private tier all evaporate when the page reloads, and there is no cross-window sharing. The boot reports it in `BootedSession::replica_persistent`, which is `false` here and for every anonymous boot, so the application can warn that a reload loses the writes not yet sent. A durable fallback on IndexedDB through JSPI is planned in [R111](../../plans/master-implementation-plan.md#r111-a-durable-replica-where-opfs-is-refused).
 
+The pool is one per origin, so a DB worker booted while another context still holds it would open its replica in memory. The boot installs through `ReplicaStorage::acquire`, which waits for the alive lock to be free and then for every file of the pool to open, probing every 50 ms because OPFS announces no release of a terminated worker's handles. A context that installed the pool itself skips the wait, and the boot fails with `BootError::StoragePoolHeld` when the pool stays held for 10 s. A page or test that keeps a database of its own outside the DB worker opens it through `ReplicaStorage::in_memory`, and one that prepares the pool before spawning a worker hands it over with `ReplicaStorage::release`.
+
 The replica's key and the share-key set are the one use of IndexedDB in the topology, and [key custody](14-at-rest-encryption.md#browser-key-store) owns that store. The database never runs on IndexedDB, and no SQLite adapter over it exists.
 
 ## Transport

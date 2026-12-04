@@ -91,6 +91,9 @@ pub enum BootError {
     /// The server closed the connection during the upstream boot.
     #[error("server closed during upstream boot")]
     BootClosed,
+    /// Another context still held the storage pool when the boot's wait for it ran out.
+    #[error(transparent)]
+    StoragePoolHeld(#[from] crate::storage::PoolHeld),
     /// An identified session has no content root key for the content store.
     #[error("content key unavailable")]
     ContentKey,

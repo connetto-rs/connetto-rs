@@ -254,6 +254,9 @@ impl ParityFixture {
         // request. Installed before the worker spawns, because a
         // `BroadcastChannel` buffers nothing for a late subscriber.
         crate::common::play_the_tab();
+        // An earlier test's worker left its account index in the pool, which
+        // would sign this one in from a stored session.
+        crate::common::clear_the_pool().await;
 
         // This page wins the leader election and owns the DB worker that hosts
         // the relay hub the tab client speaks to.
