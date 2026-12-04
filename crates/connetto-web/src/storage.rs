@@ -59,7 +59,10 @@ impl ReplicaStorage {
         )
         .await
         {
-            Ok(util) => Self::Opfs(util),
+            Ok(util) => {
+                POOL_INSTALLED_HERE.set(true);
+                Self::Opfs(util)
+            }
             Err(err) => {
                 tracing::warn!(
                     error = ?err,
@@ -69,6 +72,65 @@ impl ReplicaStorage {
                 Self::Memory(sqlite_wasm_rs::MemVfsUtil::new())
             }
         }
+    }
+
+    /// Install OPFS once no other context holds this origin's pool.
+    ///
+    /// A dying DB worker releases its alive lock and, some time later and with
+    /// no event, its sync access handles. An install that met them would fall
+    /// back to memory, so this waits for the alive lock and then probes the
+    /// pool every 50 ms until every handle opens. A context that installed the
+    /// pool itself holds it already and does not wait.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolHeld`] when the pool is still held after 10 s.
+    pub async fn acquire() -> Result<Self, PoolHeld> {
+        // Below the page's 15 s readiness silence, so a booting page hears this reason.
+        const POOL_WAIT_MS: i32 = 10_000;
+        const POOL_PROBE_MS: i32 = 50;
+        if !POOL_INSTALLED_HERE.get() {
+            let released = async {
+                crate::locks::wait_until_free(crate::workers::DB_ALIVE_LOCK).await;
+                while !pool_is_free().await {
+                    crate::workers::helpers::sleep_ms(POOL_PROBE_MS).await;
+                }
+            };
+            tokio::select! {
+                () = released => {}
+                () = crate::workers::helpers::sleep_ms(POOL_WAIT_MS) => {
+                    return Err(PoolHeld {
+                        deadline_ms: f64::from(POOL_WAIT_MS),
+                    });
+                }
+            }
+        }
+        Ok(Self::install().await)
+    }
+
+    /// Close this context's handles on the OPFS pool, so a DB worker it spawns
+    /// next can install it. Every storage handle of this context shares the
+    /// pool, and none may be used afterwards. The in-memory backend holds
+    /// nothing to release.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Store`] while a database of the pool is still open here.
+    pub fn release(self) -> Result<(), AuthError> {
+        if let Self::Opfs(util) = self {
+            util.pause_vfs()
+                .map_err(|err| AuthError::Store(format!("release the pool: {err:?}")))?;
+            POOL_INSTALLED_HERE.set(false);
+        }
+        Ok(())
+    }
+
+    /// The in-memory VFS, for a database that must not outlive this context
+    /// and must leave the origin's OPFS pool to the DB worker, such as an
+    /// account index a page or a test signs in through.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::Memory(sqlite_wasm_rs::MemVfsUtil::new())
     }
 
     /// Whether a database file of this name already exists in the backend.
@@ -185,6 +247,92 @@ impl ReplicaStorage {
         }
         Ok(())
     }
+}
+
+thread_local! {
+    static POOL_INSTALLED_HERE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// The origin's OPFS pool stayed held by another context for the whole wait.
+#[derive(Debug, thiserror::Error)]
+#[error("storage pool still held by another context after {deadline_ms:.0} ms")]
+pub struct PoolHeld {
+    /// The wait that elapsed, in milliseconds.
+    pub deadline_ms: f64,
+}
+
+// Must match the directory `OpfsSAHPoolCfg::default()` gives `install` and the
+// subdirectory `sqlite-wasm-vfs` 0.2 keeps the pool's files in.
+const POOL_DIRECTORY: &str = ".opfs-sahpool";
+const POOL_FILES: &str = ".opaque";
+
+/// Whether every file of this origin's OPFS pool opens a sync access handle
+/// now, closing each again at once.
+///
+/// `false` only when a file answers `NoModificationAllowedError`, a handle
+/// another context still holds, which is a terminated worker the browser has
+/// not yet torn down. Any other answer is `true` and leaves the outcome to
+/// [`ReplicaStorage::install`], a browser that refuses OPFS and a pool not yet
+/// created among them.
+///
+/// It runs before the install because `sqlite-wasm-vfs` 0.2 leaves the
+/// handles a failed install took open, so the install cannot be retried in
+/// the same worker.
+async fn pool_is_free() -> bool {
+    let Some(files) = pool_files().await else {
+        return true;
+    };
+    let entries = files.entries();
+    loop {
+        let Ok(next) = entries.next() else {
+            return true;
+        };
+        let Ok(next) = wasm_bindgen_futures::JsFuture::from(next).await else {
+            return true;
+        };
+        let next: js_sys::IteratorNext = next.unchecked_into();
+        if next.done() {
+            return true;
+        }
+        let entry = js_sys::Array::from(&next.value()).get(1);
+        let kind = js_sys::Reflect::get(&entry, &wasm_bindgen::JsValue::from_str("kind"))
+            .ok()
+            .and_then(|kind| kind.as_string());
+        if kind.as_deref() != Some("file") {
+            continue;
+        }
+        let file: web_sys::FileSystemFileHandle = entry.unchecked_into();
+        match wasm_bindgen_futures::JsFuture::from(file.create_sync_access_handle()).await {
+            Ok(handle) => handle
+                .unchecked_into::<web_sys::FileSystemSyncAccessHandle>()
+                .close(),
+            Err(error) => {
+                return error
+                    .dyn_ref::<web_sys::DomException>()
+                    .is_none_or(|error| error.name() != "NoModificationAllowedError");
+            }
+        }
+    }
+}
+
+/// The pool's file directory, or `None` where OPFS is refused or the pool was
+/// never created.
+async fn pool_files() -> Option<web_sys::FileSystemDirectoryHandle> {
+    let scope = js_sys::global()
+        .dyn_into::<web_sys::WorkerGlobalScope>()
+        .ok()?;
+    let mut directory: web_sys::FileSystemDirectoryHandle =
+        wasm_bindgen_futures::JsFuture::from(scope.navigator().storage().get_directory())
+            .await
+            .ok()?
+            .unchecked_into();
+    for name in [POOL_DIRECTORY, POOL_FILES] {
+        directory = wasm_bindgen_futures::JsFuture::from(directory.get_directory_handle(name))
+            .await
+            .ok()?
+            .unchecked_into();
+    }
+    Some(directory)
 }
 
 /// Failure to wipe a browser replica.

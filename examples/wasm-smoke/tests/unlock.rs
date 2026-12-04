@@ -34,8 +34,6 @@ const KEY_STORE_DB: &str = "connetto-key-store";
 const STORE_KEK: &str = "kek";
 const STORE_WRAPPED: &str = "wrapped";
 const STORE_CREDENTIALS: &str = "credentials";
-const DEFAULT_AUTH_DB: &str = "connetto-auth.sqlite";
-const UNLOCK_AUTH_DB: &str = "connetto-unlock-auth.sqlite";
 
 /// Progress marker so a harness timeout shows how far each test reached.
 fn stage(message: &str) {
@@ -157,10 +155,7 @@ async fn reset_key_store() {
 
 async fn reset_profile() {
     reset_key_store().await;
-    let storage = connetto_web::storage::ReplicaStorage::install().await;
-    for db in [DEFAULT_AUTH_DB, UNLOCK_AUTH_DB] {
-        storage.delete_db(db).expect("clear auth database");
-    }
+    common::clear_the_pool().await;
 }
 
 async fn plant_enrolled_credential(seed: u8, credential: u8) {
@@ -273,8 +268,12 @@ async fn a_declined_unlock_refuses_the_boot_and_destroys_nothing() {
     stage("test 3: credential enrolled in IDB");
 
     // Capture the OPFS pool state before the (failing) boot.
-    let storage = connetto_web::storage::ReplicaStorage::install().await;
-    let pool_before = storage.list();
+    let storage = connetto_web::storage::ReplicaStorage::acquire()
+        .await
+        .expect("acquire the pool");
+    let mut pool_before = storage.list();
+    pool_before.sort();
+    storage.release().expect("leave the pool to the worker");
 
     // Arm the failure detector before spawning the worker.
     let failure_rx = wait_debug_for("FAILED");
@@ -311,13 +310,20 @@ async fn a_declined_unlock_refuses_the_boot_and_destroys_nothing() {
     );
 
     // The boot destroyed nothing: the OPFS pool is unchanged.
-    let pool_after = storage.list();
+    worker.terminate();
+    let storage = connetto_web::storage::ReplicaStorage::acquire()
+        .await
+        .expect("acquire the pool after the refused worker");
+    let mut pool_after = storage.list();
+    pool_after.sort();
+    storage
+        .release()
+        .expect("leave the pool to the next worker");
     assert_eq!(
         pool_before, pool_after,
         "a declined boot must not alter the OPFS pool"
     );
 
-    worker.terminate();
     stage("test 3: done");
 }
 

@@ -154,9 +154,11 @@ fn number_secret(writer: &mut ConnettoConnection<BrowserSocket>, number: u64) ->
 #[wasm_bindgen_test]
 async fn the_number_writer_survives_a_reload() {
     let (token, user_id) = mint_session().await;
-    // A fixed file name across runs, so start from nothing.
-    connetto_web::storage::ReplicaStorage::install()
+    // A fixed file name across runs, so start from nothing. This test's own
+    // client keeps the replica in this worker, so the pool stays installed here.
+    connetto_web::storage::ReplicaStorage::acquire()
         .await
+        .expect("acquire the pool")
         .delete_db(DB_NAME)
         .expect("clear an earlier replica");
     let credential = build::held(token, &user_id);
@@ -216,6 +218,12 @@ async fn the_number_writer_survives_a_reload() {
     })
     .await;
     assert!(worker.unsynced().is_empty());
+    drop(worker);
+    // The later tests' DB workers install the pool themselves.
+    connetto_web::storage::ReplicaStorage::install()
+        .await
+        .release()
+        .expect("leave the pool to the DB workers");
 }
 
 /// A restore of a write the server already settled is answered from the

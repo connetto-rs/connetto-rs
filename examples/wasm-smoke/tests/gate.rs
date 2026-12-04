@@ -36,8 +36,6 @@ const KEY_STORE_DB: &str = "connetto-key-store";
 const STORE_KEK: &str = "kek";
 const STORE_WRAPPED: &str = "wrapped";
 const STORE_CREDENTIALS: &str = "credentials";
-const DEFAULT_AUTH_DB: &str = "connetto-auth.sqlite";
-const GATE_AUTH_DB: &str = "connetto-gate-auth.sqlite";
 
 /// The seed the enrolled credential derives from, so the test can re-import
 /// the same HKDF key the ceremony asks for.
@@ -188,10 +186,7 @@ async fn reset_key_store() {
 
 async fn reset_profile() {
     reset_key_store().await;
-    let storage = connetto_web::storage::ReplicaStorage::install().await;
-    for db in [DEFAULT_AUTH_DB, GATE_AUTH_DB] {
-        storage.delete_db(db).expect("clear auth database");
-    }
+    common::clear_the_pool().await;
 }
 
 /// Enrol one credential in the key store from `seed`, the way the boot

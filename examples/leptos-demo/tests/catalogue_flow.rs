@@ -154,8 +154,6 @@ async fn a_second_account_reads_the_first_accounts_catalogue_from_the_shared_sto
     stage("first account reads the catalogue alone");
 
     worker.terminate();
-    // Chrome releases terminated workers' OPFS handles asynchronously.
-    workers::sleep(core::time::Duration::from_millis(200)).await;
     stage("first account ended");
 
     // The second account opens the same store on the same origin.
@@ -178,6 +176,4 @@ async fn a_second_account_reads_the_first_accounts_catalogue_from_the_shared_sto
     stage("second account reads the catalogue from the shared store");
 
     worker.terminate();
-    // Chrome releases terminated workers' OPFS handles asynchronously.
-    workers::sleep(core::time::Duration::from_millis(200)).await;
 }

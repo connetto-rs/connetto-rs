@@ -103,7 +103,7 @@ fn play_the_tab() {
 }
 
 async fn mint_session() -> (String, String) {
-    let storage = ReplicaStorage::install().await;
+    let storage = ReplicaStorage::in_memory();
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let db = format!("leptos-photo-mint-{n}.sqlite");
@@ -234,8 +234,6 @@ async fn a_tab_order_reaches_the_replica_through_the_demo_boot_path() {
     drop(client);
     done_rx.await.expect("pump exited");
     worker.terminate();
-    // Chrome releases terminated workers' OPFS handles asynchronously.
-    workers::sleep(core::time::Duration::from_millis(200)).await;
 }
 
 /// The photo round trip.
@@ -359,6 +357,4 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
     drop(client);
     done_rx.await.expect("pump exited");
     worker.terminate();
-    // Chrome releases terminated workers' OPFS handles asynchronously.
-    workers::sleep(core::time::Duration::from_millis(200)).await;
 }

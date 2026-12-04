@@ -63,7 +63,7 @@ pub(super) async fn prepare_boot_storage(
     ),
     BootError,
 > {
-    let storage = crate::storage::ReplicaStorage::install().await;
+    let storage = crate::storage::ReplicaStorage::acquire().await?;
     // Encrypted regardless of auth, and the per-replica key also lives here.
     let key_store = std::rc::Rc::new(
         crate::auth::IdbKeyStore::open()

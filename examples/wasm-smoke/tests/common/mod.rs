@@ -16,6 +16,19 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{BroadcastChannel, MessageEvent, Request, RequestInit, Response};
 
 pub use connetto_wasm_smoke::AUTH_BASE;
+
+/// Delete every database a DB worker left in this origin's storage pool and
+/// hand the pool back, so the next worker boots with nothing stored.
+pub async fn clear_the_pool() {
+    let storage = connetto_web::storage::ReplicaStorage::acquire()
+        .await
+        .expect("acquire the pool");
+    for name in storage.list() {
+        storage.delete_db(&name).expect("delete a stored database");
+    }
+    storage.release().expect("leave the pool to the worker");
+}
+
 /// The provider the login server registers.
 pub const PROVIDER: &str = "dev-idp";
 /// These suites' account index, kept apart from every other suite's.
@@ -200,7 +213,7 @@ pub async fn mint_session() -> (String, String) {
 }
 
 pub async fn mint_session_as(username: &str) -> (String, String) {
-    let storage = connetto_web::storage::ReplicaStorage::install().await;
+    let storage = connetto_web::storage::ReplicaStorage::in_memory();
     static NEXT_MINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = NEXT_MINT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let db_name = format!("common-mint-{unique}.sqlite");
