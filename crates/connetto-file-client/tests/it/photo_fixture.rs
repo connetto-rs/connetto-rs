@@ -147,10 +147,11 @@ pub async fn provision(fixture: &Fixture) {
     }
     connetto_test_harness::provision_writers(fixture.admin()).await;
     fixture
-        .exec(
+        .setup(&[
             "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_writer",
-        )
+             _connetto_session_writers, _connetto_courier_notices TO app_writer",
+            "GRANT USAGE ON SEQUENCE _connetto_courier_notices_id_seq TO app_writer",
+        ])
         .await;
 }
 
