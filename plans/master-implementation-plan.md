@@ -76,6 +76,7 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 | [R119](#r119-end-to-end-encryption-a-design) | not started |  | A design, end-to-end encrypted user data that only the user and the principals they share it with can read, with [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as its normative record and the build phases derived from it |  |  |
 | [R120](#r120-disk-encryption-for-a-deployment) | not started |  | At-rest protection for everything a deployment holds, researched and documented in chapter 20, the recipe shipped as `examples/demo-stack` scripts a CI job runs on a VM, and a startup refusal of an unencrypted location unless the deployment acknowledges it |  |  |
 | [R121](#r121-a-standalone-replica-with-no-server) | not started |  | A replica booted from a build-time snapshot as a fixed identity with no server, its writes final where they commit, kept in OPFS with a reset, a call writing as a scripted colleague, and the native snapshot builder, for a static demo on GitHub Pages |  |  |
+| [R122](#r122-a-restore-of-a-backup-older-than-the-first-recorded-change) | not started |  | A boot that finds the reconnect log empty records the slot's resume position as the log's first commit, so a same-cluster or point-in-time restore of any later backup revokes every session |  |  |
 | [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 2 to 5, the browser on `sqlite-wasm-rs` 0.6 and then on SQLCipher, one open contract, the capability and hardening proof, and SQLCipher 4.20.0 |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402) |
 | R117 | done |  | Aggregate values, group keys and computed rows carried and rested in the replica's storage encoding, one `STRICT` table per statistic, decoded through diesel's `FromSql` into any type a generated model loads, and grouped watches over local tables answered by re-execution | The Docker-gated [typed_statistics.rs](../crates/connetto-client/tests/it/typed_statistics.rs), a uuid group key, a `BYTEA` key whose two values differ only in invalid UTF-8 and a `max` over a `TimestampUTC` column decoding into the application's types on a fresh subscribe, after a reconnect and after an offline restart, each resting byte-identical to the replica's rows of its column | [#597](https://github.com/connetto-rs/connetto-rs/pull/597), [#604](https://github.com/connetto-rs/connetto-rs/pull/604), [#606](https://github.com/connetto-rs/connetto-rs/pull/606) |
 | R0 | done | | The always-on change-path counters in `counters.rs` and the `fanout_load` harness that priced the dispatch loop, with the ceiling measured as one sequential visibility round trip per subscriber per event and the lock wait at zero | [fanout_counters.rs](../crates/connetto-test-harness/tests/it/fanout_counters.rs), [fanout_load.rs](../crates/connetto-test-harness/tests/it/fanout_load.rs) | |
@@ -1645,6 +1646,53 @@ A Leptos page in the `wasm-smoke` suite boots a standalone snapshot with no netw
 ### Done when
 
 A static page boots a standalone snapshot in OPFS or in memory, writes with no pending mark, survives a reload and a redeploy by the rules above, resets on request, and shows a scripted colleague's writes live.
+
+---
+
+## R122: a restore of a backup older than the first recorded change
+
+**Status.** NOT STARTED. Found on 2026-12-04 by the R108 session running the `#[ignore]` tests CI skips, and planned with the maintainer the same day.
+
+**Blocked on** nothing.
+
+**Changes state.** Server tables, none, since `connetto_oplog_commit` gains its first row at boot. Client tables, wire messages and archive format, none.
+
+### Purpose
+
+A same-cluster or point-in-time restore is seen at boot only when the recreated slot resumes past the last commit the reconnect log recorded, the `SlotPastTheLog` revocation of R70 decision 10. `check_before_stream` in [session.rs](../crates/connetto-server/src/session.rs) asks that with `last_commit.is_some_and(...)`, so a log holding no commit never reports a gap. A backup taken after people logged in and before the server recorded its first change therefore restores with every session live, and a refresh token rotated away after the backup refreshes again. `restore::a_dump_into_the_same_cluster_resyncs_clients_and_revokes_sessions` and `restore::a_point_in_time_restore_resyncs_clients_and_revokes_sessions` in [restore.rs](../examples/demo-tools/tests/it/restore.rs) fail on main for this reason, because they back up about half a second after the first boot. With a 5 s wait before the backup, the commit row is present, its end equals the slot's `confirmed_flush_lsn`, and the same-cluster run revokes.
+
+### Decisions, taken with the maintainer
+
+1. **A boot that finds the log empty records the slot's resume position as its first commit.** It runs in the boot settlement after the epoch and the gap are judged, before any route is returned, with the same boundary commit `reconcile_stream` records, `PgCommit::new(PgCommitPosition::before_commit(resume), resume)`. Every session is created after that boot, so every backup holding a session also holds a commit row, and the restore of it meets a slot past that row.
+2. **The empty log revokes nothing.** A first boot and a restore of a backup holding no commit look the same at boot, so treating an empty log as a restore would revoke every session on every first boot.
+3. **A slot past the log revokes every session whenever it is found.** A running server whose feed reconnects past its log revokes as a boot does, so a restore made without stopping the server logs everyone out too. The server cannot tell that from a slot recreated after an invalidation, so a recreated slot logs everyone out as well, beside the full resync it already forces. R70 decision 10 revoked only at boot, and `epoch::Found`, which told the two apart, goes.
+
+### Every event in every situation
+
+What the boot settlement and a reconnect of the feed find, by the recorded cluster, the log's last commit and the slot's resume position.
+
+| Situation | Boot | Feed reconnect while running |
+|---|---|---|
+| First boot, no cluster recorded, log empty | Cluster recorded, the resume position recorded as the first commit, nothing revoked | Not reachable, since the boot recorded a commit |
+| Restart, same cluster, slot at the log's last commit | Nothing revoked, nothing recorded | Nothing revoked, nothing recorded |
+| Restart, same cluster, log empty | The resume position recorded as the first commit, nothing revoked | Not reachable |
+| Same-cluster restore, slot recreated or left in place past the restored log's last commit | Every session revoked, then the log trimmed to the resume position | Every session revoked, then the log trimmed and every connection closed |
+| Point-in-time restore, same identifier, slot recreated past the restored log's last commit | Every session revoked, then the log trimmed to the resume position | Every session revoked, then the log trimmed and every connection closed |
+| Restore of a backup whose log was empty, same cluster or point in time | The resume position recorded as the first commit, nothing revoked | Not reachable |
+| Restore into another cluster | Every session revoked, the cluster recorded, the log trimmed when the slot resumes past it | Every session revoked at once, the cluster recorded |
+| Slot recreated after an invalidation, same cluster | Every session revoked, then the log trimmed | Every session revoked, then the log trimmed and every connection closed |
+
+The row "Restore of a backup whose log was empty" is reached only by a backup taken before the first boot that records a commit, and that backup holds no session, since the server creates every session after its boot settlement.
+
+### Slices
+
+One pull request.
+
+1. **The first commit and the revocation on every gap.** `StreamCheck` carries the resume position, and the settlement records it as the first commit when the log is empty, after the revocation decision. `epoch::revocation` revokes on a gap whenever it is found, and `epoch::Found` and its argument go. Chapter 20 states that every backup taken after the first boot holds a commit row and that a slot past the log revokes every session on a running server too. Proven by two Docker-gated `connetto-server` tests that CI runs, each failing without its half of the change. In the first, a server boots on an empty log, a person logs in, the server stops, the slot is advanced past the recorded commit with `pg_replication_slot_advance`, and a second boot refuses the old refresh token with `401`. In the second, a running server's slot is dropped and recreated past its log, and once the feed reconnects the old refresh token is refused with `401`. The two `restore.rs` runs pass unchanged.
+
+### Done when
+
+A same-cluster or point-in-time restore of a backup taken right after the first boot revokes every session, whether the server was stopped or kept running, and both `restore.rs` runs pass.
 
 ---
 
