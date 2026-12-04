@@ -88,10 +88,7 @@ mod events {
                 Vec::new()
             }
             pushups::Event::RegistrationFailed(error) => {
-                RETRY
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .owed = true;
+                retry().owed = true;
                 tracing::warn!(%error, "push registration failed");
                 Vec::new()
             }
@@ -106,38 +103,50 @@ mod events {
         }
     }
 
+    /// The process's registration retry state.
+    fn retry() -> std::sync::MutexGuard<'static, Retry> {
+        RETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record a permission reading taken while binding.
+    fn observed(permission: pushups::Permission) {
+        super::set_alerts(permission == pushups::Permission::Granted);
+        if permission == pushups::Permission::Denied {
+            retry().refused = true;
+        }
+    }
+
+    /// Record the permission read as the app returns, answering whether a registration request is owed.
+    fn returned(permission: Option<pushups::Permission>) -> bool {
+        if let Some(permission) = permission {
+            super::set_alerts(permission == pushups::Permission::Granted);
+        }
+        let mut retry = retry();
+        match permission {
+            Some(permission) => retry.permission(permission),
+            None => core::mem::take(&mut retry.owed),
+        }
+    }
+
+    /// Ask the platform for a token, owing another request when it refuses.
+    fn request_registration() {
+        if let Err(error) = pushups::register() {
+            retry().owed = true;
+            tracing::warn!(%error, "push registration request failed");
+        }
+    }
+
     pub(crate) async fn refresh_permission() {
         if let Ok(permission) = pushups::permission_status().await {
-            super::set_alerts(permission == pushups::Permission::Granted);
-            if permission == pushups::Permission::Denied {
-                RETRY
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refused = true;
-            }
+            observed(permission);
         }
     }
 
     pub(crate) async fn back() {
-        let permission = pushups::permission_status().await.ok();
-        if let Some(permission) = permission {
-            super::set_alerts(permission == pushups::Permission::Granted);
-        }
-        let register = {
-            let mut retry = RETRY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match permission {
-                Some(permission) => retry.permission(permission),
-                None => core::mem::take(&mut retry.owed),
-            }
-        };
-        if register && let Err(error) = pushups::register() {
-            RETRY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .owed = true;
-            tracing::warn!(%error, "push registration request failed");
+        if returned(pushups::permission_status().await.ok()) {
+            request_registration();
         }
     }
 
@@ -145,6 +154,9 @@ mod events {
     mod tests {
         use super::Retry;
         use pushups::Permission;
+
+        /// Serialises the tests that change the process-wide registration state.
+        static GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         #[test]
         fn registration_retry_is_owed_once_and_after_refusal() {
@@ -159,11 +171,32 @@ mod events {
         }
 
         #[tokio::test]
+        async fn permission_readings_set_alerts_and_owe_registration_after_refusal_or_failure() {
+            let _globals = GLOBALS.lock().await;
+            *super::retry() = Retry::default();
+            super::observed(Permission::Denied);
+            assert!(!super::super::subscribe().borrow().alerts);
+            assert!(
+                super::returned(Some(Permission::Granted)),
+                "a grant after a refusal registers"
+            );
+            assert!(super::super::subscribe().borrow().alerts);
+            assert!(!super::returned(Some(Permission::Granted)));
+            assert!(!super::returned(None));
+            // No test process configures pushups, so every platform refuses the request.
+            super::request_registration();
+            assert!(
+                super::returned(None),
+                "a refused request is owed even when the permission cannot be read"
+            );
+            assert!(!super::returned(None));
+        }
+
+        #[tokio::test]
         async fn pushups_events_bind_tokens_and_wake_every_open_client() {
             use crate::builder::background::{LaunchClaim, PROCESS};
             use core::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::Arc;
-
             struct Target(AtomicUsize);
             impl crate::live::CatchUpTarget for Target {
                 fn catch_up(&self) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -172,6 +205,7 @@ mod events {
                     })
                 }
             }
+            let _globals = GLOBALS.lock().await;
             let first = Arc::new(Target(AtomicUsize::new(0)));
             let second = Arc::new(Target(AtomicUsize::new(0)));
             let LaunchClaim::Open(first_slot) =
@@ -210,12 +244,7 @@ mod events {
                 pushups::Error::Platform("refused".into()),
             ))
             .await;
-            assert!(
-                super::RETRY
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .owed
-            );
+            assert!(super::retry().owed);
         }
     }
 }

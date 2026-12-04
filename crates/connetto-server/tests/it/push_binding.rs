@@ -391,3 +391,30 @@ async fn expired_and_revoked_sessions_cannot_bind() {
         assert_eq!(stored(&served).await, []);
     }
 }
+
+#[tokio::test]
+async fn a_failed_lease_renewal_closes_the_connection() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served(&fixture, true).await;
+    let (mut client, _) = attach(&served, None, None).await;
+    client
+        .send_control(ControlMessage::BindPush(binding("renewal", true)))
+        .await
+        .expect("bind");
+    client
+        .send_control(ControlMessage::Presence(Presence { foreground: true }))
+        .await
+        .expect("foreground");
+    barrier(&mut client).await;
+    exec(&served.pool, "DROP TABLE connetto_push_bindings").await;
+    // The renewal at half the two-second lease finds no table, well inside the idle limit.
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(_)) = client.recv().await {}
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "a server that cannot keep the lease drops the link"
+    );
+}

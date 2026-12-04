@@ -159,6 +159,9 @@ async fn push_binding_attach_changes_presence_and_reattach() {
             alerts: true
         })
     );
+    // Repeating the stored values is no change, so the next frame carries the alerts change.
+    connetto_client::push::set_token(token("second"));
+    connetto_client::push::set_alerts(true);
     connetto_client::push::set_alerts(false);
     assert_eq!(
         next(&mut receiver).await,

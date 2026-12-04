@@ -469,3 +469,61 @@ macro_rules! connetto_push_table {
         }
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Binding;
+    use connetto_core::SessionId;
+    use connetto_core::messages::{PushBinding, push::Token};
+    use std::time::SystemTime;
+
+    fn address(token: Token) -> String {
+        Binding::<String>::new(
+            SessionId::from_uuid(uuid::Uuid::nil()),
+            None,
+            SystemTime::UNIX_EPOCH,
+            PushBinding {
+                token,
+                alerts: true,
+            },
+            None,
+        )
+        .expect("binding")
+        .address
+    }
+
+    #[test]
+    fn each_provider_binds_under_the_address_its_sender_posts_to() {
+        assert_eq!(
+            address(Token::Apns {
+                device_token: vec![0x00, 0xab, 0xff],
+                keys: None,
+            }),
+            "00abff"
+        );
+        assert_eq!(
+            address(Token::Fcm {
+                token: "registration".to_owned(),
+                keys: None,
+            }),
+            "registration"
+        );
+        assert_eq!(
+            address(Token::Wns {
+                channel_uri: "https://wns.example/channel".to_owned(),
+                expires: SystemTime::UNIX_EPOCH,
+                keys: None,
+            }),
+            "https://wns.example/channel"
+        );
+        assert_eq!(
+            address(Token::WebPush {
+                endpoint: "https://push.example/subscription".to_owned(),
+                p256dh: [4; 65],
+                auth: [0; 16],
+                expires: None,
+            }),
+            "https://push.example/subscription"
+        );
+    }
+}
