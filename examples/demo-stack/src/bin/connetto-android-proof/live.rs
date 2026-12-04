@@ -70,6 +70,10 @@ impl LiveTrace {
                 "-s",
                 &device.serial,
                 "logcat",
+                // The app trace and the markers are in main, and logd drops runs of entries
+                // from a stream that merges main with kernel.
+                "-b",
+                "main",
                 "-v",
                 "raw",
                 "RustStdoutStderr:I",
