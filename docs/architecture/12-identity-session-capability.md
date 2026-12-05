@@ -165,6 +165,8 @@ An authenticated run needs no answer, because its handle rides inside the login 
 
 The credential expires, because a bearer token no login backs cannot be endless. The bound is configurable and defaults to a fortnight, the life of the case that motivates an unidentified run at all, a shopping cart the visitor comes back to.
 
+`HandshakeAuthority::mint_handle` returns the signed credential and its exact expiry as `ResumeCredential`. When push is enabled, an anonymous binding records that expiry from the credential minted on its connection. It has no account and no foreign key to the authenticated session table.
+
 One live connection per handle, and the newer connection wins. A handshake presenting a handle that is already live replaces the registry entry, and the old socket is closed with `FatalErrorReason::ConnectionSuperseded`. Two connections must not share a handle, because the handle keys the per-subscription cursor and the pending buffer. Last-wins makes a reconnect racing its own half-dead socket self-heal, at the cost that two deliberately concurrent processes on one stored token evict each other.
 
 The auth store's session record is the authenticated run's own state, holding whether it is live and its retained provider token.

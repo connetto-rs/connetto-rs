@@ -1081,6 +1081,11 @@ where
         let accepted = async {
             let custody = this.replay_key_read(&client, &target).await?;
             client.core.set_custody(custody);
+            client
+                .core
+                .client()
+                .back(crate::Moment::now(&crate::SystemClock))
+                .await;
             // The run started no device task, so the launch starts them as a fresh launch does.
             #[cfg(feature = "device-identity")]
             if let Some(service) = service {

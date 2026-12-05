@@ -276,6 +276,19 @@ impl Registry {
         )
     }
 
+    /// The wake targets of every open client.
+    #[cfg(all(feature = "pushups", not(target_family = "wasm")))]
+    pub(crate) fn push_targets(&self) -> Vec<Arc<dyn CatchUpTarget>> {
+        match &self.slots().holder {
+            Holder::Idle => Vec::new(),
+            Holder::Run { run, .. } => run.target.get().cloned().into_iter().collect(),
+            Holder::Foreground(open) => open
+                .iter()
+                .filter_map(|entry| entry.target.clone())
+                .collect(),
+        }
+    }
+
     /// Decide how a launch for the replica at `path` goes on, `None` when the launch learns its account only by signing in, adopting a run only when its client is a `Client`.
     ///
     /// # Errors
@@ -1515,5 +1528,25 @@ mod tests {
         );
         drop(second);
         assert!(idle(&registry));
+    }
+
+    #[cfg(all(feature = "pushups", not(target_family = "wasm")))]
+    #[tokio::test(start_paused = true)]
+    async fn a_push_wakes_the_live_run_and_nothing_once_it_ends() {
+        let registry = Arc::new(Registry::new());
+        assert!(registry.push_targets().is_empty());
+        let (client, pump, probe) = fake(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let run = spawn_run(&registry, REPLICA, deadline, opened(client, pump));
+        settle().await;
+        for target in registry.push_targets() {
+            target.catch_up().await;
+        }
+        assert_eq!(probe.pokes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            run.await.expect("the run task").expect("answers"),
+            BackgroundOutcome::CaughtUp
+        );
+        assert!(registry.push_targets().is_empty());
     }
 }

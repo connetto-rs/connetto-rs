@@ -678,6 +678,8 @@ pub struct SessionConfig {
     send_queue_bytes: u64,
     /// Whether the deployment accepts courier ranges (R78 decision 1).
     courier: bool,
+    /// The push policy, absent when the deployment accepts no push bindings.
+    push: Option<crate::PushConfig>,
     #[cfg(feature = "test-seams")]
     key_expiry_clock: Option<tokio::sync::watch::Receiver<SystemTime>>,
 }
@@ -696,6 +698,7 @@ impl Default for SessionConfig {
             idle_limit: Duration::from_secs(60),
             send_queue_bytes: 64 * 1024 * 1024,
             courier: false,
+            push: None,
             #[cfg(feature = "test-seams")]
             key_expiry_clock: None,
         }
@@ -744,6 +747,13 @@ impl SessionConfig {
     #[must_use]
     pub const fn with_courier(mut self, on: bool) -> Self {
         self.courier = on;
+        self
+    }
+
+    /// Configures push binding storage and foreground leases.
+    #[must_use]
+    pub const fn with_push(mut self, config: Option<crate::PushConfig>) -> Self {
+        self.push = config;
         self
     }
 
@@ -1063,6 +1073,9 @@ pub(crate) enum WriteVerdict {
 /// Failure surfaced by the session layer.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    /// A push binding or foreground lease could not be stored.
+    #[error("push store error {0}")]
+    Push(#[from] crate::push::PushError),
     /// The underlying transport failed.
     #[error("transport error: {0}")]
     Transport(String),
@@ -1969,6 +1982,7 @@ struct ProvisionalSessionQ {
 /// What a completed handshake establishes for the run loop.
 struct HandshakeOutcome<Id, Key> {
     connection_num: u64,
+    resume_expires_at: SystemTime,
     principal: Arc<Principal<Id, Key>>,
     resume: Resume,
     /// What is left of the connection's wait on reconnect-log reads after the handshake's.
@@ -2304,6 +2318,10 @@ struct SessionState<Id, Key> {
     /// The connetto-minted session id from the verified token.
     session_id: SessionId,
     connection_num: u64,
+    resume_expires_at: SystemTime,
+    foreground: bool,
+    foreground_mark: uuid::Uuid,
+    presence_renewal: Option<tokio::time::Instant>,
     /// The challenge nonce of the round the handshake settled, the message a
     /// device key signs to bind its writer (R75).
     bind_nonce: [u8; 32],
@@ -2777,6 +2795,8 @@ pub struct SessionManager<
     /// Every counter connetto keeps about a caller, shared with the auth
     /// service so the four abuse signals are defined once each.
     guard: Arc<RequestGuard<Id>>,
+    /// The owner pool's push bindings, present only when push is on.
+    push: Option<Arc<dyn crate::push::PushStore<Id>>>,
     /// Backoff for the authorization-service unreachable path on the change
     /// pipeline. When `may_see` or `may_write` returns an error, the ingest
     /// loop retries the same event using this schedule before moving on.
@@ -2980,6 +3000,7 @@ pub(crate) fn assemble_manager<Snap, Auth, C, O, D, S>(
     withdrawal_source: Option<Snap>,
     second_opinion: Option<Arc<dyn crate::parity::SecondOpinion<D::Id, String>>>,
     bot_registry: Option<PgBotRegistry<D::Bots>>,
+    push: Option<Arc<dyn crate::push::PushStore<D::Id>>>,
 ) -> Arc<ConnettoManager<Snap, Auth, D, C, O, S>>
 where
     Snap: SnapshotSource<D::Id> + 'static,
@@ -2997,6 +3018,7 @@ where
 {
     let sunset = config.sunset;
     let has_major = config.schema_major.is_some();
+    let push = push.filter(|_| config.push.is_some());
     let manager = Arc::new(SessionManager {
         catalog: Arc::new(materializer.catalog().clone()),
         refused: materializer.refused().clone(),
@@ -3020,6 +3042,7 @@ where
         catchup: Arc::new(CatchupWalker::new()),
         config,
         guard,
+        push,
         auth_retry: RetryPolicy::new(),
         read_retry: RetryPolicy::new(),
         upkeep,
@@ -6226,13 +6249,14 @@ where
             .send_control(ControlMessage::HandshakeAck(HandshakeAck {
                 connection_id: format!("connection-{connection_num}"),
                 session_token: session_id.to_string(),
-                resume_token,
+                resume_token: resume_token.blob,
                 current_cursor,
                 schema_version: self.config.schema_version.clone(),
                 // The major's configured sunset, so the client's application
                 // can prompt an update before the server enforces it (R107).
                 sunset_at_secs: self.config.sunset.map(sunset_secs),
                 courier: self.config.courier,
+                push: self.config.push.is_some(),
                 initial_credits: self.config.initial_credits,
                 writer: writer_grant,
             }))
@@ -6254,6 +6278,7 @@ where
         }
         Ok(Some(HandshakeOutcome {
             connection_num,
+            resume_expires_at: resume_token.expires_at,
             principal: Arc::new(principal),
             resume,
             resume_read_budget,
@@ -6651,6 +6676,48 @@ where
         self.run_session(transport, outcome).instrument(span).await
     }
 
+    /// Initializes a registered connection from its completed handshake.
+    fn session_state(&self, outcome: HandshakeOutcome<Id, Key>) -> SessionState<Id, Key> {
+        let refused = self
+            .guard
+            .refused_grants(Self::caller(&outcome.principal), outcome.refused_grants);
+        tracing::info!(resume = ?outcome.resume, "connection established");
+        SessionState {
+            credits: self.config.initial_credits,
+            pending: VecDeque::new(),
+            input: HeldInput::default(),
+            outbound_rx: outcome.outbound_rx,
+            held_outbound: VecDeque::new(),
+            subs: HashMap::new(),
+            paging: VecDeque::new(),
+            reader_reservation: ReaderReservation::default(),
+            missed: Vec::new(),
+            computed_subs: HashMap::new(),
+            outbound: outcome.outbound_tx,
+            session_id: outcome.principal.session_id(),
+            principal: outcome.principal,
+            pending_header: None,
+            writer: outcome.writer,
+            connection_num: outcome.connection_num,
+            resume_expires_at: outcome.resume_expires_at,
+            foreground: false,
+            foreground_mark: uuid::Uuid::new_v4(),
+            presence_renewal: None,
+            bind_nonce: outcome.bind_nonce,
+            indeterminate: None,
+            deferred: BTreeMap::new(),
+            resume: outcome.resume,
+            resume_read_budget: outcome.resume_read_budget,
+            cursor_subjects: outcome.cursor_subjects,
+            schema_major: outcome.schema_major,
+            key_expiry: outcome.key_expiry,
+            closing: refused == Reaction::Close,
+            enrol_challenge: None,
+            courier: None,
+            notices: HashMap::new(),
+        }
+    }
+
     /// The run loop and its teardown, inside the connection's logging context.
     async fn run_session<T: Transport>(
         self: Arc<Self>,
@@ -6664,61 +6731,7 @@ where
         O: 'static,
         S: Send + Sync + 'static,
     {
-        let HandshakeOutcome {
-            connection_num,
-            principal,
-            resume,
-            resume_read_budget,
-            writer,
-            bind_nonce,
-            refused_grants,
-            span: _,
-            outbound_tx,
-            outbound_rx,
-            key_expiry,
-            cursor_subjects,
-            schema_major,
-        } = outcome;
-        let session_id = principal.session_id();
-        tracing::info!(?resume, "connection established");
-
-        // The refusals the handshake collected are tallied here rather than as
-        // they happened, because the caller may not be fully resolved until all
-        // grants are checked. The connection is already registered (in
-        // run_handshake, before the ack) so a crossing ban can close it.
-        let refused = self
-            .guard
-            .refused_grants(Self::caller(&principal), refused_grants);
-        let mut state = SessionState {
-            credits: self.config.initial_credits,
-            pending: VecDeque::new(),
-            input: HeldInput::default(),
-            outbound_rx,
-            held_outbound: VecDeque::new(),
-            subs: HashMap::new(),
-            paging: VecDeque::new(),
-            reader_reservation: ReaderReservation::default(),
-            missed: Vec::new(),
-            computed_subs: HashMap::new(),
-            outbound: outbound_tx,
-            principal,
-            pending_header: None,
-            writer,
-            session_id,
-            connection_num,
-            bind_nonce,
-            indeterminate: None,
-            deferred: BTreeMap::new(),
-            resume,
-            resume_read_budget,
-            cursor_subjects,
-            schema_major,
-            key_expiry,
-            closing: refused == Reaction::Close,
-            enrol_challenge: None,
-            courier: None,
-            notices: HashMap::new(),
-        };
+        let mut state = self.session_state(outcome);
         self.send_revocation_lists(&mut transport, &state).await;
         self.send_courier_notices(&mut transport, &mut state).await;
 
@@ -6766,18 +6779,39 @@ where
                         Err(err) => break (Err(err), "outbound_failed"),
                     }
                 }
+                () = async {
+                    if let Some(deadline) = state.presence_renewal {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        core::future::pending::<()>().await;
+                    }
+                } => {
+                    if let (Some(store), Some(config)) = (&self.push, self.config.push) {
+                        if let Err(error) = store.renew(state.session_id, state.foreground_mark, config.presence_lease()).await {
+                            break (Err(error.into()), "presence_failed");
+                        }
+                        state.presence_renewal = Some(tokio::time::Instant::now() + config.presence_lease() / 2);
+                    }
+                }
                 () = next_key_expiry(&state.key_expiry, &self.config) => self.expire_keys(&mut state).await,
                 // Only an inbound frame moves `last_inbound`, so this is the client's silence.
                 () = tokio::time::sleep_until(last_inbound + self.config.idle_limit()) => break (Ok(()), "idle"),
             }
         };
 
-        self.end_session(state).await;
+        let cleanup = self.end_session(state).await;
         tracing::info!(reason, ?ended, silent_for = ?last_inbound.elapsed(), "connection closed");
-        ended
+        ended.and(cleanup)
     }
 
-    async fn end_session(&self, state: SessionState<Id, Key>) {
+    async fn end_session(&self, state: SessionState<Id, Key>) -> Result<(), SessionError> {
+        let cleared = match &self.push {
+            Some(store) => store
+                .clear(state.session_id, state.foreground_mark)
+                .await
+                .map_err(SessionError::from),
+            None => Ok(()),
+        };
         self.unregister_connection(state.session_id, state.connection_num)
             .await;
         self.drop_provisional_questions(state.session_id, state.connection_num)
@@ -6787,6 +6821,7 @@ where
         self.unregister_writer_session(&state).await;
         self.guard.forget_connection(state.session_id);
         self.unsubscribe_all(state).await;
+        cleared
     }
 
     /// Handle one transport read, answering whether the session goes on.
@@ -7781,6 +7816,56 @@ where
         }
     }
 
+    /// Stores the run's push binding with its current presence.
+    async fn bind_push(
+        &self,
+        binding: connetto_core::messages::PushBinding,
+        state: &SessionState<Id, Key>,
+    ) -> Result<(), SessionError> {
+        if let (Some(store), Some(config)) = (&self.push, self.config.push) {
+            let binding = crate::push::Binding::new(
+                state.session_id,
+                state
+                    .principal
+                    .identity()
+                    .map(|identity| identity.user_id.clone()),
+                state.resume_expires_at,
+                binding,
+                state
+                    .foreground
+                    .then_some((state.foreground_mark, config.presence_lease())),
+            )?;
+            store.bind(binding).await?;
+        }
+        Ok(())
+    }
+
+    /// Changes the connection's foreground lease and renewal schedule.
+    async fn set_presence(
+        &self,
+        foreground: bool,
+        state: &mut SessionState<Id, Key>,
+    ) -> Result<(), SessionError> {
+        if let (Some(store), Some(config)) = (&self.push, self.config.push) {
+            state.foreground = foreground;
+            if foreground {
+                store
+                    .foreground(
+                        state.session_id,
+                        state.foreground_mark,
+                        config.presence_lease(),
+                    )
+                    .await?;
+                state.presence_renewal =
+                    Some(tokio::time::Instant::now() + config.presence_lease() / 2);
+            } else {
+                state.presence_renewal = None;
+                store.clear(state.session_id, state.foreground_mark).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_control<T: Transport>(
         self: &Arc<Self>,
         transport: &mut T,
@@ -7795,6 +7880,10 @@ where
         S: Send + Sync + 'static,
     {
         match msg {
+            ControlMessage::BindPush(binding) => self.bind_push(binding, state).await,
+            ControlMessage::Presence(presence) => {
+                self.set_presence(presence.foreground, state).await
+            }
             ControlMessage::Subscribe(sub) => self.handle_subscribe(transport, sub, state).await,
             ControlMessage::Unsubscribe(unsub) => {
                 self.handle_unsubscribe(&unsub.sub_id, state).await;

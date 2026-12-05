@@ -282,6 +282,7 @@ pub(crate) fn handshake_ack(
         initial_credits: 64,
         writer,
         courier,
+        push: false,
     })
 }
 
@@ -783,6 +784,8 @@ async fn the_main_wire_waits_for_the_drain_to_settle_the_older_prefix() {
     conn.wire = Some(crate::Wire {
         transport: end,
         connection_id: "main".to_owned(),
+        push: false,
+        push_attach_pending: false,
         #[cfg(feature = "device-identity")]
         challenge: None,
         #[cfg(feature = "device-identity")]

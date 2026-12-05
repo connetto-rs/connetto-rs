@@ -831,7 +831,10 @@ where
         })
     }
 
-    fn mint_handle(&self, session_id: SessionId) -> Result<String, HandleError> {
+    fn mint_handle(
+        &self,
+        session_id: SessionId,
+    ) -> Result<connetto_core::traits::ResumeCredential, HandleError> {
         self.authority
             .mint_resume(session_id, SystemTime::now())
             .map_err(|err| HandleError(err.to_string()))

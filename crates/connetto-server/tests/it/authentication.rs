@@ -105,8 +105,11 @@ impl HandshakeAuthority for FixedVerifier {
         })
     }
 
-    fn mint_handle(&self, session_id: SessionId) -> Result<String, HandleError> {
-        Ok(format!("run:{session_id}"))
+    fn mint_handle(
+        &self,
+        session_id: SessionId,
+    ) -> Result<connetto_core::traits::ResumeCredential, HandleError> {
+        connetto_core::test_support::TestGrantChecker.mint_handle(session_id)
     }
 
     fn read_handle(&self, blob: &str) -> Result<SessionId, HandleError> {
@@ -132,8 +135,11 @@ impl HandshakeAuthority for AlwaysReject {
         Box::pin(async move { Err(GrantRefused::Invalid("forged token".to_owned())) })
     }
 
-    fn mint_handle(&self, session_id: SessionId) -> Result<String, HandleError> {
-        Ok(format!("run:{session_id}"))
+    fn mint_handle(
+        &self,
+        session_id: SessionId,
+    ) -> Result<connetto_core::traits::ResumeCredential, HandleError> {
+        connetto_core::test_support::TestGrantChecker.mint_handle(session_id)
     }
 
     fn read_handle(&self, blob: &str) -> Result<SessionId, HandleError> {

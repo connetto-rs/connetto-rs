@@ -42,6 +42,7 @@ async fn schema_upstream(mut server: LoopbackTransport, version: SchemaVersion) 
             schema_version: Some(version),
             sunset_at_secs: None,
             courier: false,
+            push: false,
             initial_credits: 64,
             writer: Some(WriterGrant {
                 number: 1,

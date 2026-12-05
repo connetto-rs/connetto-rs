@@ -174,6 +174,7 @@ impl FakeUpstream {
                 // hub relays the acknowledgement to carry the same instant.
                 sunset_at_secs: self.script.sunset,
                 courier: false,
+                push: false,
                 initial_credits: 64,
                 writer,
             })),

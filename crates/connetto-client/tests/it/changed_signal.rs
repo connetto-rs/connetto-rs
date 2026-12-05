@@ -50,6 +50,7 @@ fn cursor_only_server() -> LoopbackTransport {
                 schema_version: None,
                 sunset_at_secs: None,
                 courier: false,
+                push: false,
                 initial_credits: 64,
                 writer: Some(connetto_core::messages::WriterGrant {
                     number: 1,

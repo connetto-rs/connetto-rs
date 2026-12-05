@@ -202,6 +202,7 @@ mod tests {
             schema_version: Some(SchemaVersion::from_hash(vec![0xab, 0xcd])),
             sunset_at_secs: None,
             courier: false,
+            push: false,
             initial_credits: 64,
             writer: Some(WriterGrant {
                 number: 3,

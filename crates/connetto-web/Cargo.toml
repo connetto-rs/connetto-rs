@@ -12,7 +12,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+pushups = ["dep:pushups"]
+
 [dependencies]
+pushups = { version = "0.2.0", features = ["serde"], optional = true }
 connetto-file-client = { path = "../connetto-file-client" }
 connetto-client = { path = "../connetto-client", default-features = false }
 connetto-core = { path = "../connetto-core" }

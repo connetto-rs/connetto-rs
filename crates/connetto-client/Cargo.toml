@@ -16,6 +16,7 @@ workspace = true
 
 [features]
 default = ["native-transport"]
+pushups = ["dep:pushups", "native-transport"]
 # The native WebSocket transport plus the tokio conveniences built on it,
 # `NativeClientBuilder` among them. Wasm builds leave this off, inject their
 # own transport, and drive the pump with spawn_local.
@@ -187,6 +188,7 @@ pg2sqlite-runtime = { git = "https://github.com/connetto-rs/pg2sqlite", branch =
 # Native: SQLCipher built by libsqlite3-sys from `sqlcipher-src` in place of
 # diesel's vanilla amalgamation (R21).
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+pushups = { version = "0.2.0", features = ["serde"], optional = true }
 libsqlite3-sys = { version = ">=0.40, <0.41", features = ["bundled-sqlcipher"] }
 
 # The away/return re-check (R94) measures time away from the sleep-counting

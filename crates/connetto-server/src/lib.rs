@@ -66,6 +66,7 @@ pub mod pk;
 pub mod portability;
 pub mod preflight;
 mod provisional;
+pub mod push;
 pub mod reach;
 pub mod reexec;
 pub mod reserve;
@@ -91,6 +92,7 @@ pub use connetto_core::auth::CapabilityKey;
 pub use courier::CourierEntry;
 pub use fence::{ReadFence, Unseen, UnseenIds, snapshot_cursor, split_snapshot_cursor};
 pub use guard::{BannedSessions, PersonCloseHook, RequestGuard};
+pub use push::{ConnettoPushSchema, PushConfig, PushStore, pg_push_store};
 // Re-exported because `ShareError::NotWritable` names one, so an application
 // matching on a refused verb can spell its type.
 pub use subql::visibility::WriteOp;

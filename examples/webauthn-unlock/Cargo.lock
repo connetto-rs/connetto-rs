@@ -490,6 +490,7 @@ dependencies = [
  "diesel",
  "futures-util",
  "pg2sqlite-runtime",
+ "pushups-token",
  "rmp-serde",
  "rustls",
  "rustls-platform-verifier",
@@ -2280,6 +2281,15 @@ checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
 dependencies = [
  "ar_archive_writer",
  "cc",
+]
+
+[[package]]
+name = "pushups-token"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45f45a53a3a2615ab0f1cccff6ba221f2bacc8489540d7aad74ec6e23d2f59d2"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

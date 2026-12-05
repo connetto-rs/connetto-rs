@@ -70,6 +70,7 @@ device-cert = ["dep:rcgen", "dep:x509-parser", "dep:time", "dep:ring"]
 serde.workspace = true
 serde_bytes.workspace = true
 rmp-serde.workspace = true
+pushups-token.workspace = true
 sha2 = { version = "0.10", default-features = false }
 # The helpers a translated replica calls as table-valued functions, which a
 # bundle carries, and the `jsonb` functions. No features, so no diesel and

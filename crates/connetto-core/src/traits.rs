@@ -443,6 +443,15 @@ pub trait SessionLiveness: Send + Sync {
     fn session_is_live(&self, session_id: SessionId) -> LivenessFuture<'_>;
 }
 
+/// A signed resume credential and its exact expiry.
+#[derive(Debug, Clone)]
+pub struct ResumeCredential {
+    /// The credential sent to the client.
+    pub blob: String,
+    /// The expiry encoded in the credential.
+    pub expires_at: std::time::SystemTime,
+}
+
 /// Everything connetto signs and checks at the handshake: the grants a caller
 /// presents, and the resume blob it hands a caller back.
 ///
@@ -496,7 +505,7 @@ pub trait HandshakeAuthority<Id = String, Key = String>: SessionLiveness {
     /// # Errors
     ///
     /// [`HandleError`] when signing fails.
-    fn mint_handle(&self, session_id: SessionId) -> Result<String, HandleError>;
+    fn mint_handle(&self, session_id: SessionId) -> Result<ResumeCredential, HandleError>;
 
     /// Read the handle out of a resume blob, refusing one this server did not
     /// sign or one that has expired.

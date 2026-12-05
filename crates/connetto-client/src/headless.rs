@@ -12,13 +12,6 @@ pub(crate) fn scope<F: core::future::Future>(
 }
 
 /// Whether the current task runs inside [`scope`].
-#[cfg_attr(
-    not(any(feature = "native-auth", test)),
-    expect(
-        dead_code,
-        reason = "only native keyring callers inspect the prompt policy"
-    )
-)]
 pub(crate) fn active() -> bool {
     ACTIVE.try_with(|active| *active).unwrap_or(false)
 }

@@ -62,6 +62,7 @@ where
     withdrawal_source: Option<Snap>,
     second_opinion: Option<Arc<dyn SecondOpinion<D::Id, String>>>,
     bot_registry: Option<PgBotRegistry<D::Bots>>,
+    push_store: Option<Arc<dyn crate::push::PushStore<D::Id>>>,
 }
 
 impl<Snap, Auth, D, C> ManagerBuilder<Snap, Auth, D, C, InMemoryOplog, NoSigner>
@@ -99,6 +100,7 @@ where
             withdrawal_source: None,
             second_opinion: None,
             bot_registry: None,
+            push_store: None,
         }
     }
 }
@@ -137,6 +139,15 @@ where
         self
     }
 
+    /// The push store that keeps bindings and foreground leases on the owner pool.
+    ///
+    /// The manager uses it only when its session configuration turns push on.
+    #[must_use]
+    pub fn with_push_store(mut self, store: Arc<dyn crate::push::PushStore<D::Id>>) -> Self {
+        self.push_store = Some(store);
+        self
+    }
+
     /// The oplog the reconnect catchup reads from.
     #[must_use]
     pub fn with_oplog<NewO: Oplog>(self, oplog: NewO) -> ManagerBuilder<Snap, Auth, D, C, NewO, S> {
@@ -155,6 +166,7 @@ where
             withdrawal_source,
             second_opinion,
             bot_registry,
+            push_store,
             ..
         } = self;
         ManagerBuilder {
@@ -173,6 +185,7 @@ where
             withdrawal_source,
             second_opinion,
             bot_registry,
+            push_store,
         }
     }
 
@@ -214,6 +227,7 @@ where
             withdrawal_source,
             second_opinion,
             bot_registry,
+            push_store,
             ..
         } = self;
         ManagerBuilder {
@@ -232,6 +246,7 @@ where
             withdrawal_source,
             second_opinion,
             bot_registry,
+            push_store,
         }
     }
 
@@ -288,6 +303,7 @@ where
             self.withdrawal_source,
             self.second_opinion,
             self.bot_registry,
+            self.push_store,
         )
     }
 }

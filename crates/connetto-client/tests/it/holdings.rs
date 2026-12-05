@@ -191,6 +191,7 @@ async fn ack_handshake(server: &mut LoopbackTransport) {
             schema_version: None,
             sunset_at_secs: None,
             courier: false,
+            push: false,
             initial_credits: 256,
             writer: Some(WriterGrant {
                 number: 1,

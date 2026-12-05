@@ -25,10 +25,10 @@ use connetto_core::{
         EnrolRefused, EnrolRequest, FatalError, FatalErrorReason, FullResyncReason,
         FullResyncRequired, Grant, Handshake, HandshakeAck, LivePatch, MutationApplied,
         MutationConflict, MutationHeader, MutationPatch, MutationReject, MutationRejectReason,
-        NonFatalError, PauseCause, Ping, Pong, Provenance, ProvisionalStatus, ProvisionalVerdicts,
-        RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter, RevocationUpdate,
-        RevokeDeviceRequest, ShareKeysReplaced, SignedList, SnapshotBegin, SnapshotEnd,
-        SnapshotPatch, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe, Verdict,
+        NonFatalError, PauseCause, Ping, Pong, Presence, Provenance, ProvisionalStatus,
+        ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter,
+        RevocationUpdate, RevokeDeviceRequest, ShareKeysReplaced, SignedList, SnapshotBegin,
+        SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe, Verdict,
         WriterAnswer, WriterGrant, WriterOutcome, WriterRef, WriterRequest, WriterSecret,
         WritesSettled,
     },
@@ -173,6 +173,7 @@ fn handshake_and_ack_round_trip() {
             schema_version: Some(SchemaVersion::from_hash(vec![0xab, 0xcd])),
             sunset_at_secs: None,
             courier: false,
+            push: false,
             initial_credits: 128,
             writer,
         }));
@@ -422,6 +423,59 @@ fn flow_control_round_trip() {
     round_trip_control(&ControlMessage::Ping(Ping { nonce: 1 }));
     round_trip_control(&ControlMessage::Pong(Pong { nonce: 1 }));
     round_trip_control(&ControlMessage::AckCredits(AckCredits { credits: 32 }));
+}
+
+/// A binding for every transport a shipping target reports, keys present and
+/// absent, and presence both ways.
+#[test]
+fn push_frames_round_trip() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use connetto_core::messages::push::{EncryptionKeys, Token};
+
+    let keys = EncryptionKeys {
+        p256dh: [4; 65],
+        auth: [9; 16],
+    };
+    for (token, alerts) in [
+        (
+            Token::Apns {
+                device_token: vec![0xab; 32],
+                keys: Some(keys),
+            },
+            true,
+        ),
+        (
+            Token::Fcm {
+                token: "fcm-registration".to_owned(),
+                keys: None,
+            },
+            false,
+        ),
+        (
+            Token::WebPush {
+                endpoint: "https://push.example/subscription".to_owned(),
+                p256dh: [4; 65],
+                auth: [9; 16],
+                expires: Some(UNIX_EPOCH + Duration::from_secs(1_900_000_000)),
+            },
+            true,
+        ),
+        (
+            Token::WebPush {
+                endpoint: "https://push.example/other".to_owned(),
+                p256dh: [5; 65],
+                auth: [8; 16],
+                expires: None,
+            },
+            false,
+        ),
+    ] {
+        round_trip_control(&ControlMessage::BindPush(PushBinding { token, alerts }));
+    }
+    for foreground in [true, false] {
+        round_trip_control(&ControlMessage::Presence(Presence { foreground }));
+    }
 }
 
 /// Every `FatalErrorReason`, each one a close the server actually performs.

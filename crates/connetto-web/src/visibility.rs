@@ -33,6 +33,9 @@ pub const VISIBILITY_CHANNEL: &str = "connetto-visibility";
 /// The message a page posts when the server holds changes.
 const WAKE: &str = "wake";
 
+/// The prefix of a page's push binding report, followed by the binding as JSON.
+pub(crate) const PUSH_PREFIX: &str = "push:";
+
 /// One report the worker's visibility tracker receives.
 enum Report {
     /// A tab reported its own visibility, which also registers the tab.
@@ -50,12 +53,17 @@ enum Report {
     },
     /// A page learned the server holds changes the worker has not fetched.
     Wake,
+    /// A page learned the device's push binding.
+    Push(connetto_core::messages::PushBinding),
 }
 
 /// Decode one report from the channel.
 fn decode(message: &str) -> Option<Report> {
     if message == WAKE {
         return Some(Report::Wake);
+    }
+    if let Some(binding) = message.strip_prefix(PUSH_PREFIX) {
+        return serde_json::from_str(binding).ok().map(Report::Push);
     }
     let rest = message.strip_prefix("vis:")?;
     let (tab, state) = rest.rsplit_once(':')?;
@@ -104,6 +112,8 @@ pub fn report_visibility(client_id: impl Into<String>) {
     let visible = document.visibility_state() != VisibilityState::Hidden;
     let message = format!("vis:{id}:{}", if visible { "v" } else { "h" });
     let _ = channel.post_message(&JsValue::from_str(&message));
+    #[cfg(feature = "pushups")]
+    crate::push::report_current(visible);
     // Each listener closure owns its channel and its copy of the id, so both
     // stay open for the page's life.
     let on_change = {
@@ -114,6 +124,10 @@ pub fn report_visibility(client_id: impl Into<String>) {
             let visible = document.visibility_state() != VisibilityState::Hidden;
             let message = format!("vis:{id}:{}", if visible { "v" } else { "h" });
             let _ = channel.post_message(&JsValue::from_str(&message));
+            #[cfg(feature = "pushups")]
+            if visible {
+                crate::push::report_current(true);
+            }
         })
     };
     let on_hide = {
@@ -161,6 +175,7 @@ pub fn track_visibility(hub: RelayHub) {
     on_message.forget();
     let watch_tx = tx.clone();
     spawn_local(async move {
+        hub.set_presence(false);
         let mut visible: HashSet<String> = HashSet::new();
         let mut known: HashSet<String> = HashSet::new();
         while let Some(report) = rx.recv().await {
@@ -182,6 +197,7 @@ pub fn track_visibility(hub: RelayHub) {
                     set_visibility(&hub, &mut visible, &tab, false);
                 }
                 Report::Wake => hub.catch_up(),
+                Report::Push(binding) => hub.bind_push(binding),
             }
         }
     });
@@ -212,6 +228,9 @@ fn set_visibility(hub: &RelayHub, visible: &mut HashSet<String>, tab: &str, is_v
         visible.remove(tab);
     }
     let is_away = visible.is_empty();
+    if was_away != is_away {
+        hub.set_presence(!is_away);
+    }
     if was_away && !is_away {
         hub.gate().back(Moment::now(&SystemClock));
         hub.catch_up();

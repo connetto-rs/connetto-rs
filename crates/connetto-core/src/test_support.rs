@@ -165,8 +165,11 @@ impl crate::traits::HandshakeAuthority<String> for TestGrantChecker {
     fn mint_handle(
         &self,
         session_id: crate::SessionId,
-    ) -> Result<String, crate::traits::HandleError> {
-        Ok(format!("run:{session_id}"))
+    ) -> Result<crate::traits::ResumeCredential, crate::traits::HandleError> {
+        Ok(crate::traits::ResumeCredential {
+            blob: format!("run:{session_id}"),
+            expires_at: std::time::SystemTime::now() + core::time::Duration::from_hours(24),
+        })
     }
 
     fn read_handle(&self, blob: &str) -> Result<crate::SessionId, crate::traits::HandleError> {
@@ -320,6 +323,7 @@ impl FakeTransport {
                     schema_version: None::<SchemaVersion>,
                     sunset_at_secs: None,
                     courier: false,
+                    push: false,
                     initial_credits: 64,
                     writer,
                 }))

@@ -103,6 +103,7 @@ use super::{
         HeldWork, MutationApplied, MutationConflict, MutationHeader, MutationReject, WritesSettled,
     },
     provisional::{ProvisionalStatus, ProvisionalVerdicts},
+    push::{Presence, PushBinding},
     reconnect::FullResyncRequired,
     registration::{BotRegistered, Challenge, RegisterBot},
     share_keys::{ReplaceShareKeys, ShareKeysReplaced, TabShareKeyAnswer, TabShareKeyChange},
@@ -241,6 +242,13 @@ pub enum ControlMessage {
     Pong(Pong),
     /// Client replenishes the server's delivery credit window.
     AckCredits(AckCredits),
+
+    /// Client binds the device's push token to its session, only on a server
+    /// whose acknowledgement offered push.
+    BindPush(PushBinding),
+    /// Client reports whether it is in the foreground, only on a server whose
+    /// acknowledgement offered push.
+    Presence(Presence),
 
     /// Non-fatal error attached to a specific request.
     NonFatalError(NonFatalError),

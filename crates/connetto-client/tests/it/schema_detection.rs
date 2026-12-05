@@ -38,6 +38,7 @@ fn fake_server(server_version: Option<SchemaVersion>) -> LoopbackTransport {
                 schema_version: server_version,
                 sunset_at_secs: None,
                 courier: false,
+                push: false,
                 initial_credits: 64,
                 writer: Some(connetto_core::messages::WriterGrant {
                     number: 1,

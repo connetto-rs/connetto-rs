@@ -26,6 +26,7 @@ Planned in [the shared frame design](../../plans/master-implementation-plan.md#s
 [`connetto_core::messages::ControlMessage`] enumerates every control frame, and [`connetto_core::messages::BulkMessage`] enumerates the bulk frames. Direction is enforced at the endpoints, not by the type system, so the same enum represents both halves of the conversation, and a server dispatcher that receives a frame for the other side treats it as a protocol violation. The families below are the ones this chapter and the code discuss.
 
 - Connection. [`connetto_core::messages::Handshake`], [`connetto_core::messages::HandshakeAck`], [`connetto_core::messages::Challenge`], [`connetto_core::messages::Ping`], [`connetto_core::messages::Pong`]
+- Push registration and presence. [`connetto_core::messages::PushBinding`] in `ControlMessage::BindPush`, and [`connetto_core::messages::Presence`], both client to server
 - Bot registration. [`connetto_core::messages::RegisterBot`], [`connetto_core::messages::BotRegistered`], [`connetto_core::messages::ControlMessage::RegistrationRefused`]
 - Subscription. [`connetto_core::messages::Subscribe`], [`connetto_core::messages::Unsubscribe`], [`connetto_core::messages::MembershipOpened`], [`connetto_core::messages::SubscriptionNotGranted`]
 - Snapshot and catch-up. [`connetto_core::messages::SnapshotBegin`], [`connetto_core::messages::SnapshotEnd`], [`connetto_core::messages::SnapshotPatch`] on the bulk plane
@@ -79,6 +80,12 @@ A grant that fails to resolve does not end the connection. The session proceeds 
 The handshake field `resume_token` is the credential a run presents to continue, and the reply carries `session_token`, the handle in the clear, and `resume_token`, the credential for next time. They are two different things. The handle is what the application reads, because a synced row written before anybody signed in is attributed to it, and the credential is the bearer secret proving the handle is this caller's.
 
 The server mints a real durable handle at the handshake, and the client persists it outside the local replica, because an unidentified session's replica is in memory and would not survive a reload. The server refuses a credential it did not sign, so a caller can neither invent a handle nor resume as a visitor whose handle it obtained. An identified run takes its handle from its login grant instead and ignores the field. The session model is in [12](12-identity-session-capability.md).
+
+## Push bindings and presence
+
+`HandshakeAck.push` advertises that the server accepts bindings and presence. The field is absent when disabled, and the server ignores both frames. A client binds its current token and alerts permission at each attach and caller change, then reports its foreground state.
+
+`BindPush` replaces the run's binding and transfers the provider address from any previous run. `Presence` sets or clears a connection-owned foreground lease. The server renews a foreground lease every half duration and clears its own mark when the connection ends. A superseded connection cannot clear its replacement's mark.
 
 ## The schema version
 

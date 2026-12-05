@@ -143,6 +143,7 @@ fn ack(version: SchemaVersion, grant: Option<WriterGrant>) -> ControlMessage {
         schema_version: Some(version),
         sunset_at_secs: None,
         courier: false,
+        push: false,
         initial_credits: 64,
         writer: grant,
     })
