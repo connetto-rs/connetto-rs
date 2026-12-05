@@ -152,8 +152,8 @@ pub use row_view::ValuesRow;
 pub use schema::ConnettoSchema;
 pub use session::{
     FailedAuthorization, NoSigner, PageKey, PageSpec, ReconnectEvent, ReconnectPolicy, ResumePoint,
-    SessionConfig, SessionError, SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource,
-    StreamCheck, StreamCheckError, TermSeedRead, subject_set_reach,
+    SessionConfig, SessionError, SessionManager, SlotResume, SnapshotEstimate, SnapshotPage,
+    SnapshotSource, StreamCheck, StreamCheckError, TermSeedRead, subject_set_reach,
 };
 pub use slot::{SlotError, SlotLag};
 pub use snapshot::{PgSnapshotSource, RowSource, SnapshotError, SourceRow};

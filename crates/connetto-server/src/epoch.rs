@@ -6,7 +6,7 @@
 
 use diesel::prelude::*;
 
-use crate::session::StreamCheck;
+use crate::session::{SlotResume, StreamCheck};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
@@ -144,15 +144,6 @@ pub async fn record(pool: &Pool<AsyncPgConnection>, system: u64) -> Result<(), E
     Ok(())
 }
 
-/// When the change feed was settled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Found {
-    /// Before either listener opened.
-    AtBoot,
-    /// On a reconnect of the feed under a running server.
-    WhileRunning,
-}
-
 /// Why every login session is revoked, since a restore rewound the session store with the rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Revocation {
@@ -164,7 +155,7 @@ pub enum Revocation {
         /// The identifier the database reports.
         current: u64,
     },
-    /// The slot resumed past the reconnect log at boot (decision 10).
+    /// The slot resumed past the reconnect log, at boot or on a reconnect of the feed (R70 decision 10, R122 decision 3).
     #[error("the replication slot resumes at {boundary}, past the reconnect log")]
     SlotPastTheLog {
         /// Where the slot resumed.
@@ -174,21 +165,21 @@ pub enum Revocation {
 
 /// Whether what settling the feed found revokes every session, and why.
 #[must_use]
-pub const fn revocation(settled: Epoch, check: StreamCheck, found: Found) -> Option<Revocation> {
-    match (settled, check.gap, found) {
-        (Epoch::Changed { recorded }, _, _) => Some(Revocation::AnotherCluster {
+pub const fn revocation(settled: Epoch, check: StreamCheck) -> Option<Revocation> {
+    match (settled, check.resume) {
+        (Epoch::Changed { recorded }, _) => Some(Revocation::AnotherCluster {
             recorded,
             current: check.system,
         }),
-        (_, Some(boundary), Found::AtBoot) => Some(Revocation::SlotPastTheLog { boundary }),
+        (_, SlotResume::Past(boundary)) => Some(Revocation::SlotPastTheLog { boundary }),
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Epoch, Found, Revocation, revocation};
-    use crate::session::StreamCheck;
+    use super::{Epoch, Revocation, revocation};
+    use crate::session::{SlotResume, StreamCheck};
 
     diesel::table! {
         connetto_policy_changes (singleton) {
@@ -280,33 +271,35 @@ mod tests {
         assert_eq!(marker(&fixture).await, previous);
     }
 
-    const fn check(gap: Option<u64>) -> StreamCheck {
-        StreamCheck { system: 9, gap }
+    const fn check(resume: SlotResume) -> StreamCheck {
+        StreamCheck { system: 9, resume }
     }
 
-    /// Each boot and feed-connect row of the plan's R70 table that touches login sessions.
+    /// Each boot and feed-connect row of the plan's R70 and R122 tables that touches login sessions.
     #[test]
-    fn a_restore_revokes_sessions_and_a_failover_or_a_running_gap_does_not() {
+    fn a_restore_or_a_slot_past_the_log_revokes_sessions_and_a_failover_or_an_empty_log_does_not() {
         let another = Some(Revocation::AnotherCluster {
             recorded: 7,
             current: 9,
         });
         let changed = Epoch::Changed { recorded: 7 };
-        for found in [Found::AtBoot, Found::WhileRunning] {
-            assert_eq!(revocation(changed, check(None), found), another);
-            assert_eq!(revocation(changed, check(Some(5)), found), another);
-            assert_eq!(revocation(Epoch::Same, check(None), found), None);
-            assert_eq!(revocation(Epoch::First, check(None), found), None);
+        for resume in [
+            SlotResume::Within,
+            SlotResume::Unrecorded(5),
+            SlotResume::Past(5),
+        ] {
+            assert_eq!(revocation(changed, check(resume)), another);
         }
         for settled in [Epoch::Same, Epoch::First] {
+            assert_eq!(revocation(settled, check(SlotResume::Within)), None);
             assert_eq!(
-                revocation(settled, check(Some(5)), Found::AtBoot),
-                Some(Revocation::SlotPastTheLog { boundary: 5 })
+                revocation(settled, check(SlotResume::Unrecorded(5))),
+                None,
+                "an empty log is a first boot as often as a restore"
             );
             assert_eq!(
-                revocation(settled, check(Some(5)), Found::WhileRunning),
-                None,
-                "a running server was not restored"
+                revocation(settled, check(SlotResume::Past(5))),
+                Some(Revocation::SlotPastTheLog { boundary: 5 })
             );
         }
     }

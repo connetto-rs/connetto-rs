@@ -1249,8 +1249,19 @@ pub enum StreamCheckError {
 pub struct StreamCheck {
     /// The system identifier of the database's cluster.
     pub system: u64,
-    /// Where the slot resumes, when that is past the reconnect log.
-    pub gap: Option<u64>,
+    /// Where the slot resumes against the reconnect log.
+    pub resume: SlotResume,
+}
+
+/// Where the replication slot resumes against the reconnect log's last commit (R70 decision 10, R122).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotResume {
+    /// The slot has no confirmed position, or resumes within what the log recorded.
+    Within,
+    /// The log holds no commit, and the slot resumes at this position, which the settlement records as the log's first commit.
+    Unrecorded(u64),
+    /// The slot resumes at this position, past the log's last commit, so a stretch of changes was never seen.
+    Past(u64),
 }
 
 fn transport_err<E: core::fmt::Display>(err: E) -> SessionError {
@@ -3458,9 +3469,37 @@ where
         Ok(Some(resume_lsn))
     }
 
-    /// Settle the cluster and timeline, then read whether the slot resumes past the reconnect log, leaving the log untouched (R73, R32, R70).
+    /// Record `resume_lsn` as the reconnect log's first commit, the boundary [`reconcile_stream`](Self::reconcile_stream) records (R122).
     ///
-    /// A caller that revokes sessions on a gap trims the log with [`reconcile_stream`](Self::reconcile_stream) only once the revocation held, so a failed revocation meets the same gap again on the next try.
+    /// Every backup holding a login session then holds a commit row, so a restore of it meets a slot past the log.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] when the log could not be written.
+    async fn record_first_commit(&self, resume_lsn: u64) -> Result<(), SessionError> {
+        let boundary = PgCommitPosition::before_commit(PgLsn(resume_lsn));
+        self.oplog
+            .record_commit(PgCommit::new(boundary, PgLsn(resume_lsn)))
+            .await
+            .map_err(oplog_err)
+    }
+
+    /// Trim the log on a slot past it, or record the slot as the empty log's first commit.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] when the log could not be read, trimmed or written.
+    pub async fn settle_resume(&self, resume: SlotResume) -> Result<(), SessionError> {
+        match resume {
+            SlotResume::Within => Ok(()),
+            SlotResume::Unrecorded(resume_lsn) => self.record_first_commit(resume_lsn).await,
+            SlotResume::Past(resume_lsn) => self.reconcile_stream(resume_lsn).await.map(drop),
+        }
+    }
+
+    /// Settle the cluster and timeline, then read where the slot resumes against the reconnect log, leaving the log untouched (R73, R32, R70, R122).
+    ///
+    /// A caller that revokes sessions on a gap settles the log with [`settle_resume`](Self::settle_resume) only once the revocation held, so a failed revocation meets the same gap again on the next try.
     ///
     /// # Errors
     ///
@@ -3474,24 +3513,23 @@ where
         let history = crate::timeline::read_history(database_url).await?;
         let system = history.system();
         self.reconcile_history(history).await;
-        let gap = match crate::slot::resume_position(pool, slot).await? {
-            Some(resume) => {
-                // The slot resumes exactly at the end of the last commit acknowledged, and that commit was recorded first.
-                let ingested = self.oplog.last_commit().await.map_err(oplog_err)?;
-                ingested
-                    .is_some_and(|ingested| resume > ingested.end_lsn().0)
-                    .then_some(resume)
-            }
-            None => None,
+        let resume = match crate::slot::resume_position(pool, slot).await? {
+            // The slot resumes exactly at the end of the last commit acknowledged, and that commit was recorded first.
+            Some(resume) => match self.oplog.last_commit().await.map_err(oplog_err)? {
+                None => SlotResume::Unrecorded(resume),
+                Some(ingested) if resume > ingested.end_lsn().0 => SlotResume::Past(resume),
+                Some(_) => SlotResume::Within,
+            },
+            None => SlotResume::Within,
         };
-        Ok(StreamCheck { system, gap })
+        Ok(StreamCheck { system, resume })
     }
 
-    /// Settle the cluster and timeline, then the slot's resume position, before each connect of the change feed (R73, R32).
+    /// Settle the cluster and timeline, then the slot's resume position, before each connect of the change feed (R73, R32, R122).
     ///
     /// # Errors
     ///
-    /// [`StreamCheckError`] when a read or the trim fails, and the feed must then stay closed.
+    /// [`StreamCheckError`] when a read, the trim or the first commit fails, and the feed must then stay closed.
     pub async fn reconcile_before_stream(
         &self,
         database_url: &str,
@@ -3499,9 +3537,7 @@ where
         slot: &str,
     ) -> Result<StreamCheck, StreamCheckError> {
         let check = self.check_before_stream(database_url, pool, slot).await?;
-        if let Some(resume) = check.gap {
-            self.reconcile_stream(resume).await?;
-        }
+        self.settle_resume(check.resume).await?;
         Ok(check)
     }
 

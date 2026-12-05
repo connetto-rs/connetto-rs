@@ -2814,18 +2814,17 @@ fn log_reconnect(event: &ReconnectEvent<'_>) {
     }
 }
 
-/// Revoke every login session when the feed reads from another cluster, or at
-/// boot when the slot resumed past the reconnect log, then record the cluster
-/// and trim the log (R70 decisions 5, 10 and 18).
+/// Revoke every login session when the feed reads from another cluster or the
+/// slot resumed past the reconnect log, then record the cluster and settle the
+/// log (R70 decisions 5 and 18, R122).
 async fn settle_epoch<D: ConnettoSchema>(
     manager: &ServerManager<D>,
     service: &AuthService<D>,
     pool: &PgPool,
     check: StreamCheck,
-    found: crate::epoch::Found,
 ) -> Result<(), SettleError> {
     let settled = crate::epoch::compare(pool, check.system).await?;
-    if let Some(cause) = crate::epoch::revocation(settled, check, found) {
+    if let Some(cause) = crate::epoch::revocation(settled, check) {
         let revoked = service.revoke_every_session().await?;
         tracing::error!(
             revoked,
@@ -2834,14 +2833,12 @@ async fn settle_epoch<D: ConnettoSchema>(
              and each device logs in again"
         );
     }
-    // Recorded and trimmed only once the revocation held, so a failure meets
+    // Recorded and settled only once the revocation held, so a failure meets
     // the same restore on the next try.
     if settled != crate::epoch::Epoch::Same {
         crate::epoch::record(pool, check.system).await?;
     }
-    if let Some(resume) = check.gap {
-        manager.reconcile_stream(resume).await?;
-    }
+    manager.settle_resume(check.resume).await?;
     Ok(())
 }
 
@@ -2876,7 +2873,7 @@ async fn wire_manager<D: ConnettoSchema>(
     let check = manager
         .check_before_stream(&feed.database_url, pool, &feed.slot)
         .await?;
-    settle_epoch(manager, service, pool, check, crate::epoch::Found::AtBoot).await?;
+    settle_epoch(manager, service, pool, check).await?;
     manager.settle_boot_rules(boot_rules).await?;
     Ok(())
 }
@@ -2954,14 +2951,7 @@ fn change_stream<D: ConnettoSchema>(
                 (pool.clone(), Arc::clone(&manager), Arc::clone(&service));
             async move {
                 let check = manager.check_before_stream(&url, &pool, &slot).await?;
-                settle_epoch(
-                    &manager,
-                    &service,
-                    &pool,
-                    check,
-                    crate::epoch::Found::WhileRunning,
-                )
-                .await?;
+                settle_epoch(&manager, &service, &pool, check).await?;
                 // Read after the checks, which clear it on a changed timeline
                 // or a skipped stretch.
                 let config = PgStreamingConfig::new(url.clone(), slot, publication.clone())

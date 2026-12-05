@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use connetto_server::counters;
-use connetto_server::{Position, slot};
+use connetto_server::{Position, SlotResume, slot};
 use connetto_test_harness::fanout::visibility_fixture;
 use connetto_test_harness::{Client, Fixture, SLOT};
 use diesel_async::SimpleAsyncConnection;
@@ -143,7 +143,8 @@ async fn an_older_transaction_committing_last_reaches_every_subscriber(older_row
             .await
             .expect("check the stream");
         assert_eq!(
-            check.gap, None,
+            check.resume,
+            SlotResume::Within,
             "a slot released to acknowledged commits is never read as a gap, at {resumed}"
         );
         if resumed > latest_commit_lsn {
