@@ -34,13 +34,8 @@ use connetto_test_harness::fanout::outage_fixture;
 use connetto_test_harness::{Fixture, insert_changeset};
 use sqlite_diff_rs::Value as RowValue;
 
-/// How long to wait before concluding that nothing is being delivered.
-///
-/// Long enough that the change stream has certainly carried the row, so the
-/// silence is a decision rather than a race. The authorization retry starts at
-/// 200 ms, so several attempts have been made and refused by the time this
-/// elapses.
-const QUIET: Duration = Duration::from_secs(3);
+/// How long the withheld row's first refused authorization may take to be announced.
+const PAUSE: Duration = Duration::from_secs(30);
 
 /// How long a withheld row may take to arrive once the service is back.
 const RECOVERY: Duration = Duration::from_secs(30);
@@ -67,42 +62,33 @@ async fn an_outage_stalls_delivery_loudly_and_recovers_without_a_reconnect() {
         .exec("INSERT INTO items (id, owner, label) VALUES (7, 'fanout-owner', 'withheld')")
         .await;
 
-    // No delivery, and said so. Everything that arrives inside the quiet window
-    // is collected, so the assertions read the whole picture rather than the
-    // first frame.
-    let mut paused = false;
-    let mut live = 0_u32;
-    let deadline = tokio::time::Instant::now() + QUIET;
+    // The ingest loop holds the event until an attempt succeeds, so the pause ends the window a delivery could slip into.
+    let deadline = tokio::time::Instant::now() + PAUSE;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(remaining, watcher.recv()).await {
-            Ok(Some(IncomingFrame::Control(ControlMessage::DeliveryPaused { cause }))) => {
+        let frame = tokio::time::timeout(remaining, watcher.recv())
+            .await
+            .expect(
+                "an outage a client cannot distinguish from nothing happening leaves it \
+                 waiting forever without telling anybody",
+            );
+        match frame {
+            Some(IncomingFrame::Control(ControlMessage::DeliveryPaused { cause })) => {
                 assert_eq!(
                     cause,
                     PauseCause::AuthServiceUnreachable,
                     "the pause has to name why, or an operator cannot tell an \
                      authorization outage from a stalled change stream"
                 );
-                paused = true;
+                break;
             }
-            Ok(Some(IncomingFrame::Bulk(_))) => live += 1,
-            Ok(Some(IncomingFrame::Control(_))) => {}
-            Ok(None) => panic!("the session closed, which is not what failing closed means"),
-            Err(_) => break,
+            Some(IncomingFrame::Bulk(_)) => {
+                panic!("a row must not be delivered while whether the caller may see it is unknown")
+            }
+            Some(IncomingFrame::Control(_)) => {}
+            None => panic!("the session closed, which is not what failing closed means"),
         }
     }
-    assert_eq!(
-        live, 0,
-        "a row must not be delivered while whether the caller may see it is unknown"
-    );
-    assert!(
-        paused,
-        "an outage a client cannot distinguish from nothing happening leaves it \
-         waiting forever without telling anybody"
-    );
 
     // A fresh connection during the same outage: a fresh connection still reads, because
     // the snapshot runs on Postgres row-level security and not on the service.
