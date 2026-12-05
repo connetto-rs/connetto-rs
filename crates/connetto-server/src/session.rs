@@ -1880,6 +1880,14 @@ impl Outbound {
     }
 }
 
+/// Send `reason` as a fatal frame on every channel in `live`, returning how many were told.
+fn tell_all(live: &[OutboundTx], reason: &FatalErrorReason) -> usize {
+    for tx in live {
+        let _ = tx.send(Outbound::Fatal(FatalError::new(reason.clone())));
+    }
+    live.len()
+}
+
 /// The sending half of one connection's outbound channel, which admits every item against the connection's send budget.
 #[derive(Clone)]
 struct OutboundTx {
@@ -3313,14 +3321,20 @@ where
     /// [`FatalErrorReason::ServerShuttingDown`], returning how many were told.
     ///
     /// A client that learns the server is going away backs off instead of
-    /// reconnecting immediately into a dying process. The flag is set before
-    /// the drain, so a handshake racing the shutdown is told the shutdown at
-    /// its registration instead of registering into the drained registry.
+    /// reconnecting immediately into a dying process. The flag is set under
+    /// the registry lock that drains it, so a handshake racing the shutdown is
+    /// told the shutdown at its registration instead of registering into the
+    /// drained registry, and a session that closes itself on seeing the flag
+    /// unregisters only after the drain counted it.
     pub async fn shutdown(&self) -> usize {
-        self.shutting_down.store(true, Ordering::Release);
+        let live: Vec<_> = {
+            let mut sessions = self.sessions.lock().await;
+            self.shutting_down.store(true, Ordering::Release);
+            sessions.drain().map(|(_, live)| live.tx).collect()
+        };
         self.rules_closing.notify_waiters();
         self.catchup.changed.notify_one();
-        self.close_all(FatalErrorReason::ServerShuttingDown).await
+        tell_all(&live, &FatalErrorReason::ServerShuttingDown)
     }
 
     /// Close every live connection with the major's sunset (R107), returning
@@ -3570,10 +3584,7 @@ where
             let mut sessions = self.sessions.lock().await;
             sessions.drain().map(|(_, live)| live.tx).collect()
         };
-        for tx in &live {
-            let _ = tx.send(Outbound::Fatal(FatalError::new(reason.clone())));
-        }
-        live.len()
+        tell_all(&live, &reason)
     }
 
     /// Send a control frame to every currently live session without removing
