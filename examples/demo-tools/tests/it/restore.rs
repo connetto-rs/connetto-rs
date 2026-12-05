@@ -652,6 +652,9 @@ async fn authorization_facts_across_a_restore() {
     // deployment applies them.
     provision_cap_policies(fixture.admin(), MEMBERSHIP_DDL, MEMBERSHIP_POLICIES).await;
     fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    fixture
         .start_replication(&["docs", "project_members"])
         .await;
     fixture.provision_auth_tables().await;
