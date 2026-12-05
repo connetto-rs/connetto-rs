@@ -30,6 +30,7 @@ use connetto_client::{
     ClientBuilder, DataDir, ExportScope, Gate, Grant, HeldCredential, ImportChoices,
     MemoryKeyStore, MemoryRefreshStore,
 };
+use connetto_core::KindRoles;
 use connetto_core::traits::ReplicaKeyStore;
 use connetto_core::transport::LoopbackTransport;
 use connetto_demo_deployment::{
@@ -401,7 +402,10 @@ async fn start_file_server(
         ),
         verifier: TicketVerifier::new(public_key),
         grace: Duration::from_secs(600),
-        caller_settings: connetto_file_server::CallerSettings::default(),
+        caller_settings: connetto_file_server::CallerSettings {
+            kind_roles: Some(KindRoles::defaults().clone()),
+            ..connetto_file_server::CallerSettings::default()
+        },
         quotas: connetto_file_server::QuotaSettings::default(),
         ceilings: connetto_file_server::CeilingCache::default(),
         on_carried: None,
@@ -430,10 +434,17 @@ async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
     // the tables the clients' bundle was translated from, with the engine
     // tables the harness appends inside `spawn_server` (R77 decision 11).
     let engine_ddl = engine_ddl(SCHEMA_SQL);
-    let snapshot =
-        PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl).expect("snapshot source");
-    let auth =
-        HarnessAuth::rls(RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl).expect("rls auth"));
+    // `roles.sql` grants the tables to the kind roles alone, so every caller
+    // path acts as its kind's role, as the server builder wires it.
+    let kind_roles = KindRoles::defaults();
+    let snapshot = PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl)
+        .expect("snapshot source")
+        .with_kind_roles(kind_roles.clone());
+    let auth = HarnessAuth::rls(
+        RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl)
+            .expect("rls auth")
+            .with_kind_roles(kind_roles.clone()),
+    );
     spawn_server(
         ServerConfig::new(SCHEMA_SQL, fixture.admin_url())
             .with_writable(
@@ -444,7 +455,8 @@ async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
                     .build(),
             )
             .with_replication(["orders", "order_lines", "photos", "products"])
-            .with_content_signer(signer),
+            .with_content_signer(signer)
+            .with_kind_roles(kind_roles.clone()),
         snapshot,
         auth,
         writer_pool,

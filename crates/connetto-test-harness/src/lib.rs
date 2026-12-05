@@ -1894,6 +1894,10 @@ pub struct ServerConfig {
     signer: BoxSigner,
     /// How often the drift guard re-reads every table's live shape.
     drift_reconciliation: Duration,
+    /// The role each kind of caller acts as on the write target, for a
+    /// deployment whose roles document grants its tables to the kind roles.
+    /// `None` writes as the write pool's own role.
+    kind_roles: Option<connetto_core::KindRoles>,
 }
 
 impl ServerConfig {
@@ -1912,6 +1916,7 @@ impl ServerConfig {
             replication_tables: Vec::new(),
             signer: BoxSigner::noop(),
             drift_reconciliation: Duration::from_secs(60),
+            kind_roles: None,
         }
     }
 
@@ -1983,6 +1988,15 @@ impl ServerConfig {
         S: ContentTicketSigner + Send + Sync + 'static,
     {
         self.signer = BoxSigner::wrap(signer);
+        self
+    }
+
+    /// Switch every caller's write and content-ticket check to the role
+    /// `kind_roles` names for the caller's kind, as the server builder does
+    /// for a deployment with kind roles.
+    #[must_use]
+    pub fn with_kind_roles(mut self, kind_roles: connetto_core::KindRoles) -> Self {
+        self.kind_roles = Some(kind_roles);
         self
     }
 }
@@ -2101,6 +2115,7 @@ pub async fn spawn_server(
         replication_tables,
         signer,
         drift_reconciliation,
+        kind_roles,
     } = config;
     if !replication_tables.is_empty() {
         let admin_pool = pool_for(&admin_url).await;
@@ -2128,6 +2143,10 @@ pub async fn spawn_server(
     let materializer = materializer_builder.build().expect("build materializer");
     let write =
         pg_write_target::<ConnettoDefaults>(write_pool, &base_ddl).expect("build write target");
+    let write = match kind_roles {
+        Some(kind_roles) => write.with_kind_roles(kind_roles),
+        None => write,
+    };
     let withdrawal_pool = connector_pool.clone();
     let connector = PgReadConnector::with_session_setup(connector_pool);
     // The harness is test-only, so the stand-in authority reads the subject out of the grant string.
