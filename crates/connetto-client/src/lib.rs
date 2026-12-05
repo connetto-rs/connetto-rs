@@ -6453,8 +6453,7 @@ where
         // the resync's retained ones beside them when the row owes them.
         #[cfg(feature = "peer")]
         self.plan_provisional_asks().await?;
-        self.finish_push_attach().await?;
-        Ok(())
+        self.finish_push_attach().await
     }
 
     /// Finish the attach's push uploads across a caller's interruption.
