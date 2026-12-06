@@ -1069,3 +1069,79 @@ async fn a_canceled_member_is_dropped_from_the_permission_question_of_a_shared_r
             .expect("canceled and surviving principal slots stay aligned");
     }
 }
+
+/// A transaction the snapshot's fence missed waits out an authorization outage
+/// behind a pause, and follows the snapshot under its cursor once the
+/// visibility question answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missed_transaction_waits_out_an_authorization_outage_behind_its_snapshot() {
+    let fixture = acquire_fixture().await;
+    let state = Arc::new(Mutex::new(AuthState::default()));
+    let seed = FencedSeed::default();
+    let manager = fenced_manager_with(
+        &fixture,
+        seed.clone(),
+        PG_DDL,
+        OutageAuth {
+            roster: RosterAuth::granting("client-a", crate::served_tables(PG_DDL)),
+            state: Arc::clone(&state),
+        },
+        SessionConfig::default(),
+    );
+    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let held = insert(&mut source, 1).await;
+    let missed = insert(&mut source, 2).await;
+    manager.dispatch_event(&held).await.expect("dispatch");
+    manager.dispatch_event(&missed).await.expect("dispatch");
+    // The read sees the first transaction and not the second, which is still running.
+    let after = PgLsn(missed.position().commit_lsn().0 + 1);
+    let (held_xid, missed_xid) = (held.position().xid().0, missed.position().xid().0);
+    let fence = ReadFence::parse(
+        &format!("{held_xid}:{}:{missed_xid}", missed_xid + 1),
+        after,
+    )
+    .expect("fence");
+    *seed.cursor.lock() =
+        connetto_server::snapshot_cursor(PgCommitPosition::before_commit(after), Some(&fence));
+
+    let mut client = open_fenced_session(&manager, None).await;
+    state.lock().expect("auth state").down = true;
+    subscribe(&mut client).await;
+    let ControlMessage::SnapshotBegin(_) = next_control(&mut client).await else {
+        panic!("expected snapshot begin");
+    };
+    let BulkMessage::SnapshotPatch(_) = next_bulk(&mut client).await else {
+        panic!("expected the seed page");
+    };
+    let ControlMessage::SnapshotEnd(_) = next_control(&mut client).await else {
+        panic!("expected snapshot end");
+    };
+    assert_eq!(
+        next_control(&mut client).await,
+        ControlMessage::DeliveryPaused {
+            cause: PauseCause::AuthServiceUnreachable
+        },
+        "the unanswered question over the missed row pauses delivery"
+    );
+    {
+        let mut state = state.lock().expect("auth state");
+        assert_eq!(
+            state.refused.first().map(Vec::as_slice),
+            Some(["client-a".to_owned()].as_slice()),
+            "the replay asked about the snapshot's caller"
+        );
+        state.down = false;
+    }
+    assert_eq!(
+        next_control(&mut client).await,
+        ControlMessage::DeliveryResumed
+    );
+    let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
+        panic!("expected the missed transaction as a live patch");
+    };
+    assert_eq!(
+        live.cursor,
+        fenced_cursor(PgCommitPosition::before_commit(after), Some(&fence)),
+        "the missed transaction keeps the snapshot's own cursor"
+    );
+}

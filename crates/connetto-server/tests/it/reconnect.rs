@@ -1784,7 +1784,7 @@ impl SnapshotSource for FencedSeed {
     }
 }
 
-type FencedManager = SessionManager<FencedSeed, RosterAuth, ConnettoDefaults>;
+type FencedManager<A = RosterAuth> = SessionManager<FencedSeed, A, ConnettoDefaults>;
 
 /// Build the fenced manager over `ddl`, the DDL its materializer and write target share, under `auth`.
 fn fenced_manager(
@@ -1797,13 +1797,22 @@ fn fenced_manager(
 }
 
 /// [`fenced_manager`] with sessions under `config`.
-fn fenced_manager_with(
+fn fenced_manager_with<A>(
     fixture: &Fixture,
     seed: FencedSeed,
     ddl: &str,
-    auth: RosterAuth,
+    auth: A,
     config: SessionConfig,
-) -> Arc<FencedManager> {
+) -> Arc<FencedManager<A>>
+where
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
+        + Sync
+        + 'static,
+    A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
+{
     ManagerBuilder::new(
         Materializer::builder(ddl)
             .build()
@@ -1820,10 +1829,19 @@ fn fenced_manager_with(
 }
 
 /// Open a session on a fenced manager, presenting `resume` when given.
-async fn open_fenced_session(
-    manager: &Arc<FencedManager>,
+async fn open_fenced_session<A>(
+    manager: &Arc<FencedManager<A>>,
     resume: Option<Cursor>,
-) -> LoopbackTransport {
+) -> LoopbackTransport
+where
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
+        + Sync
+        + 'static,
+    A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
+{
     let (server_transport, mut client) = loopback();
     let server = manager.clone();
     tokio::spawn(async move {

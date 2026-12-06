@@ -712,10 +712,11 @@ async fn a_row_level_security_refusal_ends_ingest_instead_of_retrying() {
     );
 }
 
-/// Auth policy whose first `may_see` fails as an outage and whose later calls
-/// allow every watcher.
+/// Auth policy whose first `may_see` naming `naming`, or any caller when
+/// [`None`], fails as an outage and whose later calls allow every watcher.
 struct FailsFirstSee {
     failed: std::sync::atomic::AtomicBool,
+    naming: Option<&'static str>,
 }
 
 impl VisibilityPolicy for FailsFirstSee {
@@ -730,13 +731,21 @@ impl VisibilityPolicy for FailsFirstSee {
     async fn may_see<R>(
         &self,
         _row: &R,
-        _watchers: &[Self::Watcher],
+        watchers: &[Self::Watcher],
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
-        if !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let named = self.naming.is_none_or(|user| {
+            watchers.iter().any(|watcher| {
+                watcher
+                    .principal
+                    .identity()
+                    .is_some_and(|identity| identity.user_id == user)
+            })
+        });
+        if named && !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return Err(io::Error::other("auth service unreachable"));
         }
         verdicts.fill(Verdict::Allow);
@@ -775,6 +784,7 @@ async fn an_auth_outage_retry_folds_the_held_event_once() {
         PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
         FailsFirstSee {
             failed: std::sync::atomic::AtomicBool::new(false),
+            naming: None,
         },
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
@@ -850,6 +860,7 @@ async fn an_auth_outage_during_the_refusal_verdict_refuses_once_and_folds_once()
         PgSnapshotSource::from_ddl(pool.clone(), STAMPS_PG).expect("snapshot source"),
         FailsFirstSee {
             failed: std::sync::atomic::AtomicBool::new(false),
+            naming: Some("rows"),
         },
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
