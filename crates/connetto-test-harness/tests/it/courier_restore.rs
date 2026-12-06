@@ -246,7 +246,7 @@ async fn run_restore() {
 
     // Bob logs in again; the restore rewinds the reconnect log, so his session
     // is revoked and the new one asks about his retained rows.
-    let bob2 = connect_client(
+    let (bob2, mut bob_events) = connect_client_with_events(
         addr,
         fresh_login(&base, APP_BOB, "bob"),
         dir_b.path(),
@@ -254,7 +254,6 @@ async fn run_restore() {
         peer_listener,
     )
     .await;
-    let mut bob_events = bob2.client().events();
     wait_for_certificate(&bob2, BOUND)
         .await
         .expect("bob holds his device");
@@ -642,7 +641,7 @@ async fn run_retired() {
     // cannot cover retires her writer instead of re-sending. Her sync wire
     // runs through a relay the test cuts to take her offline alone.
     let (alice_relay, relay) = relay_to(addr).await;
-    let alice = connect_zero_retention(
+    let (alice, _alice_events) = connect_zero_retention(
         alice_relay,
         last_used(&base, APP_ALICE),
         dir_a.path(),
@@ -794,7 +793,7 @@ async fn run_retired() {
     // Step nine: bob signs in fresh while alice is offline, so the old
     // writer is not retired yet; the retained ask answers Pending and
     // stands T(1), T(2) as marked candidates.
-    let bob2 = connect_client(
+    let (bob2, mut bob_events) = connect_client_with_events(
         addr,
         fresh_login(&base, APP_BOB, "bob"),
         dir_b.path(),
@@ -802,7 +801,6 @@ async fn run_retired() {
         peer_listener,
     )
     .await;
-    let mut bob_events = bob2.client().events();
     wait_for_certificate(&bob2, BOUND)
         .await
         .expect("bob holds his device");
@@ -816,7 +814,7 @@ async fn run_retired() {
 
     // Step ten: alice signs in fresh; the restored frontier 0 retires the
     // old writer, n3 to n5 settle under the writer the product picks.
-    let alice2 = connect_zero_retention(
+    let (alice2, mut alice_events) = connect_zero_retention(
         addr,
         fresh_login(&base, APP_ALICE, "alice"),
         dir_a.path(),
@@ -824,7 +822,6 @@ async fn run_retired() {
         peer_listener,
     )
     .await;
-    let mut alice_events = alice2.client().events();
     let retired = next_event(&mut alice_events, BOUND, |event| {
         matches!(
             event,
@@ -901,17 +898,23 @@ async fn connect_zero_retention(
     dir: &Path,
     root: &[u8],
     peer_listener: SocketAddr,
-) -> connetto_client::NativeClient<connetto_client::NativeTransport> {
-    NativeClientBuilder::new(format!("ws://{addr}/sync"), bundle())
+) -> (
+    connetto_client::NativeClient<connetto_client::NativeTransport>,
+    tokio::sync::broadcast::Receiver<ClientEvent>,
+) {
+    let (client, pump) = NativeClientBuilder::new(format!("ws://{addr}/sync"), bundle())
         .with_tuning(SyncTuning::default().with_acked_retention(Duration::ZERO))
         .signed_in(sign_in)
         .durable(dir)
         .with_deployment_roots(vec![root.to_owned()])
         .with_peer_listener(peer_listener)
         .with_peer_autolink(false)
-        .connect()
+        .connect_with_pump()
         .await
-        .expect("connects")
+        .expect("connects");
+    let events = client.client().events();
+    tokio::spawn(pump);
+    (client, events)
 }
 
 /// A loopback relay to `server` and the task that runs it. Aborting the task

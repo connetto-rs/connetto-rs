@@ -104,7 +104,23 @@ pub async fn connect_client(
     root: &[u8],
     peer_listener: SocketAddr,
 ) -> NativeClient<NativeTransport> {
-    native_client::signed_in(
+    connect_client_with_events(addr, sign_in, dir, root, peer_listener)
+        .await
+        .0
+}
+
+/// Subscribes to client events before starting the pump.
+pub async fn connect_client_with_events(
+    addr: SocketAddr,
+    sign_in: KeyringAuth,
+    dir: &Path,
+    root: &[u8],
+    peer_listener: SocketAddr,
+) -> (
+    NativeClient<NativeTransport>,
+    tokio::sync::broadcast::Receiver<ClientEvent>,
+) {
+    let (client, pump) = native_client::signed_in(
         format!("ws://{addr}/sync"),
         bundle(),
         sign_in,
@@ -113,9 +129,12 @@ pub async fn connect_client(
     )
     .with_peer_listener(peer_listener)
     .with_peer_autolink(false)
-    .connect()
+    .connect_with_pump()
     .await
-    .expect("connects")
+    .expect("connects");
+    let events = client.client().events();
+    tokio::spawn(pump);
+    (client, events)
 }
 
 /// Connects a durable client with the given content piece.

@@ -397,7 +397,7 @@ async fn run_adjudication() {
 
     // Alice reconnects alone and pushes the offline queue, the order standing
     // applied and the note refused.
-    let alice2 = connect_client(
+    let (alice2, mut alice_events) = connect_client_with_events(
         addr,
         last_used(&base, APP_ALICE),
         dir_a.path(),
@@ -408,13 +408,12 @@ async fn run_adjudication() {
     wait_for_certificate(&alice2, BOUND)
         .await
         .expect("alice holds her device");
-    let mut alice_events = alice2.client().events();
     expect_removed_note_refusal(&mut alice_events, &alice2, &remaining, &[]).await;
     alice2.close().await;
     drop(alice2);
 
     // Bob reconnects with no link to alice, the verdicts his only answer.
-    let bob2 = connect_client(
+    let (bob2, mut bob_verdict_events) = connect_client_with_events(
         addr,
         last_used(&base, APP_BOB),
         dir_b.path(),
@@ -422,7 +421,6 @@ async fn run_adjudication() {
         peer_listener,
     )
     .await;
-    let mut bob_verdict_events = bob2.client().events();
     wait_for_certificate(&bob2, BOUND)
         .await
         .expect("bob holds his device");
@@ -598,7 +596,7 @@ async fn run_adjudication() {
         .expect("server three");
 
     // Bob reconnects, and the verdicts retract the abandoned row.
-    let bob3 = connect_client(
+    let (bob3, mut bob_abandon_events) = connect_client_with_events(
         addr,
         last_used(&base, APP_BOB),
         dir_b.path(),
@@ -606,7 +604,6 @@ async fn run_adjudication() {
         peer_listener,
     )
     .await;
-    let mut bob_abandon_events = bob3.client().events();
     wait_for_certificate(&bob3, BOUND)
         .await
         .expect("bob holds his device");
