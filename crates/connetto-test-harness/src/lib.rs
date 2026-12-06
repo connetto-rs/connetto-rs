@@ -1884,14 +1884,6 @@ impl ServerConfig {
         self
     }
 
-    /// Use the deployment's roles and connection role in the catalog.
-    #[must_use]
-    pub fn with_roles(mut self, roles: impl Into<String>, reader: impl Into<String>) -> Self {
-        self.roles = roles.into();
-        self.reader = reader.into();
-        self
-    }
-
     /// Which tables accept client mutations, and their version columns.
     #[must_use]
     pub fn with_writable(mut self, writable: RuntimeWritableCatalog) -> Self {

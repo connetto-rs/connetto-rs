@@ -29,16 +29,6 @@ pub struct Watcher<Id, Key = String> {
     shown: Arc<ShownColumns>,
 }
 
-impl<Id, Key> Clone for Watcher<Id, Key> {
-    fn clone(&self) -> Self {
-        Self {
-            principal: Arc::clone(&self.principal),
-            request: self.request.clone(),
-            shown: Arc::clone(&self.shown),
-        }
-    }
-}
-
 impl<Id, Key> Reader for Watcher<Id, Key> {
     fn request(&self) -> &Request {
         &self.request

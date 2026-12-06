@@ -2158,6 +2158,73 @@ async fn an_audit_table_outside_the_publication_refuses_startup() {
     }
 }
 
+/// `owned` rows shown through a membership table no subscription reads.
+const MEMBERED_PG_DDL: &str = "-- connetto:major 1\n\
+     CREATE TABLE owned (id INT PRIMARY KEY, owner TEXT, body TEXT);\n\
+     CREATE TABLE members (id INT PRIMARY KEY, member TEXT);";
+
+/// The `owned` policy reading `members`.
+const MEMBERED_POLICIES: &str = "ALTER TABLE owned ENABLE ROW LEVEL SECURITY;\n\
+     CREATE POLICY owned_member ON owned USING (EXISTS (SELECT 1 FROM members m \
+     WHERE m.id = owned.id AND m.member = current_setting('app.user_id', true)));";
+
+/// A change to `members` moves which `owned` rows a caller sees, so the build
+/// refuses a publication that would never carry it.
+#[tokio::test]
+async fn a_table_a_policy_reads_outside_the_publication_refuses_startup() {
+    let _keyring = isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let pool = admin_pool(&fixture).await;
+    let idp = MockOauth::start().await;
+    for stmt in [
+        "DROP TABLE IF EXISTS owned CASCADE",
+        "DROP TABLE IF EXISTS members CASCADE",
+        "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') \
+         THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
+    ] {
+        exec(&pool, stmt).await;
+    }
+    for stmt in MEMBERED_PG_DDL
+        .split_inclusive(';')
+        .chain(MEMBERED_POLICIES.split_inclusive(';'))
+    {
+        exec(&pool, stmt).await;
+    }
+    for stmt in [
+        "GRANT USAGE ON SCHEMA public TO app_reader",
+        "GRANT SELECT ON owned, members, auth_events TO app_reader",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
+         _connetto_session_writers TO app_reader",
+    ] {
+        exec(&pool, stmt).await;
+    }
+    provision_cap_policies(&pool, MEMBERED_PG_DDL, MEMBERED_POLICIES).await;
+    fixture.start_replication(&["owned"]).await;
+    fixture.provision_auth_tables().await;
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    let builder = builder_schema(
+        &fixture,
+        0,
+        &idp,
+        MEMBERED_PG_DDL,
+        MEMBERED_POLICIES,
+        "owned",
+    );
+    match refused(
+        Box::pin(builder.build()).await,
+        "a table a policy reads must be published",
+    ) {
+        BuildError::Preflight(PreflightError::Missing { noun, name }) => {
+            assert_eq!(noun, "replicated table");
+            assert_eq!(name, "members");
+        }
+        other => panic!("unexpected startup result {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_settled_table_outside_the_publication_refuses_startup() {
     let _keyring = isolated_session_keyring();

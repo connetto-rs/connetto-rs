@@ -5308,9 +5308,7 @@ where
             Some(DriftSignal::Refused { table, reasons }) => {
                 self.refuse_table(table, reasons).await
             }
-            Some(DriftSignal::RulesChanged { database, .. }) => {
-                self.follow_rules(database, true).await
-            }
+            Some(DriftSignal::RulesChanged { database, .. }) => self.follow_rules(database).await,
             Some(DriftSignal::ChangesLost { table }) => Err(SessionError::DriftUnserved(format!(
                 "lost changes of {}",
                 self.table_name(table)
@@ -5323,12 +5321,12 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the failed translation, service operation or durable write.
+    /// Returns a generation the catalog refuses to install or a failed durable write.
     pub async fn follow_live_rules(
         &self,
         database: Arc<crate::rules::LiveDatabase>,
     ) -> Result<(), SessionError> {
-        self.follow_rules(database, false).await
+        self.follow_rules(database).await
     }
 
     /// Settle the boot's read of the live rules, whose generation the build
@@ -5401,7 +5399,6 @@ where
     async fn follow_rules(
         &self,
         database: Arc<crate::rules::LiveDatabase>,
-        retry: bool,
     ) -> Result<(), SessionError> {
         let Some(follower) = &self.rules else {
             return Ok(());
@@ -5414,19 +5411,14 @@ where
         }
         tokio::select! {
             () = &mut closing => Ok(()),
-            result = self.follow_rules_inner(follower.as_ref(), database, retry) => result,
+            result = self.follow_rules_inner(follower.as_ref(), database) => result,
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the follow stages must finish in order before accepting another source item"
-    )]
     async fn follow_rules_inner(
         &self,
         follower: &dyn crate::rules::RulesFollower,
         database: Arc<crate::rules::LiveDatabase>,
-        retry: bool,
     ) -> Result<(), SessionError> {
         let _following = self.rules_follow.lock().await;
         if self.rules_are_closing() {
@@ -5449,44 +5441,9 @@ where
                 return Ok(());
             }
         };
-        let mut paused = None;
-        let mut attempt = 0_u32;
-        let replacement = loop {
-            match follower.install(&live).await {
-                Ok(replacement) => break replacement,
-                Err(error) => {
-                    let detail = error.to_string();
-                    let Some(cause) = error.pause_cause() else {
-                        return Err(SessionError::DriftUnserved(detail));
-                    };
-                    if !retry {
-                        return Err(match cause {
-                            PauseCause::DatabaseUnreachable => {
-                                SessionError::ReadUnavailable(detail)
-                            }
-                            _ => SessionError::AuthUnavailable {
-                                cause,
-                                reason: detail,
-                            },
-                        });
-                    }
-                    if paused != Some(cause) {
-                        self.broadcast_control(ControlMessage::DeliveryPaused { cause })
-                            .await;
-                        paused = Some(cause);
-                    }
-                    attempt = attempt.saturating_add(1);
-                    let delay = match cause {
-                        PauseCause::DatabaseUnreachable => self.read_retry.backoff(attempt),
-                        _ => self.auth_retry.backoff(attempt),
-                    };
-                    // The retry backoff limits attempts against an unavailable service.
-                    tokio::time::sleep(delay).await;
-                }
-            }
-        };
         let unserved =
             |error: crate::rules::SetupError| SessionError::DriftUnserved(error.to_string());
+        let replacement = follower.install(&live).map_err(unserved)?;
         let fingerprints = live.fingerprints().map_err(unserved)?;
         let reached = self.record_rules(&changed, &fingerprints).await?;
         let _gate = self.dispatch_gate.lock().await;
@@ -5526,10 +5483,6 @@ where
             }
         }
         follower.accept(live, database);
-        if paused.is_some() {
-            self.broadcast_control(ControlMessage::DeliveryResumed)
-                .await;
-        }
         Ok(())
     }
 

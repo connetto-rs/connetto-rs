@@ -1,7 +1,6 @@
 //! Live authorization installation and its accepted database baseline.
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use connetto_core::auth::{CapabilityKey, KindRoles};
@@ -27,19 +26,9 @@ pub enum SetupError {
     /// The served catalog could not be resolved.
     #[error("catalog parse failed {0}")]
     Catalog(String),
-    /// The database could not supply its rules.
-    #[error("reading authorization rules failed {0}")]
-    Database(String),
     /// A policy could not be planned.
     #[error(transparent)]
     Refused(#[from] JudgeError),
-}
-
-impl SetupError {
-    pub(crate) fn pause_cause(&self) -> Option<connetto_core::messages::PauseCause> {
-        matches!(self, Self::Database(_))
-            .then_some(connetto_core::messages::PauseCause::DatabaseUnreachable)
-    }
 }
 
 /// A policy generation under the served catalog's identifiers.
@@ -130,10 +119,6 @@ pub trait RulesSwap: Send {
     fn install(self: Box<Self>);
 }
 
-/// A pending policy generation.
-pub type RulesInstallation<'a> =
-    Pin<Box<dyn Future<Output = Result<Box<dyn RulesSwap>, SetupError>> + Send + 'a>>;
-
 /// Preparing and accepting a live policy generation.
 pub trait RulesFollower: Send + Sync {
     /// The tables changed since the accepted generation.
@@ -148,7 +133,10 @@ pub trait RulesFollower: Send + Sync {
         changed: &[String],
     ) -> Result<Rules, SetupError>;
     /// Build a replacement for installation under the dispatch gate.
-    fn install<'a>(&'a self, rules: &'a Rules) -> RulesInstallation<'a>;
+    ///
+    /// # Errors
+    /// Returns the policy's catalog or rule refusal.
+    fn install(&self, rules: &Rules) -> Result<Box<dyn RulesSwap>, SetupError>;
     /// Remember the installed generation and its database.
     fn accept(&self, rules: Rules, database: Arc<LiveDatabase>);
 }
@@ -265,15 +253,12 @@ impl<Id: Send + Sync + 'static> RulesFollower for Coordinator<Id> {
             .follow(database)
     }
 
-    fn install<'a>(&'a self, rules: &'a Rules) -> RulesInstallation<'a> {
-        Box::pin(async move {
-            let replacement = Authorization::new(rules, self.pool.clone())?;
-            let swap: Box<dyn RulesSwap> = Box::new(Swap {
-                current: self.auth.clone(),
-                replacement,
-            });
-            Ok(swap)
-        })
+    fn install(&self, rules: &Rules) -> Result<Box<dyn RulesSwap>, SetupError> {
+        let replacement = Authorization::new(rules, self.pool.clone())?;
+        Ok(Box::new(Swap {
+            current: self.auth.clone(),
+            replacement,
+        }))
     }
 
     fn accept(&self, rules: Rules, database: Arc<LiveDatabase>) {
