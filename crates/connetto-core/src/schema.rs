@@ -61,6 +61,43 @@ pub const BOT_LIST_FUNCTION: &str = "current_bot_list";
 /// The separator a bot list packs its `table:verb` entries with.
 pub const BOT_LIST_SEPARATOR: char = ',';
 
+/// The setting naming the namespace of the installation a request acts for,
+/// a `uuid` set together with [`INSTALLATION_SETTING`].
+pub const INSTALLATION_NAMESPACE_SETTING: &str = "app.installation_namespace_id";
+
+/// The setting naming the installation a request acts for, a `uuid`.
+pub const INSTALLATION_SETTING: &str = "app.installation_id";
+
+/// The setting naming the namespace of the app a request acts as, a `uuid`
+/// set together with [`APP_SETTING`].
+pub const APP_NAMESPACE_SETTING: &str = "app.app_namespace_id";
+
+/// The setting naming the app a request acts as, a `uuid`.
+pub const APP_SETTING: &str = "app.app_id";
+
+/// The setting holding the share links a request presents, a JSON array of
+/// objects keyed by `namespace_id` and `id`, both `uuid`.
+pub const LINK_IDS_SETTING: &str = "app.link_ids";
+
+/// The setting holding the caller's verified email, text.
+pub const VERIFIED_EMAIL_SETTING: &str = "app.verified_email";
+
+/// The session settings connetto-schema's policies read that connetto
+/// declares and binds on no request, each beside the replica function that
+/// answers it with `NULL`, so a deployment on connetto-schema translates and
+/// reads each as unset on the server and on every replica.
+pub const UNBOUND_SETTINGS: [(&str, &str); 6] = [
+    (
+        INSTALLATION_NAMESPACE_SETTING,
+        "current_installation_namespace_id",
+    ),
+    (INSTALLATION_SETTING, "current_installation_id"),
+    (APP_NAMESPACE_SETTING, "current_app_namespace_id"),
+    (APP_SETTING, "current_app_id"),
+    (LINK_IDS_SETTING, "current_link_ids"),
+    (VERIFIED_EMAIL_SETTING, "current_verified_email"),
+];
+
 /// The comment a schema source declares its major with, alone on its line
 /// and followed by the number, as in `-- connetto:major 3`.
 pub const MAJOR_DIRECTIVE: &str = "-- connetto:major";
