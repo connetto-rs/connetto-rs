@@ -66,7 +66,7 @@ async fn manager(fixture: &Fixture, credits: u32) -> (CheckpointManager, Cursor)
                 .expect("RLS snapshot source"),
             cursor: Arc::clone(&cursor),
         },
-        RosterAuth::granting_nobody(),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL).expect("write target"),

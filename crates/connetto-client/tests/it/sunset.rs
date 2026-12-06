@@ -58,14 +58,16 @@ fn manager(
     sunset: Option<time::OffsetDateTime>,
 ) -> Arc<Manager> {
     let pool = fixture.admin().clone();
+    let materializer = Materializer::builder(PG_DDL)
+        .with_write_catalog(RuntimeWritableCatalog::builder().writable("items").build())
+        .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
-            .with_write_catalog(RuntimeWritableCatalog::builder().writable("items").build())
-            .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
-            .build()
-            .expect("build materializer"),
+        materializer,
         PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
-        RosterAuth::granting("token"),
+        RosterAuth::granting("token", tables),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
         pg_write_target::<ConnettoDefaults>(pool, PG_DDL).expect("build write target"),

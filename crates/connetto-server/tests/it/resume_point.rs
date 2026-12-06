@@ -168,7 +168,7 @@ async fn manager(fixture: &Fixture) -> (Arc<Manager>, PgOplog) {
             .build()
             .expect("build materializer"),
         EmptySnapshot,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

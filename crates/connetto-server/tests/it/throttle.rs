@@ -117,7 +117,7 @@ fn manager(fixture: &Fixture, throttle: &ThrottleConfig) -> Manager {
         materializer,
         SeedSnapshot,
         // Rows come from the SeedSnapshot stub, not the live path.
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -494,7 +494,7 @@ async fn a_tripped_credential_limit_stops_checking_grants() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(CountingAuthority(Arc::clone(&checked))),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

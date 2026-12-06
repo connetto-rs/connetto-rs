@@ -63,16 +63,17 @@ A replica answers the same membership arm. pg2sqlite translates the membership t
 
 Connetto checks the caller may read the resource the mint call names, and the application writes the permission row on its own connection. Nothing in connetto stops that row naming a different resource. What stops it is the deployment's own policy on the sharing table, a `WITH CHECK` requiring the shared row to be visible, evaluated by Postgres as the sharer. A connetto-owned generic table could only name a row by the `pk` encoding, which no policy can compute, so connetto writing the row was rejected.
 
-A share says which verbs it certifies, and reading is always one of them. The mint call carries a `ShareLevel`, a set drawn from insert, update and delete, and connetto asks the write question once per named verb about the row as it stands, refusing the whole share if any is denied. `IssuedCapability::level` reports back exactly what was certified, which is the thing the permission row must not exceed.
+A share certifies reading and the write verbs named by `ShareLevel`, drawn from `update` and `delete`. The mint asks the write question once per named verb about the row as it stands, and refuses the share if any verb is denied. `IssuedCapability::level` reports the certified verbs.
 
-Connetto's answer to that question is `RlsAuth::may_write` in [auth.rs](../../crates/connetto-server/src/auth.rs).
+Connetto asks `VisibilityPolicy::may_write`, implemented by `subql`'s `PostgresPolicy` through `rlsish` on the reader pool.
 
 | Verb | How it is certified |
 |---|---|
-| insert, and the resulting row of an update | allowed. Their only caller applies the write to Postgres immediately afterwards and the database is the gate, so answering here would be a second evaluator that can disagree with it |
-| delete on an existing row | a locking read, `SELECT ... FOR UPDATE`, so the table's update rule decides. Bounded by a wait, and an expired wait is an undecided answer rather than a denial |
+| `UpdateUsing` on an existing row | a locking read judged under the update policies' `USING` clauses |
+| `Delete` on an existing row | the table's delete policies |
+| `Insert` or `UpdateCheck` on a resulting row | the operation's check policies |
 
-A delete is refused at the mint when the table writes a rule for a single command, since a locking read speaks only for the update rule. A verb the answerer does not know refuses rather than guessing. An undecided answer surfaces as `ShareError::WriteUndecidable` in [capability.rs](../../crates/connetto-server/src/capability.rs), and the mint certifies nothing.
+An undecidable answer surfaces as `ShareError::WriteUndecidable` in [capability.rs](../../crates/connetto-server/src/capability.rs), and the mint certifies nothing.
 
 The application names the verbs rather than connetto inferring them from a two-valued level, because only the application knows what its own relation means. A guess of updating and deleting together would bar a sharer on an append-only or soft-delete table from minting a write share, and updating alone would hand a bearer the right to delete unchecked.
 
@@ -126,7 +127,7 @@ Revocation of a share is quieter still. A capability is withdrawn by deleting th
 
 ## A caller with no identity
 
-A caller with no identity reads whatever the deployment's policy shows a caller with no identity, and writes when a capability authorizes it and not otherwise. The authorization model names it `user:*`, which only a grant to everybody admits, so its live changes follow the same rows its snapshot shows. `a_caller_with_no_login_follows_a_policy_showing_everybody` in [`kind_grants.rs`](../../crates/connetto-server/tests/it/kind_grants.rs) asserts it.
+A caller with no identity reads whatever the policy allows under its kind's role and absent-identity setting, and writes only where its capabilities authorize it.
 
 Its local copy is in memory, always, with no opt-in. `Replica::in_memory()` is SQLite's own `:memory:` and carries no key, because there is nothing at rest to key. There is no third choice.
 
@@ -225,4 +226,4 @@ None of this protects data from the server. Everything a replica holds is plaint
 
 ## Where authorization happens
 
-This chapter stops at the boundary. [08-authorization.md](08-authorization.md) owns which caller may see or write which row, and the split it records is short. A snapshot is a set-shaped question Postgres RLS answers permanently, a write is a point-shaped question the authorization service answers, and both are compiled from one source by `rls2fga`.
+[08-authorization.md](08-authorization.md) owns which caller may see or write each row. PostgreSQL row-level security filters snapshots and applies mutations, and `PostgresPolicy` judges point questions through `rlsish`.

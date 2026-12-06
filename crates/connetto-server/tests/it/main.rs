@@ -10,6 +10,55 @@
 // the default 128.
 #![recursion_limit = "256"]
 
+macro_rules! wide_policy_reach {
+    ($policy:ty, $tables:expr) => {
+        impl subql::visibility::PolicyReach for $policy {
+            fn reaching(&self, _: subql::TableId) -> std::sync::Arc<[subql::TableId]> {
+                std::sync::Arc::from($tables)
+            }
+
+            fn read_by(&self, _: subql::TableId) -> std::sync::Arc<[subql::TableId]> {
+                std::sync::Arc::from($tables)
+            }
+
+            fn concerned<Row>(
+                &self,
+                _: Option<&Row>,
+                _: Option<&Row>,
+                _: subql::TableId,
+                watchers: &[Self::Watcher],
+                concerned: &mut [bool],
+            ) -> Result<(), Self::Error>
+            where
+                Row: subql::visibility::RowView<Backend = Self::Backend> + ?Sized,
+            {
+                for answer in concerned.iter_mut().take(watchers.len()) {
+                    *answer = true;
+                }
+                Ok(())
+            }
+
+            fn policy_columns(
+                &self,
+                _: subql::TableId,
+                _: &subql::rlsish::Request,
+            ) -> Option<std::sync::Arc<[subql::ColumnId]>> {
+                None
+            }
+
+            fn depending(&self, _: &str, _: &Self::Watcher) -> std::sync::Arc<[subql::TableId]> {
+                std::sync::Arc::from($tables)
+            }
+        }
+    };
+}
+
+fn served_tables(catalog_sql: &str) -> std::sync::Arc<[subql::TableId]> {
+    let catalog = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(catalog_sql)
+        .expect("test catalog");
+    connetto_test_harness::served_tables(&catalog)
+}
+
 mod abuse;
 mod anonymous_writer;
 mod ban_doors;
@@ -106,8 +155,6 @@ mod numeric;
 
 mod oidc_spine;
 
-mod openfga_live;
-
 mod oplog_previous_image;
 mod oplog_retry;
 
@@ -191,4 +238,3 @@ mod courier_frontier;
 mod courier_wire;
 
 mod push_binding;
-mod upkeep_consulted;

@@ -69,7 +69,7 @@ fn manager(fixture: &Fixture, source: &HeldPage, credits: u32) -> Manager {
     ManagerBuilder::new(
         Materializer::builder(PG_DDL).build().expect("materializer"),
         source.clone(),
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL).expect("write target"),

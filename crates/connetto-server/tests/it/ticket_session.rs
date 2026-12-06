@@ -33,7 +33,7 @@ async fn ask(
     let asked = Arc::new(Mutex::new(0));
     let manager = build_manager_answering(
         reader_pool,
-        RosterAuth::granting("alice"),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL)),
         Arc::new(RequestGuard::new(
             ThrottleConfig::new(),
             AbuseConfig::default(),

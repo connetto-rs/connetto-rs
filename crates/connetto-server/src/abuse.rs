@@ -218,11 +218,6 @@ impl ConnectionLimits {
 }
 
 /// The thresholds under construction, checked by [`build`](Self::build).
-///
-/// A chain of calls rather than a struct of public fields, because the shape is
-/// nested: a count and a window per signal, across two tiers that differ in
-/// shape. Deliberately not a predicate language, because a second rule language
-/// beside row-level security and `OpenFGA` is the thing to avoid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AbuseLimits {
     person: PersonLimits,

@@ -55,6 +55,7 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 
 | Phase | State | Blocked on | Scope | Proof | PRs |
 |---|---|---|---|---|---|
+| [PostgreSQL visibility phase 5](drop-openfga.md) | in progress | `subql` reach signal | Trait-based authorization with `PostgresPolicy` on the reader pool, `PolicyReach`, atomic rules follow and whole-policy construction refusals | Grant withdrawal, cross-table reach, write-policy and fan-out counter suites | |
 | [R101](#r101-live-query-lifetimes-and-waking-a-closed-client) | in progress |  | The client API for the three lifetimes, the server's durable engine, the wire declarations, the notification keys and the provider sending |  | [#151](https://github.com/connetto-rs/connetto-rs/pull/151), [#201](https://github.com/connetto-rs/connetto-rs/pull/201) |
 | [R99](#r99-bot-login-and-lifetime) | not started | R118 slice 8 | Key login at connect, the installation as the connection's identity, an agent acting for a user under a consent, the closures on removal, ban and consent end, the awaiting-acceptance refusal, the metering and the audit ops |  |  |
 | [R103](#r103-the-bot-runtime-and-template) | not started | R99, R101 | The `connetto-bot` crate with the bot trait, the installation loop, the reactors and the wake receiver, and `examples/bot-template` |  |  |

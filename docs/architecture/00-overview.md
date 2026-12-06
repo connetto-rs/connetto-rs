@@ -47,11 +47,10 @@ flowchart LR
         fanout -- "patches per subscriber" --> sessions
     end
     pg[("PostgreSQL, the source of truth")]
-    fga[("OpenFGA")]
     sync <-->|WebSocket| sessions
     sessions -- "validated writes" --> pg
     pg -- "logical replication" --> fanout
-    fga -. "visibility and write checks" .- server
+    server -. "policy point questions" .-> pg
 ```
 
 **Mutation path**, local to server:
@@ -68,7 +67,7 @@ flowchart LR
 3. The authorization filter removes the rows the client cannot see
 4. The relevant clients receive the update and apply it to local SQLite
 
-**Reliability**. Every cross-process arrow above (client and server, server and PostgreSQL for the CDC source and re-execution, server and OpenFGA, server and the session sink) is retried under the unified policy in [10](10-subscription-materializer.md). The Subscription Materializer is the server-side component that owns those side effects and their retries. `subql`, the in-process engine it wraps, holds no retry surface. The CDC source and re-exec `Connector` it uses are supplied and retried by the materializer.
+**Reliability**. The materializer owns retries across the client transport, PostgreSQL and the session sink under the policy in [10](10-subscription-materializer.md). It supplies the CDC source, re-execution connector and policy reader pool to `subql`.
 
 ## Vocabulary
 

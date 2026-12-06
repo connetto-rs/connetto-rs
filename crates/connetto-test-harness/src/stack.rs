@@ -118,16 +118,12 @@ pub struct KeyDir {
 /// A deployment provisioned into its own fixture, with the material the
 /// server binary reads.
 pub struct Provisioned {
-    /// The Postgres and authorization service the deployment lives in.
+    /// The deployment's PostgreSQL cluster.
     pub fixture: Fixture,
     /// The signing keys.
     pub keys: KeyDir,
     /// Where the file server stores content.
     pub content_store: TempDir,
-    /// The authorization service endpoint.
-    pub fga_url: String,
-    /// The authorization store created for this deployment.
-    pub fga_store: String,
 }
 
 /// Provision `deployment` into a fresh fixture, over `running` services when
@@ -142,7 +138,7 @@ pub async fn provision(
     running: Option<&RunningServices>,
 ) -> Result<Provisioned> {
     let fixture = match running {
-        Some(services) => Fixture::on_cluster(&services.postgres, &services.openfga).await,
+        Some(services) => Fixture::on_cluster(&services.postgres).await,
         None => Fixture::acquire().await,
     };
     fixture.setup(&[deployment.schema]).await;
@@ -162,16 +158,12 @@ pub async fn provision(
     provision_cap_policies(fixture.admin(), deployment.schema, deployment.policies).await;
     fixture.setup(&[deployment.seed]).await;
     fixture.start_replication(deployment.published).await;
-    let fga_url = fixture.fga_url().await.to_owned();
-    let (_, fga_store) = fixture.fga_store().await;
     let keys = generate_keys(&format!("{label}-keys")).await?;
     let content_store = TempDir::create(&format!("{label}-content")).await?;
     Ok(Provisioned {
         fixture,
         keys,
         content_store,
-        fga_url,
-        fga_store,
     })
 }
 
@@ -209,8 +201,6 @@ impl Provisioned {
             ("CONNETTO_READER_ROLE", deployment.reader_role.to_owned()),
             ("CONNETTO_SLOT", SLOT.to_owned()),
             ("CONNETTO_PUBLICATION", PUBLICATION.to_owned()),
-            ("CONNETTO_FGA_URL", self.fga_url.clone()),
-            ("CONNETTO_FGA_STORE", self.fga_store.clone()),
             (
                 "CONNETTO_JWT_PRIVATE_KEY_FILE",
                 self.keys.private.display().to_string(),
@@ -509,12 +499,8 @@ pub const PUBLIC_HOST_VAR: &str = "CONNETTO_STACK_PUBLIC_HOST";
 pub const TLS_CERT_VAR: &str = "CONNETTO_STACK_TLS_CERT";
 /// See [`TLS_CERT_VAR`].
 pub const TLS_KEY_VAR: &str = "CONNETTO_STACK_TLS_KEY";
-/// The variables naming services a stack uses in place of the containers it
-/// would start, all three together. See [`RunningServices`].
+/// The variables naming a stack's existing services, both required.
 pub const POSTGRES_URL_VAR: &str = "CONNETTO_STACK_POSTGRES_URL";
-/// See [`POSTGRES_URL_VAR`]. A fixture also uses it alone, see
-/// [`Fixture::acquire`](crate::Fixture::acquire).
-pub const OPENFGA_URL_VAR: &str = "CONNETTO_STACK_OPENFGA_URL";
 /// See [`POSTGRES_URL_VAR`]. A provider also uses it alone, see
 /// [`MockOauth::start`](crate::MockOauth::start).
 pub const ISSUER_VAR: &str = "CONNETTO_STACK_ISSUER";
@@ -523,8 +509,6 @@ pub const ISSUER_VAR: &str = "CONNETTO_STACK_ISSUER";
 pub struct RunningServices {
     /// The admin URL of a Postgres cluster running with `wal_level=logical`.
     pub postgres: String,
-    /// The gRPC endpoint of an authorization service.
-    pub openfga: String,
     /// The issuer URL of a mock identity provider configured as its container is.
     pub issuer: String,
 }
@@ -534,7 +518,7 @@ impl RunningServices {
     ///
     /// # Errors
     ///
-    /// When it names some of the three but not all.
+    /// When only one service is named.
     pub fn from_env() -> Result<Option<Self>> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -543,18 +527,12 @@ impl RunningServices {
     ///
     /// # Errors
     ///
-    /// When `var` names some of the three but not all.
+    /// When only one service is named.
     pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
-        match (var(POSTGRES_URL_VAR), var(OPENFGA_URL_VAR), var(ISSUER_VAR)) {
-            (Some(postgres), Some(openfga), Some(issuer)) => Ok(Some(Self {
-                postgres,
-                openfga,
-                issuer,
-            })),
-            (None, None, None) => Ok(None),
-            _ => Err(anyhow!(
-                "{POSTGRES_URL_VAR}, {OPENFGA_URL_VAR} and {ISSUER_VAR} go together"
-            )),
+        match (var(POSTGRES_URL_VAR), var(ISSUER_VAR)) {
+            (Some(postgres), Some(issuer)) => Ok(Some(Self { postgres, issuer })),
+            (None, None) => Ok(None),
+            _ => Err(anyhow!("{POSTGRES_URL_VAR} and {ISSUER_VAR} go together")),
         }
     }
 }
@@ -763,9 +741,7 @@ pub fn now_millis() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ISSUER_VAR, OPENFGA_URL_VAR, POSTGRES_URL_VAR, RunningServices, TempDir, demo_device_ca_in,
-    };
+    use super::{ISSUER_VAR, POSTGRES_URL_VAR, RunningServices, TempDir, demo_device_ca_in};
 
     fn lookup(set: &[&str]) -> impl Fn(&str) -> Option<String> {
         let set: Vec<String> = set.iter().map(|name| (*name).to_owned()).collect();
@@ -777,13 +753,11 @@ mod tests {
     }
 
     #[test]
-    fn all_three_variables_name_the_running_services() {
-        let services =
-            RunningServices::from_lookup(lookup(&[POSTGRES_URL_VAR, OPENFGA_URL_VAR, ISSUER_VAR]))
-                .unwrap()
-                .expect("all three are set");
+    fn both_variables_name_the_running_services() {
+        let services = RunningServices::from_lookup(lookup(&[POSTGRES_URL_VAR, ISSUER_VAR]))
+            .unwrap()
+            .expect("both are set");
         assert_eq!(services.postgres, format!("{POSTGRES_URL_VAR}-value"));
-        assert_eq!(services.openfga, format!("{OPENFGA_URL_VAR}-value"));
         assert_eq!(services.issuer, format!("{ISSUER_VAR}-value"));
     }
 
@@ -805,14 +779,7 @@ mod tests {
 
     #[test]
     fn a_partial_set_is_refused_rather_than_falling_back_to_containers() {
-        let partial: [&[&str]; 6] = [
-            &[POSTGRES_URL_VAR],
-            &[OPENFGA_URL_VAR],
-            &[ISSUER_VAR],
-            &[POSTGRES_URL_VAR, OPENFGA_URL_VAR],
-            &[POSTGRES_URL_VAR, ISSUER_VAR],
-            &[OPENFGA_URL_VAR, ISSUER_VAR],
-        ];
+        let partial: [&[&str]; 2] = [&[POSTGRES_URL_VAR], &[ISSUER_VAR]];
         for set in partial {
             assert!(
                 RunningServices::from_lookup(lookup(set)).is_err(),

@@ -23,7 +23,8 @@ async fn visible_file_yields_grant() {
 
     let (mut client, server) = open_session_with_handshake(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &ThrottleConfig::default(),
         "alice",
@@ -54,7 +55,8 @@ async fn invisible_file_is_refused() {
 
     let (mut client, server) = open_session_with_handshake(
         reader_pool,
-        RosterAuth::granting("bob").withholding(WITHHELD_ID),
+        RosterAuth::granting("bob", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &ThrottleConfig::default(),
         "bob",
@@ -85,7 +87,8 @@ async fn signer_failure_yields_distinct_detail() {
 
     let (mut client, server) = open_session_with_handshake(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         BrokenSigner,
         &ThrottleConfig::default(),
         "alice",
@@ -120,7 +123,8 @@ async fn key_only_caller_gets_a_ticket() {
 
     let (mut client, server) = open_session_with_grants(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &ThrottleConfig::default(),
         "holder-k1",
@@ -155,7 +159,8 @@ async fn unidentified_caller_binds_nothing() {
 
     let (mut client, server) = open_session_with_grants(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &ThrottleConfig::default(),
         "anon-run",
@@ -193,7 +198,8 @@ async fn a_reused_connection_carries_no_blank_identity() {
     // is what leaves the placeholder behind.
     let (mut alice, alice_server) = open_session_with_grants(
         reader_pool.clone(),
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &ThrottleConfig::default(),
         "alice",
@@ -206,7 +212,8 @@ async fn a_reused_connection_carries_no_blank_identity() {
 
     let (mut anon, anon_server) = open_session_with_grants(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &ThrottleConfig::default(),
         "anon-after-alice",
@@ -246,7 +253,8 @@ async fn identity_plus_key_is_the_union() {
     ] {
         let (mut client, server) = open_session_with_grants(
             reader_pool.clone(),
-            RosterAuth::granting("alice").withholding(WITHHELD_ID),
+            RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+                .withholding(WITHHELD_ID),
             OkSigner,
             &ThrottleConfig::default(),
             session_id,
@@ -281,7 +289,8 @@ async fn a_ticket_policy_may_name_its_own_identity_setting() {
 
     let (mut client, server) = open_session_named_setting(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &ThrottleConfig::default(),
         "alice",
@@ -316,7 +325,8 @@ async fn the_ticket_carries_the_whole_caller() {
     for (session_id, grants) in [("holder-k1", vec![KEY_GRANT]), ("anon-run", vec![])] {
         let (mut client, server) = open_session_with_grants(
             reader_pool.clone(),
-            RosterAuth::granting("alice").withholding(WITHHELD_ID),
+            RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+                .withholding(WITHHELD_ID),
             RecordingSigner(std::sync::Arc::clone(&minted)),
             &ThrottleConfig::default(),
             session_id,

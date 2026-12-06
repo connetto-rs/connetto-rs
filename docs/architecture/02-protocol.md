@@ -43,7 +43,7 @@ Planned in [the shared frame design](../../plans/master-implementation-plan.md#s
 
 The relay-to-tab frames are never sent by a real server. The browser worker's hub states them to the tabs it serves, and [09](09-wasm.md) owns the semantics.
 
-`DeliveryPaused` and `DeliveryResumed` carry the outage signal. When the authorization service is unreachable connetto fails closed, delivering no patch, and a caller must be able to tell that from nothing changing. [`connetto_core::messages::PauseCause`] names the cause, the authorization-service outage, the stalled change stream, and the unreachable database. Snapshots are unaffected, because they run under Postgres RLS. [08](08-authorization.md) owns the fail-closed rule.
+`DeliveryPaused` and `DeliveryResumed` distinguish an outage from an idle subscription. [`connetto_core::messages::PauseCause`] names the cause supplied by the policy, change stream or database. The shipped authorization policy and snapshots both use the reader pool. [08](08-authorization.md) owns the fail-closed rule.
 
 ## Courier audit observation
 

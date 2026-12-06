@@ -210,7 +210,8 @@ pub(super) async fn enrolling_manager(
 ) -> Arc<TicketManager<OkSigner>> {
     let manager = build_manager_with_guard(
         setup_reader(fixture).await,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         Arc::new(RequestGuard::new(
             ThrottleConfig::default(),
             AbuseConfig::default(),

@@ -120,6 +120,7 @@ connetto-demo-deployment = { path = "../deployment" }
 connetto-test-harness = { path = "../../crates/connetto-test-harness" }
 connetto-file-server = { path = "../../crates/connetto-file-server" }
 connetto-server = { path = "../../crates/connetto-server", features = ["test-seams"] }
+connetto-translate = { path = "../../crates/connetto-translate" }
 # The test's Postgres polling reads, over the harness' pooled admin connection.
 diesel-async = { version = "0.10", default-features = false, features = ["postgres", "bb8"] }
 tempfile = "3"
@@ -156,7 +157,7 @@ sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", 
 # Until a pg_walstream release emits a Relation event for every pgoutput
 # Relation message (isdaniel/pg-walstream #173), so a rules follow sees each one.
 pg_walstream = { git = "https://github.com/isdaniel/pg-walstream", branch = "main" }
-# Until a sql-values release carries PostgreSQL's bpchar, which rls2fga main uses.
+# pg2sqlite requires sql-values from crates.io, which this unifies with the main subql follows.
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # subql main follows sqlite-diff-rs main for its float4 storage form.
 sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch = "main" }

@@ -153,8 +153,10 @@ impl SnapshotSource for KeyedSnapshot {
 /// two shapes a policy denial takes.
 struct DenyAll;
 
+wide_policy_reach!(DenyAll, [0]);
+
 impl VisibilityPolicy for DenyAll {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
     type Backend = PgBackend;
 
@@ -284,7 +286,10 @@ fn manager<A>(
     guard: &Arc<RequestGuard<String>>,
 ) -> Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = PgBackend> + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = PgBackend,
+        > + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let manager = ManagerBuilder::new(
@@ -323,7 +328,10 @@ async fn connect<A>(
     grants: &[&str],
 ) -> Live
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = PgBackend> + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = PgBackend,
+        > + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();
@@ -360,7 +368,10 @@ async fn handshake_accepted<A>(
     grants: &[&str],
 ) -> bool
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = PgBackend> + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = PgBackend,
+        > + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();
@@ -444,7 +455,7 @@ async fn probe(client: &mut LoopbackTransport, sub_id: &str) {
 /// about. So the roster grants nobody, and `granting_nobody` is greppable as
 /// the census of fixtures that ask nothing.
 fn silent_policy() -> RosterAuth {
-    RosterAuth::granting_nobody().withholding(WITHHELD_ID)
+    RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID)
 }
 
 /// The ban on `user`, read with the owner's connection.

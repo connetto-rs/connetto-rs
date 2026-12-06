@@ -19,33 +19,33 @@ use connetto_core::messages::{
 use connetto_core::traits::{ContentTicketSigner, IncomingFrame, MaybeSend, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::CallerMappings;
-use connetto_server::openfga::{Counted, FgaAuth, StoreUpkeep};
 use connetto_server::{
     AuthConfig, AuthHooks, AuthService, DbAuthStore, DefaultAuthHooks, InMemoryOplog,
     LoopbackTransport, ManagerBuilder, Materializer, NoSigner, OAuthEndpoints, OAuthProviderConfig,
     OidcProviderConfig, PgReadConnector, PgSnapshotSource, ReconnectEvent, ReconnectPolicy,
-    RefreshLifetimes, RequestGuard, RlsAuth, RlsAuthError, RuntimeWritableCatalog, SessionConfig,
-    SessionManager, TokenAuthority, loopback, pg_write_target,
+    RefreshLifetimes, RequestGuard, RuntimeWritableCatalog, SessionConfig, SessionManager,
+    TokenAuthority, Watcher, WatcherContext, loopback, pg_write_target,
 };
 use diesel::sql_query;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
-use openfga_client::client::{CreateStoreRequest, OpenFgaServiceClient};
-use openfga_client::tonic::transport::Channel;
-use rls2fga::translator::Translator;
+use sql_traits::prelude::Deployment;
 use sqlite_diff_rs::{ChangeSet, DiffOps, Insert, ParsedDiffSet, PatchsetOp, SimpleTable, Value};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Postgres;
-use subql::visibility::openfga::OpenFgaError;
-use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
+use subql::rlsish::Request;
+use subql::visibility::{
+    PolicyReach, PostgresPolicyError, RowView, RowWrite, Verdict, VisibilityPolicy,
+};
+use subql::{ColumnId, TableId};
 use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgStreamingConfig, PgXid};
 use testcontainers::core::logs::LogFrame;
 use testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
-use tokio::sync::{OnceCell, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::task::JoinHandle;
 
 pub mod android_phone;
@@ -74,7 +74,7 @@ mod native;
 use native::NativeCluster;
 pub use native::{POSTGRES_BIN_VAR, POSTGRES_TEMPLATE_VAR};
 
-pub use roster::{RosterAuth, WITHHELD_ID};
+pub use roster::{RosterAuth, WITHHELD_ID, served_tables};
 
 /// The reader role the fixture deployments read and write as.
 pub const FIXTURE_READER: &str = "app_reader";
@@ -159,24 +159,13 @@ pub const fn issue_writer() -> WriterRequest {
 /// say which server it ran against proves less than it appears to.
 const POSTGRES_IMAGE: &str = "postgres";
 const POSTGRES_TAG: &str = "16";
-const FGA_IMAGE: &str = "openfga/openfga";
-/// The current release. A server older than `on_duplicate` refuses a tuple it
-/// already holds, and the fact writer needs that write to succeed: a
-/// row-settled fact is applied without reading the store first, so
-/// re-deriving one conditional gate tuple for a row writes a duplicate.
-const FGA_TAG: &str = "v1.21.0";
 const MOCK_OAUTH_IMAGE: &str = "ghcr.io/navikt/mock-oauth2-server";
 const MOCK_OAUTH_TAG: &str = "6.0.2";
 
-/// The ports the services listen on inside their containers. The `OpenFGA`
-/// image publishes none of its own, so both of its ports are named here or the
-/// container is unreachable.
 const POSTGRES_PORT: u16 = 5432;
 /// Where a second cluster inside a restorable fixture's container listens, so a
 /// test can restore a backup beside the cluster it was taken from.
 const SPARE_PORT: u16 = 5433;
-const FGA_GRPC_PORT: u16 = 8081;
-const FGA_HTTP_PORT: u16 = 8080;
 const MOCK_OAUTH_PORT: u16 = 8080;
 const MOCK_OAUTH_ISSUER_ID: &str = "default";
 /// Where a provider serving TLS reads its keystore in its container.
@@ -1025,10 +1014,7 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
 
 static COUNTER_SCOPE: RwLock<()> = RwLock::const_new(());
 
-/// One test's own Postgres, and the authorization service it may ask for.
-///
-/// Dropping the fixture stops whatever it started, so a test needs no cleanup
-/// and leaves nothing behind for the next one to reset around.
+/// One test's isolated PostgreSQL cluster.
 pub struct Fixture {
     admin_url: String,
     admin: Pool<AsyncPgConnection>,
@@ -1036,9 +1022,6 @@ pub struct Fixture {
     postgres: Cluster,
     /// The admin conninfo on the mapped spare port, present on a restorable fixture only.
     spare_url: Option<String>,
-    /// Started on the first ask, because most tests never ask and an unused
-    /// service is a container start for nothing.
-    fga: OnceCell<Authorization>,
     _shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
     _exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
 }
@@ -1057,21 +1040,12 @@ enum Cluster {
     Running,
 }
 
-/// The authorization service one fixture owns, and where it listens.
-struct Authorization {
-    /// Never read: holding the handle is what keeps a containerised service
-    /// alive. Absent for a running one.
-    _container: Option<ContainerAsync<GenericImage>>,
-    url: String,
-}
-
 impl Fixture {
     /// Start this test's own `Postgres` and create the writer tables.
     ///
     /// The cluster is a container, or where [`native::POSTGRES_BIN_VAR`] and
     /// [`native::POSTGRES_TEMPLATE_VAR`] are set a copy of the template
-    /// started as the fixture's own. The authorization service is the running
-    /// one [`stack::OPENFGA_URL_VAR`] names when it is set.
+    /// started as the fixture's own.
     ///
     /// # Panics
     ///
@@ -1094,24 +1068,17 @@ impl Fixture {
         Self::acquire_with(Some(scope), None, true).await
     }
 
-    /// A fixture over a Postgres cluster at `admin_url` and an authorization
-    /// service at `fga_url` that something else started and keeps running.
-    /// The cluster must run with `wal_level=logical`, as a container does.
+    /// A fixture over an existing PostgreSQL cluster with `wal_level=logical`.
     ///
     /// # Panics
     ///
     /// Panics when the cluster does not answer or writer provisioning fails, both setup failures.
-    pub async fn on_cluster(admin_url: &str, fga_url: &str) -> Self {
+    pub async fn on_cluster(admin_url: &str) -> Self {
         let scope = COUNTER_SCOPE.read().await;
-        let fga = OnceCell::new_with(Some(Authorization {
-            _container: None,
-            url: fga_url.to_owned(),
-        }));
         Self::provisioned(
             admin_url.to_owned(),
             Cluster::Running,
             None,
-            fga,
             Some(scope),
             None,
         )
@@ -1177,7 +1144,6 @@ impl Fixture {
                 _slot: slot,
             },
             spare_url,
-            OnceCell::new(),
             shared_counter_scope,
             exclusive_counter_scope,
         )
@@ -1195,7 +1161,6 @@ impl Fixture {
             cluster.admin_url(),
             Cluster::Native { cluster },
             None,
-            OnceCell::new(),
             shared_counter_scope,
             exclusive_counter_scope,
         )
@@ -1208,7 +1173,6 @@ impl Fixture {
         admin_url: String,
         postgres: Cluster,
         spare_url: Option<String>,
-        fga: OnceCell<Authorization>,
         shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
         exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
     ) -> Self {
@@ -1223,7 +1187,6 @@ impl Fixture {
             admin,
             postgres,
             spare_url,
-            fga,
             _shared_counter_scope: shared_counter_scope,
             _exclusive_counter_scope: exclusive_counter_scope,
         }
@@ -1542,169 +1505,107 @@ impl Fixture {
     pub async fn start_replication(&self, tables: &[&str]) {
         start_replication_on(&self.admin, tables).await;
     }
-
-    /// Where this fixture's authorization service listens, starting it if this
-    /// is the first ask.
-    pub async fn fga_url(&self) -> &str {
-        &self.authorization().await.url
-    }
-
-    /// Open a channel to this fixture's authorization service and create a
-    /// store of its own.
-    ///
-    /// A fresh store per call, so two calls in one test cannot see each other's
-    /// rules or facts.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the authorization service endpoint URL is malformed, when the gRPC channel cannot connect to the service, or when the store creation request fails, all of which are test setup failures.
-    pub async fn fga_store(&self) -> (Channel, String) {
-        let endpoint = self.fga_url().await.to_owned();
-        let channel = Channel::from_shared(endpoint.clone())
-            .expect("a service endpoint")
-            .connect()
-            .await
-            .unwrap_or_else(|err| {
-                panic!("connecting to the authorization service at {endpoint}: {err}")
-            });
-        let store = OpenFgaServiceClient::new(channel.clone())
-            .create_store(CreateStoreRequest {
-                name: format!("connetto-harness-{}", uuid_like()),
-            })
-            .await
-            .expect("create a store")
-            .into_inner()
-            .id;
-        (channel, store)
-    }
-
-    /// This fixture's authorization service, started on the first ask.
-    ///
-    /// Readiness is its own `/healthz`, which answers `SERVING` only once it
-    /// serves. The log line naming the gRPC port is printed a moment before
-    /// that port accepts anything, so it would race.
-    async fn authorization(&self) -> &Authorization {
-        self.fga
-            .get_or_init(|| async {
-                if let Ok(url) = std::env::var(stack::OPENFGA_URL_VAR) {
-                    return Authorization {
-                        _container: None,
-                        url,
-                    };
-                }
-                let request = GenericImage::new(FGA_IMAGE, FGA_TAG)
-                    .with_exposed_port(FGA_GRPC_PORT.tcp())
-                    .with_exposed_port(FGA_HTTP_PORT.tcp())
-                    .with_wait_for(http_ready("/healthz", FGA_HTTP_PORT))
-                    .with_cmd(["run"])
-                    .with_labels(container_labels("openfga"))
-                    .with_startup_timeout(STARTUP_TIMEOUT);
-                let container = start_logged(request, "authorization service").await;
-                let host = container.get_host().await.expect("the docker host");
-                let port = container
-                    .get_host_port_ipv4(FGA_GRPC_PORT.tcp())
-                    .await
-                    .expect("the mapped grpc port");
-                Authorization {
-                    _container: Some(container),
-                    url: format!("http://{host}:{port}"),
-                }
-            })
-            .await
-    }
 }
 
-/// The read and write authorization policy, chosen per test. A single concrete
-/// type keeps the served-session and CDC-ingest futures `Send`; the async-trait
-/// methods do not otherwise guarantee it for a generic parameter. Mirrors the
-/// server binary's `ServerAuth`.
+/// The fixture's verdict and reach policy.
+#[derive(Clone)]
 pub enum HarnessAuth {
-    /// Authorize the callers a fixture wrote down, and nobody else (R9).
+    /// A fixture's explicit caller roster.
     Roster(RosterAuth),
-    /// Authorize through Postgres Row-Level Security.
-    Rls(Box<RlsAuth>),
-    /// Authorize the way the shipped binary does: from the changed row where
-    /// the schema decides, and an `OpenFGA` server for the rest.
-    Fga(Box<HarnessFga>, Arc<dyn StoreUpkeep>),
-    /// The shipped policy, with the service taken away and given back on a
-    /// flag.
-    ///
-    /// A stand-in for pulling the container out, and faithful in the one way
-    /// that matters: while the flag is down it returns `OpenFgaError::Transport`,
-    /// which is exactly what an unreachable server produces, and which the
-    /// trait documents as failure to reach an answer rather than an answer of
-    /// denied. What is proven through it is connetto's response, not the
-    /// service's failure mode.
-    Reachable(Arc<AtomicBool>, Box<HarnessFga>, Arc<dyn StoreUpkeep>),
+    /// The shipped PostgreSQL policy.
+    Shipped(Box<connetto_server::Authorization<String>>),
+    /// The shipped policy behind an outage switch.
+    Reachable(Arc<AtomicBool>, Box<connetto_server::Authorization<String>>),
 }
 
-/// The executor the server binary builds, as the harness holds it.
-pub type HarnessFga = FgaAuth<String, String, Counted<Channel>>;
-
-/// Whatever the chosen policy could not answer.
-///
-/// One enum rather than a shared error type, because the two implementations
-/// fail for unrelated reasons and flattening them would make a caller read a
-/// Postgres failure as a service outage.
+/// A policy question that could not be answered.
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessAuthError {
-    /// Row-level security could not answer.
+    /// PostgreSQL could not answer.
     #[error(transparent)]
-    Rls(#[from] RlsAuthError),
-    /// The authorization service could not be reached, or refused.
-    #[error(transparent)]
-    Fga(#[from] OpenFgaError),
+    Postgres(#[from] PostgresPolicyError),
+    /// The fixture staged a database outage.
+    #[error("the authorization database is unreachable")]
+    Unreachable,
 }
 
 impl connetto_server::FailedAuthorization for HarnessAuthError {
     fn clears_by_itself(&self) -> bool {
         match self {
-            Self::Rls(err) => err.clears_by_itself(),
-            Self::Fga(err) => err.clears_by_itself(),
+            Self::Postgres(error) => error.clears_by_itself(),
+            Self::Unreachable => true,
         }
+    }
+
+    fn pause_cause(&self) -> connetto_core::messages::PauseCause {
+        connetto_core::messages::PauseCause::DatabaseUnreachable
     }
 }
 
 impl HarnessAuth {
-    /// The stand-in policy: it grants the callers the fixture named.
+    /// Use the fixture's explicit roster.
     #[must_use]
     pub const fn roster(auth: RosterAuth) -> Self {
         Self::Roster(auth)
     }
 
-    /// The RLS policy: reads and writes run under Postgres Row-Level Security.
+    /// Use the shipped PostgreSQL policy.
     #[must_use]
-    pub fn rls(auth: RlsAuth) -> Self {
-        Self::Rls(Box::new(auth))
+    pub fn shipped(auth: connetto_server::Authorization<String>) -> Self {
+        Self::Shipped(Box::new(auth))
     }
 
-    /// The shipped policy: the changed row, then the authorization service.
+    /// Use the shipped PostgreSQL policy for `pg_ddl` and `policies` under the fixture deployment's roles, judging on `pool`.
+    ///
+    /// # Panics
+    ///
+    /// When the documents do not resolve to a policy generation.
     #[must_use]
-    pub fn fga(auth: HarnessFga, upkeep: Arc<dyn StoreUpkeep>) -> Self {
-        Self::Fga(Box::new(auth), upkeep)
+    pub fn from_documents(pg_ddl: &str, policies: &str, pool: Pool<AsyncPgConnection>) -> Self {
+        Self::from_deployment(
+            connetto_translate::Documents::new(pg_ddl, policies, FIXTURE_ROLES, FIXTURE_READER),
+            pool,
+        )
     }
 
-    /// The shipped policy behind a flag a test lowers to stage an outage.
+    /// Use the shipped policy with the deployment's roles.
+    ///
+    /// # Panics
+    ///
+    /// When the documents do not resolve to a policy generation.
+    #[must_use]
+    pub fn from_deployment(
+        documents: connetto_translate::Documents<'_>,
+        pool: Pool<AsyncPgConnection>,
+    ) -> Self {
+        let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(documents, true)
+            .expect("the fixture documents resolve to a policy generation");
+        Self::shipped(
+            connetto_server::Authorization::new(&rules, pool).expect("the fixture authorization"),
+        )
+    }
+
+    /// Stage an outage while the flag is lowered.
     #[must_use]
     pub fn reachable(
         reachable: Arc<AtomicBool>,
-        auth: HarnessFga,
-        upkeep: Arc<dyn StoreUpkeep>,
+        auth: connetto_server::Authorization<String>,
     ) -> Self {
-        Self::Reachable(reachable, Box::new(auth), upkeep)
+        Self::Reachable(reachable, Box::new(auth))
     }
 
-    /// The authorization store upkeep, if this policy carries one.
-    fn upkeep(&self) -> Option<Arc<dyn StoreUpkeep>> {
-        match self {
-            Self::Fga(_, upkeep) | Self::Reachable(_, _, upkeep) => Some(Arc::clone(upkeep)),
-            Self::Roster(_) | Self::Rls(_) => None,
+    fn available(&self) -> Result<(), HarnessAuthError> {
+        if let Self::Reachable(up, _) = self
+            && !AtomicBool::load(up, std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(HarnessAuthError::Unreachable);
         }
+        Ok(())
     }
 }
 
 impl VisibilityPolicy for HarnessAuth {
-    type Watcher = std::sync::Arc<Principal>;
+    type Watcher = Watcher<String>;
     type Error = HarnessAuthError;
     type Backend = Postgres;
 
@@ -1713,24 +1614,39 @@ impl VisibilityPolicy for HarnessAuth {
         row: &R,
         watchers: &[Self::Watcher],
         verdicts: &mut [Verdict],
-    ) -> Result<(), HarnessAuthError>
+    ) -> Result<(), Self::Error>
     where
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
+        self.available()?;
         match self {
             Self::Roster(auth) => auth
                 .may_see(row, watchers, verdicts)
                 .await
-                .map_err(|e| match e {}),
-            Self::Rls(auth) => Ok(auth.may_see(row, watchers, verdicts).await?),
-            Self::Fga(auth, _) => Ok(auth.may_see(row, watchers, verdicts).await?),
-            Self::Reachable(up, auth, _) => {
-                // Spelled out because diesel's blanket `load` shadows the atomic's.
-                if AtomicBool::load(up, std::sync::atomic::Ordering::Acquire) {
-                    Ok(auth.may_see(row, watchers, verdicts).await?)
-                } else {
-                    Err(unreachable_service())
-                }
+                .map_err(|error| match error {}),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => {
+                Ok(auth.may_see(row, watchers, verdicts).await?)
+            }
+        }
+    }
+
+    async fn may_see_columns<R>(
+        &self,
+        row: &R,
+        watchers: &[Self::Watcher],
+        verdicts: &mut [Verdict],
+    ) -> Result<(), Self::Error>
+    where
+        R: RowView<Backend = Postgres> + Sync + ?Sized,
+    {
+        self.available()?;
+        match self {
+            Self::Roster(auth) => auth
+                .may_see_columns(row, watchers, verdicts)
+                .await
+                .map_err(|error| match error {}),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => {
+                Ok(auth.may_see_columns(row, watchers, verdicts).await?)
             }
         }
     }
@@ -1739,33 +1655,72 @@ impl VisibilityPolicy for HarnessAuth {
         &self,
         write: RowWrite<'_, R>,
         watcher: &Self::Watcher,
-    ) -> Result<Verdict, HarnessAuthError>
+    ) -> Result<Verdict, Self::Error>
     where
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
+        self.available()?;
         match self {
-            Self::Roster(auth) => auth.may_write(write, watcher).await.map_err(|e| match e {}),
-            Self::Rls(auth) => Ok(auth.may_write(write, watcher).await?),
-            Self::Fga(auth, _) => Ok(auth.may_write(write, watcher).await?),
-            Self::Reachable(up, auth, _) => {
-                // Spelled out because diesel's blanket `load` shadows the atomic's.
-                if AtomicBool::load(up, std::sync::atomic::Ordering::Acquire) {
-                    Ok(auth.may_write(write, watcher).await?)
-                } else {
-                    Err(unreachable_service())
-                }
+            Self::Roster(auth) => auth
+                .may_write(write, watcher)
+                .await
+                .map_err(|error| match error {}),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => {
+                Ok(auth.may_write(write, watcher).await?)
             }
         }
     }
 }
 
-/// The failure an unreachable authorization service produces, spelled the way
-/// the real client spells it so a caller cannot tell the stand-in apart.
-fn unreachable_service() -> HarnessAuthError {
-    HarnessAuthError::Fga(OpenFgaError::Transport {
-        attempts: 3,
-        message: "the authorization service is unreachable".to_owned(),
-    })
+impl PolicyReach for HarnessAuth {
+    fn reaching(&self, table: TableId) -> Arc<[TableId]> {
+        match self {
+            Self::Roster(auth) => auth.reaching(table),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => auth.reaching(table),
+        }
+    }
+
+    fn read_by(&self, table: TableId) -> Arc<[TableId]> {
+        match self {
+            Self::Roster(auth) => auth.read_by(table),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => auth.read_by(table),
+        }
+    }
+
+    fn concerned<R>(
+        &self,
+        previous: Option<&R>,
+        resulting: Option<&R>,
+        reached: TableId,
+        watchers: &[Self::Watcher],
+        concerned: &mut [bool],
+    ) -> Result<(), Self::Error>
+    where
+        R: RowView<Backend = Postgres> + ?Sized,
+    {
+        match self {
+            Self::Roster(auth) => auth
+                .concerned(previous, resulting, reached, watchers, concerned)
+                .map_err(|error| match error {}),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => {
+                Ok(auth.concerned(previous, resulting, reached, watchers, concerned)?)
+            }
+        }
+    }
+
+    fn policy_columns(&self, table: TableId, request: &Request) -> Option<Arc<[ColumnId]>> {
+        match self {
+            Self::Roster(auth) => auth.policy_columns(table, request),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => auth.policy_columns(table, request),
+        }
+    }
+
+    fn depending(&self, setting: &str, watcher: &Self::Watcher) -> Arc<[TableId]> {
+        match self {
+            Self::Roster(auth) => auth.depending(setting, watcher),
+            Self::Shipped(auth) | Self::Reachable(_, auth) => auth.depending(setting, watcher),
+        }
+    }
 }
 
 /// Error produced by a boxed content-ticket signer.
@@ -1870,6 +1825,8 @@ pub struct ServerConfig {
     /// The row policies beside `pg_ddl` in the materializer's catalog, so the
     /// engine folds the read rule the shipped server folds.
     policies: Option<String>,
+    roles: String,
+    reader: String,
     /// Which tables accept client mutations, and their version columns.
     writable: RuntimeWritableCatalog,
     /// The admin conninfo the CDC stream connects with. It needs `REPLICATION`.
@@ -1879,10 +1836,8 @@ pub struct ServerConfig {
     /// The counters the server meters and tallies against. Supply one built
     /// from tight thresholds to trip a limit or a ban inside a test.
     guard: Arc<RequestGuard<String>>,
-    /// The rls2fga translator the materializer's engine uses to classify a
-    /// membership subquery at registration. `None` for a fixture with no
-    /// membership term.
-    translator: Option<Translator>,
+    /// The policy deployment used for membership planning.
+    deployment: Option<Deployment>,
     /// The caller mapping reverse translation rewrites the client's local caller
     /// function with. `None` when no policy names the caller.
     caller: Option<CallerMappings>,
@@ -1907,11 +1862,13 @@ impl ServerConfig {
         Self {
             pg_ddl: pg_ddl.into(),
             policies: None,
+            roles: FIXTURE_ROLES.to_owned(),
+            reader: FIXTURE_READER.to_owned(),
             admin_url: admin_url.into(),
             writable: RuntimeWritableCatalog::default(),
             session: SessionConfig::default(),
             guard: Arc::new(RequestGuard::default()),
-            translator: None,
+            deployment: None,
             caller: None,
             replication_tables: Vec::new(),
             signer: BoxSigner::noop(),
@@ -1924,6 +1881,14 @@ impl ServerConfig {
     #[must_use]
     pub fn with_policies(mut self, policies: impl Into<String>) -> Self {
         self.policies = Some(policies.into());
+        self
+    }
+
+    /// Use the deployment's roles and connection role in the catalog.
+    #[must_use]
+    pub fn with_roles(mut self, roles: impl Into<String>, reader: impl Into<String>) -> Self {
+        self.roles = roles.into();
+        self.reader = reader.into();
         self
     }
 
@@ -1948,16 +1913,14 @@ impl ServerConfig {
         self
     }
 
-    /// Hand the materializer's engine the rls2fga translator, and the caller
-    /// mapping reverse translation rewrites the client's local caller function
-    /// with.
+    /// Configure policy planning and caller bindings.
     #[must_use]
-    pub fn with_translation(
+    pub fn with_deployment(
         mut self,
-        translator: Translator,
+        deployment: Deployment,
         caller: Option<CallerMappings>,
     ) -> Self {
-        self.translator = Some(translator);
+        self.deployment = Some(deployment);
         self.caller = caller;
         self
     }
@@ -2030,20 +1993,6 @@ impl Server {
         AtomicU64::load(&self.restarts, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Ask Postgres row-level security about every current row alongside the
-    /// executor that delivers, so the suites can assert the two never disagree.
-    ///
-    /// # Panics
-    ///
-    /// When one is already installed, which would compare events either side of
-    /// the swap against two different executors.
-    pub fn install_second_opinion(&self, second: Arc<RlsAuth>) {
-        assert!(
-            self.manager.install_second_opinion(second).is_ok(),
-            "a second opinion is already installed on this server"
-        );
-    }
-
     /// Connect a new in-process client over a loopback transport. The server
     /// side is served on a spawned task, so the returned [`Client`] talks to a
     /// live session. The session ends when the client is dropped.
@@ -2106,11 +2055,13 @@ pub async fn spawn_server(
     let ServerConfig {
         pg_ddl,
         policies,
+        roles,
+        reader,
         writable,
         admin_url,
         session,
         guard,
-        translator,
+        deployment,
         caller,
         replication_tables,
         signer,
@@ -2122,20 +2073,25 @@ pub async fn spawn_server(
         let table_refs: Vec<&str> = replication_tables.iter().map(String::as_str).collect();
         Box::pin(start_replication_on(&admin_pool, &table_refs)).await;
     }
-    // The materializer alone reads the policies beside the engine catalog, because a folded read rule reads the policy text the engine holds.
-    let upkeep = auth.upkeep();
     let engine_connector = PgReadConnector::with_session_setup(connector_pool.clone());
     let base_ddl = engine_ddl(&pg_ddl);
-    let materializer_ddl = match policies {
-        Some(policies) => std::borrow::Cow::Owned(format!("{base_ddl}\n{policies}")),
-        None => std::borrow::Cow::Borrowed(&base_ddl),
-    };
+    let materializer_ddl = connetto_server::schema::catalog::<ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            &pg_ddl,
+            policies.as_deref().unwrap_or_default(),
+            &roles,
+            &reader,
+        ),
+        true,
+    )
+    .expect("fixture materializer catalog");
     let mut materializer_builder = Materializer::builder(&materializer_ddl)
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .with_write_catalog(writable)
-        .with_read_connector(engine_connector);
-    if let Some(translator) = translator {
-        materializer_builder = materializer_builder.with_translator(translator);
+        .with_read_connector(engine_connector)
+        .with_policy_reach(Arc::new(auth.clone()));
+    if let Some(deployment) = deployment {
+        materializer_builder = materializer_builder.with_deployment(deployment);
     }
     if let Some(caller) = caller {
         materializer_builder = materializer_builder.with_caller(caller);
@@ -2156,15 +2112,18 @@ pub async fn spawn_server(
     // against the same catalog the materializer classifies.
     let withdrawals =
         PgSnapshotSource::from_ddl(withdrawal_pool, &base_ddl).expect("build withdrawal source");
-    let mut manager_builder =
+    let watchers = WatcherContext::new(
+        materializer.catalog(),
+        connetto_core::KindRoles::defaults().clone(),
+        connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+    );
+    let manager_builder =
         ManagerBuilder::new(materializer, snapshot, auth, authority, connector, write)
+            .with_watchers(watchers)
             .with_guard(guard)
             .with_session(session)
             .with_signer(signer)
             .with_withdrawal_source(withdrawals);
-    if let Some(upkeep) = upkeep {
-        manager_builder = manager_builder.with_upkeep(upkeep);
-    }
     let manager = manager_builder.build();
 
     let restarts = Arc::new(AtomicU64::new(0));
@@ -3332,16 +3291,13 @@ while True:
 mod running_services_tests {
     use diesel::QueryDsl as _;
     use diesel_async::RunQueryDsl as _;
-    use openfga_client::client::{GetStoreRequest, OpenFgaServiceClient};
-    use openfga_client::tonic::transport::Channel;
 
     use super::Fixture;
     use connetto_server::defaults::_connetto_writers;
 
-    /// A second database in a container's cluster stands in for a cluster
-    /// something else started, beside that container's authorization service.
+    /// An existing cluster receives the fixture's writer tables.
     #[tokio::test]
-    async fn a_fixture_over_a_running_cluster_provisions_it_and_keeps_its_authorization_service() {
+    async fn a_fixture_over_a_running_cluster_provisions_it() {
         let owner = Fixture::acquire().await;
         owner.exec("CREATE DATABASE elsewhere").await;
         let (cluster, _) = owner
@@ -3349,9 +3305,8 @@ mod running_services_tests {
             .rsplit_once('/')
             .expect("the admin URL names a database");
         let elsewhere = format!("{cluster}/elsewhere");
-        let fga = owner.fga_url().await.to_owned();
 
-        let fixture = Fixture::on_cluster(&elsewhere, &fga).await;
+        let fixture = Fixture::on_cluster(&elsewhere).await;
 
         let mut conn = fixture
             .admin
@@ -3364,16 +3319,5 @@ mod running_services_tests {
             .await
             .expect("the writer tables were provisioned in elsewhere");
         assert_eq!(writers, 0);
-        assert_eq!(fixture.fga_url().await, fga);
-        let (_, store) = fixture.fga_store().await;
-        let channel = Channel::from_shared(fga)
-            .expect("a service endpoint")
-            .connect()
-            .await
-            .expect("the owner's authorization service answers");
-        OpenFgaServiceClient::new(channel)
-            .get_store(GetStoreRequest { store_id: store })
-            .await
-            .expect("the fixture's store lives on the service it was given");
     }
 }

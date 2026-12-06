@@ -177,8 +177,10 @@ async fn drive<A, O>(
     sql: &str,
 ) -> Vec<PgChangeEvent>
 where
-    A: VisibilityPolicy<Watcher = Arc<connetto_core::auth::Principal>, Backend = Postgres>
-        + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
     O: Oplog + 'static,
 {
@@ -219,8 +221,10 @@ async fn open_session<A>(
     resume: Option<Cursor>,
 ) -> (LoopbackTransport, tokio::task::JoinHandle<()>)
 where
-    A: VisibilityPolicy<Watcher = Arc<connetto_core::auth::Principal>, Backend = Postgres>
-        + Send
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
         + Sync
         + 'static,
     A::Error: core::fmt::Display + Send + connetto_server::FailedAuthorization,
@@ -281,7 +285,7 @@ async fn catchup_within_window_streams_missed_ops() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -408,7 +412,7 @@ async fn an_ordinary_catchup_ends_with_a_completion_at_the_ceiling() {
             .build()
             .expect("build materializer"),
         SeedSnapshot,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -621,7 +625,7 @@ async fn cursor_outside_window_forces_full_resync() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -690,7 +694,7 @@ async fn tombstone_replays_the_delete() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -1038,11 +1042,10 @@ async fn scripted_for(
     Vec<PgChangeEvent>,
     PgSqliteEmuSource,
 ) {
-    let roster = names[1..]
-        .iter()
-        .fold(RosterAuth::granting(names[0]), |roster, name| {
-            roster.and(*name)
-        });
+    let roster = names[1..].iter().fold(
+        RosterAuth::granting(names[0], crate::served_tables(PG_DDL)),
+        |roster, name| roster.and(*name),
+    );
     scripted_with_auth(fixture, config, roster, PG_DDL).await
 }
 
@@ -1058,8 +1061,10 @@ async fn scripted_with_auth<A>(
     PgSqliteEmuSource,
 )
 where
-    A: VisibilityPolicy<Watcher = Arc<connetto_core::Principal>, Backend = Postgres>
-        + Send
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
         + Sync
         + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
@@ -1474,7 +1479,7 @@ fn restarted_manager(fixture: &Fixture) -> Arc<RestartManager> {
             .build()
             .expect("build materializer"),
         SeedSnapshot,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -1889,7 +1894,7 @@ async fn a_snapshot_replays_a_transaction_it_missed_that_was_dispatched_before_i
         &fixture,
         seed.clone(),
         PG_DDL,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let held = insert(&mut source, 1).await;
@@ -1964,7 +1969,7 @@ async fn a_fenced_snapshot_sends_nothing_for_a_missed_row_the_caller_may_not_see
         &fixture,
         seed.clone(),
         PG_DDL,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let held = insert(&mut source, 1).await;
@@ -2028,7 +2033,7 @@ async fn a_fenced_snapshot_replays_a_missed_departure_as_the_marked_notice() {
         &fixture,
         seed.clone(),
         PG_DDL,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let held = insert(&mut source, 1).await;
@@ -2100,7 +2105,7 @@ async fn a_fenced_snapshot_replays_a_missed_delete_as_its_own_patch() {
         &fixture,
         seed.clone(),
         PG_DDL,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let held = insert(&mut source, 1).await;
@@ -2172,7 +2177,7 @@ async fn a_fenced_snapshot_replays_a_missed_ceiling_crossing_as_the_unmarked_wit
         &fixture,
         seed.clone(),
         PG_DDL,
-        RosterAuth::granting("client-a").ceiling(2, 50),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).ceiling(2, 50),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let held = insert(&mut source, 1).await;
@@ -2259,7 +2264,7 @@ async fn a_fenced_snapshot_that_missed_an_unencodable_transaction_is_refused() {
         &fixture,
         seed.clone(),
         STAMPS_PG,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(STAMPS_PG).expect("open emu source");
     let held = stamp(&mut source, 1, "2026-01-01 00:00:00.000000+00:00").await;
@@ -2337,7 +2342,7 @@ async fn a_fenced_cursor_catches_up_what_its_snapshot_missed_and_nothing_it_held
         &fixture,
         FencedSeed::default(),
         PG_DDL,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let mut events = Vec::new();
@@ -2419,7 +2424,7 @@ async fn a_fenced_replay_out_of_room_resumes_where_it_stopped() {
         &fixture,
         FencedSeed::default(),
         PG_DDL,
-        RosterAuth::granting("client-a"),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)),
         SessionConfig::new()
             .with_initial_credits(0)
             .with_send_queue_bytes(1),
@@ -2572,7 +2577,7 @@ async fn ingested_commits_wait_for_upstream_acknowledgement() {
         &fixture,
         FencedSeed::default(),
         PG_DDL,
-        RosterAuth::granting("client-a"),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)),
     );
     let mut commits = manager.ingested_commits();
     let commit = PgCommit::new(
@@ -2620,7 +2625,7 @@ async fn pruned_fenced_manager(
             .build()
             .expect("build materializer"),
         seed,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

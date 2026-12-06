@@ -312,30 +312,52 @@ fn writing_manager(
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
     session: SessionConfig,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
-    writing_manager_with_catalog(pool, guard, enrolment, session, PG_DDL)
+    writing_manager_with_catalog(
+        pool,
+        guard,
+        enrolment,
+        session,
+        PG_DDL,
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL))
+            .and("bob")
+            .and_the_unnamed_caller()
+            .withholding(WITHHELD_ID),
+    )
 }
 
-fn writing_manager_with_catalog(
+fn writing_manager_with_catalog<Policy>(
     pool: &Pool<AsyncPgConnection>,
     guard: Arc<RequestGuard<String>>,
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
     session: SessionConfig,
     catalog: &str,
-) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
+    authorization: Policy,
+) -> Arc<SessionManager<NoSnapshot, Policy, ConnettoDefaults>>
+where
+    Policy: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = subql::backend::Postgres,
+        > + 'static,
+    Policy::Error: std::fmt::Display + connetto_server::FailedAuthorization,
+{
+    let materializer = Materializer::builder(catalog)
+        .with_write_catalog(writable_catalog())
+        .build()
+        .expect("build materializer");
+    let watchers = connetto_server::WatcherContext::new(
+        materializer.catalog(),
+        connetto_core::KindRoles::default(),
+        connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+    );
     let manager = ManagerBuilder::new(
-        Materializer::builder(catalog)
-            .with_write_catalog(writable_catalog())
-            .build()
-            .expect("build materializer"),
+        materializer,
         NoSnapshot,
-        RosterAuth::granting("alice")
-            .and("bob")
-            .and_the_unnamed_caller()
-            .withholding(WITHHELD_ID),
+        authorization,
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(pool.clone(), catalog).expect("build write target"),
     )
+    .with_watchers(watchers)
     .with_session(session)
     .with_guard(guard)
     .build();
@@ -350,10 +372,15 @@ fn writing_manager_with_catalog(
 }
 
 fn streaming_writer_catalog() -> String {
-    connetto_translate::with_bookkeeping::<connetto_core::bots::TextIds>(
-        &connetto_translate::with_registry::<connetto_core::bots::TextIds>(PG_DDL),
-        true,
+    connetto_server::builder::ServerSchema::new(
+        PG_DDL,
+        "",
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
     )
+    .with_devices(true)
+    .catalog::<ConnettoDefaults>()
+    .expect("streaming catalog")
 }
 
 /// A one-connection write pool whose checkout gives up quickly, so a test
@@ -2760,7 +2787,7 @@ async fn a_conflict_re_answer_reads_the_current_row_fresh() {
             .build()
             .expect("build materializer"),
         NoSnapshot,
-        RosterAuth::granting("alice")
+        RosterAuth::granting("alice", crate::served_tables(MULTI_DDL))
             .and("bob")
             .withholding(WITHHELD_ID),
         test_verifier(),
@@ -4172,7 +4199,7 @@ pub(super) fn accept_manager(
             .build()
             .expect("build materializer"),
         NoSnapshot,
-        RosterAuth::granting("alice"),
+        RosterAuth::granting("alice", crate::served_tables(ACCEPT_DDL)),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(pool.clone(), ACCEPT_DDL).expect("build write target"),
@@ -4355,6 +4382,7 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
             None,
             SessionConfig::default(),
             &catalog,
+            connetto_test_harness::HarnessAuth::from_documents(PG_DDL, "", fixture.admin().clone()),
         );
         let (transport, client) = loopback();
         let author_task = tokio::spawn(manager.clone().serve(transport));
@@ -4506,6 +4534,7 @@ async fn patchless_commit(published: &[&str]) {
             None,
             SessionConfig::default(),
             &catalog,
+            connetto_test_harness::HarnessAuth::from_documents(PG_DDL, "", fixture.admin().clone()),
         );
         let (transport, client) = loopback();
         let serving = tokio::spawn(manager.clone().serve(transport));
@@ -4571,7 +4600,7 @@ async fn snapshot_frontier(device_writer: bool) {
                 .expect("materializer"),
             connetto_server::PgSnapshotSource::from_ddl(fixture.admin().clone(), &catalog)
                 .expect("snapshot source"),
-            RosterAuth::granting("alice"),
+            RosterAuth::granting("alice", crate::served_tables(&catalog)),
             test_verifier(),
             NoConnector,
             pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), &catalog)
@@ -4789,6 +4818,7 @@ async fn an_offline_provenance_writer_does_not_interrupt_another_sessions_live_p
             Some(store.installable()),
             SessionConfig::default(),
             &catalog,
+            connetto_test_harness::HarnessAuth::from_documents(PG_DDL, "", fixture.admin().clone()),
         );
         let (transport, client) = loopback();
         let observer_task = tokio::spawn(manager.clone().serve(transport));

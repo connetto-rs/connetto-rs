@@ -10,13 +10,12 @@ use connetto_core::messages::{
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_server::openfga::Translated;
 use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PgSnapshotSource,
     RuntimeWritableCatalog, SessionManager, loopback, pg_write_target, subject_set_reach,
 };
 use connetto_test_harness::fanout::caller_mapping;
-use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth};
+use connetto_test_harness::{ConnettoDefaults, Fixture};
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 
@@ -31,43 +30,58 @@ const POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
     current_setting('app.subjects', true), ','))));";
 const PUBLICATION: &str = "share_key_terms_pub";
 const LABEL: &str = "member-items";
-type Manager = Arc<SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults>>;
+type Manager =
+    Arc<SessionManager<PgSnapshotSource, connetto_server::Authorization<String>, ConnettoDefaults>>;
 
 async fn manager(fixture: &Fixture, clock: &ExpiryClock) -> Manager {
     fixture
         .setup(&[
             DDL,
+            POLICIES,
             "INSERT INTO items VALUES (11, 1, 'expires'), (22, 2, 'retained')",
             "INSERT INTO team_members VALUES (1, 'key:a'), (2, 'key:b')",
             "CREATE PUBLICATION share_key_terms_pub FOR TABLE items, team_members",
         ])
         .await;
-    let (_, translator, _) = Translated::of::<String, connetto_server::defaults::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            DDL,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-        true,
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    let schema = connetto_server::builder::ServerSchema::new(
+        DDL,
+        POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
     )
-    .expect("the membership policy translates")
-    .into_parts();
+    .with_devices(true);
+    let rules =
+        connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents(), true)
+            .expect("membership rules");
+    let catalog = schema.catalog::<ConnettoDefaults>().expect("catalog");
+    let watchers = connetto_server::WatcherContext::new(
+        rules.catalog_arc().as_ref(),
+        connetto_core::KindRoles::default(),
+        connetto_core::auth::UnsetSettings::default(),
+    );
+    let authorization = connetto_server::Authorization::new(&rules, fixture.admin().clone())
+        .expect("authorization");
     ManagerBuilder::new(
-        Materializer::builder(DDL)
+        Materializer::builder(&catalog)
             .with_write_catalog(RuntimeWritableCatalog::default())
-            .with_translator(translator)
+            .with_deployment(rules.deployment().clone())
+            .with_policy_reach(Arc::new(authorization.clone()))
             .with_caller(caller_mapping())
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(fixture.admin().clone(), DDL)
+        PgSnapshotSource::from_ddl(fixture.admin().clone(), &catalog)
             .expect("snapshot source")
+            .with_kind_roles(connetto_core::KindRoles::default())
             .with_publication(PUBLICATION),
-        RosterAuth::granting("key:b"),
+        authorization,
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL).expect("write target"),
     )
+    .with_watchers(watchers)
     .with_session(clock.session_config())
     .build()
 }
@@ -276,8 +290,23 @@ async fn a_failed_membership_reseed_refuses_the_subscription_and_removes_its_rou
     .await
     .expect("expiry refuses the unseedable membership");
     assert_eq!(refusal.detail, SUBSCRIPTION_REFUSED);
+    fixture
+        .exec("CREATE PUBLICATION share_key_terms_pub FOR TABLE items, team_members")
+        .await;
     subscribe(&mut client, "still-open", "SELECT * FROM items").await;
-    assert_eq!(snapshot_ids(&mut client, "still-open").await, [11, 22]);
+    // The policy's membership rule admits only 22.
+    assert_eq!(snapshot_ids(&mut client, "still-open").await, [22]);
+    let restored = through_pong(&mut client, 202).await;
+    let hidden = restored
+        .iter()
+        .find_map(|frame| match frame {
+            IncomingFrame::Control(ControlMessage::MembershipOpened(opened)) => {
+                assert_eq!(opened.member_table, "team_members");
+                Some(opened.sub_id.clone())
+            }
+            _ => None,
+        })
+        .expect("the surviving policy opens its membership mirror");
     dispatch(
         &manager,
         &[
@@ -286,13 +315,19 @@ async fn a_failed_membership_reseed_refuses_the_subscription_and_removes_its_rou
         ],
     )
     .await;
+    let mirror = next_frame(&mut client).await;
+    let IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) = mirror else {
+        panic!("expected the membership patch, got {mirror:?}");
+    };
+    assert_eq!(patch.sub_id, hidden);
+    assert_eq!(inserted_ids(&patch.patchset_zstd), [3]);
     let frame = tokio::time::timeout(Duration::from_secs(10), next_frame(&mut client))
         .await
         .expect("the surviving subscription delivers a live row");
     let IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) = frame else {
-        panic!("the surviving subscription must still receive live rows");
+        panic!("expected the surviving subscription's live row, got {frame:?}");
     };
     assert_eq!(patch.sub_id, "still-open");
     assert_eq!(inserted_ids(&patch.patchset_zstd), [32]);
-    assert_eq!(through_pong(&mut client, 202).await, []);
+    assert_eq!(through_pong(&mut client, 203).await, []);
 }

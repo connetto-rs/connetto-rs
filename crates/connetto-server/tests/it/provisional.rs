@@ -262,7 +262,7 @@ fn manager(
             .build()
             .expect("build materializer"),
         NoSnapshot,
-        RosterAuth::granting("alice")
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL))
             .and("bob")
             .and_the_unnamed_caller()
             .withholding(WITHHELD_ID),

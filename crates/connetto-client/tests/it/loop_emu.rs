@@ -595,10 +595,11 @@ async fn client_syncs_snapshot_live_and_uploads_a_mutation() {
         .with_write_catalog(writable)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(&fixture),
@@ -774,10 +775,11 @@ async fn connection_autosubmits_writes_and_reports_changed_tables() {
         .with_write_catalog(writable)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(&fixture),
@@ -939,10 +941,11 @@ async fn connection_is_a_diesel_connection() {
         .with_write_catalog(writable)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(&fixture),
@@ -1064,10 +1067,11 @@ async fn rejected_write_rolls_back_locally() {
         .build()
         .expect("build materializer");
     let target = server_write_target(&fixture);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -1205,10 +1209,11 @@ async fn a_withheld_write_is_refused_as_unauthorized() {
         .build()
         .expect("build materializer");
     let target = server_write_target(&fixture);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -1290,10 +1295,11 @@ async fn conflicting_write_rolls_back_and_reports_keys() {
         .build()
         .expect("build materializer");
     let target = seeded_orders_target(&fixture, "server").await;
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -1471,10 +1477,11 @@ async fn conflicting_write_converges_to_server_after_rollback() {
         .build()
         .expect("build materializer");
     let target = seeded_orders_target(&fixture, "seed").await;
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -1790,10 +1797,11 @@ async fn aggregate_subscription_bootstraps_and_updates_through_the_client() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -1878,10 +1886,11 @@ async fn unsupported_subscription_is_rejected_without_closing() {
         .build()
         .expect("build materializer");
     let target = server_write_target(&fixture);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -2016,10 +2025,11 @@ async fn delta_aggregates_bootstrap_and_fold_through_the_client() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -2216,10 +2226,11 @@ async fn a_change_during_an_aggregate_bootstrap_is_counted() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -2301,10 +2312,11 @@ async fn an_aggregates_first_frame_is_its_full_result() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -2359,10 +2371,11 @@ async fn aggregate_on_rls_table_is_rejected_without_closing() {
         .build()
         .expect("build materializer");
     let target = server_write_target(&fixture);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -2419,10 +2432,11 @@ async fn delta_aggregate_bootstrap_failure_is_nonfatal() {
         .build()
         .expect("build materializer");
     let target = server_write_target(&fixture);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -2482,10 +2496,11 @@ async fn row_subscription_and_delta_aggregate_coexist() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -2596,10 +2611,11 @@ async fn unsubscribing_a_delta_aggregate_stops_updates() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -2714,10 +2730,11 @@ async fn live_query_stays_fresh_and_unsubscribes_on_drop() {
         .build()
         .expect("build materializer");
     let target = server_write_target(&fixture);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -2846,10 +2863,11 @@ async fn live_value_tracks_a_server_aggregate() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -2971,10 +2989,11 @@ async fn live_value_decodes_a_temporal_aggregate() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -3052,12 +3071,13 @@ async fn identical_row_watches_share_one_subscription() {
         .expect("build materializer");
     let target = server_write_target(&fixture);
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         RecordingSeed {
             seen: Arc::clone(&seen),
         },
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -3215,12 +3235,13 @@ async fn distinct_row_queries_do_not_collapse() {
         .expect("build materializer");
     let target = server_write_target(&fixture);
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         RecordingSeed {
             seen: Arc::clone(&seen),
         },
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -3297,10 +3318,11 @@ async fn identical_value_watches_share_one_sub_and_late_joiner_resolves_from_cac
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,
@@ -3443,10 +3465,11 @@ async fn watch_fn_drives_a_boxed_row_query() {
             gadget(inactive_id, false, "zulu"),
         ],
     };
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         seed,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         gadgets_write_target(&fixture),
@@ -3550,12 +3573,13 @@ async fn watch_fn_shares_a_subscription_with_watch() {
         .expect("build materializer");
     let target = server_write_target(&fixture);
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         RecordingSeed {
             seen: Arc::clone(&seen),
         },
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -3631,10 +3655,11 @@ async fn watch_fn_rejects_an_aggregate_query() {
         .build()
         .expect("build materializer");
     let target = server_write_target(&fixture);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -3686,6 +3711,7 @@ async fn gated_server(
     let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         GatedSnapshot {
@@ -3693,7 +3719,7 @@ async fn gated_server(
             release: Arc::clone(release),
             rows,
         },
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(fixture),
@@ -3855,10 +3881,11 @@ async fn a_departed_row_survives_only_while_another_subscription_covers_it() {
     let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(&fixture),
@@ -3957,10 +3984,11 @@ async fn a_row_that_leaves_its_only_subscription_is_removed() {
     let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(&fixture),
@@ -4057,12 +4085,14 @@ fn persisted_cursor(conn: &mut SqliteConnection) -> Option<Vec<u8>> {
 async fn no_resume_position_is_persisted_for_rows_that_never_arrived() {
     let fixture = Fixture::acquire().await;
     reset_orders(&fixture).await;
+    let materializer = Materializer::builder(PG_DDL)
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
-            .build()
-            .expect("build materializer"),
+        materializer,
         CursoredSeed,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(&fixture),
@@ -4187,18 +4217,19 @@ fn status_manager<O: Oplog + core::marker::Send + core::marker::Sync + 'static>(
     status: &'static str,
     oplog: O,
 ) -> Arc<SessionManager<StatusSnapshot, RosterAuth, ConnettoDefaults, NoConnector, O>> {
+    let materializer = Materializer::builder(PG_DDL)
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
-            .build()
-            .expect("build materializer"),
+        materializer,
         StatusSnapshot { status },
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         server_write_target(fixture),
     )
     .with_oplog(oplog)
-    .with_upkeep(Arc::new(super::support::KeyIndependentUpkeep))
     .build()
 }
 
@@ -4450,10 +4481,11 @@ async fn a_restart_reads_the_last_synced_value_from_the_resting_table() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,

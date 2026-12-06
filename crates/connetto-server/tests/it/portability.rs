@@ -11,8 +11,8 @@ use std::time::Duration;
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ControlMessage, FatalError, FatalErrorReason, SqliteValue};
 use connetto_server::builder::{
-    BuildError, ContentSettings, Database, OidcProvider, OpenFga, ServerBuilder, ServerSchema,
-    StoreSpec, TokenKeys,
+    BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec,
+    TokenKeys,
 };
 use connetto_server::device_cert::DeviceCertConfig;
 use connetto_server::portability::{
@@ -293,7 +293,6 @@ async fn portability_builder_base(
         std::fs::read(&private).expect("read the private half"),
         std::fs::read(&public).expect("read the public half"),
     );
-    let (_channel, store) = fixture.fga_store().await;
     let provider = OidcProvider::Generic(
         OidcProviderConfig::new(
             MOCK_OAUTH_PROVIDER,
@@ -312,7 +311,6 @@ async fn portability_builder_base(
             connetto_test_harness::FIXTURE_READER,
         ),
         token,
-        OpenFga::new(fixture.fga_url().await.to_owned(), store),
     )
     .slot(SLOT)
     .publication(PUBLICATION)
@@ -946,7 +944,6 @@ fn unconnected_builder(list: PortabilityList, content: Option<ContentSettings>) 
             std::fs::read(&private).expect("read the private half"),
             std::fs::read(&public).expect("read the public half"),
         ),
-        OpenFga::new("http://127.0.0.1:1", "store"),
     )
     .oidc_providers(vec![OidcProvider::Generic(OidcProviderConfig::new(
         MOCK_OAUTH_PROVIDER,

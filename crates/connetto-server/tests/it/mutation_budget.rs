@@ -63,7 +63,7 @@ fn manager(
     ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice")
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL))
             .and("bob")
             .withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),

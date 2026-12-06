@@ -1,13 +1,13 @@
+use super::tests::SessionPolicy;
 use super::*;
 use crate::defaults::ConnettoDefaults;
 use crate::write_target::PendingWrite;
 use crate::{ManagerBuilder, PgSnapshotSource, pg_write_target};
 use connetto_core::loopback;
 use connetto_core::test_support::TestGrantChecker;
-use connetto_test_harness::RosterAuth;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 
-async fn manager() -> Arc<SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults>> {
+async fn manager() -> Arc<SessionManager<PgSnapshotSource, SessionPolicy, ConnettoDefaults>> {
     const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT);";
     let pool = Pool::builder()
         .max_size(1)
@@ -16,10 +16,12 @@ async fn manager() -> Arc<SessionManager<PgSnapshotSource, RosterAuth, ConnettoD
         ))
         .await
         .expect("pool");
+    let materializer = Materializer::builder(DDL).build().expect("materializer");
+    let policy = SessionPolicy::new(materializer.catalog(), None);
     ManagerBuilder::new(
-        Materializer::builder(DDL).build().expect("materializer"),
+        materializer,
         PgSnapshotSource::from_ddl(pool.clone(), DDL).expect("snapshot source"),
-        RosterAuth::granting_nobody(),
+        policy,
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(pool, DDL).expect("write target"),

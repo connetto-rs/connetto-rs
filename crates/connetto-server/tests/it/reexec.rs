@@ -202,7 +202,7 @@ async fn reexec_bootstraps_folds_and_retriggers() {
         materializer,
         NoSnapshot,
         // Aggregate results never go through the policy.
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         connector,
         target,
@@ -286,7 +286,7 @@ async fn maximum_timestamptz_uses_replica_text() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting_nobody(),
+        RosterAuth::granting_nobody(crate::served_tables(DDL)),
         Arc::new(TestGrantChecker),
         connector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL).expect("write target"),

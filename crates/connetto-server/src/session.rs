@@ -73,7 +73,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
-use rls2fga::types::identity::encode_part;
 use sha2::{Digest, Sha256};
 use sqlite_diff_rs::{
     DiffOps, Indirect, ParsedDiffSet, PatchDelete, PatchSet, PatchsetOp, TableSchema,
@@ -81,7 +80,7 @@ use sqlite_diff_rs::{
 use subql::backend::{CdcEvent, Postgres, ScalarFamily, Value as PgValue};
 use subql::term::{TermCaller, TermDescription};
 use subql::visibility::transition::{Entry, Transition, TransitionError, Transitions, transitions};
-use subql::visibility::{EventRow, RowWrite, Verdict, VisibilityPolicy};
+use subql::visibility::{EventRow, PolicyReach, RowWrite, Verdict};
 use subql::{
     AdvanceCursorError, CdcSource, Checkpoint, ColumnId, DatabaseLike, DriftSignal, EventKind,
     Incompatibility, OpaqueCheckpoint, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
@@ -97,6 +96,7 @@ use crate::abuse::{Caller, Reaction};
 use crate::bots::schema::{ListEntry, PgBotRegistry, RegistryError, Verb};
 
 use crate::audit::{AuthEvent, AuthOp};
+use crate::auth::{Watcher, WatcherContext};
 use crate::catalog_shapes::CatalogShapes;
 use crate::counters;
 use crate::courier::{
@@ -110,7 +110,6 @@ use crate::materializer::{
     PlannedWrite, ReadConnector, Registration, RuntimeWritableCatalog, SeedPlan, TermMove,
     TermSeed, compress, narrowed_sql, typed_subscriber,
 };
-use crate::openfga::{GrantHolder, GrantMove};
 use crate::oplog::{CatchupDecision, ChangeRecord, InMemoryOplog, Oplog, catchup_decision};
 use crate::reexec::{FailedRead, NoConnector, ReadBudget, ReadFailure};
 use crate::reserve::{ReaderPermit, ReaderReservation};
@@ -949,10 +948,6 @@ impl ResumePoint {
 struct EventProgress {
     /// The event's position, which identifies it when the ingest loop resumes.
     position: PgCommitPosition,
-    /// Whether the grant store was brought level for this event.
-    levelled: bool,
-    /// The moves that levelling produced, which the membership fan-out still gates on.
-    grant_moves: Vec<GrantMove>,
     /// The work the engine produced, present once the event is applied.
     applied: Option<Applied>,
 }
@@ -961,8 +956,6 @@ impl EventProgress {
     const fn new(position: PgCommitPosition) -> Self {
         Self {
             position,
-            levelled: false,
-            grant_moves: Vec::new(),
             applied: None,
         }
     }
@@ -1136,11 +1129,14 @@ pub enum SessionError {
     /// The resume credential could not be minted.
     #[error("resume credential: {0}")]
     Handle(String),
-    /// The authorization service was unreachable while answering a visibility
-    /// question. The ingest loop retries the same event rather than advancing
-    /// past it.
-    #[error("auth service unreachable: {0}")]
-    AuthUnavailable(String),
+    /// An authorization question failed with a retryable pause cause.
+    #[error("authorization unavailable ({cause:?}): {reason}")]
+    AuthUnavailable {
+        /// The pause cause reported by the policy.
+        cause: PauseCause,
+        /// The policy failure.
+        reason: String,
+    },
     /// A computed subscription's read could not be served by a database the
     /// connector itself called unreachable. The ingest loop holds the event
     /// and retries it in place, pausing delivery (R89 decision 2), never
@@ -1197,16 +1193,26 @@ enum Replayed {
 pub trait FailedAuthorization {
     /// Whether asking the same question again can give another answer.
     fn clears_by_itself(&self) -> bool;
+    /// The pause cause delivered while this failure clears.
+    fn pause_cause(&self) -> PauseCause;
 }
 
 impl FailedAuthorization for std::io::Error {
     fn clears_by_itself(&self) -> bool {
         true
     }
+
+    fn pause_cause(&self) -> PauseCause {
+        PauseCause::AuthServiceUnreachable
+    }
 }
 
 impl FailedAuthorization for core::convert::Infallible {
     fn clears_by_itself(&self) -> bool {
+        match *self {}
+    }
+
+    fn pause_cause(&self) -> PauseCause {
         match *self {}
     }
 }
@@ -2110,29 +2116,6 @@ fn page_rows(budget: u64, width: u32) -> u32 {
     u32::try_from(rows).unwrap_or(u32::MAX).max(1)
 }
 
-/// Whether a moved grant concerns this caller.
-///
-/// A key-shaped grantee is compared against the keys the session holds, in the
-/// rendering [`ModelSubject`](crate::openfga::ModelSubject) asks questions
-/// with, so a share or an installation withdrawn reaches its bearer and
-/// disturbs no other subscriber.
-fn concerns<Id, Key>(principal: &Principal<Id, Key>, holder: &GrantHolder) -> bool
-where
-    Id: core::fmt::Display,
-    Key: core::fmt::Display,
-{
-    match holder {
-        GrantHolder::Everybody => true,
-        GrantHolder::Person(person) => principal
-            .identity()
-            .is_some_and(|identity| encode_part(&identity.user_id.to_string()) == *person),
-        GrantHolder::Subject(subject) => principal
-            .capabilities()
-            .iter()
-            .any(|held| held.key().to_string() == *subject),
-    }
-}
-
 /// Count what one subscription has delivered, and say once when a standing
 /// request has grown far past what its first delivery was allowed.
 ///
@@ -2433,8 +2416,8 @@ enum WaveMsg {
         position: PgCommitPosition,
         patch: LivePatch,
     },
-    /// The authorization service stopped answering while a record was asked about.
-    Paused,
+    /// Authorization paused while a record was judged.
+    Paused(PauseCause),
     /// It answered again.
     Resumed,
     /// The send budget had no room for the next record, so the subscription left the walk and enrolls again from here once its queue drains.
@@ -2751,7 +2734,7 @@ pub struct SessionManager<
     S = NoSigner,
 > where
     Snap: SnapshotSource<Id, Key>,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<Id, Key>>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<Id, Key>, Backend = Postgres>,
     C: ReadConnector,
     O: Oplog,
     D: ConnettoSchema<Id = Id>,
@@ -2812,24 +2795,10 @@ pub struct SessionManager<
     /// Backoff for the re-execution read paths: the one retry of the
     /// unknown class and the in-place retry of the transient class.
     read_retry: RetryPolicy,
-    /// Brings the authorization store level with each changed row before that
-    /// row reaches anybody.
-    ///
-    /// Optional because most policies keep no store: row-level security reads
-    /// the live table and has nothing to maintain. A manager that holds one
-    /// waits for it, because a patch delivered before the store catches up is
-    /// answered from facts the change already invalidated, and in the allow
-    /// direction no later correction takes the row back.
-    upkeep: Option<Arc<dyn crate::openfga::StoreUpkeep>>,
+    watchers: WatcherContext,
     rules: Option<Arc<dyn crate::rules::RulesFollower>>,
     rules_follow: Mutex<()>,
     rules_closing: tokio::sync::Notify,
-    /// A second executor asked about the row as it is now, alongside the one
-    /// that delivers, so a divergence between them fails a run.
-    ///
-    /// Optional and off by default: it costs one Postgres round trip per watcher
-    /// per changed row, which is the whole cost R5b removed.
-    second_opinion: OnceLock<Arc<dyn crate::parity::SecondOpinion<Id, Key>>>,
     /// Reads the rows a membership move-out withdraws, on the privileged pool
     /// (R27 decision 6): when a membership ends, the policy that made those
     /// rows visible is exactly what ended, so a read as the caller comes back
@@ -2960,7 +2929,7 @@ async fn sunset_watch<Snap, Auth, D, C, O, S>(
     sunset: time::OffsetDateTime,
 ) where
     Snap: SnapshotSource<D::Id>,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<D::Id>>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -3002,17 +2971,16 @@ pub(crate) fn assemble_manager<Snap, Auth, C, O, D, S>(
     target: PgWriteTarget<D>,
     guard: Arc<RequestGuard<D::Id>>,
     config: SessionConfig,
-    upkeep: Option<Arc<dyn crate::openfga::StoreUpkeep>>,
+    watchers: WatcherContext,
     rules: Option<Arc<dyn crate::rules::RulesFollower>>,
     signer: S,
     withdrawal_source: Option<Snap>,
-    second_opinion: Option<Arc<dyn crate::parity::SecondOpinion<D::Id, String>>>,
     bot_registry: Option<PgBotRegistry<D::Bots>>,
     push: Option<Arc<dyn crate::push::PushStore<D::Id>>>,
 ) -> Arc<ConnettoManager<Snap, Auth, D, C, O, S>>
 where
     Snap: SnapshotSource<D::Id> + 'static,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<D::Id>>, Backend = Postgres> + 'static,
+    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
@@ -3053,11 +3021,10 @@ where
         push,
         auth_retry: RetryPolicy::new(),
         read_retry: RetryPolicy::new(),
-        upkeep,
+        watchers,
         rules,
         rules_follow: Mutex::new(()),
         rules_closing: tokio::sync::Notify::new(),
-        second_opinion: second_opinion.map(OnceLock::from).unwrap_or_default(),
         withdrawal_source: withdrawal_source.map(OnceLock::from).unwrap_or_default(),
         device_enrolment: OnceLock::new(),
         signer,
@@ -3104,7 +3071,7 @@ enum BindVerdict {
 impl<Snap, Auth, C, O, Id, Key, D, S> SessionManager<Snap, Auth, D, C, O, Id, Key, S>
 where
     Snap: SnapshotSource<Id, Key>,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<Id, Key>>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<Id, Key>, Backend = Postgres>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -3118,24 +3085,6 @@ where
     // manager, and `tokio::spawn` needs the manager to outlive it.
     Self: Send + Sync + 'static,
 {
-    /// Ask a second executor about every current row alongside the one that
-    /// delivers, so a divergence between them is counted and named.
-    ///
-    /// Set once, for the same reason the upkeep is: replacing a live one would
-    /// compare events either side of the swap against two different executors.
-    /// Off by default, because it costs one Postgres round trip per watcher per
-    /// changed row.
-    ///
-    /// # Errors
-    ///
-    /// The executor handed over, when one is already installed.
-    pub fn install_second_opinion(
-        &self,
-        second: Arc<dyn crate::parity::SecondOpinion<Id, Key>>,
-    ) -> Result<(), Arc<dyn crate::parity::SecondOpinion<Id, Key>>> {
-        self.second_opinion.set(second)
-    }
-
     /// Read move-out withdrawals on the privileged pool (R27 decision 6).
     ///
     /// Set once, after construction, like the store upkeep. The source's pool
@@ -3170,7 +3119,10 @@ where
     ) -> SessionError {
         match err {
             TransitionError::Policy(err) if err.clears_by_itself() => {
-                SessionError::AuthUnavailable(err.to_string())
+                SessionError::AuthUnavailable {
+                    cause: err.pause_cause(),
+                    reason: err.to_string(),
+                }
             }
             TransitionError::Policy(err) => SessionError::AuthorizationUnanswerable {
                 table: self.event_table(event),
@@ -3216,38 +3168,6 @@ where
             .into_iter()
             .map_while(|column| subql::visibility::RowView::value_at(&row, column).ok())
             .collect()
-    }
-
-    /// Ask the second opinion about the row as it is now, when one is installed.
-    ///
-    /// Only the current row, and only when the event has one: row-level security
-    /// reads the live table, so it cannot answer about a previous version and
-    /// answers no for everyone about a deleted row. A watcher was told to deliver
-    /// exactly when the shipped executor allowed the current row, which is what
-    /// makes the comparison recoverable here without asking twice.
-    async fn ask_second_opinion(
-        &self,
-        event: &PgChangeEvent,
-        watchers: &[Arc<Principal<Id, Key>>],
-        verdicts: &[Transition],
-    ) {
-        let Some(second) = self.second_opinion.get() else {
-            return;
-        };
-        let Some(row) = EventRow::current(event, self.catalog.as_ref()) else {
-            return;
-        };
-        let shipped: Vec<Verdict> = verdicts
-            .iter()
-            .map(|verdict| {
-                if *verdict == Transition::Deliver {
-                    Verdict::Allow
-                } else {
-                    Verdict::Deny
-                }
-            })
-            .collect();
-        second.compare(&row, watchers, &shipped).await;
     }
 
     fn next_connection_num(&self) -> u64 {
@@ -4237,11 +4157,7 @@ where
             .await
     }
 
-    /// [`dispatch_event`](Self::dispatch_event) resuming `progress` at its first
-    /// unfinished stage, with the grant moves the ingest loop recorded there: a
-    /// membership move-out may withdraw rows only when the same event moved a
-    /// grant reaching the subscribed table for that watcher, because only then
-    /// did policy visibility of held rows flip (see `move_out`).
+    /// Resume the event at its first unfinished delivery stage.
     async fn dispatch_with_grants(
         &self,
         event: &PgChangeEvent,
@@ -4251,6 +4167,9 @@ where
         let applied = match &mut progress.applied {
             Some(applied) => applied,
             slot => {
+                if event.kind() != EventKind::Truncate {
+                    self.refuse_unjudgeable(event).await?;
+                }
                 let dispatched = counters::timed_lock(&self.materializer)
                     .await
                     .dispatch(event)
@@ -4315,11 +4234,11 @@ where
             };
             let watchers: Vec<_> = routes
                 .iter()
-                .map(|route| Arc::clone(&route.principal))
+                .map(|route| self.watchers.watcher(Arc::clone(&route.principal)))
                 .collect();
             let mut verdicts = Transitions::new();
-            if !watchers.is_empty() {
-                if let Err(err) = transitions(
+            if !watchers.is_empty()
+                && let Err(error) = transitions(
                     &self.auth,
                     event,
                     self.catalog.as_ref(),
@@ -4327,11 +4246,8 @@ where
                     &mut verdicts,
                 )
                 .await
-                {
-                    return Err(self.transition_refusal(event, err));
-                }
-                self.ask_second_opinion(event, &watchers, verdicts.get())
-                    .await;
+            {
+                return Err(self.transition_refusal(event, error));
             }
             for (route, verdict) in routes.iter().zip(verdicts.get().iter().copied()) {
                 if verdict == Transition::Nothing {
@@ -4349,8 +4265,7 @@ where
             applied.refused.clear();
         }
         if let Some(narrowings) = applied.narrowings.take() {
-            self.fan_out_moves(event, narrowings, &progress.grant_moves)
-                .await;
+            self.fan_out_moves(event, narrowings).await;
         }
         self.deliver_owed(applied).await?;
         // The gate is held here, so the questions an event woke revalidate
@@ -4358,7 +4273,24 @@ where
         for (session_id, key) in provisional_targets {
             self.revalidate_one_locked(session_id, &key).await;
         }
-        self.dispose_read_failure(applied).await
+        self.dispose_read_failure(applied).await?;
+        self.announce_grant_moves(event).await;
+        Ok(())
+    }
+
+    /// Ask the policy about an event with no watcher, so an event it cannot
+    /// judge is refused before dispatch applies it.
+    async fn refuse_unjudgeable(&self, event: &PgChangeEvent) -> Result<(), SessionError> {
+        let mut validation = Transitions::<Entry>::default();
+        transitions(
+            &self.auth,
+            event,
+            self.catalog.as_ref(),
+            &[],
+            &mut validation,
+        )
+        .await
+        .map_err(|error| self.transition_refusal(event, error))
     }
 
     /// Dispose of the read failure an applied event carries, and drain the
@@ -4465,7 +4397,7 @@ where
     async fn judge(
         &self,
         event: &PgChangeEvent,
-        watchers: &[Arc<Principal<Id, Key>>],
+        watchers: &[Watcher<Id, Key>],
         kept_matters: bool,
     ) -> Result<(Vec<Transition>, Vec<bool>), SessionError> {
         if watchers.is_empty() {
@@ -4518,7 +4450,7 @@ where
     ) -> Result<(), (SessionError, Vec<(MatchedPatch, Route<Id, Key>)>)> {
         let watchers: Vec<_> = deliveries
             .iter()
-            .map(|(_, route)| Arc::clone(&route.principal))
+            .map(|(_, route)| self.watchers.watcher(Arc::clone(&route.principal)))
             .collect();
         // A truncate names no row, so neither version exists and no question can
         // be put, and it folds to a patchset with no operations, so delivering it
@@ -4551,9 +4483,6 @@ where
             Ok(judged) => judged,
             Err(err) => return Err((err, deliveries)),
         };
-        if !watchers.is_empty() {
-            self.ask_second_opinion(event, &watchers, &answers).await;
-        }
 
         // What a caller who may no longer see the row receives. **A delete's own
         // patch already is exactly that**, one unmarked delete keyed by the image
@@ -4664,12 +4593,7 @@ where
     /// the same ordered notice-and-replacement instruction a moved grant uses
     /// (R7). The healthy path stays incremental, which is what the phase's
     /// proof asserts.
-    async fn fan_out_moves(
-        &self,
-        event: &PgChangeEvent,
-        moves: Vec<TermMove>,
-        grant_moves: &[GrantMove],
-    ) {
+    async fn fan_out_moves(&self, event: &PgChangeEvent, moves: Vec<TermMove>) {
         if moves.is_empty() {
             return;
         }
@@ -4687,8 +4611,7 @@ where
             let served = if term_move.entered {
                 self.move_in(&route, &term_move, &cursor).await
             } else {
-                self.move_out(&route, &term_move, &cursor, grant_moves)
-                    .await
+                self.move_out(event, &route, &term_move, &cursor).await
             };
             if !served {
                 let _ = route.tx.send(Outbound::Resnapshot {
@@ -4794,25 +4717,12 @@ where
     /// whether the move was served.
     async fn move_out(
         &self,
+        event: &PgChangeEvent,
         route: &Route<Id, Key>,
         term_move: &TermMove,
         cursor: &[u8],
-        grant_moves: &[GrantMove],
     ) -> bool {
-        // Only an event that moved a grant reaching the subscribed table for
-        // this watcher can have flipped the policy's answer for rows the
-        // client held. Any other membership exit is interest-only: nothing is
-        // sent, and the replica's own membership copy stops the local query
-        // matching. The deny-now set under a parent also contains keys the
-        // caller never held, and a delete for a never-held key is the
-        // disclosure R6 forbids, which is what this gate closes.
-        let policy_moved = grant_moves.iter().any(|moved| {
-            route
-                .table
-                .as_deref()
-                .is_some_and(|table| moved.tables.iter().any(|reached| reached == table))
-                && concerns(&route.principal, &moved.holder)
-        });
+        let policy_moved = self.policy_concerns(event, term_move.table_id, &route.principal);
         if !policy_moved {
             return true;
         }
@@ -4844,7 +4754,7 @@ where
             };
             let row = crate::pk::row_from_wire(self.catalog.as_ref(), table_id, values);
             let view = ValuesRow::new(self.catalog.as_ref(), table_id, &row);
-            let watchers = [Arc::clone(&route.principal)];
+            let watchers = [self.watchers.watcher(Arc::clone(&route.principal))];
             let mut verdicts = Vec::new();
             let mut asked: u32 = 0;
             let allowed = loop {
@@ -4988,43 +4898,30 @@ where
         }
     }
 
-    /// Bring the authorization store level with `event`, if one is maintained.
-    ///
-    /// **Called once per event, before it is dispatched, and deliberately not
-    /// from `dispatch_event`.** Until the store holds what the row moved, every
-    /// question about a row those facts reach is answered from a world that has
-    /// moved. But a difference is applied once: an event held through an
-    /// outage is dispatched again when the answer comes back, and re-applying a
-    /// difference already in the store writes facts that are already there,
-    /// which the service refuses. Reached through the ingest loop, which holds
-    /// the event, so the retry retries the question and not the write.
-    ///
-    /// Catchup does not call it, and must not: it replays history whose
-    /// differences were applied when those events were live.
-    ///
-    /// # Errors
-    ///
-    /// [`SessionError::AuthUnavailable`] for a store that could not be brought level, [`SessionError::ChangeStreamUnusable`] and [`SessionError::AuthorizationUnanswerable`] for a failure that cannot clear.
-    async fn keep_store_current(
+    fn policy_concerns(
         &self,
         event: &PgChangeEvent,
-    ) -> Result<Vec<GrantMove>, SessionError> {
-        match &self.upkeep {
-            Some(upkeep) => match upkeep.keep_current(event).await {
-                Ok(moves) => Ok(moves),
-                Err(crate::openfga::UpkeepError::IncompletePreviousImage) => {
-                    Err(SessionError::ChangeStreamUnusable(self.event_table(event)))
-                }
-                Err(err) if err.clears_by_itself() => {
-                    Err(SessionError::AuthUnavailable(err.to_string()))
-                }
-                Err(err) => Err(SessionError::AuthorizationUnanswerable {
-                    table: self.event_table(event),
-                    reason: err.to_string(),
-                }),
-            },
-            None => Ok(Vec::new()),
+        reached: TableId,
+        principal: &Arc<Principal<Id, Key>>,
+    ) -> bool {
+        let changed = event.table_id(self.catalog.as_ref());
+        if changed == reached || !self.auth.reaching(changed).contains(&reached) {
+            return false;
         }
+        let previous = EventRow::previous(event, self.catalog.as_ref());
+        let resulting = EventRow::current(event, self.catalog.as_ref());
+        let watchers = [self.watchers.watcher(Arc::clone(principal))];
+        let mut concerned = [false];
+        self.auth
+            .concerned(
+                previous.as_ref(),
+                resulting.as_ref(),
+                reached,
+                &watchers,
+                &mut concerned,
+            )
+            .is_err()
+            || concerned[0]
     }
 
     /// Tell every live subscription a moved grant reaches to replace its rows.
@@ -5036,8 +4933,9 @@ where
     /// One audit row per connection told, which is connetto's own act: a
     /// permission change nobody is connected for records nothing here, and the
     /// grant row itself is the application's to keep (R7 decision 8).
-    async fn announce_grant_moves(&self, event: &PgChangeEvent, moves: &[GrantMove]) {
-        if moves.is_empty() {
+    async fn announce_grant_moves(&self, event: &PgChangeEvent) {
+        let reaching = self.auth.reaching(event.table_id(self.catalog.as_ref()));
+        if reaching.is_empty() || event.kind() == EventKind::Truncate {
             return;
         }
         let moved_table = self.event_table(event);
@@ -5047,10 +4945,14 @@ where
                 .values()
                 .filter_map(|route| {
                     let table = route.table.as_deref()?;
-                    let concerned = moves.iter().any(|moved| {
-                        moved.tables.iter().any(|reached| reached == table)
-                            && concerns(&route.principal, &moved.holder)
-                    });
+                    let table_id =
+                        (0..)
+                            .zip(self.catalog.tables())
+                            .find_map(|(table_id, candidate)| {
+                                (candidate.table_name() == table).then_some(table_id)
+                            })?;
+                    let concerned = reaching.contains(&table_id)
+                        && self.policy_concerns(event, table_id, &route.principal);
                     if !concerned {
                         return None;
                     }
@@ -5172,15 +5074,6 @@ where
                             }
                             let progress =
                                 held.get_or_insert_with(|| EventProgress::new(event.position()));
-                            if !progress.levelled {
-                                // Levelled and announced once, before dispatch, so a retry
-                                // neither re-applies the store (see `keep_store_current`) nor
-                                // repeats the notice, and the replacement reads a level store.
-                                let moved = self.keep_store_current(&event).await?;
-                                progress.levelled = true;
-                                self.announce_grant_moves(&event, &moved).await;
-                                progress.grant_moves = moved;
-                            }
                             self.dispatch_with_grants(&event, progress).await?;
                             *held = None;
                             Ok(())
@@ -5193,18 +5086,18 @@ where
                                 }
                                 break;
                             }
-                            Err(SessionError::AuthUnavailable(err)) => {
+                            Err(SessionError::AuthUnavailable { cause, reason: err }) => {
                                 // The internal schedules carry no attempt cap. A capped one
                                 // would keep the pause held at the ceiling.
                                 let backoff = auth_backoff
                                     .next_wait()
                                     .unwrap_or_else(|| self.auth_retry.max_backoff());
-                                if paused != Some(PauseCause::AuthServiceUnreachable) {
+                                if paused != Some(cause) {
                                     self.broadcast_control(ControlMessage::DeliveryPaused {
-                                        cause: PauseCause::AuthServiceUnreachable,
+                                        cause,
                                     })
                                     .await;
-                                    paused = Some(PauseCause::AuthServiceUnreachable);
+                                    paused = Some(cause);
                                 }
                                 on_event(ReconnectEvent::AuthRetrying {
                                     attempt: auth_backoff.attempt(),
@@ -5464,23 +5357,16 @@ where
             }
             crate::rules::BootRules::Followed {
                 database,
-                refused,
                 fingerprints,
                 documents,
-                policy_reads,
             } => {
-                let refused = self.materializer.lock().await.rules_reach(&refused);
-                self.refuse_rules_tables(&refused).await?;
                 // The rules changed while no server ran, which only the stored fingerprints
                 // show, and a table without one compares against the documents (decision 22).
                 let stored = self.oplog.rules_fingerprints().await.map_err(oplog_err)?;
                 let changed =
                     crate::rules::changed_fingerprints(&stored, &documents, &fingerprints);
                 self.record_rules(&changed, &fingerprints).await?;
-                self.materializer
-                    .lock()
-                    .await
-                    .follow_access_rules(database, &policy_reads);
+                self.materializer.lock().await.follow_access_rules(database);
                 Ok(())
             }
         }
@@ -5531,14 +5417,10 @@ where
         if self.rules_are_closing() {
             return Ok(());
         }
-        let result = tokio::select! {
+        tokio::select! {
             () = &mut closing => Ok(()),
             result = self.follow_rules_inner(follower.as_ref(), database, retry) => result,
-        };
-        if result.is_err() || self.rules_are_closing() {
-            follower.abandon().await;
         }
-        result
     }
 
     #[expect(
@@ -5563,7 +5445,7 @@ where
         if changed.is_empty() {
             return Ok(());
         }
-        let live = match follower.translate(&database, &changed) {
+        let live = match follower.translate(Arc::clone(&database), &changed) {
             Ok(live) => live,
             Err(error) => {
                 tracing::error!(error = %error, "live authorization rules cannot be planned");
@@ -5572,12 +5454,10 @@ where
                 return Ok(());
             }
         };
-        let refused = self.materializer.lock().await.rules_reach(&live.refused);
-        self.refuse_rules_tables(&refused).await?;
         let mut paused = None;
         let mut attempt = 0_u32;
         let replacement = loop {
-            match follower.install(&live.translated).await {
+            match follower.install(&live).await {
                 Ok(replacement) => break replacement,
                 Err(error) => {
                     let detail = error.to_string();
@@ -5589,7 +5469,10 @@ where
                             PauseCause::DatabaseUnreachable => {
                                 SessionError::ReadUnavailable(detail)
                             }
-                            _ => SessionError::AuthUnavailable(detail),
+                            _ => SessionError::AuthUnavailable {
+                                cause,
+                                reason: detail,
+                            },
                         });
                     }
                     if paused != Some(cause) {
@@ -5608,8 +5491,8 @@ where
             }
         };
         let unserved =
-            |error: crate::openfga::SetupError| SessionError::DriftUnserved(error.to_string());
-        let fingerprints = live.translated.fingerprints().map_err(unserved)?;
+            |error: crate::rules::SetupError| SessionError::DriftUnserved(error.to_string());
+        let fingerprints = live.fingerprints().map_err(unserved)?;
         let reached = self.record_rules(&changed, &fingerprints).await?;
         let _gate = self.dispatch_gate.lock().await;
         if self.rules_are_closing() {
@@ -5617,7 +5500,7 @@ where
         }
         let subscriptions = {
             let mut materializer = self.materializer.lock().await;
-            materializer.follow_access_rules(Arc::clone(&database), live.translated.policy_reads());
+            materializer.follow_access_rules(Arc::clone(&database));
             replacement.install();
             let mut subscriptions = materializer.subscriptions_reading(&reached);
             subscriptions.extend(materializer.older_rules_snapshots());
@@ -5647,7 +5530,7 @@ where
                 });
             }
         }
-        follower.accept(live.translated, database);
+        follower.accept(live, database);
         if paused.is_some() {
             self.broadcast_control(ControlMessage::DeliveryResumed)
                 .await;
@@ -7054,12 +6937,15 @@ where
         }
     }
 
-    /// The tables whose read answer depends on the caller's keys, or `None`
-    /// when no authorization store reports them.
-    fn key_tables(&self) -> Option<Arc<[String]>> {
-        self.upkeep
-            .as_deref()
-            .map(crate::openfga::StoreUpkeep::key_tables)
+    fn key_tables(&self, principal: &Arc<Principal<Id, Key>>) -> Vec<String> {
+        let watcher = self.watchers.watcher(Arc::clone(principal));
+        self.auth
+            .depending(Key::SETTING, &watcher)
+            .iter()
+            .filter_map(|table| usize::try_from(*table).ok())
+            .filter_map(|table| self.catalog.table_by_id(table))
+            .map(|table| table.table_name().to_owned())
+            .collect()
     }
 
     /// Replace the share keys this session holds with the set a client sent (R95).
@@ -7178,11 +7064,11 @@ where
     /// The labels of the row and the computed subscriptions a change of the
     /// caller's share keys reaches.
     fn reached_by_keys(&self, state: &SessionState<Id, Key>) -> (Vec<String>, Vec<String>) {
-        let key_tables = self.key_tables();
+        let key_tables = self.key_tables(&state.principal);
         let rows = state
             .subs
             .iter()
-            .filter(|(_, row)| key_change_reaches(&row.reg, key_tables.as_deref()))
+            .filter(|(_, row)| key_change_reaches(&row.reg, Some(&key_tables)))
             .map(|(label, _)| label.clone())
             .collect();
         let computed = state
@@ -9292,6 +9178,7 @@ where
             }
             None => {}
         }
+        let watcher = self.watchers.watcher(Arc::clone(caller));
         for op in &plan.ops {
             let answer = match &op.write {
                 PlannedWrite::Insert { new, assigned } => {
@@ -9302,7 +9189,7 @@ where
                                 new: &new,
                                 assigned,
                             },
-                            caller,
+                            &watcher,
                         )
                         .await
                 }
@@ -9322,14 +9209,14 @@ where
                                 assigned,
                                 read,
                             },
-                            caller,
+                            &watcher,
                         )
                         .await
                 }
                 PlannedWrite::Delete { old, read } => {
                     let old = ValuesRow::new(self.catalog.as_ref(), op.table_id, old);
                     self.auth
-                        .may_write(RowWrite::Delete { old: &old, read }, caller)
+                        .may_write(RowWrite::Delete { old: &old, read }, &watcher)
                         .await
                 }
             };
@@ -10311,8 +10198,11 @@ where
             .map_err(transport_err)
     }
 
-    /// Build the term seed one described filter needs, or `None` when it
-    /// names no term.
+    /// Build the term seed one described filter needs.
+    ///
+    /// A filter naming no term still carries the caller, so a read rule that
+    /// settles to no term folds into the registration instead of leaving the
+    /// plain query.
     ///
     /// Each term says which of the caller's values its own SQL reads.
     /// A term written against the identity is seeded from the subscriber and
@@ -10328,9 +10218,9 @@ where
         &self,
         terms: &[TermDescription],
         state: &SessionState<Id, Key>,
-    ) -> Result<Option<TermSeed>, SubscribeRefusal> {
+    ) -> Result<TermSeed, SubscribeRefusal> {
         let seed = match terms {
-            [] => None,
+            [] => Self::caller_seed(&state.principal),
             all => {
                 let reads_identity = all
                     .iter()
@@ -10417,14 +10307,29 @@ where
                         .collect();
                     term_values.push((columns, rows));
                 }
-                Some(TermSeed {
+                TermSeed {
                     subscriber,
                     subjects,
                     term_values,
-                })
+                }
             }
         };
         Ok(seed)
+    }
+
+    /// The seed of a filter naming no term, holding the caller untyped.
+    fn caller_seed(principal: &Principal<Id, Key>) -> TermSeed {
+        TermSeed {
+            subscriber: principal
+                .identity()
+                .map(|identity| PgValue::String(identity.user_id.to_string())),
+            subjects: principal
+                .capabilities()
+                .iter()
+                .map(|subject| PgValue::String(subject.key().to_string()))
+                .collect(),
+            term_values: Vec::new(),
+        }
     }
 
     /// Translate and register one subscription, seeding a membership term.
@@ -10446,10 +10351,10 @@ where
         state: &SessionState<Id, Key>,
     ) -> Result<Registered, SubscribeRefusal> {
         let mut materializer = self.materializer.lock().await;
-        let bot_list = crate::capability::bot_list_for(&state.principal);
+        let watcher = self.watchers.watcher(Arc::clone(&state.principal));
         let caller = crate::materializer::RequestCaller {
             kind: state.principal.kind(),
-            bot_list: &bot_list,
+            request: &watcher.request,
         };
         let pg_sql = materializer.translate_subscription_sql(&sub.spec.query, Some(caller.kind))?;
         // The rule's caller-reading term only describes when the caller is stated.
@@ -10479,7 +10384,7 @@ where
             )
             .unwrap_or_default();
         let member_tables = member_tables_of(&terms, materializer.catalog())?;
-        let seed = self.seed_for_terms(&terms, state).await?;
+        let seed = Some(self.seed_for_terms(&terms, state).await?);
         let reads_subjects = terms
             .iter()
             .any(|term| caller_of(term) == TermCaller::Subjects);
@@ -10790,7 +10695,7 @@ where
             // A catch-up never shows or hides a row that did not change, so keys
             // that changed since the cursor need the whole set again (R95).
             Resume::At(..)
-                if key_change_reaches(&reg, self.key_tables().as_deref())
+                if key_change_reaches(&reg, Some(&self.key_tables(&state.principal)))
                     && state.cursor_subjects.as_ref().is_none_or(|subjects| {
                         *subjects != rendered_keys(state.principal.capabilities())
                     }) =>
@@ -11233,7 +11138,7 @@ where
                 .await?;
                 continue;
             }
-            let watchers = [Arc::clone(&state.principal)];
+            let watchers = [self.watchers.watcher(Arc::clone(&state.principal))];
             let mut verdicts = Transitions::new();
             let mut payloads = Vec::new();
             let mut truncated = false;
@@ -11776,11 +11681,9 @@ where
                     .await
                     .map_err(transport_err)?;
                 }
-                WaveMsg::Paused => {
+                WaveMsg::Paused(cause) => {
                     transport
-                        .send_control(ControlMessage::DeliveryPaused {
-                            cause: PauseCause::AuthServiceUnreachable,
-                        })
+                        .send_control(ControlMessage::DeliveryPaused { cause })
                         .await
                         .map_err(transport_err)?;
                 }
@@ -12166,7 +12069,10 @@ where
         }
         let mut watchers: Vec<_> = reached
             .iter()
-            .map(|(at, _)| Arc::clone(&members[*at].enrollment.principal))
+            .map(|(at, _)| {
+                self.watchers
+                    .watcher(Arc::clone(&members[*at].enrollment.principal))
+            })
             .collect();
         let Some(verdicts) = self
             .walk_verdicts(members, event, &mut reached, &mut watchers)
@@ -12174,12 +12080,6 @@ where
         else {
             return;
         };
-        let _ = self
-            .catchup_work(
-                || reached.iter().any(|(at, _)| !members[*at].is_open()),
-                self.ask_second_opinion(event, &watchers, verdicts.get()),
-            )
-            .await;
 
         let mut notice: Option<Result<Option<Vec<u8>>, String>> = None;
         let mut withdrawal: Option<Result<Vec<u8>, String>> = None;
@@ -12264,7 +12164,7 @@ where
         members: &mut [Member<Id, Key>],
         event: &PgChangeEvent,
         reached: &mut Vec<(usize, bool)>,
-        watchers: &mut Vec<Arc<Principal<Id, Key>>>,
+        watchers: &mut Vec<Watcher<Id, Key>>,
     ) -> Option<Transitions> {
         let mut verdicts = Transitions::new();
         let mut attempt: u32 = 0;
@@ -12337,7 +12237,7 @@ where
                     attempt = attempt.saturating_add(1);
                     if !paused {
                         for &(at, _) in reached.iter() {
-                            members[at].send(WaveMsg::Paused);
+                            members[at].send(WaveMsg::Paused(err.pause_cause()));
                         }
                         paused = true;
                     }
@@ -12377,7 +12277,7 @@ where
         transport: &mut T,
         record: &ChangeRecord,
         departing: bool,
-        watchers: &[Arc<Principal<Id, Key>>],
+        watchers: &[Watcher<Id, Key>],
         verdicts: &mut Transitions,
     ) -> Result<Replayed, SessionError> {
         let event = record.event();
@@ -12413,7 +12313,7 @@ where
                     if !paused {
                         let _ = transport
                             .send_control(ControlMessage::DeliveryPaused {
-                                cause: PauseCause::AuthServiceUnreachable,
+                                cause: err.pause_cause(),
                             })
                             .await;
                         paused = true;
@@ -12429,8 +12329,6 @@ where
                 }
             }
         }
-        self.ask_second_opinion(event, watchers, verdicts.get())
-            .await;
         let verdict = verdicts.get().first().copied().unwrap_or_default();
         if verdict == Transition::Nothing {
             return Ok(Replayed::Skipped);
@@ -12766,19 +12664,119 @@ mod rebootstrap_tests;
 
 #[cfg(test)]
 mod tests {
-    use connetto_core::SessionId;
-    use connetto_core::auth::{
-        AuthContext, CapabilitySubject, Principal, Subject, VerifiedSession,
-    };
+    use connetto_core::auth::{AuthContext, CapabilitySubject};
     use subql::backend::{ScalarFamily, Value as PgValue};
 
     use super::{
-        Admission, GrantHolder, MemberTable, MirrorGap, Resume, SendQueue, SubscribeRefusal,
-        attempt_limit_reached, caller_subjects, concerns, mirror_predicate, page_rows,
+        Admission, MemberTable, MirrorGap, Resume, SendQueue, SubscribeRefusal,
+        attempt_limit_reached, caller_subjects, mirror_predicate, page_rows,
     };
     use crate::timeline::{Position, TimelineHistory};
     use connetto_core::Cursor;
     use subql::{PgCommitPosition, PgLsn, PgXid};
+
+    pub(super) struct SessionPolicy {
+        caller: Option<&'static str>,
+        tables: std::sync::Arc<[subql::TableId]>,
+    }
+
+    impl SessionPolicy {
+        pub(super) fn new(
+            catalog: &impl sql_traits::prelude::DatabaseLike,
+            caller: Option<&'static str>,
+        ) -> Self {
+            Self {
+                caller,
+                tables: catalog.tables().zip(0..).map(|(_, table)| table).collect(),
+            }
+        }
+
+        fn verdict(&self, watcher: &crate::Watcher<String>) -> subql::visibility::Verdict {
+            if self.caller.is_some_and(|caller| {
+                watcher
+                    .principal
+                    .identity()
+                    .is_some_and(|identity| identity.user_id == caller)
+            }) {
+                subql::visibility::Verdict::Allow
+            } else {
+                subql::visibility::Verdict::Deny
+            }
+        }
+    }
+
+    impl subql::visibility::VisibilityPolicy for SessionPolicy {
+        type Watcher = crate::Watcher<String>;
+        type Error = std::convert::Infallible;
+        type Backend = subql::backend::Postgres;
+
+        fn may_see<R>(
+            &self,
+            _row: &R,
+            watchers: &[Self::Watcher],
+            verdicts: &mut [subql::visibility::Verdict],
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send
+        where
+            R: subql::visibility::RowView<Backend = Self::Backend> + Sync + ?Sized,
+        {
+            for (watcher, verdict) in watchers.iter().zip(verdicts) {
+                *verdict = self.verdict(watcher);
+            }
+            std::future::ready(Ok(()))
+        }
+
+        fn may_write<R>(
+            &self,
+            _write: subql::visibility::RowWrite<'_, R>,
+            watcher: &Self::Watcher,
+        ) -> impl Future<Output = Result<subql::visibility::Verdict, Self::Error>> + Send
+        where
+            R: subql::visibility::RowView<Backend = Self::Backend> + Sync + ?Sized,
+        {
+            std::future::ready(Ok(self.verdict(watcher)))
+        }
+    }
+
+    impl subql::visibility::PolicyReach for SessionPolicy {
+        fn reaching(&self, _table: subql::TableId) -> std::sync::Arc<[subql::TableId]> {
+            std::sync::Arc::clone(&self.tables)
+        }
+
+        fn read_by(&self, _table: subql::TableId) -> std::sync::Arc<[subql::TableId]> {
+            std::sync::Arc::clone(&self.tables)
+        }
+
+        fn concerned<R>(
+            &self,
+            _previous: Option<&R>,
+            _resulting: Option<&R>,
+            _reached: subql::TableId,
+            _watchers: &[Self::Watcher],
+            concerned: &mut [bool],
+        ) -> Result<(), Self::Error>
+        where
+            R: subql::visibility::RowView<Backend = Self::Backend> + ?Sized,
+        {
+            concerned.fill(true);
+            Ok(())
+        }
+
+        fn policy_columns(
+            &self,
+            _table: subql::TableId,
+            _request: &subql::rlsish::Request,
+        ) -> Option<std::sync::Arc<[subql::ColumnId]>> {
+            None
+        }
+
+        fn depending(
+            &self,
+            _setting: &str,
+            _watcher: &Self::Watcher,
+        ) -> std::sync::Arc<[subql::TableId]> {
+            std::sync::Arc::clone(&self.tables)
+        }
+    }
 
     #[test]
     fn rules_records_resync_authorization() {
@@ -12806,19 +12804,19 @@ mod tests {
         );
     }
 
-    /// A membership term over a table its bare name does not reach is refused
-    /// before any read, since the seed, the mirror and the replica name the
-    /// table bare. Off the search path the bare name reaches nothing, beside a
-    /// public twin it reaches the twin, and a search path naming another schema
-    /// first shadows a table declared without one. The server's own builder
-    /// refuses such a catalog at boot, so the materializer here takes its
-    /// translator directly, as a manager built over a caller's own materializer
-    /// does.
+    /// Membership tables must resolve by their bare name.
     #[test]
     fn a_membership_table_its_bare_name_misses_is_refused() {
-        const DOCS: &str = "CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);";
-        const ORG: &str = "CREATE SCHEMA org;\nCREATE TABLE org.project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (project_id, user_id));";
-        const PUBLIC: &str = "CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (project_id, user_id));";
+        const DOCS: &str = "CREATE ROLE authenticated;
+            CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);
+            GRANT USAGE ON SCHEMA public TO authenticated;
+            GRANT SELECT ON docs TO authenticated;";
+        const ORG: &str = "CREATE SCHEMA org;
+            CREATE TABLE org.project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (project_id, user_id));
+            GRANT USAGE ON SCHEMA org TO authenticated;
+            GRANT SELECT ON org.project_members TO authenticated;";
+        const PUBLIC: &str = "CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (project_id, user_id));
+            GRANT SELECT ON project_members TO authenticated;";
         const ORG_FIRST: &str = "SET search_path TO org, public;";
         const READER: &str = "app_reader";
         let term = |column: &str, member_table: &str| {
@@ -12827,18 +12825,14 @@ mod tests {
             )
         };
         let member_tables = |ddl: &str, filter: &str| {
-            let translator = rls2fga::translator::TranslatorBuilder::new(
-                connetto_translate::deployment::<String>(
-                    READER,
-                    connetto_core::KindRoles::defaults(),
-                    connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
-                )
-                .expect("the test deployment's description holds"),
+            let deployment = connetto_translate::deployment::<String>(
+                READER,
+                connetto_core::KindRoles::defaults(),
+                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
             )
-            .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-            .build();
+            .expect("the deployment holds");
             let materializer = crate::materializer::Materializer::builder(ddl)
-                .with_translator(translator)
+                .with_deployment(deployment)
                 .with_caller(
                     crate::materializer::CallerMappings::of::<String>(
                         READER,
@@ -12855,9 +12849,15 @@ mod tests {
             let terms = materializer
                 .describe_terms(
                     1,
-                    crate::materializer::RequestCaller::person(
-                        connetto_core::CallerKind::Authenticated,
-                    ),
+                    crate::materializer::RequestCaller {
+                        kind: connetto_core::CallerKind::Authenticated,
+                        request: &subql::rlsish::Request {
+                            role: connetto_core::KindRoles::defaults()
+                                .role(connetto_core::CallerKind::Authenticated)
+                                .into(),
+                            settings: std::collections::BTreeMap::default(),
+                        },
+                    },
                     &pg_sql,
                     &[],
                     None,
@@ -13150,92 +13150,6 @@ mod tests {
         assert_eq!(page_rows(8192, 0), 8192);
     }
 
-    /// A caller holding keys, an identity, or both, as a handshake leaves it.
-    fn caller(user: Option<&str>, keys: &[&str]) -> Principal {
-        let handle = SessionId::from_token_hash(user.unwrap_or("anonymous"));
-        let mut principal = Principal::unidentified(handle);
-        if let Some(user) = user {
-            principal
-                .accept(Subject::Identity(VerifiedSession {
-                    context: AuthContext::new(user),
-                    session_id: handle,
-                    bot_list: None,
-                }))
-                .expect("one identity");
-        }
-        for key in keys {
-            principal
-                .accept(Subject::Capability(CapabilitySubject::new(*key)))
-                .expect("a capability always folds in");
-        }
-        principal
-    }
-
-    /// **The narrowing's second half.** A move naming one key reaches the
-    /// session holding that key, and no other.
-    ///
-    /// The negative halves are the load-bearing ones. A caller holding a
-    /// different key, and a caller holding none, both already pass the wide
-    /// behaviour, so only their exclusion proves the narrowing.
-    #[test]
-    fn a_keyed_move_concerns_the_bearer_alone() {
-        let holder = GrantHolder::Subject("key:a".to_owned());
-        assert!(
-            concerns(&caller(None, &["key:a"]), &holder),
-            "the session holding the key lost or gained the access, so it has \
-             to replace what it holds"
-        );
-        assert!(
-            !concerns(&caller(None, &["key:b"]), &holder),
-            "another bearer's access did not change, and a replacement there \
-             re-reads a set that is unaltered"
-        );
-        assert!(
-            !concerns(&caller(Some("alice"), &[]), &holder),
-            "a caller holding no key is granted by no key"
-        );
-    }
-
-    /// A move naming a person still reaches that person alone.
-    #[test]
-    fn a_person_move_concerns_that_person_alone() {
-        let holder = GrantHolder::Person("alice".to_owned());
-        assert!(concerns(&caller(Some("alice"), &[]), &holder));
-        assert!(
-            !concerns(&caller(Some("bob"), &[]), &holder),
-            "one person's grant says nothing about another's"
-        );
-        assert!(
-            !concerns(&caller(None, &["key:a"]), &holder),
-            "a key is not a person, so an identity move leaves it alone"
-        );
-    }
-
-    /// A move naming a person reaches that person when the model escapes its
-    /// id, as rls2fga does for an id outside its plain characters.
-    #[test]
-    fn a_person_move_reaches_an_id_the_model_escapes() {
-        for user in ["a+b@example.com", "*"] {
-            let holder =
-                GrantHolder::Person(rls2fga::types::identity::encode_part(user).into_owned());
-            assert!(concerns(&caller(Some(user), &[]), &holder), "{user}");
-            assert!(
-                !concerns(&caller(Some("alice"), &[]), &holder),
-                "{user}'s grant says nothing about alice's"
-            );
-        }
-    }
-
-    /// A wildcard carrying nothing still reaches every subscriber, which is
-    /// what keeps the unnarrowable case safe.
-    #[test]
-    fn an_everybody_move_concerns_every_caller() {
-        let holder = GrantHolder::Everybody;
-        assert!(concerns(&caller(Some("alice"), &[]), &holder));
-        assert!(concerns(&caller(None, &["key:a"]), &holder));
-        assert!(concerns(&caller(None, &[]), &holder));
-    }
-
     #[test]
     fn aggregate_budget_counts_typed_values_and_payloads() {
         use super::{AggregateChange, AggregateUpdate, OUTBOUND_ITEM_BYTES, Outbound, SqliteValue};
@@ -13302,7 +13216,6 @@ mod tests {
         use connetto_core::messages::{ControlMessage, RegisterBot};
         use connetto_core::test_support::TestGrantChecker;
         use connetto_core::traits::{IncomingFrame, Transport};
-        use connetto_test_harness::RosterAuth;
         use diesel_async::AsyncPgConnection;
         use diesel_async::pooled_connection::AsyncDieselConnectionManager;
         use diesel_async::pooled_connection::bb8::Pool;
@@ -13318,14 +13231,16 @@ mod tests {
             .await
             .expect("the pool builds even though it connects nowhere");
         let guard = Arc::new(RequestGuard::default());
+        let materializer = Materializer::builder(DDL)
+            .with_write_catalog(RuntimeWritableCatalog::default())
+            .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
+            .build()
+            .expect("build the materializer");
+        let policy = SessionPolicy::new(materializer.catalog(), None);
         let manager = ManagerBuilder::new(
-            Materializer::builder(DDL)
-                .with_write_catalog(RuntimeWritableCatalog::default())
-                .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
-                .build()
-                .expect("build the materializer"),
+            materializer,
             PgSnapshotSource::from_ddl(pool.clone(), DDL).expect("the snapshot source"),
-            RosterAuth::granting_nobody(),
+            policy,
             Arc::new(TestGrantChecker),
             PgReadConnector::with_session_setup(pool.clone()),
             pg_write_target::<ConnettoDefaults>(pool, DDL).expect("build the write target"),

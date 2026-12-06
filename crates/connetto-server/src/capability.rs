@@ -120,14 +120,6 @@ pub(crate) fn bot_list_for<Id: Display, Key: CapabilityKey>(caller: &Principal<I
     )
 }
 
-/// The entries the cap policy's `string_to_array` reads off a bound bot list, none for the empty text.
-pub(crate) fn bot_list_entries(text: &str) -> impl Iterator<Item = &str> {
-    (!text.is_empty())
-        .then(|| text.split(connetto_core::BOT_LIST_SEPARATOR))
-        .into_iter()
-        .flatten()
-}
-
 /// The bucket a per-caller meter charges: whatever names this caller, else
 /// the run's own handle.
 ///
@@ -253,6 +245,19 @@ impl CallerBinding {
             .packed_subjects(self.separator)
             .unwrap_or_else(|| unset.absent_subjects().to_owned());
         (user, subjects)
+    }
+
+    pub(crate) fn request(self) -> subql::rlsish::Request {
+        let (user, subjects) = self.values();
+        subql::rlsish::Request {
+            role: self.role().into(),
+            settings: [
+                (self.settings.user.to_string(), user),
+                (self.setting.to_owned(), subjects),
+                (connetto_core::BOT_LIST_SETTING.to_owned(), self.bot_list),
+            ]
+            .into(),
+        }
     }
 
     /// Bind all three values and switch to the caller's kind role for the
@@ -534,6 +539,7 @@ pub struct CapabilityIssuer<P, R, Id> {
     /// The reader-pool gate the mint's reads take a share permit from. `None`
     /// leaves them ungated, the pre-R39 behaviour.
     reader: Option<ReaderGate>,
+    watchers: crate::auth::WatcherContext,
 }
 
 impl<P, R, Id> CapabilityIssuer<P, R, Id> {
@@ -561,7 +567,15 @@ impl<P, R, Id> CapabilityIssuer<P, R, Id> {
             max_ttl: config.capability_max_ttl(),
             audit,
             reader: None,
+            watchers: crate::auth::WatcherContext::default(),
         }
+    }
+
+    /// The caller settings and shown columns for authorization questions.
+    #[must_use]
+    pub fn with_watchers(mut self, watchers: crate::auth::WatcherContext) -> Self {
+        self.watchers = watchers;
+        self
     }
 
     /// Bound this issuer's reads by the reader pool's reserved split (R39).
@@ -610,9 +624,9 @@ impl<P, R, Id> CapabilityIssuer<P, R, Id> {
         ttl: Option<Duration>,
     ) -> Result<IssuedCapability<Key>, ShareError>
     where
-        Id: Clone,
+        Id: Clone + Display,
         Key: MintCapabilityKey,
-        P: VisibilityPolicy<Watcher = Arc<Principal<Id, Key>>, Backend = Postgres>,
+        P: VisibilityPolicy<Watcher = crate::auth::Watcher<Id, Key>, Backend = Postgres>,
         P::Error: Display,
         R: RowSource<Id, Key>,
     {
@@ -646,7 +660,7 @@ impl<P, R, Id> CapabilityIssuer<P, R, Id> {
         };
         let row = row.ok_or_else(unauthorized)?;
         let view = ValuesRow::new(self.rows.catalog(), row.table_id, &row.values);
-        let watchers = [Arc::new(caller.clone())];
+        let watchers = [self.watchers.watcher(Arc::new(caller.clone()))];
         let mut verdicts = Vec::new();
         Verdict::reset(&mut verdicts, watchers.len());
         self.policy

@@ -9,17 +9,11 @@
 //! Login is R99's, so the harness binds the bot's session settings directly
 //! through its own grant form.
 //!
-//! Needs Docker, because the fixture starts its own Postgres and its own
-//! `OpenFGA`.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use connetto_core::messages::{
     CONTENT_TICKET_REFUSED, ContentVerb, ControlMessage, MutationRejectReason,
-};
-use connetto_server::openfga::{
-    Counted, FactSource, FgaAuth, ModelSubject, StoreUpkeep, Translated,
 };
 use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::{
@@ -30,10 +24,6 @@ use diesel::prelude::*;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::bb8::Pool;
-use openfga_client::client::OpenFgaServiceClient;
-use rls2fga::translator::Translator;
-use subql::backend::Postgres;
-use subql::visibility::openfga::OpenFgaPolicy;
 
 use super::ticket_shared::{OkSigner, do_handshake_with, request_ticket};
 
@@ -98,17 +88,8 @@ async fn row_exists(pool: &Pool<AsyncPgConnection>, id: i32) -> bool {
     n == 1
 }
 
-/// Translate the fixture's empty deployment plus its cap, put the rules on the
-/// service, and compose the executor the shipped binary composes.
-async fn shipped_executor(
-    fixture: &Fixture,
-) -> (
-    connetto_test_harness::HarnessFga,
-    Arc<dyn StoreUpkeep>,
-    Translator,
-) {
-    let (channel, store) = fixture.fga_store().await;
-    let translated = Translated::of::<String, connetto_server::defaults::ConnettoDefaults>(
+fn shipped_rules() -> connetto_server::rules::Rules {
+    connetto_server::rules::Rules::of::<String, connetto_server::defaults::ConnettoDefaults>(
         connetto_translate::Documents::new(
             PG_DDL,
             NO_POLICIES,
@@ -117,39 +98,7 @@ async fn shipped_executor(
         ),
         true,
     )
-    .expect("the fixture's policies are one rls2fga classifies");
-    let mut setup = OpenFgaServiceClient::new(channel.clone());
-    let model = translated
-        .install_model(&mut setup, &store)
-        .await
-        .expect("the service accepted the rules");
-    let loader = OpenFgaPolicy::<_, _, ModelSubject<String, String>, Postgres>::new(
-        translated.shapes_arc(),
-        setup,
-        store.clone(),
-        model.model(),
-    )
-    .expect("the index carries what the questions need");
-    translated
-        .load_into(&FactSource::owner(fixture.admin().clone()), &loader)
-        .await
-        .expect("the generated queries ran and the facts loaded");
-    let naming = translated.naming();
-    let (shapes, translator, reach) = translated.into_parts();
-    let delegate = OpenFgaPolicy::new(
-        Arc::clone(&shapes),
-        OpenFgaServiceClient::new(Counted::new(channel)),
-        store,
-        model.model(),
-    )
-    .expect("the index carries what the questions need");
-    let fga = FgaAuth::new(Arc::clone(&shapes), delegate, naming);
-    let upkeep = fga.upkeep(
-        reach,
-        translator.clone(),
-        FactSource::owner(fixture.admin().clone()),
-    );
-    (fga, upkeep, translator)
+    .expect("fixture rules")
 }
 
 /// The one stack every proof drives: the two tables under the cap, the reader
@@ -184,16 +133,24 @@ async fn stack(fixture: &Fixture) -> (Server, Pool<AsyncPgConnection>) {
         ])
         .await;
     provision_cap_policies(fixture.admin(), PG_DDL, NO_POLICIES).await;
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    fixture
+        .exec("GRANT anon, authenticated, bot_installation, bot, delegated TO bp_reader WITH INHERIT FALSE, SET TRUE")
+        .await;
     let reader = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
     let engine_ddl = connetto_test_harness::engine_ddl(PG_DDL);
-    let (fga, upkeep, translator) = shipped_executor(fixture).await;
-    let auth = HarnessAuth::fga(fga, upkeep);
+    let rules = shipped_rules();
+    let auth = HarnessAuth::shipped(
+        connetto_server::Authorization::new(&rules, reader.clone()).expect("authorization"),
+    );
     let snapshot = PgSnapshotSource::from_ddl(reader.clone(), &engine_ddl)
         .expect("snapshot source")
         .with_publication(PUBLICATION);
     let config = ServerConfig::new(PG_DDL, fixture.admin_url())
         .with_writable(RuntimeWritableCatalog::builder().writable("t").build())
-        .with_translation(translator, None)
+        .with_deployment(rules.deployment().clone(), None)
         .with_content_signer(OkSigner)
         .with_replication(["t", "u"]);
     let server = spawn_server(config, snapshot, auth, reader.clone(), reader.clone()).await;

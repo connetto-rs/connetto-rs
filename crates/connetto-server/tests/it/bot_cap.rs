@@ -1,15 +1,4 @@
-//! Docker-gated test of the bot cap on a synced table that is not read as a
-//! membership.
-//!
-//! The cap is a Postgres rule of four `AS RESTRICTIVE` policies per table reading
-//! `app.bot_list`, combined with the deployment's own rules. A person carries the
-//! wildcard `*` and is held to nothing, a bot is held to the `table:verb`
-//! entries of its list, and a connection carrying no list sees and writes nothing.
-//! The rows a caller may read are what Postgres hands the caller directly, and
-//! the same list the rls2fga model reads, so the snapshot and the change path
-//! hold the caller to one list.
-//!
-//! Needs Docker, because the fixture starts its own Postgres.
+//! PostgreSQL holds snapshots and change delivery to the caller's bot list.
 
 use connetto_server::preflight::{self, Artifact, PreflightError};
 use connetto_test_harness::server_fixture::{

@@ -50,7 +50,7 @@ echo "== Docker pulls through the host mirror, test images pre-pulled"
 mkdir -p /etc/docker
 printf '{"registry-mirrors":["%s"]}\n' "$MIRROR" > /etc/docker/daemon.json
 systemctl restart docker
-for image in postgres:16 postgres:18 openfga/openfga:v1.21.0 ghcr.io/navikt/mock-oauth2-server:6.0.2 python:3.12-slim-bookworm; do
+for image in postgres:16 postgres:18 ghcr.io/navikt/mock-oauth2-server:6.0.2 python:3.12-slim-bookworm; do
   docker pull --quiet "$image"
 done
 

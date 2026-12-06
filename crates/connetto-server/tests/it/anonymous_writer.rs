@@ -166,7 +166,7 @@ fn writing_manager(
             .build()
             .expect("build materializer"),
         NoSnapshot,
-        RosterAuth::granting_nobody().and_the_unnamed_caller(),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).and_the_unnamed_caller(),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(pool.clone(), PG_DDL).expect("build write target"),

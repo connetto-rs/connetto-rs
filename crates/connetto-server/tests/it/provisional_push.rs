@@ -146,7 +146,7 @@ fn manager(
             .build()
             .expect("build materializer"),
         NoSnapshot,
-        RosterAuth::granting("dave")
+        RosterAuth::granting("dave", crate::served_tables(&ddl))
             .and("bob")
             .withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),

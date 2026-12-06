@@ -8,8 +8,10 @@ struct PendingAuth {
     release: Arc<Notify>,
 }
 
+wide_policy_reach!(PendingAuth, crate::served_tables(PG_DDL));
+
 impl VisibilityPolicy for PendingAuth {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
     type Backend = Postgres;
 
@@ -24,6 +26,7 @@ impl VisibilityPolicy for PendingAuth {
     {
         if watchers.iter().any(|watcher| {
             watcher
+                .principal
                 .identity()
                 .is_some_and(|identity| identity.user_id == "gone")
         }) {
@@ -86,7 +89,7 @@ async fn dropping_a_recipient_interrupts_its_pending_permission_question() {
     tokio::time::timeout(WAIT, async {
         let asked = Arc::new(Notify::new());
         let auth = PendingAuth {
-            roster: RosterAuth::granting("gone").and("healthy"),
+            roster: RosterAuth::granting("gone", crate::served_tables(PG_DDL)).and("healthy"),
             asked: Arc::clone(&asked),
             release: Arc::new(Notify::new()),
         };

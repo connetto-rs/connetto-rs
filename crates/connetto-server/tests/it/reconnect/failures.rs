@@ -64,7 +64,12 @@ pub(super) async fn wave_client<A>(
     resume: Cursor,
 ) -> WaveClient
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = Postgres> + Send + Sync + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
+        + Sync
+        + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (transport, mut client) = loopback();
@@ -215,7 +220,7 @@ async fn shared_wave_truncate_replaces_only_the_affected_table() {
             let (manager, script, mut events, mut source) = scripted_with_auth(
                 &fixture,
                 SessionConfig::default(),
-                RosterAuth::granting("leader")
+                RosterAuth::granting("leader", crate::served_tables(PG_DDL))
                     .and("affected")
                     .and("unaffected"),
                 &ddl,
@@ -361,8 +366,12 @@ struct OutageAuth {
     state: Arc<Mutex<AuthState>>,
 }
 
+wide_policy_reach!(OutageAuth, crate::served_tables(PG_DDL));
+wide_policy_reach!(SelectiveOutage, crate::served_tables(PG_DDL));
+wide_policy_reach!(PermanentRefusal, crate::served_tables(PG_DDL));
+
 impl VisibilityPolicy for OutageAuth {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
     type Backend = Postgres;
 
@@ -383,6 +392,7 @@ impl VisibilityPolicy for OutageAuth {
                         .iter()
                         .map(|watcher| {
                             watcher
+                                .principal
                                 .identity()
                                 .expect("identified watcher")
                                 .user_id
@@ -421,7 +431,7 @@ struct SelectiveOutage {
 }
 
 impl VisibilityPolicy for SelectiveOutage {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
     type Backend = Postgres;
 
@@ -439,6 +449,7 @@ impl VisibilityPolicy for SelectiveOutage {
             if state.down
                 && watchers.iter().any(|watcher| {
                     watcher
+                        .principal
                         .identity()
                         .is_some_and(|identity| identity.user_id == "gone")
                 })
@@ -448,6 +459,7 @@ impl VisibilityPolicy for SelectiveOutage {
                         .iter()
                         .map(|watcher| {
                             watcher
+                                .principal
                                 .identity()
                                 .expect("identified watcher")
                                 .user_id
@@ -488,8 +500,8 @@ struct PermanentRefusal {
 }
 
 impl VisibilityPolicy for PermanentRefusal {
-    type Watcher = Arc<Principal>;
-    type Error = connetto_server::RlsAuthError;
+    type Watcher = connetto_server::Watcher<String>;
+    type Error = crate::auth_retry::PolicyRefusal;
     type Backend = Postgres;
 
     async fn may_see<R>(
@@ -503,6 +515,7 @@ impl VisibilityPolicy for PermanentRefusal {
     {
         if watchers.iter().any(|watcher| {
             watcher
+                .principal
                 .identity()
                 .is_some_and(|identity| identity.user_id == "refused")
         }) {
@@ -510,10 +523,7 @@ impl VisibilityPolicy for PermanentRefusal {
             tokio::time::timeout(WAIT, self.release.notified())
                 .await
                 .expect("the refused visibility question was released");
-            return Err(connetto_server::RlsAuthError::Undecidable {
-                table: "orders".to_owned(),
-                detail: "the caller's policy cannot be evaluated".to_owned(),
-            });
+            return Err(crate::auth_retry::PolicyRefusal);
         }
         self.roster
             .may_see(row, watchers, verdicts)
@@ -543,7 +553,7 @@ async fn a_permanent_policy_refusal_releases_the_next_resume_wave() {
         let arrived = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let auth = PermanentRefusal {
-            roster: RosterAuth::granting("refused").and("healthy"),
+            roster: RosterAuth::granting("refused", crate::served_tables(PG_DDL)).and("healthy"),
             arrived: Arc::clone(&arrived),
             release: Arc::clone(&release),
         };
@@ -578,7 +588,7 @@ async fn shared_wave_auth_outage_pauses_every_match_then_replays_in_order() {
         let fixture = Fixture::acquire().await;
         let state = Arc::new(Mutex::new(AuthState::default()));
         let auth = OutageAuth {
-            roster: RosterAuth::granting("leader")
+            roster: RosterAuth::granting("leader", crate::served_tables(PG_DDL))
                 .and("first")
                 .and("second")
                 .and("unmatched"),
@@ -780,7 +790,9 @@ async fn truncated_wave_leader_resnapshots_before_an_unrelated_lookup_recovers()
     let fixture = acquire_fixture().await;
     let state = Arc::new(Mutex::new(AuthState::default()));
     let auth = SelectiveOutage {
-        roster: RosterAuth::granting("leader").and("affected").and("gone"),
+        roster: RosterAuth::granting("leader", crate::served_tables(PG_DDL))
+            .and("affected")
+            .and("gone"),
         state: Arc::clone(&state),
     };
     let ddl = format!("{PG_DDL} {}", PG_DDL.replace("orders", "archived_orders"));
@@ -882,7 +894,7 @@ async fn canceled_record_recipient_does_not_hold_the_shared_walker() {
     let fixture = acquire_fixture().await;
     let state = Arc::new(Mutex::new(AuthState::default()));
     let auth = SelectiveOutage {
-        roster: RosterAuth::granting("leader")
+        roster: RosterAuth::granting("leader", crate::served_tables(PG_DDL))
             .and("healthy")
             .and("gone")
             .and("fresh"),
@@ -964,7 +976,9 @@ async fn canceled_record_recipient_does_not_hold_the_shared_walker() {
 async fn shared_record_cancellation(fixture: &Fixture, gone_first: bool) {
     let state = Arc::new(Mutex::new(AuthState::default()));
     let auth = SelectiveOutage {
-        roster: RosterAuth::granting("leader").and("healthy").and("gone"),
+        roster: RosterAuth::granting("leader", crate::served_tables(PG_DDL))
+            .and("healthy")
+            .and("gone"),
         state: Arc::clone(&state),
     };
     let (manager, script, events, _source) =

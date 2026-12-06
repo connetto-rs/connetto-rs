@@ -295,10 +295,11 @@ async fn use_live_renders_and_follows_cdc() {
         .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
         .expect("build write target");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         EmptySnapshot,
-        RosterAuth::granting("dioxus-test").withholding(WITHHELD_ID),
+        RosterAuth::granting("dioxus-test", tables).withholding(WITHHELD_ID),
         test_verifier(),
         connector,
         target,

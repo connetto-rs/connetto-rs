@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::audit::{AuthOp, ConnettoAuditSchema, MintedKey, pg_audit_hook, record_awaited};
+use crate::auth::{Authorization, WatcherContext};
 use crate::authn::schema::{ConnettoStoreSchema, Desc};
 use crate::ban::ConnettoBanSchema;
 use crate::bots::{ConnettoBotSchema, InstalledApp, pg_bot_registry};
@@ -37,13 +38,13 @@ use crate::device_cert::{
 };
 use crate::manager_builder::ManagerBuilder;
 use crate::materializer::Materializer;
-use crate::openfga::{Counted, FactSource, FgaAuth, SetupError, Translated};
 use crate::oplog::{OplogConfig, PgOplog};
 use crate::portability::{
     DataRequestError, DataRequester, DownloadReceipt, PersonEnded, PortabilityError,
     PortabilityList, PortabilityState, ReaderCheckError, ValidatedList, reader_in_recovery,
 };
 use crate::reserve::{ReaderGate, ReaderReserve};
+use crate::rules::{Rules, SetupError};
 use crate::schema::ConnettoSchema;
 use crate::session::{
     ReconnectEvent, ReconnectPolicy, ResumePoint, SessionConfig, SessionError, SessionManager,
@@ -59,9 +60,9 @@ use diesel_async::AsyncConnection as _;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use openfga_client::tonic::transport::{Channel, Endpoint};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Postgres;
+use subql::visibility::PolicyReach as _;
 use subql::{ParserDB, PgStreamingConfig};
 use tokio::io::AsyncWrite;
 
@@ -70,7 +71,7 @@ use crate::{
     BannedSessions, CallerMappings, CommittedNotice, CookieSameSite, DbAuthStore, DefaultAuthHooks,
     EndCause, GenericOidcProvider, IdentityProvider, LivenessError, LoginRequest,
     OidcProviderConfig, PgReadConnector, PgSnapshotSource, PgWriteTarget, ProviderRegistry,
-    RedirectPolicy, RequestGuard, RlsAuth, RuntimeWritableCatalog, SessionDescriber, SessionId,
+    RedirectPolicy, RequestGuard, RuntimeWritableCatalog, SessionDescriber, SessionId,
     SessionRecord, TokenAuthority, VerifiedSession, auth_router, is_loopback_host, pg_ban_store,
     pg_write_target, preflight,
 };
@@ -97,7 +98,7 @@ type RowKey<D> = <<D as ConnettoSchema>::Audit as ConnettoAuditSchema>::RowKey;
 type PgPool = Pool<AsyncPgConnection>;
 
 /// The change-path executor the assembled server serves through.
-type ServerAuth<Id> = FgaAuth<Id, String, Counted<Channel>>;
+type ServerAuth<Id> = Authorization<Id>;
 
 /// The concrete session manager the assembled server runs over the
 /// deployment's schema `D`.
@@ -265,15 +266,59 @@ fn key_value_end(value: &str) -> usize {
 }
 
 async fn build_pool(url: &str, size: u32) -> Result<PgPool, PoolError> {
+    build_pool_with_instrumentation(url, size, false).await
+}
+
+#[derive(Debug)]
+struct AuthorizationInstrumentation;
+
+impl diesel::connection::Instrumentation for AuthorizationInstrumentation {
+    fn on_connection_event(&mut self, event: diesel::connection::InstrumentationEvent<'_>) {
+        if matches!(
+            event,
+            diesel::connection::InstrumentationEvent::BeginTransaction { .. }
+        ) {
+            crate::counters::add(&crate::counters::AUTHORIZATION_CALLS, 1);
+        }
+    }
+}
+
+/// Counts each transaction a pooled connection begins into [`AUTHORIZATION_CALLS`](crate::counters::AUTHORIZATION_CALLS), for the pool the policy judges on.
+#[derive(Debug)]
+pub struct AuthorizationConnections;
+
+impl bb8::CustomizeConnection<AsyncPgConnection, diesel_async::pooled_connection::PoolError>
+    for AuthorizationConnections
+{
+    fn on_acquire<'connection>(
+        &'connection self,
+        connection: &'connection mut AsyncPgConnection,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<(), diesel_async::pooled_connection::PoolError>>
+                + Send
+                + 'connection,
+        >,
+    > {
+        connection.set_instrumentation(AuthorizationInstrumentation);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn build_pool_with_instrumentation(
+    url: &str,
+    size: u32,
+    instrument: bool,
+) -> Result<PgPool, PoolError> {
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url.to_owned());
-    Pool::builder()
-        .max_size(size)
-        .build(manager)
-        .await
-        .map_err(|source| PoolError {
-            url: redact_password(url),
-            source,
-        })
+    let mut builder = Pool::builder().max_size(size);
+    if instrument {
+        builder = builder.connection_customizer(Box::new(AuthorizationConnections));
+    }
+    builder.build(manager).await.map_err(|source| PoolError {
+        url: redact_password(url),
+        source,
+    })
 }
 
 /// The two database roles the server runs over.
@@ -389,15 +434,7 @@ impl ServerSchema {
         crate::schema::engine_ddl::<D>(&self.pg_ddl, self.devices)
     }
 
-    /// The one catalog the engine classifies, the text the authorization
-    /// model is translated from ([`crate::schema::catalog`]). A
-    /// folded read rule reads the policy text the engine must hold. The cap
-    /// is live beside the deployment's own rules, so a table it secures
-    /// refuses a shared fold and answers through the per-viewer reads that
-    /// bind the caller the way a live read does, and a row subscription's read
-    /// rule folds the cap for the bot list its caller's registration states.
-    /// A membership term is planned for the reader role, whose policies the
-    /// engine settles from the roles the catalog creates.
+    /// The catalog shared by the engine and authorization.
     ///
     /// # Errors
     ///
@@ -433,60 +470,6 @@ impl TokenKeys {
             private: private.into(),
             public: public.into(),
         }
-    }
-}
-
-/// The time one call to the authorization service may run before it fails, so
-/// a stalled service cannot hold the change stream or a mutation without
-/// limit.
-pub const DEFAULT_AUTH_CALL_BUDGET: Duration = Duration::from_secs(5);
-
-/// The authorization endpoint and the store its model lands in.
-#[derive(Clone, Debug)]
-pub struct OpenFga {
-    url: String,
-    pub(crate) store: String,
-    call_budget: Duration,
-}
-
-impl OpenFga {
-    /// Name the endpoint and the store the deployment owns, with
-    /// [`DEFAULT_AUTH_CALL_BUDGET`] on every call.
-    #[must_use]
-    pub fn new(url: impl Into<String>, store: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            store: store.into(),
-            call_budget: DEFAULT_AUTH_CALL_BUDGET,
-        }
-    }
-
-    /// Bound every call to the authorization service at `budget`, measured on
-    /// a monotonic clock. A call that runs longer fails, and the change path
-    /// holds the event and asks again, as it does for any unavailable answer.
-    #[must_use]
-    pub const fn with_call_budget(mut self, budget: Duration) -> Self {
-        self.call_budget = budget;
-        self
-    }
-
-    /// The endpoint every authorization call goes through, each call and each
-    /// connection attempt bounded by the call budget.
-    pub(crate) fn endpoint(&self) -> Result<Endpoint, SetupError> {
-        Ok(Channel::from_shared(self.url.clone())
-            .map_err(|err| SetupError::Endpoint(format!("parsing the endpoint: {err}")))?
-            .timeout(self.call_budget)
-            .connect_timeout(self.call_budget))
-    }
-
-    /// A connection to the authorization service.
-    pub(crate) async fn connect(&self) -> Result<Channel, SetupError> {
-        self.endpoint()?.connect().await.map_err(|err| {
-            SetupError::Endpoint(format!(
-                "connecting to the authorization service at {}: {err}",
-                self.url
-            ))
-        })
     }
 }
 
@@ -528,9 +511,8 @@ pub enum BuildError {
     /// A deployment artifact the server needs is absent.
     #[error(transparent)]
     Preflight(#[from] crate::preflight::PreflightError),
-    /// The authorization model's catalog and the server's numbered one table
-    /// differently, so a changed row could not be named for the model.
-    #[error("the authorization model and the server number the table {table} differently")]
+    /// The policy and engine catalogs disagree on a table id.
+    #[error("the policy and engine catalogs number the table {table} differently")]
     CatalogMismatch {
         /// The table the two catalogs disagree on.
         table: String,
@@ -582,12 +564,9 @@ pub enum BuildError {
         /// The reader pool the reserve is expressed against.
         total: u32,
     },
-    /// The authorization store refused the model or the facts behind it.
+    /// The authorization rules could not be built.
     #[error(transparent)]
     Authorization(#[from] SetupError),
-    /// The connection to the authorization endpoint failed.
-    #[error("connecting to the authorization endpoint: {0}")]
-    AuthorizationEndpoint(String),
     /// The snapshot source failed to build.
     #[error(transparent)]
     Snapshot(#[from] crate::snapshot::SnapshotError),
@@ -618,9 +597,6 @@ pub enum BuildError {
     /// The reader's recovery state could not be read.
     #[error("the reader's recovery state could not be read")]
     ReaderRecovery(#[source] ReaderCheckError),
-    /// The reader role's second opinion failed to build.
-    #[error("building the reader second opinion: {0}")]
-    SecondOpinion(String),
     /// The database's cluster and the slot could not be settled before
     /// serving.
     #[error(transparent)]
@@ -1381,7 +1357,6 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     database: Database,
     schema: ServerSchema,
     keys: TokenKeys,
-    openfga: OpenFga,
     slot: String,
     publication: String,
     oplog_table: String,
@@ -1404,7 +1379,6 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     session_config: SessionConfig,
     reconnect_policy: ReconnectPolicy,
     writable: RuntimeWritableCatalog,
-    second_opinion: bool,
     content: Option<ContentSettings>,
     device_identity: Option<DeviceCertConfig>,
     portability: Option<PortabilityList>,
@@ -1538,21 +1512,13 @@ struct SignInWiring<D: ConnettoSchema> {
 }
 
 impl ServerBuilder {
-    /// Name the required collaborators, the two database roles, the schema
-    /// documents, the persisted JWT keypair, and the authorization endpoint
-    /// and store.
+    /// Name the database roles, schema documents and persisted JWT keypair.
     #[must_use]
-    pub fn new(
-        database: Database,
-        schema: ServerSchema,
-        keys: TokenKeys,
-        openfga: OpenFga,
-    ) -> Self {
+    pub fn new(database: Database, schema: ServerSchema, keys: TokenKeys) -> Self {
         Self {
             database,
             schema,
             keys,
-            openfga,
             slot: "connetto_slot".to_owned(),
             publication: "connetto_pub".to_owned(),
             oplog_table: "connetto_oplog".to_owned(),
@@ -1575,7 +1541,6 @@ impl ServerBuilder {
             session_config: SessionConfig::new(),
             reconnect_policy: ReconnectPolicy::default(),
             writable: RuntimeWritableCatalog::default(),
-            second_opinion: false,
             content: None,
             device_identity: None,
             portability: None,
@@ -1602,7 +1567,6 @@ where
             database,
             schema,
             keys,
-            openfga,
             slot,
             publication,
             oplog_table,
@@ -1625,7 +1589,6 @@ where
             session_config,
             reconnect_policy,
             writable,
-            second_opinion,
             content,
             device_identity,
             portability,
@@ -1637,7 +1600,6 @@ where
             database,
             schema,
             keys,
-            openfga,
             slot,
             publication,
             oplog_table,
@@ -1660,7 +1622,6 @@ where
             session_config,
             reconnect_policy,
             writable,
-            second_opinion,
             content,
             device_identity,
             portability,
@@ -1863,14 +1824,6 @@ where
         self
     }
 
-    /// Ask the reader role about every current row alongside the delivery,
-    /// costing one Postgres round trip per watcher per changed row.
-    #[must_use]
-    pub fn second_opinion(mut self, install: bool) -> Self {
-        self.second_opinion = install;
-        self
-    }
-
     /// The file settings, `None` for the no-files deployment.
     #[must_use]
     pub fn content(mut self, settings: Option<ContentSettings>) -> Self {
@@ -1938,7 +1891,6 @@ where
             database,
             schema,
             keys,
-            openfga,
             slot,
             publication,
             oplog_table,
@@ -1961,7 +1913,6 @@ where
             session_config,
             reconnect_policy,
             writable,
-            second_opinion,
             content,
             device_identity,
             portability,
@@ -2059,7 +2010,8 @@ where
         .await?;
         completion.lag_watch = lag_watch.as_ref().map(BackgroundTask::completion);
         let reader_pool_size = reader_reserve.total();
-        let reader_pool = build_pool(&database.reader_url, reader_pool_size).await?;
+        let reader_pool =
+            build_pool_with_instrumentation(&database.reader_url, reader_pool_size, true).await?;
         require_reader_role(
             &reader_pool,
             &schema.reader_role,
@@ -2134,8 +2086,6 @@ where
                 .map(Arc::new)
             })
             .transpose()?;
-        // The write side is the first to write the authorization service, so
-        // every check that can refuse the deployment runs before it.
         preflight::require(&pool, &[Artifact::Table(crate::epoch::EPOCH_TABLE)]).await?;
         let feed = Feed {
             database_url: database.owner_url,
@@ -2149,7 +2099,7 @@ where
         // Scoped, so the write side's storage ends here rather than staying in
         // the future across the wiring below.
         let (manager, boot_rules) = {
-            // Boxed, since it carries every translation across the store writes.
+            // Box the assembly future to keep the serving future small.
             let write_side = Box::pin(build_write_side::<D>(
                 Pools {
                     owner: pool.clone(),
@@ -2157,8 +2107,6 @@ where
                 },
                 &schema,
                 &feed,
-                &openfga,
-                second_opinion,
                 writable,
                 engine_connector,
             ))
@@ -2181,16 +2129,12 @@ where
                     .with_courier(courier)
                     .with_push(push),
             )
-            .with_upkeep(write_side.upkeep)
+            .with_watchers(write_side.watchers)
             .with_rules(write_side.rules)
             .with_signer(reader.signer)
             .with_withdrawal_source(write_side.withdrawals)
             .with_bot_registry(pg_bot_registry::<D>(pool.clone()))
-            .with_push_store(crate::push::pg_push_store::<D>(pool.clone()));
-            let manager = match write_side.second {
-                Some(second) => manager.with_second_opinion(Arc::new(second)),
-                None => manager,
-            }
+            .with_push_store(crate::push::pg_push_store::<D>(pool.clone()))
             .build();
             (manager, write_side.boot_rules)
         };
@@ -2637,12 +2581,7 @@ fn is_loopback_origin(origin: &str) -> bool {
     url::Url::parse(origin).is_ok_and(|parsed| is_loopback_host(&parsed))
 }
 
-/// Refuse startup when the authorization model numbers any table differently
-/// from the catalog every other server part reads.
-///
-/// A catalog numbers its tables by position. The model names a changed row
-/// through the table id the change stream assigned it, so one table with two
-/// ids leaves that row unnamed, and the change path refuses it forever.
+/// Refuse catalogs that number a table differently.
 fn require_one_numbering(model: &ParserDB, engine_ddl: &str) -> Result<(), BuildError> {
     let engine = ParserDB::parse::<PostgreSqlDialect>(engine_ddl)
         .map_err(|err| SetupError::Catalog(format!("{err:?}")))?;
@@ -2656,21 +2595,31 @@ fn require_one_numbering(model: &ParserDB, engine_ddl: &str) -> Result<(), Build
     Ok(())
 }
 
-/// The deployment's policies translated, and every table they and the synced
-/// tables read checked on the owner pool, with nothing written yet.
-async fn translate_authorization<D: ConnettoSchema>(
+/// Require publication coverage for every table a policy reads.
+async fn require_policy_tables<D: ConnettoSchema>(
     owner_pool: &PgPool,
-    schema: &ServerSchema,
     publication: &str,
-) -> Result<Translated, BuildError> {
-    let translated = Translated::of::<String, D>(schema.documents(), schema.devices)?;
-    let engine_ddl = schema.engine_ddl::<D>();
-    require_one_numbering(translated.shapes_arc().catalog(), &engine_ddl)?;
-    // A policy reading a table the change stream does not carry never hears
-    // of a grant given or taken, so the store goes stale and then answers
-    // confidently and wrongly, and this set difference names the table.
-    let mut required: Vec<Artifact<'_>> = translated
-        .policy_tables()
+    authorization: &Authorization<D::Id>,
+    catalog: &ParserDB,
+    engine_ddl: &str,
+) -> Result<(), BuildError> {
+    let tables = connetto_translate::schema_tables(engine_ddl)?;
+    let mut policy_tables = Vec::new();
+    for table in &tables {
+        let Some(table_id) = subql::catalog_helpers::table_id::<Postgres, _>(catalog, table) else {
+            return Err(BuildError::CatalogMismatch {
+                table: table.clone(),
+            });
+        };
+        for read in authorization.read_by(table_id).iter().copied() {
+            let name = subql::catalog_helpers::table_name::<Postgres, _>(catalog, read)
+                .ok_or_else(|| SetupError::Catalog(format!("unknown policy table {read}")))?;
+            policy_tables.push(name);
+        }
+    }
+    policy_tables.sort_unstable();
+    policy_tables.dedup();
+    let mut required: Vec<_> = policy_tables
         .iter()
         .map(|table| Artifact::PublishedTable { publication, table })
         .collect();
@@ -2683,50 +2632,45 @@ async fn translate_authorization<D: ConnettoSchema>(
         publication,
         table: crate::epoch::POLICY_CHANGES_TABLE,
     });
-    // The owner pool reads the facts off the tables the policies read, and
-    // the withdrawals and the bot registry off the synced tables, each for
-    // every caller at once, so row-level security must filter none of them.
-    let mut read_in_full = connetto_translate::schema_tables(&engine_ddl)?;
-    read_in_full.extend(translated.policy_tables().iter().cloned());
-    read_in_full.sort_unstable();
-    read_in_full.dedup();
-    required.extend(read_in_full.iter().map(|table| Artifact::ReadInFull(table)));
+    required.extend(tables.iter().map(|table| Artifact::ReadInFull(table)));
     preflight::require(owner_pool, &required).await?;
-    Ok(translated)
+    Ok(())
 }
 
-/// The manager's write side, the live rules' authorization model installed,
-/// the materializer, the second opinion when asked, the upkeep and the write
-/// target.
-///
-/// Everything that can refuse the deployment is built before the
-/// authorization service is written, so a refused deployment leaves its
-/// store as it found it.
+/// Assemble the manager's policy, materializer and write target.
 async fn build_write_side<D: ConnettoSchema>(
     pools: Pools,
     schema: &ServerSchema,
     feed: &Feed,
-    openfga: &OpenFga,
-    second_opinion: bool,
     writable: RuntimeWritableCatalog,
     engine_connector: PgReadConnector,
 ) -> Result<WriteSide<D>, BuildError> {
-    let documents = translate_authorization::<D>(&pools.owner, schema, &feed.publication).await?;
-    // The server runs the live rules, and the documents refuse an
-    // untranslatable start (decision 18).
+    let documents = Rules::of::<String, D>(schema.documents(), schema.devices)?;
+    require_one_numbering(&documents.catalog_arc(), &feed.pg_ddl)?;
     let read =
         crate::drift::read_rules(&feed.pg_ddl, &feed.database_url, &feed.publication).await?;
-    let (translated, boot_rules) =
-        crate::rules::BootRules::read(documents, Arc::clone(read.database()))
-            .map_err(BuildError::Authorization)?;
+    let (rules, boot_rules) =
+        crate::rules::BootRules::read(documents, Arc::clone(read.database()))?;
+    let auth = Authorization::<D::Id>::new(&rules, pools.reader.clone())?;
+    require_policy_tables::<D>(
+        &pools.owner,
+        &feed.publication,
+        &auth,
+        &rules.catalog_arc(),
+        &feed.pg_ddl,
+    )
+    .await?;
     let catalog = schema.catalog::<D>()?;
-    // The engine and the upkeep each classify membership against the deployment's policies, so each takes a translator.
+    let watchers = WatcherContext::new(
+        &*rules.catalog_arc(),
+        schema.kind_roles.clone(),
+        schema.unset,
+    );
     let materializer = Materializer::builder(&catalog)
         .with_audit_schema::<D::Audit>()
         .with_write_catalog(writable)
-        .with_translator(translated.translator().clone())
-        .with_policy_reads(translated.policy_reads())
-        .with_bot_list_parameter(translated.naming().bot_list_parameter())
+        .with_deployment(rules.deployment().clone())
+        .with_policy_reach(Arc::new(auth.clone()))
         .with_caller(CallerMappings::of::<String>(
             &schema.reader_role,
             &schema.kind_roles,
@@ -2734,52 +2678,28 @@ async fn build_write_side<D: ConnettoSchema>(
         )?)
         .with_read_connector(engine_connector)
         .build()?;
-    // The second opinion reads as the caller's kind role, so it takes its pool before the write target consumes it.
-    let second = if second_opinion {
-        Some(
-            RlsAuth::<D::Id, String>::from_ddl(pools.reader.clone(), &schema.engine_ddl::<D>())
-                .map_err(|err| BuildError::SecondOpinion(err.to_string()))?
-                .with_unset_settings(schema.unset)
-                .with_kind_roles(schema.kind_roles.clone()),
-        )
-    } else {
-        None
-    };
-    let write = pg_write_target::<D>(pools.reader, &schema.engine_ddl::<D>())?
+    let write = pg_write_target::<D>(pools.reader.clone(), &schema.engine_ddl::<D>())?
         .with_unset_settings(schema.unset)
         .with_kind_roles(schema.kind_roles.clone());
-    // Move-out withdrawals read on the owner pool, where the membership that ended no longer hides the rows (R27 decision 6).
-    let withdrawals = PgSnapshotSource::from_ddl(pools.owner.clone(), &schema.engine_ddl::<D>())?
+    let withdrawals = PgSnapshotSource::from_ddl(pools.owner, &schema.engine_ddl::<D>())?
         .with_unset_settings(schema.unset);
-    // A changed policy makes an existing replica stale, so a client holding one is told through the advertised version.
     let connetto_translate::TranslationReport { bundle, warnings } =
         connetto_translate::translate_with_report::<String, <D::Bots as ConnettoBotSchema>::IdSql>(
             schema.documents(),
         )?;
-    // The client build printed these, and the boot shows the operator the same.
     for warning in warnings {
         tracing::warn!(%warning, "the replica translation raised a warning");
     }
-    let facts = FactSource::owner(pools.owner);
-    let (auth, upkeep) =
-        crate::rules::install_authorization::<D::Id>(&translated, &facts, openfga, &mut None)
-            .await
-            .map_err(|error| match error {
-                SetupError::Endpoint(why) => BuildError::AuthorizationEndpoint(why),
-                other => BuildError::Authorization(other),
-            })?;
     let rules = Arc::new(crate::rules::Coordinator::new(
         auth.clone(),
-        translated,
+        rules,
         boot_rules.database(),
-        openfga.clone(),
-        facts,
+        pools.reader,
     ));
     Ok(WriteSide {
         auth,
         materializer,
-        second,
-        upkeep,
+        watchers,
         rules,
         write,
         withdrawals,
@@ -2931,14 +2851,11 @@ struct Routes {
     cors_origins: Vec<String>,
 }
 
-/// The manager's write side, the change-path executor, the materializer, the
-/// second opinion when asked, the upkeep, the write target, the withdrawal
-/// source and the schema version the sessions advertise.
+/// The manager's policy, readers, writer and advertised schema.
 struct WriteSide<D: ConnettoSchema> {
     auth: ServerAuth<D::Id>,
     materializer: Materializer<ParserDB, RuntimeWritableCatalog, PgReadConnector>,
-    second: Option<RlsAuth<D::Id, String>>,
-    upkeep: Arc<dyn crate::openfga::StoreUpkeep>,
+    watchers: WatcherContext,
     rules: Arc<dyn crate::rules::RulesFollower>,
     write: PgWriteTarget<D>,
     withdrawals: PgSnapshotSource,
@@ -3080,11 +2997,8 @@ fn assemble_parts<D: ConnettoSchema>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openfga::ModelSubject;
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
-    use openfga_client::client::OpenFgaServiceClient;
-    use subql::visibility::openfga::OpenFgaPolicy;
     use tower::{Layer, ServiceExt};
 
     #[tokio::test]
@@ -3147,78 +3061,6 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_secs(59),
             "the next pass must be a full cadence away, not a catch-up burst"
-        );
-    }
-
-    /// A service that accepts the connection and never answers fails the call
-    /// at its budget, so the change path holds the event and asks again rather
-    /// than waiting without end.
-    #[tokio::test]
-    async fn a_stalled_authorization_service_fails_the_call_at_its_budget() {
-        use crate::session::FailedAuthorization as _;
-        use rls2fga::types::{Record, RelationName};
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind a local port");
-        let address = listener.local_addr().expect("the bound address");
-        let held = tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                open.push(socket);
-            }
-        });
-        let budget = Duration::from_millis(200);
-        let openfga = OpenFga::new(format!("http://{address}"), "store").with_call_budget(budget);
-        let translated = Translated::of::<String, crate::defaults::ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                "CREATE TABLE papers (id INTEGER PRIMARY KEY, owner TEXT); \
-                 ALTER TABLE papers ENABLE ROW LEVEL SECURITY;",
-                "CREATE POLICY papers_p ON papers FOR SELECT USING \
-                 (owner = current_setting('app.user_id', true))",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            true,
-        )
-        .expect("the policy translates");
-        // A write states the installed ID and nothing else of the model.
-        let installed = openfga_client::client::AuthorizationModel {
-            id: "model".to_owned(),
-            ..Default::default()
-        };
-        let policy = OpenFgaPolicy::<ParserDB, _, ModelSubject<String, String>, Postgres>::new(
-            translated.shapes_arc(),
-            OpenFgaServiceClient::new(
-                openfga
-                    .endpoint()
-                    .expect("the endpoint parses")
-                    .connect_lazy(),
-            ),
-            "store",
-            &installed,
-        )
-        .expect("the index is usable")
-        .connect_retries(1);
-        let started = tokio::time::Instant::now();
-        let answer = policy
-            .write_records(&[Record {
-                object: "papers:1".to_owned(),
-                relation: RelationName::canonicalized("owner"),
-                subject: "user:alice".to_owned(),
-                context: None,
-            }])
-            .await;
-        let waited = started.elapsed();
-        held.abort();
-        let failure = answer.expect_err("a service that never answers gives no answer");
-        assert!(
-            waited < budget * 10,
-            "each call ends at its budget, it waited {waited:?}"
-        );
-        assert!(
-            failure.clears_by_itself(),
-            "a call that ran out of time is held and asked again, never refused for good: {failure}"
         );
     }
 
@@ -3418,7 +3260,6 @@ mod tests {
                 "app_reader",
             ),
             keys,
-            OpenFga::new("http://127.0.0.1:1", "store"),
         )
         .oidc_providers(vec![provider])
         .identity_provider(Arc::new(built))

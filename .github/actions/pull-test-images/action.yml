@@ -19,7 +19,6 @@ runs:
         for image in \
           postgres:16 \
           postgres:18 \
-          openfga/openfga:v1.21.0 \
           ghcr.io/navikt/mock-oauth2-server:6.0.2 \
           python:3.12-slim-bookworm; do
           pull "$image" &
