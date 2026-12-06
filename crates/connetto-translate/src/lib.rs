@@ -48,9 +48,11 @@ pub use connetto_core::auth::UnsetSettings;
 pub use connetto_core::bots::{TextIds, UuidIds};
 use connetto_core::sql::quote_ident;
 use connetto_core::{
-    AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR, BOT_LIST_SETTING, BOT_LIST_WILDCARD,
-    CALLER_FUNCTION, DERIVED_WRITE_FUNCTION, HelperFunction, ReplicaCopy, SUBJECTS_FUNCTION,
-    SchemaBundle, SharedLayout, SharedOverlay, UUID_FUNCTION, WRITE_EXEMPTION_FUNCTION,
+    APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
+    BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DERIVED_WRITE_FUNCTION, HelperFunction,
+    INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING, LINK_IDS_SETTING, ReplicaCopy,
+    SUBJECTS_FUNCTION, SchemaBundle, SharedLayout, SharedOverlay, UNBOUND_SETTINGS, UUID_FUNCTION,
+    VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
 };
 /// The caller kinds and the roles they act as, which build scripts pass to
 /// `emit` through [`Documents`], re-exported beside it.
@@ -63,7 +65,7 @@ use pg2sqlite::prelude::{
 };
 use pg2sqlite::script::{FreshFiles, Script};
 use sql_traits::errors::DeploymentError;
-use sql_traits::prelude::{Deployment, SessionSetting, SetPacking, SettingValue};
+use sql_traits::prelude::{Deployment, RowField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, CreateView, DataType,
     ObjectNamePart, Statement, TableConstraint,
@@ -464,17 +466,24 @@ pub fn shared_tables<Id: BotRegistryIdSql>(
 
 /// The deployment description both translators read, built once here: the
 /// reader role the server logs in as, the role each kind of caller acts as,
-/// and the three session settings connetto binds on every request.
+/// the three session settings connetto binds on every request, and the
+/// [`UNBOUND_SETTINGS`] connetto-schema's policies read.
 ///
-/// The server binds every setting on every request. A half the caller does
-/// not hold takes [`connetto_core::auth::absent_marker`], and the setting is
-/// declared always set, unless `unset` declares a request may leave it unset,
-/// when the half binds `''`. Each of the two caller settings declares that
-/// absent value, so a policy raising for a caller holding nothing is refused
-/// when the deployment is built. The bot list is always held. The caller's
-/// identity is declared text, since an anonymous caller of a deployment that
-/// keeps the user setting always bound binds the marker, which no other type
-/// would read, unless `unset` declares it a `uuid` that may be unset.
+/// The server binds every one of the three on every request. A half the
+/// caller does not hold takes [`connetto_core::auth::absent_marker`], and the
+/// setting is declared always set, unless `unset` declares a request may
+/// leave it unset, when the half binds `''`. Each of the two caller settings
+/// declares that absent value, so a policy raising for a caller holding
+/// nothing is refused when the deployment is built. The bot list is always
+/// held. The caller's identity is declared text, since an anonymous caller of
+/// a deployment that keeps the user setting always bound binds the marker,
+/// which no other type would read, unless `unset` declares it a `uuid` that
+/// may be unset.
+///
+/// The unbound settings are declared as connetto-schema declares them, each
+/// one a request may leave unset, the installation pair and the app pair
+/// each set together. No request binds them, so every policy reads them as
+/// unset.
 ///
 /// # Errors
 ///
@@ -496,6 +505,13 @@ pub fn deployment<K: CapabilityKey>(
         } else {
             setting
         }
+    };
+    let unbound = |name: &str, value: SettingValue| {
+        SessionSetting::value(name, value).map(SessionSetting::may_be_unset)
+    };
+    let link_field = |name: &str| RowField {
+        name: name.to_owned(),
+        data_type: DataType::Uuid,
     };
     Ok(Deployment::new(
         reader_role,
@@ -519,8 +535,24 @@ pub fn deployment<K: CapabilityKey>(
                 unset.subjects_may_be_unset(),
             ),
             SessionSetting::value(BOT_LIST_SETTING, set(BOT_LIST_SEPARATOR))?,
+            unbound(
+                INSTALLATION_NAMESPACE_SETTING,
+                SettingValue::Scalar(DataType::Uuid),
+            )?,
+            unbound(INSTALLATION_SETTING, SettingValue::Scalar(DataType::Uuid))?,
+            unbound(APP_NAMESPACE_SETTING, SettingValue::Scalar(DataType::Uuid))?,
+            unbound(APP_SETTING, SettingValue::Scalar(DataType::Uuid))?,
+            unbound(
+                LINK_IDS_SETTING,
+                SettingValue::RowSet {
+                    fields: vec![link_field("namespace_id"), link_field("id")],
+                },
+            )?,
+            unbound(VERIFIED_EMAIL_SETTING, SettingValue::Scalar(DataType::Text))?,
         ],
-    )?)
+    )?
+    .with_settings_set_together([INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING])?
+    .with_settings_set_together([APP_NAMESPACE_SETTING, APP_SETTING])?)
 }
 
 /// A deployment's three Postgres source documents, the role connetto logs in
@@ -1274,7 +1306,7 @@ pub fn query_options<K: CapabilityKey>(
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
 ) -> Result<Pg2SqliteOptions, SchemaError> {
-    Ok(options()
+    let options = options()
         .with_deployment(deployment::<K>(reader_role, kind_roles, unset_settings)?)
         .with_session_variable(SessionVariableMapping::new(
             connetto_core::auth::DEFAULT_USER_SETTING,
@@ -1284,7 +1316,12 @@ pub fn query_options<K: CapabilityKey>(
         .with_session_variable(SessionVariableMapping::new(
             BOT_LIST_SETTING,
             BOT_LIST_FUNCTION,
-        )))
+        ));
+    Ok(UNBOUND_SETTINGS
+        .into_iter()
+        .fold(options, |options, (setting, function)| {
+            options.with_session_variable(SessionVariableMapping::new(setting, function))
+        }))
 }
 
 /// The [`query_options`] the build translates `kind`'s copy under, acting
@@ -2453,6 +2490,93 @@ mod tests {
         }
     }
 
+    /// A table each of whose rows one of connetto-schema's settings opens,
+    /// beside an owned row and a public one.
+    const SCHEMA_SETTINGS_SCHEMA: &str = "-- connetto:major 1\n\
+         CREATE TABLE opened (id INT PRIMARY KEY, owner UUID, public BOOLEAN NOT NULL, \
+           installation_namespace_id UUID, installation_id UUID, app_namespace_id UUID, \
+           app_id UUID, link_namespace_id UUID, link_id UUID, email TEXT);\n\
+         CREATE FUNCTION acting_installation(OUT namespace_id UUID, OUT id UUID) RETURNS RECORD \
+         LANGUAGE plpgsql STABLE AS $$\n\
+         BEGIN\n\
+           namespace_id := NULLIF(current_setting('app.installation_namespace_id', true), '')::UUID;\n\
+           id := NULLIF(current_setting('app.installation_id', true), '')::UUID;\n\
+           IF (namespace_id IS NULL) <> (id IS NULL) THEN\n\
+             RAISE EXCEPTION 'incomplete installation identity' USING ERRCODE = '22023';\n\
+           END IF;\n\
+         END\n\
+         $$;\n\
+         REVOKE EXECUTE ON FUNCTION acting_installation() FROM PUBLIC;\n\
+         CREATE FUNCTION acting_installation_id() RETURNS UUID \
+         LANGUAGE sql STABLE SECURITY DEFINER AS $$\n\
+           SELECT id FROM acting_installation()\n\
+         $$;\n\
+         CREATE FUNCTION acting_installation_namespace_id() RETURNS UUID \
+         LANGUAGE sql STABLE SECURITY DEFINER AS $$\n\
+           SELECT CASE WHEN id IS NOT NULL THEN namespace_id END FROM acting_installation()\n\
+         $$;\n\
+         ALTER FUNCTION acting_installation() OWNER TO app_reader;\n\
+         ALTER FUNCTION acting_installation_id() OWNER TO app_reader;\n\
+         ALTER FUNCTION acting_installation_namespace_id() OWNER TO app_reader;\n\
+         CREATE FUNCTION link_ids() RETURNS TABLE (namespace_id UUID, id UUID) \
+         LANGUAGE sql STABLE AS $$\n\
+           SELECT link.namespace_id, link.id FROM jsonb_to_recordset(\
+             NULLIF(current_setting('app.link_ids', true), '')::jsonb) AS link (namespace_id uuid, id uuid)\n\
+         $$;";
+
+    /// connetto-schema's reads of each setting it declares beside connetto's
+    /// own, each through `NULLIF`, as its policies read them.
+    const SCHEMA_SETTINGS_POLICIES: &str = "ALTER TABLE opened ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY opened_p ON opened FOR ALL USING (public \
+           OR owner = NULLIF(current_setting('app.user_id', true), '')::uuid \
+           OR (installation_namespace_id = (SELECT acting_installation_namespace_id()) \
+             AND installation_id = (SELECT acting_installation_id())) \
+           OR (app_namespace_id = NULLIF(current_setting('app.app_namespace_id', true), '')::uuid \
+             AND app_id = NULLIF(current_setting('app.app_id', true), '')::uuid) \
+           OR (link_namespace_id, link_id) IN (SELECT * FROM link_ids()) \
+           OR email = NULLIF(current_setting('app.verified_email', true), ''));";
+
+    /// A deployment reading every setting connetto-schema reads translates
+    /// for every kind, and a replica binding none of the settings connetto
+    /// does not bind yet opens only the caller's own row and the public one.
+    #[test]
+    fn connetto_schema_settings_translate_and_read_as_unset_on_the_replica() {
+        let unset = UnsetSettings::ALWAYS_BOUND.with_uuid_user().with_subjects();
+        let bundle = translate::<String, TextIds>(
+            documents(SCHEMA_SETTINGS_SCHEMA, SCHEMA_SETTINGS_POLICIES).with_unset_settings(unset),
+        )
+        .expect("every setting connetto-schema reads is declared");
+        let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
+        let exemption = register_replica_functions(
+            &mut conn,
+            "00000000-0000-0000-0000-000000000001",
+            BOT_LIST_WILDCARD,
+        );
+        conn.batch_execute(bundle.copy(CallerKind::Authenticated).replica_ddl())
+            .expect("the replica DDL applies");
+        conn.batch_execute(
+            "INSERT INTO opened (id, owner, public, installation_namespace_id, installation_id, \
+               app_namespace_id, app_id, link_namespace_id, link_id, email) VALUES \
+             (1, X'00000000000000000000000000000001', 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (2, NULL, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (3, NULL, 0, X'00000000000000000000000000000002', X'00000000000000000000000000000003', \
+               NULL, NULL, NULL, NULL, NULL), \
+             (4, NULL, 0, NULL, NULL, X'00000000000000000000000000000004', \
+               X'00000000000000000000000000000005', NULL, NULL, NULL), \
+             (5, NULL, 0, NULL, NULL, NULL, NULL, X'00000000000000000000000000000006', \
+               X'00000000000000000000000000000007', NULL), \
+             (6, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, '')",
+        )
+        .expect("the exempt writes land");
+        exemption.store(false, std::sync::atomic::Ordering::Relaxed);
+        let visible = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+            "(SELECT group_concat(id) FROM (SELECT id FROM opened ORDER BY id))",
+        ))
+        .get_result::<String>(&mut conn)
+        .expect("the read of the policy view succeeds");
+        assert_eq!(visible, "1,2");
+    }
+
     /// The source documents a build step reads, the schema source declaring
     /// `major`, written under `dir`: the schema, policies and roles documents,
     /// then the tier source. The last result is the DDL the same tier source
@@ -3441,6 +3565,14 @@ mod tests {
             move || bot_list.clone(),
         )
         .expect("register the bot list");
+        for (_, function) in UNBOUND_SETTINGS {
+            conn.register_noarg_sql_function::<
+                diesel::sql_types::Nullable<diesel::sql_types::Text>,
+                _,
+                _,
+            >(function, behavior, || None::<String>)
+            .expect("register an unbound setting");
+        }
         let exemption = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let held = std::sync::Arc::clone(&exemption);
         conn.register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
