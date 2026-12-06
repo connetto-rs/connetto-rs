@@ -177,7 +177,7 @@ pub use builder::{
 };
 pub use cipher::{ReplicaKey, UnlockError};
 pub use drain::DrainTimer;
-pub use dsl::Watchable;
+pub use dsl::{RawSql, Watchable};
 #[cfg(all(feature = "native-auth", target_os = "android"))]
 pub use keyring::KeystorePrompt;
 #[cfg(feature = "native-auth")]

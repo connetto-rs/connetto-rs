@@ -23,7 +23,8 @@ pub trait LiveSpec: serde::Serialize + serde::de::DeserializeOwned + Send + Sync
     /// boundary.
     type Handle: LiveHandle<Snapshot: serde::Serialize + serde::de::DeserializeOwned>;
 
-    /// Build the typed query this descriptor names.
+    /// Build the typed query this descriptor names, or a
+    /// [`RawSql`](crate::RawSql) for a query Diesel's DSL cannot express yet.
     fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<Self, T>
     where
         T: Transport + MaybeSend + 'static,
