@@ -1495,16 +1495,11 @@ struct ResolvedGrants<Id, Key> {
 }
 
 /// Whether a change of the caller's share keys can change what one row
-/// subscription delivers.
-///
-/// `key_tables` is `None` when no authorization store reports which tables
-/// read the keys, and then every subscription is taken as reached.
-fn key_change_reaches(reg: &RowRegistration, key_tables: Option<&[String]>) -> bool {
+/// subscription delivers, given the tables whose policies read the keys.
+fn key_change_reaches(reg: &RowRegistration, key_tables: &[String]) -> bool {
     reg.reads_subjects
-        || key_tables.is_none_or(|tables| {
-            crate::snapshot::table_from_select(&reg.pg_sql)
-                .map_or(true, |table| tables.contains(&table))
-        })
+        || crate::snapshot::table_from_select(&reg.pg_sql)
+            .map_or(true, |table| key_tables.contains(&table))
 }
 
 /// Resolve when the earliest held key dies, and never while none is held.
@@ -7068,7 +7063,7 @@ where
         let rows = state
             .subs
             .iter()
-            .filter(|(_, row)| key_change_reaches(&row.reg, Some(&key_tables)))
+            .filter(|(_, row)| key_change_reaches(&row.reg, &key_tables))
             .map(|(label, _)| label.clone())
             .collect();
         let computed = state
@@ -10695,7 +10690,7 @@ where
             // A catch-up never shows or hides a row that did not change, so keys
             // that changed since the cursor need the whole set again (R95).
             Resume::At(..)
-                if key_change_reaches(&reg, Some(&self.key_tables(&state.principal)))
+                if key_change_reaches(&reg, &self.key_tables(&state.principal))
                     && state.cursor_subjects.as_ref().is_none_or(|subjects| {
                         *subjects != rendered_keys(state.principal.capabilities())
                     }) =>
