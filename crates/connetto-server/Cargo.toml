@@ -16,23 +16,14 @@ workspace = true
 
 [dependencies]
 arc-swap = { workspace = true }
+bb8 = "0.9"
 connetto-core = { workspace = true, features = ["native-transport", "diesel-pg", "device-cert"] }
 # Derives the schema version it presents at handshake, hashing the translated
 # bundle rather than the source documents alone.
 connetto-translate = { workspace = true }
 # Each `postgres-N` compiles one server major's catalog into the drift guard's
 # live reader, which reads with the one matching the server it reaches.
-subql = { workspace = true, features = ["sqlite-cdc", "pg-sqlite-emu", "apply-patchset-sqlite", "pgoutput-emit", "apply-patchset-postgres-async", "executor-diesel-async-postgres", "pg-streaming", "visibility-openfga", "membership-term", "postgres-14", "postgres-15", "postgres-16", "postgres-17", "postgres-18"] }
-# The policy text this server is given is translated here, and the model it
-# produces is written to the authorization server here. subql takes the same
-# crate with default features off and re-exports none of it, so the types
-# `Shapes::new` needs have to come from a direct dependency.
-rls2fga = { workspace = true }
-# The gRPC client the change-path executor asks, and the store and model calls
-# the startup path makes. Neither subql nor rls2fga re-exports it, and both
-# take the same crates.io version, so one node resolves and the protobuf types
-# on either side of the seam cannot come from two versions.
-openfga-client = { version = "0.6.1", default-features = false }
+subql = { workspace = true, features = ["sqlite-cdc", "pg-sqlite-emu", "apply-patchset-sqlite", "pgoutput-emit", "apply-patchset-postgres-async", "executor-diesel-async-postgres", "pg-streaming", "visibility-postgres", "membership-term", "postgres-14", "postgres-15", "postgres-16", "postgres-17", "postgres-18"] }
 # Reverse translation of the client's SQLite-dialect subscription query into the
 # Postgres SQL subql parses, placeholder syntax included (? and ?N become $N).
 # Tracks the branch rather than a revision, matching subql, which takes the
@@ -71,7 +62,7 @@ serde_json = "1"
 # Reading the database's timeline history over a replication connection
 # (`timeline.rs`, R73). Already in the graph through sqlite-diff-rs, at the same
 # version and default features.
-pg_walstream = "0.10"
+pg_walstream = "0.11"
 # The data download (R61) stages its SQLite file in a temp file, packs it into
 # a streamed zip with the person's files chunk by chunk, and names the query
 # list by a blake3 hash.

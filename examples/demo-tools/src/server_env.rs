@@ -65,10 +65,6 @@
 //! - `CONNETTO_USERS`: set to `database` to register each account in the
 //!   demo deployment's `users` table, inside its sign-in's transaction,
 //!   through [`DemoHooks`].
-//! - `CONNETTO_FGA_URL` (default `http://127.0.0.1:8081`): the
-//!   authorization endpoint.
-//! - `CONNETTO_FGA_STORE`: required. The authorization store the deployment
-//!   owns, which connetto fills with the rules it derives from the policies.
 //! - `CONNETTO_AUTH_COOKIE_SAMESITE` (default `strict`, or `none` for a
 //!   cross-origin deployment): the session cookie's same-site policy.
 //! - `CONNETTO_AUTH_REDIRECT_ALLOWLIST`: a comma-separated list of exact
@@ -128,8 +124,7 @@ use connetto_core::device_cert::layout::{ISSUER_CERTIFICATE, ISSUER_KEY};
 use connetto_core::device_cert::{AttestationLevel, DeviceIssuer};
 use connetto_core::messages::SignedList;
 use connetto_server::builder::{
-    ContentSettings, Database, OidcProvider, OpenFga, ServerBuilder, ServerSchema, StoreSpec,
-    TokenKeys,
+    ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec, TokenKeys,
 };
 use connetto_server::device_cert::{AndroidStatus, AppAttestEnvironment, DeviceCertConfig};
 use connetto_server::{
@@ -666,13 +661,7 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
     let device_identity = device_certs()?;
     let sunset = sunset_from_env()?;
     let courier = parse_courier(var_nonempty("CONNETTO_COURIER").as_deref())?;
-    let openfga = OpenFga::new(
-        var_or("CONNETTO_FGA_URL", "http://127.0.0.1:8081"),
-        std::env::var("CONNETTO_FGA_STORE").map_err(|_| {
-            anyhow!("set CONNETTO_FGA_STORE to the authorization store this deployment owns")
-        })?,
-    );
-    let builder = ServerBuilder::new(database, schema, keys, openfga)
+    let builder = ServerBuilder::new(database, schema, keys)
         .slot(var_or("CONNETTO_SLOT", "connetto_slot"))
         .publication(var_or("CONNETTO_PUBLICATION", "connetto_pub"))
         .oplog_table(var_or("CONNETTO_OPLOG_TABLE", "connetto_oplog"))

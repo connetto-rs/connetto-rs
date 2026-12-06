@@ -30,7 +30,7 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::backend::Postgres;
-use subql::visibility::VisibilityPolicy;
+use subql::visibility::PolicyReach;
 use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -116,8 +116,7 @@ async fn drive_cdc<S, A>(
     sql: &str,
 ) where
     S: SnapshotSource + 'static,
-    A: VisibilityPolicy<Watcher = std::sync::Arc<connetto_core::Principal>, Backend = Postgres>
-        + 'static,
+    A: PolicyReach<Watcher = connetto_server::Watcher<String>, Backend = Postgres> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     source.execute_sql(sql).expect("execute dml");
@@ -142,7 +141,7 @@ async fn loopback_session_full_lifecycle() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -306,7 +305,7 @@ async fn closes_at_send_budget(label: &str, budget: u64) {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("client-a"),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -395,7 +394,7 @@ async fn websocket_session_delivers_snapshot_and_live_patch() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("client-ws").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-ws", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -641,7 +640,7 @@ async fn loopback_session_composite_key_sync() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedReadings,
-        RosterAuth::granting("client-ck"),
+        RosterAuth::granting("client-ck", crate::served_tables(READINGS_PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), READINGS_PG_DDL)
@@ -795,7 +794,7 @@ async fn a_mismatched_protocol_version_is_told_and_ends_the_run() {
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -850,7 +849,7 @@ async fn a_handshake_at_another_major_is_refused_with_both_majors() {
         ManagerBuilder::new(
             materializer,
             SeedSnapshot,
-            RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+            RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
             Arc::new(TestGrantChecker),
             NoConnector,
             pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

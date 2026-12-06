@@ -6,13 +6,7 @@
 //! flowing for everyone else. These tests pin those answers against real
 //! Postgres, including the catchup of an event the replica cannot hold, and
 //! count reconnects so a failure that takes the shared stream down is named.
-//! The no-column flip runs on the shipped authorization path, with the
-//! policy translated to the authorization service, the store the upkeep
-//! brings level before every event, and the membership term whose narrowing
-//! withdraws the rows a moved grant no longer reaches.
-//!
-//! Needs Docker. Every fixture starts its own Postgres and a real pgoutput
-//! slot, and the flip tests start the authorization service beside it.
+//! Membership changes withdraw rows through the shipped policy.
 
 #![expect(
     clippy::too_many_lines,
@@ -24,11 +18,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use connetto_core::Cursor;
-use connetto_core::auth::Principal;
 use connetto_core::messages::{BulkMessage, ControlMessage, SUBSCRIPTION_REFUSED};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::IncomingFrame;
-use connetto_server::openfga::{Counted, FactSource, FgaAuth, ModelSubject, Translated};
 use connetto_server::{
     AbuseConfig, FailedAuthorization, ManagerBuilder, Materializer, Oplog, OplogConfig, PgOplog,
     PgReadConnector, PgSnapshotSource, Position, ReconnectEvent, ReconnectPolicy, RequestGuard,
@@ -47,12 +39,10 @@ use diesel::sqlite::SqliteConnection;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
-use openfga_client::client::OpenFgaServiceClient;
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value as WireValue};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Postgres;
 use subql::visibility::VisibilityPolicy;
-use subql::visibility::openfga::OpenFgaPolicy;
 use subql::{ParserDB, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig, PgXid};
 use tracing::Instrument;
 
@@ -82,7 +72,12 @@ type Manager<A> = SessionManager<PgSnapshotSource, A, ConnettoDefaults, PgReadCo
 
 fn connect_to<A>(manager: &Arc<Manager<A>>) -> Client
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = Postgres> + Send + Sync + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
+        + Sync
+        + 'static,
     <A as VisibilityPolicy>::Error: std::fmt::Display + FailedAuthorization,
 {
     let (server_end, client_end) = loopback();
@@ -115,7 +110,12 @@ fn full_manager<A>(
     oplog: PgOplog,
 ) -> Arc<Manager<A>>
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = Postgres> + Send + Sync + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
+        + Sync
+        + 'static,
     <A as VisibilityPolicy>::Error: std::fmt::Display + FailedAuthorization,
 {
     // The publication carries the registry and the bookkeeping tables, so the
@@ -161,7 +161,12 @@ fn start_ingest<A>(
     in_place: &Arc<AtomicU32>,
 ) -> tokio::task::JoinHandle<()>
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = Postgres> + Send + Sync + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = Postgres,
+        > + Send
+        + Sync
+        + 'static,
     <A as VisibilityPolicy>::Error: std::fmt::Display + FailedAuthorization,
 {
     let session = Arc::clone(manager);
@@ -267,7 +272,12 @@ async fn a_withdrawal_after_a_primary_key_change_uses_the_old_key() {
     let pool = fixture.admin().clone();
     let oplog = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
     oplog.ensure_schema().await.expect("provision the oplog");
-    let manager = full_manager(pool.clone(), PG, OwnerPolicy, oplog);
+    let manager = full_manager(
+        pool.clone(),
+        PG,
+        OwnerPolicy(crate::served_tables(&engine_ddl(PG))),
+        oplog,
+    );
     let mut client = connect_to(&manager);
     client.handshake_with("alice", "user:alice").await;
     client.subscribe("notes", "SELECT * FROM notes").await;
@@ -374,7 +384,12 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
     let pool = fixture.admin().clone();
     let oplog = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
     oplog.ensure_schema().await.expect("provision the oplog");
-    let manager = full_manager(pool.clone(), INSTANTS_PG, OwnerPolicy, oplog);
+    let manager = full_manager(
+        pool.clone(),
+        INSTANTS_PG,
+        OwnerPolicy(crate::served_tables(&engine_ddl(INSTANTS_PG))),
+        oplog,
+    );
     let mut client = connect_to(&manager);
     client.handshake_with("alice", "user:alice").await;
     client.subscribe("instants", "SELECT * FROM instants").await;
@@ -523,7 +538,12 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
     let pool = fixture.admin().clone();
     let oplog = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
     oplog.ensure_schema().await.expect("provision the oplog");
-    let manager = full_manager(pool.clone(), INSTANTS_PG, OwnerPolicy, oplog);
+    let manager = full_manager(
+        pool.clone(),
+        INSTANTS_PG,
+        OwnerPolicy(crate::served_tables(&engine_ddl(INSTANTS_PG))),
+        oplog,
+    );
 
     let mut client = connect_to(&manager);
     client.handshake_with("alice", "user:alice").await;
@@ -741,6 +761,12 @@ async fn flip_stack(fixture: &Fixture) -> Server {
     statements.push(&reader_usage);
     statements.push(&reader_select);
     fixture.setup(&statements).await;
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    fixture
+        .exec(&format!("GRANT anon, authenticated, bot_installation, bot, delegated TO {FLIP_READER} WITH INHERIT FALSE, SET TRUE"))
+        .await;
 
     let reader = pool_for(&with_user(fixture.admin_url(), FLIP_READER, FLIP_READER)).await;
     // The one catalog the server parts read, the way the harness appends it
@@ -748,9 +774,7 @@ async fn flip_stack(fixture: &Fixture) -> Server {
     // materializer's (R77 decision 11).
     let snapshot_ddl = engine_ddl(FLIP_DDL);
 
-    // The composition the shipped binary builds, over one fresh store.
-    let (channel, store) = fixture.fga_store().await;
-    let translated = Translated::of::<String, connetto_server::defaults::ConnettoDefaults>(
+    let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(
         connetto_translate::Documents::new(
             FLIP_DDL,
             &FLIP_POLICY_STATEMENTS.join(";\n"),
@@ -759,50 +783,21 @@ async fn flip_stack(fixture: &Fixture) -> Server {
         ),
         true,
     )
-    .expect("the membership policy translates");
-    let mut setup = OpenFgaServiceClient::new(channel.clone());
-    let model = translated
-        .install_model(&mut setup, &store)
-        .await
-        .expect("the service accepted the rules");
-    let loader = OpenFgaPolicy::<_, _, ModelSubject<String, String>, Postgres>::new(
-        translated.shapes_arc(),
-        setup,
-        store.clone(),
-        model.model(),
-    )
-    .expect("the index carries what the questions need");
-    translated
-        .load_into(&FactSource::owner(fixture.admin().clone()), &loader)
-        .await
-        .expect("the facts load");
-    let naming = translated.naming();
-    let (shapes, translator, reach) = translated.into_parts();
-    let delegate = OpenFgaPolicy::new(
-        Arc::clone(&shapes),
-        OpenFgaServiceClient::new(Counted::new(channel)),
-        store,
-        model.model(),
-    )
-    .expect("the index carries what the questions need");
-    let fga = FgaAuth::new(Arc::clone(&shapes), delegate, naming);
-    let upkeep = fga.upkeep(
-        reach,
-        translator.clone(),
-        FactSource::owner(fixture.admin().clone()),
-    );
+    .expect("membership rules");
+    let authorization =
+        connetto_server::Authorization::new(&rules, reader.clone()).expect("authorization");
 
     let snapshot = PgSnapshotSource::from_ddl(reader.clone(), &snapshot_ddl)
         .expect("snapshot source")
         .with_publication(PUBLICATION);
     let config = ServerConfig::new(FLIP_DDL, fixture.admin_url())
         .with_policies(FLIP_POLICY_STATEMENTS.join(";\n"))
-        .with_translation(translator, Some(caller_mapping()))
+        .with_deployment(rules.deployment().clone(), Some(caller_mapping()))
         .with_replication(["docs", "members"]);
     spawn_server(
         config,
         snapshot,
-        HarnessAuth::fga(fga, upkeep),
+        HarnessAuth::shipped(authorization),
         fixture.admin().clone(),
         fixture.admin().clone(),
     )

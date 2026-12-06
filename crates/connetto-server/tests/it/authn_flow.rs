@@ -125,7 +125,7 @@ fn manager_with(
             .build()
             .expect("build materializer"),
         snapshot,
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         authority,
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

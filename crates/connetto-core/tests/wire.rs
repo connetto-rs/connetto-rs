@@ -374,7 +374,7 @@ fn every_resync_reason() -> Vec<FullResyncReason> {
         // SessionManager::subscribe_row, when the resume cursor has fallen out
         // of the retained window.
         FullResyncReason::CursorOutsideRetention,
-        // SessionManager::keep_store_current, when a grant reaching the
+        // SessionManager::announce_grant_moves, when a grant reaching the
         // subscription's table moved (R7).
         FullResyncReason::AuthorizationChange,
         // SessionManager::fan_out_rows and catch_up_row, when a table the

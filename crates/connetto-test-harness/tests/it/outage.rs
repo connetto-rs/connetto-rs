@@ -1,29 +1,4 @@
-//! R5b's outage behaviour, tested rather than asserted.
-//!
-//! Fail closed is the decision: no patch is delivered and no mutation is
-//! accepted while the answer is unknown, because a patch sent to a caller who
-//! may not be allowed to see it cannot be recalled, whereas a stall can. That
-//! is a claim about what a client observes, so it is driven end to end through
-//! a real change stream rather than checked at a function boundary.
-//!
-//! Five things, in one run because they are one outage:
-//!
-//! 1. No patch is delivered while the service is unreachable.
-//! 2. The client is told delivery is paused, rather than left in silence.
-//! 3. A fresh connection can still take a snapshot, which is the documented
-//!    asymmetry: snapshots run on Postgres row-level security permanently.
-//! 4. Bringing the service back delivers the withheld row on the connection
-//!    that was already open, with no reconnect.
-//! 5. A mutation is rejected as cannot-determine and **not** as unauthorized,
-//!    which is the second test here because the four above are one run and this
-//!    one needs no live patch at all.
-//!
-//! The service is taken away with a flag rather than by stopping a container,
-//! and the flag makes every question fail exactly as an unreachable server
-//! makes it fail. What that proves is connetto's response, which is the part
-//! this phase owns.
-//!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! Authorization failure pauses delivery while the independent snapshot pool remains available.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -76,7 +51,7 @@ async fn an_outage_stalls_delivery_loudly_and_recovers_without_a_reconnect() {
             Some(IncomingFrame::Control(ControlMessage::DeliveryPaused { cause })) => {
                 assert_eq!(
                     cause,
-                    PauseCause::AuthServiceUnreachable,
+                    PauseCause::DatabaseUnreachable,
                     "the pause has to name why, or an operator cannot tell an \
                      authorization outage from a stalled change stream"
                 );
@@ -90,8 +65,7 @@ async fn an_outage_stalls_delivery_loudly_and_recovers_without_a_reconnect() {
         }
     }
 
-    // A fresh connection during the same outage: a fresh connection still reads, because
-    // the snapshot runs on Postgres row-level security and not on the service.
+    // The injected failure leaves the independent snapshot pool available.
     let mut fresh = server.connect();
     fresh
         .handshake_with("outage-fresh", "user:fanout-owner#fresh")
@@ -102,8 +76,7 @@ async fn an_outage_stalls_delivery_loudly_and_recovers_without_a_reconnect() {
     let snapshot = fresh.expect_snapshot("items").await;
     assert!(
         !snapshot.is_empty(),
-        "an outage stops live delivery and writes, and a fresh connection must \
-         still be able to read, which is the asymmetry this phase documents"
+        "the independent snapshot pool remains available"
     );
 
     // The service comes back and the row the outage withheld arrives on

@@ -1,23 +1,26 @@
-//! The suite's stand-in for a real authorization policy (R9).
-//!
-//! Every integration test needs something behind
-//! [`VisibilityPolicy`], and until R9 that
-//! something wrote `Allow` into every answer slot, so a test installing it
-//! passed whether or not connetto asked the question at all. [`RosterAuth`] is
-//! told who its fixture's caller is and refuses anybody else, and it is told
-//! one primary key to refuse to everybody, so a delivery path that stopped
-//! consulting the policy delivers a row the test asserts never arrives.
-//!
-//! It is not a policy a deployment could use. The shipped answer comes from
-//! `FgaAuth`, and `RlsAuth` is the row-level-security one.
+//! Explicit caller and row grants for integration fixtures.
 
 use core::convert::Infallible;
 use core::future::ready;
 use std::sync::Arc;
 
-use connetto_core::auth::Principal;
+use connetto_core::auth::{DEFAULT_SUBJECTS_SETTING, DEFAULT_USER_SETTING, Principal};
+use connetto_server::Watcher;
+use sql_traits::prelude::DatabaseLike;
 use subql::backend::{Postgres, Value};
-use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
+use subql::rlsish::Request;
+use subql::visibility::{PolicyReach, RowView, RowWrite, Verdict, VisibilityPolicy};
+use subql::{ColumnId, TableId};
+
+/// Every table identity in the served catalog.
+#[must_use]
+pub fn served_tables(catalog: &impl DatabaseLike) -> Arc<[TableId]> {
+    catalog
+        .tables()
+        .zip(0..)
+        .map(|(_, identity)| identity)
+        .collect()
+}
 
 /// The primary key every fixture withholds from its own caller.
 ///
@@ -53,32 +56,30 @@ pub struct RosterAuth {
     withheld: Vec<i64>,
     /// A value at `column` at or above `threshold` is refused to everybody.
     ceiling: Option<(u16, i64)>,
+    tables: Arc<[TableId]>,
 }
 
 impl RosterAuth {
-    /// Grant one caller, by the name its grant resolves to.
-    pub fn granting(name: impl Into<String>) -> Self {
+    /// Grant one caller on the served tables.
+    pub fn granting(name: impl Into<String>, tables: impl Into<Arc<[TableId]>>) -> Self {
         Self {
             names: vec![name.into()],
             unnamed: false,
             withheld: Vec::new(),
             ceiling: None,
+            tables: tables.into(),
         }
     }
 
-    /// Grant nobody at all.
-    ///
-    /// For a fixture that puts no question to the policy, which is the honest
-    /// configuration rather than a lazy one: nine of the suite's fixtures serve
-    /// their rows from a snapshot stub and send no mutation, and connetto routes
-    /// neither a snapshot nor an aggregate through the policy.
+    /// Grant nobody on the served tables.
     #[must_use]
-    pub const fn granting_nobody() -> Self {
+    pub fn granting_nobody(tables: impl Into<Arc<[TableId]>>) -> Self {
         Self {
             names: Vec::new(),
             unnamed: false,
             withheld: Vec::new(),
             ceiling: None,
+            tables: tables.into(),
         }
     }
 
@@ -155,7 +156,7 @@ impl RosterAuth {
 }
 
 impl VisibilityPolicy for RosterAuth {
-    type Watcher = Arc<Principal>;
+    type Watcher = Watcher<String>;
     type Error = Infallible;
     type Backend = Postgres;
 
@@ -170,7 +171,7 @@ impl VisibilityPolicy for RosterAuth {
     {
         if !self.withholds(row) {
             for (watcher, verdict) in watchers.iter().zip(verdicts.iter_mut()) {
-                if self.grants(watcher) {
+                if self.grants(&watcher.principal) {
                     *verdict = Verdict::Allow;
                 }
             }
@@ -198,11 +199,59 @@ impl VisibilityPolicy for RosterAuth {
             // rather than guessing which version it should have looked at.
             _ => true,
         };
-        Ok(if touches_withheld || !self.grants(watcher) {
+        Ok(if touches_withheld || !self.grants(&watcher.principal) {
             Verdict::Deny
         } else {
             Verdict::Allow
         })
+    }
+}
+
+impl PolicyReach for RosterAuth {
+    fn reaching(&self, _table: TableId) -> Arc<[TableId]> {
+        Arc::from([])
+    }
+
+    fn read_by(&self, _table: TableId) -> Arc<[TableId]> {
+        Arc::from([])
+    }
+
+    fn concerned<R>(
+        &self,
+        _previous: Option<&R>,
+        _resulting: Option<&R>,
+        _reached: TableId,
+        _watchers: &[Self::Watcher],
+        _concerned: &mut [bool],
+    ) -> Result<(), Infallible>
+    where
+        R: RowView<Backend = Postgres> + ?Sized,
+    {
+        Ok(())
+    }
+
+    fn policy_columns(&self, table: TableId, _request: &Request) -> Option<Arc<[ColumnId]>> {
+        Some(if self.tables.contains(&table) {
+            match self.ceiling {
+                Some((column, _)) if column != 0 => Arc::from([0, column]),
+                _ => Arc::from([0]),
+            }
+        } else {
+            Arc::from([])
+        })
+    }
+
+    fn depending(&self, setting: &str, watcher: &Self::Watcher) -> Arc<[TableId]> {
+        let subjects_reach = setting.eq_ignore_ascii_case(DEFAULT_SUBJECTS_SETTING)
+            && !watcher
+                .principal
+                .identity()
+                .is_some_and(|identity| self.names.contains(&identity.user_id));
+        if setting.eq_ignore_ascii_case(DEFAULT_USER_SETTING) || subjects_reach {
+            Arc::clone(&self.tables)
+        } else {
+            Arc::from([])
+        }
     }
 }
 
@@ -213,6 +262,7 @@ mod tests {
     use connetto_core::auth::{
         AuthContext, CapabilitySubject, Principal, Subject, VerifiedSession,
     };
+    use connetto_server::{Watcher, WatcherContext};
     use std::sync::Arc;
     use subql::backend::{Postgres, Value};
     use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
@@ -244,7 +294,7 @@ mod tests {
         }
     }
 
-    fn signed_in(user: &str) -> Arc<Principal> {
+    fn signed_in(user: &str) -> Watcher<String> {
         let mut principal = Principal::unidentified(SessionId::from_token_hash(user));
         principal
             .accept(Subject::Identity(VerifiedSession {
@@ -253,24 +303,24 @@ mod tests {
                 bot_list: None,
             }))
             .expect("one identity");
-        Arc::new(principal)
+        WatcherContext::default().watcher(Arc::new(principal))
     }
 
-    fn holding_a_key(key: &str) -> Arc<Principal> {
+    fn holding_a_key(key: &str) -> Watcher<String> {
         let mut principal = Principal::unidentified(SessionId::from_token_hash(key));
         principal
             .accept(Subject::Capability(CapabilitySubject::new(key)))
             .expect("a capability");
-        Arc::new(principal)
+        WatcherContext::default().watcher(Arc::new(principal))
     }
 
-    fn nobody() -> Arc<Principal> {
-        Arc::new(Principal::unidentified(SessionId::from_token_hash(
-            "nobody",
+    fn nobody() -> Watcher<String> {
+        WatcherContext::default().watcher(Arc::new(Principal::unidentified(
+            SessionId::from_token_hash("nobody"),
         )))
     }
 
-    async fn verdicts(auth: &RosterAuth, key: i64, watchers: &[Arc<Principal>]) -> Vec<Verdict> {
+    async fn verdicts(auth: &RosterAuth, key: i64, watchers: &[Watcher<String>]) -> Vec<Verdict> {
         let mut answers = vec![Verdict::Deny; watchers.len()];
         auth.may_see(&Row(key), watchers, &mut answers)
             .await
@@ -280,7 +330,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_caller_the_roster_does_not_name_is_refused() {
-        let auth = RosterAuth::granting("alice");
+        let auth = RosterAuth::granting("alice", [0]);
         let watchers = vec![signed_in("alice"), signed_in("mallory")];
         assert_eq!(
             verdicts(&auth, 1, &watchers).await,
@@ -291,7 +341,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_roster_granting_nobody_refuses_every_caller() {
-        let auth = RosterAuth::granting_nobody();
+        let auth = RosterAuth::granting_nobody([0]);
         let watchers = vec![signed_in("alice"), holding_a_key("key:abc"), nobody()];
         assert_eq!(
             verdicts(&auth, 1, &watchers).await,
@@ -302,7 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_share_key_is_named_with_its_prefix() {
-        let auth = RosterAuth::granting("key:abc");
+        let auth = RosterAuth::granting("key:abc", [0]);
         assert_eq!(
             verdicts(&auth, 1, &[holding_a_key("key:abc")]).await,
             vec![Verdict::Allow]
@@ -316,13 +366,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_unnamed_caller_is_refused_unless_the_roster_admits_it() {
-        let refusing = RosterAuth::granting("alice");
+        let refusing = RosterAuth::granting("alice", [0]);
         assert_eq!(
             verdicts(&refusing, 1, &[nobody()]).await,
             vec![Verdict::Deny]
         );
 
-        let admitting = RosterAuth::granting("alice").and_the_unnamed_caller();
+        let admitting = RosterAuth::granting("alice", [0]).and_the_unnamed_caller();
         assert_eq!(
             verdicts(&admitting, 1, &[nobody()]).await,
             vec![Verdict::Allow]
@@ -336,7 +386,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_withheld_row_is_refused_to_a_granted_caller() {
-        let auth = RosterAuth::granting("alice").withholding(WITHHELD_ID);
+        let auth = RosterAuth::granting("alice", [0]).withholding(WITHHELD_ID);
         let watchers = vec![signed_in("alice")];
         assert_eq!(verdicts(&auth, 1, &watchers).await, vec![Verdict::Allow]);
         assert_eq!(
@@ -348,7 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_write_question_follows_the_same_two_rules() {
-        let auth = RosterAuth::granting("alice").withholding(WITHHELD_ID);
+        let auth = RosterAuth::granting("alice", [0]).withholding(WITHHELD_ID);
         let alice = signed_in("alice");
         let mallory = signed_in("mallory");
 

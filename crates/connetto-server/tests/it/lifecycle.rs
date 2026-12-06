@@ -14,9 +14,7 @@ use connetto_core::messages::{
     SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_server::builder::{
-    Database, OidcProvider, OpenFga, ServerBuilder, ServerSchema, TokenKeys,
-};
+use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys};
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET, MOCK_OAUTH_PROVIDER, MockOauth,
@@ -54,7 +52,6 @@ pub(super) async fn builder_over(
         std::fs::read(&private).expect("read the private half"),
         std::fs::read(&public).expect("read the public half"),
     );
-    let (_channel, store) = fixture.fga_store().await;
     let provider = OidcProvider::Generic(
         OidcProviderConfig::new(
             MOCK_OAUTH_PROVIDER,
@@ -73,7 +70,6 @@ pub(super) async fn builder_over(
             connetto_test_harness::FIXTURE_READER,
         ),
         token,
-        OpenFga::new(fixture.fga_url().await.to_owned(), store),
     )
     .slot(SLOT)
     .publication(PUBLICATION)
@@ -99,7 +95,6 @@ pub(super) async fn builder_over_owned(
         std::fs::read(&private).expect("read the private half"),
         std::fs::read(&public).expect("read the public half"),
     );
-    let (_channel, store) = fixture.fga_store().await;
     let provider = OidcProvider::Generic(
         OidcProviderConfig::new(
             MOCK_OAUTH_PROVIDER,
@@ -118,7 +113,6 @@ pub(super) async fn builder_over_owned(
             connetto_test_harness::FIXTURE_READER,
         ),
         token,
-        OpenFga::new(fixture.fga_url().await.to_owned(), store),
     )
     .slot(SLOT)
     .publication(PUBLICATION)

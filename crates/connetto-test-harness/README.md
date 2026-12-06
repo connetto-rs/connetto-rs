@@ -5,9 +5,9 @@
 [![Coverage](https://codecov.io/gh/connetto-rs/connetto-rs/graph/badge.svg)](https://codecov.io/gh/connetto-rs/connetto-rs)
 [![Publish](https://img.shields.io/badge/publish-workspace%20only-blue.svg)](https://github.com/connetto-rs/connetto-rs/blob/main/crates/connetto-test-harness/Cargo.toml)
 
-In-process integration fixtures that drive the production PostgreSQL write, snapshot, CDC and aggregate-read paths. `HarnessAuth` selects roster, RLS or `OpenFGA` authorization.
+In-process integration fixtures that drive the production PostgreSQL write, snapshot, CDC and aggregate-read paths. `HarnessAuth` selects roster or PostgreSQL authorization.
 
-`Fixture` manages isolated databases and role-specific connection pools. Container-backed fixtures require Docker, with authorization and OIDC test services started as needed. Fixture setup handles schema and replication statements, and read-back assertions use Diesel's typed DSL.
+`Fixture` manages isolated databases and role-specific connection pools. Container-backed fixtures require Docker, with OIDC test services started as needed. Fixture setup handles schema and replication statements, and read-back assertions use Diesel's typed DSL.
 
 `with_user` and `with_host` derive connection strings for a role or reachable host without changing which database is addressed.
 

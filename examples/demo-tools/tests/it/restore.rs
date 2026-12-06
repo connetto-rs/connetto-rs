@@ -21,7 +21,7 @@ use connetto_test_harness::server_fixture::{
     Authorization, NO_POLICIES, PG_DDL, PG_SERIAL, QUERY, mint_refresh_token, mint_token, orders,
     reset_fixture, with_user_url,
 };
-use connetto_test_harness::{Fixture, PUBLICATION, SLOT, provision_cap_policies};
+use connetto_test_harness::{Fixture, PUBLICATION, SLOT};
 use openidconnect::reqwest;
 
 use super::e2e::{
@@ -282,7 +282,7 @@ async fn demonstrate(method: Method) -> Observation {
     let primary = seeded_primary(&fixture, &primary_url).await;
 
     let auth_stack = build_auth_stack().await;
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let secs = Duration::from_secs(30);
 
     let reader = with_user_url(&primary_url, "app_reader", "app_reader");
@@ -510,7 +510,7 @@ async fn a_restore_takes_a_retained_run_back_and_moves_unknown_numbers() {
     let primary_url = fixture.admin_url().to_owned();
     let primary = seeded_primary(&fixture, &primary_url).await;
     let auth_stack = build_auth_stack().await;
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let secs = Duration::from_secs(30);
     let reader = with_user_url(&primary_url, "app_reader", "app_reader");
     let spawn_on = |database_url: &str, reader: &str, ports: Ports, auth_pairs: &[(&str, &str)]| {
@@ -617,83 +617,4 @@ async fn a_restore_takes_a_retained_run_back_and_moves_unknown_numbers() {
         client_ids(&early).contains(&11)
     })
     .await;
-}
-
-/// A membership-guarded schema, so the change path asks the authorization
-/// store about `docs` rows from facts derived from `project_members`.
-const MEMBERSHIP_DDL: &str = "-- connetto:major 1\nCREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);\n\
-     CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, \
-     PRIMARY KEY (project_id, user_id));";
-const MEMBERSHIP_POLICIES: &str = "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY docs_members ON docs FOR ALL USING (project_id IN \
-     (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true)));";
-
-#[tokio::test]
-#[ignore = "R70 step 2 demonstration, prints what a restore does and asserts nothing"]
-async fn authorization_facts_across_a_restore() {
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire_restorable().await;
-    let url = fixture.admin_url().to_owned();
-    fixture
-        .setup(&[
-            MEMBERSHIP_DDL,
-            MEMBERSHIP_POLICIES,
-            "CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'",
-            "GRANT USAGE ON SCHEMA public TO app_reader",
-            "GRANT SELECT ON docs, project_members TO app_reader",
-            "GRANT SELECT ON auth_events TO app_reader",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_reader",
-            "INSERT INTO project_members VALUES (1, 'alice')",
-        ])
-        .await;
-    // The server refuses a synced table not held to the bot cap, so the
-    // generated cap rules go in beside the schema and its policies, as a
-    // deployment applies them.
-    provision_cap_policies(fixture.admin(), MEMBERSHIP_DDL, MEMBERSHIP_POLICIES).await;
-    fixture
-        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
-        .await;
-    fixture
-        .start_replication(&["docs", "project_members"])
-        .await;
-    fixture.provision_auth_tables().await;
-    let authorization = Authorization::provision(&fixture, MEMBERSHIP_POLICIES).await;
-    let reader = with_user_url(&url, "app_reader", "app_reader");
-    let secs = Duration::from_secs(30);
-    let auth_stack = build_auth_stack().await;
-    let spawn = |ports: Ports, auth_pairs: &[(&str, &str)]| {
-        spawn_server_cfg(
-            &url,
-            &ports.bind(),
-            MEMBERSHIP_DDL,
-            "",
-            Some(&reader),
-            &authorization,
-            auth_pairs,
-        )
-    };
-    let (server, ports) = start_server(&auth_stack, secs, spawn).await;
-    let alice_at_boot = authorization.await_tuples("alice").await;
-
-    fixture.dump_backup().await;
-    fixture
-        .exec("INSERT INTO project_members VALUES (1, 'mallory')")
-        .await;
-    let mallory_granted = authorization.await_tuples("mallory").await;
-
-    drop(server);
-    fixture.restore_same_cluster().await;
-    let _server = restart_server(&auth_stack, ports, secs, spawn).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    eprintln!(
-        "alice at boot: {alice_at_boot:?}\nmallory granted after the backup: {mallory_granted:?}\n\
-         mallory in the restored database: {}\nmallory in the store after the restored boot: {:?}",
-        fixture
-            .shell("psql -d postgres -At -c \"SELECT count(*) FROM project_members WHERE user_id = 'mallory'\"")
-            .await
-            .trim(),
-        authorization.tuples_naming("mallory").await,
-    );
 }

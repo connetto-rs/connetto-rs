@@ -43,7 +43,7 @@ package(connetto-test-harness)
 | test(authn_db::) | test(authn_flow::) | test(capabilities::) | test(cdc_reconnect::)
 | test(failover::)
 | test(grants::) | test(grouped_live::) | test(grouped_wire::) | test(inprocess_loop::)
-| test(openfga_live::) | test(pg_async::) | test(preflight_previous_image::)
+| test(pg_async::) | test(preflight_previous_image::)
 | test(preflight_owner_rls::)
 | test(read_ceiling::) | test(read_filter::) | test(reconnect::) | test(reexec::)
 | test(reserve::) | test(rls_computed::) | test(rls_read_filter::)
@@ -82,7 +82,7 @@ package(connetto-server) & (
   | test(restore::) | test(resume_point::) | test(session_record::) | test(session_surfaces::)
   | test(share_key_admission::) | test(share_key_checkpoint::) | test(share_key_reach::)
   | test(share_keys::) | test(share_key_terms::) | test(ticket_budget::) | test(ticket_mint::)
-  | test(upkeep_consulted::) | test(write_attribution::) | test(writer_frontier::)
+  | test(write_attribution::) | test(writer_frontier::)
 )
 '''
 slow-timeout = { period = "120s", terminate-after = 5 }

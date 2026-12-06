@@ -204,7 +204,7 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
             .build()
             .expect("build materializer"),
         EmptySnapshot,
-        RosterAuth::granting("reader").withholding(WITHHELD_ID),
+        RosterAuth::granting("reader", crate::served_tables(&catalog)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), &catalog)

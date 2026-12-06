@@ -34,7 +34,7 @@ use connetto_core::KindRoles;
 use connetto_core::traits::ReplicaKeyStore;
 use connetto_core::transport::LoopbackTransport;
 use connetto_demo_deployment::{
-    BOOKKEEPING_SQL, CONTENT_SQL, POLICIES_SQL, ROLES_SQL, SCHEMA_SQL, SEED_SQL,
+    BOOKKEEPING_SQL, CONTENT_SQL, POLICIES_SQL, READER_ROLE, ROLES_SQL, SCHEMA_SQL, SEED_SQL,
 };
 use connetto_demo_support::{demo_schema, notes, photos, stage_photo_row};
 use connetto_file_client::{ContentClient, FsStore, MimeClass, ReqwestHttp, Resolved};
@@ -42,7 +42,7 @@ use connetto_file_server::{
     AppPools, Config, DefaultFileSchema, FsStore as ServerStore, TicketSigner, TicketVerifier,
 };
 use connetto_server::epoch::EPOCH_DDL;
-use connetto_server::{PgSnapshotSource, RlsAuth, RuntimeWritableCatalog};
+use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::{
     Fixture, HarnessAuth, Server, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
 };
@@ -440,13 +440,14 @@ async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
     let snapshot = PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl)
         .expect("snapshot source")
         .with_kind_roles(kind_roles.clone());
-    let auth = HarnessAuth::rls(
-        RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl)
-            .expect("rls auth")
-            .with_kind_roles(kind_roles.clone()),
+    let auth = HarnessAuth::from_deployment(
+        connetto_translate::Documents::new(SCHEMA_SQL, POLICIES_SQL, ROLES_SQL, READER_ROLE),
+        writer_pool.clone(),
     );
     spawn_server(
         ServerConfig::new(SCHEMA_SQL, fixture.admin_url())
+            .with_policies(POLICIES_SQL)
+            .with_roles(ROLES_SQL, READER_ROLE)
             .with_writable(
                 RuntimeWritableCatalog::builder()
                     .writable("orders")

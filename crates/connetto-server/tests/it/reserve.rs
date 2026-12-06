@@ -183,7 +183,7 @@ fn manager_with(
         // what the reader reserve does to an anonymous mutation: if the policy
         // refused it first, the reserve boundary would never be reached and the
         // test would observe an authorization refusal instead of the deferral.
-        RosterAuth::granting("alice")
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL))
             .and_the_unnamed_caller()
             .withholding(WITHHELD_ID),
         authority,

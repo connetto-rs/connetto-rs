@@ -1,24 +1,8 @@
-//! A share key filters live delivery, not only the snapshot (R4).
-//!
-//! The snapshot and the change path are different executors and they can
-//! disagree silently. A snapshot runs one policy-filtered `SELECT`, while live
-//! delivery asks `RlsAuth::visible` per row per subscriber in its own
-//! transaction. Binding the caller's keys in one and forgetting the other would
-//! show a shared row once and then never update it, which is the divergence
-//! `docs/architecture/08-authorization.md` warns about. This drives the whole
-//! loop over real Postgres logical replication and proves both halves agree.
-//!
-//! The caller here has no identity at all, so nothing but the key can explain
-//! what it receives. Two rows are inserted after the stream is live, in a fixed
-//! order: the one the key does not cover first. Replication preserves order, so
-//! if the filter leaked, the uncovered row would be the first live patch to
-//! arrive.
-//!
-//! Needs Docker: the fixture starts its own Postgres.
+//! A share key filters the snapshot and live delivery.
 
 use std::time::Duration;
 
-use connetto_server::{Materializer, PgSnapshotSource, RlsAuth};
+use connetto_server::{Materializer, PgSnapshotSource};
 use connetto_test_harness::{
     Fixture, HarnessAuth, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
 };
@@ -114,6 +98,10 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
          _connetto_session_writers TO app_writer",
         )
         .await;
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated TO app_writer WITH INHERIT FALSE, SET TRUE").await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
@@ -123,9 +111,7 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
         // it inside `spawn_server` (R77 decision 11).
         PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL))
             .expect("snapshot source"),
-        HarnessAuth::rls(
-            RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL)).expect("rls auth"),
-        ),
+        HarnessAuth::from_documents(PG_DDL, POLICIES, writer_pool.clone()),
         writer_pool,
         fixture.admin().clone(),
     )

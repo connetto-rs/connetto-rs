@@ -18,7 +18,7 @@ The server cannot read a sealed value, so no policy, `CHECK` constraint, trigger
 
 ## Keys
 
-**Decided (2026-11-29).** The key tables live in connetto-schema's core, beside `grantees`, `grants` and `resources`, so every deployment on the standard schema has them and rls2fga and pg2sqlite translate their policies like those of any other core table.
+The key tables live in `connetto-schema`'s core beside `grantees`, `grants` and `resources`. Their policies are judged through `rlsish` on the server and translated by `pg2sqlite` for the replica.
 
 **Proposed.** The shape follows Jazz groups, Keyhive, Proton Drive and Matrix cross-signing.
 

@@ -155,7 +155,7 @@ fn manager(
             .build()
             .expect("build materializer"),
         PgSnapshotSource::from_ddl(read.clone(), &SERVER_DDL).expect("snapshot source"),
-        RosterAuth::granting("alice"),
+        RosterAuth::granting("alice", crate::served_tables(&SERVER_DDL)),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(read),
         pg_write_target::<ConnettoDefaults>(write, &SERVER_DDL).expect("build write target"),

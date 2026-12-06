@@ -51,7 +51,7 @@ fn manager_with_ddl(fixture: &Fixture, session: SessionConfig, ddl: &str) -> Arc
             .expect("build materializer"),
         PgSnapshotSource::from_ddl(pool.clone(), ddl).expect("snapshot source"),
         // A grouped count is global, so the policy never sees it.
-        RosterAuth::granting_nobody(),
+        RosterAuth::granting_nobody(crate::served_tables(ddl)),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
         pg_write_target::<ConnettoDefaults>(pool, ddl).expect("build write target"),

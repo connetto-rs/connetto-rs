@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use connetto_server::builder::{
-    BuildError, Database, OidcProvider, OpenFga, ServerBuilder, ServerSchema, TokenKeys,
+    BuildError, Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys,
 };
 use connetto_server::defaults::ConnettoDefaults;
-use connetto_server::openfga::{SetupError, Translated};
+use connetto_server::rules::{Rules, SetupError};
 use connetto_server::{DefaultAuthHooks, Materializer, OidcProviderConfig, Registration};
 use connetto_test_harness::{
     FIXTURE_READER, FIXTURE_ROLES, Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET,
@@ -55,7 +55,7 @@ fn an_audit_declaration_without_a_final_delimiter_registers_receipts() {
         )
         .expect("the private receipt query registers");
     assert!(matches!(receipt, Registration::Computed(_)));
-    Translated::of::<String, unterminated::Deployment>(schema.documents(), false)
+    Rules::of::<String, unterminated::Deployment>(schema.documents(), false)
         .expect("authorization accepts the same audit declaration");
 }
 
@@ -71,7 +71,7 @@ fn malformed_documents_refuse_catalog_and_authorization_translation() {
             Err(connetto_translate::SchemaError::Translate(_))
         ));
         assert!(matches!(
-            Translated::of::<String, ConnettoDefaults>(schema.documents(), false),
+            Rules::of::<String, ConnettoDefaults>(schema.documents(), false),
             Err(SetupError::Catalog(_))
         ));
     }
@@ -103,7 +103,6 @@ async fn refusal_builder(fixture: &Fixture, policies: &str) -> (ServerBuilder, M
         ),
         ServerSchema::new(PG_DDL, policies, FIXTURE_ROLES, FIXTURE_READER),
         token,
-        OpenFga::new("http://127.0.0.1:1", "unreached"),
     )
     .slot(SLOT)
     .publication(PUBLICATION)
@@ -172,6 +171,7 @@ async fn an_unsupported_policy_refuses_server_startup() {
         .expect("an unsupported policy refuses startup");
     assert!(matches!(
         refused,
-        BuildError::Authorization(SetupError::Untranslated(_))
+        BuildError::Schema(connetto_translate::SchemaError::Translate(message))
+            if message.contains("mystery_function")
     ));
 }

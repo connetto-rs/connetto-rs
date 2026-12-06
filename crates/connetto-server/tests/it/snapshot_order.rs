@@ -149,7 +149,7 @@ async fn snapshot_order_holds_when_the_credit_window_is_closed() {
             .build()
             .expect("build materializer"),
         SeedSnapshot,
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

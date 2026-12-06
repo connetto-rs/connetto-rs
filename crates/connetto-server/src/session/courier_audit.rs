@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use connetto_core::SessionId;
-use connetto_core::auth::{CapabilityKey, Principal};
+use connetto_core::auth::CapabilityKey;
 use connetto_core::messages::{
     ControlMessage, CourierAuditAnswer, CourierAuditOutcome, CourierAuditRequest, SqliteValue,
 };
 use connetto_core::traits::ContentTicketSigner;
 use subql::SubscriptionId;
 use subql::backend::Postgres;
-use subql::visibility::VisibilityPolicy;
+use subql::visibility::PolicyReach;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
@@ -125,7 +125,7 @@ fn answer(outbound: &OutboundTx, request_id: String, outcome: CourierAuditOutcom
 impl<Snap, Auth, C, O, Id, Key, D, S> SessionManager<Snap, Auth, D, C, O, Id, Key, S>
 where
     Snap: SnapshotSource<Id, Key>,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<Id, Key>>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = crate::auth::Watcher<Id, Key>, Backend = Postgres>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,

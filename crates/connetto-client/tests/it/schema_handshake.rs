@@ -10,10 +10,8 @@
 
 use connetto_client::{ClientBuilder, ClientError, SyncSchema};
 use connetto_core::{SchemaBundle, SchemaVersion};
-use connetto_server::{LoopbackTransport, PgSnapshotSource, RlsAuth, SessionConfig};
-use connetto_test_harness::{
-    Fixture, HarnessAuth, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
-};
+use connetto_server::{LoopbackTransport, PgSnapshotSource, SessionConfig};
+use connetto_test_harness::{Fixture, ServerConfig, engine_ddl, pool_for, spawn_server, with_user};
 
 const PG_DDL: &str = "-- connetto:major 1
 CREATE TABLE orders (id INT PRIMARY KEY, owner TEXT, body TEXT);";
@@ -70,8 +68,7 @@ async fn the_handshake_gate_hashes_the_same_bundle_on_both_sides() {
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot =
         PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl).expect("snapshot source");
-    let auth =
-        HarnessAuth::rls(RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl).expect("rls auth"));
+    let auth = super::support::shipped_auth(&fixture, PG_DDL, POLICIES).await;
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_replication(["orders"])

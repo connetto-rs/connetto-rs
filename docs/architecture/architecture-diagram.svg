@@ -58,23 +58,10 @@
     <text x="265" y="294" text-anchor="middle" font-size="10" font-weight="600" fill="#2E7D32">(8) streaming replication, failover by promotion (R73, chapter 06)</text>
     <text x="265" y="308" text-anchor="middle" font-size="9" fill="#2E7D32">cursors carry their timeline, multi-master is out of scope</text>
 
-    <!-- ===== External services ===== -->
-    <rect x="35" y="410" width="460" height="120" rx="8" fill="#ECEFF1" stroke="#90A4AE" stroke-width="1" />
-    <text x="265" y="432" text-anchor="middle" font-size="13" font-weight="600" fill="#455A64">External services</text>
-    <g transform="translate(55, 444)">
-      <rect width="420" height="82" rx="5" fill="#fff" stroke="#4CAF50" stroke-width="1.5" />
-      <rect width="4" height="82" rx="1" fill="#4CAF50" />
-      <text x="210" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#333">OpenFGA</text>
-      <text x="210" y="34" text-anchor="middle" font-size="9.5" fill="#78909C">authorization service, external service</text>
-      <text x="210" y="50" text-anchor="middle" font-size="9.5" fill="#555">change-path visibility executor: batched checks, fail closed, R5b</text>
-      <text x="210" y="64" text-anchor="middle" font-size="9.5" fill="#4CAF50">re-run reconciliation, R86</text>
-      <text x="210" y="77" text-anchor="middle" font-size="8.5" fill="#C62828">R108: each check carries the caller's kind as a contextual tuple</text>
-    </g>
-
     <!-- ===== Structured logging ===== -->
-    <g transform="translate(35, 544)">
-      <rect width="460" height="100" rx="5" fill="#fff" stroke="#4CAF50" stroke-width="1.5" />
-      <rect width="4" height="100" rx="1" fill="#4CAF50" />
+    <g transform="translate(35, 410)">
+      <rect width="460" height="234" rx="5" fill="#fff" stroke="#4CAF50" stroke-width="1.5" />
+      <rect width="4" height="234" rx="1" fill="#4CAF50" />
       <text x="230" y="20" text-anchor="middle" font-size="12" font-weight="600" fill="#333">Structured logging</text>
       <text x="16" y="40" font-size="9" fill="#555">tracing events from every crate, libraries install no subscriber</text>
       <text x="16" y="56" font-size="9" fill="#555">programs install: JSON to stdout (native), console (browser)</text>
@@ -87,7 +74,7 @@
       <rect width="460" height="64" rx="5" fill="#fff" stroke="#4CAF50" stroke-width="1.5" />
       <rect width="4" height="64" rx="1" fill="#4CAF50" />
       <text x="230" y="18" text-anchor="middle" font-size="11" font-weight="700" fill="#2E7D32">Deployment backup and restore</text>
-      <text x="230" y="34" text-anchor="middle" font-size="8.5" fill="#4CAF50">built: restores resync clients and revoke sessions, the OpenFGA store and chunks reconciled at boot</text>
+      <text x="230" y="34" text-anchor="middle" font-size="8.5" fill="#4CAF50">restores resync clients and revoke sessions, chunks reconciled at boot</text>
       <text x="230" y="46" text-anchor="middle" font-size="8.5" fill="#4CAF50">a rewound writer re-sends the run it kept (R78) or moves on, numbers named by their secret</text>
       <text x="230" y="58" text-anchor="middle" font-size="8.5" fill="#4CAF50">a courier brings back a lost device's writes acknowledged after the backup (R78)</text>
     </g>
@@ -137,7 +124,7 @@
       <rect width="460" height="76" rx="6" fill="#fff" stroke="#4CAF50" stroke-width="1.5" />
       <rect width="4" height="76" rx="1" fill="#4CAF50" />
       <text x="230" y="20" text-anchor="middle" font-size="12" font-weight="700" fill="#2E7D32">sql-traits</text>
-      <text x="230" y="36" text-anchor="middle" font-size="8.5" fill="#4CAF50">our library, git pin: the parsed schema pg2sqlite and rls2fga both read</text>
+      <text x="230" y="36" text-anchor="middle" font-size="8.5" fill="#4CAF50">parsed schema shared by pg2sqlite and rlsish</text>
       <text x="230" y="52" text-anchor="middle" font-size="8.5" fill="#C62828">R108: one answer for both translators on the callers' roles and settings,</text>
       <text x="230" y="66" text-anchor="middle" font-size="8.5" fill="#C62828">privileges per command and column, and the policies applying to each role</text>
     </g>
@@ -272,7 +259,7 @@
       <rect width="284" height="70" rx="5" fill="#fff" stroke="#4CAF50" stroke-width="1" />
       <rect width="3" height="70" rx="1" fill="#4CAF50" />
       <text x="142" y="15" text-anchor="middle" font-size="10.5" font-weight="500" fill="#333">Row visibility composition</text>
-      <text x="142" y="30" text-anchor="middle" font-size="8.5" fill="#555">RowPolicy, OpenFgaPolicy, one shared Shapes index</text>
+      <text x="142" y="30" text-anchor="middle" font-size="8.5" fill="#555">PostgresPolicy and PolicyReach on the reader pool</text>
       <text x="142" y="45" text-anchor="middle" font-size="8.5" fill="#555">transitions (two-check form), membership term (R6, R27)</text>
       <text x="142" y="59" text-anchor="middle" font-size="8.5" fill="#4CAF50">term seeded via subql (R63)</text>
     </g>
@@ -294,15 +281,15 @@
       <text x="150" y="56" text-anchor="middle" font-size="8.5" fill="#555">also runs client-side at build time</text>
     </g>
 
-    <!-- rls2fga -->
+    <!-- Policy evaluation -->
     <g transform="translate(550, 1082)">
       <rect width="300" height="78" rx="6" fill="#fff" stroke="#4CAF50" stroke-width="1.5" />
       <rect width="4" height="78" rx="1" fill="#4CAF50" />
-      <text x="150" y="16" text-anchor="middle" font-size="11" font-weight="600" fill="#333">rls2fga</text>
-      <text x="150" y="30" text-anchor="middle" font-size="8.5" fill="#4CAF50">our library, git pin</text>
-      <text x="150" y="43" text-anchor="middle" font-size="8.5" fill="#555">RLS policy text to an FGA model, per-row records</text>
-      <text x="150" y="56" text-anchor="middle" font-size="8.5" fill="#555">seam: Translation to Shapes</text>
-      <text x="150" y="69" text-anchor="middle" font-size="8.5" fill="#4CAF50">boot refusal on unwithdrawable, R49</text>
+      <text x="150" y="16" text-anchor="middle" font-size="11" font-weight="600" fill="#333">rlsish</text>
+      <text x="150" y="30" text-anchor="middle" font-size="8.5" fill="#4CAF50">row-level security over supplied row images</text>
+      <text x="150" y="43" text-anchor="middle" font-size="8.5" fill="#555">local evaluation and PostgreSQL point questions</text>
+      <text x="150" y="56" text-anchor="middle" font-size="8.5" fill="#555">policy dependencies and affected watchers</text>
+      <text x="150" y="69" text-anchor="middle" font-size="8.5" fill="#4CAF50">whole-policy construction refusal on walk errors</text>
     </g>
 
     <!-- OAuth / OIDC -->
@@ -338,13 +325,11 @@
     <text x="516" y="183" text-anchor="middle" font-size="8" fill="#2E7D32">(pgoutput)</text>
     <line x1="537" y1="280" x2="495" y2="280" stroke="#4CAF50" stroke-width="1.5" marker-end="url(#arrow-green)" />
 
-    <!-- (5) FGA arrows: change-path checks and model write, both built -->
-    <path d="M 545 770 L 517 770 L 517 468 L 475 468" fill="none" stroke="#4CAF50" stroke-width="1.5" marker-end="url(#arrow-green)" />
-    <text x="528" y="578" text-anchor="middle" font-size="9" fill="#2E7D32" transform="rotate(-90 528 578)">(5) batched FGA checks</text>
-    <path d="M 550 1121 L 499 1121 L 499 492 L 475 492" fill="none" stroke="#4CAF50" stroke-width="1.5" marker-end="url(#arrow-green)" />
-    <text x="511" y="860" text-anchor="middle" font-size="9" fill="#2E7D32" transform="rotate(-90 511 860)">(5) FGA model write (startup)</text>
+    <!-- Policy questions on the reader pool -->
+    <path d="M 545 907 L 517 907 L 517 330 L 495 330" fill="none" stroke="#4CAF50" stroke-width="1.5" marker-end="url(#arrow-green)" />
+    <text x="528" y="578" text-anchor="middle" font-size="9" fill="#2E7D32" transform="rotate(-90 528 578)">(5) PostgreSQL point questions</text>
 
-    <!-- sql-traits read by both translators -->
+    <!-- Shared catalog -->
     <path d="M 495 1194 L 530 1194 L 530 1042 L 550 1042" fill="none" stroke="#4CAF50" stroke-width="1.5" marker-end="url(#arrow-green)" />
     <line x1="530" y1="1140" x2="550" y2="1140" stroke="#4CAF50" stroke-width="1.5" marker-end="url(#arrow-green)" />
     <text x="512" y="1210" text-anchor="middle" font-size="8" fill="#2E7D32">schema</text>

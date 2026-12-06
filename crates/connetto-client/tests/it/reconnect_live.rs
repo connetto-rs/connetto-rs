@@ -212,16 +212,16 @@ async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
     let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
             .expect("build write target"),
     )
-    .with_upkeep(Arc::new(super::support::KeyIndependentUpkeep))
     .build();
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let slot: ServeSlot = Arc::new(Mutex::new(None));
@@ -328,10 +328,11 @@ async fn offline_write_reflushes_after_resume() {
         .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -450,13 +451,15 @@ async fn a_deferred_write_stays_local_and_lands_after_the_outage() {
         )
         .await
         .expect("build the write pool");
+    let materializer = Materializer::builder(PG_DDL)
+        .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
-            .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
-            .build()
-            .expect("build materializer"),
+        materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(writes.clone(), PG_DDL).expect("build write target"),
@@ -539,16 +542,16 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
     let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
             .expect("build write target"),
     )
-    .with_upkeep(Arc::new(super::support::KeyIndependentUpkeep))
     .build();
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let slot: ServeSlot = Arc::new(Mutex::new(None));

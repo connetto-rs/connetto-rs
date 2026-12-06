@@ -80,7 +80,7 @@ async fn failed_patch_can_be_resumed(missed_by_snapshot: bool) {
         &fixture,
         seed.clone(),
         PG_DDL,
-        RosterAuth::granting("client-a").withholding(WITHHELD_ID),
+        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open source");
     let held = insert(&mut source, 1).await;

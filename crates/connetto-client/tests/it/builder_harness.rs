@@ -17,7 +17,7 @@ use connetto_client::{
 use connetto_core::messages::{ControlMessage, HandshakeAck, Pong};
 use connetto_core::traits::{IncomingFrame, MaybeSend, ReplicaKeyStore, Transport};
 use connetto_core::{Cursor, ReplicaKey};
-use connetto_server::{LoopbackTransport, PgSnapshotSource, RlsAuth, SessionConfig, loopback};
+use connetto_server::{LoopbackTransport, PgSnapshotSource, SessionConfig, loopback};
 use connetto_test_harness::{
     Fixture, HarnessAuth, RosterAuth, Server, ServerConfig, engine_ddl, pool_for, spawn_server,
     with_user,
@@ -186,12 +186,15 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
         )
         .await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
-    let snapshot =
-        PgSnapshotSource::from_ddl(writer_pool.clone(), PG_DDL).expect("snapshot source");
+    let snapshot = PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL))
+        .expect("snapshot source");
+    let tables = connetto_test_harness::served_tables(
+        connetto_server::RowSource::<String>::catalog(&snapshot),
+    );
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url()).with_replication(["orders"]),
         snapshot,
-        HarnessAuth::roster(RosterAuth::granting_nobody()),
+        HarnessAuth::roster(RosterAuth::granting_nobody(tables)),
         writer_pool,
         fixture.admin().clone(),
     )
@@ -263,8 +266,7 @@ async fn builder_held_credential_reads_the_callers_own_row() {
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot =
         PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl).expect("snapshot source");
-    let auth =
-        HarnessAuth::rls(RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl).expect("rls auth"));
+    let auth = super::support::shipped_auth(&fixture, PG_DDL, POLICIES).await;
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_replication(["orders"])
@@ -394,10 +396,17 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
         );
         let snapshot = PgSnapshotSource::from_ddl(fixture.admin().clone(), &engine_ddl(PG_DDL))
             .expect("snapshot source");
+        let tables = connetto_test_harness::served_tables(
+            connetto_server::RowSource::<String>::catalog(&snapshot),
+        );
         let server = spawn_server(
             ServerConfig::new(PG_DDL, fixture.admin_url()).with_replication(["orders"]),
             snapshot,
-            HarnessAuth::roster(RosterAuth::granting("alice").and("bob").and("mallory")),
+            HarnessAuth::roster(
+                RosterAuth::granting("alice", tables)
+                    .and("bob")
+                    .and("mallory"),
+            ),
             fixture.admin().clone(),
             fixture.admin().clone(),
         )

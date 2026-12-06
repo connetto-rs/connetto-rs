@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts Postgres, OpenFGA and the mock identity provider as plain processes
+# Starts Postgres and the mock identity provider as plain processes
 # under DIR, for a macOS arm64 machine that cannot run Docker, and names them
 # in the CONNETTO_STACK_* variables connetto-demo-stack reads. For test
 # fixtures that start clusters of their own it also names the directory of
@@ -18,13 +18,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 config="$here/../../../crates/connetto-test-harness/mock-oauth-config.json"
 
 postgres=16.15.0
-openfga=1.21.0
 mock_oauth=ghcr.io/navikt/mock-oauth2-server:6.0.2
 crane=v0.20.3
 
 pg_port=55432
-fga_grpc_port=58081
-fga_http_port=58080
 oauth_port=58090
 
 if [ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]; then
@@ -56,21 +53,6 @@ tar xzf "$pg.tar.gz"
   start > /dev/null
 head -1 pgdata/postmaster.pid >> pids
 
-fga=openfga_${openfga}_darwin_arm64.tar.gz
-base=https://github.com/openfga/openfga/releases/download/v$openfga
-curl -fsSL --retry 3 "$base/checksums.txt" \
-  | grep " $fga\$" \
-  | fetch_checked "$base/$fga"
-mkdir -p openfga
-tar xzf "$fga" -C openfga
-nohup openfga/openfga run \
-  --grpc-addr "127.0.0.1:$fga_grpc_port" \
-  --http-addr "127.0.0.1:$fga_http_port" \
-  --playground-enabled=false \
-  --metrics-enabled=false \
-  > logs/openfga.log 2>&1 &
-echo $! >> pids
-
 # The image's application tree, pulled from the registry without a daemon.
 # An empty DOCKER_CONFIG keeps crane anonymous, whatever credential helper the
 # machine's own Docker configuration names.
@@ -90,8 +72,7 @@ JSON_CONFIG=$(cat "$config") SERVER_PORT=$oauth_port nohup "${JAVA_HOME:+$JAVA_H
 echo $! >> pids
 
 deadline=$((SECONDS + 120))
-until curl -fs "http://127.0.0.1:$fga_http_port/healthz" > /dev/null \
-  && curl -fs "http://127.0.0.1:$oauth_port/isalive" > /dev/null; do
+until curl -fs "http://127.0.0.1:$oauth_port/isalive" > /dev/null; do
   if [ $SECONDS -ge $deadline ]; then
     echo "the services did not answer within 120 s, see $dir/logs" >&2
     exit 1
@@ -101,7 +82,6 @@ done
 
 variables=(
   "CONNETTO_STACK_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:$pg_port/postgres"
-  "CONNETTO_STACK_OPENFGA_URL=http://127.0.0.1:$fga_grpc_port"
   "CONNETTO_STACK_ISSUER=http://127.0.0.1:$oauth_port/default"
   "CONNETTO_POSTGRES_BIN=$PWD/$pg/bin"
   "CONNETTO_POSTGRES_TEMPLATE=$PWD/template"

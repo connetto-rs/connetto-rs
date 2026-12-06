@@ -6,7 +6,6 @@
 //! credential, the durable key lives in a store, and the transport is a
 //! dialer the builder owns.
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -19,7 +18,6 @@ use connetto_core::ReplicaKey;
 use connetto_core::messages::ControlMessage;
 use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::{IncomingFrame, MaybeSend, ReplicaKeyStore, Transport};
-use connetto_server::openfga::{GrantMove, StoreUpkeep, UpkeepError};
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use tokio::sync::{oneshot, watch};
 
@@ -92,20 +90,16 @@ impl GateMechanism for LockedMechanism {
     }
 }
 
-/// Authorization metadata for static policies that do not depend on share keys.
-pub struct KeyIndependentUpkeep;
-
-impl StoreUpkeep for KeyIndependentUpkeep {
-    fn keep_current<'a>(
-        &'a self,
-        _event: &'a subql::PgChangeEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<GrantMove>, UpkeepError>> + Send + 'a>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn key_tables(&self) -> Arc<[String]> {
-        Arc::from([])
-    }
+/// Construct the shipped policy with the fixture's kind roles.
+pub async fn shipped_auth(
+    fixture: &connetto_test_harness::Fixture,
+    schema: &str,
+    policies: &str,
+) -> connetto_test_harness::HarnessAuth {
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    connetto_test_harness::HarnessAuth::from_documents(schema, policies, fixture.admin().clone())
 }
 
 /// The major line the schema source declares.

@@ -12,11 +12,9 @@ use std::time::Duration;
 
 use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, SyncSchema};
 use connetto_core::traits::Transport;
-use connetto_server::{
-    LoopbackTransport, PgSnapshotSource, RlsAuth, RuntimeWritableCatalog, SessionConfig,
-};
+use connetto_server::{LoopbackTransport, PgSnapshotSource, RuntimeWritableCatalog, SessionConfig};
 use connetto_test_harness::{
-    Fixture, HarnessAuth, Server, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
+    Fixture, Server, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
 };
 use diesel::prelude::*;
 
@@ -110,7 +108,7 @@ async fn server(fixture: &Fixture) -> Server {
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot =
         PgSnapshotSource::from_ddl(writer.clone(), &engine_ddl).expect("snapshot source");
-    let auth = HarnessAuth::rls(RlsAuth::from_ddl(writer.clone(), &engine_ddl).expect("rls auth"));
+    let auth = super::support::shipped_auth(fixture, PG_DDL, POLICIES).await;
     spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_writable(RuntimeWritableCatalog::builder().writable("notes").build())

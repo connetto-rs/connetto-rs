@@ -4,17 +4,14 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use connetto_core::messages::{
-    AckCredits, BulkMessage, ControlMessage, FatalErrorReason, FullResyncReason, Grant, Handshake,
-    PauseCause, SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
+    AckCredits, BulkMessage, ControlMessage, FullResyncReason, Grant, Handshake, Subscribe,
+    SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
-use connetto_server::builder::{
-    Database, OidcProvider, OpenFga, ServerBuilder, ServerSchema, TokenKeys,
-};
+use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys};
 use connetto_server::epoch::POLICY_CHANGES_TRIGGER_DDL;
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
-use connetto_test_harness::relay::Relay;
 use connetto_test_harness::server_fixture::{
     PG_DDL, PG_SERIAL, exec, mint_token, reset_fixture, served_major, signing_keys, with_user_url,
 };
@@ -22,8 +19,6 @@ use connetto_test_harness::{
     FIXTURE_READER, FIXTURE_ROLES, Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET,
     MOCK_OAUTH_PROVIDER, MockOauth, OPLOG_TABLE, PUBLICATION, SLOT, provision_cap_policies,
 };
-use openfga_client::client::{OpenFgaServiceClient, ReadRequest};
-use openfga_client::tonic::transport::Channel;
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -58,8 +53,6 @@ pub(super) struct Running {
     address: String,
     token: String,
     user: String,
-    channel: Channel,
-    store: String,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), connetto_server::builder::ServeError>>,
     _identity_provider: MockOauth,
@@ -73,7 +66,6 @@ impl Running {
             interval,
             helper,
             fixture.admin_url(),
-            fixture.fga_url().await,
             FIXTURE_ROLES,
         )
         .await
@@ -81,15 +73,7 @@ impl Running {
 
     /// A server whose kinds' client copies are translated from `roles`.
     pub(super) async fn start_with_roles(fixture: &Fixture, roles: &str) -> Self {
-        Self::start_over(
-            fixture,
-            NEVER,
-            false,
-            fixture.admin_url(),
-            fixture.fga_url().await,
-            roles,
-        )
-        .await
+        Self::start_over(fixture, NEVER, false, fixture.admin_url(), roles).await
     }
 
     async fn start_over(
@@ -97,7 +81,6 @@ impl Running {
         interval: Duration,
         helper: bool,
         owner_url: &str,
-        authorization_url: &str,
         roles: &str,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
@@ -106,7 +89,6 @@ impl Running {
         let identity_provider = MockOauth::start().await;
         let keys = TempDir::new().expect("key directory");
         let (private, public) = signing_keys(&keys);
-        let (channel, store) = fixture.fga_store().await;
         let policies = policies(helper);
         let builder = ServerBuilder::new(
             Database::new(
@@ -123,7 +105,6 @@ impl Running {
                 std::fs::read(private).expect("private key"),
                 std::fs::read(public).expect("public key"),
             ),
-            OpenFga::new(authorization_url.to_owned(), store.clone()),
         )
         .slot(SLOT)
         .publication(PUBLICATION)
@@ -153,8 +134,6 @@ impl Running {
             address,
             token,
             user,
-            channel,
-            store,
             shutdown: Some(shutdown),
             task,
             _identity_provider: identity_provider,
@@ -232,36 +211,6 @@ impl Running {
             .expect("bounded shutdown")
             .expect("server task")
             .expect("clean shutdown");
-    }
-
-    async fn facts(&self) -> BTreeSet<(String, String, String)> {
-        let mut client = OpenFgaServiceClient::new(self.channel.clone());
-        let mut facts = BTreeSet::new();
-        let mut continuation_token = String::new();
-        loop {
-            let page = tokio::time::timeout(
-                BOUND,
-                client.read(ReadRequest {
-                    store_id: self.store.clone(),
-                    continuation_token,
-                    ..ReadRequest::default()
-                }),
-            )
-            .await
-            .expect("bounded fact read")
-            .expect("read facts")
-            .into_inner();
-            facts.extend(
-                page.tuples
-                    .into_iter()
-                    .filter_map(|tuple| tuple.key)
-                    .map(|key| (key.user, key.relation, key.object)),
-            );
-            if page.continuation_token.is_empty() {
-                return facts;
-            }
-            continuation_token = page.continuation_token;
-        }
     }
 }
 
@@ -590,45 +539,6 @@ async fn reconciliation_finds_a_helper_change_without_a_marker_event() {
     server.stop().await;
 }
 
-#[tokio::test]
-async fn unsupported_live_policy_refuses_only_its_table() {
-    let _keyring = connetto_test_harness::isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    setup(&fixture, false).await;
-    let server = Running::start(&fixture, NEVER, false).await;
-    let (mut client, _) = initial(&fixture, &server, "unsupported").await;
-    fixture
-        .exec("ALTER POLICY orders_live ON orders USING (random() > 0.5)")
-        .await;
-    fixture
-        .exec("UPDATE orders SET status = 'changed' WHERE id = 2")
-        .await;
-    let ControlMessage::NonFatalError(refusal) = next_control(&mut client).await else {
-        panic!("expected schema refusal");
-    };
-    assert_eq!(refusal.related_to.as_deref(), Some("orders"));
-    assert_eq!(refusal.detail, SUBSCRIPTION_REFUSED_SCHEMA);
-    subscribe(&mut client, "orders-again", "orders").await;
-    let ControlMessage::NonFatalError(refusal) = next_control(&mut client).await else {
-        panic!("expected persistent refusal");
-    };
-    assert_eq!(refusal.related_to.as_deref(), Some("orders-again"));
-    assert_eq!(refusal.detail, SUBSCRIPTION_REFUSED_SCHEMA);
-    subscribe(&mut client, "keep", "keep").await;
-    assert_eq!(snapshot(&mut client, "keep").await.0, BTreeSet::from([1]));
-    fixture
-        .exec("INSERT INTO keep VALUES (2, 'still flowing')")
-        .await;
-    assert_eq!(
-        next_live_patch(&mut client, "keep").await,
-        BTreeSet::from([2]),
-        "sibling keeps flowing",
-    );
-    drop(client);
-    server.stop().await;
-}
-
 /// The ids the next live patch of `subscription` inserts, passing over
 /// revocation updates.
 pub(super) async fn next_live_patch(client: &mut Client, subscription: &str) -> BTreeSet<i64> {
@@ -713,203 +623,6 @@ async fn offline_client_resyncs_when_rules_change_between_processes() {
     );
     drop(resumed);
     restarted.stop().await;
-}
-
-async fn relay_to(endpoint: &str) -> (Relay, String) {
-    let mut url = openidconnect::reqwest::Url::parse(endpoint).expect("service URL");
-    let upstream = format!(
-        "{}:{}",
-        url.host_str().expect("service host"),
-        url.port_or_known_default().expect("service port")
-    );
-    let relay = tokio::time::timeout(BOUND, Relay::start("127.0.0.1:0", &upstream))
-        .await
-        .expect("bounded relay startup")
-        .expect("relay");
-    url.set_host(Some("127.0.0.1")).expect("relay host");
-    url.set_port(Some(relay.address().port()))
-        .expect("relay port");
-    (relay, url.to_string())
-}
-
-/// How long a held follow may take to pause or resume. The server's owner pool waits out
-/// bb8's 30 s checkout timeout while the database is unreachable, and once it answers again
-/// the pool's next connection attempt can be up to 15 s away.
-const SERVICE_RECOVERY: Duration = Duration::from_secs(90);
-
-/// The next control frame, waiting up to [`SERVICE_RECOVERY`] for it.
-async fn recovery_control(client: &mut Client) -> ControlMessage {
-    tokio::time::timeout(SERVICE_RECOVERY, async {
-        loop {
-            if let IncomingFrame::Control(control) = client
-                .recv()
-                .await
-                .expect("receive")
-                .expect("open transport")
-            {
-                return control;
-            }
-        }
-    })
-    .await
-    .expect("bounded follow recovery")
-}
-
-async fn expect_paused(client: &mut Client, expected: PauseCause) {
-    match tokio::time::timeout(SERVICE_RECOVERY, client.recv())
-        .await
-        .expect("bounded follow pause")
-        .expect("receive")
-        .expect("open transport")
-    {
-        IncomingFrame::Control(ControlMessage::DeliveryPaused { cause }) => {
-            assert_eq!(cause, expected);
-        }
-        other => panic!("expected paused delivery, got {other:?}"),
-    }
-}
-
-async fn resumed_replacement(client: &mut Client) {
-    let mut resumed = false;
-    let mut replaced = false;
-    while !resumed || !replaced {
-        match recovery_control(client).await {
-            ControlMessage::DeliveryResumed => {
-                assert!(!resumed, "delivery resumes once");
-                resumed = true;
-            }
-            ControlMessage::FullResyncRequired(resync) => {
-                assert!(!replaced, "the held change replaces once");
-                assert_eq!(resync.sub_id, "orders");
-                assert_eq!(resync.reason, FullResyncReason::AuthorizationChange);
-                assert_eq!(snapshot(client, "orders").await.0, BTreeSet::from([2]));
-                replaced = true;
-            }
-            other => panic!("unexpected recovery frame {other:?}"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn authorization_outage_holds_a_rules_follow_and_resumes_before_later_rows() {
-    let _keyring = connetto_test_harness::isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    setup(&fixture, false).await;
-    let (mut authorization, authorization_url) = relay_to(fixture.fga_url().await).await;
-    let server = Running::start_over(
-        &fixture,
-        NEVER,
-        false,
-        fixture.admin_url(),
-        &authorization_url,
-        FIXTURE_ROLES,
-    )
-    .await;
-    let (mut client, _) = initial(&fixture, &server, "authorization-outage").await;
-    tokio::time::timeout(BOUND, authorization.stop())
-        .await
-        .expect("cut authorization");
-    fixture.exec(TIGHTEN).await;
-    fixture
-        .exec("UPDATE orders SET status = 'changed' WHERE id = 2")
-        .await;
-    expect_paused(&mut client, PauseCause::AuthServiceUnreachable).await;
-    fixture
-        .exec("INSERT INTO orders VALUES (3, 1.0, 1, 'hidden')")
-        .await;
-    tokio::time::timeout(BOUND, authorization.resume())
-        .await
-        .expect("restore authorization");
-    resumed_replacement(&mut client).await;
-    fixture
-        .exec("INSERT INTO orders VALUES (4, 1.0, 2, 'visible')")
-        .await;
-    live_after_change(&mut client).await;
-    drop(client);
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn database_outage_during_fact_reconciliation_holds_and_resumes_the_follow() {
-    let _keyring = connetto_test_harness::isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    setup(&fixture, false).await;
-    let (mut authorization, authorization_url) = relay_to(fixture.fga_url().await).await;
-    let (mut database, owner_url) = relay_to(fixture.admin_url()).await;
-    let server = Running::start_over(
-        &fixture,
-        NEVER,
-        false,
-        &owner_url,
-        &authorization_url,
-        FIXTURE_ROLES,
-    )
-    .await;
-    let (mut client, _) = initial(&fixture, &server, "database-outage").await;
-    tokio::time::timeout(BOUND, authorization.stop())
-        .await
-        .expect("cut authorization");
-    fixture.exec(TIGHTEN).await;
-    fixture
-        .exec("UPDATE orders SET status = 'changed' WHERE id = 2")
-        .await;
-    expect_paused(&mut client, PauseCause::AuthServiceUnreachable).await;
-    tokio::time::timeout(BOUND, database.stop())
-        .await
-        .expect("cut database");
-    tokio::time::timeout(BOUND, authorization.resume())
-        .await
-        .expect("restore authorization");
-    expect_paused(&mut client, PauseCause::DatabaseUnreachable).await;
-    tokio::time::timeout(BOUND, database.resume())
-        .await
-        .expect("restore database");
-    resumed_replacement(&mut client).await;
-    fixture
-        .exec("INSERT INTO orders VALUES (3, 1.0, 1, 'hidden')")
-        .await;
-    fixture
-        .exec("INSERT INTO orders VALUES (4, 1.0, 2, 'visible')")
-        .await;
-    live_after_change(&mut client).await;
-    drop(client);
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn shutdown_abandons_a_held_follow_without_restoring_authorization() {
-    let _keyring = connetto_test_harness::isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    setup(&fixture, false).await;
-    let (mut authorization, authorization_url) = relay_to(fixture.fga_url().await).await;
-    let server = Running::start_over(
-        &fixture,
-        NEVER,
-        false,
-        fixture.admin_url(),
-        &authorization_url,
-        FIXTURE_ROLES,
-    )
-    .await;
-    let (mut client, _) = initial(&fixture, &server, "shutdown-follow").await;
-    tokio::time::timeout(BOUND, authorization.stop())
-        .await
-        .expect("cut authorization");
-    fixture.exec(TIGHTEN).await;
-    fixture
-        .exec("UPDATE orders SET status = 'changed' WHERE id = 2")
-        .await;
-    expect_paused(&mut client, PauseCause::AuthServiceUnreachable).await;
-    server.stop().await;
-    match next_control(&mut client).await {
-        ControlMessage::FatalError(fatal) => {
-            assert_eq!(fatal.reason, FatalErrorReason::ServerShuttingDown);
-        }
-        other => panic!("expected shutdown while authorization remains unreachable, got {other:?}"),
-    }
 }
 
 async fn expect_fact_movement(
@@ -1004,20 +717,10 @@ async fn live_only_non_key_column_moves_database_queried_facts_and_subscriber_ro
         replacement(&mut client, "orders").await,
         BTreeSet::from([1])
     );
-    let before = server.facts().await;
     fixture
         .exec("UPDATE keep SET note = CASE WHEN id = 1 THEN 'no' ELSE 'Ok' END")
         .await;
     expect_fact_movement(&mut client, BTreeSet::from([1]), &BTreeSet::from([2])).await;
-    let after = server.facts().await;
-    assert!(
-        before.difference(&after).next().is_some(),
-        "the withdrawn fact leaves the store"
-    );
-    assert!(
-        after.difference(&before).next().is_some(),
-        "the granted fact enters the store"
-    );
     drop(client);
     server.stop().await;
 }

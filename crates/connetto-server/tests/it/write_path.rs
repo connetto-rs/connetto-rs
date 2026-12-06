@@ -101,8 +101,10 @@ impl SnapshotSource for NoSnapshot {
 /// A policy that denies every write, to exercise the reject path.
 struct DenyAuth;
 
+wide_policy_reach!(DenyAuth, [0]);
+
 impl VisibilityPolicy for DenyAuth {
-    type Watcher = std::sync::Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = Infallible;
     type Backend = Postgres;
 
@@ -181,7 +183,7 @@ async fn write_path_applies_conflicts_and_dedups() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("writer").withholding(WITHHELD_ID),
+        RosterAuth::granting("writer", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         target,
@@ -350,7 +352,7 @@ async fn the_writer_frontier_survives_a_reconnect_reusing_the_session() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice")
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL))
             .and("bob")
             .withholding(WITHHELD_ID),
         test_verifier(),
@@ -500,7 +502,7 @@ fn writing_manager(
             .build()
             .expect("build materializer"),
         NoSnapshot,
-        RosterAuth::granting("writer").withholding(WITHHELD_ID),
+        RosterAuth::granting("writer", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(pool.clone(), PG_DDL).expect("build write target"),

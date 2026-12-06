@@ -38,7 +38,7 @@ async fn ask(
     let (mut client, server) = if grants == ["user:alice"] {
         open_session_with_handshake(
             reader_pool,
-            RosterAuth::granting("alice"),
+            RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL)),
             signer,
             &throttle,
             "alice",
@@ -47,7 +47,7 @@ async fn ask(
     } else {
         open_session_with_grants(
             reader_pool,
-            RosterAuth::granting("alice"),
+            RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL)),
             signer,
             &throttle,
             "holder",

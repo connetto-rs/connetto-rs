@@ -14,7 +14,7 @@ use super::support::{self, Script};
 
 const SCHEMA: &str = "-- connetto:major 1
 CREATE TABLE actions (id INT PRIMARY KEY);
-CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL, stamp TEXT NOT NULL);
+CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL, stamp TEXT);
 CREATE FUNCTION derive_effects() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO effects VALUES (NEW.id + 30, 'provisional', 'unstamped');
@@ -42,7 +42,7 @@ diesel::table! {
     effects (id) {
         id -> BigInt,
         label -> Text,
-        stamp -> Text,
+        stamp -> Nullable<Text>,
     }
 }
 
@@ -147,24 +147,24 @@ async fn snapshot(connection: &mut ConnettoConnection<Script>, server: &Script, 
     .await;
 }
 
-fn rows(connection: &mut ConnettoConnection<Script>) -> Vec<(i64, String, String)> {
+fn rows(connection: &mut ConnettoConnection<Script>) -> Vec<(i64, String, Option<String>)> {
     effects::table
         .order(effects::id)
         .load(connection.conn())
         .unwrap()
 }
 
-fn baseline() -> Vec<(i64, String, String)> {
+fn baseline() -> Vec<(i64, String, Option<String>)> {
     vec![
-        (10, "waiting".to_owned(), "server-stamp".to_owned()),
-        (20, "retained".to_owned(), "server-stamp".to_owned()),
+        (10, "waiting".to_owned(), Some("server-stamp".to_owned())),
+        (20, "retained".to_owned(), Some("server-stamp".to_owned())),
     ]
 }
 
-fn provisional() -> Vec<(i64, String, String)> {
+fn provisional() -> Vec<(i64, String, Option<String>)> {
     vec![
-        (10, "derived".to_owned(), "stamped".to_owned()),
-        (31, "provisional".to_owned(), "stamped".to_owned()),
+        (10, "derived".to_owned(), Some("stamped".to_owned())),
+        (31, "provisional".to_owned(), Some("stamped".to_owned())),
     ]
 }
 
@@ -299,12 +299,12 @@ async fn before_trigger_writes_report_only_the_application_table() {
     assert_eq!(connection.take_changed(), ["effects"]);
     assert_eq!(
         rows(&mut connection),
-        [(1, "plain".into(), "stamped".into())]
+        [(1, "plain".into(), Some("stamped".into()))]
     );
     let (client, pump) = connetto_client::ConnettoClient::with_pump(connection);
     let pump = tokio::spawn(pump);
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut query: connetto_client::LiveQuery<(i64, String, String)> = client
+        let mut query: connetto_client::LiveQuery<(i64, String, Option<String>)> = client
             .watch(effects::table.order(effects::id))
             .await
             .expect("watch stamped effects");
@@ -316,7 +316,7 @@ async fn before_trigger_writes_report_only_the_application_table() {
             })
             .await
             .expect("update effect 1");
-        while query.rows() != [(1, "refreshed".into(), "stamped".into())] {
+        while query.rows() != [(1, "refreshed".into(), Some("stamped".into()))] {
             query.changed().await.expect("refresh effect 1");
         }
         client.close().await;
@@ -520,8 +520,8 @@ async fn application_update_of_overlay_uploads_sparse_logical_change_until_its_o
     assert_eq!(
         rows(&mut alice),
         vec![
-            (10, "application".to_owned(), "stamped".to_owned()),
-            (20, "retained".to_owned(), "server-stamp".to_owned()),
+            (10, "application".to_owned(), Some("stamped".to_owned())),
+            (20, "retained".to_owned(), Some("server-stamp".to_owned())),
         ]
     );
     assert_eq!(rows(&mut bob)[0].1, "server-copy");
@@ -664,16 +664,16 @@ async fn moved_overlay_keys_and_revived_tombstones_keep_their_own_settlement_tag
     assert_eq!(
         rows(&mut alice),
         vec![
-            (11, "derived".to_owned(), "stamped".to_owned()),
-            (20, "revived".to_owned(), "stamped".to_owned()),
+            (11, "derived".to_owned(), Some("stamped".to_owned())),
+            (20, "revived".to_owned(), Some("stamped".to_owned())),
         ]
     );
     settle(&mut alice, &alice_server, moved_sequence).await;
     assert_eq!(
         rows(&mut alice),
         vec![
-            (10, "waiting".to_owned(), "server-stamp".to_owned()),
-            (20, "revived".to_owned(), "stamped".to_owned()),
+            (10, "waiting".to_owned(), Some("server-stamp".to_owned())),
+            (20, "revived".to_owned(), Some("stamped".to_owned())),
         ]
     );
     settle(&mut alice, &alice_server, revived_sequence).await;
@@ -761,9 +761,9 @@ async fn cancelled_primary_batch_restores_previous_overlay_rows_and_settlement_t
     assert_eq!(
         rows(&mut alice),
         vec![
-            (10, "derived".to_owned(), "stamped".to_owned()),
-            (31, "provisional".to_owned(), "stamped".to_owned()),
-            (32, "provisional".to_owned(), "stamped".to_owned()),
+            (10, "derived".to_owned(), Some("stamped".to_owned())),
+            (31, "provisional".to_owned(), Some("stamped".to_owned())),
+            (32, "provisional".to_owned(), Some("stamped".to_owned())),
         ]
     );
     assert_eq!(alice.push().await.unwrap(), None);
@@ -773,8 +773,12 @@ async fn cancelled_primary_batch_restores_previous_overlay_rows_and_settlement_t
     assert_eq!(
         rows(&mut alice),
         vec![
-            (10, "previous-application".to_owned(), "stamped".to_owned()),
-            (20, "retained".to_owned(), "server-stamp".to_owned()),
+            (
+                10,
+                "previous-application".to_owned(),
+                Some("stamped".to_owned())
+            ),
+            (20, "retained".to_owned(), Some("server-stamp".to_owned())),
         ]
     );
     settle(&mut alice, &alice_server, application_sequence).await;
@@ -1194,7 +1198,7 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
             "{outcome:?}"
         );
         let mut expected = baseline();
-        expected[0] = (10, "peer-new".to_owned(), "stamped".to_owned());
+        expected[0] = (10, "peer-new".to_owned(), Some("stamped".to_owned()));
         assert_eq!(rows(&mut fixture.receiver), provisional());
         assert_eq!(rows(&mut fixture.observer), expected);
         assert_no_upload(&mut fixture).await;
@@ -1244,7 +1248,7 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
             "{outcome:?}"
         );
         let mut expected = baseline();
-        expected[1] = (20, "peer-insert".to_owned(), "stamped".to_owned());
+        expected[1] = (20, "peer-insert".to_owned(), Some("stamped".to_owned()));
         assert_eq!(rows(&mut fixture.receiver), provisional());
         assert_eq!(rows(&mut fixture.observer), expected);
         assert_no_upload(&mut fixture).await;
@@ -1305,7 +1309,7 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
             )
             .unwrap();
         let mut expected = baseline();
-        expected[0].2 = "stamped".to_owned();
+        expected[0].2 = Some("stamped".to_owned());
         assert_eq!(rows(&mut fixture.receiver), provisional());
         assert_eq!(rows(&mut fixture.observer), expected);
         settle(&mut fixture.receiver, &fixture.server, fixture.sequence).await;

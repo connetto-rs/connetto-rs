@@ -211,7 +211,7 @@ fn manager_writing_to(
             .build()
             .expect("build materializer"),
         PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
-        RosterAuth::granting(CALLER).withholding(WITHHELD_ID),
+        RosterAuth::granting(CALLER, crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(writes, PG_DDL).expect("write target"),

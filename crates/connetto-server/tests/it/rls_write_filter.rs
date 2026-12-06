@@ -269,7 +269,7 @@ async fn rls_write_filter_applies_owned_and_refuses_foreign() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         target,
@@ -351,7 +351,7 @@ async fn a_re_delivered_refused_write_re_answers_the_refusal_from_the_record() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         target,
@@ -424,7 +424,7 @@ async fn rls_write_filter_refuses_handing_a_row_to_another_owner() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         target,
@@ -504,7 +504,7 @@ async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() 
             // Admit the unnamed caller so the seq-1 refusal comes from Postgres, not from
             // here. If the stand-in refused it, both inserts would fail the same way and
             // the test would prove nothing about the capability.
-            RosterAuth::granting(KEY)
+            RosterAuth::granting(KEY, crate::served_tables(PG_DDL))
                 .and_the_unnamed_caller()
                 .withholding(WITHHELD_ID),
             Arc::new(TestGrantChecker),

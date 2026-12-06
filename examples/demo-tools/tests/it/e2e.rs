@@ -12,8 +12,7 @@
 //! and it fans back out over CDC to a second client. This is the product spine
 //! end to end, unlike the in-process session tests.
 //!
-//! Needs Docker: the fixture starts its own Postgres, its own `OpenFGA`, and
-//! its own OIDC provider. Cargo builds both binaries for this target.
+//! The fixture needs Docker for Postgres and its OIDC provider.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -627,7 +626,7 @@ async fn e2e_two_clients_snapshot_live_and_reconnect() {
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let secs = Duration::from_secs(20);
     let (_server, ports) = start_server(&auth_stack, secs, |ports, auth_pairs| {
         spawn_server_cfg(
@@ -707,7 +706,7 @@ async fn e2e_client_write_lands_in_pg_and_fans_out() {
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let secs = Duration::from_secs(20);
     let (_server, ports) = start_server(&auth_stack, secs, |ports, auth_pairs| {
         spawn_server_cfg(
@@ -810,7 +809,7 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
 
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
 
-    let authorization = Authorization::provision(&fixture, OWNED_POLICIES).await;
+    let authorization = Authorization::new(OWNED_POLICIES);
     let secs = Duration::from_secs(20);
     let (_server, ports) = start_server(&auth_stack, secs, |ports, auth_pairs| {
         spawn_server_cfg(
@@ -893,7 +892,7 @@ async fn e2e_a_taken_port_starts_the_server_again_on_fresh_ports() {
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let mut taken: Option<(Ports, std::net::TcpListener)> = None;
     let reserve = || {
         let ports = Ports::reserve();
@@ -959,7 +958,7 @@ async fn e2e_unrestricted_table_delivers_without_policy() {
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let secs = Duration::from_secs(20);
     let (_server, ports) = start_server(&auth_stack, secs, |ports, auth_pairs| {
         spawn_server_cfg(
@@ -1142,7 +1141,7 @@ async fn e2e_startup_refuses_a_reconnect_log_without_its_commit_table() {
     // Auth is configured so the boot reaches the change-log preflight, where the missing commit table refuses.
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let mut extra: Vec<(&str, &str)> = auth_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1373,7 +1372,7 @@ async fn e2e_startup_refuses_two_github_providers() {
     // The auth stack's keys and authorization store carry the boot to the build.
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let mut extra: Vec<(&str, &str)> = auth_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1424,7 +1423,7 @@ async fn e2e_startup_refuses_unparsable_pool_size_and_cookie_mode() {
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
 
     // A pool size that is not a number refuses at the parse.
     {
@@ -1545,7 +1544,7 @@ async fn e2e_server_logs_json_to_stdout_with_the_connection_context() {
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let secs = Duration::from_secs(20);
     let (server, ports) = start_server(&auth_stack, secs, |ports, auth_pairs| {
         let mut command = Command::new(server_bin());
@@ -1645,7 +1644,7 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     // The server refuses to start without the audit table, which
     // start_server reports as an exit.
     let (_server, ports) =
@@ -1806,7 +1805,7 @@ async fn e2e_content_routes_mount_on_the_auth_listener() {
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let (_server, ports) =
         start_server(&auth_stack, Duration::from_secs(30), |ports, auth_pairs| {
             let content_base = ports.auth_base();
@@ -1897,10 +1896,6 @@ async fn e2e_content_startup_refuses_a_deployment_without_the_file_tables() {
             key_path.to_str().expect("utf-8 path"),
         ),
     ]);
-    let fga_url = fixture.fga_url().await.to_owned();
-    let (_channel, fga_store) = fixture.fga_store().await;
-    envs.push(("CONNETTO_FGA_URL", fga_url.as_str()));
-    envs.push(("CONNETTO_FGA_STORE", fga_store.as_str()));
     let output = run_server_exit_output(&url, Some(&reader_url), &envs).await;
     assert!(
         !output.status.success(),
@@ -1982,8 +1977,6 @@ async fn e2e_content_startup_names_each_refused_setting() {
     std::fs::write(&junk_key, [0u8; 16]).expect("write the junk key");
     let missing_key = "/tmp/connetto-r69-definitely-not-a-key.pem";
 
-    let fga_url = fixture.fga_url().await.to_owned();
-    let (_channel, fga_store) = fixture.fga_store().await;
     let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
         (
             vec![
@@ -2042,8 +2035,6 @@ async fn e2e_content_startup_names_each_refused_setting() {
             "CONNETTO_CONTENT_KEY",
             key_path.to_str().expect("utf-8 path"),
         ));
-        envs.push(("CONNETTO_FGA_URL", fga_url.as_str()));
-        envs.push(("CONNETTO_FGA_STORE", fga_store.as_str()));
         envs.extend(extra);
         let output = run_server_exit_output(&url, Some(&reader_url), &envs).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2105,7 +2096,7 @@ async fn e2e_content_ticket_round_trips_over_a_live_session() {
     generate_ticket_key(&key_path);
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let secs = Duration::from_secs(30);
     let (_server, ports) = start_server(&auth_stack, secs, |ports, auth_pairs| {
         let content_base = ports.auth_base();

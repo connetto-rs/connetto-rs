@@ -125,7 +125,7 @@ fn manager(
             .build()
             .expect("build materializer"),
         PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
-        RosterAuth::granting_nobody(),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
         pg_write_target::<ConnettoDefaults>(pool, PG_DDL).expect("build write target"),

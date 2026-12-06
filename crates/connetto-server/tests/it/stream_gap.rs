@@ -300,7 +300,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
             .expect("build materializer"),
         NoSnapshot,
         // This suite opens no subscription, so the policy is never consulted.
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         connetto_server::NoConnector,
         pg_write_target::<ConnettoDefaults>(admin.clone(), PG_DDL).expect("build write target"),

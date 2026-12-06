@@ -83,7 +83,7 @@ async fn manager_under(fixture: &Fixture, policy: &str, session: SessionConfig) 
             .build()
             .expect("build materializer"),
         PgSnapshotSource::from_ddl(admin.clone(), PG_DDL).expect("snapshot source"),
-        RosterAuth::granting_nobody(),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(reader),
         pg_write_target::<ConnettoDefaults>(admin, PG_DDL).expect("build write target"),

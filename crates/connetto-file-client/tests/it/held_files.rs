@@ -180,14 +180,16 @@ fn manager(
     signer: &Signer,
 ) -> Arc<Manager> {
     let pool = fixture.admin().clone();
+    let materializer = Materializer::builder(ddl)
+        .with_write_catalog(RuntimeWritableCatalog::builder().writable("photos").build())
+        .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
-        Materializer::builder(ddl)
-            .with_write_catalog(RuntimeWritableCatalog::builder().writable("photos").build())
-            .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
-            .build()
-            .expect("build materializer"),
+        materializer,
         PgSnapshotSource::from_ddl(pool.clone(), ddl).expect("snapshot source"),
-        RosterAuth::granting("token"),
+        RosterAuth::granting("token", tables),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
         pg_write_target::<ConnettoDefaults>(pool, ddl).expect("build write target"),

@@ -8,10 +8,7 @@
 //! returns a throughput figure beside the share of that stretch the dispatch
 //! path spent blocked on the materializer lock, which is part B's measurement.
 //!
-//! The run uses the RLS policy so the authorization counter counts real
-//! per-subscriber Postgres round trips, which is the cost R5b exists to
-//! remove. The reader role sees every row (the table carries no policy), so
-//! every subscriber receives every event and the per-event counts are exact.
+//! Authorization transactions are counted on the policy's connection pool.
 
 use std::fmt;
 use std::sync::Arc;
@@ -21,20 +18,16 @@ use std::time::{Duration, Instant};
 use connetto_core::messages::BulkMessage;
 use connetto_core::traits::IncomingFrame;
 use connetto_server::CallerMappings;
+use connetto_server::builder::AuthorizationConnections;
 use connetto_server::counters::{self, CountersSnapshot};
-use connetto_server::openfga::{
-    Counted, FactSource, FgaAuth, ModelSubject, StoreUpkeep, Translated,
-};
+use connetto_server::rules::Rules;
 use connetto_server::{
-    PgSnapshotSource, RequestGuard, RlsAuth, RuntimeWritableCatalog, SessionConfig,
+    Authorization, PgSnapshotSource, RequestGuard, RuntimeWritableCatalog, SessionConfig,
 };
 use diesel::sql_query;
 use diesel_async::AsyncPgConnection;
+use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use openfga_client::client::OpenFgaServiceClient;
-use rls2fga::translator::Translator;
-use subql::backend::Postgres;
-use subql::visibility::openfga::OpenFgaPolicy;
 
 use crate::{
     Client, Fixture, HarnessAuth, PUBLICATION, Server, ServerConfig, drop_slot, pool_for,
@@ -408,21 +401,6 @@ pub async fn fanout_run(
     run_through(fixture, subscribers, events, shape, Executor::Shipped).await
 }
 
-/// The same run with both executors answering every question, delivering on the
-/// shipped one.
-///
-/// Its own entry point rather than a flag on the one above, because a parity
-/// run asks Postgres once per watcher per event and so cannot also be the run
-/// that asserts those round trips are gone.
-pub async fn fanout_parity_run(
-    fixture: &Fixture,
-    subscribers: u64,
-    events: u64,
-    shape: PolicyShape,
-) -> FanoutRun {
-    run_through(fixture, subscribers, events, shape, Executor::Both).await
-}
-
 async fn run_through(
     fixture: &Fixture,
     subscribers: u64,
@@ -784,18 +762,9 @@ async fn provision(fixture: &Fixture, shape: PolicyShape) -> Server {
     provision_with(fixture, shape, Executor::Shipped, None, None).await
 }
 
-/// Which executor a run serves through.
-///
-/// Separate runs rather than one, because the two measure different things and
-/// mixing them makes each number mean less. A parity run asks Postgres once per
-/// watcher per event, which is exactly the cost the counter runs exist to
-/// assert is gone, so a parity run cannot also be a counter run.
 #[derive(Debug, Clone)]
 enum Executor {
-    /// The shipped one alone, which is what the counters measure.
     Shipped,
-    /// Both, delivering on the shipped one, which is what parity measures.
-    Both,
     /// The shipped one behind a flag a test lowers, for an outage run.
     Reachable(Arc<AtomicBool>),
 }
@@ -820,27 +789,32 @@ async fn provision_with(
     );
     statements.push("GRANT USAGE ON SCHEMA public TO r0_reader".into());
     statements.push("GRANT SELECT ON ALL TABLES IN SCHEMA public TO r0_reader".into());
-    // A row before the store is loaded, so the facts the service answers from
-    // exist by the time a subscriber asks.
     statements.push(shape.insert(0, ""));
     let borrowed: Vec<&str> = statements.iter().map(String::as_str).collect();
     fixture.setup(&borrowed).await;
+    fixture.setup_roles(crate::FIXTURE_ROLES).await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated TO r0_reader WITH INHERIT FALSE, SET TRUE").await;
     let reader_pool = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
-    // The model's catalog carries the registry and bookkeeping tables, so
-    // every catalog this server builds reads the same composed text and
-    // numbers the tables alike (R77 decision 11).
+    // Keep catalog table IDs aligned across the policy and materializer.
     let engine_ddl = crate::engine_ddl(shape.ddl());
     let snapshot = PgSnapshotSource::from_ddl(reader_pool.clone(), &engine_ddl)
         .expect("snapshot source")
         .with_publication(PUBLICATION);
-    let (fga, upkeep, translator) = fga_auth(fixture, shape).await;
-    let compared = matches!(executor, Executor::Both);
+    let rules = Rules::of::<String, crate::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            shape.ddl(),
+            shape.policies(),
+            crate::FIXTURE_ROLES,
+            crate::FIXTURE_READER,
+        ),
+        true,
+    )
+    .expect("fixture policy rules");
+    let policy_pool = authorization_pool(&with_user(fixture.admin_url(), READER, READER)).await;
+    let policy = Authorization::new(&rules, policy_pool).expect("fixture authorization");
     let auth = match executor {
-        Executor::Shipped | Executor::Both => HarnessAuth::fga(fga, upkeep),
-        // An outage run stages the service going away, so a second opinion that
-        // keeps answering would report a disagreement on every held event. It
-        // is the one run that compares nothing.
-        Executor::Reachable(flag) => HarnessAuth::reachable(flag, fga, upkeep),
+        Executor::Shipped => HarnessAuth::shipped(policy),
+        Executor::Reachable(flag) => HarnessAuth::reachable(flag, policy),
     };
     // The binary always carries the deployment's caller pairing, so a fixture
     // that names none gets the canonical one.
@@ -852,89 +826,29 @@ async fn provision_with(
                 .writable(shape.data_table())
                 .build(),
         )
-        .with_translation(translator, Some(caller))
+        .with_deployment(rules.deployment().clone(), Some(caller))
         .with_replication(shape.published().iter().copied());
     let config = match guard {
         Some(guard) => config.with_guard(guard),
         None => config,
     };
-    let server = spawn_server(
+    spawn_server(
         config,
         snapshot,
         auth,
         fixture.admin().clone(),
         fixture.admin().clone(),
     )
-    .await;
-    // Since R6 the comparison is asked where the two row versions are still
-    // told apart, at the delivery sites, rather than inside the policy: row-level
-    // security cannot answer about a previous version at all, so a wrapper over
-    // every question would report a difference on each of them.
-    if compared {
-        server.install_second_opinion(Arc::new(
-            RlsAuth::from_ddl(reader_pool, &engine_ddl).expect("second opinion"),
-        ));
-    }
-    server
+    .await
 }
 
-/// Translate the fixture's policy, put it on the service with the facts behind
-/// it, and compose the executor the counters are read around.
-async fn fga_auth(
-    fixture: &Fixture,
-    shape: PolicyShape,
-) -> (crate::HarnessFga, Arc<dyn StoreUpkeep>, Translator) {
-    let (channel, store) = fixture.fga_store().await;
-    let translated = Translated::of::<String, connetto_server::defaults::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            shape.ddl(),
-            shape.policies(),
-            crate::FIXTURE_ROLES,
-            crate::FIXTURE_READER,
-        ),
-        true,
-    )
-    .expect("the fixture's policy is one rls2fga classifies");
-    let mut setup = OpenFgaServiceClient::new(channel.clone());
-    let model = translated
-        .install_model(&mut setup, &store)
+async fn authorization_pool(url: &str) -> Pool<AsyncPgConnection> {
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
+    Pool::builder()
+        .connection_customizer(Box::new(AuthorizationConnections))
+        .build(manager)
         .await
-        .expect("the service accepted the rules");
-    let loader = OpenFgaPolicy::<_, _, ModelSubject<String, String>, Postgres>::new(
-        translated.shapes_arc(),
-        setup,
-        store.clone(),
-        model.model(),
-    )
-    .expect("the index carries what the questions need");
-    translated
-        .load_into(&FactSource::owner(fixture.admin().clone()), &loader)
-        .await
-        .expect("the generated queries ran and the facts loaded");
-
-    let naming = translated.naming();
-    let (shapes, translator, reach) = translated.into_parts();
-
-    // The questions go through the counted transport and the setup above does
-    // not, so the counter reads change-path round trips alone.
-    let delegate = OpenFgaPolicy::new(
-        Arc::clone(&shapes),
-        OpenFgaServiceClient::new(Counted::new(channel)),
-        store,
-        model.model(),
-    )
-    .expect("the index carries what the questions need");
-    let auth = FgaAuth::new(Arc::clone(&shapes), delegate, naming);
-    // The store follows the change stream here exactly as it does in the
-    // binary, so a row written after the load reaches the service before it
-    // reaches a subscriber. Without it a cross-table policy would answer every
-    // new row from facts that were never written.
-    let upkeep = auth.upkeep(
-        reach,
-        translator.clone(),
-        FactSource::owner(fixture.admin().clone()),
-    );
-    (auth, upkeep, translator)
+        .expect("authorization pool")
 }
 
 /// Connect `subscribers` clients, each with one subscription over the whole

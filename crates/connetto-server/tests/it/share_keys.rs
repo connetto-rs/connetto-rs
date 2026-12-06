@@ -125,7 +125,7 @@ fn manager(fixture: &Fixture, snapshot: &KeyedSnapshot, settings: Settings) -> M
             .build()
             .expect("build materializer"),
         snapshot.clone(),
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

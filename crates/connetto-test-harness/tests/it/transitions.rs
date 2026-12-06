@@ -13,7 +13,7 @@
 //! replica here is the same SQLite file a client would hold: every patch that
 //! arrives is applied to it in order, and the assertions read rows back out.
 //!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! Needs Docker: the fixture starts its own Postgres.
 
 use std::time::Duration;
 

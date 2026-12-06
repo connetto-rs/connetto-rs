@@ -10,7 +10,7 @@
 //! to the end of each acknowledged commit, which is exactly the end the ingest
 //! recorded first, so the check a reconnect makes reads it as no gap.
 //!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! Needs Docker: the fixture starts its own Postgres.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
