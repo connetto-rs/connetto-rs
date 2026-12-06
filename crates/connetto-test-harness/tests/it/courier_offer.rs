@@ -333,7 +333,7 @@ async fn run_courier() {
 
     // Alice's device comes back, hears what bob couriered, and settles her
     // own queue from the server's record without a second apply.
-    let alice2 = connect_client(
+    let (alice2, mut alice_events) = connect_client_with_events(
         addr,
         last_used(&base, APP_ALICE),
         dir_a.path(),
@@ -341,7 +341,6 @@ async fn run_courier() {
         peer_listener,
     )
     .await;
-    let mut alice_events = alice2.client().events();
     let notices = next_event(&mut alice_events, BOUND, |event| {
         matches!(event, ClientEvent::WritesCouriered { .. })
     })

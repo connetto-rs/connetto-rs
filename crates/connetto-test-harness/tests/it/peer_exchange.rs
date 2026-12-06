@@ -340,7 +340,7 @@ async fn run_exchange() {
     );
 
     // Alice reconnects and pushes the offline queue.
-    let alice2 = connect_client(
+    let (alice2, mut alice_events) = connect_client_with_events(
         addr,
         last_used(&base, APP_ALICE),
         dir_a.path(),
@@ -351,7 +351,6 @@ async fn run_exchange() {
     wait_for_certificate(&alice2, BOUND)
         .await
         .expect("alice holds her device");
-    let mut alice_events = alice2.client().events();
     expect_removed_note_refusal(
         &mut alice_events,
         &alice2,
