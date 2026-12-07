@@ -7081,9 +7081,8 @@ where
         }
         for label in rows {
             let registered = self.register_again(state, &label, false).await;
-            let Some(row) = state.subs.get(&label) else {
-                continue;
-            };
+            // `rows` names held labels, and registering again never removes one.
+            let row = &state.subs[&label];
             let owner = (row.reg.consumer_id, row.reg.sub_id);
             let instruction = match registered {
                 Ok(()) => Outbound::Resnapshot {
