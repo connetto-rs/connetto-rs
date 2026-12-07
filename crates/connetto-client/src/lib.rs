@@ -2798,6 +2798,21 @@ pub(crate) fn register_bot_list(
     .map_err(|e| ClientError::Session(format!("registering the bot list function: {e}")))
 }
 
+/// Register the replica function of each of [`connetto_core::UNBOUND_SETTINGS`],
+/// answering `NULL` as the server reads the setting no request binds, so a
+/// translated policy reading one reads it as unset on the replica too.
+fn register_unbound_settings(db: &mut SqliteConnection) -> Result<(), ClientError> {
+    for (setting, function) in connetto_core::UNBOUND_SETTINGS {
+        db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _, _>(
+            function,
+            SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
+            || None::<String>,
+        )
+        .map_err(|e| ClientError::Session(format!("registering the {setting} function: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Registers [`connetto_core::WRITE_EXEMPTION_FUNCTION`] and
 /// [`outbox::UNRECORDED_FUNCTION`] backed by `flags`, on every replica
 /// connection whether or not the schema names them.
@@ -5964,6 +5979,7 @@ where
         register_write_flags(&mut db, &write_flags)?;
         // A person carries the wildcard, and a bot login reads its list here (R99).
         register_bot_list(&mut db, Some(connetto_core::BOT_LIST_WILDCARD.to_owned()))?;
+        register_unbound_settings(&mut db)?;
         let (prior, reset_resume) = install_replica_schema(&mut db, replica, boot, config)?;
         let resume = if reset_resume { None } else { resume };
         // An explicit resume cursor wins. Otherwise the replica remembers
