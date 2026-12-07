@@ -128,13 +128,29 @@ fn recorded_major(db: &mut SqliteConnection) -> Result<u32, ClientError> {
 }
 
 /// Whether `main` holds a table named `name`.
-fn has_table(db: &mut SqliteConnection, name: &str) -> Result<bool, ClientError> {
+pub(crate) fn has_table(db: &mut SqliteConnection, name: &str) -> Result<bool, ClientError> {
     let count: i64 = sqlite_catalog::table
         .filter(sqlite_catalog::kind.eq("table"))
         .filter(sqlite_catalog::name.eq(name))
         .count()
         .get_result(db)?;
     Ok(count > 0)
+}
+
+/// The bundle hash `main` records it was built from, absent when it records
+/// none.
+///
+/// # Errors
+///
+/// A database failure.
+pub(crate) fn built_from(db: &mut SqliteConnection) -> Result<Option<Vec<u8>>, ClientError> {
+    if !has_table(db, "_connetto_build")? {
+        return Ok(None);
+    }
+    Ok(connetto_build::table
+        .select(connetto_build::version)
+        .first(db)
+        .optional()?)
 }
 
 /// Read what an existing replica records against `build` and `version`.
@@ -151,14 +167,7 @@ pub(crate) fn read(
     version: &SchemaVersion,
 ) -> Result<Record, ClientError> {
     let recorded = recorded_major(db)?;
-    let hash: Option<Vec<u8>> = if has_table(db, "_connetto_build")? {
-        connetto_build::table
-            .select(connetto_build::version)
-            .first(db)
-            .optional()?
-    } else {
-        None
-    };
+    let hash = built_from(db)?;
     let Some(major) = Major::new(recorded) else {
         return Ok(Record::Unrecorded);
     };

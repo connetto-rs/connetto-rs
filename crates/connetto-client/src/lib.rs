@@ -160,6 +160,8 @@ pub use away::{
 };
 #[cfg(feature = "native-transport")]
 pub use builder::BackgroundOutcome;
+#[cfg(feature = "native-transport")]
+pub use builder::CoreStandaloneDurable;
 #[cfg(feature = "native-auth")]
 pub use builder::native::NativeSession;
 #[cfg(feature = "native-transport")]
@@ -5753,6 +5755,9 @@ fn install_replica_metadata(
     db.batch_execute(derived::DDL)?;
     overlay::install(db, config.shared_layout.as_deref())?;
     db.batch_execute(acked::ACKED_DDL)?;
+    if config.standalone.is_some() {
+        standalone::mark_standalone(db)?;
+    }
     let added = [
         "ALTER TABLE _connetto_meta ADD COLUMN cursor_subjects BLOB",
         "ALTER TABLE _connetto_pending ADD COLUMN major INTEGER",

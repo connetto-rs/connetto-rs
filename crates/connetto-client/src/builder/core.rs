@@ -41,6 +41,8 @@ use crate::replica::provision_replica_key;
 use crate::share_keys::{
     ErasedShareKeyStore, ShareKeyPersistence, ShareKeySet, ShareKeyStore, share_key_record,
 };
+#[cfg(feature = "native-transport")]
+use crate::standalone::Found;
 use crate::standalone::{Snapshot, StandaloneRefusal};
 use crate::{AccessTokenSource, ClientConfig, ClientError, ConnettoConnection, ContentHooks};
 use crate::{GateAskOutcome, GateMechanism};
@@ -885,7 +887,9 @@ where
 /// The replica acts as the snapshot's identity, a write its policies and
 /// triggers accept is final where it commits, and the connection states
 /// [`SyncStatus::Standalone`](connetto_core::messages::SyncStatus::Standalone).
-/// The terminals open in memory, so every open starts from the seed.
+/// The terminals open in memory, so every open starts from the seed, and
+/// `durable` moves the build to a replica file that keeps the visitor's
+/// writes.
 pub struct CoreStandalone<T: Transport> {
     base: Base<T, ()>,
     snapshot: Snapshot,
@@ -923,6 +927,39 @@ where
     /// when the snapshot was built for another bundle, and [`ClientError`] on
     /// a database failure or a seed the replica cannot apply.
     pub fn open_driven(self) -> Result<ConnettoConnection<T>, ClientError> {
+        let (schema, config) = self.parts(Custody::Ephemeral)?;
+        let tier = schema.local_tier_ddl().map(str::to_owned);
+        let replica = in_memory_replica(tier.as_deref());
+        let mut connection = open_driven_core(&replica, &schema, &config, true, None, None)?;
+        connection.apply_seed()?;
+        Ok(connection)
+    }
+
+    /// Move to the durable stage, a replica file located by `place` from
+    /// the snapshot's replica name, under a key `key_store` holds or the
+    /// first boot mints.
+    #[cfg(feature = "native-transport")]
+    #[must_use]
+    pub fn durable<P, KS>(self, place: P, key_store: KS) -> CoreStandaloneDurable<T, KS, P>
+    where
+        P: ReplicaPlace,
+        KS: ReplicaKeyStore<Error = ClientError> + MaybeSend + 'static,
+    {
+        CoreStandaloneDurable {
+            standalone: self,
+            place,
+            key_store,
+        }
+    }
+
+    /// The schema this build opens and the config the snapshot's identity
+    /// makes under `custody`, its client id the replica name.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::AnotherBundle`]
+    /// when the snapshot was built for another bundle.
+    fn parts(self, custody: Custody) -> Result<(SyncSchema, ClientConfig), ClientError> {
         let Self { base, snapshot } = self;
         let (caller, replica_name, bundle, seed) = snapshot.into_parts();
         let build = base.schema.version();
@@ -938,17 +975,148 @@ where
             &replica_name,
             None,
             Some(&caller),
-            Custody::Ephemeral,
+            custody,
         );
         let config = fold_config_aspects(config, base.share_keys)
             .with_optional_content_hooks(base.content_hooks)
             .with_standalone(seed);
-        let tier = base.schema.local_tier_ddl().map(str::to_owned);
-        let replica = in_memory_replica(tier.as_deref());
-        let mut connection = open_driven_core(&replica, &base.schema, &config, true, None, None)?;
-        connection.apply_seed()?;
+        Ok((base.schema, config))
+    }
+}
+
+/// The durable stage of a standalone build, a replica file under a key
+/// minted on the device, booted from the snapshot it records (R121).
+///
+/// A boot opens a replica recording this snapshot as it is, lands a changed
+/// seed of the same bundle as a delivery, lands the seed on a replica whose
+/// first boot stopped before it, and wipes a replica of another bundle or
+/// one whose key is gone before landing the seed afresh, since a standalone
+/// replica holds no unsynced write. A replica with a server at the same
+/// place is refused, since its unsynced writes would be lost.
+#[cfg(feature = "native-transport")]
+pub struct CoreStandaloneDurable<T: Transport, KS, P> {
+    standalone: CoreStandalone<T>,
+    place: P,
+    key_store: KS,
+}
+
+#[cfg(feature = "native-transport")]
+impl<T, KS, P> CoreStandaloneDurable<T, KS, P>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: Display,
+    KS: ReplicaKeyStore<Error = ClientError> + MaybeSend + 'static,
+    P: ReplicaPlace + MaybeSend + 'static,
+{
+    /// Boot the replica file, returning the running client beside the pump
+    /// future that keeps it running. The pump dials nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_driven`](Self::open_driven).
+    pub async fn open_with_pump(self) -> Result<(CoreClient<T>, CorePump), ClientError> {
+        let path = self
+            .place
+            .locate(self.standalone.snapshot.replica_name())?
+            .url;
+        registered(
+            Some(path),
+            Box::pin(async move {
+                let custody = custody_of(&[self.key_store.protection()]);
+                let (client, pump) = ConnettoClient::with_pump(self.open_driven().await?);
+                let pump: CorePump = Box::pin(pump);
+                Ok((
+                    CoreClient {
+                        client,
+                        content: None,
+                        custody,
+                    },
+                    pump,
+                ))
+            }),
+        )
+        .await
+    }
+
+    /// Boot the replica file, returning the unstarted connection for a
+    /// caller that drives it frame by frame.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::AnotherBundle`]
+    /// when the snapshot was built for another bundle, with
+    /// [`StandaloneRefusal::NotStandalone`] when a replica with a server is
+    /// at the place, [`ClientError::ReplicaUndecryptable`] when the file
+    /// does not open under the key the store holds, and [`ClientError`] on a
+    /// key, database or wipe failure or a seed the replica cannot apply.
+    pub async fn open_driven(self) -> Result<ConnettoConnection<T>, ClientError> {
+        let Self {
+            standalone,
+            place,
+            key_store,
+        } = self;
+        let (schema, config) = standalone.parts(custody_of(&[key_store.protection()]))?;
+        let replica_name = &config.client_id;
+        let mut located = place.locate(replica_name)?;
+        let stored = match key_store.load(&located.record).await {
+            Err(ClientError::ReplicaKeyLost) => None,
+            stored => stored?,
+        };
+        let key = if let Some(key) = stored {
+            key
+        } else {
+            if located.exists {
+                wipe_standalone(&located, "its key is gone")?;
+                located = place.locate(replica_name)?;
+            }
+            mint_key(&key_store, &located.record).await?
+        };
+        let found = if located.exists {
+            Some(crate::standalone::inspect(
+                &located.url,
+                &key,
+                &schema.version(),
+            )?)
+        } else {
+            None
+        };
+        // Outer `Some` for a standalone replica of this bundle to open as it
+        // is, inner `Some` for the seed it recorded.
+        let recorded = match found {
+            Some(Found::WithServer) => {
+                return Err(ClientError::Standalone(StandaloneRefusal::NotStandalone));
+            }
+            Some(Found::Rebuild) => {
+                wipe_standalone(&located, "it holds no standalone replica of this bundle")?;
+                None
+            }
+            Some(Found::Unseeded) => Some(None),
+            Some(Found::Seeded(recorded)) => Some(Some(recorded)),
+            None => None,
+        };
+        let fresh = recorded.is_none();
+        let tier = schema.local_tier_ddl().map(str::to_owned);
+        let replica = open_encrypted_replica(&located.url, &key, fresh, tier.as_ref(), None)?;
+        let mut connection = open_driven_core(&replica, &schema, &config, fresh, None, None)?;
+        match recorded.flatten() {
+            Some(recorded) => connection.merge_seed(&recorded)?,
+            None => connection.apply_seed()?,
+        }
         Ok(connection)
     }
+}
+
+/// Delete a standalone replica its boot cannot open as it is, which loses
+/// nothing, since a standalone replica holds no unsynced write.
+#[cfg(feature = "native-transport")]
+fn wipe_standalone(located: &Located, reason: &str) -> Result<(), ClientError> {
+    tracing::info!(
+        replica = %located.url,
+        reason,
+        "starting the standalone replica again from its snapshot"
+    );
+    crate::teardown::purge_replica(std::path::Path::new(&located.url), &[], true)
+        .map_err(|err| ClientError::Session(format!("wiping a standalone replica: {err}")))
 }
 
 /// Where a durable replica lives on one platform.

@@ -8,22 +8,30 @@
 //! again.
 
 use core::fmt::Display;
+use std::sync::Arc;
 
 use connetto_core::bots::BotList;
 use connetto_core::schema::SchemaVersion;
 use connetto_core::sql::quote_ident;
 use connetto_core::traits::Transport;
+use diesel::SqliteConnection;
 use diesel::connection::SimpleConnection as _;
-use diesel::{Connection as _, SqliteConnection};
+use diesel::prelude::*;
 use diesel_sqlite_session::SqliteSessionExt as _;
 use serde::Serialize;
 
 use crate::builder::REPLICA_PREFIX;
 use crate::caller_binding::AuthorBinding;
 use crate::{
-    ClientError, ConnettoConnection, ExemptWrites, LOCAL_SCHEMA, is_internal_table,
+    ClientConfig, ClientError, ConnettoConnection, ExemptWrites, LOCAL_SCHEMA, is_internal_table,
     replica_db_name, schema_ddl_rows, server_wins,
 };
+
+#[cfg(feature = "native-transport")]
+mod durable;
+
+#[cfg(feature = "native-transport")]
+pub(crate) use durable::{Found, inspect};
 
 /// What a standalone replica boots from, the identity it acts as, the bundle
 /// version it was built for and the rows it starts with.
@@ -124,7 +132,9 @@ pub enum StandaloneRefusal {
     /// An archive import, whose unsynced writes would have nowhere to go.
     #[error("a standalone replica imports no archive")]
     Import,
-    /// A reset or a colleague call, which only a standalone replica serves.
+    /// A reset or a colleague call, which only a standalone replica serves,
+    /// or a standalone boot over a replica with a server, whose unsynced
+    /// writes the boot would lose.
     #[error("the replica was not booted from a snapshot")]
     NotStandalone,
 }
@@ -142,7 +152,8 @@ where
     /// Apply the snapshot's seed as a first sync applies a server's
     /// snapshot, rewritten onto the physical tables and landing under the
     /// write exemption with the server-wins resolver, so no policy judges a
-    /// seeded row and no translated trigger fires for one.
+    /// seeded row and no translated trigger fires for one. The replica
+    /// records the seed in the same transaction.
     ///
     /// # Errors
     ///
@@ -150,10 +161,13 @@ where
     /// on a replica with a server, and [`ClientError`] when the seed does not
     /// decompress or the replica cannot apply it.
     pub(crate) fn apply_seed(&mut self) -> Result<(), ClientError> {
-        let seed = self.physical_seed()?;
+        let snapshot = self.snapshot_seed()?;
+        let seed = Self::physical(&self.config, &snapshot)?;
         let _exempt = ExemptWrites::raise(&self.write_flags);
-        self.db
-            .transaction(|connection| land_seed(connection, seed.as_deref()))
+        self.db.transaction(|connection| {
+            land_seed(connection, seed.as_deref())?;
+            record_seed(connection, &snapshot)
+        })
     }
 
     /// Put the replica back to its snapshot, every synced and device-private
@@ -200,6 +214,19 @@ where
         Ok(())
     }
 
+    /// The seed the snapshot carries, compressed under logical names.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::NotStandalone`]
+    /// on a replica with a server.
+    fn snapshot_seed(&self) -> Result<Arc<[u8]>, ClientError> {
+        self.config
+            .standalone
+            .clone()
+            .ok_or(ClientError::Standalone(StandaloneRefusal::NotStandalone))
+    }
+
     /// The seed the config holds, decompressed and rewritten onto the
     /// physical tables, absent when it holds no row.
     ///
@@ -209,16 +236,22 @@ where
     /// on a replica with a server, and [`ClientError`] when the seed does not
     /// decompress or does not rewrite onto the physical tables.
     fn physical_seed(&self) -> Result<Option<Vec<u8>>, ClientError> {
-        let seed = self
-            .config
-            .standalone
-            .as_ref()
-            .ok_or(ClientError::Standalone(StandaloneRefusal::NotStandalone))?;
-        let bytes = zstd::decode_all(&seed[..])?;
+        Self::physical(&self.config, &self.snapshot_seed()?)
+    }
+
+    /// `seed` decompressed and rewritten onto the physical tables `config`
+    /// names, absent when it holds no row.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the seed does not decompress or does not rewrite
+    /// onto the physical tables.
+    fn physical(config: &ClientConfig, seed: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
+        let bytes = zstd::decode_all(seed)?;
         if bytes.is_empty() {
             return Ok(None);
         }
-        Self::to_physical(&self.config, bytes).map(Some)
+        Self::to_physical(config, bytes).map(Some)
     }
 
     /// Run `write` as one transaction as `colleague` writes it, row-level
@@ -294,4 +327,45 @@ fn land_seed(connection: &mut SqliteConnection, seed: Option<&[u8]>) -> Result<(
             .map_err(|err| ClientError::Apply(err.to_string())),
         None => Ok(()),
     }
+}
+
+/// The seed a standalone replica was booted from, `NULL` until it lands.
+/// The row is written with the schema, so a durable boot tells a standalone
+/// replica whose seed never landed from a replica with a server.
+const RECORD_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_standalone \
+    (id INTEGER PRIMARY KEY CHECK (id = 1), seed BLOB)";
+
+diesel::table! {
+    /// The seed a standalone replica was booted from.
+    #[sql_name = "_connetto_standalone"]
+    standalone_record (id) {
+        /// Always 1.
+        id -> Integer,
+        /// The seed as the snapshot carries it, compressed under logical
+        /// table names, absent until it lands.
+        seed -> Nullable<Binary>,
+    }
+}
+
+/// Mark the replica as a standalone one whose seed has not landed, in the
+/// transaction that installs its schema. A replica already marked keeps its
+/// recorded seed.
+///
+/// # Errors
+///
+/// A database failure.
+pub(crate) fn mark_standalone(connection: &mut SqliteConnection) -> Result<(), ClientError> {
+    connection.batch_execute(RECORD_DDL)?;
+    diesel::insert_or_ignore_into(standalone_record::table)
+        .values(standalone_record::id.eq(1))
+        .execute(connection)?;
+    Ok(())
+}
+
+/// Record `seed` as the one the replica was booted from.
+fn record_seed(connection: &mut SqliteConnection, seed: &[u8]) -> Result<(), ClientError> {
+    diesel::update(standalone_record::table.find(1))
+        .set(standalone_record::seed.eq(seed))
+        .execute(connection)?;
+    Ok(())
 }
