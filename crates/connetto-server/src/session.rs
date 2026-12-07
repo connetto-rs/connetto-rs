@@ -1653,12 +1653,25 @@ impl SendQueue {
 
 /// A frame queued for a session's outbound path.
 enum Outbound {
-    /// A live row patch (bulk plane, credit-gated).
-    Live(LivePatch, Option<connetto_core::messages::WritesSettled>),
-    SnapshotLive(LivePatch),
+    /// A live row patch (bulk plane, credit-gated) for the registration
+    /// `owner`, behind the writes-settled marker it carries.
+    Live {
+        patch: LivePatch,
+        marker: Option<connetto_core::messages::WritesSettled>,
+        owner: RowOwner,
+    },
+    /// A membership move's patch for the registration `owner`.
+    SnapshotLive {
+        patch: LivePatch,
+        owner: RowOwner,
+    },
     WritesSettled(connetto_core::messages::WritesSettled),
-    /// An aggregate value update (control plane, never credit-gated).
-    Aggregate(AggregateUpdate),
+    /// An aggregate value update (control plane, never credit-gated) for the
+    /// computed subscription `owner`.
+    Aggregate {
+        update: AggregateUpdate,
+        owner: SubscriptionId,
+    },
     /// A fatal close: the pump sends it as a control frame and ends the
     /// session (revocation and supersession arrive this way).
     Fatal(FatalError),
@@ -1705,6 +1718,12 @@ enum Outbound {
         /// How the refusal is answered.
         refusal: Refusal,
     },
+    /// End the computed subscription `owner`, telling the client `detail`.
+    RefuseComputed {
+        sub_id: String,
+        owner: SubscriptionId,
+        detail: &'static str,
+    },
 }
 
 /// The row registration a queued instruction was issued for. A label outlives
@@ -1719,6 +1738,52 @@ fn holds_label<Id, Key>(state: &SessionState<Id, Key>, label: &str, owner: RowOw
         .subs
         .get(label)
         .is_some_and(|row| (row.reg.consumer_id, row.reg.sub_id) == owner)
+}
+
+/// Whether the computed subscription labelled `label` is still the one `owner`
+/// names.
+fn holds_computed<Id, Key>(
+    state: &SessionState<Id, Key>,
+    label: &str,
+    owner: SubscriptionId,
+) -> bool {
+    state
+        .computed_subs
+        .get(label)
+        .is_some_and(|computed| computed.id == owner)
+}
+
+/// Hand `marker` to the client behind the patches its credits hold back.
+async fn send_settled<T: Transport, Id, Key>(
+    transport: &mut T,
+    state: &mut SessionState<Id, Key>,
+    marker: connetto_core::messages::WritesSettled,
+) -> Result<(), SessionError> {
+    enqueue_and_flush(
+        transport,
+        &mut state.credits,
+        &mut state.pending,
+        &state.outbound.queue,
+        Deliverable::WritesSettled(marker),
+    )
+    .await
+    .map_err(transport_err)
+}
+
+/// Discard `patch`, issued for a registration that no longer holds its label,
+/// still sending its `marker`, because a marker is the writer's one answer for
+/// its writes.
+async fn drop_stale_patch<T: Transport, Id, Key>(
+    transport: &mut T,
+    state: &mut SessionState<Id, Key>,
+    patch: &LivePatch,
+    marker: Option<connetto_core::messages::WritesSettled>,
+) -> Result<(), SessionError> {
+    state.outbound.queue.release(budgeted_bytes(patch));
+    match marker {
+        Some(marker) => send_settled(transport, state, marker).await,
+        None => Ok(()),
+    }
 }
 
 /// How a refused or ended subscription is answered.
@@ -1864,12 +1929,12 @@ impl Outbound {
     /// A close counts nothing, so it is never refused.
     fn budgeted(&self) -> u64 {
         match self {
-            Self::Live(patch, marker) => {
+            Self::Live { patch, marker, .. } => {
                 budgeted_bytes(patch).saturating_add(marker.as_ref().map_or(0, settled_bytes))
             }
-            Self::SnapshotLive(patch) => budgeted_bytes(patch),
+            Self::SnapshotLive { patch, .. } => budgeted_bytes(patch),
             Self::WritesSettled(marker) => settled_bytes(marker),
-            Self::Aggregate(update) => OUTBOUND_ITEM_BYTES
+            Self::Aggregate { update, .. } => OUTBOUND_ITEM_BYTES
                 .saturating_add(len_bytes(update.sub_id.len()))
                 .saturating_add(match &update.change {
                     AggregateChange::Upsert { key, row } => {
@@ -1882,6 +1947,9 @@ impl Outbound {
                             .saturating_add(aggregate_row_bytes(row))
                     }),
                 }),
+            Self::RefuseComputed { sub_id, detail, .. } => OUTBOUND_ITEM_BYTES
+                .saturating_add(len_bytes(sub_id.len()))
+                .saturating_add(len_bytes(detail.len())),
             Self::Fatal(_) | Self::Drop => 0,
             // Rare and of any shape, so it is measured by its encoding.
             Self::Control(msg) => OUTBOUND_ITEM_BYTES.saturating_add(
@@ -1899,7 +1967,7 @@ impl Outbound {
     /// The bytes released once the run loop has handled this item. A live patch is released later, when it leaves the credit queue for the socket.
     fn released_when_handled(&self) -> u64 {
         match self {
-            Self::Live(..) | Self::SnapshotLive(_) | Self::WritesSettled(_) => 0,
+            Self::Live { .. } | Self::SnapshotLive { .. } | Self::WritesSettled(_) => 0,
             other => other.budgeted(),
         }
     }
@@ -4584,9 +4652,10 @@ where
                 Transition::Withdraw => withdrawal.clone().unwrap_or(patch.payload_zstd),
                 _ => patch.payload_zstd,
             };
+            let owner = route.owner();
             let live = LivePatch::new(route.label, Cursor::new(cursor), payload);
             // A dropped session receiver just means the client is gone.
-            self.queue_live(event.position().xid(), &route.tx, live)
+            self.queue_live(event.position().xid(), &route.tx, live, owner)
                 .await;
         }
         Ok(())
@@ -4846,13 +4915,26 @@ where
         }
         let live = LivePatch::new(route.label.clone(), Cursor::new(cursor.to_vec()), payload);
         // A dropped session receiver just means the client is gone.
-        let _ = route.tx.send(Outbound::SnapshotLive(live));
+        let _ = route.tx.send(Outbound::SnapshotLive {
+            patch: live,
+            owner: route.owner(),
+        });
         true
     }
 
-    async fn queue_live(&self, transaction: PgXid, outbound: &OutboundTx, patch: LivePatch) {
+    async fn queue_live(
+        &self,
+        transaction: PgXid,
+        outbound: &OutboundTx,
+        patch: LivePatch,
+        owner: RowOwner,
+    ) {
         if !self.pending_writes.lock().contains_key(&transaction.0) {
-            let _ = outbound.send(Outbound::Live(patch, None));
+            let _ = outbound.send(Outbound::Live {
+                patch,
+                marker: None,
+                owner,
+            });
             return;
         }
         let writers = self.writer_sessions.lock().await;
@@ -4873,20 +4955,25 @@ where
                     if session.tx.tx.same_channel(&outbound.tx)
                         && write.delivered.insert(session.connection_num)
                     {
-                        let _ = outbound.send(Outbound::Live(
+                        let _ = outbound.send(Outbound::Live {
                             patch,
-                            Some(connetto_core::messages::WritesSettled {
+                            marker: Some(connetto_core::messages::WritesSettled {
                                 writer: binding.writer,
                                 through_seq: *sequence,
                                 before_patch: true,
                             }),
-                        ));
+                            owner,
+                        });
                         return;
                     }
                 }
             }
         }
-        let _ = outbound.send(Outbound::Live(patch, None));
+        let _ = outbound.send(Outbound::Live {
+            patch,
+            marker: None,
+            owner,
+        });
     }
 
     async fn settle_commit(&self, transaction: PgXid) {
@@ -5316,14 +5403,11 @@ where
             let route = { self.computed_routes.lock().await.remove(&subscription) };
             let Some(route) = route else { continue };
             self.materializer.lock().await.unregister(subscription);
-            let _ = route
-                .tx
-                .send(Outbound::Control(ControlMessage::NonFatalError(
-                    NonFatalError {
-                        related_to: Some(route.label),
-                        detail: SUBSCRIPTION_REFUSED_SCHEMA.to_owned(),
-                    },
-                )));
+            let _ = route.tx.send(Outbound::RefuseComputed {
+                sub_id: route.label,
+                owner: subscription,
+                detail: SUBSCRIPTION_REFUSED_SCHEMA,
+            });
         }
         Ok(())
     }
@@ -5575,7 +5659,10 @@ where
             sub_id: route.label,
             change: change.change,
         };
-        let _ = route.tx.send(Outbound::Aggregate(update));
+        let _ = route.tx.send(Outbound::Aggregate {
+            update,
+            owner: change.subscription_id,
+        });
     }
 
     /// End one computed subscription because its read was refused, telling the
@@ -5610,14 +5697,11 @@ where
             cause = %cause,
             "a computed subscription's read was refused, ending the subscription"
         );
-        let _ = route
-            .tx
-            .send(Outbound::Control(ControlMessage::NonFatalError(
-                NonFatalError {
-                    related_to: Some(route.label),
-                    detail: SUBSCRIPTION_REFUSED.to_owned(),
-                },
-            )));
+        let _ = route.tx.send(Outbound::RefuseComputed {
+            sub_id: route.label,
+            owner: subscription_id,
+            detail: SUBSCRIPTION_REFUSED,
+        });
     }
 
     /// The connection's opening exchange (R91). The server sends the
@@ -6780,29 +6864,43 @@ where
         state: &mut SessionState<Id, Key>,
     ) -> Result<bool, SessionError> {
         match outbound {
-            Outbound::WritesSettled(marker) => {
-                enqueue_and_flush(
-                    transport,
-                    &mut state.credits,
-                    &mut state.pending,
-                    &state.outbound.queue,
-                    Deliverable::WritesSettled(marker),
-                )
-                .await
-                .map_err(transport_err)?;
-            }
-            Outbound::Live(patch, marker) => {
+            Outbound::WritesSettled(marker) => send_settled(transport, state, marker).await?,
+            Outbound::Live {
+                patch,
+                marker,
+                owner,
+            } if holds_label(state, &patch.sub_id, owner) => {
                 self.deliver_live(transport, state, patch, marker).await?;
             }
-            Outbound::SnapshotLive(patch) => {
+            Outbound::Live { patch, marker, .. } => {
+                drop_stale_patch(transport, state, &patch, marker).await?;
+            }
+            Outbound::SnapshotLive { patch, owner } if holds_label(state, &patch.sub_id, owner) => {
                 self.queue_batch_frontier(state).await?;
                 self.deliver_live(transport, state, patch, None).await?;
             }
-            Outbound::Aggregate(update) => {
+            Outbound::SnapshotLive { patch, .. } => {
+                drop_stale_patch(transport, state, &patch, None).await?;
+            }
+            Outbound::Aggregate { update, owner }
+                if holds_computed(state, &update.sub_id, owner) =>
+            {
                 transport
                     .send_control(ControlMessage::AggregateUpdate(update))
                     .await
                     .map_err(transport_err)?;
+            }
+            Outbound::RefuseComputed {
+                sub_id,
+                owner,
+                detail,
+            } if holds_computed(state, &sub_id, owner) => {
+                let _ = transport
+                    .send_control(ControlMessage::NonFatalError(NonFatalError {
+                        related_to: Some(sub_id),
+                        detail: detail.to_owned(),
+                    }))
+                    .await;
             }
             Outbound::Fatal(fatal) => {
                 let _ = transport
@@ -6856,7 +6954,9 @@ where
             // given to another subscription.
             Outbound::Resnapshot { .. }
             | Outbound::RulesSnapshot { .. }
-            | Outbound::Refuse { .. } => {}
+            | Outbound::Refuse { .. }
+            | Outbound::Aggregate { .. }
+            | Outbound::RefuseComputed { .. } => {}
             Outbound::Rebootstrap { sub_id, retired_id } => {
                 self.rebootstrap_computed(transport, state, sub_id, retired_id)
                     .await?;
@@ -13136,11 +13236,12 @@ mod tests {
         let row_bytes =
             u64::try_from(5 * std::mem::size_of::<SqliteValue>() + 7).expect("row size fits");
         let base = OUTBOUND_ITEM_BYTES + 4;
-        let update = |change| {
-            Outbound::Aggregate(AggregateUpdate {
+        let update = |change| Outbound::Aggregate {
+            update: AggregateUpdate {
                 sub_id: "stat".to_owned(),
                 change,
-            })
+            },
+            owner: 1,
         };
         assert_eq!(
             update(AggregateChange::Upsert {

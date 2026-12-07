@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use connetto_core::SessionId;
-use connetto_core::auth::{CapabilitySubject, Principal};
+use connetto_core::auth::{AuthContext, CapabilitySubject, Principal, Subject, VerifiedSession};
 use connetto_core::messages::{
     AckCredits, AggregateChange, BulkMessage, ColumnType, ControlMessage, FullResyncReason, Ping,
-    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe,
+    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe, WriterRef,
+    WritesSettled,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -14,7 +15,7 @@ use connetto_test_harness::{Fixture, pool_for, with_user};
 use tokio::sync::mpsc;
 
 use super::tests::SessionPolicy;
-use super::{HeldInput, Outbound, Resume, RowOwner, SessionState, holds_label};
+use super::{Cursor, HeldInput, LivePatch, Outbound, Resume, RowOwner, SessionState, holds_label};
 use crate::defaults::ConnettoDefaults;
 use crate::{
     AbuseConfig, LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector,
@@ -25,16 +26,23 @@ use crate::{
 const DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, amount BIGINT); \
     ALTER TABLE notes ENABLE ROW LEVEL SECURITY;";
 const LABEL: &str = "statistic";
+/// The identity whose live patches the manager's policy lets through.
+const CALLER: &str = "rebootstrap-caller";
 type Manager =
     Arc<SessionManager<PgSnapshotSource, SessionPolicy, ConnettoDefaults, PgReadConnector>>;
 type State = SessionState<String, String>;
 
 async fn manager(fixture: &Fixture) -> Manager {
-    manager_reading(fixture, TierLimits::anonymous()).await
+    manager_for(fixture, TierLimits::anonymous(), None).await
 }
 
-/// A manager whose callers read under `reads`, the anonymous tier's limits.
-async fn manager_reading(fixture: &Fixture, reads: TierLimits) -> Manager {
+/// A manager whose anonymous callers read under `reads`, and whose policy lets
+/// live patches through only to `caller`.
+async fn manager_for(
+    fixture: &Fixture,
+    reads: TierLimits,
+    caller: Option<&'static str>,
+) -> Manager {
     fixture
         .setup(&[
             DDL,
@@ -58,7 +66,7 @@ async fn manager_reading(fixture: &Fixture, reads: TierLimits) -> Manager {
         .with_read_connector(PgReadConnector::with_session_setup(reader.clone()))
         .build()
         .expect("materializer");
-    let policy = SessionPolicy::new(materializer.catalog(), None);
+    let policy = SessionPolicy::new(materializer.catalog(), caller);
     ManagerBuilder::new(
         materializer,
         PgSnapshotSource::from_ddl(reader.clone(), DDL).expect("snapshot source"),
@@ -113,6 +121,46 @@ fn state() -> State {
         courier: None,
         notices: HashMap::new(),
     }
+}
+
+/// `state` identified as [`CALLER`].
+fn identified(mut state: State) -> State {
+    let mut principal = (*state.principal).clone();
+    principal
+        .accept(Subject::Identity(VerifiedSession {
+            context: AuthContext::new(CALLER),
+            session_id: state.session_id,
+            bot_list: None,
+        }))
+        .expect("one identity");
+    state.principal = Arc::new(principal);
+    state
+}
+
+/// Dispatch `statement`'s change events as the replication stream would.
+async fn dispatch(manager: &Manager, statement: &str) {
+    use subql::CdcSource as _;
+    let mut source = subql::PgSqliteEmuSource::open_in_memory(
+        "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, amount BIGINT);",
+    )
+    .expect("emulated source");
+    source.execute_sql(statement).expect("execute change");
+    while let Some(item) = source.next_item().await.expect("read changes") {
+        if let subql::SourceItem::Event(event) = item {
+            manager
+                .dispatch_event(&event)
+                .await
+                .expect("dispatch change");
+        }
+    }
+}
+
+/// The next job queued on the session's outbound channel.
+async fn next_job(state: &mut State) -> Outbound {
+    tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())
+        .await
+        .expect("a queued job")
+        .expect("the queue stays open")
 }
 
 async fn next_control(client: &mut LoopbackTransport) -> ControlMessage {
@@ -479,7 +527,7 @@ async fn paged_row_snapshot(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_initial_read_ending_under_changed_rules_is_replaced() {
     let fixture = Fixture::acquire().await;
-    let manager = manager_reading(&fixture, TierLimits::anonymous().with_page_bytes(1)).await;
+    let manager = manager_for(&fixture, TierLimits::anonymous().with_page_bytes(1), None).await;
     let mut state = state();
     let (mut server, mut client) = loopback();
     subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
@@ -554,7 +602,7 @@ async fn a_queued_refusal_cannot_end_a_new_subscription_using_the_label() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_rules_resend_cannot_replace_a_new_subscription_using_the_label() {
     let fixture = Fixture::acquire().await;
-    let manager = manager_reading(&fixture, TierLimits::anonymous().with_page_bytes(1)).await;
+    let manager = manager_for(&fixture, TierLimits::anonymous().with_page_bytes(1), None).await;
     let mut state = state();
     let (mut server, mut client) = loopback();
     subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
@@ -585,4 +633,179 @@ async fn a_queued_rules_resend_cannot_replace_a_new_subscription_using_the_label
     let current = label_owner(&state);
     assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
     assert!(holds_label(&state, LABEL, current));
+}
+
+/// A live patch queued for an earlier subscription cannot reach a later one
+/// given its label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_live_patch_cannot_reach_a_new_subscription_using_the_label() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager_for(&fixture, TierLimits::anonymous(), Some(CALLER)).await;
+    let mut state = identified(state());
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    row_snapshot(&mut client).await;
+    dispatch(&manager, "INSERT INTO notes VALUES (5, 'key:a', 50)").await;
+    let job = next_job(&mut state).await;
+    assert!(matches!(job, Outbound::Live { .. }));
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT * FROM notes WHERE id = 1",
+    )
+    .await;
+    row_snapshot(&mut client).await;
+    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+}
+
+/// An answer queued for an earlier statistic cannot reach a later one given
+/// its label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_answer_cannot_reach_a_new_statistic_using_the_label() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager_for(&fixture, TierLimits::anonymous(), Some(CALLER)).await;
+    let mut state = identified(state());
+    let (mut server, mut client) = loopback();
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT COUNT(*) FROM notes",
+    )
+    .await;
+    columns(&mut client).await;
+    answer(&mut client, SqliteValue::Integer(2)).await;
+    fixture
+        .exec("INSERT INTO notes VALUES (5, 'key:a', 50)")
+        .await;
+    dispatch(&manager, "INSERT INTO notes VALUES (5, 'key:a', 50)").await;
+    let job = next_job(&mut state).await;
+    assert!(matches!(job, Outbound::Aggregate { .. }));
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT SUM(amount) FROM notes",
+    )
+    .await;
+    columns(&mut client).await;
+    answer(&mut client, SqliteValue::Text("60".to_owned())).await;
+    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+}
+
+/// A membership move's patch queued for an earlier subscription cannot reach a
+/// later one given its label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_move_cannot_reach_a_new_subscription_using_the_label() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    row_snapshot(&mut client).await;
+    let job = Outbound::SnapshotLive {
+        patch: LivePatch::new(LABEL.to_owned(), Cursor::new(Vec::new()), vec![1]),
+        owner: label_owner(&state),
+    };
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT * FROM notes WHERE id = 1",
+    )
+    .await;
+    row_snapshot(&mut client).await;
+    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+}
+
+/// A refusal queued for an earlier statistic cannot end a later one given its
+/// label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_refusal_cannot_end_a_new_statistic_using_the_label() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT COUNT(*) FROM notes",
+    )
+    .await;
+    columns(&mut client).await;
+    answer(&mut client, SqliteValue::Integer(2)).await;
+    let job = Outbound::RefuseComputed {
+        sub_id: LABEL.to_owned(),
+        owner: state.computed_subs[LABEL].id,
+        detail: SUBSCRIPTION_REFUSED,
+    };
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT COUNT(*) FROM notes",
+    )
+    .await;
+    columns(&mut client).await;
+    answer(&mut client, SqliteValue::Integer(2)).await;
+    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+}
+
+/// A live patch queued for an earlier subscription still hands the client the
+/// writes-settled marker it carries once a later subscription holds the label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_live_patch_still_settles_its_writes() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    row_snapshot(&mut client).await;
+    let marker = WritesSettled {
+        writer: WriterRef::Number(17),
+        through_seq: 9,
+        before_patch: true,
+    };
+    let job = Outbound::Live {
+        patch: LivePatch::new(LABEL.to_owned(), Cursor::new(Vec::new()), vec![1]),
+        marker: Some(marker.clone()),
+        owner: label_owner(&state),
+    };
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT * FROM notes WHERE id = 1",
+    )
+    .await;
+    row_snapshot(&mut client).await;
+    assert!(
+        manager
+            .handle_outbound(&mut server, job, &mut state)
+            .await
+            .expect("handle queued job")
+    );
+    assert_eq!(
+        next_control(&mut client).await,
+        ControlMessage::WritesSettled(marker)
+    );
+    manager
+        .handle_control(
+            &mut server,
+            ControlMessage::Ping(Ping { nonce: 302 }),
+            &mut state,
+        )
+        .await
+        .expect("fence handled job");
+    let ControlMessage::Pong(pong) = next_control(&mut client).await else {
+        panic!("the stale patch cannot reach the client");
+    };
+    assert_eq!(pong.nonce, 302);
 }

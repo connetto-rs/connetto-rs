@@ -84,7 +84,9 @@ async fn next_refusal(client: &mut Client) -> NonFatalError {
                     IncomingFrame::Control(
                         ControlMessage::SnapshotBegin(_)
                         | ControlMessage::SnapshotEnd(_)
-                        | ControlMessage::RevocationUpdate(_),
+                        | ControlMessage::RevocationUpdate(_)
+                        | ControlMessage::AggregateColumns(_)
+                        | ControlMessage::AggregateUpdate(_),
                     )
                     | IncomingFrame::Bulk(BulkMessage::LivePatch(_)),
                 ) => {}
@@ -194,6 +196,25 @@ async fn reconciliation_finds_a_dropped_column_no_change_reports() {
     // No row of `notes` changes, so no `Relation` message ever carries this.
     fixture.exec("ALTER TABLE notes DROP COLUMN extra").await;
     expect_schema_refusal(&mut client, "n").await;
+
+    drop(client);
+    drop(server);
+    drop_slot(fixture.admin()).await;
+}
+
+#[tokio::test]
+async fn a_dropped_column_ends_a_statistic_reading_the_table() {
+    let fixture = Fixture::acquire().await;
+    tables(&fixture).await;
+    let server = serve(&fixture, NEVER).await;
+    let mut client = connect(&server).await;
+    client.subscribe("c", "SELECT COUNT(*) FROM notes").await;
+
+    fixture.exec("ALTER TABLE notes DROP COLUMN extra").await;
+    fixture
+        .exec("INSERT INTO notes (id, body) VALUES (2, 'b')")
+        .await;
+    expect_schema_refusal(&mut client, "c").await;
 
     drop(client);
     drop(server);

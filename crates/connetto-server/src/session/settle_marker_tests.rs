@@ -29,6 +29,9 @@ async fn manager() -> Arc<SessionManager<PgSnapshotSource, SessionPolicy, Connet
     .build()
 }
 
+/// The registration every queued patch here is issued for.
+const OWNER: RowOwner = (1, 1);
+
 fn patch(label: &str) -> LivePatch {
     LivePatch::new(label.to_owned(), Cursor::new(Vec::new()), vec![1])
 }
@@ -79,15 +82,19 @@ async fn settling_precedes_the_first_patch_once_for_each_bound_session() {
         .insert(23, PendingWrite::new(vec![(17, 9)]));
     for outbound in &senders {
         manager
-            .queue_live(PgXid(23), outbound, patch("first"))
+            .queue_live(PgXid(23), outbound, patch("first"), OWNER)
             .await;
         manager
-            .queue_live(PgXid(23), outbound, patch("second"))
+            .queue_live(PgXid(23), outbound, patch("second"), OWNER)
             .await;
     }
     manager.settle_commit(PgXid(23)).await;
     for mut receiver in receivers {
-        let Outbound::Live(_, Some(marker)) = receiver.try_recv().expect("marker") else {
+        let Outbound::Live {
+            marker: Some(marker),
+            ..
+        } = receiver.try_recv().expect("marker")
+        else {
             panic!("expected settling marker");
         };
         assert_eq!(
@@ -96,7 +103,10 @@ async fn settling_precedes_the_first_patch_once_for_each_bound_session() {
         );
         assert_eq!(marker.through_seq, 9);
         assert!(marker.before_patch);
-        assert!(matches!(receiver.try_recv(), Ok(Outbound::Live(_, None))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Outbound::Live { marker: None, .. })
+        ));
         assert!(receiver.try_recv().is_err());
     }
     assert!(manager.pending_writes.lock().is_empty());
@@ -133,10 +143,15 @@ async fn a_patchless_commit_settles_after_earlier_credit_blocked_patches() {
         .lock()
         .insert(23, PendingWrite::new(vec![(17, 9)]));
     manager
-        .queue_live(PgXid(22), &outbound, patch("earlier"))
+        .queue_live(PgXid(22), &outbound, patch("earlier"), OWNER)
         .await;
     manager.settle_commit(PgXid(23)).await;
-    let Outbound::Live(earlier, None) = receiver.try_recv().expect("earlier patch") else {
+    let Outbound::Live {
+        patch: earlier,
+        marker: None,
+        ..
+    } = receiver.try_recv().expect("earlier patch")
+    else {
         panic!("expected earlier patch");
     };
     let Outbound::WritesSettled(marker) = receiver.try_recv().expect("marker") else {
