@@ -1670,26 +1670,26 @@ enum Outbound {
     /// resumed.
     Control(ControlMessage),
     /// Re-read one row subscription and replace what the client holds, because
-    /// a grant reaching its table moved (R7) or a table it reads was emptied
-    /// (R48). Carried as an instruction rather than as frames because only this
-    /// session's own task holds the transport, and the notice and its
-    /// replacement must stay one ordered pair.
+    /// a grant reaching its table moved (R7), a table it reads was emptied
+    /// (R48) or the caller's keys changed. Carried as an instruction rather
+    /// than as frames because only this session's own task holds the
+    /// transport, and the notice and its replacement must stay one ordered
+    /// pair.
     Resnapshot {
         /// The client-facing label of the subscription to replace.
         sub_id: String,
+        owner: RowOwner,
         /// What the client is told, which decides how much it clears: only a
         /// truncate entitles it to delete a whole table regardless of what a
         /// sibling subscription still claims.
         reason: FullResyncReason,
+        /// The reader reservation the replacement's read spends, when the
+        /// key change requested one.
+        permit: Option<ReaderPermit>,
     },
     RulesSnapshot {
         sub_id: String,
-    },
-    /// Replace the row registration that still owns a requested reader reservation.
-    ReservedResnapshot {
-        sub_id: String,
-        owner: (u64, SubscriptionId),
-        permit: ReaderPermit,
+        owner: RowOwner,
     },
     /// Rebuild the computed registration that still owns this label.
     Rebootstrap {
@@ -1701,9 +1701,24 @@ enum Outbound {
     Refuse {
         /// The client-facing label of the subscription.
         sub_id: String,
+        owner: RowOwner,
         /// How the refusal is answered.
         refusal: Refusal,
     },
+}
+
+/// The row registration a queued instruction was issued for. A label outlives
+/// its registration, so the instruction applies only while this registration
+/// still holds it.
+type RowOwner = (u64, SubscriptionId);
+
+/// Whether the row subscription labelled `label` is still the registration
+/// `owner` names.
+fn holds_label<Id, Key>(state: &SessionState<Id, Key>, label: &str, owner: RowOwner) -> bool {
+    state
+        .subs
+        .get(label)
+        .is_some_and(|row| (row.reg.consumer_id, row.reg.sub_id) == owner)
 }
 
 /// How a refused or ended subscription is answered.
@@ -1773,6 +1788,9 @@ struct Route<Id, Key> {
     /// per-subscription cursors on, stable across reconnects.
     session_key: u64,
     sub_id: SubscriptionId,
+    /// The consumer the route is keyed by, which with `sub_id` names the
+    /// registration.
+    consumer_id: u64,
     label: String,
     tx: OutboundTx,
     /// The subscribing session's caller, consulted per event for the read
@@ -1796,6 +1814,13 @@ struct Route<Id, Key> {
     /// The fence of the snapshot a resumed subscription was issued after, which
     /// decides whether a change below where catchup left its cursor was missed.
     fence: Option<Arc<ReadFence>>,
+}
+
+impl<Id, Key> Route<Id, Key> {
+    /// The registration this route delivers for.
+    fn owner(&self) -> RowOwner {
+        (self.consumer_id, self.sub_id)
+    }
 }
 
 /// The fixed bytes an outbound item counts beyond its variable payload, for its envelope and bookkeeping.
@@ -1863,9 +1888,8 @@ impl Outbound {
                 connetto_core::codec::encode_control(msg).map_or(0, |frame| len_bytes(frame.len())),
             ),
             Self::Resnapshot { sub_id, .. }
-            | Self::RulesSnapshot { sub_id }
+            | Self::RulesSnapshot { sub_id, .. }
             | Self::Refuse { sub_id, .. }
-            | Self::ReservedResnapshot { sub_id, .. }
             | Self::Rebootstrap { sub_id, .. } => {
                 OUTBOUND_ITEM_BYTES.saturating_add(len_bytes(sub_id.len()))
             }
@@ -4254,6 +4278,7 @@ where
                 );
                 let _ = route.tx.send(Outbound::Refuse {
                     sub_id: route.label.clone(),
+                    owner: route.owner(),
                     refusal: Refusal::Fixed(SUBSCRIPTION_REFUSED),
                 });
             }
@@ -4463,10 +4488,12 @@ where
             let table = self.event_table(event);
             for (_, route) in deliveries {
                 let _ = route.tx.send(Outbound::Resnapshot {
+                    owner: route.owner(),
                     sub_id: route.label,
                     reason: FullResyncReason::TableTruncated {
                         table: table.clone(),
                     },
+                    permit: None,
                 });
             }
             return Ok(());
@@ -4611,7 +4638,9 @@ where
             if !served {
                 let _ = route.tx.send(Outbound::Resnapshot {
                     sub_id: route.label.clone(),
+                    owner: route.owner(),
                     reason: FullResyncReason::AuthorizationChange,
+                    permit: None,
                 });
             }
         }
@@ -4965,7 +4994,9 @@ where
                     }
                     let sent = route.tx.send(Outbound::Resnapshot {
                         sub_id: route.label.clone(),
+                        owner: route.owner(),
                         reason: FullResyncReason::AuthorizationChange,
+                        permit: None,
                     });
                     sent.then(|| {
                         (
@@ -5263,17 +5294,18 @@ where
             "the live schema no longer matches the catalog, so these tables are refused \
              until the server restarts on a matching schema"
         );
-        let rows: Vec<(String, OutboundTx)> = self
+        let rows: Vec<(String, RowOwner, OutboundTx)> = self
             .routes
             .lock()
             .await
             .values()
             .filter(|route| subscriptions.contains(&route.sub_id))
-            .map(|route| (route.label.clone(), route.tx.clone()))
+            .map(|route| (route.label.clone(), route.owner(), route.tx.clone()))
             .collect();
-        for (label, tx) in rows {
+        for (label, owner, tx) in rows {
             let _ = tx.send(Outbound::Refuse {
                 sub_id: label,
+                owner,
                 refusal: Refusal::Fixed(SUBSCRIPTION_REFUSED_SCHEMA),
             });
         }
@@ -5469,6 +5501,7 @@ where
             {
                 let _ = route.tx.send(Outbound::RulesSnapshot {
                     sub_id: route.label.clone(),
+                    owner: route.owner(),
                 });
             }
         }
@@ -6783,11 +6816,16 @@ where
             Outbound::Control(msg) => {
                 let _ = transport.send_control(msg).await;
             }
-            Outbound::Resnapshot { sub_id, reason } => {
-                self.resnapshot_row(transport, state, &sub_id, &reason, None)
+            Outbound::Resnapshot {
+                sub_id,
+                owner,
+                reason,
+                permit,
+            } if holds_label(state, &sub_id, owner) => {
+                self.resnapshot_row(transport, state, &sub_id, &reason, permit)
                     .await?;
             }
-            Outbound::RulesSnapshot { sub_id } => {
+            Outbound::RulesSnapshot { sub_id, owner } if holds_label(state, &sub_id, owner) => {
                 match self.register_again(state, &sub_id, true).await {
                     Ok(()) => {
                         self.resnapshot_row(
@@ -6805,32 +6843,22 @@ where
                     }
                 }
             }
-            Outbound::ReservedResnapshot {
+            Outbound::Refuse {
                 sub_id,
                 owner,
-                permit,
-            } => {
-                if state
-                    .subs
-                    .get(&sub_id)
-                    .is_some_and(|row| (row.reg.consumer_id, row.reg.sub_id) == owner)
-                {
-                    self.resnapshot_row(
-                        transport,
-                        state,
-                        &sub_id,
-                        &FullResyncReason::AuthorizationChange,
-                        Some(permit),
-                    )
+                refusal,
+            } if holds_label(state, &sub_id, owner) => {
+                self.refuse_subscription(transport, state, &sub_id, refusal)
                     .await?;
-                }
             }
+            // The registration it was issued for no longer holds the label,
+            // which an unsubscribe, a refusal or a replacement may since have
+            // given to another subscription.
+            Outbound::Resnapshot { .. }
+            | Outbound::RulesSnapshot { .. }
+            | Outbound::Refuse { .. } => {}
             Outbound::Rebootstrap { sub_id, retired_id } => {
                 self.rebootstrap_computed(transport, state, sub_id, retired_id)
-                    .await?;
-            }
-            Outbound::Refuse { sub_id, refusal } => {
-                self.refuse_subscription(transport, state, &sub_id, refusal)
                     .await?;
             }
         }
@@ -7052,26 +7080,21 @@ where
             }
         }
         for label in rows {
-            let instruction = match self.register_again(state, &label, false).await {
-                Ok(()) => {
-                    if let Some(permit) = &reader_permit {
-                        let Some(row) = state.subs.get(&label) else {
-                            continue;
-                        };
-                        Outbound::ReservedResnapshot {
-                            owner: (row.reg.consumer_id, row.reg.sub_id),
-                            sub_id: label,
-                            permit: permit.clone(),
-                        }
-                    } else {
-                        Outbound::Resnapshot {
-                            sub_id: label,
-                            reason: FullResyncReason::AuthorizationChange,
-                        }
-                    }
-                }
+            let registered = self.register_again(state, &label, false).await;
+            let Some(row) = state.subs.get(&label) else {
+                continue;
+            };
+            let owner = (row.reg.consumer_id, row.reg.sub_id);
+            let instruction = match registered {
+                Ok(()) => Outbound::Resnapshot {
+                    sub_id: label,
+                    owner,
+                    reason: FullResyncReason::AuthorizationChange,
+                    permit: reader_permit.clone(),
+                },
                 Err(refusal) => Outbound::Refuse {
                     sub_id: label,
+                    owner,
                     refusal,
                 },
             };
@@ -10815,6 +10838,7 @@ where
             Route {
                 session_key: state.session_id.as_u64_key(),
                 sub_id: reg.sub_id,
+                consumer_id: reg.consumer_id,
                 label: sub.sub_id.clone(),
                 tx: state.outbound.clone(),
                 principal: Arc::clone(&state.principal),
@@ -11263,6 +11287,7 @@ where
             {
                 let _ = state.outbound.send(Outbound::RulesSnapshot {
                     sub_id: label.clone(),
+                    owner: (row.reg.consumer_id, row.reg.sub_id),
                 });
             }
         }
