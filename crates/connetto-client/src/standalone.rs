@@ -9,6 +9,7 @@
 
 use core::fmt::Display;
 
+use connetto_core::bots::BotList;
 use connetto_core::schema::SchemaVersion;
 use connetto_core::sql::quote_ident;
 use connetto_core::traits::Transport;
@@ -18,6 +19,7 @@ use diesel_sqlite_session::SqliteSessionExt as _;
 use serde::Serialize;
 
 use crate::builder::REPLICA_PREFIX;
+use crate::peer::AuthorBinding;
 use crate::{
     ClientError, ConnettoConnection, ExemptWrites, LOCAL_SCHEMA, is_internal_table,
     replica_db_name, schema_ddl_rows, server_wins,
@@ -70,6 +72,38 @@ impl Snapshot {
     }
 }
 
+/// Who a colleague call writes as on a standalone replica, a person or an
+/// app installation, named by the values the caller and bot-list functions
+/// answer while the call runs. The subjects function answers `NULL`, since a
+/// colleague holds no share key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Colleague {
+    caller: String,
+    bot_list: String,
+}
+
+impl Colleague {
+    /// A person, the caller function answering the id's `Display` rendering
+    /// and the bot list the wildcard every person's connection carries.
+    #[must_use]
+    pub fn person<Id: Display + ?Sized>(user_id: &Id) -> Self {
+        Self {
+            caller: user_id.to_string(),
+            bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
+        }
+    }
+
+    /// An app installation whose caller is the id's `Display` rendering,
+    /// held to `bot_list` as its bot session is.
+    #[must_use]
+    pub fn app<Id: Display + ?Sized>(caller_id: &Id, bot_list: &BotList) -> Self {
+        Self {
+            caller: caller_id.to_string(),
+            bot_list: bot_list.text(),
+        }
+    }
+}
+
 /// What a standalone replica refuses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StandaloneRefusal {
@@ -90,7 +124,7 @@ pub enum StandaloneRefusal {
     /// An archive import, whose unsynced writes would have nowhere to go.
     #[error("a standalone replica imports no archive")]
     Import,
-    /// A reset, which only a standalone replica's snapshot can serve.
+    /// A reset or a colleague call, which only a standalone replica serves.
     #[error("the replica was not booted from a snapshot")]
     NotStandalone,
 }
@@ -185,6 +219,70 @@ where
             return Ok(None);
         }
         Self::to_physical(&self.config, bytes).map(Some)
+    }
+
+    /// Run `write` as one transaction as `colleague` writes it, row-level
+    /// security lifted as for a `BYPASSRLS` role while every translated
+    /// trigger fires and every check judges, so a trigger stamps or refuses
+    /// the colleague's rows as it would on the server. The caller functions
+    /// answer the visitor again once the call commits or fails, and nothing
+    /// records the rows, which are never the visitor's pending writes.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::NotStandalone`]
+    /// on a replica with a server, [`ClientError::Db`] for what `write` or a
+    /// trigger refuses with the transaction rolled back, and [`ClientError`]
+    /// when the caller functions cannot be bound.
+    pub fn write_as<O, F>(&mut self, colleague: &Colleague, write: F) -> Result<O, ClientError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
+    {
+        if !self.is_standalone() {
+            return Err(ClientError::Standalone(StandaloneRefusal::NotStandalone));
+        }
+        let now = crate::clock::now_secs(&mut self.db)?;
+        let subjects = self.config.bound_subjects(now);
+        let bound = AuthorBinding::new(
+            &mut self.db,
+            &colleague.caller,
+            Some(&colleague.bot_list),
+            self.config.caller.as_ref(),
+            subjects.as_ref(),
+        )?;
+        let _lifted = ExemptWrites::lift_row_security(&self.write_flags);
+        bound.db.transaction(write).map_err(ClientError::Db)
+    }
+
+    /// The seed `seed` writes on this replica, every row it leaves in a
+    /// keyed table of `main` captured as one patchset, renamed to the logical
+    /// table names and compressed as a server's `SnapshotPatch` carries it.
+    ///
+    /// # Errors
+    ///
+    /// What `seed` answers, and [`ClientError`] when the capture cannot be
+    /// opened or encoded.
+    pub(crate) fn capture_seed<F>(&mut self, seed: F) -> Result<Vec<u8>, ClientError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), ClientError>,
+    {
+        let tables = crate::outbox::keyed_table_names(&mut self.db, "main")?;
+        let mut session = self
+            .db
+            .create_session()
+            .map_err(|error| ClientError::Session(format!("opening the seed capture: {error}")))?;
+        for table in &tables {
+            session.attach_by_name(table).map_err(|error| {
+                ClientError::Session(format!("capturing {table} for the seed: {error}"))
+            })?;
+        }
+        seed(self)?;
+        let patchset = session
+            .patchset()
+            .map_err(|error| ClientError::Session(format!("encoding the seed: {error}")))?;
+        drop(session);
+        let logical = self.to_logical(patchset)?;
+        Ok(zstd::encode_all(&logical[..], crate::ZSTD_LEVEL)?)
     }
 }
 

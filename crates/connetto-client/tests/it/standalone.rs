@@ -6,9 +6,9 @@ use core::time::Duration;
 use std::collections::HashMap;
 
 use connetto_client::{
-    ClientBuilder, ClientError, ClientEvent, ConnettoClient, ConnettoConnection, CoreClient,
-    LiveGroups, LiveQuery, LiveRows, LiveValue, Snapshot, StandaloneRefusal, SyncSchema,
-    SyncStatus,
+    ClientBuilder, ClientError, ClientEvent, Colleague, ConnettoClient, ConnettoConnection,
+    CoreClient, LiveGroups, LiveQuery, LiveRows, LiveValue, Snapshot, StandaloneRefusal,
+    SyncSchema, SyncStatus,
 };
 use connetto_core::auth::CapabilitySubject;
 use diesel::prelude::*;
@@ -50,9 +50,51 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER orders_log AFTER INSERT ON orders
     FOR EACH ROW EXECUTE FUNCTION log_order();
+
+CREATE TABLE fields (
+    id BIGINT PRIMARY KEY,
+    body TEXT NOT NULL,
+    editor_id TEXT
+);
+
+ALTER TABLE fields ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY fields_select ON fields
+    FOR SELECT
+    USING (true);
+
+CREATE POLICY fields_update ON fields
+    FOR UPDATE
+    USING (true)
+    WITH CHECK (true);
+
+CREATE FUNCTION refuse_held_field() RETURNS TRIGGER AS $$
+BEGIN
+    IF OLD.editor_id IS NOT NULL
+        AND OLD.editor_id <> current_setting('app.user_id', true) THEN
+        RAISE EXCEPTION 'field % is held by %', OLD.id, OLD.editor_id;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER fields_held BEFORE UPDATE ON fields
+    FOR EACH ROW EXECUTE FUNCTION refuse_held_field();
+
+CREATE FUNCTION stamp_field_editor() RETURNS TRIGGER AS $$
+BEGIN
+    NEW.editor_id := current_setting('app.user_id', true);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER fields_stamped BEFORE UPDATE ON fields
+    FOR EACH ROW EXECUTE FUNCTION stamp_field_editor();
 ";
 
 const ALICE: &str = "alice";
+
+const BOB: &str = "bob";
 
 const SEEDED: [(i64, &str, i64); 2] = [(1, "alice", 5), (2, "bob", 7)];
 
@@ -67,6 +109,14 @@ diesel::table! {
 diesel::table! {
     order_log (order_id) {
         order_id -> BigInt,
+    }
+}
+
+diesel::table! {
+    fields (id) {
+        id -> BigInt,
+        body -> Text,
+        editor_id -> Nullable<Text>,
     }
 }
 
@@ -372,7 +422,7 @@ async fn a_reset_restores_the_seed_while_live_queries_follow() {
 }
 
 #[test]
-fn a_reset_on_a_replica_with_a_server_is_refused() {
+fn a_reset_and_a_colleague_call_on_a_replica_with_a_server_are_refused() {
     let mut connection = builder()
         .signed_in(support::held(ALICE))
         .open_driven()
@@ -381,6 +431,159 @@ fn a_reset_on_a_replica_with_a_server_is_refused() {
         connection.reset_to_snapshot(),
         Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
     ));
+    assert!(matches!(
+        connection.write_as(&Colleague::person(BOB), |connection| insert_order(
+            connection, 3, BOB
+        )),
+        Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
+    ));
+}
+
+fn insert_field(connection: &mut SqliteConnection, id: i64) -> diesel::QueryResult<usize> {
+    diesel::insert_into(fields::table)
+        .values((fields::id.eq(id), fields::body.eq("draft")))
+        .execute(connection)
+}
+
+fn edit_field(
+    connection: &mut SqliteConnection,
+    id: i64,
+    body: &str,
+) -> diesel::QueryResult<usize> {
+    diesel::update(fields::table.find(id))
+        .set(fields::body.eq(body))
+        .execute(connection)
+}
+
+fn field(connection: &mut SqliteConnection, id: i64) -> (String, Option<String>) {
+    fields::table
+        .find(id)
+        .select((fields::body, fields::editor_id))
+        .first(connection)
+        .expect("read the field")
+}
+
+#[test]
+fn a_colleague_write_skips_the_visitors_policy_and_fires_the_triggers() {
+    let mut connection = open();
+    connection
+        .write_as(&Colleague::person(BOB), |connection| {
+            insert_order(connection, 3, BOB)?;
+            insert_field(connection, 1)?;
+            edit_field(connection, 1, "bob's text")
+        })
+        .expect("bob's write lands although the visitor's policy refuses it");
+    assert_eq!(
+        order_rows(connection.conn()),
+        owned(&[SEEDED[0], SEEDED[1], (3, BOB, 1)])
+    );
+    assert_eq!(logged(connection.conn()), vec![3], "the log trigger fired");
+    assert_eq!(
+        field(connection.conn(), 1),
+        ("bob's text".to_owned(), Some(BOB.to_owned())),
+        "the claim trigger stamped the colleague as the editor"
+    );
+    assert!(
+        insert_order(connection.conn(), 4, BOB).is_err(),
+        "the visitor is alice again, so her policy refuses bob's order"
+    );
+}
+
+#[test]
+fn the_visitors_caller_is_restored_after_a_failing_colleague_call() {
+    let mut connection = open();
+    let failed = connection.write_as(&Colleague::person(BOB), |connection| {
+        insert_order(connection, 3, BOB)?;
+        insert_order(connection, 3, BOB)
+    });
+    assert!(matches!(failed, Err(ClientError::Db(_))));
+    assert_eq!(
+        order_rows(connection.conn()),
+        owned(&SEEDED),
+        "the failed call left nothing"
+    );
+    assert!(
+        insert_order(connection.conn(), 4, BOB).is_err(),
+        "the visitor's policy judges as alice again"
+    );
+    insert_order(connection.conn(), 4, ALICE).expect("alice writes as herself");
+}
+
+#[test]
+fn a_trigger_refuses_the_colleagues_write_to_a_field_the_visitor_holds() {
+    let mut connection = open();
+    connection
+        .write_as(&Colleague::person(BOB), |connection| {
+            insert_field(connection, 1)
+        })
+        .expect("bob adds the field");
+    connection
+        .write(|connection| edit_field(connection, 1, "alice's text"))
+        .expect("alice claims the field");
+    let refused = connection.write_as(&Colleague::person(BOB), |connection| {
+        edit_field(connection, 1, "bob's text")
+    });
+    assert!(
+        matches!(refused, Err(ClientError::Db(_))),
+        "got {refused:?}"
+    );
+    assert_eq!(
+        field(connection.conn(), 1),
+        ("alice's text".to_owned(), Some(ALICE.to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn a_colleague_write_reaches_a_live_query() {
+    let (client, pump) = running();
+    let client = client.client();
+    let mut live: LiveQuery<(i64, String, i64)> = client
+        .watch(orders::table.order(orders::id))
+        .await
+        .expect("watch orders");
+    client
+        .write_as(&Colleague::person(BOB), |connection| {
+            insert_order(connection, 3, BOB)
+        })
+        .await
+        .expect("bob's order");
+    within(live.changed()).await;
+    assert_eq!(live.rows(), owned(&[SEEDED[0], SEEDED[1], (3, BOB, 1)]));
+    pump.abort();
+}
+
+#[test]
+fn a_built_snapshot_boots_with_every_row_the_seed_wrote() {
+    let snapshot = builder()
+        .build_snapshot(ALICE, |connection| {
+            connection.write_as(&Colleague::person(BOB), |connection| {
+                insert_order(connection, 2, BOB)?;
+                insert_field(connection, 1)?;
+                edit_field(connection, 1, "bob's text")
+            })?;
+            connection.write_as(&Colleague::person(ALICE), |connection| {
+                insert_order(connection, 1, ALICE)
+            })?;
+            Ok(())
+        })
+        .expect("the snapshot builds");
+    let mut connection = builder()
+        .standalone(snapshot)
+        .open_driven()
+        .expect("the built snapshot boots");
+    assert_eq!(
+        order_rows(connection.conn()),
+        owned(&[(1, ALICE, 1), (2, BOB, 1)])
+    );
+    assert_eq!(
+        logged(connection.conn()),
+        vec![1, 2],
+        "the rows the log trigger derived are in the seed"
+    );
+    assert_eq!(
+        field(connection.conn(), 1),
+        ("bob's text".to_owned(), Some(BOB.to_owned()))
+    );
 }
 
 #[test]

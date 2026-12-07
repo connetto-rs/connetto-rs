@@ -77,13 +77,15 @@ fn options() -> Pg2SqliteOptions {
             "current_app_user",
         ))
         .with_rls_audit_table_name("rls_audit".to_string())
-        // The apply below holds this function true, as connetto's own apply does.
+        // The apply below holds these functions true, as connetto's own apply does.
         .with_rls_exemption_function(connetto_core::WRITE_EXEMPTION_FUNCTION)
+        .with_delivery_function(connetto_core::DELIVERY_FUNCTION)
 }
 
 /// Translate `ddl` and execute every emitted statement on a fresh in-memory
 /// connection with `current_app_user()` registered to return `user` and the
-/// write exemption registered over the returned flag, false at rest.
+/// write exemption and delivery functions registered over the returned flag,
+/// false at rest.
 fn build_db(ddl: &str, user: &'static str) -> (SqliteConnection, Arc<AtomicBool>) {
     let mut conn = SqliteConnection::establish(":memory:").expect("open sqlite");
     current_app_user_utils::register_nondeterministic_impl(&mut conn, move || user.to_string())
@@ -96,6 +98,13 @@ fn build_db(ddl: &str, user: &'static str) -> (SqliteConnection, Arc<AtomicBool>
         move || flag.load(Ordering::Relaxed),
     )
     .expect("register the write exemption");
+    let delivering = Arc::clone(&exempt);
+    conn.register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
+        connetto_core::DELIVERY_FUNCTION,
+        SqliteFunctionBehavior::INNOCUOUS,
+        move || delivering.load(Ordering::Relaxed),
+    )
+    .expect("register the delivery function");
     let statements = Pg2Sqlite::default()
         .sql(ddl)
         .expect("parse postgres ddl")

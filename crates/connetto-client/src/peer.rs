@@ -840,12 +840,13 @@ pub(crate) struct AuthorBinding<'s> {
 }
 
 impl<'s> AuthorBinding<'s> {
-    /// Bind the caller, subject and bot-list functions to `author`, the
-    /// receiver's own `caller` and `subjects` values restored when the
-    /// guard drops.
+    /// Bind the caller and bot-list functions to the author's `account` and
+    /// `bot_list` and the subjects function to `NULL`, the receiver's own
+    /// `caller` and `subjects` values restored when the guard drops.
     pub(crate) fn new(
         db: &'s mut SqliteConnection,
-        author: &PeerAuthor,
+        account: &str,
+        bot_list: Option<&str>,
         caller: Option<&(String, String)>,
         subjects: Option<&(String, Option<String>)>,
     ) -> Result<Self, ClientError> {
@@ -854,12 +855,12 @@ impl<'s> AuthorBinding<'s> {
             subjects: subjects.cloned(),
         };
         if let Some((function, _)) = caller {
-            crate::register_caller(db, function, author.account.clone())?;
+            crate::register_caller(db, function, account.to_owned())?;
         }
         if let Some((function, _)) = subjects {
             crate::register_subjects(db, function, None)?;
         }
-        crate::register_bot_list(db, author.bot_list.clone())?;
+        crate::register_bot_list(db, bot_list.map(str::to_owned))?;
         Ok(Self { db, restore })
     }
 }

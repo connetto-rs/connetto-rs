@@ -211,6 +211,12 @@ pub const AUDIT_TABLE: &str = "rls_audit";
 /// row-level security for them as PostgreSQL lifts it for the table owner.
 pub const WRITE_EXEMPTION_FUNCTION: &str = "connetto_write_exempt";
 
+/// The SQLite function connetto registers on every replica connection and
+/// holds true only while applying rows the server already judged, so no
+/// translated trigger fires and no check the replica holds as a trigger
+/// judges them again, as a PostgreSQL subscriber applies replicated rows.
+pub const DELIVERY_FUNCTION: &str = "connetto_delivering";
+
 /// The SQLite function every replica connection registers and the
 /// translated triggers call as `name(1)` before and `name(-1)` after each run
 /// of writes the server derives itself, so the replica keeps those rows out of

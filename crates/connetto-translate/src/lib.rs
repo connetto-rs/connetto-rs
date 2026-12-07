@@ -49,10 +49,10 @@ pub use connetto_core::bots::{TextIds, UuidIds};
 use connetto_core::sql::quote_ident;
 use connetto_core::{
     APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
-    BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DERIVED_WRITE_FUNCTION, HelperFunction,
-    INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING, LINK_IDS_SETTING, ReplicaCopy,
-    SUBJECTS_FUNCTION, SchemaBundle, SharedLayout, SharedOverlay, UNBOUND_SETTINGS, UUID_FUNCTION,
-    VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
+    BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION,
+    DERIVED_WRITE_FUNCTION, HelperFunction, INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING,
+    LINK_IDS_SETTING, ReplicaCopy, SUBJECTS_FUNCTION, SchemaBundle, SharedLayout, SharedOverlay,
+    UNBOUND_SETTINGS, UUID_FUNCTION, VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
 };
 /// The caller kinds and the roles they act as, which build scripts pass to
 /// `emit` through [`Documents`], re-exported beside it.
@@ -646,8 +646,9 @@ impl<'a> Documents<'a> {
 /// and return the bundle they produce.
 ///
 /// The options are connetto's, not the caller's. They fix the `uuidv4` representation
-/// and function, the `rls_audit` table, the `connetto_write_exempt` function,
-/// the `jsonb` functions and collation, the caller, subjects and bot-list
+/// and function, the `rls_audit` table, the `connetto_write_exempt` and
+/// `connetto_delivering` functions, the `jsonb` functions and collation, the
+/// caller, subjects and bot-list
 /// mappings built from the core constants, and the [`deployment`]
 /// description. `K` names the capability key type,
 /// which fixes the subjects setting and separator the deployment declares.
@@ -1277,15 +1278,15 @@ pub(crate) fn emit_to<K: CapabilityKey, Id: BotRegistryIdSql>(
 
 /// The fixed option set every document translates under: the `uuidv4`
 /// representation and function, the `rls_audit` table, the
-/// `connetto_write_exempt` function and connetto's `jsonb` functions and
-/// collation.
+/// `connetto_write_exempt` and `connetto_delivering` functions and
+/// connetto's `jsonb` functions and collation.
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_uuid_function_name(UUID_FUNCTION)
         .with_rls_audit_table_name(AUDIT_TABLE.to_string())
         .with_rls_exemption_function(WRITE_EXEMPTION_FUNCTION)
-        .with_delivery_function(WRITE_EXEMPTION_FUNCTION)
+        .with_delivery_function(DELIVERY_FUNCTION)
         .with_jsonb_functions(connetto_core::schema::jsonb_functions())
 }
 
@@ -3581,6 +3582,13 @@ mod tests {
             move || held.load(std::sync::atomic::Ordering::Relaxed),
         )
         .expect("register the write exemption");
+        let delivering = std::sync::Arc::clone(&exemption);
+        conn.register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
+            DELIVERY_FUNCTION,
+            SqliteFunctionBehavior::INNOCUOUS,
+            move || delivering.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .expect("register the delivery function");
         let mut derived = 0_i32;
         conn.register_sql_function::<diesel::sql_types::Integer, diesel::sql_types::Integer, _, _, _>(
             connetto_core::DERIVED_WRITE_FUNCTION,

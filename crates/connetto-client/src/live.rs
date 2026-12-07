@@ -62,8 +62,8 @@ use crate::away::{
 use crate::dsl::SplitLast;
 use crate::reconnect::{NoReconnect, NoSleep, ReconnectPolicy, Sleeper, TransportFactory};
 use crate::{
-    ClientError, ClientEvent, ConnettoConnection, DrainTimer, KeepaliveTimer, Refused, ResendTimer,
-    ShareKeyTimer, StorageUse, UnsyncedWork, WriterRef,
+    ClientError, ClientEvent, Colleague, ConnettoConnection, DrainTimer, KeepaliveTimer, Refused,
+    ResendTimer, ShareKeyTimer, StorageUse, UnsyncedWork, WriterRef,
 };
 
 /// Render a typed diesel query to its SQLite SQL (with `?` placeholders) and
@@ -2653,6 +2653,21 @@ where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
         self.with_conn(|conn| conn.write(f)).await?
+    }
+
+    /// Run the colleague's diesel write `f` on a standalone replica as one
+    /// transaction, its rows reaching every live query reading the written
+    /// tables as any change does (R121).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] while the gate is locked, and `f` does not run.
+    /// Otherwise what [`ConnettoConnection::write_as`] answers.
+    pub async fn write_as<F, O>(&self, colleague: &Colleague, f: F) -> Result<O, ClientError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
+    {
+        self.with_conn(|conn| conn.write_as(colleague, f)).await?
     }
 
     /// Put a standalone replica back to its snapshot and refresh every live

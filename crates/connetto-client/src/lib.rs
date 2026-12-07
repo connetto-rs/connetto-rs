@@ -204,7 +204,7 @@ pub use replica::{
     Encrypted, IDENTITY_RECORD, InMemory, Replica, ReplicaStorage, Tier, decode_identity,
     device_key_record, encode_identity, is_reserved_record, replica_db_name, shared_store_name,
 };
-pub use standalone::{Snapshot, StandaloneRefusal};
+pub use standalone::{Colleague, Snapshot, StandaloneRefusal};
 pub use teardown::WipePart;
 use tier_migration::TierPlan;
 pub use tier_migration::{TierFailure, TierStep, TierStepError};
@@ -1234,6 +1234,14 @@ impl ClientConfig {
             self.policy_tables.helper_tables.as_slice(),
             connetto_core::schema::SharedLayout::helper_tables,
         )
+    }
+
+    /// The subjects function the build maps and the set it answers at
+    /// `now`, absent in a build that maps none.
+    fn bound_subjects(&self, now: i64) -> Option<(String, Option<String>)> {
+        self.subjects
+            .as_ref()
+            .map(|subjects| (subjects.function.clone(), subjects.rendered(now)))
     }
 
     /// Build a config for a client with the given id, no login, no share keys,
@@ -2292,14 +2300,19 @@ fn rollback_omit(_conflict: ConflictType) -> ConflictAction {
 #[cfg(feature = "peer")]
 pub(crate) type HeldKeys = HashMap<(String, Vec<u8>), (String, i64)>;
 
-/// The two switches over connetto's own writes, read by the SQL functions
-/// the translated schema's write guards and the outbox triggers call.
+/// The switches over connetto's own writes, read by the SQL functions the
+/// translated schema's write guards and triggers and the outbox triggers
+/// call.
 #[derive(Default)]
 struct WriteFlags {
     /// Raised by [`ExemptWrites`], read through
     /// [`connetto_core::WRITE_EXEMPTION_FUNCTION`] by the write guards and
     /// the outbox triggers alike.
     exempt: AtomicBool,
+    /// Raised by [`ExemptWrites::raise`] alone, read through
+    /// [`connetto_core::DELIVERY_FUNCTION`] by the translated triggers and
+    /// the checks the replica holds as triggers.
+    delivering: AtomicBool,
     /// Raised by [`UnrecordedWrites`], read through
     /// [`outbox::UNRECORDED_FUNCTION`] by the outbox triggers alone.
     unrecorded: AtomicBool,
@@ -2314,7 +2327,17 @@ struct ExemptWrites {
 }
 
 impl ExemptWrites {
+    /// The exemption for rows the server already judged, under which no
+    /// translated trigger fires and no check held as a trigger judges again.
     fn raise(flags: &Arc<WriteFlags>) -> Self {
+        flags.delivering.store(true, Ordering::Relaxed);
+        Self::lift_row_security(flags)
+    }
+
+    /// The exemption for rows the replica computes itself as a `BYPASSRLS`
+    /// role writes them, row-level security lifted while every translated
+    /// trigger fires and every check judges.
+    fn lift_row_security(flags: &Arc<WriteFlags>) -> Self {
         flags.exempt.store(true, Ordering::Relaxed);
         Self {
             flags: Arc::clone(flags),
@@ -2325,6 +2348,7 @@ impl ExemptWrites {
 impl Drop for ExemptWrites {
     fn drop(&mut self) {
         self.flags.exempt.store(false, Ordering::Relaxed);
+        self.flags.delivering.store(false, Ordering::Relaxed);
     }
 }
 
@@ -2813,16 +2837,19 @@ fn register_unbound_settings(db: &mut SqliteConnection) -> Result<(), ClientErro
     Ok(())
 }
 
-/// Registers [`connetto_core::WRITE_EXEMPTION_FUNCTION`] and
-/// [`outbox::UNRECORDED_FUNCTION`] backed by `flags`, on every replica
-/// connection whether or not the schema names them.
+/// Registers [`connetto_core::WRITE_EXEMPTION_FUNCTION`],
+/// [`connetto_core::DELIVERY_FUNCTION`] and [`outbox::UNRECORDED_FUNCTION`]
+/// backed by `flags`, on every replica connection whether or not the schema
+/// names them.
 ///
 /// A schema translated with `Pg2SqliteOptions::with_rls_exemption_function`
 /// under that name lifts its row-level security while the function answers
 /// true, for writes and reads alike, as PostgreSQL lifts it for the table
-/// owner. connetto holds it true exactly while it holds the write exemption,
-/// for every write it authors itself, and the application always sees it
-/// false.
+/// owner. One translated with `Pg2SqliteOptions::with_delivery_function`
+/// fires no translated trigger while the other answers true, as a
+/// PostgreSQL subscriber applies replicated rows. connetto holds the first
+/// true for every write it authors itself, the second only while it applies
+/// rows the server judged, and the application always sees both false.
 ///
 /// Nondeterministic on purpose: their values change between statements (the
 /// guards flip them), so SQLite must not hoist or cache them the way the
@@ -2839,6 +2866,13 @@ fn register_write_flags(
         move || exempt.exempt.load(Ordering::Relaxed),
     )
     .map_err(|e| ClientError::Session(format!("registering the write exemption function: {e}")))?;
+    let delivering = Arc::clone(flags);
+    db.register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
+        connetto_core::DELIVERY_FUNCTION,
+        SqliteFunctionBehavior::INNOCUOUS,
+        move || delivering.delivering.load(Ordering::Relaxed),
+    )
+    .map_err(|error| ClientError::Session(format!("registering the delivery function: {error}")))?;
     let unrecorded = Arc::clone(flags);
     db.register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
         outbox::UNRECORDED_FUNCTION,
@@ -3275,7 +3309,13 @@ fn land_peer_entry(
     store: &EntryToStore<'_>,
     cursor: Option<&connetto_core::exchange::Frontier>,
 ) -> Result<Result<(Vec<provisional::ProvisionalRow>, i64), peer::PeerRefusal>, ClientError> {
-    let bound = peer::AuthorBinding::new(db, cx.author, cx.config.caller.as_ref(), subjects)?;
+    let bound = peer::AuthorBinding::new(
+        db,
+        &cx.author.account,
+        cx.author.bot_list.as_deref(),
+        cx.config.caller.as_ref(),
+        subjects,
+    )?;
     let mut refusal = None;
     let tx = bound.db.transaction::<_, ClientError, _>(|db| {
         let before = outbox::latest(db)?;
@@ -10969,15 +11009,16 @@ where
             return Ok(false);
         };
         let now = crate::clock::now_secs(&mut self.db)?;
-        let subjects = self
-            .config
-            .subjects
-            .as_ref()
-            .map(|subjects| (subjects.function.clone(), subjects.rendered(now)));
+        let subjects = self.config.bound_subjects(now);
         let physical = self.config.policy_tables.stored(table);
         let backing = backing_of(&self.config.shared_tables, &physical);
-        let bound =
-            peer::AuthorBinding::new(&mut self.db, requester, Some(caller), subjects.as_ref())?;
+        let bound = peer::AuthorBinding::new(
+            &mut self.db,
+            &requester.account,
+            requester.bot_list.as_deref(),
+            Some(caller),
+            subjects.as_ref(),
+        )?;
         replay::view_shows(bound.db, table, backing.schema, column, value)
     }
 
@@ -11186,11 +11227,7 @@ where
         self.queue_outbox()?;
         let held = self.pending_key_set()?;
         let now = crate::clock::now_secs(&mut self.db)?;
-        let subjects = self
-            .config
-            .subjects
-            .as_ref()
-            .map(|subjects| (subjects.function.clone(), subjects.rendered(now)));
+        let subjects = self.config.bound_subjects(now);
         Ok(PeerApplyFrame {
             held,
             now,
