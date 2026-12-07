@@ -11,6 +11,7 @@ use connetto_client::{
     SyncSchema, SyncStatus,
 };
 use connetto_core::auth::CapabilitySubject;
+use connetto_core::bots::{BotList, Verb};
 use diesel::prelude::*;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 
@@ -552,6 +553,46 @@ async fn a_colleague_write_reaches_a_live_query() {
     pump.abort();
 }
 
+#[tokio::test]
+async fn a_failing_colleague_write_through_a_running_client_lands_nothing() {
+    let (client, pump) = running();
+    let client = client.client();
+    let failed = client
+        .write_as(&Colleague::person(BOB), |connection| {
+            insert_order(connection, 3, BOB)?;
+            insert_order(connection, 1, BOB)
+        })
+        .await;
+    assert!(matches!(failed, Err(ClientError::Db(_))), "got {failed:?}");
+    let rows: Vec<(i64, String, i64)> = client
+        .watch(orders::table.order(orders::id))
+        .await
+        .expect("watch orders")
+        .rows();
+    assert_eq!(rows, owned(&SEEDED), "the failed call left nothing");
+    pump.abort();
+}
+
+#[test]
+fn an_app_colleague_writes_as_its_installation() {
+    let mut connection = open();
+    let app = Colleague::app(
+        "app-7",
+        &BotList::new([("fields".to_owned(), Verb::Update)]),
+    );
+    connection
+        .write_as(&app, |connection| {
+            insert_field(connection, 1)?;
+            edit_field(connection, 1, "the app's text")
+        })
+        .expect("the app's write lands");
+    assert_eq!(
+        field(connection.conn(), 1),
+        ("the app's text".to_owned(), Some("app-7".to_owned())),
+        "the claim trigger stamped the installation as the editor"
+    );
+}
+
 #[test]
 fn a_built_snapshot_boots_with_every_row_the_seed_wrote() {
     let snapshot = builder()
@@ -583,6 +624,18 @@ fn a_built_snapshot_boots_with_every_row_the_seed_wrote() {
     assert_eq!(
         field(connection.conn(), 1),
         ("bob's text".to_owned(), Some(BOB.to_owned()))
+    );
+}
+
+#[test]
+fn a_seed_that_fails_builds_no_snapshot() {
+    let built = builder().build_snapshot(ALICE, |_| {
+        Err(ClientError::Session("the seed refused".to_owned()))
+    });
+    assert!(
+        matches!(&built, Err(ClientError::Session(reason)) if reason == "the seed refused"),
+        "got {:?}",
+        built.err()
     );
 }
 
