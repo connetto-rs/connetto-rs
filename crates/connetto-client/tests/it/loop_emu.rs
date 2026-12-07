@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use connetto_client::{
     AffectedRow, ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, DataDir, Grant,
-    KeyValue, LiveQuery, MemoryRefreshStore, Watchable,
+    KeyValue, LiveQuery, MemoryRefreshStore, RawSql, Watchable,
 };
 use connetto_core::messages::{
     AggregateChange, MutationRejectReason, SUBSCRIPTION_REFUSED, SqliteValue,
@@ -268,7 +268,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, QueryableByName, Selectable, Debug, PartialEq, Clone)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -2842,6 +2842,87 @@ async fn live_query_stays_fresh_and_unsubscribes_on_drop() {
     );
 
     // Dropping the last client handle ends the pump and closes the transport.
+    drop(client);
+    server.await.expect("join server");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_sql_row_value_in_follows_only_listed_pairs() {
+    let fixture = Fixture::acquire().await;
+    let materializer = Materializer::builder(PG_DDL)
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
+    let target = server_write_target(&fixture);
+    let manager = ManagerBuilder::new(
+        materializer,
+        SeedSnapshot,
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
+        test_verifier(),
+        NoConnector,
+        target,
+    )
+    .build();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let serve_manager = manager.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
+        serve_manager.serve(transport).await.expect("session ok");
+    });
+
+    let db = tempfile::tempdir().expect("temp dir");
+    let conn = connect_client(addr, "client-a", db.path()).await;
+    let (client, pump) = ConnettoClient::with_pump(conn);
+    tokio::spawn(pump);
+    let mut events = client.events();
+
+    // Diesel cannot write a row-value IN over a list of tuples on SQLite yet.
+    let query = sql_query(
+        "SELECT id, price, quantity, status FROM orders \
+         WHERE (quantity, status) IN ((?, ?), (?, ?)) ORDER BY id",
+    )
+    .into_boxed_clone::<diesel::sqlite::Sqlite>()
+    .bind::<diesel::sql_types::BigInt, _>(3_i64)
+    .bind::<diesel::sql_types::Text, _>("seed")
+    .bind::<diesel::sql_types::BigInt, _>(7_i64)
+    .bind::<diesel::sql_types::Text, _>("live");
+    let mut live: LiveQuery<Order> = RawSql::new(query).live(&client).await.expect("live");
+    let seed = [order(1, 1.0, 3, "seed")];
+    tokio::select! {
+        () = until_rows(&mut live, &seed) => {}
+        rejected = wait_broadcast(&mut events, |e| matches!(e, ClientEvent::NonFatal { .. })) => {
+            panic!("subscription rejected: {rejected:?}");
+        }
+    }
+
+    // Order 3 lists its quantity and its status, each in a different pair.
+    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    source
+        .execute_sql("INSERT INTO orders (id, price, quantity, status) VALUES (2, 2.0, 7, 'live')")
+        .expect("emu insert listed");
+    source
+        .execute_sql("INSERT INTO orders (id, price, quantity, status) VALUES (3, 3.0, 7, 'seed')")
+        .expect("emu insert unlisted");
+    drain_events(&manager, &mut source).await;
+    let listed = [order(1, 1.0, 3, "seed"), order(2, 2.0, 7, "live")];
+    until_rows(&mut live, &listed).await;
+
+    // The pong orders after every patch the drain produced.
+    client.ping(1).await.expect("ping");
+    wait_broadcast(&mut events, |e| matches!(e, ClientEvent::Pong { nonce: 1 })).await;
+    let replica = client
+        .with_conn(|conn| orders(conn.conn()))
+        .await
+        .expect("gate not locked");
+    assert_eq!(
+        replica, listed,
+        "the unlisted pair never reached the replica"
+    );
+
+    drop(live);
     drop(client);
     server.await.expect("join server");
 }

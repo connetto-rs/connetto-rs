@@ -24,7 +24,8 @@
 //! object, so no type-level marker survives boxing. Dynamic queries use the
 //! explicit, runtime-guarded [`ConnettoClient::watch`],
 //! [`ConnettoClient::watch_value`] and [`ConnettoClient::watch_groups`]
-//! instead.
+//! instead. A row query Diesel's DSL cannot express yet goes live as SQL
+//! through [`RawSql`].
 
 use core::future::Future;
 
@@ -35,7 +36,8 @@ use diesel::query_builder::{
     SelectStatement,
 };
 use diesel::query_dsl::methods::LoadQuery;
-use diesel::sqlite::Sqlite;
+use diesel::sql_types::Untyped;
+use diesel::sqlite::{Sqlite, SqliteConnection};
 
 use crate::ClientError;
 use crate::live::{ConnettoClient, LiveGroups, LiveHandle, LiveQuery, LiveValue, Loadable};
@@ -237,5 +239,60 @@ where
         Self: 'a,
     {
         self.dispatch(client)
+    }
+}
+
+/// A live row query written in SQLite's SQL through [`diesel::sql_query`],
+/// the escape hatch for a query Diesel's DSL cannot express yet, moved back to
+/// the DSL once Diesel can.
+///
+/// Rows load through [`QueryableByName`](diesel::deserialize::QueryableByName).
+/// Every refresh re-runs a clone of the query, so a bind list of runtime
+/// length is built on
+/// [`SqlQuery::into_boxed_clone`](diesel::query_builder::SqlQuery::into_boxed_clone).
+///
+/// ```
+/// use connetto_client::RawSql;
+/// use diesel::sql_types::Integer;
+/// use diesel::sqlite::Sqlite;
+///
+/// let templates = [(1, 1), (2, 2)];
+/// let tuples = vec!["(?, ?)"; templates.len()].join(", ");
+/// let mut query = diesel::sql_query(format!(
+///     "SELECT id, label FROM slots WHERE (template_namespace, template_id) IN ({tuples})"
+/// ))
+/// .into_boxed_clone::<Sqlite>();
+/// for (namespace, id) in templates {
+///     query = query.bind::<Integer, _>(namespace).bind::<Integer, _>(id);
+/// }
+/// let slots = RawSql::new(query);
+/// ```
+pub struct RawSql<Q>(Q);
+
+impl<Q> RawSql<Q> {
+    /// Wrap `query` so it goes live with [`Watchable::live`].
+    pub const fn new(query: Q) -> Self {
+        Self(query)
+    }
+}
+
+impl<T, Q, R> Watchable<T, R> for RawSql<Q>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: core::fmt::Display,
+    Q: Query<SqlType = Untyped> + QueryFragment<Sqlite> + Clone + Send + 'static,
+    Q: for<'query> LoadQuery<'query, SqliteConnection, R>,
+    R: Clone + PartialEq + Send + Sync + 'static,
+{
+    type Handle = LiveQuery<R>;
+
+    fn live<'a>(
+        self,
+        client: &'a ConnettoClient<T>,
+    ) -> impl Future<Output = Result<LiveQuery<R>, ClientError>> + MaybeSend + 'a
+    where
+        Self: 'a,
+    {
+        client.watch(self.0)
     }
 }

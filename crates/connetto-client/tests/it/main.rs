@@ -126,6 +126,8 @@ mod pump_fault;
 mod provisional;
 #[cfg(feature = "peer")]
 mod provisional_adjudication;
+mod raw_sql;
+
 mod reconnect_live;
 
 mod references;
