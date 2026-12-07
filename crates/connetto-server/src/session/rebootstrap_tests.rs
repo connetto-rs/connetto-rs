@@ -5,8 +5,8 @@ use std::time::Duration;
 use connetto_core::SessionId;
 use connetto_core::auth::{CapabilitySubject, Principal};
 use connetto_core::messages::{
-    AggregateChange, ColumnType, ControlMessage, FullResyncReason, Ping, SUBSCRIPTION_REFUSED,
-    SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe,
+    AckCredits, AggregateChange, BulkMessage, ColumnType, ControlMessage, FullResyncReason, Ping,
+    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -17,8 +17,9 @@ use super::tests::SessionPolicy;
 use super::{HeldInput, Outbound, Resume, SessionState};
 use crate::defaults::ConnettoDefaults;
 use crate::{
-    LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource,
-    RuntimeWritableCatalog, SessionManager, loopback, pg_write_target,
+    AbuseConfig, LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector,
+    PgSnapshotSource, RequestGuard, RuntimeWritableCatalog, SessionManager, ThrottleConfig,
+    TierLimits, loopback, pg_write_target,
 };
 
 const DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, amount BIGINT); \
@@ -29,6 +30,11 @@ type Manager =
 type State = SessionState<String, String>;
 
 async fn manager(fixture: &Fixture) -> Manager {
+    manager_reading(fixture, TierLimits::anonymous()).await
+}
+
+/// A manager whose callers read under `reads`, the anonymous tier's limits.
+async fn manager_reading(fixture: &Fixture, reads: TierLimits) -> Manager {
     fixture
         .setup(&[
             DDL,
@@ -61,6 +67,10 @@ async fn manager(fixture: &Fixture) -> Manager {
         PgReadConnector::with_session_setup(reader),
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL).expect("write target"),
     )
+    .with_guard(Arc::new(RequestGuard::new(
+        ThrottleConfig::default().with_anonymous(reads),
+        AbuseConfig::default(),
+    )))
     .build()
 }
 
@@ -428,4 +438,78 @@ async fn a_queued_row_resend_cannot_replace_a_new_subscription_using_the_label()
     .await;
     row_snapshot(&mut client).await;
     assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+}
+
+/// Acknowledge each page of the row read labelled [`LABEL`] until it ends.
+async fn paged_row_snapshot(
+    manager: &Manager,
+    server: &mut LoopbackTransport,
+    client: &mut LoopbackTransport,
+    state: &mut State,
+) {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), client.recv())
+            .await
+            .expect("a page within ten seconds")
+            .expect("page frame")
+            .expect("open connection");
+        match frame {
+            IncomingFrame::Bulk(BulkMessage::SnapshotPatch(page)) => {
+                assert_eq!(page.sub_id, LABEL);
+                manager
+                    .handle_control(
+                        server,
+                        ControlMessage::AckCredits(AckCredits { credits: 1 }),
+                        state,
+                    )
+                    .await
+                    .expect("acknowledge page");
+            }
+            IncomingFrame::Control(ControlMessage::SnapshotEnd(end)) => {
+                assert_eq!(end.sub_id, LABEL);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A read still arriving in pages when the access rules change is registered
+/// again under the new rules and replaced once it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_read_ending_under_changed_rules_is_replaced() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager_reading(&fixture, TierLimits::anonymous().with_page_bytes(1)).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    assert!(
+        !state.paging.is_empty(),
+        "the read is still arriving in pages"
+    );
+    let rules = Arc::new(
+        subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL)
+            .expect("rules catalog"),
+    );
+    manager.materializer.lock().await.follow_access_rules(rules);
+    paged_row_snapshot(&manager, &mut server, &mut client, &mut state).await;
+    let job = tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())
+        .await
+        .expect("a queued replacement")
+        .expect("the queue stays open");
+    assert!(matches!(job, Outbound::RulesSnapshot { .. }));
+    let retired = state.subs[LABEL].reg.sub_id;
+    assert!(
+        manager
+            .handle_outbound(&mut server, job, &mut state)
+            .await
+            .expect("replace the read")
+    );
+    let ControlMessage::FullResyncRequired(notice) = next_control(&mut client).await else {
+        panic!("the replacement must invalidate the read");
+    };
+    assert_eq!(notice.sub_id, LABEL);
+    assert_eq!(notice.reason, FullResyncReason::AuthorizationChange);
+    assert_ne!(state.subs[LABEL].reg.sub_id, retired);
+    paged_row_snapshot(&manager, &mut server, &mut client, &mut state).await;
 }

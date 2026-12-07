@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use connetto_core::PROTOCOL_VERSION;
 use connetto_core::messages::{
-    BulkMessage, ControlMessage, FullResyncReason, Grant, Handshake, Ping, SUBSCRIPTION_REFUSED,
-    Subscribe, SubscriptionSpec,
+    AckCredits, BulkMessage, ControlMessage, FullResyncReason, Grant, Handshake, Ping,
+    SUBSCRIPTION_REFUSED, Subscribe, SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{
-    LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PgSnapshotSource,
-    RuntimeWritableCatalog, SessionManager, loopback, pg_write_target, subject_set_reach,
+    AbuseConfig, LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PgSnapshotSource,
+    RequestGuard, RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, loopback,
+    pg_write_target, subject_set_reach,
 };
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{ConnettoDefaults, Fixture};
@@ -34,6 +35,11 @@ type Manager =
     Arc<SessionManager<PgSnapshotSource, connetto_server::Authorization<String>, ConnettoDefaults>>;
 
 async fn manager(fixture: &Fixture, clock: &ExpiryClock) -> Manager {
+    manager_reading(fixture, clock, TierLimits::anonymous()).await
+}
+
+/// A manager whose callers read under `reads`, the anonymous tier's limits.
+async fn manager_reading(fixture: &Fixture, clock: &ExpiryClock, reads: TierLimits) -> Manager {
     fixture
         .setup(&[
             DDL,
@@ -83,6 +89,10 @@ async fn manager(fixture: &Fixture, clock: &ExpiryClock) -> Manager {
     )
     .with_watchers(watchers)
     .with_session(clock.session_config())
+    .with_guard(Arc::new(RequestGuard::new(
+        ThrottleConfig::default().with_anonymous(reads),
+        AbuseConfig::default(),
+    )))
     .build()
 }
 
@@ -134,6 +144,10 @@ fn membership_query() -> String {
 
 fn inserted_ids(bytes: &[u8]) -> Vec<i64> {
     let bytes = zstd::decode_all(bytes).expect("decompress patch");
+    // A page that read no rows carries no patchset header.
+    if bytes.is_empty() {
+        return Vec::new();
+    }
     let ParsedDiffSet::Patchset(patch) = ParsedDiffSet::parse(&bytes).expect("parse patch") else {
         panic!("expected patchset");
     };
@@ -330,4 +344,63 @@ async fn a_failed_membership_reseed_refuses_the_subscription_and_removes_its_rou
     assert_eq!(patch.sub_id, "still-open");
     assert_eq!(inserted_ids(&patch.patchset_zstd), [32]);
     assert_eq!(through_pong(&mut client, 203).await, []);
+}
+
+/// A value entering the set that admits more than one page of rows replaces
+/// the subscription instead of delivering a truncated move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_wider_than_a_page_replaces_the_subscription() {
+    let fixture = Fixture::acquire().await;
+    let clock = ExpiryClock::new();
+    let manager =
+        manager_reading(&fixture, &clock, TierLimits::anonymous().with_page_bytes(1)).await;
+    fixture.exec("DELETE FROM items").await;
+    fixture.exec("DELETE FROM team_members").await;
+    let mut client = connect(&manager, &clock).await;
+    subscribe(&mut client, LABEL, &membership_query()).await;
+    assert_eq!(snapshot_ids(&mut client, LABEL).await, Vec::<i64>::new());
+    through_pong(&mut client, 301).await;
+    fixture
+        .exec("INSERT INTO items VALUES (41, 3, 'first'), (42, 3, 'second')")
+        .await;
+    fixture
+        .exec("INSERT INTO team_members VALUES (3, 'key:b')")
+        .await;
+    dispatch(&manager, &["INSERT INTO team_members VALUES (3, 'key:b')"]).await;
+
+    let mut notified = false;
+    let mut replacement = Vec::new();
+    loop {
+        match next_frame(&mut client).await {
+            IncomingFrame::Control(ControlMessage::FullResyncRequired(notice))
+                if notice.sub_id == LABEL =>
+            {
+                assert_eq!(notice.reason, FullResyncReason::AuthorizationChange);
+                notified = true;
+            }
+            IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
+                assert_ne!(
+                    patch.sub_id, LABEL,
+                    "a move wider than a page is not delivered"
+                );
+            }
+            IncomingFrame::Bulk(BulkMessage::SnapshotPatch(page)) if page.sub_id == LABEL => {
+                assert!(notified, "the replacement follows its notice");
+                replacement.extend(inserted_ids(&page.patchset_zstd));
+                client
+                    .send_control(ControlMessage::AckCredits(AckCredits { credits: 1 }))
+                    .await
+                    .expect("acknowledge page");
+            }
+            IncomingFrame::Control(ControlMessage::SnapshotEnd(end)) if end.sub_id == LABEL => {
+                break;
+            }
+            IncomingFrame::Control(ControlMessage::NonFatalError(err)) => {
+                panic!("the replacement was refused, {err:?}");
+            }
+            _ => {}
+        }
+    }
+    replacement.sort_unstable();
+    assert_eq!(replacement, [41, 42]);
 }
