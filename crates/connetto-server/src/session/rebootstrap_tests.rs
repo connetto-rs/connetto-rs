@@ -6,7 +6,8 @@ use connetto_core::SessionId;
 use connetto_core::auth::{AuthContext, CapabilitySubject, Principal, Subject, VerifiedSession};
 use connetto_core::messages::{
     AckCredits, AggregateChange, BulkMessage, ColumnType, ControlMessage, FullResyncReason, Ping,
-    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe,
+    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe, WriterRef,
+    WritesSettled,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -754,4 +755,57 @@ async fn a_queued_refusal_cannot_end_a_new_statistic_using_the_label() {
     columns(&mut client).await;
     answer(&mut client, SqliteValue::Integer(2)).await;
     assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+}
+
+/// A live patch queued for an earlier subscription still hands the client the
+/// writes-settled marker it carries once a later subscription holds the label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_live_patch_still_settles_its_writes() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    row_snapshot(&mut client).await;
+    let marker = WritesSettled {
+        writer: WriterRef::Number(17),
+        through_seq: 9,
+        before_patch: true,
+    };
+    let job = Outbound::Live {
+        patch: LivePatch::new(LABEL.to_owned(), Cursor::new(Vec::new()), vec![1]),
+        marker: Some(marker.clone()),
+        owner: label_owner(&state),
+    };
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT * FROM notes WHERE id = 1",
+    )
+    .await;
+    row_snapshot(&mut client).await;
+    assert!(
+        manager
+            .handle_outbound(&mut server, job, &mut state)
+            .await
+            .expect("handle queued job")
+    );
+    assert_eq!(
+        next_control(&mut client).await,
+        ControlMessage::WritesSettled(marker)
+    );
+    manager
+        .handle_control(
+            &mut server,
+            ControlMessage::Ping(Ping { nonce: 302 }),
+            &mut state,
+        )
+        .await
+        .expect("fence handled job");
+    let ControlMessage::Pong(pong) = next_control(&mut client).await else {
+        panic!("the stale patch cannot reach the client");
+    };
+    assert_eq!(pong.nonce, 302);
 }
