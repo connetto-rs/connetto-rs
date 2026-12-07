@@ -28,8 +28,6 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 
-use crate::owner_policy::OwnerPolicy;
-
 const PG_DDL: &str =
     "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, label TEXT NOT NULL);";
 
@@ -141,11 +139,8 @@ async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
     }
 }
 
-/// The manager with the deployment's own wiring over the one table: the
-/// engine's catalog carries the policy beside the DDL, the translator
-/// classifies it, and the caller pairing carries the identity and the
-/// subject set to the replica.
-type Manager = Arc<SessionManager<EmptySnapshot, OwnerPolicy, ConnettoDefaults>>;
+type Manager =
+    Arc<SessionManager<EmptySnapshot, connetto_server::Authorization<String>, ConnettoDefaults>>;
 
 async fn connected_clients(
     fixture: &Fixture,
@@ -157,35 +152,41 @@ async fn connected_clients(
         tokio::task::JoinHandle<Result<(), SessionError>>,
     )>,
 ) {
-    let translated = connetto_server::openfga::Translated::of::<
-        String,
-        connetto_server::defaults::ConnettoDefaults,
-    >(
-        connetto_translate::Documents::new(
-            PG_DDL,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-        true,
+    let schema = connetto_server::builder::ServerSchema::new(
+        PG_DDL,
+        POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
     )
-    .expect("the policy translates");
-    let (_, translator, _) = translated.into_parts();
-    let materializer = Materializer::builder(&format!("{PG_DDL}\n{POLICIES}"))
+    .with_devices(true);
+    let rules =
+        connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents(), true)
+            .expect("policy rules");
+    let catalog = schema.catalog::<ConnettoDefaults>().expect("catalog");
+    let watchers = connetto_server::WatcherContext::new(
+        rules.catalog_arc().as_ref(),
+        connetto_core::KindRoles::default(),
+        connetto_core::auth::UnsetSettings::default(),
+    );
+    let authorization = connetto_server::Authorization::new(&rules, fixture.admin().clone())
+        .expect("authorization");
+    let materializer = Materializer::builder(&catalog)
         .with_write_catalog(RuntimeWritableCatalog::default())
-        .with_translator(translator)
+        .with_deployment(rules.deployment().clone())
+        .with_policy_reach(Arc::new(authorization.clone()))
         .with_caller(caller_mapping())
         .build()
         .expect("build materializer");
     let manager = ManagerBuilder::new(
         materializer,
         EmptySnapshot,
-        OwnerPolicy,
+        authorization,
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
             .expect("build write target"),
     )
+    .with_watchers(watchers)
     .build();
 
     let mut clients = Vec::new();

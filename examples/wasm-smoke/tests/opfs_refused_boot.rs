@@ -6,7 +6,7 @@
 //! `SecurityError`. This suite makes the worker's storage manager answer the
 //! same way before anything installs, then runs the logged-in startup.
 //!
-//! The browser-stack runner supplies Postgres, OpenFGA, the provider, keys, and the sync server.
+//! The browser-stack runner supplies Postgres, the provider, keys, and the sync server.
 
 #![cfg(target_arch = "wasm32")]
 

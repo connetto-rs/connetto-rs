@@ -68,77 +68,9 @@ axum = { version = "0.8", default-features = false, features = [
   "tracing",
 ] }
 
-# subql: the CDC subscription runtime the materializer drives. Pinned to a rev
-# on main. `8ad31be` carries the whole row-visibility composition R5b consumes:
-# `RowPolicy` answering from the changed row, `OpenFgaPolicy` terminating it
-# against a server, and one shared `Shapes` index behind both. It also carries
-# the three answers connetto found the composition could not reach: the
-# difference whose tuple key states both sides, the table the database leaves
-# open, and the statement the model refuses, each of which `Shapes` either
-# modelled with no producer or read as a failure to reach an answer. It keeps
-# `c1f725a`'s change, that an UPDATE notifies every row subscription whose
-# predicate the row satisfies whichever columns changed, which is what stops a
-# replica keeping a stale value for any column its query does not filter on.
-# Moved off `2eddc98` by R63, for `describe_terms` (#34), the term-value notes
-# (#35) and the caller comparison served as a self-seeding term (#37), and
-# taking the visibility work in #36, #38 and #39 plus the backend's own scalar
-# types (#40) in the same move. Moved to `4a500ee` (#41) for the grouped and
-# membership surface: `GROUP BY`/`HAVING` register (grouped folds, grouped
-# `MIN`/`MAX`, `HAVING`) instead of being silently dropped, `TermDescription`
-# became an enum with per-row seeds, narrowings carry value rows, and
-# `reconcile_records` reports what it moved. Moved through `2daba59`,
-# `1e5382f` and `0832db4` for the adoption's ergonomics phases U7 to U12: the
-# auto-resolving wrapper is a complete facade (unified unregister, cursor
-# passthroughs, `match_rows`, `describe_terms`), the shipped connectors take
-# a `SessionSetup`, `row_bytes_of` is public, a failed triggered read names
-# its subscription, the facade drains the ungrouped fold channel, and bare
-# `ORDER BY` row queries stay in process. Moved to `2c632f0` for U6
-# (per-consumer database reads on RLS tables via
-# `database_reads_per_consumer`), U13 (`GroupIdentity` carrying the typed
-# group values beside the opaque key), and the canonical group keys
-# (`Backend::group_key_encoder`, collation-aware, database-proven), which
-# widen the folded grouped path to float and jsonb group columns.
-# Moved to `ff0b5bc`, a move this comment never recorded, for the engine
-# owning every name comparison (a written table or column matched by its
-# parts and its quoting rather than by its text, and the collation read from
-# sql-traits), the whole-shape replay reconciled over its region instead of
-# its shape, per-consumer reads on row-secured tables restored the way
-# registration accepts them, and the pending read queue indexed by
-# subscription and group and purged when either unregisters.
-# Moved to `c2223b9` for the caller stated as a set of subjects (#97).
-# `subscriber` stays the one value a caller comparison admits, `subjects`
-# carries the identity plus every key the caller holds and is what a
-# membership subquery matches it by, and `seed_sql` projects the granting
-# subject ahead of the values, so a value two subjects grant survives either
-# one of them losing its membership. The same move hands a store difference's
-# replay queries back beside it rather than inside it, with the obligation to
-# run them before the event is delivered (#100), and closes `Dispatch`'s
-# fields behind `resolve` and `resolve_collect` so a queued read cannot be
-# skipped in silence (#96). It also holds the term index in a persistent map
-# (#109), so a mutation deepens one index instead of rebuilding the set, and
-# seeds the streaming task's position so a slot that only ever sees
-# keepalives still reports what it holds (#111).
-# Moved to `884b80e` by the lock follow-to-heads, carrying the upstream
-# hardening in between: the mutation run's unguarded boundaries, one record
-# per predicate in place of three maps, a range probe that costs its answer,
-# and deep nesting refused before anything walks the tree.
-# The base features stay minimal here, each crate states the feature set it
-# consumes.
+# Each crate states the subql features it consumes.
 subql = { git = "https://github.com/connetto-rs/subql", branch = "main", default-features = false, features = [
   "std",
-] }
-
-# rls2fga: the translator from Postgres row-level-security policy text to an
-# OpenFGA model, the per-relation report of what one row decides, and the
-# writer that puts a model on a running server. Reached directly rather than
-# through subql, which takes it with default features off and re-exports
-# nothing: `Shapes::new` takes `&[RelationShapes]`, which only a `Translation`
-# produces, and the translator is std-only. Tracks the branch rather than a
-# rev, because pinning it by revision put two copies of `sql-traits` in one
-# graph with two incompatible `ParserDB` types, which `[patch]` refuses to
-# merge.
-rls2fga = { git = "https://github.com/connetto-rs/rls2fga", branch = "main", features = [
-  "client",
 ] }
 
 tokio = { version = "1", features = [
@@ -175,7 +107,7 @@ sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", 
 # Until a pg_walstream release emits a Relation event for every pgoutput
 # Relation message (isdaniel/pg-walstream #173), so a rules follow sees each one.
 pg_walstream = { git = "https://github.com/isdaniel/pg-walstream", branch = "main" }
-# Until a sql-values release carries PostgreSQL's bpchar, which rls2fga main uses.
+# pg2sqlite requires sql-values from crates.io, which this unifies with the main subql follows.
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # subql main follows sqlite-diff-rs main for its float4 storage form.
 sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch = "main" }

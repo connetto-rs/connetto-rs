@@ -44,8 +44,8 @@ use axum::routing::{get, post};
 use connetto_core::auth::CapabilitySubject;
 use connetto_demo_tools::users::DemoHooks;
 use connetto_server::builder::{
-    ContentSettings, Database, OidcProvider, OpenFga, ServerBuilder, ServerHandle, ServerSchema,
-    StoreSpec, TokenKeys,
+    ContentSettings, Database, OidcProvider, ServerBuilder, ServerHandle, ServerSchema, StoreSpec,
+    TokenKeys,
 };
 use connetto_server::capability::MintCapabilityKey;
 use connetto_server::{CookieSameSite, RuntimeWritableCatalog};
@@ -145,7 +145,6 @@ struct ServerConfig {
     database: Database,
     schema: ServerSchema,
     keys: TokenKeys,
-    openfga: OpenFga,
     provider: OidcProvider,
     writable: RuntimeWritableCatalog,
     content: ContentSettings,
@@ -159,7 +158,6 @@ impl ServerConfig {
             self.database.clone(),
             self.schema.clone(),
             self.keys.clone(),
-            self.openfga.clone(),
         )
         .slot(SLOT)
         .publication(PUBLICATION)
@@ -244,7 +242,6 @@ impl InProcServer {
                     fs::read(&keys.public)
                         .with_context(|| format!("reading {}", keys.public.display()))?,
                 ),
-                openfga: OpenFga::new(provisioned.fga_url.clone(), provisioned.fga_store.clone()),
                 provider: OidcProvider::Generic(
                     services
                         .idp

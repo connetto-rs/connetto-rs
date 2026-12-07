@@ -1,18 +1,4 @@
-//! `R86`'s client half: a grant taken away in the database reaches the device.
-//!
-//! `R49` measured the failure this inverts. A caller held a share, the share
-//! row was deleted, and the caller kept reading the rows, because the store
-//! still held a fact nobody had removed. The store side is proven next to the
-//! executor in `connetto-server`'s `openfga_live`. What is proven here is the
-//! rest of the sentence: the device stops holding the row.
-//!
-//! The subscription carries the policy's term through the read rule the
-//! materializer folds at registration, so the withdrawal arrives as the
-//! membership move (`R27` decision 2). The move takes the rows off the
-//! device live, and the resync it suppresses is the absence asserted at the
-//! end of the test.
-//!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! A withdrawn membership takes its rows off the device without a resnapshot.
 
 use std::time::Duration;
 

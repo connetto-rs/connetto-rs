@@ -32,7 +32,9 @@ use diesel::sql_query;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use sqlite_diff_rs::{ChangeSet, ChangesetFormat, DiffOps, Insert, SimpleTable, Update, Value};
+use sqlite_diff_rs::{
+    ChangeDelete, ChangeSet, ChangesetFormat, DiffOps, Insert, SimpleTable, Update, Value,
+};
 
 pub(crate) const PG_DDL: &str =
     "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, body TEXT, edited_at TEXT);";
@@ -193,6 +195,27 @@ fn reassign_changeset(id: i64, old_owner: &str, new_owner: &str, edited_at: &str
         .build()
 }
 
+/// A changeset deleting one `notes` row, carrying its whole old image.
+fn delete_changeset(id: i64, owner: &str, body: &str, edited_at: &str) -> Vec<u8> {
+    let table = SimpleTable::new(
+        "notes",
+        &[("id", ""), ("owner", ""), ("body", ""), ("edited_at", "")],
+        &[0],
+    );
+    let delete = ChangeDelete::<_, String, Vec<u8>>::from(table)
+        .set(0, Value::Integer(id))
+        .expect("set id")
+        .set(1, Value::Text(owner.to_owned()))
+        .expect("set owner")
+        .set(2, Value::Text(body.to_owned()))
+        .expect("set body")
+        .set(3, Value::Text(edited_at.to_owned()))
+        .expect("set edited_at");
+    ChangeSet::<SimpleTable, String, Vec<u8>>::new()
+        .delete(delete)
+        .build()
+}
+
 pub(crate) async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
     match transport.recv().await.expect("recv frame") {
         Some(IncomingFrame::Control(msg)) => msg,
@@ -269,7 +292,7 @@ async fn rls_write_filter_applies_owned_and_refuses_foreign() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         target,
@@ -351,7 +374,7 @@ async fn a_re_delivered_refused_write_re_answers_the_refusal_from_the_record() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         target,
@@ -424,7 +447,7 @@ async fn rls_write_filter_refuses_handing_a_row_to_another_owner() {
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         target,
@@ -475,6 +498,75 @@ async fn rls_write_filter_refuses_handing_a_row_to_another_owner() {
     server.await.expect("join server").expect("session ok");
 }
 
+/// A delete is judged on the row it removes, so the stand-in's refusal of the
+/// withheld row keeps it while the writer's other row goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_is_judged_on_the_row_it_removes() {
+    let fixture = Fixture::acquire().await;
+    let admin = fixture.admin().clone();
+    let writer_pool = setup(&fixture).await;
+    sql_query(format!(
+        "INSERT INTO notes VALUES (1, 'alice', 'mine', 't1'), \
+         ({WITHHELD_ID}, 'alice', 'withheld', 't1')"
+    ))
+    .execute(&mut *admin.get().await.expect("admin connection"))
+    .await
+    .expect("seed the notes");
+    let materializer = Materializer::builder(PG_DDL)
+        .with_write_catalog(
+            RuntimeWritableCatalog::builder()
+                .versioned("notes", "edited_at")
+                .build(),
+        )
+        .build()
+        .expect("build materializer");
+    let target =
+        pg_write_target::<ConnettoDefaults>(writer_pool, PG_DDL).expect("build write target");
+    let manager = ManagerBuilder::new(
+        materializer,
+        NoSnapshot,
+        RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
+        Arc::new(TestGrantChecker),
+        NoConnector,
+        target,
+    )
+    .build();
+
+    let (server_transport, mut client) = loopback();
+    let server = tokio::spawn(manager.clone().serve(server_transport));
+    handshake(&mut client, "alice").await;
+
+    upload(
+        &mut client,
+        1,
+        delete_changeset(WITHHELD_ID, "alice", "withheld", "t1"),
+    )
+    .await;
+    match next_control(&mut client).await {
+        ControlMessage::MutationReject(reject) => {
+            assert_eq!(reject.client_seq, 1);
+            assert_eq!(reject.reason, MutationRejectReason::Unauthorized);
+        }
+        other => panic!("the stand-in must refuse deleting the withheld row, got {other:?}"),
+    }
+    upload(&mut client, 2, delete_changeset(1, "alice", "mine", "t1")).await;
+    match next_control(&mut client).await {
+        ControlMessage::MutationApplied(applied) => assert_eq!(applied.client_seq, 2),
+        other => panic!("alice must be able to delete her own row, got {other:?}"),
+    }
+
+    assert_eq!(
+        notes(&admin).await,
+        vec![(
+            i32::try_from(WITHHELD_ID).expect("a small id"),
+            "alice".to_owned()
+        )]
+    );
+
+    client.close().await.expect("close client");
+    server.await.expect("join server").expect("session ok");
+}
+
 /// Row two of the arrival table: a caller with no identity writes where a
 /// capability allows it, and nowhere otherwise (R4).
 ///
@@ -504,7 +596,7 @@ async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() 
             // Admit the unnamed caller so the seq-1 refusal comes from Postgres, not from
             // here. If the stand-in refused it, both inserts would fail the same way and
             // the test would prove nothing about the capability.
-            RosterAuth::granting(KEY)
+            RosterAuth::granting(KEY, crate::served_tables(PG_DDL))
                 .and_the_unnamed_caller()
                 .withholding(WITHHELD_ID),
             Arc::new(TestGrantChecker),

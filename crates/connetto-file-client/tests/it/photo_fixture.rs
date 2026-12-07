@@ -15,7 +15,7 @@ use connetto_file_core::{FileId, MaybeSend, MimeClass};
 use connetto_file_server::{
     AppPools, Config, DefaultFileSchema, FsStore as ServerStore, TicketSigner, TicketVerifier,
 };
-use connetto_server::{PgSnapshotSource, RlsAuth, RuntimeWritableCatalog};
+use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::{
     Fixture, HarnessAuth, Server, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
 };
@@ -201,14 +201,17 @@ pub async fn start_file_server(
 
 /// A harness server with the file server's signer wired into its session loop.
 pub async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated TO app_writer WITH INHERIT FALSE, SET TRUE").await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot =
         PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl).expect("snapshot source");
-    let auth =
-        HarnessAuth::rls(RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl).expect("rls auth"));
+    let auth = HarnessAuth::from_documents(PG_DDL, "", writer_pool.clone());
     spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_writable(

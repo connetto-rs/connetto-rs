@@ -50,7 +50,7 @@ A catalogue of every component the system has, by area, so nothing that must exi
 |---|---|
 | CDC source | PostgreSQL's logical replication stream, held by `subql`'s `CdcSource`, which produces the typed events. The materializer in [10](10-subscription-materializer.md) drives the consume loop and owns the reconnect with backoff |
 | Subscription matcher | For each incoming event, identifies which active subscriptions are potentially affected. Matching is in-process via `subql` (bitmap prune plus predicate VM) and has no retry surface. Its surrounding CDC ingestion and re-execution reach the database through connections the materializer supplies |
-| Auth filter | Per-event, through [`connetto_server::openfga::FgaAuth`]. `RowPolicy` answers locally from the row's own values wherever the schema decides, and `OpenFgaPolicy` batches one question per watcher for the rest. Rows that fail are dropped or replaced with a delete, and a transport outage pauses delivery with a typed signal rather than dropping silently |
+| Auth filter | `subql`'s `PostgresPolicy` judges row images through `rlsish`, locally where possible and otherwise on the reader pool. A transient failure holds delivery and reports the policy's pause cause |
 | Delta packager | Groups the affected rows into a patchset and adds the cursor for the client's resume position. `subql` folds the matched events into `sqlite-diff-rs` patchsets, and the materializer selects each session's authorized subset and invokes the builder |
 | Delivery queue | Per-session outbound queue. Respects the flow-control window, and drops or back-pressures when the client is slow. Reliability is in [10](10-subscription-materializer.md) |
 
@@ -109,7 +109,7 @@ The full discussion is in [05](05-aggregate-queries.md).
 |---|---|
 | Policy source | The PostgreSQL row-level-security definitions, compiled into a fast in-process policy engine |
 | Auth context | Per-session identity and claims, passed to every policy evaluation |
-| Read filter | Applied to every row before delivery, at snapshot time and on the CDC push, and fails closed. On the snapshot path it is Postgres RLS inline in the query. On the change path it is `FgaAuth`, with `RowPolicy` answering locally from the row and `OpenFgaPolicy` batching to the server. The verdict buffer arrives pre-filled with denials, so a backend that cannot answer denies rather than allows |
+| Read filter | PostgreSQL row-level security filters snapshots, and `PostgresPolicy` judges change images through `rlsish`. Verdict buffers begin with denials, and unresolved authorization never delivers a row |
 | Write gate | Applied to every mutation before it is executed. Reliability is in [10](10-subscription-materializer.md) |
 | Auth batching | Policies are evaluated in batch per CDC event, to avoid per-row round-trips |
 | File session token | A short-lived token issued for a specific file. Gates chunk upload and download without per-chunk auth calls |

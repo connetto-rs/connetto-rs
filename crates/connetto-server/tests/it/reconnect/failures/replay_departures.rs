@@ -10,8 +10,10 @@ use super::*;
 /// Refuses rows with `quantity >= 50` to `strict`.
 struct QuantityCeiling;
 
+wide_policy_reach!(QuantityCeiling, crate::served_tables(PG_DDL));
+
 impl VisibilityPolicy for QuantityCeiling {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = Infallible;
     type Backend = Postgres;
 
@@ -28,7 +30,10 @@ impl VisibilityPolicy for QuantityCeiling {
             panic!("quantity must be an integer");
         };
         for (watcher, verdict) in watchers.iter().zip(verdicts.iter_mut()) {
-            let user = watcher.identity().map(|identity| identity.user_id.as_str());
+            let user = watcher
+                .principal
+                .identity()
+                .map(|identity| identity.user_id.as_str());
             let granted = matches!(user, Some("leader" | "strict" | "open"));
             let denied = user == Some("strict") && quantity >= 50;
             *verdict = if granted && !denied {

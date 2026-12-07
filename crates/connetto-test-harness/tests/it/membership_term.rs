@@ -12,7 +12,7 @@
 //! never reads the membership, so interest and permission can disagree in both
 //! directions.
 //!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! Needs Docker: the fixture starts its own Postgres.
 
 use std::sync::Arc;
 use std::time::Duration;

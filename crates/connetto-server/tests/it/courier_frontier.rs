@@ -426,7 +426,10 @@ async fn try_deliver_as<A>(
     from: u64,
 ) -> Result<CourierOutcome, SessionError>
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = PgBackend> + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = PgBackend,
+        > + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     manager
@@ -452,7 +455,10 @@ pub(super) async fn deliver_as<A>(
     from: u64,
 ) -> CourierOutcome
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = PgBackend> + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = PgBackend,
+        > + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     try_deliver_as(manager, courier, key, key_id, chain, from)
@@ -525,7 +531,7 @@ pub(super) async fn settled_count(pool: &Pool<AsyncPgConnection>) -> i64 {
 
 /// The roster every test grants, the two accounts the tests sign in as.
 pub(super) fn roster() -> RosterAuth {
-    RosterAuth::granting("alice")
+    RosterAuth::granting("alice", crate::served_tables(PG_DDL))
         .and("bob")
         .withholding(WITHHELD_ID)
 }
@@ -548,7 +554,10 @@ pub(super) fn manager_over<A>(
     auth: A,
 ) -> Arc<SessionManager<NoSnapshot, A, ConnettoDefaults>>
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = PgBackend> + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = PgBackend,
+        > + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     let manager = ManagerBuilder::new(
@@ -619,7 +628,10 @@ pub(super) fn loopback_client<A>(
     tokio::task::JoinHandle<Result<(), connetto_server::SessionError>>,
 )
 where
-    A: VisibilityPolicy<Watcher = Arc<Principal>, Backend = PgBackend> + 'static,
+    A: subql::visibility::PolicyReach<
+            Watcher = connetto_server::Watcher<String>,
+            Backend = PgBackend,
+        > + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     let (server_transport, client) = connetto_server::loopback();
@@ -743,8 +755,11 @@ impl BanStore<String> for Bans {
 /// `Unauthorized`.
 pub(super) struct DenyingWrites(pub(super) RosterAuth);
 
+wide_policy_reach!(DenyingWrites, [0]);
+wide_policy_reach!(Faulting, [0]);
+
 impl VisibilityPolicy for DenyingWrites {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
     type Backend = PgBackend;
 
@@ -783,7 +798,7 @@ pub(super) const FAULTED: i64 = 900;
 pub(super) struct Faulting(pub(super) RosterAuth);
 
 impl VisibilityPolicy for Faulting {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = std::io::Error;
     type Backend = PgBackend;
 

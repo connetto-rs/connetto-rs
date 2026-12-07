@@ -112,10 +112,11 @@ fn writable_manager(fixture: &Fixture, guard: Arc<RequestGuard<String>>) -> Arc<
         .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
         .build()
         .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
         materializer,
         SeedSnapshot,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

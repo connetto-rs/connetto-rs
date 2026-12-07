@@ -71,7 +71,7 @@ fn manager_with_log(
             .build()
             .expect("build materializer"),
         PgSnapshotSource::from_ddl(snapshot_pool, DDL).expect("snapshot source"),
-        RosterAuth::granting("reader").and("watcher"),
+        RosterAuth::granting("reader", crate::served_tables(DDL)).and("watcher"),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(connector_pool),
         pg_write_target::<ConnettoDefaults>(write_pool, DDL).expect("build write target"),

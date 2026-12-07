@@ -1,11 +1,4 @@
-//! Auth-error retry tests (Docker-gated).
-//!
-//! When the authorization service is unreachable, `dispatch_event` must
-//! return `Err(SessionError::AuthUnavailable)` so the ingest loop can hold the
-//! event and retry without advancing the replication slot cursor. Before the
-//! fix, the error was silently discarded and `Ok(())` was returned, causing
-//! `source.ack` to be called and the cursor to advance past the unanswered
-//! event.
+//! Authorization failures hold delivery or end ingest according to their cause.
 
 use std::io;
 use std::sync::Arc;
@@ -21,12 +14,11 @@ use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::{
     ManagerBuilder, Materializer, NoConnector, PageSpec, PgReadConnector, PgSnapshotSource,
-    ReconnectEvent, RlsAuthError, SessionError, SnapshotEstimate, SnapshotPage, SnapshotSource,
-    loopback, pg_write_target,
+    ReconnectEvent, SessionError, SnapshotEstimate, SnapshotPage, SnapshotSource, loopback,
+    pg_write_target,
 };
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, committed_at};
 use subql::backend::Postgres;
-use subql::visibility::openfga::OpenFgaError;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 use subql::{CdcSource, PgChangeEvent, PgSqliteEmuSource};
 
@@ -34,12 +26,32 @@ use crate::one_event::OneEvent;
 
 const PG_DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, data TEXT);";
 
+#[derive(Debug, thiserror::Error)]
+#[error("the policy cannot judge the row")]
+pub(crate) struct PolicyRefusal;
+
+impl connetto_server::FailedAuthorization for PolicyRefusal {
+    fn clears_by_itself(&self) -> bool {
+        false
+    }
+
+    fn pause_cause(&self) -> PauseCause {
+        PauseCause::DatabaseUnreachable
+    }
+}
+
+wide_policy_reach!(AlwaysErrSee, [0]);
+wide_policy_reach!(UnnameableRows, [0]);
+wide_policy_reach!(RlsPoolError, [0]);
+wide_policy_reach!(RlsUndecidable, [0]);
+wide_policy_reach!(FailsFirstSee, [0]);
+
 /// Auth policy whose `may_see` always returns an error, simulating an
 /// unreachable authorization service.
 struct AlwaysErrSee;
 
 impl VisibilityPolicy for AlwaysErrSee {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
     type Backend = Postgres;
 
@@ -235,7 +247,7 @@ async fn dispatch_event_returns_auth_unavailable_and_holds_cursor() {
     // would advance). After the fix: Err(AuthUnavailable) (cursor held).
     let result = manager.dispatch_event(&event).await;
     assert!(
-        matches!(result, Err(SessionError::AuthUnavailable(_))),
+        matches!(result, Err(SessionError::AuthUnavailable { .. })),
         "auth error must propagate so the ingest loop holds the source cursor; got {result:?}",
     );
     // No live patch was delivered: the auth question was not answered.
@@ -356,8 +368,8 @@ async fn ingest_emits_auth_retry_events_and_broadcasts_pause_resume() {
 struct UnnameableRows;
 
 impl VisibilityPolicy for UnnameableRows {
-    type Watcher = Arc<Principal>;
-    type Error = OpenFgaError;
+    type Watcher = connetto_server::Watcher<String>;
+    type Error = PolicyRefusal;
     type Backend = Postgres;
 
     #[expect(
@@ -373,7 +385,7 @@ impl VisibilityPolicy for UnnameableRows {
     where
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
-        Err(OpenFgaError::RowCannotBeNamed)
+        Err(PolicyRefusal)
     }
 
     #[expect(
@@ -392,13 +404,12 @@ impl VisibilityPolicy for UnnameableRows {
     }
 }
 
-/// Row-level-security policy whose pool cannot hand out a connection, the
-/// outage half of the `RlsAuthError` classification.
+/// A policy whose database pool is unavailable.
 struct RlsPoolError;
 
 impl VisibilityPolicy for RlsPoolError {
-    type Watcher = Arc<Principal>;
-    type Error = RlsAuthError;
+    type Watcher = connetto_server::Watcher<String>;
+    type Error = subql::visibility::PostgresPolicyError;
     type Backend = Postgres;
 
     #[expect(
@@ -414,8 +425,8 @@ impl VisibilityPolicy for RlsPoolError {
     where
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
-        Err(RlsAuthError::Pool(
-            "the pool cannot hand out a connection".to_owned(),
+        Err(subql::visibility::PostgresPolicyError::Database(
+            subql::reexec::DieselAsyncError::Pool(bb8::RunError::TimedOut),
         ))
     }
 
@@ -435,13 +446,12 @@ impl VisibilityPolicy for RlsPoolError {
     }
 }
 
-/// Row-level-security policy that cannot speak for the table, the refusal
-/// half of the `RlsAuthError` classification.
+/// A policy that permanently refuses the row.
 struct RlsUndecidable;
 
 impl VisibilityPolicy for RlsUndecidable {
-    type Watcher = Arc<Principal>;
-    type Error = RlsAuthError;
+    type Watcher = connetto_server::Watcher<String>;
+    type Error = PolicyRefusal;
     type Backend = Postgres;
 
     #[expect(
@@ -457,10 +467,7 @@ impl VisibilityPolicy for RlsUndecidable {
     where
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
-        Err(RlsAuthError::Undecidable {
-            table: "items".to_owned(),
-            detail: "the table's rules are not installed".to_owned(),
-        })
+        Err(PolicyRefusal)
     }
 
     #[expect(
@@ -618,7 +625,7 @@ async fn a_row_level_security_outage_holds_the_event() {
 
     let result = manager.dispatch_event(&event).await;
     assert!(
-        matches!(result, Err(SessionError::AuthUnavailable(_))),
+        matches!(result, Err(SessionError::AuthUnavailable { .. })),
         "a pool outage must propagate as auth unavailable so the cursor is held: {result:?}"
     );
     let idle = tokio::time::timeout(Duration::from_millis(200), client.recv()).await;
@@ -705,14 +712,15 @@ async fn a_row_level_security_refusal_ends_ingest_instead_of_retrying() {
     );
 }
 
-/// Auth policy whose first `may_see` fails as an outage and whose later calls
-/// allow every watcher.
+/// Auth policy whose first `may_see` naming `naming`, or any caller when
+/// [`None`], fails as an outage and whose later calls allow every watcher.
 struct FailsFirstSee {
     failed: std::sync::atomic::AtomicBool,
+    naming: Option<&'static str>,
 }
 
 impl VisibilityPolicy for FailsFirstSee {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
     type Backend = Postgres;
 
@@ -723,13 +731,21 @@ impl VisibilityPolicy for FailsFirstSee {
     async fn may_see<R>(
         &self,
         _row: &R,
-        _watchers: &[Self::Watcher],
+        watchers: &[Self::Watcher],
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
-        if !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let named = self.naming.is_none_or(|user| {
+            watchers.iter().any(|watcher| {
+                watcher
+                    .principal
+                    .identity()
+                    .is_some_and(|identity| identity.user_id == user)
+            })
+        });
+        if named && !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return Err(io::Error::other("auth service unreachable"));
         }
         verdicts.fill(Verdict::Allow);
@@ -768,6 +784,7 @@ async fn an_auth_outage_retry_folds_the_held_event_once() {
         PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
         FailsFirstSee {
             failed: std::sync::atomic::AtomicBool::new(false),
+            naming: None,
         },
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
@@ -843,6 +860,7 @@ async fn an_auth_outage_during_the_refusal_verdict_refuses_once_and_folds_once()
         PgSnapshotSource::from_ddl(pool.clone(), STAMPS_PG).expect("snapshot source"),
         FailsFirstSee {
             failed: std::sync::atomic::AtomicBool::new(false),
+            naming: Some("rows"),
         },
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),

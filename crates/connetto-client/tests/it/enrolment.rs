@@ -342,15 +342,17 @@ fn manager(fixture: &Fixture, service: &Arc<AuthService<EnrolmentSchema>>) -> Ar
     ));
     let pool = fixture.admin().clone();
     let authority: Arc<dyn HandshakeAuthority> = Arc::new(service.handshake_authority());
+    let materializer = Materializer::builder(PG_DDL)
+        .with_write_catalog(RuntimeWritableCatalog::default())
+        .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
-            .with_write_catalog(RuntimeWritableCatalog::default())
-            .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
-            .build()
-            .expect("build materializer"),
+        materializer,
         PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
         // No RLS in the fixture DDL, so the snapshot never asks the policy.
-        RosterAuth::granting_nobody(),
+        RosterAuth::granting_nobody(tables),
         authority,
         PgReadConnector::with_session_setup(pool.clone()),
         pg_write_target::<EnrolmentSchema>(pool, PG_DDL).expect("build write target"),
@@ -750,14 +752,16 @@ fn retiree_manager(fixture: &Fixture) -> Arc<Manager> {
     ));
     let pool = fixture.admin().clone();
     let authority: Arc<dyn HandshakeAuthority> = Arc::new(TestGrantChecker);
+    let materializer = Materializer::builder(PG_DDL)
+        .with_write_catalog(RuntimeWritableCatalog::default())
+        .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
+        .build()
+        .expect("build the materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
-            .with_write_catalog(RuntimeWritableCatalog::default())
-            .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
-            .build()
-            .expect("build the materializer"),
+        materializer,
         PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("the snapshot source"),
-        RosterAuth::granting_nobody(),
+        RosterAuth::granting_nobody(tables),
         authority,
         PgReadConnector::with_session_setup(pool.clone()),
         pg_write_target::<EnrolmentSchema>(pool, PG_DDL).expect("build the write target"),

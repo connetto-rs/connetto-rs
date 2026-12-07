@@ -72,25 +72,29 @@ async fn term_manager(
     fixture: &Fixture,
 ) -> (Arc<TermManager>, Arc<Mutex<Script>>, Vec<PgChangeEvent>) {
     let ddl = format!("{PG_DDL} {MEMBER_DDL}");
-    let translator = connetto_server::openfga::Translated::of::<
-        String,
-        connetto_server::defaults::ConnettoDefaults,
-    >(
-        connetto_translate::Documents::new(
-            &ddl,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-        true,
-    )
-    .expect("membership classifier")
-    .into_parts()
-    .1;
+    let rules =
+        connetto_server::rules::Rules::of::<String, connetto_server::defaults::ConnettoDefaults>(
+            connetto_translate::Documents::new(
+                &ddl,
+                POLICIES,
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+            true,
+        )
+        .expect("membership rules");
+    let catalog = format!("{ddl} {POLICIES} {}", connetto_test_harness::FIXTURE_ROLES);
+    let parsed = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&catalog)
+        .expect("membership catalog");
+    let watchers = connetto_server::WatcherContext::new(
+        &parsed,
+        connetto_core::KindRoles::default(),
+        connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+    );
     let script = Arc::new(Mutex::new(Script::default()));
     let manager = ManagerBuilder::new(
-        Materializer::builder(&ddl)
-            .with_translator(translator)
+        Materializer::builder(&catalog)
+            .with_deployment(rules.deployment().clone())
             .with_caller(
                 CallerMappings::of::<String>(
                     connetto_test_harness::FIXTURE_READER,
@@ -102,11 +106,12 @@ async fn term_manager(
             .build()
             .expect("materializer"),
         MembershipSeed,
-        RosterAuth::granting("gone"),
+        RosterAuth::granting("gone", crate::served_tables(&ddl)),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), &ddl).expect("write target"),
     )
+    .with_watchers(watchers)
     .with_oplog(ScriptedOplog {
         inner: InMemoryOplog::default(),
         script: Arc::clone(&script),

@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use connetto_core::messages::ControlMessage;
-use connetto_server::{PgSnapshotSource, RlsAuth, RuntimeWritableCatalog};
+use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::{
     Fixture, HarnessAuth, ServerConfig, engine_ddl, insert_changeset, pool_for, spawn_server,
     with_user,
@@ -93,14 +93,16 @@ async fn write_lands_under_rls_and_fans_out_over_cdc() {
          _connetto_session_writers TO app_writer",
         )
         .await;
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated TO app_writer WITH INHERIT FALSE, SET TRUE").await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).
     let snapshot = PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL))
         .expect("snapshot source");
-    let auth = HarnessAuth::rls(
-        RlsAuth::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL)).expect("rls auth"),
-    );
+    let auth = HarnessAuth::from_documents(PG_DDL, POLICIES, writer_pool.clone());
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_policies(POLICIES)

@@ -8,18 +8,16 @@
 
 use std::sync::Arc;
 
-use connetto_core::auth::Principal;
 use connetto_core::traits::{ContentTicketSigner, HandshakeAuthority};
 use subql::ParserDB;
 use subql::backend::Postgres;
-use subql::visibility::VisibilityPolicy;
+use subql::visibility::PolicyReach;
 
+use crate::auth::{Watcher, WatcherContext};
 use crate::bots::schema::PgBotRegistry;
 use crate::guard::RequestGuard;
 use crate::materializer::{Materializer, ReadConnector, RuntimeWritableCatalog};
-use crate::openfga::StoreUpkeep;
 use crate::oplog::{InMemoryOplog, Oplog};
-use crate::parity::SecondOpinion;
 use crate::reexec::FailedRead;
 use crate::schema::ConnettoSchema;
 use crate::session::{FailedAuthorization, NoSigner, SessionConfig, SnapshotSource};
@@ -40,7 +38,7 @@ use crate::write_target::PgWriteTarget;
 pub struct ManagerBuilder<Snap, Auth, D, C, O, S>
 where
     Snap: SnapshotSource<D::Id>,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<D::Id>>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -56,11 +54,10 @@ where
     guard: Option<Arc<RequestGuard<D::Id>>>,
     session: Option<SessionConfig>,
     oplog: O,
-    upkeep: Option<Arc<dyn StoreUpkeep>>,
+    watchers: WatcherContext,
     rules: Option<Arc<dyn crate::rules::RulesFollower>>,
     signer: S,
     withdrawal_source: Option<Snap>,
-    second_opinion: Option<Arc<dyn SecondOpinion<D::Id, String>>>,
     bot_registry: Option<PgBotRegistry<D::Bots>>,
     push_store: Option<Arc<dyn crate::push::PushStore<D::Id>>>,
 }
@@ -68,7 +65,7 @@ where
 impl<Snap, Auth, D, C> ManagerBuilder<Snap, Auth, D, C, InMemoryOplog, NoSigner>
 where
     Snap: SnapshotSource<D::Id>,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<D::Id>>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -94,11 +91,10 @@ where
             guard: None,
             session: None,
             oplog: InMemoryOplog::default(),
-            upkeep: None,
+            watchers: WatcherContext::default(),
             rules: None,
             signer: NoSigner,
             withdrawal_source: None,
-            second_opinion: None,
             bot_registry: None,
             push_store: None,
         }
@@ -108,7 +104,7 @@ where
 impl<Snap, Auth, D, C, O, S> ManagerBuilder<Snap, Auth, D, C, O, S>
 where
     Snap: SnapshotSource<D::Id>,
-    Auth: VisibilityPolicy<Watcher = Arc<Principal<D::Id>>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -160,11 +156,10 @@ where
             target,
             guard,
             session,
-            upkeep,
+            watchers,
             rules,
             signer,
             withdrawal_source,
-            second_opinion,
             bot_registry,
             push_store,
             ..
@@ -179,21 +174,19 @@ where
             guard,
             session,
             oplog,
-            upkeep,
+            watchers,
             rules,
             signer,
             withdrawal_source,
-            second_opinion,
             bot_registry,
             push_store,
         }
     }
 
-    /// Brings the authorization store level with each changed row before that
-    /// row reaches anybody.
+    /// The caller settings and shown columns for authorization questions.
     #[must_use]
-    pub fn with_upkeep(mut self, upkeep: Arc<dyn StoreUpkeep>) -> Self {
-        self.upkeep = Some(upkeep);
+    pub fn with_watchers(mut self, watchers: WatcherContext) -> Self {
+        self.watchers = watchers;
         self
     }
 
@@ -222,10 +215,9 @@ where
             guard,
             session,
             oplog,
-            upkeep,
+            watchers,
             rules,
             withdrawal_source,
-            second_opinion,
             bot_registry,
             push_store,
             ..
@@ -240,11 +232,10 @@ where
             guard,
             session,
             oplog,
-            upkeep,
+            watchers,
             rules,
             signer,
             withdrawal_source,
-            second_opinion,
             bot_registry,
             push_store,
         }
@@ -255,14 +246,6 @@ where
     #[must_use]
     pub fn with_withdrawal_source(mut self, source: Snap) -> Self {
         self.withdrawal_source = Some(source);
-        self
-    }
-
-    /// Asks a second executor about every current row alongside the one that
-    /// delivers, so a divergence between them is counted and named.
-    #[must_use]
-    pub fn with_second_opinion(mut self, second: Arc<dyn SecondOpinion<D::Id, String>>) -> Self {
-        self.second_opinion = Some(second);
         self
     }
 
@@ -297,11 +280,10 @@ where
             self.target,
             guard,
             session,
-            self.upkeep,
+            self.watchers,
             self.rules,
             self.signer,
             self.withdrawal_source,
-            self.second_opinion,
             self.bot_registry,
             self.push_store,
         )

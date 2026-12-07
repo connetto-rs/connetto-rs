@@ -14,8 +14,7 @@ use std::time::Duration;
 use connetto_core::messages::{BulkMessage, ControlMessage};
 use connetto_core::traits::IncomingFrame;
 use connetto_server::{
-    AbuseConfig, PgSnapshotSource, RequestGuard, RlsAuth, RuntimeWritableCatalog, ThrottleConfig,
-    TierLimits,
+    AbuseConfig, PgSnapshotSource, RequestGuard, RuntimeWritableCatalog, ThrottleConfig, TierLimits,
 };
 use connetto_test_harness::{
     Client, Fixture, HarnessAuth, PUBLICATION, RowValue, Server, ServerConfig, drop_slot,
@@ -107,7 +106,20 @@ async fn stack(fixture: &Fixture) -> Server {
     let snapshot = PgSnapshotSource::from_ddl(admin.clone(), &engine_ddl)
         .expect("snapshot source")
         .with_publication(PUBLICATION);
-    let auth = HarnessAuth::rls(RlsAuth::from_ddl(admin.clone(), &engine_ddl).expect("rls auth"));
+    let rules =
+        connetto_server::rules::Rules::of::<String, connetto_test_harness::ConnettoDefaults>(
+            connetto_translate::Documents::new(
+                PG_DDL,
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+            true,
+        )
+        .expect("fixture rules");
+    let auth = HarnessAuth::shipped(
+        connetto_server::Authorization::new(&rules, admin.clone()).expect("authorization"),
+    );
     let guard = Arc::new(RequestGuard::new(
         ThrottleConfig::default().with_identified(TierLimits::identified().with_page_bytes(512)),
         AbuseConfig::default(),

@@ -39,7 +39,6 @@ connetto-core = { workspace = true, features = ["test-support"] }
 connetto-server = { path = "../../crates/connetto-server", features = ["test-seams"] }
 connetto-file-server = { path = "../../crates/connetto-file-server" }
 diesel-async = { version = "0.10", default-features = false, features = ["postgres", "bb8"] }
-openfga-client = { version = "0.6.1", default-features = false }
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "x509-parser"] }
 ring = "0.17"

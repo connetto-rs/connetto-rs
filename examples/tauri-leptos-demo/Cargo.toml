@@ -18,7 +18,7 @@ sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", 
 # Until a pg_walstream release carries the startup metadata API subql main
 # uses (isdaniel/pg-walstream #141) and `ChangeEvent::xid`.
 pg_walstream = { git = "https://github.com/isdaniel/pg-walstream", branch = "main" }
-# Until a sql-values release carries PostgreSQL's bpchar, which rls2fga main uses.
+# pg2sqlite requires sql-values from crates.io, which this unifies with the main subql follows.
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch = "main" }
 apple-native-keyring-store = { git = "https://github.com/LucaCappelletti94/apple-native-keyring-store", rev = "0cbad3f4f8a67491455a838e842476c9b5be07a4" }

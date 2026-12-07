@@ -26,8 +26,8 @@ use connetto_core::auth::{AuthContext, CapabilitySubject, Principal, Subject, Ve
 use connetto_server::audit::{AuthEvent, AuthOp};
 use connetto_server::capability::MintCapabilityKey;
 use connetto_server::{
-    AuthConfig, CapabilityIssuer, Materializer, PgSnapshotSource, RlsAuth, RowSource, ShareError,
-    ShareLevel, SnapshotSource, SourceRow, TokenAuthority,
+    AuthConfig, Authorization, CapabilityIssuer, Materializer, PgSnapshotSource, RowSource,
+    ShareError, ShareLevel, SnapshotSource, SourceRow, TokenAuthority,
 };
 use connetto_test_harness::{Fixture, RosterAuth, WITHHELD_ID, pool_for, with_user};
 use diesel::prelude::*;
@@ -36,9 +36,9 @@ use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as AsyncRunQueryDsl};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres as PgValues, Value};
+use subql::catalog_helpers;
 use subql::testing::TestEvent;
 use subql::visibility::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy, WriteOp};
-use subql::{ParserDB, catalog_helpers};
 
 /// The catalog both the read filter and the snapshot encoder parse. Table DDL
 /// only, so it parses cleanly. The policies are installed separately.
@@ -47,6 +47,44 @@ CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT, body TEXT);\
 CREATE TABLE paper_shares (paper_id INT, viewer TEXT, PRIMARY KEY (paper_id, viewer));";
 
 const REPLICA_DDL: &str = "CREATE TABLE papers (id INTEGER PRIMARY KEY, owner TEXT, body TEXT);";
+
+const POLICIES: &str = "\
+ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE paper_shares ENABLE ROW LEVEL SECURITY;
+CREATE POLICY papers_p ON papers USING (
+    owner = current_setting('app.user_id', true)
+    OR EXISTS (SELECT 1 FROM paper_shares s WHERE s.paper_id = papers.id
+        AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))));
+CREATE POLICY shares_read ON paper_shares FOR SELECT USING (
+    viewer = ANY(string_to_array(current_setting('app.subjects', true), ',')));
+CREATE POLICY shares_insert ON paper_shares FOR INSERT WITH CHECK (
+    EXISTS (SELECT 1 FROM papers p WHERE p.id = paper_id));
+CREATE POLICY shares_delete ON paper_shares FOR DELETE USING (true);";
+
+fn rules() -> connetto_server::rules::Rules {
+    connetto_server::rules::Rules::of::<String, connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            CATALOG_DDL,
+            POLICIES,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        false,
+    )
+    .expect("fixture rules")
+}
+
+fn authorization(reader: Pool<AsyncPgConnection>) -> Authorization<String> {
+    Authorization::new(&rules(), reader).expect("authorization")
+}
+
+fn watchers() -> connetto_server::WatcherContext {
+    connetto_server::WatcherContext::new(
+        rules().catalog_arc().as_ref(),
+        connetto_core::KindRoles::defaults().clone(),
+        connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+    )
+}
 
 diesel::table! {
     /// Row from the papers test fixture.
@@ -83,20 +121,6 @@ async fn setup(fixture: &Fixture) -> Pool<AsyncPgConnection> {
         "CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT, body TEXT)",
         "CREATE TABLE paper_shares (paper_id INT, viewer TEXT, PRIMARY KEY (paper_id, viewer))",
         "INSERT INTO papers VALUES (1, 'alice', 'a'), (2, 'bob', 'b'), (3, 'bob', 'c')",
-        "ALTER TABLE papers ENABLE ROW LEVEL SECURITY",
-        "ALTER TABLE paper_shares ENABLE ROW LEVEL SECURITY",
-        "CREATE POLICY papers_p ON papers USING ( \
-           owner = current_setting('app.user_id', true) \
-           OR EXISTS (SELECT 1 FROM paper_shares s WHERE s.paper_id = papers.id \
-                      AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))))",
-        "CREATE POLICY shares_read ON paper_shares FOR SELECT USING ( \
-           viewer = ANY(string_to_array(current_setting('app.subjects', true), ',')))",
-        // You may only grant over a paper you can see. The subquery runs under
-        // `papers_p` as the sharer, so a grant naming somebody else's paper
-        // finds no row and the insert is refused.
-        "CREATE POLICY shares_insert ON paper_shares FOR INSERT WITH CHECK ( \
-           EXISTS (SELECT 1 FROM papers p WHERE p.id = paper_id))",
-        "CREATE POLICY shares_delete ON paper_shares FOR DELETE USING (true)",
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON papers TO app_reader",
         "GRANT SELECT, INSERT, DELETE ON paper_shares TO app_reader",
@@ -106,8 +130,14 @@ async fn setup(fixture: &Fixture) -> Pool<AsyncPgConnection> {
             .await
             .expect("setup statement");
     }
+    diesel_async::SimpleAsyncConnection::batch_execute(&mut *conn, POLICIES)
+        .await
+        .expect("install policies");
     grant(&mut conn, 2, SHARED_KEY).await;
     drop(conn);
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
     pool_for(&with_user(fixture.admin_url(), "app_reader", "app_reader")).await
 }
 
@@ -152,11 +182,12 @@ const PAPERS: [(i32, &str, &str); 3] = [(1, "alice", "a"), (2, "bob", "b"), (3, 
 
 /// Which papers the change path would deliver, asked one row at a time exactly
 /// as the fan-out does, through the same row view a replication event carries.
-async fn visible_on_change_path(auth: &RlsAuth, caller: &Principal) -> Vec<i32> {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(CATALOG_DDL).expect("the catalog parses");
-    let table = catalog_helpers::table_id::<PgValues, _>(&catalog, "papers")
+async fn visible_on_change_path(auth: &Authorization<String>, caller: &Principal) -> Vec<i32> {
+    let rules = rules();
+    let catalog = rules.catalog_arc();
+    let table = catalog_helpers::table_id::<PgValues, _>(catalog.as_ref(), "papers")
         .expect("papers is in the catalog");
-    let watchers = [Arc::new(caller.clone())];
+    let watchers = [watchers().watcher(Arc::new(caller.clone()))];
     let mut verdicts = Vec::new();
     let mut seen = Vec::new();
     for (id, owner, body) in PAPERS {
@@ -169,7 +200,8 @@ async fn visible_on_change_path(auth: &RlsAuth, caller: &Principal) -> Vec<i32> 
             ],
         )
         .with_pk_columns([0u16]);
-        let row = EventRow::current(&event, &catalog).expect("an insert carries a post-image");
+        let row =
+            EventRow::current(&event, catalog.as_ref()).expect("an insert carries a post-image");
         Verdict::reset(&mut verdicts, watchers.len());
         auth.may_see(&row, &watchers, &mut verdicts)
             .await
@@ -216,7 +248,7 @@ async fn visible_in_snapshot(source: &PgSnapshotSource, caller: &Principal) -> V
 async fn a_capability_grants_exactly_its_relations_and_nothing_else() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
-    let auth = RlsAuth::from_ddl(reader.clone(), CATALOG_DDL).expect("build RlsAuth");
+    let auth = authorization(reader.clone());
     let source = PgSnapshotSource::from_ddl(reader, CATALOG_DDL).expect("build snapshot source");
 
     // No identity and no key: the deployment's policy shows a stranger nothing.
@@ -251,7 +283,7 @@ async fn a_capability_grants_exactly_its_relations_and_nothing_else() {
 async fn a_signed_in_caller_holding_a_key_sees_exactly_the_union() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
-    let auth = RlsAuth::from_ddl(reader.clone(), CATALOG_DDL).expect("build RlsAuth");
+    let auth = authorization(reader.clone());
     let source = PgSnapshotSource::from_ddl(reader, CATALOG_DDL).expect("build snapshot source");
 
     // Alice alone sees her own paper.
@@ -275,7 +307,7 @@ async fn a_signed_in_caller_holding_a_key_sees_exactly_the_union() {
 async fn deleting_the_relation_removes_the_access() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
-    let auth = RlsAuth::from_ddl(reader.clone(), CATALOG_DDL).expect("build RlsAuth");
+    let auth = authorization(reader.clone());
     let source = PgSnapshotSource::from_ddl(reader.clone(), CATALOG_DDL).expect("build source");
     let bearer = caller(None, &[SHARED_KEY]);
     assert_eq!(visible_on_change_path(&auth, &bearer).await, vec![2]);
@@ -308,7 +340,7 @@ async fn deleting_the_relation_removes_the_access() {
 async fn a_caller_cannot_mint_a_capability_over_a_resource_it_cannot_read() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
-    let auth = Arc::new(RlsAuth::from_ddl(reader.clone(), CATALOG_DDL).expect("build RlsAuth"));
+    let auth = Arc::new(authorization(reader.clone()));
     let rows =
         Arc::new(PgSnapshotSource::from_ddl(reader, CATALOG_DDL).expect("build snapshot source"));
     let authority = Arc::new(TokenAuthority::generate(&AuthConfig::default()).expect("keypair"));
@@ -324,7 +356,8 @@ async fn a_caller_cannot_mint_a_capability_over_a_resource_it_cannot_read() {
         rows,
         &AuthConfig::default(),
         Arc::new(move |event| sink.lock().expect("sink").push(event)),
-    );
+    )
+    .with_watchers(watchers());
 
     let alice_paper = [Value::<PgValues>::Int(1)];
     let bob_paper = [Value::<PgValues>::Int(3)];
@@ -570,13 +603,16 @@ impl ReadOnlyPolicy {
     fn refusing(verb: WriteOp) -> Self {
         Self {
             refuses: verb,
-            reads: RosterAuth::granting("alice").withholding(WITHHELD_ID),
+            reads: RosterAuth::granting("alice", crate::served_tables(CATALOG_DDL))
+                .withholding(WITHHELD_ID),
         }
     }
 }
 
+wide_policy_reach!(ReadOnlyPolicy, crate::served_tables(CATALOG_DDL));
+
 impl VisibilityPolicy for ReadOnlyPolicy {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
     type Backend = PgValues;
 
@@ -745,7 +781,10 @@ async fn a_lifetime_over_the_ceiling_is_refused_rather_than_shortened() {
     let authority = Arc::new(TokenAuthority::generate(&config).expect("keypair"));
     let issuer = CapabilityIssuer::new(
         authority,
-        Arc::new(RosterAuth::granting("alice").withholding(WITHHELD_ID)),
+        Arc::new(
+            RosterAuth::granting("alice", crate::served_tables(CATALOG_DDL))
+                .withholding(WITHHELD_ID),
+        ),
         Arc::new(AlwaysFound),
         &config,
         Arc::new(|_| {}),
@@ -785,7 +824,8 @@ async fn the_withheld_row_cannot_be_minted_into_a_share() {
     // set to Allow, and the mint returns Unauthorized rather than a token.
     let config = AuthConfig::default();
     let authority = Arc::new(TokenAuthority::generate(&config).expect("keypair"));
-    let policy = RosterAuth::granting("alice").withholding(WITHHELD_ID);
+    let policy =
+        RosterAuth::granting("alice", crate::served_tables(CATALOG_DDL)).withholding(WITHHELD_ID);
     let issuer = CapabilityIssuer::new(
         authority,
         Arc::new(policy),

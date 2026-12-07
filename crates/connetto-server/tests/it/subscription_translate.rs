@@ -21,8 +21,18 @@ use connetto_server::{
 const PG_DDL: &str =
     "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, amount INT, price FLOAT, tag BYTEA);";
 
-/// The caller every test registers as, a signed-in person.
-const PERSON: RequestCaller<'static> = RequestCaller::person(CallerKind::Authenticated);
+static REQUEST: std::sync::LazyLock<subql::rlsish::Request> =
+    std::sync::LazyLock::new(|| subql::rlsish::Request {
+        role: "authenticated".to_owned(),
+        settings: std::collections::BTreeMap::new(),
+    });
+
+fn person() -> RequestCaller<'static> {
+    RequestCaller {
+        kind: CallerKind::Authenticated,
+        request: &REQUEST,
+    }
+}
 
 fn materializer() -> Materializer {
     Materializer::builder(PG_DDL)
@@ -106,7 +116,7 @@ fn register_sqlite_rejects_a_missing_bind() {
     let mut mat = materializer();
     match mat.register_sqlite(
         1,
-        PERSON,
+        person(),
         "SELECT * FROM t WHERE amount > ?",
         &[],
         ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -123,7 +133,7 @@ fn register_sqlite_classifies_translated_query() {
     let agg = mat
         .register_sqlite(
             1,
-            PERSON,
+            person(),
             "SELECT COUNT(*) FROM t",
             &[],
             ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -137,7 +147,7 @@ fn register_sqlite_classifies_translated_query() {
     let row = mat
         .register_sqlite(
             2,
-            PERSON,
+            person(),
             "SELECT * FROM t WHERE amount > ?",
             &[SqliteValue::Integer(0)],
             ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -162,7 +172,7 @@ fn register_sqlite_accepts_a_real_bind() {
     let row = mat
         .register_sqlite(
             1,
-            PERSON,
+            person(),
             "SELECT * FROM t WHERE price > ?",
             &[SqliteValue::Real(1.5)],
             ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -178,7 +188,7 @@ fn register_sqlite_accepts_a_blob_bind() {
     let row = mat
         .register_sqlite(
             1,
-            PERSON,
+            person(),
             "SELECT * FROM t WHERE tag = ?",
             &[SqliteValue::Blob(vec![0xde, 0xad, 0xbe, 0xef])],
             ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -192,7 +202,7 @@ fn register_sqlite_rejects_unparseable_query() {
     let mut mat = materializer();
     match mat.register_sqlite(
         1,
-        PERSON,
+        person(),
         "SELECT ((( FROM",
         &[],
         ReadBudget::new(core::time::Duration::from_secs(5)),
@@ -220,7 +230,7 @@ fn registers_the_exact_shape_diesel_renders() {
     let reg = mat
         .register_sqlite(
             1,
-            PERSON,
+            person(),
             "SELECT `t`.`id`, `t`.`name`, `t`.`amount`, `t`.`price`, `t`.`tag` FROM `t` \
              WHERE (`t`.`amount` > ?) ORDER BY `t`.`id`",
             &[SqliteValue::Integer(0)],

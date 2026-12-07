@@ -7,7 +7,7 @@
 //! after the restart reaches the tab, so the hub drained its queue and
 //! subscribed again.
 //!
-//! The browser-stack runner supplies Postgres, OpenFGA, the provider, keys, and the sync server.
+//! The browser-stack runner supplies Postgres, the provider, keys, and the sync server.
 
 #![cfg(target_arch = "wasm32")]
 

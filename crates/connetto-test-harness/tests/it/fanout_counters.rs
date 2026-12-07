@@ -19,7 +19,7 @@
 //! the row does not settle, divided by the batch cap. That case is asserted in
 //! `fanout_delegated.rs`, so neither half can quietly become the other.
 //!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! Needs Docker: the fixture starts its own Postgres.
 
 use connetto_test_harness::Fixture;
 use connetto_test_harness::fanout::{PolicyShape, fanout_run};

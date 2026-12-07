@@ -34,6 +34,9 @@ async fn serve(fixture: &Fixture) -> Server {
     // inside `spawn_server` (R77 decision 11).
     let snapshot = PgSnapshotSource::from_ddl(fixture.admin().clone(), &engine_ddl(PG_DDL))
         .expect("snapshot source");
+    let tables = connetto_test_harness::served_tables(
+        connetto_server::RowSource::<String>::catalog(&snapshot),
+    );
     spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_writable(
@@ -44,7 +47,7 @@ async fn serve(fixture: &Fixture) -> Server {
             .with_replication(["notes"]),
         snapshot,
         HarnessAuth::roster(
-            RosterAuth::granting("alice")
+            RosterAuth::granting("alice", tables)
                 .and("bob")
                 .and("carol")
                 .withholding(WITHHELD_ID),

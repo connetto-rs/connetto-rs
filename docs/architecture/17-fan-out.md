@@ -31,7 +31,7 @@ Per subscriber, and nothing beyond this.
 
 **The socket write. Inherent.** Bytes must reach each client, and accepting the write is the objective rather than a concession.
 
-**One verdict per watcher. Accepted.** `may_see` fills a vector with one entry per watcher, so the answer is proportional to watcher count even when computing it is not. `subql`'s `RowPolicy` answers locally with no round trip for every relation the schema decides (the two halves of connetto's own policy, identity comparison and held-key comparison, both fall here), and `OpenFgaPolicy` batches the questions per watcher for the rest. For connetto's own policy shape the verdict count is proportional and the round-trip count is zero. The per-watcher cost that remains is one verdict-vector entry and one socket write, both inherent.
+**One verdict per watcher.** `may_see` fills one entry per watcher. `PostgresPolicy` settles row-local questions through `rlsish` without a database call and uses one reader-pool transaction for an undecided event's watchers. Verdict entries and socket writes remain proportional to the audience.
 
 **One route lookup per matched consumer. Accepted.** A hash lookup against the route map, which is not the kind of cost this chapter exists to remove.
 
@@ -63,7 +63,7 @@ So catchup needs no subscription kept after its socket closes, and with it no sp
 
 Catchup frames are not shared across clients, and that is correct rather than a gap. Two clients resuming from different positions receive different sequences, so the sharing above has nothing to key on. Catchup gets the copy elimination and not the frame sharing.
 
-And it still pays two costs per record per client, neither addressed here. One predicate match, and one visibility question. The second is free for connetto's own policy shape, both arms answered locally by `RowPolicy` with zero round trips. The first is `subql`'s interned-predicate evaluation and is left alone.
+Each record still needs a predicate match and visibility verdict per client. `subql` owns interned-predicate evaluation, and `PostgresPolicy` settles row-local visibility questions without a database call.
 
 ## Per-subscription cursors
 

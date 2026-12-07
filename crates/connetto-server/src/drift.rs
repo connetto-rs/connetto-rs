@@ -7,12 +7,11 @@
 //! refused across reconnects until the process ends, and the policy readers a
 //! weakened identity refuses with the table (R107 decision 10).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use diesel::Connection as _;
-use sql_traits::structs::TargetName;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Postgres;
 use subql::drift::PgLiveCatalog;
@@ -256,71 +255,6 @@ impl RefusalView for RefusedSet {
             .map(|(_, reasons)| reasons.clone())
             .or_else(|| refused.guard.as_ref()?.refusal(table))
     }
-}
-
-/// The tables whose policies read each table, which a weakened identity
-/// refuses together with the table (R107 decision 10).
-#[derive(Clone, Debug, Default)]
-pub struct PolicyReaders {
-    readers: BTreeMap<subql::TableId, BTreeSet<subql::TableId>>,
-    /// Tables guarded by a policy whose reads the schema cannot name, which
-    /// counts as reading every table.
-    reading_everything: BTreeSet<subql::TableId>,
-}
-
-impl PolicyReaders {
-    /// Index `reads` by the tables each policy reads, against `catalog`'s ids.
-    ///
-    /// A table the catalog cannot place is left out, since no event of it
-    /// reaches the engine.
-    #[must_use]
-    pub fn of<DB: sql_traits::prelude::DatabaseLike>(
-        reads: &[rls2fga::types::PolicyReads],
-        catalog: &DB,
-    ) -> Self {
-        let id = |table: &rls2fga::types::TableId| policy_table(table, catalog);
-        let mut index = Self::default();
-        for policy in reads {
-            let Some(guarded) = id(&policy.table) else {
-                continue;
-            };
-            if !policy.unresolved.is_empty() {
-                index.reading_everything.insert(guarded);
-                continue;
-            }
-            for read in policy.reads.iter().filter_map(id) {
-                if read != guarded {
-                    index.readers.entry(read).or_default().insert(guarded);
-                }
-            }
-        }
-        index
-    }
-
-    /// The tables a policy guards that reads `table`.
-    pub fn of_table(&self, table: subql::TableId) -> impl Iterator<Item = subql::TableId> + '_ {
-        self.readers
-            .get(&table)
-            .into_iter()
-            .flatten()
-            .chain(&self.reading_everything)
-            .copied()
-            .filter(move |reader| *reader != table)
-    }
-}
-
-/// `catalog`'s id of the table rls2fga names, by the schema and name the
-/// database stores.
-pub(crate) fn policy_table<DB: sql_traits::prelude::DatabaseLike>(
-    table: &rls2fga::types::TableId,
-    catalog: &DB,
-) -> Option<subql::TableId> {
-    let target = TargetName::new(table.name(), true);
-    let target = match table.schema() {
-        Some(schema) => target.with_schema(schema, true),
-        None => target,
-    };
-    subql::catalog_helpers::table_id_for_name::<Postgres, _>(catalog, target)
 }
 
 /// Whether `reasons` include a weakened replica identity, which refuses every

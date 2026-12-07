@@ -1,6 +1,5 @@
-//! Expiry resends only subscriptions reached by the authorization model.
+//! Expiry resends only subscriptions reached by the keys setting.
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,13 +11,12 @@ use connetto_core::messages::{
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
-use connetto_server::openfga::{GrantMove, StoreUpkeep, UpkeepError};
 use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec, SessionManager,
     SnapshotEstimate, SnapshotPage, SnapshotSource, loopback, pg_write_target,
 };
-use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth};
-use subql::{CdcSource, PgChangeEvent, PgSqliteEmuSource, SourceItem};
+use connetto_test_harness::{ConnettoDefaults, Fixture};
+use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tracing::Instrument;
 
 use super::share_key_clock::ExpiryClock;
@@ -28,23 +26,9 @@ const DDL: &str = "CREATE TABLE gated (id INT PRIMARY KEY, label TEXT); \
 const GATED: &str = "gated";
 const PLAIN: &str = "plain";
 
-/// Reports the deployment's key-gated tables.
-struct ModelUpkeep {
-    key_tables: Arc<[String]>,
-}
-
-impl StoreUpkeep for ModelUpkeep {
-    fn keep_current<'a>(
-        &'a self,
-        _event: &'a PgChangeEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<GrantMove>, UpkeepError>> + Send + 'a>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn key_tables(&self) -> Arc<[String]> {
-        Arc::clone(&self.key_tables)
-    }
-}
+const POLICIES: &str = "ALTER TABLE gated ENABLE ROW LEVEL SECURITY; \
+    CREATE POLICY gated_keys ON gated USING \
+    (label = ANY(string_to_array(current_setting('app.subjects', true), ',')));";
 
 /// Carries the snapshot's keys in its payload.
 #[derive(Clone, Copy)]
@@ -100,23 +84,42 @@ impl SnapshotSource for KeysSnapshot {
     }
 }
 
-type Manager = Arc<SessionManager<KeysSnapshot, RosterAuth, ConnettoDefaults>>;
+type Manager =
+    Arc<SessionManager<KeysSnapshot, connetto_server::Authorization<String>, ConnettoDefaults>>;
 
 fn manager(fixture: &Fixture, clock: &ExpiryClock) -> Manager {
+    let schema = connetto_server::builder::ServerSchema::new(
+        DDL,
+        POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    )
+    .with_devices(true);
+    let rules =
+        connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents(), true)
+            .expect("policy rules");
+    let catalog = schema.catalog::<ConnettoDefaults>().expect("catalog");
+    let watchers = connetto_server::WatcherContext::new(
+        rules.catalog_arc().as_ref(),
+        connetto_core::KindRoles::default(),
+        connetto_core::auth::UnsetSettings::default(),
+    );
+    let authorization = connetto_server::Authorization::new(&rules, fixture.admin().clone())
+        .expect("authorization");
     ManagerBuilder::new(
-        Materializer::builder(DDL)
+        Materializer::builder(&catalog)
+            .with_deployment(rules.deployment().clone())
+            .with_policy_reach(Arc::new(authorization.clone()))
             .build()
             .expect("build materializer"),
         KeysSnapshot,
-        RosterAuth::granting("key:b"),
+        authorization,
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL)
             .expect("build write target"),
     )
-    .with_upkeep(Arc::new(ModelUpkeep {
-        key_tables: Arc::from([GATED.to_owned()]),
-    }))
+    .with_watchers(watchers)
     .with_session(clock.session_config())
     .build()
 }

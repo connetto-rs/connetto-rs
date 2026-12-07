@@ -1,11 +1,7 @@
-//! The fixture the server suites and the demo process suites share: the
-//! `orders` and `owned` documents, the reset of the database a server run
-//! starts from, the authorization store a run derives its model into, and the
-//! login dance that mints a run's tokens.
+//! Shared server documents, database setup and login fixtures.
 
 use std::process::Command;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use diesel::QueryableByName;
 use diesel::sql_query;
@@ -69,88 +65,24 @@ pub const NO_POLICIES: &str = "";
 pub static PG_SERIAL: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// What a server needs to build its change-path executor: the policy text its
-/// authorization model is derived from, and the store it writes that model
-/// into.
-///
-/// A store per server rather than one shared, so two tests in one run cannot
-/// read each other's rules or facts.
+/// The policy document supplied to a server process.
 pub struct Authorization {
     policies: String,
-    /// The authorization service's address.
-    pub endpoint: String,
-    /// The store this server's model and facts live in.
-    pub store: String,
 }
 
 impl Authorization {
-    /// A fresh store on `fixture`'s authorization service for `policies`.
-    pub async fn provision(fixture: &Fixture, policies: &str) -> Self {
-        let endpoint = fixture.fga_url().await.to_owned();
-        let (_channel, store) = fixture.fga_store().await;
+    /// Hold a server's policy document.
+    #[must_use]
+    pub fn new(policies: &str) -> Self {
         Self {
             policies: policies.to_owned(),
-            endpoint,
-            store,
         }
     }
 
-    /// The policies, the endpoint and the store as the server's settings.
+    /// The policy document as a server setting.
     #[must_use]
-    pub fn env_pairs(&self) -> [(&str, &str); 3] {
-        [
-            ("CONNETTO_PG_POLICIES", self.policies.as_str()),
-            ("CONNETTO_FGA_URL", self.endpoint.as_str()),
-            ("CONNETTO_FGA_STORE", self.store.as_str()),
-        ]
-    }
-
-    /// Every tuple in the store whose user names `who`.
-    ///
-    /// # Panics
-    ///
-    /// When the authorization service cannot be reached or read.
-    pub async fn tuples_naming(&self, who: &str) -> Vec<String> {
-        use openfga_client::client::{OpenFgaServiceClient, ReadRequest};
-        let mut client = OpenFgaServiceClient::connect(self.endpoint.clone())
-            .await
-            .expect("connect to the authorization service");
-        let mut found = Vec::new();
-        let mut continuation_token = String::new();
-        loop {
-            let page = client
-                .read(ReadRequest {
-                    store_id: self.store.clone(),
-                    continuation_token,
-                    ..ReadRequest::default()
-                })
-                .await
-                .expect("read the store")
-                .into_inner();
-            found.extend(
-                page.tuples
-                    .into_iter()
-                    .filter_map(|tuple| tuple.key)
-                    .filter(|key| key.user.contains(who))
-                    .map(|key| format!("{} {} {}", key.user, key.relation, key.object)),
-            );
-            if page.continuation_token.is_empty() {
-                return found;
-            }
-            continuation_token = page.continuation_token;
-        }
-    }
-
-    /// Poll the store until a tuple names `who`, or 30 seconds pass.
-    pub async fn await_tuples(&self, who: &str) -> Vec<String> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let found = self.tuples_naming(who).await;
-            if !found.is_empty() || std::time::Instant::now() >= deadline {
-                return found;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+    pub fn env_pairs(&self) -> [(&str, &str); 1] {
+        [("CONNETTO_PG_POLICIES", self.policies.as_str())]
     }
 }
 

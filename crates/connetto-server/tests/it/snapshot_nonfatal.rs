@@ -92,7 +92,7 @@ async fn snapshot_failure_is_nonfatal_and_the_session_survives() {
     let manager = ManagerBuilder::new(
         materializer,
         BrokenSnapshot,
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -187,7 +187,7 @@ async fn refusals_are_byte_identical_across_causes() {
             let manager = ManagerBuilder::new(
                 materializer,
                 BrokenSnapshot,
-                RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+                RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
                 Arc::new(TestGrantChecker),
                 NoConnector,
                 pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -304,7 +304,7 @@ async fn a_capture_reads_only_the_records_its_own_test_provoked() {
                     .build()
                     .expect("build materializer"),
                 BrokenSnapshot,
-                RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+                RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
                 Arc::new(TestGrantChecker),
                 NoConnector,
                 pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -383,7 +383,7 @@ async fn a_resuming_refusal_is_as_bare_as_a_fresh_one() {
     let manager = ManagerBuilder::new(
         materializer,
         BrokenSnapshot,
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
@@ -630,7 +630,7 @@ async fn a_mid_read_page_failure_causes_exactly_one_restart_then_refuses() {
     let manager = ManagerBuilder::new(
         materializer,
         PagedThenBrokenSnapshot::new(3),
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

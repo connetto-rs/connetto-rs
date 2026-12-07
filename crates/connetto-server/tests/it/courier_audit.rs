@@ -92,7 +92,7 @@ impl Harness {
                     .build()
                     .expect("build audit materializer"),
                 PgSnapshotSource::from_ddl(pool.clone(), &ddl).expect("snapshot source"),
-                RosterAuth::granting("alice")
+                RosterAuth::granting("alice", crate::served_tables(&ddl))
                     .and("bob")
                     .and("mallory")
                     .and_the_unnamed_caller(),

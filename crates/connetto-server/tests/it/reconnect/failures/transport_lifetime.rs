@@ -67,7 +67,7 @@ async fn peer_close_during_an_auth_retry_releases_the_queued_resume() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let state = Arc::new(Mutex::new(AuthState::default()));
         let auth = SelectiveOutage {
-            roster: RosterAuth::granting("gone").and("healthy"),
+            roster: RosterAuth::granting("gone", crate::served_tables(PG_DDL)).and("healthy"),
             state: Arc::clone(&state),
         };
         let (manager, script, events, _source) =
@@ -126,7 +126,7 @@ async fn websocket_close_during_an_auth_retry_releases_the_queued_resume() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let state = Arc::new(Mutex::new(AuthState::default()));
         let auth = SelectiveOutage {
-            roster: RosterAuth::granting("gone").and("healthy"),
+            roster: RosterAuth::granting("gone", crate::served_tables(PG_DDL)).and("healthy"),
             state: Arc::clone(&state),
         };
         let (manager, script, events, _source) =
@@ -206,7 +206,9 @@ async fn a_silent_server_close_during_a_paused_catchup_releases_the_worker() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let state = Arc::new(Mutex::new(AuthState::default()));
         let auth = SelectiveOutage {
-            roster: RosterAuth::granting("gone").and("healthy").and("fresh"),
+            roster: RosterAuth::granting("gone", crate::served_tables(PG_DDL))
+                .and("healthy")
+                .and("fresh"),
             state: Arc::clone(&state),
         };
         let (manager, script, events, _source) =
@@ -263,7 +265,7 @@ async fn a_fatal_server_close_during_a_paused_catchup_delivers_its_fatal() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let state = Arc::new(Mutex::new(AuthState::default()));
         let auth = SelectiveOutage {
-            roster: RosterAuth::granting("gone").and("healthy"),
+            roster: RosterAuth::granting("gone", crate::served_tables(PG_DDL)).and("healthy"),
             state: Arc::clone(&state),
         };
         let (manager, script, events, _source) =

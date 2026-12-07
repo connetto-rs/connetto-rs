@@ -13,7 +13,7 @@
 //! reads the replica rather than a frame: what makes this a leak rather than a
 //! missing notification is that the rows are still on the device afterwards.
 //!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! The fixture runs against PostgreSQL.
 
 use std::time::Duration;
 
@@ -272,9 +272,6 @@ async fn a_withdrawn_grant_takes_the_rows_off_the_device() {
     pump_to_snapshot_end(&mut withdrawn).await;
     pump_to_membership(&mut withdrawn, "team_members").await;
 
-    // A row of the team, written after the stream is live. Its arrival also
-    // proves the membership above has reached the store, because the stream
-    // preserves order.
     fixture
         .exec("INSERT INTO items (id, owner, team_id, label) VALUES (41, 'someone', 1, 'shared')")
         .await;

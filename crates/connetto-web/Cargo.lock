@@ -2607,7 +2607,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#71f66c153cc0793f77f65aa8c70782b02b7cce5c"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#76bafb771d431a6d9da8ac7d2f30f8a7cb6e2080"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -3219,28 +3219,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rls2fga"
+name = "rlsish"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rls2fga?branch=main#d0d64a65c795535aff9faa7b5f40508cbc1eb80a"
+source = "git+https://github.com/connetto-rs/rlsish?branch=main#477237407f7ce76460c7f4afd6bc69948009ca4d"
 dependencies = [
- "rls2fga-types",
- "serde",
- "serde_json",
  "sql-traits",
- "sql-values 0.8.0",
  "sqlparser",
- "sqlparser-canonicalize",
- "sqlparser-expr-eval",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rls2fga-types"
-version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rls2fga?branch=main#d0d64a65c795535aff9faa7b5f40508cbc1eb80a"
-dependencies = [
- "serde",
- "sql-values 0.8.0",
  "thiserror 2.0.21",
 ]
 
@@ -3759,7 +3743,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#c2e4539447939fa11249318b8d640da5cad372be"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d1cef43175b3d5fc97a5c27bd5fc41547b1bddc8"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3794,7 +3778,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.8.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#4d65d2241db2f2d7a6a4bf04426eb3ae196ee974"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#b858b06d914f15d3c2e4ac4d8cce4570186d36b1"
 dependencies = [
  "jiff",
  "thiserror 2.0.21",
@@ -3850,18 +3834,17 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a07efa5daca89e32998be3e7cc135d7aa36227c6"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#d4e04790587ecee76141c9ac8ee8d5e1da99a128"
 dependencies = [
  "log",
  "recursive",
- "serde",
  "sqlparser_derive",
 ]
 
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#fd4807c195be15d6aa9e4060a9e53afade8eb87a"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#7a97a5a642f3ad493cf4840fc131ad8c4421c15a"
 dependencies = [
  "recursive",
  "seahash",
@@ -3874,7 +3857,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f984a33589fbee0f4038e19d41af1ca45540477e"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#cc24d815ad5b881f447453369175210e512f23ca"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3908,7 +3891,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a07efa5daca89e32998be3e7cc135d7aa36227c6"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#d4e04790587ecee76141c9ac8ee8d5e1da99a128"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3954,7 +3937,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#7b244f8089aba1774d29c0661e46af59981994ce"
+source = "git+https://github.com/connetto-rs/subql?branch=main#f2fab177845abafeacdba2fe03c521ef023f09cf"
 dependencies = [
  "arc-swap",
  "async-lock",
@@ -3971,8 +3954,7 @@ dependencies = [
  "pg_walstream",
  "postcard",
  "postgres-jsonb-canonical",
- "rls2fga",
- "rls2fga-types",
+ "rlsish",
  "roaring",
  "rpds",
  "serde",

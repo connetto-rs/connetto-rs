@@ -58,7 +58,8 @@ async fn over_budget_write_refused_with_same_detail_as_invisible() {
     // alice is granted; WITHHELD_ID is the only withheld principal, so bob can also open a session.
     let manager = build_standard_manager(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         OkSigner,
         &content_config,
     );
@@ -112,7 +113,7 @@ async fn ticket_path_holds_reader_permit() {
 
     let manager = build_manager_with_guard(
         reader_pool,
-        RosterAuth::granting("alice")
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
             .and_the_unnamed_caller()
             .withholding(WITHHELD_ID),
         guard,
@@ -171,7 +172,8 @@ async fn signer_failure_costs_no_budget() {
 
     let (mut client, server) = open_session_with_handshake(
         reader_pool,
-        RosterAuth::granting("alice").withholding(WITHHELD_ID),
+        RosterAuth::granting("alice", crate::served_tables(crate::ticket_shared::PG_DDL))
+            .withholding(WITHHELD_ID),
         FlakyFirstSigner::new(),
         &content_config,
         "alice",

@@ -92,7 +92,7 @@ async fn the_server_turns_device_identity_on_from_the_issuer_directory() {
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::provision(&fixture, NO_POLICIES).await;
+    let authorization = Authorization::new(NO_POLICIES);
     let ca = tempfile::TempDir::new().expect("ca dir");
     let (root, issuer_dir) = ca_output(ca.path());
     let (root, issuer_dir) = (root.display().to_string(), issuer_dir.display().to_string());

@@ -25,19 +25,13 @@ Tracking document for the features and responsibilities that connetto's architec
 
 ### The visibility trait
 
-**Shipped**, as `src/visibility.rs`. `VisibilityPolicy` with associated `Watcher`, `Error` and `Backend`. Its `may_see(row, watchers, verdicts)` answers one changed row for every watcher at once, writing one `Verdict` per watcher positionally into a caller-owned buffer sized by `Verdict::reset`, and `may_write(row, watcher, op)` answers one caller for one row. Both are async and both take `R: RowView`. `EventRow` is the shipped `RowView` over a change event bound to one `RowKind`. `subql` ships the trait and nothing underneath it, deliberately, so the executor stays an implementation detail.
+`VisibilityPolicy` associates a `Watcher`, an `Error` and a `Backend`. `may_see` and `may_see_columns` fill caller-owned verdict buffers for a row and its watchers, while `may_write` judges one operation. Connetto's watcher implements `Reader` with its request and shown columns.
 
-### Per-row visibility and permission-record upkeep
+### Row visibility and reach
 
-**Shipped.** `RowPolicy<DB, P>` answers visibility from the changed row wherever the schema decides the relation, by calling `rls2fga`'s `records_from_row`, and hands the rest to an inner policy that `OpenFgaPolicy<DB, T, W, B>` terminates against a server. One shared `Shapes<DB>` sits behind both, built from a `Translation`. `Shapes::diff` reports what a changed row moved and `write_records` puts it in the store, which is the permission-record upkeep, and it lives here because `subql` is the only place holding both row versions.
+`PostgresPolicy` judges row-level security through `rlsish`, settling row-local questions in process and using the supplied reader pool for the rest. `LocalPolicy` supplies local evaluation. Construction fails as a whole on a policy the walker cannot handle.
 
-A difference whose tuple key states both sides is sent in two calls with the removals first. Every table's actions reach `Shapes` through `with_action_relations`, a table the database leaves open included, and a statement the model refuses is answered locally as a refusal rather than reported as unanswerable. Asking once per distinct group instead of once per subscriber was searched for and ruled out. The shapes bounded by the row rather than by the audience either truncate silently or read only directly stored tuples without evaluating the model, so there are two ways of answering rather than three, local or one question per watcher batched at the server's cap.
-
-`subql` does not reimplement the mapping semantics. It adapts its own value type to `rls2fga`'s `RowValues` abstraction and calls that crate's evaluator. Two implementations of one mapping in two repositories is the divergence a single policy source exists to prevent, one level down.
-
-### The tables each policy reads
-
-The question of which tables a policy reads is answered from the catalog, not from a `subql` re-export. `sql-traits` already models policies, so `DatabaseLike::policies()` with the policy's using and check expressions answers it from the catalog connetto already parses. `subql` owes nothing here. The connetto side, the startup refusal for a policy that reads a table the publication does not carry, is [08-authorization.md](08-authorization.md).
+`PolicyReach` supplies the tables a changed row reaches, the watchers concerned there, the tables and columns policies read, and the tables a caller setting affects. The policy owns its reach index, so a rules follow swaps both together. Connetto turns reach into subscription resnapshots and uses the dependency indexes for publication checks, tracked columns and replica-identity refusals.
 
 ## Schema drift
 

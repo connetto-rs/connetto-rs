@@ -48,25 +48,8 @@ pub static FANOUT_PAYLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// carrying an owned identity context.
 pub static FANOUT_ROUTE_CLONES: AtomicU64 = AtomicU64::new(0);
 
-/// Round trips the change path spends asking whether a row is visible: one per
-/// `SELECT EXISTS` sent, not one per trait call. R5a answers the trait once per
-/// event for every watcher at once while still running a query per watcher, so
-/// a counter on the call would read 1 and hide the round trips R5b removes.
+/// Transactions begun on the reader pool.
 pub static AUTHORIZATION_CALLS: AtomicU64 = AtomicU64::new(0);
-
-/// Rows the two executors disagreed about, one per watcher per changed row.
-///
-/// **Zero is the only acceptable reading and every Docker-backed suite asserts
-/// it.** One policy source compiles to two executors, and nothing else in this
-/// tree can notice them drifting apart: the snapshot answers from row-level
-/// security and the change path answers from the model, so a divergence shows
-/// up to a client as a row that is there and then is not. A count above zero
-/// is that, caught before anybody sees it.
-///
-/// Only a [`SecondOpinion`](crate::parity::SecondOpinion) moves it, asked from
-/// the two delivery sites about the row as it is now, which is the only version
-/// row-level security can answer about.
-pub static VISIBILITY_DISAGREEMENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Live cursor advances refused as a rewind, on the fan-out or a membership move.
 ///
@@ -139,8 +122,6 @@ pub struct CountersSnapshot {
     pub fanout_route_clones: u64,
     /// [`AUTHORIZATION_CALLS`] at the reading.
     pub authorization_calls: u64,
-    /// [`VISIBILITY_DISAGREEMENTS`] at the reading.
-    pub visibility_disagreements: u64,
     /// [`CURSOR_REWINDS`] at the reading.
     pub cursor_rewinds: u64,
     /// [`PATCH_COMPRESSIONS`] at the reading.
@@ -158,8 +139,6 @@ impl CountersSnapshot {
             fanout_payload_bytes: self.fanout_payload_bytes - earlier.fanout_payload_bytes,
             fanout_route_clones: self.fanout_route_clones - earlier.fanout_route_clones,
             authorization_calls: self.authorization_calls - earlier.authorization_calls,
-            visibility_disagreements: self.visibility_disagreements
-                - earlier.visibility_disagreements,
             cursor_rewinds: self.cursor_rewinds - earlier.cursor_rewinds,
             patch_compressions: self.patch_compressions - earlier.patch_compressions,
         }
@@ -175,7 +154,6 @@ pub fn snapshot() -> CountersSnapshot {
         fanout_payload_bytes: FANOUT_PAYLOAD_BYTES.load(Ordering::Relaxed),
         fanout_route_clones: FANOUT_ROUTE_CLONES.load(Ordering::Relaxed),
         authorization_calls: AUTHORIZATION_CALLS.load(Ordering::Relaxed),
-        visibility_disagreements: VISIBILITY_DISAGREEMENTS.load(Ordering::Relaxed),
         cursor_rewinds: CURSOR_REWINDS.load(Ordering::Relaxed),
         patch_compressions: PATCH_COMPRESSIONS.load(Ordering::Relaxed),
     }

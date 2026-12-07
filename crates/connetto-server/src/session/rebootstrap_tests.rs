@@ -10,9 +10,10 @@ use connetto_core::messages::{
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_test_harness::{Fixture, RosterAuth, pool_for, with_user};
+use connetto_test_harness::{Fixture, pool_for, with_user};
 use tokio::sync::mpsc;
 
+use super::tests::SessionPolicy;
 use super::{HeldInput, Outbound, Resume, SessionState};
 use crate::defaults::ConnettoDefaults;
 use crate::{
@@ -23,7 +24,8 @@ use crate::{
 const DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, amount BIGINT); \
     ALTER TABLE notes ENABLE ROW LEVEL SECURITY;";
 const LABEL: &str = "statistic";
-type Manager = Arc<SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, PgReadConnector>>;
+type Manager =
+    Arc<SessionManager<PgSnapshotSource, SessionPolicy, ConnettoDefaults, PgReadConnector>>;
 type State = SessionState<String, String>;
 
 async fn manager(fixture: &Fixture) -> Manager {
@@ -45,14 +47,16 @@ async fn manager(fixture: &Fixture) -> Manager {
         "rebootstrap_reader",
     ))
     .await;
+    let materializer = Materializer::builder(DDL)
+        .with_write_catalog(RuntimeWritableCatalog::default())
+        .with_read_connector(PgReadConnector::with_session_setup(reader.clone()))
+        .build()
+        .expect("materializer");
+    let policy = SessionPolicy::new(materializer.catalog(), None);
     ManagerBuilder::new(
-        Materializer::builder(DDL)
-            .with_write_catalog(RuntimeWritableCatalog::default())
-            .with_read_connector(PgReadConnector::with_session_setup(reader.clone()))
-            .build()
-            .expect("materializer"),
+        materializer,
         PgSnapshotSource::from_ddl(reader.clone(), DDL).expect("snapshot source"),
-        RosterAuth::granting_nobody(),
+        policy,
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(reader),
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL).expect("write target"),

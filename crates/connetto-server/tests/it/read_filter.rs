@@ -48,8 +48,10 @@ const SQLITE_DDL: &str =
 /// how the row-level-security policy reads it too.
 struct DenyId2;
 
+wide_policy_reach!(DenyId2, [0]);
+
 impl VisibilityPolicy for DenyId2 {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
     type Backend = Postgres;
 

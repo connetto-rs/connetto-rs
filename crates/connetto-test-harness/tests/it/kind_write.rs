@@ -5,7 +5,7 @@
 
 use connetto_core::KindRoles;
 use connetto_core::messages::ControlMessage;
-use connetto_server::{PgSnapshotSource, RlsAuth, RuntimeWritableCatalog};
+use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::{
     FIXTURE_READER, FIXTURE_ROLES, Fixture, HarnessAuth, ServerConfig, engine_ddl,
     insert_changeset, pool_for, spawn_server, with_user,
@@ -51,7 +51,7 @@ async fn a_write_applies_as_the_callers_kind_role() {
     .await;
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot = PgSnapshotSource::from_ddl(admin.clone(), &engine_ddl).expect("snapshot source");
-    let auth = HarnessAuth::rls(RlsAuth::from_ddl(admin.clone(), &engine_ddl).expect("rls auth"));
+    let auth = HarnessAuth::from_documents(PG_DDL, "", admin.clone());
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_writable(

@@ -17,7 +17,7 @@
 //! the branch fired. The fourth, recovering from a refresh store that no longer
 //! decrypts, is in `authenticated_boot_recovery.rs`.
 //!
-//! The browser-stack runner supplies Postgres, OpenFGA, the provider, keys, and the sync server.
+//! The browser-stack runner supplies Postgres, the provider, keys, and the sync server.
 
 #![cfg(target_arch = "wasm32")]
 

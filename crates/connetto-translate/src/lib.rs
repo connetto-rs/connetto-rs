@@ -469,7 +469,9 @@ pub fn shared_tables<Id: BotRegistryIdSql>(
 /// The server binds every setting on every request. A half the caller does
 /// not hold takes [`connetto_core::auth::absent_marker`], and the setting is
 /// declared always set, unless `unset` declares a request may leave it unset,
-/// when the half binds `''`. The bot list is always held. The caller's
+/// when the half binds `''`. Each of the two caller settings declares that
+/// absent value, so a policy raising for a caller holding nothing is refused
+/// when the deployment is built. The bot list is always held. The caller's
 /// identity is declared text, since an anonymous caller of a deployment that
 /// keeps the user setting always bound binds the marker, which no other type
 /// would read, unless `unset` declares it a `uuid` that may be unset.
@@ -507,11 +509,13 @@ pub fn deployment<K: CapabilityKey>(
                     } else {
                         DataType::Text
                     }),
-                )?,
+                )?
+                .with_absent_value(unset.absent_user()),
                 unset.user_may_be_unset(),
             ),
             presence(
-                SessionSetting::value(K::SETTING, set(K::SEPARATOR))?,
+                SessionSetting::value(K::SETTING, set(K::SEPARATOR))?
+                    .with_absent_value(unset.absent_subjects()),
                 unset.subjects_may_be_unset(),
             ),
             SessionSetting::value(BOT_LIST_SETTING, set(BOT_LIST_SEPARATOR))?,
@@ -1249,6 +1253,7 @@ fn options() -> Pg2SqliteOptions {
         .with_uuid_function_name(UUID_FUNCTION)
         .with_rls_audit_table_name(AUDIT_TABLE.to_string())
         .with_rls_exemption_function(WRITE_EXEMPTION_FUNCTION)
+        .with_delivery_function(WRITE_EXEMPTION_FUNCTION)
         .with_jsonb_functions(connetto_core::schema::jsonb_functions())
 }
 

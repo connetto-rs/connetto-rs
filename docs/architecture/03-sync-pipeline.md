@@ -62,7 +62,7 @@ For each change, the CDC fanout engine asks which active subscriptions could be 
 
 ### 3. Authorization filter
 
-One question per changed row, asked once for every watcher. `may_see` takes the row and all matched watchers and returns one verdict each, so authorization is evaluated in batch rather than per-subscription serially. Behind the seam, [`connetto_server::openfga::FgaAuth`] is `RowPolicy`, which answers locally from the row's own values, and `OpenFgaPolicy`, which batches the rest to the authorization store. The verdict buffer arrives pre-filled with denials, so a backend that cannot answer denies rather than allows.
+`VisibilityPolicy::may_see` judges a changed row for all matched watchers into a caller-owned verdict buffer. The shipped `PostgresPolicy` evaluates row-level security through `rlsish`, settling row-local questions in process and the rest on the reader pool. Verdict buffers begin with denials.
 
 The filter consults both versions of the row. The current version first, and the previous one only when the current is absent or invisible to somebody, and connetto acts on the three answers it writes per watcher:
 

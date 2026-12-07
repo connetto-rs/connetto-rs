@@ -14,7 +14,7 @@ use connetto_core::messages::{
     BulkMessage, ControlMessage, MutationRejectReason, NonFatalError, SUBSCRIPTION_REFUSED_SCHEMA,
 };
 use connetto_core::traits::IncomingFrame;
-use connetto_server::{PgSnapshotSource, RlsAuth, RuntimeWritableCatalog};
+use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::{
     Client, Fixture, HarnessAuth, PUBLICATION, Server, ServerConfig, drop_slot, engine_ddl,
     insert_changeset, spawn_server,
@@ -50,7 +50,7 @@ async fn serve(fixture: &Fixture, every: Duration) -> Server {
     let snapshot = PgSnapshotSource::from_ddl(admin.clone(), &engine_ddl)
         .expect("snapshot source")
         .with_publication(PUBLICATION);
-    let auth = HarnessAuth::rls(RlsAuth::from_ddl(admin.clone(), &engine_ddl).expect("rls auth"));
+    let auth = HarnessAuth::from_documents(PG_DDL, "", admin.clone());
     let config = ServerConfig::new(PG_DDL, fixture.admin_url())
         .with_writable(
             RuntimeWritableCatalog::builder()

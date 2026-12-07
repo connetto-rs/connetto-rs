@@ -13,7 +13,7 @@
 
 use connetto_core::messages::{BulkMessage, ControlMessage, MutationRejectReason};
 use connetto_core::traits::IncomingFrame;
-use connetto_server::{PgSnapshotSource, RlsAuth};
+use connetto_server::PgSnapshotSource;
 use connetto_test_harness::{
     Client, Fixture, HarnessAuth, PUBLICATION, RowValue, Server, ServerConfig, drop_slot,
     insert_changeset, spawn_server,
@@ -56,7 +56,20 @@ async fn stack(fixture: &Fixture) -> Server {
     let snapshot = PgSnapshotSource::from_ddl(admin.clone(), PG_DDL)
         .expect("snapshot source")
         .with_publication(PUBLICATION);
-    let auth = HarnessAuth::rls(RlsAuth::from_ddl(admin.clone(), PG_DDL).expect("rls auth"));
+    let rules =
+        connetto_server::rules::Rules::of::<String, connetto_test_harness::ConnettoDefaults>(
+            connetto_translate::Documents::new(
+                PG_DDL,
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+            true,
+        )
+        .expect("fixture rules");
+    let auth = HarnessAuth::shipped(
+        connetto_server::Authorization::new(&rules, admin.clone()).expect("authorization"),
+    );
     let config = ServerConfig::new(PG_DDL, fixture.admin_url())
         .with_writable(writable_catalog())
         .with_replication(["notes"]);

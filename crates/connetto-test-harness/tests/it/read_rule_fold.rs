@@ -8,7 +8,7 @@
 //! which is what the fan-out counters and the reconnect storm measure on that
 //! path.
 //!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! Needs Docker: the fixture starts its own Postgres.
 
 use std::time::Duration;
 

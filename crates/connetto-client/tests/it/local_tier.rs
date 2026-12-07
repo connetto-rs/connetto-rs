@@ -184,10 +184,11 @@ async fn spawn_server(
         .expect("build materializer");
     let recorder = RecordingSnapshot::default();
     let seen = Arc::clone(&recorder.seen);
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
         recorder,
-        RosterAuth::granting("token").withholding(WITHHELD_ID),
+        RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

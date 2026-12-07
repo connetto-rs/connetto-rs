@@ -18,7 +18,6 @@ doc-valid-idents = [
     "MySQL",
     "NetworkManager",
     "OAuth",
-    "OpenFGA",
     "OpenID",
     "Postgres",
     "PostgreSQL",

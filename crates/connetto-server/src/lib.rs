@@ -13,9 +13,7 @@
 //!   [`ServerBuilder::serve`] owns the serving lifecycle. The parts serve
 //!   through one listener, the sync route at [`SYNC_PATH`] beside the login
 //!   endpoints and the file routes.
-//! * The assembled server authorizes every row through OpenFGA. Row-level
-//!   security stays available as the optional second opinion that counts and
-//!   names divergences.
+//! * The assembled server authorizes rows through PostgreSQL.
 //! * The production build takes the Postgres auth store and the persisted JWT
 //!   keypair. Ephemeral key generation exists only behind the `test-seams`
 //!   feature.
@@ -59,15 +57,12 @@ mod key_filter;
 pub mod kind_grants;
 mod manager_builder;
 pub mod materializer;
-pub mod openfga;
 pub mod oplog;
-pub mod parity;
 pub mod pk;
 pub mod portability;
 pub mod preflight;
 mod provisional;
 pub mod push;
-pub mod reach;
 pub mod reexec;
 pub mod reserve;
 pub mod row_view;
@@ -85,7 +80,7 @@ pub use abuse::{
     AbuseConfig, AbuseConfigError, AbuseLimits, ConnectionLimits, Crossing, Enforcement,
     EnforcementFuture, EnforcementPolicy, PersonLimits, Signal,
 };
-pub use auth::{RlsAuth, RlsAuthError};
+pub use auth::{Authorization, Watcher, WatcherContext};
 pub use ban::{Ban, BanError, BanFuture, BanStore, ConnettoBanSchema, NewBan, pg_ban_store};
 pub use capability::{CapabilityIssuer, IssuedCapability, ShareError, ShareLevel};
 pub use connetto_core::auth::CapabilityKey;

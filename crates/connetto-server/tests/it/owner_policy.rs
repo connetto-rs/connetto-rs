@@ -1,18 +1,53 @@
 //! A visibility policy for the tests whose tables name the owner in the row.
 
-use std::sync::Arc;
-
-use connetto_core::auth::Principal;
 use subql::backend::{Postgres, Value};
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 
-/// Allows reads of the row to the watcher the row's owner names, allows every
-/// write. The owner is read off the row itself, the way a row-view policy
-/// sees it.
-pub struct OwnerPolicy;
+/// Reads require the row's owner.
+pub struct OwnerPolicy(pub std::sync::Arc<[subql::TableId]>);
+
+impl subql::visibility::PolicyReach for OwnerPolicy {
+    fn reaching(&self, _: subql::TableId) -> std::sync::Arc<[subql::TableId]> {
+        std::sync::Arc::from([])
+    }
+
+    fn read_by(&self, _: subql::TableId) -> std::sync::Arc<[subql::TableId]> {
+        std::sync::Arc::from([])
+    }
+
+    fn concerned<Row>(
+        &self,
+        _: Option<&Row>,
+        _: Option<&Row>,
+        _: subql::TableId,
+        _: &[Self::Watcher],
+        _: &mut [bool],
+    ) -> Result<(), Self::Error>
+    where
+        Row: RowView<Backend = Postgres> + ?Sized,
+    {
+        Ok(())
+    }
+
+    fn policy_columns(
+        &self,
+        table: subql::TableId,
+        _: &subql::rlsish::Request,
+    ) -> Option<std::sync::Arc<[subql::ColumnId]>> {
+        Some(if self.0.contains(&table) {
+            std::sync::Arc::from([1])
+        } else {
+            std::sync::Arc::from([])
+        })
+    }
+
+    fn depending(&self, _: &str, _: &Self::Watcher) -> std::sync::Arc<[subql::TableId]> {
+        std::sync::Arc::from([])
+    }
+}
 
 impl VisibilityPolicy for OwnerPolicy {
-    type Watcher = Arc<Principal>;
+    type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
     type Backend = Postgres;
 
@@ -32,6 +67,7 @@ impl VisibilityPolicy for OwnerPolicy {
         async move {
             for (watcher, verdict) in watchers.iter().zip(verdicts.iter_mut()) {
                 let admitted = watcher
+                    .principal
                     .identity()
                     .is_some_and(|identity| identity.user_id == owner);
                 if admitted {

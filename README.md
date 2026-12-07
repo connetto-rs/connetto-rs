@@ -8,7 +8,7 @@
 
 connetto is the core of a data-driven application, built once so that each application does not have to build it. A team writes its PostgreSQL schema with the row-level security policies that say who sees what, its UI, and whatever the service itself does. connetto takes care of everything between the database and the screen.
 
-On the server, the database's logical replication stream is the source of every update. `subql`, the change data capture engine connetto hosts, matches each committed change against every open subscription in process, folds aggregates incrementally, and re-executes only the query shapes that need it, so a change costs the server one evaluation rather than a query per client. Every row is authorized on every path, by Postgres RLS on snapshots and writes, and on the change path by the same policies translated by `rls2fga` into an OpenFGA model, so a change reaches only the callers allowed to see the row as it was. Login runs through any OIDC provider, with presets for Google and Microsoft, through a plain OAuth 2.0 provider such as GitHub, or through a provider the deployment implements itself, and connetto mints the sessions, the grants, and the capabilities through which an application shares a row.
+On the server, `subql` matches committed changes from PostgreSQL's logical replication stream to subscriptions, maintains aggregates and re-executes queries that need it. Row-level security governs snapshots and writes, and `subql`'s `PostgresPolicy` judges changed row images through `rlsish` on the reader pool. Login supports OIDC, OAuth 2.0 and application-supplied providers.
 
 On the client, a SQLite replica on native and in the browser is read with Diesel and written optimistically. Every write applies on the server under the database's own policies and comes back to every subscribed device, every subscribed read stays live, and the replica is encrypted at rest and keeps working offline.
 
@@ -19,7 +19,7 @@ On the client, a SQLite replica on native and in the browser is read with Diesel
 | Sync loop | Optimistic writes applied under RLS, CDC through `subql`, live row subscriptions, reconnect with catch-up or resync |
 | Aggregates | `COUNT`, `SUM`, `AVG`, variance and grouped folds per change, `MIN`, `MAX`, joins and rows re-executed per viewer |
 | Identity | OAuth 2.0 and OIDC login, durable sessions a person lists and ends, grants, shareable capabilities, audit table, throttling and bans, revoked devices that wipe themselves, bots registered by one-time code and held to their declared tables |
-| Authorization | RLS on snapshots and writes, the same policies as an OpenFGA model on the change path |
+| Authorization | PostgreSQL row-level security, `PostgresPolicy` verdicts and `PolicyReach` for access changes |
 | Clients | One builder per platform, a native Diesel connection on desktop, Android and iOS, a browser client on a worker over OPFS, Dioxus and Yew hooks |
 | At rest | SQLCipher and `sqlite3mc` with keyring or IndexedDB custody, passkey unlock in the browser and biometric or PIN unlock on Apple, Android and Windows, a device-private tier whose references SQLite enforces, retention, several accounts that keep the tables a deployment declares public in one store per device |
 | Portability | Streamed device archives that restore the tier, unsent writes and unsent content |

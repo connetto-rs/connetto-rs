@@ -5,7 +5,7 @@ This chapter covers which caller may see which row at snapshot time, at change t
 ## Principles
 
 1. **Every row delivered has been authorized.** There is no client-trusted filtering.
-2. **One policy, one source.** Postgres row-level-security policy text is the source language, and every executor is compiled from that text by the same compiler, so non-divergence is a property of the compiler rather than of either executor.
+2. **One policy source.** PostgreSQL row-level-security policies govern snapshots, mutations and point questions.
 3. **Authorization is evaluated server-side.** A client never receives rows it may not see, even partially.
 4. **Read denials are silent, and silence includes existence.** A row that fails a check is omitted rather than reported, and a deletion the caller could never see must not be forwarded either.
 5. **A withdrawal is as much a delivery obligation as a grant.** A caller who loses access must have the rows withdrawn from its local copy.
@@ -35,7 +35,7 @@ Every caller binds every setting. By default a half it does not hold takes an un
 
 A deployment may instead declare that its policies find the identity or the subjects unset, through [`connetto_core::auth::UnsetSettings`]. The client build passes the declaration to `connetto_translate::emit`, and the server to `ServerSchema::with_unset_settings`. A half so declared binds `''` when the caller does not hold it, which a policy reads as absent through `NULLIF(current_setting('app.user_id', true), '')`. That form survives a cast such as `::uuid`, which the marker fails. The server's translation of the policies refuses a `NULLIF` over a setting declared always bound, and a bare read of one declared may be unset, so a policy and its declaration cannot disagree. The declaration is part of the schema version, so a client and a server holding different declarations refuse each other at the handshake.
 
-The change path names the identity in the authorization model as `user:<id>`, escaping an id outside `[A-Za-z0-9._@-]` exactly as rls2fga escapes a row's owner, so the caller and its rows agree on the name. `an_id_outside_the_plain_characters_still_owns_its_row` in [openfga.rs](../../crates/connetto-server/src/openfga.rs) asserts it.
+The change path carries the principal and the same role and settings in [`connetto_server::Watcher`], whose `rlsish::Request` states the caller for each question.
 
 A policy comparing the identity with a `uuid` column casts it, as `NULLIF(current_setting('app.user_id', true), '')::uuid`, and the translators accept that cast only for a value declared canonical for the type, because a cast can rename a value. `UnsetSettings::with_uuid_user` declares the identity a `uuid` that may be unset, and every identity the deployment resolves must then be a canonical lowercase `uuid`. An identity always bound stays text, since the marker it takes for an anonymous caller is no `uuid`.
 
@@ -43,41 +43,37 @@ Leaving the setting unbound would not do either. Once any transaction binds a Po
 
 ## Policy source and executors
 
-Postgres row-level-security policy text is the source of truth. [`rls2fga`](https://github.com/connetto-rs/rls2fga) parses it, classifies each `USING` and `WITH CHECK` expression into its canonical patterns, and generates an OpenFGA authorization model plus the SQL that populates the relationship records. At runtime, point-shaped visibility questions go to OpenFGA rather than to direct SQL evaluation or an in-process compilation.
+`subql`'s `PostgresPolicy` judges row-level security through `rlsish`, using connetto's reader pool for questions the row image cannot settle locally.
 
 The executors split by the shape of the question.
 
 | Path | Question shape | Executor |
 |---|---|---|
 | Snapshot | set filter, one query, many rows | Postgres row-level security, inline in the query |
-| Change delivery | point check, twice per row per subscriber | OpenFGA |
-| Write | point check, once per operation | OpenFGA |
+| Change delivery | point check against the current image and, when needed, the previous image | `PostgresPolicy` |
+| Write | point check per operation | `PostgresPolicy` |
 
-The change and write executors are [`connetto_server::openfga::FgaAuth`], which composes `subql`'s `RowPolicy` over `OpenFgaPolicy` behind a shared authorization generation. Each decision holds one generation containing its model, shapes, subject naming and grant reach. The visibility trait `subql::visibility::VisibilityPolicy` is consulted at change dispatch, catch-up replay, mutation handling and capability minting, and a failure denies one watcher rather than the event.
+Connetto's session layer uses `VisibilityPolicy` for verdicts, `PolicyReach` for dependencies and affected watchers, [`connetto_server::FailedAuthorization`] for failure classification, and `RulesFollower` for live rules. Another authorization system supplies these seams without changing the session layer. [`connetto_server::Authorization`] is the shipped composition.
 
-### Why the snapshot stays on row-level security
+### Why PostgreSQL answers point questions
 
-A snapshot is a set filter, and row-level security answers it in one round trip using the planner's own indexes with no result cap. OpenFGA's enumeration direction cannot stand in, because `listObjectsMaxResults` defaults to 1000 and `listObjectsDeadline` to 3 seconds, and a truncated snapshot would be silent data loss rather than an error. The split is deliberate rather than interim.
+PostgreSQL keeps one store with no second copy of the rules and answers every policy PostgreSQL accepts. On the APS schema at a scale of 4.95 million relationship rows, measured per-watcher visibility questions take 5 to 13 ms, with pipelining saving 4 to 13%.
 
-### Why two executors is safe
-
-It is safe only because `rls2fga` compiles both executors from one source. A policy the translator leaves partially unhandled **narrows** rather than widens, so a dropped permissive clause grants nothing and a dropped restrictive clause becomes no access. Rows **vanish** rather than leak, and the startup refusal stops a deployment from discovering that by watching data disappear. A policy that compiles to no access at all has nothing to diverge on, every row is hidden on both executors, and no note names it. That is the gap [G11](../../plans/master-implementation-plan.md#g11).
-
-Two upstream invariants guard the same seam. An exclusion that `rls2fga` emits never subtracts something derived from the object's own row, and the catchup reasoning depends on it. And a translated attribute condition earns a wildcard subject only when the value it compares against is a literal, which is the one way a compiled policy can widen rather than narrow.
+A snapshot is a set filter that row-level security answers in one query using the planner's indexes. Point questions judge supplied row images, including a deleted row's previous image.
 
 ### Following live rules
 
-The server translates the live database's policies, reached helpers and table and column grants at boot and whenever the drift guard reports a change. It writes the model, reconciles its facts and swaps the authorization generation and policy readers before dispatching the next event. Subscriptions reading affected tables receive `FullResyncReason::AuthorizationChange` and a replacement snapshot under the new rules.
+The server builds the live database's policies, reached helpers and table and column grants at boot and whenever the drift guard reports a change. A rules follow constructs `PostgresPolicy::following` and swaps the policy, its reach index and the engine's access rules under the dispatch gate. Subscriptions reading affected tables receive `FullResyncReason::AuthorizationChange` and a replacement snapshot under the new rules.
 
 The guard reads rules at every connection, relation message, reconciliation interval and published marker event. Helper migrations mark their transaction through `connetto_policy_changes`, with the optional event trigger described in [chapter 20](20-deployment.md#live-authorization-migrations). A returning client whose cursor predates a followed change receives the same authorization replacement.
 
-Each rules change records its affected tables in the major's reconnect log, and returning clients with cursors predating that record receive `AuthorizationChange`. The log also stores a fingerprint of each table's translated rules. A boot compares the live rules' fingerprints with the stored ones, so a policy changed while no server ran is recorded the same way. A table without a stored fingerprint compares against its translation from the schema documents.
+Each rules change records its affected tables in the major's reconnect log, and returning clients with cursors predating that record receive `AuthorizationChange`. Per-table fingerprints hash `subql::drift::TableRules`, the same rules compared by change detection. A boot compares the live fingerprints with the stored ones, using the schema documents for a table without a stored fingerprint.
 
-The schema documents are translated at startup and an unsupported document refuses the boot. Unsupported live rules refuse their table and every table whose policies read it, with `SUBSCRIPTION_REFUSED_SCHEMA`, while other tables keep serving. Refusals persist until a restart judges those tables again.
+Policy construction fails as a whole when `rlsish` cannot walk a policy. Failure on the schema documents stops boot. Failure on live rules keeps the installed policy and refuses every changed table and its reach, while a database failure holds the follow. At boot an unplannable live policy serves the documents' policy with the affected tables refused.
 
-## The third executor
+## The replica's policy
 
-The client's local SQLite replica carries the policy too, translated from the same Postgres policy text by `pg2sqlite`, which turns each policy-bearing table into a backing table, a view carrying the logical name, triggers, an audit table and a violations view. The two-executors argument extends to a third, since `pg2sqlite` compiles from the same policy text, though it widens the surface on which the executors can disagree.
+The client's local SQLite replica carries the policy translated by `pg2sqlite` into backing tables, views, triggers, an audit table and a violations view.
 
 The client's copy keeps the rules it was built with until the application updates. Every running server follows the live rules, including servers serving an older schema major.
 
@@ -87,29 +83,21 @@ The replica's policy is fail-closed on writes. The translation emits check trigg
 
 One build-time coupling follows. A policy naming the caller cannot translate until the deployment says what the caller means locally, so the translation refuses with `SessionVariableMappingNotFound`, naming the pattern and pointing at the option that supplies it, rather than emitting a trigger that silently evaluates the caller as nothing and admits every row. The translation always emits an audit table per policy-bearing table and its name must be supplied through `RlsAuditTableNameRequired`. No policy is rejected for being too complex, because the row-level-security translator raises exactly those two errors, and the deployment's schema build [`connetto_translate::translate`] in [lib.rs](../../crates/connetto-translate/src/lib.rs) supplies both options.
 
-A policy scoped `TO` a named role is refused by this translation at startup, because connetto supplies no session role mapping to it. [`connetto_server::openfga::Translated::of`] alone accepts the same policy, so the refusal comes after the model and its facts are already written to the authorization service, and no test holds the refusal itself. Groups belong in tables, and the grant-change machinery below follows that pattern. [G7](../../plans/master-implementation-plan.md#g7).
-
 ## Read authorization
 
 ### At snapshot time
 
 The snapshot query runs on a pool whose role is subject to row-level security, with the caller bound, so only rows that pass the policy enter the snapshot. Postgres does not apply policies to a superuser or to the table owner, and the reference binary refuses to start without a separate reader connection, so snapshots never run on the owner pool. Startup also refuses a reader connection whose `session_user` or `current_user` is not the reader role the roles document creates, a kind role that is missing, can log in, is a superuser, bypasses row-level security, belongs to `pg_read_all_data` or `pg_write_all_data`, is inherited by the reader or cannot be switched to by it, and a reader or kind role that owns a synced table or inherits its owner's privileges, since none of them is bound by the rules both translators model. `a_kind_role_the_reader_cannot_safely_act_as_is_refused` in [`preflight_reader_role.rs`](../../crates/connetto-server/tests/it/preflight_reader_role.rs) asserts the kind role checks.
 
-The facts behind the authorization store are read on the owner pool instead, because the reader role sees too little for them. The boot load [`connetto_server::openfga::Translated::load_into`], the boot reconcile [`connetto_server::openfga::Translated::reconcile_store`], and the change path's re-runs each take a [`connetto_server::openfga::FactSource`], named for the owner pool it wraps, because a membership table's own read policy hides every member but the caller, so reader-role reads would be lost from the store.
+The owner pool must read policy dependencies, move-out withdrawals and registry rows without filtering. `ReadInFull` checks `SELECT`, schema `USAGE` and PostgreSQL's `row_security_active` for every policy dependency and server-catalog table. Missing privileges or active row-level security refuse startup with the table and connecting role.
 
-The owner pool must read authorization facts, move-out withdrawals and registry rows without filtering. `ReadInFull` checks `SELECT`, schema `USAGE` and PostgreSQL's `row_security_active` for every policy dependency and server-catalog table. Missing privileges or active row-level security refuse startup with the table and connecting role.
-
-Every caller acts as the role of its kind, `anon` for a caller holding no login and `authenticated` for a signed-in one by default, each renamed through `ServerSchema::with_kind_roles`. The reader role holds every kind role `WITH INHERIT FALSE, SET TRUE`, and the caller binding switches to the caller's kind role with `set_config('role', ...)` beside the settings it binds, for the rest of the transaction. connetto's own bookkeeping is written after the write path switches back to the reader role, and its internal filters over that bookkeeping run as the reader. A policy's `TO` clause is settled against the kind roles through sql-traits' answer of which policies a role is subject to. The model takes the five kind roles as its acting roles and every check states the asking caller's kind, so a policy decides for exactly the kinds it reaches. A policy no kind role is subject to, one for an administration tool that logs in outside connetto for instance, serves none of connetto's callers. Both translations leave it out, and the boot logs it at `warn` with the policy as `subject`. `a_kind_policy_decides_and_an_outside_role_policy_is_reported_and_left_out` in [`openfga_live.rs`](../../crates/connetto-server/tests/it/openfga_live.rs) and `a_kind_policy_holds_on_its_copy_and_an_outside_role_policy_is_left_out` in connetto-translate assert both sides. Each kind's client copy also holds each table to that kind's grants, so a table the kind cannot read is not in it and one the kind can only read is read-only there.
+Every caller acts as its kind's role, named through `ServerSchema::with_kind_roles`. The reader holds each kind role `WITH INHERIT FALSE, SET TRUE`, and the caller binding sets that role beside the caller's settings for the transaction. `PostgresPolicy` judges the policies applying to that role. A policy outside every kind role is logged at `warn` and serves none of connetto's callers. Each kind's client copy carries that kind's table and column grants.
 
 A subscription reading a table, or a column of one, that the caller's kind holds no `SELECT` on is refused before registration with [`connetto_core::messages::SubscriptionNotGranted`], naming the table and the kind, when some kind may read the table, because every application binary carries every kind's client copy and so already shows that table. A table no kind may read keeps the fixed detail. A `REVOKE` read at a policy-change marker ends that kind's live subscriptions reading the table with the same frame, and every other kind keeps serving. The relay forwards the frame unchanged, and the client refuses such a subscription itself, with `ClientError::NotGranted` and nothing recorded or sent, when its kind's copy lacks the table and another kind's copy carries it.
 
 ### Columns a client copy hides
 
-A kind whose role holds `SELECT` on only some columns of a table has a client copy showing only those, read from the grants in the roles document the server's catalog carries, and its other columns stay `NULL` there. A plain row subscription naming only shown columns, and `SELECT *`, widen to the shown columns, and the live grants then check them as they check any read. A `REVOKE` below them refuses the subscription as above, and a `GRANT` beyond them sends nothing more, since the copy shows nothing more. A row subscription is refused when the copy hides a key column or the version column, because its rows could not be told apart. A snapshot reads each hidden column as `NULL`, and so does the settled row a write conflict returns. A change is folded once for every distinct set of shown columns among the subscriptions it reaches, live and on catch-up, and each receives the payload with its hidden columns set to `NULL`. The change log keeps one payload of every column. A policy reads every column whatever the grants say, so `subql` also tracks the columns of the table its read policies read, as rls2fga's `guarded_columns` names them, and every column when a policy reads what the schema cannot name. An update to a hidden column a policy reads then still moves the row into or out of the caller's view. A live update whose two full images differ only in columns a subscription's copy hides sends that subscription nothing when the row stays in its window and the caller could see the version before as well as the one after. A caller gaining the row through such an update still receives it, and a catch-up still sends the narrowed patch. `a_kind_reading_part_of_a_table_receives_its_columns_and_null_for_the_rest`, `a_hidden_column_the_policy_reads_moves_the_row_and_nothing_else`, `a_kind_whose_copy_hides_the_key_is_refused_its_rows` and `a_catchup_sends_a_partial_reader_only_its_columns` in [`kind_grants.rs`](../../crates/connetto-server/tests/it/kind_grants.rs) assert it.
-
-Every startup refusal, the replica translation's included, runs before the server first writes the authorization store, so a refused deployment leaves the store as it found it. `a_replica_refusal_comes_before_the_authorization_store` in [`builder_coverage.rs`](../../crates/connetto-server/tests/it/builder_coverage.rs) asserts it.
-
-A translation note that leaves the boot running is logged at `warn`, with the policy, table, role or function it is about as `subject`, when it asks something of the operator. The note asking every check to carry a parameter is left out, because connetto supplies that parameter itself. `a_note_that_does_not_refuse_is_logged_for_the_operator` in [`openfga_live.rs`](../../crates/connetto-server/tests/it/openfga_live.rs) asserts it.
+A kind whose role holds `SELECT` on only some columns has a client copy showing those columns, with the others held as `NULL`. Row subscriptions widen to the shown columns and are refused if the copy hides a key or version column. Snapshots, live patches and catch-up carry only shown values, while the change log keeps full images. `PolicyReach::policy_columns` supplies the policy's column dependencies so an update to a hidden column can still grant or withdraw visibility. A hidden-only update sends nothing when visibility and subscription membership both stay unchanged.
 
 ### At change time
 
@@ -128,7 +116,7 @@ The second check is conditional. The previous version only matters where the cur
 
 A withdrawal is a plain unmarked delete carrying the key alone, never the event's own patch. The caller cannot tell a withdrawal from a deletion. A frame that said which would disclose that the row still exists for somebody else, and a delete's own patch is already that shape, so only an update pays for a second fold.
 
-Row-level security cannot supply the previous-version answer, because the answerer [`connetto_server::auth::RlsAuth`] answers `may_see` by running `SELECT EXISTS` against the live table and for a deletion answers false for everyone. That is why the change path runs on OpenFGA, which can answer about the row as it was.
+`PostgresPolicy` judges the supplied row image through `rlsish`, so the previous-version question remains answerable after a deletion.
 
 The previous version comes from the change log, which requires `REPLICA IDENTITY FULL` on the tables the publication carries, because `DEFAULT` records only the primary key columns and nothing at all when a table has no primary key. The preflight artifact `PreviousImages` checks it at startup and names every table to fix, scoped to the publication rather than the database, because connetto keeps its own bookkeeping tables in the same database and replicates none of them.
 
@@ -144,31 +132,23 @@ The table above covers data changes, and the section below covers authorization 
 
 ### A rules change
 
-The policy text itself is altered, `rls2fga` re-translates, and the model is replaced. This is a deploy-time event. Every active session is invalidated and clients re-subscribe from scratch.
+The drift guard reports changed rules, and the [rules follow](#following-live-rules) installs the policy and reach index under the dispatch gate before delivery resumes.
 
 ### A grant change
 
-A row appears or disappears that grants somebody access under unchanged rules. This is the runtime case, and what notices it is the Postgres change log connetto already reads, because a grant is a Postgres row. OpenFGA is never a notice source, because a permission existing only in OpenFGA would make it a second source of truth.
+A row change can alter access to rows in another table. `PolicyReach::reaching` names those tables and `PolicyReach::concerned` identifies affected watchers from the previous and resulting images. An evaluation error keeps a watcher concerned.
 
-What happens is a per-subscription resync, and never a synthesized deletion. The store upkeep [`connetto_server::openfga::StoreUpkeep`] sees every authorization-bearing row before it is dispatched, applies what it moved, and reports the move, the tables whose read answer depends on the moved fact, and who the fact named. `announce_grant_moves` in [session.rs](../../crates/connetto-server/src/session.rs) matches that against the live routes, each of which records the table its subscription reads, and drops an instruction on the owning session's own queue. That session's task, the only holder of the transport, re-reads the subscription and sends `FullResyncRequired` behind the replacement, in that order, because the resync notice is what makes the client discard the rows it holds.
+Connetto matches this reach against live subscriptions and queues `Outbound::Resnapshot` with `FullResyncReason::AuthorizationChange`. The session reads the replacement before sending the resync notice and its snapshot frames, so a failed read leaves the client's existing rows intact. Each connection told receives one audit row.
 
-Manufacturing a tombstone per affected row loses, because the grant row names the grantee but not the objects, so finding them means the capped enumeration direction, and a truncated withdrawal does not announce itself. Resync avoids the question, because a replacement is complete by construction where a diff is not.
+The changed table's own subscriptions follow the ordinary transition path. A subscription whose membership term watches the changed table follows `fan_out_moves` instead of receiving a reach resnapshot. Move-out reads use the owner pool and recheck visibility through the policy.
 
-A key-shaped grantee is matched against the keys a session holds. A share grants to a key rather than to a person, and the translation renders it as a wildcard tuple whose condition context carries the key, so the fact that moved names one bearer. The upkeep compares that key against the ones each live caller presented at its handshake, and the replacement reaches the bearer's session and no other.
-
-Table-backed groups work through the same machinery. [`connetto_server::reach::GrantReach`] walks the generated rules once at startup and inverts them, so per kind of fact it holds the tables whose read answer depends on it. Only the generated rules connect the membership row that moved to the rows the caller loses. A rule shape the walk does not recognize refuses the boot, because widening would turn a hole in the teardown into extra traffic rather than a startup failure.
-
-The move is read against the batch that carries it. The added and the withdrawn halves of every report feed one key map before any holder is read, because one grant travels as two facts and either can carry the key. A fact whose subject names a model object rather than a caller is resolved against the keys its own batch named, and when none did the fact keeps its wide reading. `a_withdrawn_grant_takes_the_rows_off_the_device` in [revocation.rs](../../crates/connetto-client/tests/it/revocation.rs) withdraws one member's grant and reads the rows back off the real client's replica, while a second member of the same team receives nothing and keeps its copy.
+`PolicyReach::depending` names the tables affected by a caller's key swap or expiry under that caller's role. Its read index also supplies publication checks and the refusal of tables whose policies read a table with weakened replica identity.
 
 ### The promise a deployment can rely on
 
-An authorization change takes effect immediately for writes, within the read cache lifetime for reads, and immediately for both when it triggers a teardown. Writes use the strict consistency preference, because they are low volume and a write accepted against a just-withdrawn capability is exactly the moment a leaked key is being revoked. Reads on the change path keep the fast preference and its caches, because that is what makes the fan-out affordable at all, so a caller who has lost access may see at most one further patch within the lifetime.
-
-OpenFGA ships with its check caches disabled, so a read reflects a withdrawal as soon as the store holds it. Enabling `OPENFGA_CHECK_QUERY_CACHE_ENABLED` puts a lifetime between the two, and `OPENFGA_CHECK_QUERY_CACHE_TTL`, which defaults to 10 seconds, sets how long it lasts. Two constraints bound how precise the promise can be. The preference is per request rather than per item, so a strict question cannot travel in the same batch as cached ones, and there is no way to express that one read must reflect one specific write.
+Point questions read PostgreSQL under the caller's role and settings. Committed authorization changes reach connected replicas through the change stream and the affected subscriptions' replacement snapshots.
 
 A session revoked through [`connetto_server::authn::AuthService::revoke`] closes its connection with [`connetto_core::messages::error::FatalErrorReason::SessionRevoked`] and records the ending, so a connection the revocation did not reach is closed by the hook the builder installs.
-
-The store must accept a duplicate write, which sets a minimum OpenFGA version. A row-settled fact is applied straight from the change stream without reading the store first, so a row whose fact is re-derived is written again. Every write the upkeep sends carries `on_duplicate` set to `ignore`, and a server predating that field drops it silently, because protobuf ignores unknown fields, and then refuses the duplicate with its own error. That refusal clears by itself, so the event is held and retried and the deliveries behind it pause until the version is fixed.
 
 ## Write authorization
 
@@ -178,21 +158,17 @@ An upload's insert carries a value for every column, so a `NULL` in a column the
 
 The client refuses such a write itself, before anything is queued, because the kind's replica copy carries the same privileges as triggers. An application write made through `ConnettoClient::write` or `ConnettoConnection::write` then fails with `ClientError::NotGranted`, naming the table and the connection's kind, and its transaction rolls back. A write made on the raw `conn()` meets the same refusal as a plain `ClientError::Db`.
 
-The write question goes through the same trait as the read. Two callers ask it, the per-operation loop of the mutation handler once per operation and the mint once per verb a share certifies. [`connetto_server::openfga::FgaAuth`] implements it by delegating to `RowPolicy`, which answers locally from the row's own values wherever the schema decides, and asks OpenFGA for the rest.
+The mutation handler asks `VisibilityPolicy::may_write` per operation, and capability minting asks it per certified verb. `PostgresPolicy` answers through `rlsish` on the reader pool.
 
 Separately from the trait, a mutation applied through the write target runs inside a transaction that binds the caller first, so Postgres row-level security gates the write itself. A policy's `USING` clause doubles as `WITH CHECK`, an insert or update violating it is a hard error, and an update or delete of an invisible row shows up as a zero-row shortfall. That is a second, independent enforcement point.
 
-The builder may construct the row-level-security answerer as an optional second opinion behind the write target, and it answers the write question for the two verbs a share can certify, `update` and `delete`. Both carry an existing row, which is what makes them answerable. Postgres applies a table's update rule to a locking read, so a `SELECT` with `FOR UPDATE` inside the caller-bound transaction returns the row when the caller may change it and nothing when it may not. The transaction commits at once, releasing the lock, and bounds its wait first, because a mint holds a pooled connection while it waits and an unbounded wait would let one stuck writer exhaust the pool.
-
-The delete verb refuses rather than borrowing the update verb's answer where a table writes a rule for a single command. A locking read speaks for the update rule alone, so it answers a delete only when one rule governs every command, which is what connetto's own translation generates. A table carrying an update rule and no delete rule permits no delete at all while the locking read still says yes. So the answerer asks `pg_policies` whether the table writes any command-specific rule and refuses when it does, per question rather than cached, because a cached answer goes stale exactly when a deployment tightens a rule.
-
-Two consequences a deployment can see. The pool the second opinion holds must carry `UPDATE` on the tables it certifies writes over, because Postgres refuses a locking read to a role holding only `SELECT`, and every shipped `roles.sql` already grants it. And a question that cannot be answered refuses the mint through its own reason [`connetto_server::capability::ShareError::WriteUndecidable`], rather than `NotWritable`, because telling an operator a row is unwritable when the truth is that nothing knew names the wrong cause.
+`UpdateUsing` is judged as a locking read under the update policies' `USING` clauses. `Delete` is judged against the delete policies. An undecidable mint returns [`connetto_server::capability::ShareError::WriteUndecidable`].
 
 ## Capabilities
 
 A capability is a connetto-signed token asserting one thing, that the bearer is a named subject, for example `key:abc123`. It says nothing about what that subject may do. The permission is a relation on that subject, derived from a Postgres row the application owns, exactly like every other permission. The login token authenticates `user:alice`, the capability authenticates `key:abc123`, and this chapter answers what each may do in exactly the same way, which is why authorization needs no capability-specific path. The wire shape, the grant list and what the reply says about a refusal are in [12-identity-session-capability.md](12-identity-session-capability.md#capability).
 
-A permission carried in the token would split authorization between the token's contents and the model, the divergence the single policy source exists to prevent. Withdrawal therefore needs nothing new. Revoking a capability is deleting the relation, which is a Postgres row change, which is the notice the grant-change path above already watches for. The token stays cryptographically valid and names a subject with no relations left, so no liveness table is needed, and the capability's expiry is a second bound beside withdrawal.
+Permissions live in the database's policy and grant rows. Deleting a grant row triggers the reach path even while a token naming its key remains cryptographically valid. Capability expiry supplies an additional bound.
 
 Minting is a library call and this chapter authorizes it. Creating a capability over a resource is itself an action needing authorization, because a caller must not share what it cannot read. The question is about a row and the caller names only its key, so the mint reads the row as the caller, through a row source, before asking, and hands the values over as the view. Values supplied by the caller are refused outright, because a caller that can state the row's contents can get an answer about a row that does not exist. And the read runs as the caller rather than through a role that sees everything, because otherwise a hidden row and an absent row would answer in different times, turning minting into a probe for rows.
 
@@ -208,17 +184,17 @@ The content path binds the caller the same way the data path does, at four place
 
 Every fetch rechecks the file's visibility to the ticket's caller, so a revoked share or grant denies at once. A ticket minted under a login also dies with its session, because every ticketed request and the mint ask the auth store whether that session is still live, [18-file-handling.md](18-file-handling.md#the-wire-tickets-and-the-mint).
 
-## When the authorization service is unreachable
+## When authorization is unavailable
 
-No patch is delivered and no mutation is accepted while the answer is unknown, the client is told delivery is paused and told why, a fresh connection still takes a snapshot, and delivery resumes on the same connection when the service comes back. The cause the client is told distinguishes the authorization outage from a stalled change stream, by [`connetto_core::messages::PauseCause::AuthServiceUnreachable`] on [`connetto_core::messages::ControlMessage::DeliveryPaused`], because a patch delivered to a caller who may not be allowed to see it cannot be recalled, whereas a stall can be recovered from.
+A policy failure that clears by itself holds the event and pauses delivery. [`connetto_server::FailedAuthorization::pause_cause`] supplies the cause on `ControlMessage::DeliveryPaused`. The shipped policy reports `PauseCause::DatabaseUnreachable`, while a service-backed policy can report `PauseCause::AuthServiceUnreachable`.
 
 A refused write must not be reported as unauthorized. Rejecting it that way says the caller lacks permission when the truth is that the server cannot tell, and a client that believes itself unauthorized stops retrying and may discard the mutation, turning a transient outage into permanent data loss. [`connetto_core::messages::MutationRejectReason::Indeterminate`] is the answer instead. A client that receives it must retry rather than retire its pending record, and every later write on the connection is answered the same way until the write settles.
 
-Snapshots keep working throughout, because they run on Postgres row-level security by design, so an outage stops live delivery and writes while a fresh connection can still read.
+Snapshots use the reader pool too, so a database outage can prevent snapshot reads as well as point questions.
 
 ## Audit
 
-High-volume operational events, denials, connection events and the per-row visibility questions, go to structured logging on stdout, and the aggregator is a deployment choice. State changes that matter, permission changes, session invalidations and model changes, are persisted to the `auth_events` table. A rejected grant is a denial and therefore goes to the log, because the wire says nothing about a failed grant and the log line is the only place it is visible.
+High-volume denials, connection events and per-row visibility questions go to structured logging. Permission changes, session invalidations and rules changes are persisted to `auth_events`. A rejected grant is logged because the wire discloses no failed grant.
 
 A refused subscription goes the same way. Every refusal carries the one fixed detail [`connetto_core::messages::error::SUBSCRIPTION_REFUSED`], on the server and through the relay, and no frame precedes it, because a frame sequence that varied with the cause would disclose what the fixed text stops disclosing. The cause is logged at `warn` inside the connection context. The kind privilege refusal under [Read authorization](#read-authorization) is the one exception.
 
@@ -236,16 +212,6 @@ The sink is off the synchronous hot path. The hook fires synchronously and the s
 
 ## Cost on the change path
 
-Round trips per event are bounded by the watchers the row does not settle locally, divided by the batch cap, and do not grow with total subscriber count where the schema decides the relation.
+`PostgresPolicy` settles row-local questions in process. An undecided event opens one transaction on the reader pool for its watchers, so the transaction count does not grow with the watcher count.
 
-`RowPolicy` in subql settles a question locally from the row's own values when it is a direct identity comparison or a held-key comparison, and the rest go to `OpenFgaPolicy`, which packs one question per watcher into `BatchCheck` calls capped at fifty per batch. The change path derives which subjects a row grants from the row itself before it asks, through `records_from_row`, so the answer about the row as it stands never leaves the process.
-
-Every policy connetto writes falls entirely in the local half. A connetto table carries one permissive policy whose `USING` is the caller's identity `OR` the keys the caller holds, and the translation classifies the identity arm as a direct relation and the held-key arm as a request gate, both answered by `RowPolicy` locally, so connetto's own policy shape costs zero round trips at any audience size. A policy that reads another table is the linear case.
-
-A shape bounded by the row rather than by the audience is ruled out, because `ListUsers` truncation is server-side with no page token, so a truncated answer reads as a wrong refusal, and `Expand` detects truncation but returns only directly stored tuples without evaluating the model, so it omits members without knowing it.
-
-A counter test proves the bound. The questions the change path asks pass through [`connetto_server::openfga::Counted`], and [`fanout_counters.rs`](../../crates/connetto-test-harness/tests/it/fanout_counters.rs) asserts how many round trips one change event costs as the subscriber count grows. The full counter table is in the plan's [measurement section](https://github.com/connetto-rs/connetto-rs/blob/82983dff19effa9cfb521370a7794d29e51afb51/plans/master-implementation-plan.md#r0-the-measurement), and the per-subscriber floor is in [17-fan-out.md](17-fan-out.md#the-unit-of-computation).
-
-Precomputing a materialised permission set is out of the design, because OpenFGA does not offer it and the local tier is already zero-cost for connetto's own policies. If a cross-table policy ever shows a problem in the counters, the smallest correct addition is a local negative filter consulted before calling out, safe in exactly one direction because a probabilistic set has false positives and no false negatives.
-
-For connetto's own policy shape `RowPolicy` answers every watcher locally, so the per-row answer stops depending on the audience and sharing pays. The floor is in [17-fan-out.md](17-fan-out.md#the-unit-of-computation).
+[`connetto_server::counters::AUTHORIZATION_CALLS`] counts authorization transactions through the pool's connection instrumentation. [`fanout_counters.rs`](../../crates/connetto-test-harness/tests/it/fanout_counters.rs) covers row-settled policies, and [`fanout_delegated.rs`](../../crates/connetto-test-harness/tests/it/fanout_delegated.rs) covers cross-table policies. The per-watcher delivery floor is in [17-fan-out.md](17-fan-out.md#the-unit-of-computation).

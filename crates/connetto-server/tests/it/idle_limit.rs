@@ -78,7 +78,7 @@ fn connect(
             .build()
             .expect("build materializer"),
         EmptySnapshot,
-        RosterAuth::granting(SUBJECT).withholding(WITHHELD_ID),
+        RosterAuth::granting(SUBJECT, crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)

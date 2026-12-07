@@ -29,8 +29,6 @@ mod membership_term;
 
 mod outage;
 
-mod parity;
-
 mod peer_exchange;
 
 mod peer_media;

@@ -7,7 +7,7 @@
 //! own, which go out as logged. A compression per walked change is what made a
 //! thousand callers reconnecting at once take minutes.
 //!
-//! Needs Docker: the fixture starts its own Postgres and its own `OpenFGA`.
+//! Needs Docker: the fixture starts its own Postgres.
 
 use std::time::Duration;
 

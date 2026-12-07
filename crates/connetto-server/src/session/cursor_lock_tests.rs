@@ -6,10 +6,11 @@ use std::io;
 use connetto_core::loopback;
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::transport::LoopbackTransport;
-use connetto_test_harness::{Fixture, RosterAuth};
-use subql::visibility::{RowView, RowWrite};
+use connetto_test_harness::Fixture;
+use subql::visibility::{RowView, RowWrite, VisibilityPolicy};
 use subql::{PgSqliteEmuSource, SourceItem};
 
+use super::tests::SessionPolicy;
 use super::*;
 use crate::defaults::ConnettoDefaults;
 use crate::{ManagerBuilder, PgSnapshotSource, pg_write_target};
@@ -25,12 +26,12 @@ struct PermissionGate {
 }
 
 struct GatedAuthorization {
-    roster: RosterAuth,
+    roster: SessionPolicy,
     gate: Arc<PermissionGate>,
 }
 
 impl VisibilityPolicy for GatedAuthorization {
-    type Watcher = Arc<Principal>;
+    type Watcher = Watcher<String, String>;
     type Error = io::Error;
     type Backend = Postgres;
 
@@ -67,6 +68,44 @@ impl VisibilityPolicy for GatedAuthorization {
             .may_write(write, watcher)
             .await
             .map_err(|never| match never {})
+    }
+}
+
+impl PolicyReach for GatedAuthorization {
+    fn reaching(&self, table: TableId) -> Arc<[TableId]> {
+        self.roster.reaching(table)
+    }
+
+    fn read_by(&self, table: TableId) -> Arc<[TableId]> {
+        self.roster.read_by(table)
+    }
+
+    fn concerned<R>(
+        &self,
+        previous: Option<&R>,
+        resulting: Option<&R>,
+        reached: TableId,
+        watchers: &[Self::Watcher],
+        concerned: &mut [bool],
+    ) -> Result<(), Self::Error>
+    where
+        R: RowView<Backend = Postgres> + ?Sized,
+    {
+        self.roster
+            .concerned(previous, resulting, reached, watchers, concerned)
+            .map_err(|never| match never {})
+    }
+
+    fn policy_columns(
+        &self,
+        table: TableId,
+        request: &subql::rlsish::Request,
+    ) -> Option<Arc<[ColumnId]>> {
+        self.roster.policy_columns(table, request)
+    }
+
+    fn depending(&self, setting: &str, watcher: &Self::Watcher) -> Arc<[TableId]> {
+        self.roster.depending(setting, watcher)
     }
 }
 
@@ -161,11 +200,13 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
         .expect("the fixture starts before its deadline");
     tokio::time::timeout(Duration::from_secs(90), async {
         let gate = Arc::new(PermissionGate::default());
+        let materializer = Materializer::builder(DDL).build().expect("materializer");
+        let policy = SessionPolicy::new(materializer.catalog(), Some("gone"));
         let manager = ManagerBuilder::new(
-            Materializer::builder(DDL).build().expect("materializer"),
+            materializer,
             PgSnapshotSource::from_ddl(fixture.admin().clone(), DDL).expect("snapshot source"),
             GatedAuthorization {
-                roster: RosterAuth::granting("gone"),
+                roster: policy,
                 gate: Arc::clone(&gate),
             },
             Arc::new(TestGrantChecker),

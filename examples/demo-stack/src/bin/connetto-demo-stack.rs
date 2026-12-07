@@ -36,11 +36,7 @@
 //! TLS in front of the server's plain one, and the identity provider serves
 //! the same certificate itself.
 //!
-//! Where Docker cannot run, `CONNETTO_STACK_POSTGRES_URL`,
-//! `CONNETTO_STACK_OPENFGA_URL` and `CONNETTO_STACK_ISSUER` together name a
-//! running Postgres cluster with `wal_level=logical`, an authorization service
-//! and a mock identity provider, which it uses in place of containers. That
-//! identity provider cannot take the TLS certificate.
+//! Where Docker cannot run, `CONNETTO_STACK_POSTGRES_URL` and `CONNETTO_STACK_ISSUER` name a running Postgres cluster with `wal_level=logical` and a mock identity provider that cannot take the TLS certificate.
 
 use std::ffi::OsString;
 

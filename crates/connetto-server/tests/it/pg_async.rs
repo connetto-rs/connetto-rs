@@ -386,7 +386,7 @@ async fn async_pg_reexec_bootstraps_min() {
         materializer,
         NoSnapshot,
         // Aggregate results never go through the policy.
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(AGGS_PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool),
         target,
@@ -1236,7 +1236,10 @@ async fn async_pg_delta_aggregate_bootstraps_family() {
     let session = ManagerBuilder::new(
         materializer,
         NoSnapshot,
-        RosterAuth::granting_nobody().withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(
+            "CREATE TABLE agg_family (id INT PRIMARY KEY, amount BIGINT);",
+        ))
+        .withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool),
         target,
@@ -1347,7 +1350,13 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
     let reg = materializer
         .register_sqlite(
             1,
-            connetto_server::RequestCaller::person(connetto_core::CallerKind::Authenticated),
+            connetto_server::RequestCaller {
+                kind: connetto_core::CallerKind::Authenticated,
+                request: &subql::rlsish::Request {
+                    role: "authenticated".to_owned(),
+                    settings: std::collections::BTreeMap::new(),
+                },
+            },
             "SELECT `translated`.`id`, `translated`.`quantity` FROM `translated` \
              WHERE (`translated`.`quantity` > ?) ORDER BY `translated`.`id`",
             &binds,
