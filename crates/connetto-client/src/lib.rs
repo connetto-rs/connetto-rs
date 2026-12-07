@@ -78,6 +78,7 @@ mod bluetooth;
 pub mod bot;
 pub mod bots;
 pub mod builder;
+mod caller_binding;
 pub mod cipher;
 mod clock;
 mod courier_audit;
@@ -3309,7 +3310,7 @@ fn land_peer_entry(
     store: &EntryToStore<'_>,
     cursor: Option<&connetto_core::exchange::Frontier>,
 ) -> Result<Result<(Vec<provisional::ProvisionalRow>, i64), peer::PeerRefusal>, ClientError> {
-    let bound = peer::AuthorBinding::new(
+    let bound = caller_binding::AuthorBinding::new(
         db,
         &cx.author.account,
         cx.author.bot_list.as_deref(),
@@ -11012,7 +11013,7 @@ where
         let subjects = self.config.bound_subjects(now);
         let physical = self.config.policy_tables.stored(table);
         let backing = backing_of(&self.config.shared_tables, &physical);
-        let bound = peer::AuthorBinding::new(
+        let bound = caller_binding::AuthorBinding::new(
             &mut self.db,
             &requester.account,
             requester.bot_list.as_deref(),

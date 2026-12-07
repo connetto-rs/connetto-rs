@@ -19,7 +19,7 @@ use diesel_sqlite_session::SqliteSessionExt as _;
 use serde::Serialize;
 
 use crate::builder::REPLICA_PREFIX;
-use crate::peer::AuthorBinding;
+use crate::caller_binding::AuthorBinding;
 use crate::{
     ClientError, ConnettoConnection, ExemptWrites, LOCAL_SCHEMA, is_internal_table,
     replica_db_name, schema_ddl_rows, server_wins,
