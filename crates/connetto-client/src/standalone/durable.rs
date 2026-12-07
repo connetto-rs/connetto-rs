@@ -106,27 +106,22 @@ where
 type KeyValue = Value<String, Vec<u8>>;
 
 /// A patchset deleting by its key every row the physical seed `old` holds
-/// and `new` does not, absent when `new` keeps every one.
+/// and `new` does not, absent when `new` keeps every one. Either seed may be
+/// a patchset or a changeset, as either lands.
 ///
 /// # Errors
 ///
-/// [`ClientError::Apply`] when a seed is no patchset.
+/// [`ClientError::Apply`] when a seed does not parse.
 fn dropped_rows(old: &[u8], new: Option<&[u8]>) -> Result<Option<Vec<u8>>, ClientError> {
-    let new = new.map(patchset).transpose()?;
+    let new = new.map(parse_seed).transpose()?;
     let mut kept: HashMap<&str, HashSet<Vec<KeyValue>>> = HashMap::new();
-    if let Some(new) = &new {
-        for op in new.iter() {
-            kept.entry(op.table().name().as_str())
-                .or_default()
-                .insert(op.primary_key());
-        }
+    for (table, key) in new.iter().flat_map(seeded_rows) {
+        kept.entry(table.name().as_str()).or_default().insert(key);
     }
-    let old = patchset(old)?;
+    let old = parse_seed(old)?;
     let mut deletes = PatchSet::<TableSchema<String>, String, Vec<u8>>::new();
     let mut any = false;
-    for op in old.iter() {
-        let table = op.table();
-        let key = op.primary_key();
+    for (table, key) in seeded_rows(&old) {
         if kept
             .get(table.name().as_str())
             .is_some_and(|keys| keys.contains(&key))
@@ -139,22 +134,26 @@ fn dropped_rows(old: &[u8], new: Option<&[u8]>) -> Result<Option<Vec<u8>>, Clien
     Ok(any.then(|| deletes.build()))
 }
 
-/// The parsed patchset of a physical seed.
-type ParsedSeed =
-    sqlite_diff_rs::DiffSet<sqlite_diff_rs::PatchsetFormat, TableSchema<String>, String, Vec<u8>>;
-
-/// Parse a physical seed, which a snapshot carries as a patchset.
+/// Parse a physical seed.
 ///
 /// # Errors
 ///
-/// [`ClientError::Apply`] when the bytes do not parse or hold a changeset.
-fn patchset(bytes: &[u8]) -> Result<ParsedSeed, ClientError> {
-    match ParsedDiffSet::parse(bytes)
-        .map_err(|err| ClientError::Apply(format!("parsing a seed: {err:?}")))?
-    {
-        ParsedDiffSet::Patchset(diff) => Ok(diff),
-        ParsedDiffSet::Changeset(_) => Err(ClientError::Apply(
-            "a seed is a patchset, this one is a changeset".to_owned(),
-        )),
+/// [`ClientError::Apply`] when the bytes do not parse.
+fn parse_seed(bytes: &[u8]) -> Result<ParsedDiffSet, ClientError> {
+    ParsedDiffSet::parse(bytes)
+        .map_err(|err| ClientError::Apply(format!("parsing a seed: {err:?}")))
+}
+
+/// Every row a parsed seed writes, as its table and primary key.
+fn seeded_rows(
+    seed: &ParsedDiffSet,
+) -> Box<dyn Iterator<Item = (&TableSchema<String>, Vec<KeyValue>)> + '_> {
+    match seed {
+        ParsedDiffSet::Changeset(diff) => {
+            Box::new(diff.iter().map(|op| (op.table(), op.primary_key())))
+        }
+        ParsedDiffSet::Patchset(diff) => {
+            Box::new(diff.iter().map(|op| (op.table(), op.primary_key())))
+        }
     }
 }
