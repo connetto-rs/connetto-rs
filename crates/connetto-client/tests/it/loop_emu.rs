@@ -33,8 +33,9 @@ use connetto_core::messages::{
 use connetto_core::{Cursor, test_support::TestGrantChecker, traits::HandshakeAuthority};
 use connetto_server::{
     ConnettoReadSetup, InMemoryOplog, ManagerBuilder, Materializer, NoConnector, Oplog,
-    OplogConfig, PageSpec, PgOplog, RuntimeWritableCatalog, SessionConfig, SessionManager,
-    SnapshotEstimate, SnapshotPage, SnapshotSource, WebSocketTransport, pg_write_target,
+    OplogConfig, PageSpec, PgOplog, RuntimeWritableCatalog, SessionConfig, SessionError,
+    SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, WebSocketTransport,
+    pg_write_target,
 };
 use connetto_test_harness::wire_tables::orders_table;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
@@ -48,6 +49,25 @@ use subql::reexec::{
 use subql::{CdcSource, PgCommitPosition, PgLsn, PgSnapshotFence, PgSqliteEmuSource, SourceItem};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+
+/// Serve the first connection a fresh localhost port receives through a
+/// session manager, as the port's address and the session's task.
+///
+/// A macro because the session future is `Send` only for a concrete oplog,
+/// which a generic helper cannot name.
+macro_rules! serve_one {
+    ($manager:expr) => {{
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let manager = Arc::clone(&$manager);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
+            manager.serve(transport).await
+        });
+        (addr, server)
+    }};
+}
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -607,14 +627,7 @@ async fn client_syncs_snapshot_live_and_uploads_a_mutation() {
     .build();
 
     // Serve one connection over a localhost WebSocket.
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     // Client: connect over the socket with a file-backed local replica.
     let db = tempfile::tempdir().expect("temp dir");
@@ -740,7 +753,7 @@ async fn client_syncs_snapshot_live_and_uploads_a_mutation() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// Drive `next_event` until an event matches `pred`, accumulating every table
@@ -786,14 +799,7 @@ async fn connection_autosubmits_writes_and_reports_changed_tables() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let credential = super::support::held("token");
@@ -927,7 +933,7 @@ async fn connection_autosubmits_writes_and_reports_changed_tables() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -952,14 +958,7 @@ async fn connection_is_a_diesel_connection() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let credential = super::support::held("token");
@@ -1055,7 +1054,7 @@ async fn connection_is_a_diesel_connection() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1078,14 +1077,7 @@ async fn rejected_write_rolls_back_locally() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let credential = super::support::held("token");
@@ -1192,7 +1184,7 @@ async fn rejected_write_rolls_back_locally() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// A write the authorization policy withholds is refused as `Unauthorized`,
@@ -1220,14 +1212,7 @@ async fn a_withheld_write_is_refused_as_unauthorized() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let credential = super::support::held("token");
@@ -1277,7 +1262,7 @@ async fn a_withheld_write_is_refused_as_unauthorized() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1306,14 +1291,7 @@ async fn conflicting_write_rolls_back_and_reports_keys() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let credential = super::support::held("token");
@@ -1424,7 +1402,7 @@ async fn conflicting_write_rolls_back_and_reports_keys() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// Connect one client over the socket with a fresh file-backed replica in `dir`,
@@ -1808,14 +1786,7 @@ async fn aggregate_subscription_bootstraps_and_updates_through_the_client() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -1874,7 +1845,7 @@ async fn aggregate_subscription_bootstraps_and_updates_through_the_client() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1897,14 +1868,7 @@ async fn unsupported_subscription_is_rejected_without_closing() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -1935,7 +1899,7 @@ async fn unsupported_subscription_is_rejected_without_closing() {
     .await;
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// Drive the emulator to completion, dispatching every produced CDC event
@@ -2036,14 +2000,7 @@ async fn delta_aggregates_bootstrap_and_fold_through_the_client() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -2121,7 +2078,7 @@ async fn delta_aggregates_bootstrap_and_fold_through_the_client() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// An [`AsyncConnector`] whose delta aggregate seed reports when it starts and
@@ -2237,14 +2194,7 @@ async fn a_change_during_an_aggregate_bootstrap_is_counted() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -2283,7 +2233,7 @@ async fn a_change_during_an_aggregate_bootstrap_is_counted() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// R28 part B. The first aggregate frame a subscriber sees is its full result,
@@ -2323,14 +2273,7 @@ async fn an_aggregates_first_frame_is_its_full_result() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -2357,7 +2300,7 @@ async fn an_aggregates_first_frame_is_its_full_result() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2382,14 +2325,7 @@ async fn aggregate_on_rls_table_is_rejected_without_closing() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -2417,7 +2353,7 @@ async fn aggregate_on_rls_table_is_rejected_without_closing() {
     .await;
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2443,14 +2379,7 @@ async fn delta_aggregate_bootstrap_failure_is_nonfatal() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -2478,7 +2407,7 @@ async fn delta_aggregate_bootstrap_failure_is_nonfatal() {
     .await;
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2507,14 +2436,7 @@ async fn row_subscription_and_delta_aggregate_coexist() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -2595,7 +2517,7 @@ async fn row_subscription_and_delta_aggregate_coexist() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2622,14 +2544,7 @@ async fn unsubscribing_a_delta_aggregate_stops_updates() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -2684,7 +2599,7 @@ async fn unsubscribing_a_delta_aggregate_stops_updates() {
     );
 
     client.close().await.expect("close");
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// Pump the broadcast stream until an event matches `pred`, with a deadline.
@@ -2741,14 +2656,7 @@ async fn live_query_stays_fresh_and_unsubscribes_on_drop() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -2843,7 +2751,7 @@ async fn live_query_stays_fresh_and_unsubscribes_on_drop() {
 
     // Dropping the last client handle ends the pump and closes the transport.
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2864,14 +2772,7 @@ async fn raw_sql_row_value_in_follows_only_listed_pairs() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -2924,7 +2825,7 @@ async fn raw_sql_row_value_in_follows_only_listed_pairs() {
 
     drop(live);
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2955,14 +2856,7 @@ async fn live_value_tracks_a_server_aggregate() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -3046,7 +2940,7 @@ async fn live_value_tracks_a_server_aggregate() {
     );
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3081,14 +2975,7 @@ async fn live_value_decodes_a_temporal_aggregate() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-ts", db.path()).await;
@@ -3137,7 +3024,7 @@ async fn live_value_decodes_a_temporal_aggregate() {
     );
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3165,14 +3052,7 @@ async fn identical_row_watches_share_one_subscription() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -3303,7 +3183,7 @@ async fn identical_row_watches_share_one_subscription() {
     assert_eq!(replica_rows, 0, "ending the shared watch evicted its rows");
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3329,14 +3209,7 @@ async fn distinct_row_queries_do_not_collapse() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -3381,7 +3254,7 @@ async fn distinct_row_queries_do_not_collapse() {
     );
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3410,14 +3283,7 @@ async fn identical_value_watches_share_one_sub_and_late_joiner_resolves_from_cac
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -3521,7 +3387,7 @@ async fn identical_value_watches_share_one_sub_and_late_joiner_resolves_from_cac
     );
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3557,14 +3423,7 @@ async fn watch_fn_drives_a_boxed_row_query() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     // The replica needs the gadgets schema, so connect with that DDL rather than
@@ -3640,7 +3499,7 @@ async fn watch_fn_drives_a_boxed_row_query() {
     .await;
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3667,14 +3526,7 @@ async fn watch_fn_shares_a_subscription_with_watch() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -3724,7 +3576,7 @@ async fn watch_fn_shares_a_subscription_with_watch() {
     );
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3747,14 +3599,7 @@ async fn watch_fn_rejects_an_aggregate_query() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let conn = connect_client(addr, "client-a", db.path()).await;
@@ -3773,7 +3618,7 @@ async fn watch_fn_rejects_an_aggregate_query() {
     );
 
     drop(client);
-    server.await.expect("join server");
+    server.await.expect("join server").expect("session ok");
 }
 
 /// Build a manager whose snapshot read is held open by `release` and whose
@@ -3786,7 +3631,7 @@ async fn gated_server(
 ) -> (
     Arc<SessionManager<GatedSnapshot, RosterAuth, ConnettoDefaults>>,
     std::net::SocketAddr,
-    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<Result<(), SessionError>>,
 ) {
     reset_orders(fixture).await;
     let materializer = Materializer::builder(PG_DDL)
@@ -3806,14 +3651,7 @@ async fn gated_server(
         server_write_target(fixture),
     )
     .build();
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
     (manager, addr, server)
 }
 
@@ -3972,14 +3810,7 @@ async fn a_departed_row_survives_only_while_another_subscription_covers_it() {
         server_write_target(&fixture),
     )
     .build();
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "r44", db.path()).await;
@@ -4075,14 +3906,7 @@ async fn a_row_that_leaves_its_only_subscription_is_removed() {
         server_write_target(&fixture),
     )
     .build();
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "r44-solo", db.path()).await;
@@ -4180,14 +4004,7 @@ async fn no_resume_position_is_persisted_for_rows_that_never_arrived() {
     )
     .with_session(SessionConfig::new().with_initial_credits(0))
     .build();
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        serve_manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
     let mut client = connect_client(addr, "client-a", db.path()).await;
@@ -4353,16 +4170,7 @@ async fn a_restart_resyncs_a_client_it_cannot_prove_current() {
     // The first run. The client snapshots at "before" and takes a live patch,
     // so it leaves holding a real resume position rather than an empty one.
     let first = status_manager(&fixture, "before", InMemoryOplog::default());
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve = first.clone();
-    // Each run ends by dropping the client rather than closing it, so an
-    // abrupt reset in the served session is the test's own doing.
-    let server_one = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        let _ = serve.serve(transport).await;
-    });
+    let (addr, server_one) = serve_one!(first);
     let mut client = connect_client(addr, "client-a", db.path()).await;
     client.subscribe("orders", QUERY).await.expect("subscribe");
     pump_until(&mut client, |e| {
@@ -4398,14 +4206,7 @@ async fn a_restart_resyncs_a_client_it_cannot_prove_current() {
     // was current would already hold it and one that is not can only learn it
     // from a fresh snapshot.
     let second = status_manager(&fixture, "after", InMemoryOplog::default());
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve = second.clone();
-    let server_two = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        let _ = serve.serve(transport).await;
-    });
+    let (addr, server_two) = serve_one!(second);
     let mut client = connect_client(addr, "client-a", db.path()).await;
     client.subscribe("orders", QUERY).await.expect("subscribe");
     let seen = pump_for(&mut client, Duration::from_secs(2)).await;
@@ -4454,14 +4255,7 @@ async fn a_durable_log_lets_a_restart_resume_incrementally() {
     let db = tempfile::tempdir().expect("temp dir");
 
     let first = status_manager(&fixture, "before", oplog());
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve = first.clone();
-    let server_one = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        let _ = serve.serve(transport).await;
-    });
+    let (addr, server_one) = serve_one!(first);
     let mut client = connect_client(addr, "client-a", db.path()).await;
     client.subscribe("orders", QUERY).await.expect("subscribe");
     pump_until(&mut client, |e| {
@@ -4493,14 +4287,7 @@ async fn a_durable_log_lets_a_restart_resume_incrementally() {
     // snapshot value is the tell: a resync would deliver "after", a catchup
     // cannot, because the oplog holds changes and not the current truth.
     let second = status_manager(&fixture, "after", oplog());
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let serve = second.clone();
-    let server_two = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        let _ = serve.serve(transport).await;
-    });
+    let (addr, server_two) = serve_one!(second);
     drive_insert(
         &mut source,
         &second,
@@ -4573,13 +4360,7 @@ async fn a_restart_reads_the_last_synced_value_from_the_resting_table() {
     )
     .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(stream).await.expect("ws accept");
-        manager.serve(transport).await.expect("session ok");
-    });
+    let (addr, server) = serve_one!(manager);
 
     // A file replica, since surviving a restart against the same file is the
     // whole property.
