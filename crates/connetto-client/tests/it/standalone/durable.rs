@@ -269,6 +269,39 @@ async fn a_file_its_first_boot_left_empty_is_built_again() {
     assert_eq!(order_rows(again.conn()), owned(&SEEDED));
 }
 
+/// A schema whose `orders` table carries no policy, so no split table
+/// renames a seed before the merge reads it.
+fn unsplit() -> SyncSchema {
+    support::bundle(
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, owner_id TEXT NOT NULL, \
+         quantity BIGINT NOT NULL);",
+    )
+}
+
+#[tokio::test]
+async fn a_changed_seed_that_does_not_parse_changes_nothing() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut first = boot(unsplit(), &SEEDED, dir.path(), &keys)
+        .await
+        .expect("the unsplit replica boots");
+    insert_order(first.conn(), 3, ALICE).expect("alice adds an order");
+    drop(first);
+    let garbage = zstd::encode_all(&b"not a diffset"[..], 3).expect("compress the seed");
+    let refused = boot_from(unsplit(), garbage, dir.path(), keys.clone()).await;
+    assert!(
+        matches!(refused, Err(ClientError::Apply(_))),
+        "a seed that does not parse is refused"
+    );
+    let mut kept = boot(unsplit(), &SEEDED, dir.path(), &keys)
+        .await
+        .expect("the recorded seed boots");
+    assert_eq!(
+        order_rows(kept.conn()),
+        owned(&[SEEDED[0], SEEDED[1], (3, ALICE, 1)])
+    );
+}
+
 #[tokio::test]
 async fn a_seed_merges_from_and_to_no_row() {
     let dir = tempfile::tempdir().expect("a data directory");
