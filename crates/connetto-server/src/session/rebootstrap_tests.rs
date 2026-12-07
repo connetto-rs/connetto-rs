@@ -384,10 +384,11 @@ async fn a_reserved_row_resend_cannot_replace_a_new_subscription_using_the_label
     subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
     row_snapshot(&mut client).await;
     let row = &state.subs[LABEL];
-    let job = Outbound::ReservedResnapshot {
+    let job = Outbound::Resnapshot {
         sub_id: LABEL.to_owned(),
         owner: (row.reg.consumer_id, row.reg.sub_id),
-        permit: crate::reserve::ReaderPermit::none(),
+        reason: FullResyncReason::AuthorizationChange,
+        permit: Some(crate::reserve::ReaderPermit::none()),
     };
     unsubscribe(&manager, &mut server, &mut state).await;
     subscribe(
@@ -395,6 +396,34 @@ async fn a_reserved_row_resend_cannot_replace_a_new_subscription_using_the_label
         &mut server,
         &mut state,
         "SELECT * FROM notes WHERE id = 1",
+    )
+    .await;
+    row_snapshot(&mut client).await;
+    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+}
+
+/// A key change queues the resend of a row subscription reading the subject
+/// set, and that resend cannot replace a later subscription given its label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_row_resend_cannot_replace_a_new_subscription_using_the_label() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    row_snapshot(&mut client).await;
+    swap(&manager, &mut state, "key:b").await;
+    let job = tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())
+        .await
+        .expect("a queued resend")
+        .expect("the queue stays open");
+    assert!(matches!(job, Outbound::Resnapshot { .. }));
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT * FROM notes WHERE id = 3",
     )
     .await;
     row_snapshot(&mut client).await;
