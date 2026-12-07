@@ -14,7 +14,7 @@ use connetto_test_harness::{Fixture, pool_for, with_user};
 use tokio::sync::mpsc;
 
 use super::tests::SessionPolicy;
-use super::{HeldInput, Outbound, Resume, SessionState};
+use super::{HeldInput, Outbound, Resume, RowOwner, SessionState, holds_label};
 use crate::defaults::ConnettoDefaults;
 use crate::{
     AbuseConfig, LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector,
@@ -512,4 +512,77 @@ async fn an_initial_read_ending_under_changed_rules_is_replaced() {
     assert_eq!(notice.reason, FullResyncReason::AuthorizationChange);
     assert_ne!(state.subs[LABEL].reg.sub_id, retired);
     paged_row_snapshot(&manager, &mut server, &mut client, &mut state).await;
+}
+
+/// The registration currently holding [`LABEL`].
+fn label_owner(state: &State) -> RowOwner {
+    let row = &state.subs[LABEL];
+    (row.reg.consumer_id, row.reg.sub_id)
+}
+
+/// A refusal queued for an earlier subscription cannot end a later one given
+/// its label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_refusal_cannot_end_a_new_subscription_using_the_label() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    row_snapshot(&mut client).await;
+    let job = Outbound::Refuse {
+        sub_id: LABEL.to_owned(),
+        owner: label_owner(&state),
+        refusal: SUBSCRIPTION_REFUSED.into(),
+    };
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT * FROM notes WHERE id = 1",
+    )
+    .await;
+    row_snapshot(&mut client).await;
+    let current = label_owner(&state);
+    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+    assert!(holds_label(&state, LABEL, current));
+}
+
+/// The rules resend a read ending under changed rules queues cannot replace a
+/// later subscription given its label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_rules_resend_cannot_replace_a_new_subscription_using_the_label() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager_reading(&fixture, TierLimits::anonymous().with_page_bytes(1)).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    assert!(
+        !state.paging.is_empty(),
+        "the read is still arriving in pages"
+    );
+    let rules = Arc::new(
+        subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL)
+            .expect("rules catalog"),
+    );
+    manager.materializer.lock().await.follow_access_rules(rules);
+    paged_row_snapshot(&manager, &mut server, &mut client, &mut state).await;
+    let job = tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())
+        .await
+        .expect("a queued replacement")
+        .expect("the queue stays open");
+    assert!(matches!(job, Outbound::RulesSnapshot { .. }));
+    unsubscribe(&manager, &mut server, &mut state).await;
+    subscribe(
+        &manager,
+        &mut server,
+        &mut state,
+        "SELECT * FROM notes WHERE id = 1",
+    )
+    .await;
+    paged_row_snapshot(&manager, &mut server, &mut client, &mut state).await;
+    let current = label_owner(&state);
+    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
+    assert!(holds_label(&state, LABEL, current));
 }
