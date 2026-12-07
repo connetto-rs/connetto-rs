@@ -2,22 +2,42 @@
 //! situation.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use connetto_client::{
     ClientBuilder, ClientError, ClientEvent, ConnettoConnection, DataDir, MemoryRefreshStore,
-    Snapshot, StandaloneRefusal, SyncSchema, SyncStatus,
+    ReplicaKey, Snapshot, StandaloneRefusal, SyncSchema, SyncStatus,
 };
-use connetto_core::traits::ReplicaKeyStore as _;
+use connetto_core::custody::Custody;
+use connetto_core::traits::ReplicaKeyStore;
 use diesel::prelude::*;
+use sqlite_diff_rs::{ChangeSet, DiffOps, SimpleTable};
 
 use super::{
-    ALICE, DOCUMENT, SEEDED, Script, insert_order, logged, order_rows, orders, owned, schema, seed,
-    translated,
+    ALICE, DOCUMENT, SEEDED, Script, insert_order, logged, order_inserts, order_rows, orders,
+    owned, schema, seed, translated,
 };
 use crate::support::{self, NeverDial, SharedKeys};
 
 fn snapshot_of(schema: &SyncSchema, rows: &[(i64, &str, i64)]) -> Snapshot {
     Snapshot::new(ALICE, schema.version(), seed(rows)).expect("the identity serializes")
+}
+
+async fn boot_from<KS>(
+    schema: SyncSchema,
+    seed: Vec<u8>,
+    dir: &Path,
+    key_store: KS,
+) -> Result<ConnettoConnection<Script>, ClientError>
+where
+    KS: ReplicaKeyStore<Error = ClientError> + Send + 'static,
+{
+    let snapshot = Snapshot::new(ALICE, schema.version(), seed).expect("the identity serializes");
+    ClientBuilder::new(schema, NeverDial::<Script>::default())
+        .standalone(snapshot)
+        .durable(DataDir::new(dir), key_store)
+        .open_driven()
+        .await
 }
 
 async fn boot(
@@ -26,18 +46,53 @@ async fn boot(
     dir: &Path,
     keys: &SharedKeys,
 ) -> Result<ConnettoConnection<Script>, ClientError> {
-    let snapshot = snapshot_of(&schema, rows);
-    ClientBuilder::new(schema, NeverDial::<Script>::default())
-        .standalone(snapshot)
-        .durable(DataDir::new(dir), keys.clone())
-        .open_driven()
-        .await
+    boot_from(schema, seed(rows), dir, keys.clone()).await
 }
 
 async fn booted(dir: &Path, keys: &SharedKeys) -> ConnettoConnection<Script> {
     boot(schema(), &SEEDED, dir, keys)
         .await
         .expect("the durable standalone replica boots")
+}
+
+/// A key store whose platform lost every key, as Android does when the
+/// screen lock is removed. It says so once, then holds what the boot stores.
+struct LostKeys {
+    keys: SharedKeys,
+    lost: AtomicBool,
+}
+
+impl LostKeys {
+    fn over(keys: &SharedKeys) -> Self {
+        Self {
+            keys: keys.clone(),
+            lost: AtomicBool::new(true),
+        }
+    }
+}
+
+impl ReplicaKeyStore for LostKeys {
+    type Error = ClientError;
+
+    async fn load(&self, name: &str) -> Result<Option<ReplicaKey>, ClientError> {
+        if self.lost.swap(false, Ordering::Relaxed) {
+            self.keys.clear(name).await?;
+            return Err(ClientError::ReplicaKeyLost);
+        }
+        self.keys.load(name).await
+    }
+
+    async fn store(&self, name: &str, key: &ReplicaKey) -> Result<(), ClientError> {
+        self.keys.store(name, key).await
+    }
+
+    async fn clear(&self, name: &str) -> Result<(), ClientError> {
+        self.keys.clear(name).await
+    }
+
+    fn protection(&self) -> Custody {
+        self.keys.protection()
+    }
 }
 
 fn delete_order(connection: &mut SqliteConnection, id: i64) {
@@ -188,6 +243,107 @@ async fn a_replica_whose_key_is_gone_is_wiped() {
     let mut fresh = booted(dir.path(), &keys).await;
     assert_eq!(order_rows(fresh.conn()), owned(&SEEDED));
     assert_eq!(logged(fresh.conn()), Vec::<i64>::new());
+    insert_order(fresh.conn(), 3, ALICE).expect("alice adds an order");
+    drop(fresh);
+    let mut fresh = boot_from(schema(), seed(&SEEDED), dir.path(), LostKeys::over(&keys))
+        .await
+        .expect("a boot on a platform that lost the key starts again");
+    assert_eq!(order_rows(fresh.conn()), owned(&SEEDED));
+}
+
+#[tokio::test]
+async fn a_file_its_first_boot_left_empty_is_built_again() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    drop(booted(dir.path(), &keys).await);
+    let path = dir
+        .path()
+        .join(snapshot_of(&schema(), &SEEDED).replica_name());
+    std::fs::write(&path, b"").expect("the file is emptied");
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.clone().into_os_string();
+        sidecar.push(suffix);
+        let _absent = std::fs::remove_file(sidecar);
+    }
+    let mut again = booted(dir.path(), &keys).await;
+    assert_eq!(order_rows(again.conn()), owned(&SEEDED));
+}
+
+#[tokio::test]
+async fn a_seed_merges_from_and_to_no_row() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut empty = boot(schema(), &[], dir.path(), &keys)
+        .await
+        .expect("an empty seed boots");
+    insert_order(empty.conn(), 3, ALICE).expect("alice adds an order");
+    drop(empty);
+    let mut seeded = booted(dir.path(), &keys).await;
+    assert_eq!(
+        order_rows(seeded.conn()),
+        owned(&[SEEDED[0], SEEDED[1], (3, ALICE, 1)])
+    );
+    drop(seeded);
+    let mut emptied = boot(schema(), &[], dir.path(), &keys)
+        .await
+        .expect("the emptied seed boots");
+    assert_eq!(
+        order_rows(emptied.conn()),
+        owned(&[(3, ALICE, 1)]),
+        "every seeded row goes and the visitor's stays"
+    );
+}
+
+#[tokio::test]
+async fn a_changeset_seed_merges_as_a_patchset_does() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let changeset = order_inserts(&SEEDED).into_iter().fold(
+        ChangeSet::<SimpleTable, String, Vec<u8>>::new(),
+        DiffOps::insert,
+    );
+    let compressed = zstd::encode_all(changeset.build().as_slice(), 3).expect("compress the seed");
+    let mut first = boot_from(schema(), compressed, dir.path(), keys.clone())
+        .await
+        .expect("a changeset seed boots");
+    assert_eq!(order_rows(first.conn()), owned(&SEEDED));
+    drop(first);
+    let mut merged = boot(schema(), &[SEEDED[1]], dir.path(), &keys)
+        .await
+        .expect("the changed seed boots");
+    assert_eq!(order_rows(merged.conn()), owned(&[SEEDED[1]]));
+}
+
+#[tokio::test]
+async fn a_running_client_keeps_its_writes_across_a_reload() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let running = || {
+        ClientBuilder::new(schema(), NeverDial::<Script>::default())
+            .standalone(snapshot_of(&schema(), &SEEDED))
+            .durable(DataDir::new(dir.path()), keys.clone())
+            .open_with_pump()
+    };
+    let (client, pump) = running().await.expect("the durable client boots");
+    let pump = tokio::spawn(pump);
+    assert_eq!(client.custody(), keys.protection());
+    client
+        .client()
+        .write(|connection| insert_order(connection, 3, ALICE))
+        .await
+        .expect("alice writes");
+    pump.abort();
+    let _aborted = pump.await;
+    drop(client);
+    let (client, pump) = running().await.expect("the durable client boots again");
+    let pump = tokio::spawn(pump);
+    let rows = client
+        .client()
+        .with_conn(|connection| order_rows(connection.conn()))
+        .await
+        .expect("read the orders");
+    assert_eq!(rows, owned(&[SEEDED[0], SEEDED[1], (3, ALICE, 1)]));
+    pump.abort();
 }
 
 #[tokio::test]

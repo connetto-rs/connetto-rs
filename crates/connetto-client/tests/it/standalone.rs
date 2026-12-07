@@ -142,25 +142,33 @@ fn schema() -> SyncSchema {
     translated(DOCUMENT)
 }
 
-/// The seed a snapshot carries, one compressed patchset under the logical
-/// table name, as a server's `SnapshotPatch` carries it.
-fn seed(rows: &[(i64, &str, i64)]) -> Vec<u8> {
+/// The order rows a seed inserts.
+fn order_inserts(rows: &[(i64, &str, i64)]) -> Vec<Insert<SimpleTable, String, Vec<u8>>> {
     let table = SimpleTable::new(
         "orders",
         &[("id", ""), ("owner_id", ""), ("quantity", "")],
         &[0],
     );
-    let mut patchset = PatchSet::<SimpleTable, String, Vec<u8>>::new();
-    for &(id, owner, quantity) in rows {
-        let insert = Insert::<_, String, Vec<u8>>::from(table.clone())
-            .set(0, Value::Integer(id))
-            .expect("set id")
-            .set(1, Value::Text(owner.to_owned()))
-            .expect("set owner_id")
-            .set(2, Value::Integer(quantity))
-            .expect("set quantity");
-        patchset = patchset.insert(insert);
-    }
+    rows.iter()
+        .map(|&(id, owner, quantity)| {
+            Insert::from(table.clone())
+                .set(0, Value::Integer(id))
+                .expect("set id")
+                .set(1, Value::Text(owner.to_owned()))
+                .expect("set owner_id")
+                .set(2, Value::Integer(quantity))
+                .expect("set quantity")
+        })
+        .collect()
+}
+
+/// The seed a snapshot carries, one compressed patchset under the logical
+/// table name, as a server's `SnapshotPatch` carries it.
+fn seed(rows: &[(i64, &str, i64)]) -> Vec<u8> {
+    let patchset = order_inserts(rows).into_iter().fold(
+        PatchSet::<SimpleTable, String, Vec<u8>>::new(),
+        DiffOps::insert,
+    );
     zstd::encode_all(patchset.build().as_slice(), 3).expect("compress the seed")
 }
 
