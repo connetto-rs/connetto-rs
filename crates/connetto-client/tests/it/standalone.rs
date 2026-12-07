@@ -17,6 +17,9 @@ use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 
 use super::support::{self, NeverDial, Script};
 
+#[cfg(feature = "native-transport")]
+mod durable;
+
 const DOCUMENT: &str = "-- connetto:major 1
 CREATE TABLE orders (
     id BIGINT PRIMARY KEY,
@@ -121,11 +124,11 @@ diesel::table! {
     }
 }
 
-fn schema() -> SyncSchema {
+fn translated(document: &str) -> SyncSchema {
     SyncSchema::new(
         connetto_translate::translate::<String, connetto_core::bots::TextIds>(
             connetto_translate::Documents::new(
-                DOCUMENT,
+                document,
                 "",
                 connetto_test_harness::FIXTURE_ROLES,
                 connetto_test_harness::FIXTURE_READER,
@@ -133,6 +136,10 @@ fn schema() -> SyncSchema {
         )
         .expect("translate the sources"),
     )
+}
+
+fn schema() -> SyncSchema {
+    translated(DOCUMENT)
 }
 
 /// The seed a snapshot carries, one compressed patchset under the logical

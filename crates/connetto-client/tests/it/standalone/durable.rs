@@ -1,0 +1,210 @@
+//! R121 slice 5: a durable standalone replica over a file, one test per boot
+//! situation.
+
+use std::path::Path;
+
+use connetto_client::{
+    ClientBuilder, ClientError, ClientEvent, ConnettoConnection, DataDir, MemoryRefreshStore,
+    Snapshot, StandaloneRefusal, SyncSchema, SyncStatus,
+};
+use connetto_core::traits::ReplicaKeyStore as _;
+use diesel::prelude::*;
+
+use super::{
+    ALICE, DOCUMENT, SEEDED, Script, insert_order, logged, order_rows, orders, owned, schema, seed,
+    translated,
+};
+use crate::support::{self, NeverDial, SharedKeys};
+
+fn snapshot_of(schema: &SyncSchema, rows: &[(i64, &str, i64)]) -> Snapshot {
+    Snapshot::new(ALICE, schema.version(), seed(rows)).expect("the identity serializes")
+}
+
+async fn boot(
+    schema: SyncSchema,
+    rows: &[(i64, &str, i64)],
+    dir: &Path,
+    keys: &SharedKeys,
+) -> Result<ConnettoConnection<Script>, ClientError> {
+    let snapshot = snapshot_of(&schema, rows);
+    ClientBuilder::new(schema, NeverDial::<Script>::default())
+        .standalone(snapshot)
+        .durable(DataDir::new(dir), keys.clone())
+        .open_driven()
+        .await
+}
+
+async fn booted(dir: &Path, keys: &SharedKeys) -> ConnettoConnection<Script> {
+    boot(schema(), &SEEDED, dir, keys)
+        .await
+        .expect("the durable standalone replica boots")
+}
+
+fn delete_order(connection: &mut SqliteConnection, id: i64) {
+    diesel::delete(orders::table.find(id))
+        .execute(connection)
+        .expect("alice deletes her own order");
+}
+
+#[tokio::test]
+async fn with_no_replica_the_seed_lands_in_a_fresh_file() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut connection = booted(dir.path(), &keys).await;
+    assert_eq!(
+        connection.pump_one().await.expect("the opening state"),
+        ClientEvent::SyncStatus(SyncStatus::Standalone)
+    );
+    assert_eq!(order_rows(connection.conn()), owned(&SEEDED));
+    assert_eq!(logged(connection.conn()), Vec::<i64>::new());
+    let name = snapshot_of(&schema(), &SEEDED).replica_name().to_owned();
+    assert!(dir.path().join(&name).exists(), "the replica is a file");
+    assert!(
+        keys.load(&name).await.expect("the store answers").is_some(),
+        "the boot minted the replica key"
+    );
+}
+
+#[tokio::test]
+async fn a_replica_seeded_from_this_snapshot_opens_as_it_is() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut first = booted(dir.path(), &keys).await;
+    delete_order(first.conn(), 1);
+    insert_order(first.conn(), 3, ALICE).expect("alice adds an order");
+    drop(first);
+    let mut again = booted(dir.path(), &keys).await;
+    assert_eq!(
+        order_rows(again.conn()),
+        owned(&[SEEDED[1], (3, ALICE, 1)]),
+        "the visitor's writes stay and the seed is not landed again"
+    );
+    assert_eq!(logged(again.conn()), vec![3]);
+}
+
+#[tokio::test]
+async fn another_seed_of_this_bundle_lands_as_a_delivery() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut first = booted(dir.path(), &keys).await;
+    insert_order(first.conn(), 3, ALICE).expect("alice adds an order");
+    drop(first);
+    let changed = [(2, "bob", 9), (4, ALICE, 4)];
+    let mut merged = boot(schema(), &changed, dir.path(), &keys)
+        .await
+        .expect("the changed seed boots");
+    assert_eq!(
+        order_rows(merged.conn()),
+        owned(&[(2, "bob", 9), (3, ALICE, 1), (4, ALICE, 4)]),
+        "the dropped row goes, the changed one follows the seed, the visitor's stays"
+    );
+    assert_eq!(
+        logged(merged.conn()),
+        vec![3],
+        "a merged seed row fires no trigger"
+    );
+    delete_order(merged.conn(), 4);
+    drop(merged);
+    let mut recorded = boot(schema(), &changed, dir.path(), &keys)
+        .await
+        .expect("the recorded seed boots");
+    assert_eq!(
+        order_rows(recorded.conn()),
+        owned(&[(2, "bob", 9), (3, ALICE, 1)]),
+        "the merged seed was recorded, so it is not landed again"
+    );
+}
+
+#[tokio::test]
+async fn a_replica_of_another_bundle_or_major_is_wiped() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut first = booted(dir.path(), &keys).await;
+    insert_order(first.conn(), 3, ALICE).expect("alice adds an order");
+    drop(first);
+    let widened = translated(&format!(
+        "{DOCUMENT}\nCREATE TABLE notes (id BIGINT PRIMARY KEY);"
+    ));
+    let mut rebuilt = boot(widened, &[(5, ALICE, 2)], dir.path(), &keys)
+        .await
+        .expect("a snapshot of another bundle boots");
+    assert_eq!(order_rows(rebuilt.conn()), owned(&[(5, ALICE, 2)]));
+    insert_order(rebuilt.conn(), 6, ALICE).expect("alice adds an order");
+    drop(rebuilt);
+    let next_major = translated(&DOCUMENT.replacen("major 1", "major 2", 1));
+    let mut rebuilt = boot(next_major, &SEEDED, dir.path(), &keys)
+        .await
+        .expect("a snapshot of the next major boots");
+    assert_eq!(order_rows(rebuilt.conn()), owned(&SEEDED));
+    assert_eq!(logged(rebuilt.conn()), Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn a_replica_with_a_server_is_refused_and_kept() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let signed_in = || {
+        ClientBuilder::new(schema(), NeverDial::<Script>::default())
+            .signed_in(support::held(ALICE))
+            .durable(
+                DataDir::new(dir.path()),
+                keys.clone(),
+                MemoryRefreshStore::default(),
+            )
+            .open_driven()
+    };
+    let mut replica = signed_in().await.expect("the signed-in replica opens");
+    insert_order(replica.conn(), 3, ALICE).expect("alice writes offline");
+    drop(replica);
+    let Err(refused) = boot(schema(), &SEEDED, dir.path(), &keys).await else {
+        panic!("a standalone boot over a replica with a server must be refused");
+    };
+    assert!(
+        matches!(
+            refused,
+            ClientError::Standalone(StandaloneRefusal::NotStandalone)
+        ),
+        "expected the refusal, got {refused}"
+    );
+    let mut replica = signed_in()
+        .await
+        .expect("the signed-in replica opens again");
+    assert_eq!(
+        order_rows(replica.conn()),
+        owned(&[(3, ALICE, 1)]),
+        "the offline write survived the refused boot"
+    );
+}
+
+#[tokio::test]
+async fn a_replica_whose_key_is_gone_is_wiped() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut first = booted(dir.path(), &keys).await;
+    insert_order(first.conn(), 3, ALICE).expect("alice adds an order");
+    drop(first);
+    let name = snapshot_of(&schema(), &SEEDED).replica_name().to_owned();
+    keys.clear(&name).await.expect("the key goes");
+    let mut fresh = booted(dir.path(), &keys).await;
+    assert_eq!(order_rows(fresh.conn()), owned(&SEEDED));
+    assert_eq!(logged(fresh.conn()), Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn a_boot_that_stopped_before_its_seed_landed_boots_again() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let broken = Snapshot::new(ALICE, schema().version(), b"not zstd".to_vec())
+        .expect("the identity serializes");
+    let refused = ClientBuilder::new(schema(), NeverDial::<Script>::default())
+        .standalone(broken)
+        .durable(DataDir::new(dir.path()), keys.clone())
+        .open_driven()
+        .await;
+    assert!(
+        matches!(refused, Err(ClientError::Compression(_))),
+        "the seed fails once the replica file exists"
+    );
+    let mut connection = booted(dir.path(), &keys).await;
+    assert_eq!(order_rows(connection.conn()), owned(&SEEDED));
+}
