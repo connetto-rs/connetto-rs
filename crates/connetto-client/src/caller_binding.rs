@@ -1,0 +1,67 @@
+//! Binding the policy functions to another identity for one guarded scope.
+
+use diesel::SqliteConnection;
+
+use crate::ClientError;
+
+/// The values the policy functions answer with before the bind, restored on
+/// the guard's drop.
+struct RestoreValues {
+    caller: Option<(String, String)>,
+    subjects: Option<(String, Option<String>)>,
+}
+
+/// Binds the policy functions to one author for the life of the guard and
+/// restores the receiver's own values on drop (R77 decision 4), the
+/// `adopt_relay_identity` mechanism with an RAII restore. The author's
+/// `NULL` subjects make every share-key arm deny, and the receiver's
+/// restored bot list the wildcard the open registered.
+pub(crate) struct AuthorBinding<'s> {
+    pub(crate) db: &'s mut SqliteConnection,
+    restore: RestoreValues,
+}
+
+impl<'s> AuthorBinding<'s> {
+    /// Bind the caller and bot-list functions to the author's `account` and
+    /// `bot_list` and the subjects function to `NULL`, the receiver's own
+    /// `caller` and `subjects` values restored when the guard drops.
+    pub(crate) fn new(
+        db: &'s mut SqliteConnection,
+        account: &str,
+        bot_list: Option<&str>,
+        caller: Option<&(String, String)>,
+        subjects: Option<&(String, Option<String>)>,
+    ) -> Result<Self, ClientError> {
+        let restore = RestoreValues {
+            caller: caller.cloned(),
+            subjects: subjects.cloned(),
+        };
+        if let Some((function, _)) = caller {
+            crate::register_caller(db, function, account.to_owned())?;
+        }
+        if let Some((function, _)) = subjects {
+            crate::register_subjects(db, function, None)?;
+        }
+        crate::register_bot_list(db, bot_list.map(str::to_owned))?;
+        Ok(Self { db, restore })
+    }
+}
+
+impl Drop for AuthorBinding<'_> {
+    fn drop(&mut self) {
+        let RestoreValues { caller, subjects } = &self.restore;
+        let restored: Result<(), ClientError> = (|| {
+            if let Some((function, identity)) = caller {
+                crate::register_caller(self.db, function, identity.clone())?;
+            }
+            if let Some((function, rendered)) = subjects {
+                crate::register_subjects(self.db, function, rendered.clone())?;
+            }
+            crate::register_bot_list(self.db, Some(connetto_core::BOT_LIST_WILDCARD.to_owned()))?;
+            Ok(())
+        })();
+        if let Err(err) = restored {
+            tracing::warn!(%err, "restoring the receiver's policy functions");
+        }
+    }
+}

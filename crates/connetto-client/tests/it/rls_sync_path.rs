@@ -203,9 +203,9 @@ fn options() -> Pg2SqliteOptions {
             connetto_core::CALLER_FUNCTION,
         ))
         .with_rls_audit_table_name("rls_audit".to_string())
-        // connetto holds this function true while it applies server-authoritative data.
+        // connetto holds these functions true while it applies server-authoritative data.
         .with_rls_exemption_function(connetto_core::WRITE_EXEMPTION_FUNCTION)
-        .with_delivery_function(connetto_core::WRITE_EXEMPTION_FUNCTION)
+        .with_delivery_function(connetto_core::DELIVERY_FUNCTION)
 }
 
 /// Emits the SQLite DDL, policy table pairs and policy views for `pg_ddl`.

@@ -700,6 +700,35 @@ where
             snapshot,
         }
     }
+
+    /// Build the snapshot a standalone replica of this build boots from,
+    /// acting as `user_id`, seeded with the rows `seed` writes (R121).
+    ///
+    /// `seed` runs on a standalone replica of this build opened in memory with
+    /// no row and writes through
+    /// [`ConnettoConnection::write_as`], as many colleagues as the seed
+    /// names, so the schema's triggers stamp and derive the rows as the
+    /// server would. Every row it leaves in a synced table becomes the
+    /// snapshot's seed under its logical table name.
+    ///
+    /// # Errors
+    ///
+    /// What `seed` answers, [`ClientError::Session`] when `user_id` cannot be
+    /// serialized, and [`ClientError`] on a database failure or when the rows
+    /// cannot be captured.
+    pub fn build_snapshot<Id, F>(self, user_id: &Id, seed: F) -> Result<Snapshot, ClientError>
+    where
+        Id: serde::Serialize + Display + ?Sized,
+        F: FnOnce(&mut ConnettoConnection<T>) -> Result<(), ClientError>,
+    {
+        let bundle = self.base.schema.version();
+        let empty = zstd::encode_all(&[][..], crate::ZSTD_LEVEL)?;
+        let mut connection = self
+            .standalone(Snapshot::new(user_id, bundle.clone(), empty)?)
+            .open_driven()?;
+        let rows = connection.capture_seed(seed)?;
+        Snapshot::new(user_id, bundle, rows)
+    }
 }
 
 /// The signed-in stage of a platform-neutral build, with a credential named
