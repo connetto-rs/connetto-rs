@@ -171,6 +171,8 @@ mod sql_functions;
 
 mod standalone;
 
+mod standalone_relay;
+
 mod sunset;
 
 mod storage_relay;

@@ -203,30 +203,6 @@ pub(super) async fn start_boot_services<Id>(
     content_root_key: Option<[u8; 32]>,
     key_store: &std::rc::Rc<crate::auth::IdbKeyStore>,
 ) -> Result<(RelayHub, Option<bool>), BootError> {
-    let ws_url = config.ws_url;
-    let connect_gate = match config.connect_gate {
-        Some(name) => Some(install_connect_gate(name)?),
-        None => None,
-    };
-    let reconnect = HubReconnect {
-        factory: move || {
-            let connect_gate = connect_gate.clone();
-            async move {
-                if connect_gate.as_ref().is_some_and(|gate| !gate.open.get()) {
-                    return Err("connect gate closed".to_owned());
-                }
-                BrowserSocket::connect(ws_url)
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        },
-        sleeper: super::super::intake::sleep,
-        policy: config.policy.clone(),
-        upstream: config
-            .upstream_subscriptions()
-            .map(|(sub_id, query)| (sub_id.to_owned(), SubscriptionSpec::new(query)))
-            .collect(),
-    };
     let (content, content_persistent, content_wipe_namespace) = setup_content_store(
         config,
         spec.identified,
@@ -235,8 +211,37 @@ pub(super) async fn start_boot_services<Id>(
     )
     .await?;
     let hub_meta = crate::storage::hub_meta_db_name(&spec.replica_db_name);
-    let (hub, notices) =
-        start_relay_hub(worker, &hub_meta, reconnect, content, config.content_http)?;
+    let (hub, notices) = if worker.is_standalone() {
+        let (hub, pump, notices) = RelayHub::new(worker, &hub_meta)?;
+        spawn_hub_pump(pump);
+        (hub, notices)
+    } else {
+        let ws_url = config.ws_url;
+        let connect_gate = match config.connect_gate {
+            Some(name) => Some(install_connect_gate(name)?),
+            None => None,
+        };
+        let reconnect = HubReconnect {
+            factory: move || {
+                let connect_gate = connect_gate.clone();
+                async move {
+                    if connect_gate.as_ref().is_some_and(|gate| !gate.open.get()) {
+                        return Err("connect gate closed".to_owned());
+                    }
+                    BrowserSocket::connect(ws_url)
+                        .await
+                        .map_err(|err| err.to_string())
+                }
+            },
+            sleeper: super::super::intake::sleep,
+            policy: config.policy.clone(),
+            upstream: config
+                .upstream_subscriptions()
+                .map(|(sub_id, query)| (sub_id.to_owned(), SubscriptionSpec::new(query)))
+                .collect(),
+        };
+        start_relay_hub(worker, &hub_meta, reconnect, content, config.content_http)?
+    };
     install_dead_tab_reaper(hub.clone(), notices);
     install_tab_services(
         config,
@@ -299,12 +304,16 @@ where
 {
     let (hub, pump, notices) =
         RelayHub::with_reconnect_archive(worker, hub_meta, reconnect, content, content_http)?;
+    spawn_hub_pump(pump);
+    Ok((hub, notices))
+}
+
+fn spawn_hub_pump(pump: impl Future<Output = Result<(), crate::relay::RelayError>> + 'static) {
     spawn_local(async move {
         if let Err(err) = pump.await {
             tracing::error!(error = %err, "relay hub ended");
         }
     });
-    Ok((hub, notices))
 }
 
 fn install_dead_tab_reaper(hub: RelayHub, mut notices: UnboundedReceiver<HubNotice>) {

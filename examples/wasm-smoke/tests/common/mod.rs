@@ -29,6 +29,21 @@ pub async fn clear_the_pool() {
     storage.release().expect("leave the pool to the worker");
 }
 
+/// Make this worker's `navigator.storage.getDirectory` reject as a Firefox
+/// private window does.
+pub fn refuse_opfs() {
+    use wasm_bindgen::JsValue;
+    let navigator = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator"))
+        .expect("the worker has a navigator");
+    let storage = js_sys::Reflect::get(&navigator, &JsValue::from_str("storage"))
+        .expect("the navigator has a storage manager");
+    let refuse = js_sys::Function::new_no_args(
+        "return Promise.reject(new DOMException('The operation is insecure.', 'SecurityError'))",
+    );
+    js_sys::Reflect::set(&storage, &JsValue::from_str("getDirectory"), &refuse)
+        .expect("shadow getDirectory on the storage manager");
+}
+
 /// The provider the login server registers.
 pub const PROVIDER: &str = "dev-idp";
 /// These suites' account index, kept apart from every other suite's.

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
 use connetto_client::{
-    ClientError, ClientEvent, ConnettoConnection, ContentPlace, Located, ReplicaPlace,
+    ClientError, ClientEvent, ConnettoConnection, ContentPlace, Located, ReplicaPlace, Snapshot,
 };
 use connetto_core::custody::{Custody, NoGate};
 use connetto_core::traits::ReplicaKeyStore as _;
@@ -47,6 +47,20 @@ impl ReplicaPlace for OpfsPlace<'_> {
         let url = self.storage.db_url(&db);
         let exists = self.storage.exists(&db);
         Ok(Located::new(db, url, exists, ContentPlace::InMemory))
+    }
+
+    fn remove(&self, located: &Located) -> Result<(), ClientError> {
+        let record = located.record();
+        for name in [
+            crate::storage::tier_db_name(record),
+            crate::storage::hub_meta_db_name(record),
+            record.to_owned(),
+        ] {
+            self.storage
+                .delete_db(&name)
+                .map_err(|err| ClientError::Session(format!("deleting {name}: {err}")))?;
+        }
+        Ok(())
     }
 }
 
@@ -278,6 +292,59 @@ pub(super) async fn open_worker<Id>(
         "db worker: replica open"
     );
     Ok((spec, worker, content_root_key))
+}
+
+/// Open a standalone worker's replica from `snapshot` in the pool under
+/// `prefix`, minting its key first where none is stored, since only the
+/// browser mints keys here.
+pub(super) async fn open_standalone<Id>(
+    core: CoreBuild,
+    snapshot: Snapshot,
+    prefix: &'static str,
+    storage: &crate::storage::ReplicaStorage,
+    key_store: &Rc<crate::auth::IdbKeyStore>,
+) -> Result<
+    (
+        BootReplicaSpec<Id>,
+        ConnettoConnection<BrowserSocket>,
+        Option<[u8; 32]>,
+    ),
+    BootError,
+> {
+    let place = OpfsPlace { storage, prefix };
+    let located = place
+        .locate(snapshot.replica_name())
+        .map_err(BootError::ReplicaOpen)?;
+    let stored = key_store
+        .load(located.record())
+        .await
+        .map_err(BootError::KeyStore)?;
+    if stored.is_none() {
+        // A replica left without its key opens under nothing, and holds no unsynced write.
+        place.remove(&located).map_err(BootError::ReplicaOpen)?;
+        crate::auth::provision_replica_key(key_store.as_ref(), located.record())
+            .await
+            .map_err(BootError::KeyStore)?;
+    }
+    let worker = core
+        .standalone(snapshot)
+        .durable(
+            place,
+            crate::auth::BuilderKeyStore::new(Rc::clone(key_store)),
+        )
+        .open_driven()
+        .await
+        .map_err(BootError::ReplicaOpen)?;
+    let spec = BootReplicaSpec {
+        replica_db_name: located.record().to_owned(),
+        active_account: None,
+        identified: true,
+        existing: located.exists(),
+        identity: None,
+        session_expires_at: None,
+    };
+    tracing::info!(replica = %spec.replica_db_name, resumed = spec.existing, "db worker: standalone replica open");
+    Ok((spec, worker, None))
 }
 
 /// Attach the worker to the server at boot, or leave it offline for the

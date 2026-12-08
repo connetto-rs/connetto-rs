@@ -491,33 +491,40 @@ async fn boot_session<Id>(build: crate::builder::WebBuild) -> Result<BootedSessi
 where
     Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
 {
-    let crate::builder::WebBuild { core, web: config } = build;
+    let crate::builder::WebBuild {
+        core,
+        web: mut config,
+    } = build;
+    let snapshot = config.standalone.take();
     let (storage, key_store, was_enrolled) = services::prepare_boot_storage(&config).await?;
     report_boot_progress("storage-prepared");
-    let resolved =
-        replica::resolve_boot_sign_in::<Id>(&config, &storage, &key_store, was_enrolled).await?;
-    report_boot_progress("signed-in");
     let (spec, mut worker, content_root_key) =
-        replica::open_worker(core, &config, resolved, &storage, &key_store).await?;
-    // Before the first connect, since the server sends the account's courier
-    // notices right after the handshake and the boot's own pump discards the
-    // events they raise, so the worker holds them for the tabs (R78 decision
-    // 41 as amended).
+        if let (Some(snapshot), Some(prefix)) = (snapshot, config.replica_db_prefix) {
+            replica::open_standalone(core, snapshot, prefix, &storage, &key_store).await?
+        } else {
+            let resolved =
+                replica::resolve_boot_sign_in::<Id>(&config, &storage, &key_store, was_enrolled)
+                    .await?;
+            report_boot_progress("signed-in");
+            replica::open_worker(core, &config, resolved, &storage, &key_store).await?
+        };
+    let standalone = worker.is_standalone();
+    // The boot's own pump discards courier notices, so the worker holds them for the tabs.
     worker.relay_courier_notices();
-    // An anonymous boot never opens through the pool, so only a signed-in one
-    // can be persistent, and only where the pool is OPFS.
     let replica_persistent = spec.identified && storage.is_persistent();
     report_boot_progress("replica-opened");
-    services::retry_shared_departures(&mut worker).await;
-    report_boot_progress("departures-retried");
-    if config.connect_gate.is_none() {
-        replica::try_connect_upstream(&mut worker, config.ws_url).await?;
-        report_boot_progress("upstream-dialed");
-    } else {
-        report_boot_progress("upstream-deferred");
+    if !standalone {
+        services::retry_shared_departures(&mut worker).await;
+        report_boot_progress("departures-retried");
+        if config.connect_gate.is_none() {
+            replica::try_connect_upstream(&mut worker, config.ws_url).await?;
+            report_boot_progress("upstream-dialed");
+        } else {
+            report_boot_progress("upstream-deferred");
+        }
+        replica::subscribe_and_boot(&mut worker, &config).await?;
+        report_boot_progress("subscribed");
     }
-    replica::subscribe_and_boot(&mut worker, &config).await?;
-    report_boot_progress("subscribed");
     services::hold_alive_lock().await;
     report_boot_progress("alive-lock-held");
     let (hub, content_persistent) =

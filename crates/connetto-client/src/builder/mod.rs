@@ -21,12 +21,10 @@ pub mod tuning;
 #[cfg(feature = "native-transport")]
 pub use background::BackgroundOutcome;
 pub use content::{AttachContent, ContentPlace};
-#[cfg(feature = "native-transport")]
-pub use core::CoreStandaloneDurable;
 pub use core::REPLICA_PREFIX;
 pub use core::{
-    ClientBuilder, CoreClient, CoreDurable, CorePump, CoreSignedIn, CoreStandalone, Located,
-    ReplicaPlace,
+    ClientBuilder, CoreClient, CoreDurable, CorePump, CoreSignedIn, CoreStandalone,
+    CoreStandaloneDurable, Located, ReplicaPlace,
 };
 pub use gate::Gate;
 pub use schema::{SyncSchema, TierStepRefused};

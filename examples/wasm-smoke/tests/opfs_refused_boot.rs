@@ -12,25 +12,10 @@
 
 mod common;
 
-use common::{play_the_tab, worker_builder};
-use wasm_bindgen::JsValue;
+use common::{play_the_tab, refuse_opfs, worker_builder};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
-
-/// Make this worker's `navigator.storage.getDirectory` reject as a Firefox
-/// private window does.
-fn refuse_opfs() {
-    let navigator = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator"))
-        .expect("the worker has a navigator");
-    let storage = js_sys::Reflect::get(&navigator, &JsValue::from_str("storage"))
-        .expect("the navigator has a storage manager");
-    let refuse = js_sys::Function::new_no_args(
-        "return Promise.reject(new DOMException('The operation is insecure.', 'SecurityError'))",
-    );
-    js_sys::Reflect::set(&storage, &JsValue::from_str("getDirectory"), &refuse)
-        .expect("shadow getDirectory on the storage manager");
-}
 
 #[wasm_bindgen_test]
 async fn a_signed_in_boot_without_opfs_reports_a_replica_in_memory() {

@@ -297,6 +297,10 @@ pub mod workers {
     /// OPFS file for the gate-protocol tests, separate from the other
     /// suites' replicas for the same reason.
     pub const GATE_DB_NAME: &str = "connetto-gate-relay.sqlite";
+    /// OPFS file for the standalone suite, a replica no server ever sees.
+    pub const STANDALONE_DB_NAME: &str = "connetto-standalone-relay.sqlite";
+    /// The identity the standalone suite's snapshot acts as.
+    pub const STANDALONE_USER: &str = "standalone-user";
 
     /// The demo schema this build was compiled against.
     #[must_use]
@@ -403,6 +407,26 @@ pub mod workers {
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
             .with_gate(connetto_client::Gate::off())
+            .boot::<String>()
+            .await
+            .map(drop)
+            .map_err(JsValue::from)
+    }
+
+    /// DB worker entry point for the standalone suite, booting a replica
+    /// from a snapshot acting as [`STANDALONE_USER`] seeded with `seed`.
+    ///
+    /// # Errors
+    ///
+    /// A string describing the snapshot, VFS, or replica failure.
+    #[wasm_bindgen]
+    pub async fn db_worker_standalone_boot(seed: Vec<u8>) -> Result<(), JsValue> {
+        connetto_web::logging::init_console();
+        let schema = demo_schema();
+        let snapshot = connetto_client::Snapshot::new(STANDALONE_USER, schema.version(), seed)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, schema)
+            .standalone(snapshot, STANDALONE_DB_NAME)
             .boot::<String>()
             .await
             .map(drop)

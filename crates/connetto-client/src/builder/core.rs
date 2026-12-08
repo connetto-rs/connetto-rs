@@ -41,7 +41,6 @@ use crate::replica::provision_replica_key;
 use crate::share_keys::{
     ErasedShareKeyStore, ShareKeyPersistence, ShareKeySet, ShareKeyStore, share_key_record,
 };
-#[cfg(feature = "native-transport")]
 use crate::standalone::Found;
 use crate::standalone::{Snapshot, StandaloneRefusal};
 use crate::{AccessTokenSource, ClientConfig, ClientError, ConnettoConnection, ContentHooks};
@@ -935,10 +934,8 @@ where
         Ok(connection)
     }
 
-    /// Move to the durable stage, a replica file located by `place` from
-    /// the snapshot's replica name, under a key `key_store` holds or the
-    /// first boot mints.
-    #[cfg(feature = "native-transport")]
+    /// Move to the durable stage, a replica file located by `place` under a
+    /// key `key_store` holds or the first boot mints where the platform can.
     #[must_use]
     pub fn durable<P, KS>(self, place: P, key_store: KS) -> CoreStandaloneDurable<T, KS, P>
     where
@@ -993,20 +990,18 @@ where
 /// one whose key is gone before landing the seed afresh, since a standalone
 /// replica holds no unsynced write. A replica with a server at the same
 /// place is refused, since its unsynced writes would be lost.
-#[cfg(feature = "native-transport")]
 pub struct CoreStandaloneDurable<T: Transport, KS, P> {
     standalone: CoreStandalone<T>,
     place: P,
     key_store: KS,
 }
 
-#[cfg(feature = "native-transport")]
 impl<T, KS, P> CoreStandaloneDurable<T, KS, P>
 where
     T: Transport + MaybeSend + 'static,
     T::Error: Display,
     KS: ReplicaKeyStore<Error = ClientError> + MaybeSend + 'static,
-    P: ReplicaPlace + MaybeSend + 'static,
+    P: ReplicaPlace,
 {
     /// Boot the replica file, returning the running client beside the pump
     /// future that keeps it running. The pump dials nothing.
@@ -1015,27 +1010,31 @@ where
     ///
     /// As [`open_driven`](Self::open_driven).
     pub async fn open_with_pump(self) -> Result<(CoreClient<T>, CorePump), ClientError> {
-        let path = self
-            .place
-            .locate(self.standalone.snapshot.replica_name())?
-            .url;
-        registered(
-            Some(path),
-            Box::pin(async move {
-                let custody = custody_of(&[self.key_store.protection()]);
-                let (client, pump) = ConnettoClient::with_pump(self.open_driven().await?);
-                let pump: CorePump = Box::pin(pump);
-                Ok((
-                    CoreClient {
-                        client,
-                        content: None,
-                        custody,
-                    },
-                    pump,
-                ))
-            }),
-        )
-        .await
+        #[cfg(feature = "native-transport")]
+        {
+            let path = self
+                .place
+                .locate(self.standalone.snapshot.replica_name())?
+                .url;
+            registered(Some(path), Box::pin(self.open_unregistered())).await
+        }
+        #[cfg(not(feature = "native-transport"))]
+        self.open_unregistered().await
+    }
+
+    /// [`open_with_pump`](Self::open_with_pump) for a caller that holds the
+    /// process registry entry itself.
+    async fn open_unregistered(self) -> Result<(CoreClient<T>, CorePump), ClientError> {
+        let custody = custody_of(&[self.key_store.protection()]);
+        let (client, pump) = ConnettoClient::with_pump(self.open_driven().await?);
+        Ok((
+            CoreClient {
+                client,
+                content: None,
+                custody,
+            },
+            Box::pin(pump),
+        ))
     }
 
     /// Boot the replica file, returning the unstarted connection for a
@@ -1066,7 +1065,7 @@ where
             key
         } else {
             if located.exists {
-                wipe_standalone(&located, "its key is gone")?;
+                wipe_standalone(&place, &located, "its key is gone")?;
                 located = place.locate(replica_name)?;
             }
             mint_key(&key_store, &located.record).await?
@@ -1087,7 +1086,11 @@ where
                 return Err(ClientError::Standalone(StandaloneRefusal::NotStandalone));
             }
             Some(Found::Rebuild) => {
-                wipe_standalone(&located, "it holds no standalone replica of this bundle")?;
+                wipe_standalone(
+                    &place,
+                    &located,
+                    "it holds no standalone replica of this bundle",
+                )?;
                 None
             }
             Some(Found::Unseeded) => Some(None),
@@ -1108,15 +1111,17 @@ where
 
 /// Delete a standalone replica its boot cannot open as it is, which loses
 /// nothing, since a standalone replica holds no unsynced write.
-#[cfg(feature = "native-transport")]
-fn wipe_standalone(located: &Located, reason: &str) -> Result<(), ClientError> {
+fn wipe_standalone<P: ReplicaPlace>(
+    place: &P,
+    located: &Located,
+    reason: &str,
+) -> Result<(), ClientError> {
     tracing::info!(
         replica = %located.url,
         reason,
         "starting the standalone replica again from its snapshot"
     );
-    crate::teardown::purge_replica(std::path::Path::new(&located.url), &[], true)
-        .map_err(|err| ClientError::Session(format!("wiping a standalone replica: {err}")))
+    place.remove(located)
 }
 
 /// Where a durable replica lives on one platform.
@@ -1133,6 +1138,24 @@ pub trait ReplicaPlace {
     ///
     /// [`ClientError`] when the platform cannot name a location for it.
     fn locate(&self, name: &str) -> Result<Located, ClientError>;
+
+    /// Delete the replica at `located` with its tier and every file under its
+    /// key, keeping its key record.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Session`] when a delete fails or the platform cannot
+    /// delete here.
+    fn remove(&self, located: &Located) -> Result<(), ClientError> {
+        #[cfg(feature = "native-transport")]
+        return crate::teardown::purge_replica(std::path::Path::new(&located.url), &[], true)
+            .map_err(|err| ClientError::Session(format!("deleting a replica: {err}")));
+        #[cfg(not(feature = "native-transport"))]
+        Err(ClientError::Session(format!(
+            "this place cannot delete the replica at {}",
+            located.url
+        )))
+    }
 }
 
 /// A located replica, naming where its key record goes, the location
