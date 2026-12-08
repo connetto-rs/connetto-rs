@@ -68,6 +68,8 @@ serde_json = "1"
 sqlite-diff-rs = { version = "0.20", default-features = false }
 connetto-file-client = { path = "../../crates/connetto-file-client" }
 zstd = "0.13"
+# The standalone suite races the colleague script's channel against a bound.
+futures-util = { version = "0.3", default-features = false }
 
 # Standalone workspace: wasm-only spike, never enters the root gate.
 [workspace]

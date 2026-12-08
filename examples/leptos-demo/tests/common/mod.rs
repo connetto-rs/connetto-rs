@@ -74,18 +74,6 @@ pub async fn walk_login_as(login_url: &str, username: &str) -> (String, String) 
     )
 }
 
-/// The URL of the suite's wasm-bindgen glue, which a spawned worker imports.
-pub fn glue_url() -> String {
-    let found = js_sys::eval(
-        r#"performance.getEntriesByType("resource").map(e=>e.name).find(n=>n.endsWith("_bg.wasm"))"#,
-    )
-    .expect("resource entries")
-    .as_string()
-    .expect("wasm resource entry");
-    let base = found.strip_suffix("_bg.wasm").expect("wasm suffix");
-    format!("{base}.js")
-}
-
 /// Spawn a DB worker running the suite's compiled module under a fresh boot
 /// identity, and call its `boot_fn` export.
 pub fn spawn_worker(glue_url: &str, boot_fn: &str) -> (Worker, workers::BootIdentity) {

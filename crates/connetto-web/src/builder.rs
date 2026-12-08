@@ -300,16 +300,21 @@ pub struct WebStandalone {
 impl WebStandalone {
     /// Boot the worker, running the pending wipes, the key store, the
     /// replica booted from the snapshot, the relay hub as the terminal
-    /// authority of every tier, and the services.
+    /// authority of every tier, and the services, with the handle a
+    /// colleague script writes through.
     ///
     /// # Errors
     ///
     /// A [`BootError`] from the storage, key, replica, or service setup.
-    pub async fn boot<Id>(self) -> Result<BootedSession<Id>, BootError>
+    pub async fn boot<Id>(self) -> Result<crate::StandaloneSession<Id>, BootError>
     where
         Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
     {
-        crate::workers::boot_db_worker::<Id>(self.build).await
+        let (booted, hub) = crate::workers::boot_db_worker_with_hub::<Id>(self.build).await?;
+        Ok(crate::StandaloneSession {
+            booted,
+            worker: crate::StandaloneWorker::new(hub),
+        })
     }
 }
 

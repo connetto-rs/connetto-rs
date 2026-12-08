@@ -437,6 +437,25 @@ pub fn worker_origin() -> String {
         .unwrap_or_default()
 }
 
+/// The served URL of this page's wasm-bindgen glue module, recovered from the
+/// wasm fetch the page already performed. Under trunk the wasm resource entry
+/// names the glue by suffix swap.
+///
+/// # Panics
+///
+/// When the page loaded no `_bg.wasm` resource, which a trunk build always does.
+#[must_use]
+pub fn served_glue_url() -> String {
+    let found = js_sys::eval(
+        r#"performance.getEntriesByType("resource").map((e) => e.name).find((n) => n.endsWith("_bg.wasm"))"#,
+    )
+    .ok()
+    .and_then(|value| value.as_string())
+    .expect("a loaded wasm resource entry");
+    let base = found.strip_suffix("_bg.wasm").expect("wasm suffix");
+    format!("{base}.js")
+}
+
 /// Offer `blob` to the user as a file download named `name`, through a synthetic anchor at an object URL.
 ///
 /// # Errors

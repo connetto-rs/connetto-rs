@@ -315,6 +315,7 @@ pub fn resync_reason(reason: &FullResyncReason) -> String {
         FullResyncReason::TableRefused { table } => {
             format!("table {table} no longer matches its schema")
         }
+        FullResyncReason::SnapshotReset => "the demo was reset to its snapshot".to_owned(),
     }
 }
 

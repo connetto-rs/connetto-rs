@@ -6,6 +6,8 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Worker, WorkerOptions, WorkerType};
 
+use crate::relay::RelayHub;
+
 mod replica;
 mod services;
 
@@ -436,6 +438,23 @@ pub(crate) async fn boot_db_worker<Id>(
 where
     Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
 {
+    boot_db_worker_with_hub(build)
+        .await
+        .map(|(booted, _)| booted)
+}
+
+/// Boot the DB worker context as [`boot_db_worker`] does, with the relay hub
+/// it started.
+///
+/// # Errors
+///
+/// [`BootError`] describing the VFS, acquisition, upstream connect, or subscribe failure.
+pub(crate) async fn boot_db_worker_with_hub<Id>(
+    build: crate::builder::WebBuild,
+) -> Result<(BootedSession<Id>, RelayHub), BootError>
+where
+    Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
+{
     let booted = boot_session(build).await;
     if let Err(error) = &booted {
         report_boot_failure(&error.to_string());
@@ -487,7 +506,9 @@ pub(super) fn boot_identity_from_location() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-async fn boot_session<Id>(build: crate::builder::WebBuild) -> Result<BootedSession<Id>, BootError>
+async fn boot_session<Id>(
+    build: crate::builder::WebBuild,
+) -> Result<(BootedSession<Id>, RelayHub), BootError>
 where
     Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
 {
@@ -534,12 +555,13 @@ where
     let gated = crate::unlock::custody() == connetto_core::custody::Custody::Verified;
     crate::gate::install_worker_gate(&hub, key_store, config.gate, gated);
     // Every boot hears the tabs' returns and wakes, gated or not.
-    crate::visibility::track_visibility(hub);
-    Ok(BootedSession {
+    crate::visibility::track_visibility(hub.clone());
+    let booted = BootedSession {
         identity: spec.identity,
         session_expires_at: spec.session_expires_at,
         account: spec.active_account,
         replica_persistent,
         content_persistent,
-    })
+    };
+    Ok((booted, hub))
 }

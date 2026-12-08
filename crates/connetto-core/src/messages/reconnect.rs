@@ -48,6 +48,11 @@ pub enum FullResyncReason {
         /// The refused table, as the catalog names it.
         table: String,
     },
+    /// A relay tab's standalone worker put its replica back to the snapshot
+    /// it booted from, at a tab's request (R121). Every row the tab holds may
+    /// be gone, so the tab replaces the subscription's rows with the fresh
+    /// snapshot that follows.
+    SnapshotReset,
 }
 
 /// Server tells the client "throw away local state for this subscription and

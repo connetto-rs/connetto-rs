@@ -75,27 +75,13 @@ struct Boot {
     _tab: AttachedTab,
 }
 
-/// The served URL of this app's wasm-bindgen glue module, recovered from the
-/// wasm fetch the page already performed. Under trunk the wasm resource
-/// entry names the glue by suffix swap.
-fn glue_url() -> String {
-    let found = js_sys::eval(
-        r#"performance.getEntriesByType("resource").map((e) => e.name).find((n) => n.endsWith("_bg.wasm"))"#,
-    )
-    .ok()
-    .and_then(|value| value.as_string())
-    .expect("a loaded wasm resource entry");
-    let base = found.strip_suffix("_bg.wasm").expect("wasm suffix");
-    format!("{base}.js")
-}
-
 /// Join the topology and attach this window's tab client.
 ///
 /// Trunk's glue does not self-initialize, so the winner of the leader
 /// election spawns the worker from a generated bootstrap that imports the
 /// glue and runs init.
 async fn boot_window() -> Result<Boot, JsValue> {
-    let glue = glue_url();
+    let glue = glue::served_glue_url();
     let tab = glue::demo_builder()
         .attach(TabTopology {
             leader_lock: glue::LEADER_LOCK,

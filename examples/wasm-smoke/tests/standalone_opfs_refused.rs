@@ -24,7 +24,7 @@ async fn a_standalone_boot_without_opfs_reports_a_replica_in_memory() {
         .await
         .expect("the standalone boot completes without OPFS");
     assert!(
-        !booted.replica_persistent,
+        !booted.booted.replica_persistent,
         "the replica is in memory, so a reload starts again from the snapshot"
     );
 }

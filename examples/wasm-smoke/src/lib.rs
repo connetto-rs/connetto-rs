@@ -301,6 +301,8 @@ pub mod workers {
     pub const STANDALONE_DB_NAME: &str = "connetto-standalone-relay.sqlite";
     /// The identity the standalone suite's snapshot acts as.
     pub const STANDALONE_USER: &str = "standalone-user";
+    /// The colleague the standalone suite's worker script writes as.
+    pub const STANDALONE_COLLEAGUE: &str = "standalone-colleague";
 
     /// The demo schema this build was compiled against.
     #[must_use]
@@ -431,6 +433,111 @@ pub mod workers {
             .await
             .map(drop)
             .map_err(JsValue::from)
+    }
+
+    /// DB worker entry point for the standalone colleague suite, the
+    /// standalone boot with a colleague script serving `channel`.
+    ///
+    /// The script posts `ready` once it listens. A `write:<id>:<quantity>`
+    /// message makes the colleague insert one order of [`STANDALONE_USER`],
+    /// answered `wrote:<id>:ok` or `wrote:<id>:err:<reason>`, and every
+    /// committed write is posted as `change:<author>:<tables>`.
+    ///
+    /// # Errors
+    ///
+    /// A string describing the snapshot, VFS, replica or channel failure.
+    #[wasm_bindgen]
+    pub async fn db_worker_standalone_colleague_boot(
+        seed: Vec<u8>,
+        channel: String,
+    ) -> Result<(), JsValue> {
+        connetto_web::logging::init_console();
+        let schema = demo_schema();
+        let snapshot = connetto_client::Snapshot::new(STANDALONE_USER, schema.version(), seed)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let session = connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, schema)
+            .standalone(snapshot, STANDALONE_DB_NAME)
+            .boot::<String>()
+            .await
+            .map_err(JsValue::from)?;
+        serve_colleague(session.worker, &channel)
+    }
+
+    /// Run the colleague script of [`db_worker_standalone_colleague_boot`].
+    fn serve_colleague(
+        worker: connetto_web::StandaloneWorker,
+        channel: &str,
+    ) -> Result<(), JsValue> {
+        use wasm_bindgen::JsCast as _;
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen_futures::spawn_local;
+
+        let port = web_sys::BroadcastChannel::new(channel)?;
+        let mut changes = worker.changes();
+        let reporter = port.clone();
+        spawn_local(async move {
+            loop {
+                let line = match changes.next().await {
+                    Ok(change) => format!(
+                        "change:{}:{}",
+                        match change.author {
+                            connetto_web::ChangeAuthor::Visitor => "visitor",
+                            connetto_web::ChangeAuthor::Colleague => "colleague",
+                            connetto_web::ChangeAuthor::Reset => "reset",
+                        },
+                        change.tables.join(",")
+                    ),
+                    Err(connetto_web::ChangeStreamError::Missed(count)) => {
+                        format!("missed:{count}")
+                    }
+                    Err(connetto_web::ChangeStreamError::Ended) => return,
+                };
+                let _ = reporter.post_message(&JsValue::from_str(&line));
+            }
+        });
+        let answerer = port.clone();
+        let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+            move |event: web_sys::MessageEvent| {
+                let Some(text) = event.data().as_string() else {
+                    return;
+                };
+                let Some((request, quantity)) = text
+                    .strip_prefix("write:")
+                    .and_then(|rest| rest.split_once(':'))
+                else {
+                    return;
+                };
+                let Ok(quantity) = quantity.parse::<i64>() else {
+                    return;
+                };
+                let request = request.to_owned();
+                let worker = worker.clone();
+                let answerer = answerer.clone();
+                spawn_local(async move {
+                    let colleague = connetto_client::Colleague::person(STANDALONE_COLLEAGUE);
+                    let written = worker
+                        .write_as(colleague, move |connection| {
+                            use diesel::RunQueryDsl as _;
+                            diesel::sql_query(
+                                "INSERT INTO orders (id, owner_id, quantity, created_at) \
+                                 VALUES (randomblob(16), ?, ?, '2026-01-01 00:00:00.000000+00:00')",
+                            )
+                            .bind::<diesel::sql_types::Text, _>(STANDALONE_USER)
+                            .bind::<diesel::sql_types::BigInt, _>(quantity)
+                            .execute(connection)
+                        })
+                        .await;
+                    let line = match written {
+                        Ok(_) => format!("wrote:{request}:ok"),
+                        Err(error) => format!("wrote:{request}:err:{error}"),
+                    };
+                    let _ = answerer.post_message(&JsValue::from_str(&line));
+                });
+            },
+        );
+        port.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        on_message.forget();
+        port.post_message(&JsValue::from_str("ready"))
     }
 
     /// DB worker entry point for the offline photo flow test binary.

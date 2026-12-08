@@ -147,6 +147,8 @@ The notice waits for the read. `FullResyncRequired` is sent only once the fresh 
 
 [`connetto_core::messages::FullResyncReason::TableRefused`] covers a table refused because its live schema stopped matching the catalog. The server drops the table's changes while it is refused, so the first connect that serves the table again appends a `refused` record at the position its change stream resumes from. Catchup ends every subscription reading the table at that record with this reason, and the client empties the table and takes a fresh snapshot, as for `TableTruncated`. A client whose snapshot of the table was read after the last published commit before that connect resumes past the record and keeps its rows. It is a wire change for the same reason as `AuthorizationChange`.
 
+[`connetto_core::messages::FullResyncReason::SnapshotReset`] covers a standalone worker putting its replica back to its snapshot at a tab's request (R121), so a component tells a demo reset apart from a server resync. No server sends it, and the hub sends it to every tab subscription ahead of a fresh snapshot ([09-wasm.md](09-wasm.md#the-worker-hub)).
+
 ### Case 3. The schema changed while offline
 
 An incompatible schema change is a new application schema major ([02-protocol.md](02-protocol.md#the-application-schema-major)), and the client's transition across one is **flush, update, resync, convert the local tier**.

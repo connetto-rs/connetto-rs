@@ -28,9 +28,10 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use common::{connect_tab, glue_url, spawn_worker, stage, walk_login_as};
+use common::{connect_tab, spawn_worker, stage, walk_login_as};
 use connetto_client::dsl::Watchable;
 use connetto_client::{ClientEvent, ConnettoClient, LiveQuery, LiveSpec, StorageUse};
+use connetto_demo_support::web::served_glue_url as glue_url;
 use connetto_demo_support::{PRODUCT_QUERY, Product, ProductsByName};
 use connetto_web::auth::{LOGIN_CHANNEL, LoginMessage, deliver_login_code};
 use connetto_web::{locks, workers};

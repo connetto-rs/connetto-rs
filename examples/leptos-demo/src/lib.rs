@@ -67,3 +67,14 @@ pub async fn db_worker_catalogue_boot() -> Result<(), JsValue> {
 pub async fn db_worker_catalogue_second_boot() -> Result<(), JsValue> {
     connetto_demo_support::web::boot_with(CATALOGUE_DB_PREFIX, CATALOGUE_SECOND_AUTH_DB).await
 }
+
+/// Worker entry point for the standalone demo and its test, booting the
+/// snapshot with no server and starting the scripted teammate.
+///
+/// # Errors
+///
+/// A string describing the snapshot, storage or replica failure.
+#[wasm_bindgen]
+pub async fn db_worker_standalone_boot() -> Result<(), JsValue> {
+    connetto_demo_support::standalone::boot_worker().await
+}

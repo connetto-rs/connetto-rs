@@ -316,6 +316,42 @@ where
         bound.db.transaction(write).map_err(ClientError::Db)
     }
 
+    /// Run `write` as [`Self::write_as`] runs it, with the changeset of what
+    /// it changed in the keyed tables of `main` under their logical names,
+    /// the bytes a relay fans out to its tabs (R121).
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::write_as`] answers, and [`ClientError::Session`] when the
+    /// capture cannot be opened or encoded.
+    pub fn write_as_recorded<O, F>(
+        &mut self,
+        colleague: &Colleague,
+        write: F,
+    ) -> Result<(O, Vec<u8>), ClientError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
+    {
+        let tables = crate::outbox::keyed_table_names(&mut self.db, "main")?;
+        let mut session = self.db.create_session().map_err(|error| {
+            ClientError::Session(format!("opening the colleague capture: {error}"))
+        })?;
+        for table in &tables {
+            session.attach_by_name(table).map_err(|error| {
+                ClientError::Session(format!("capturing {table} for the colleague: {error}"))
+            })?;
+        }
+        let written = self.write_as(colleague, write)?;
+        let changeset = session.changeset().map_err(|error| {
+            ClientError::Session(format!("encoding the colleague's write: {error}"))
+        })?;
+        drop(session);
+        if changeset.is_empty() {
+            return Ok((written, changeset));
+        }
+        Ok((written, self.to_logical(changeset)?))
+    }
+
     /// The seed `seed` writes on this replica, every row it leaves in a
     /// keyed table of `main` captured as one patchset, renamed to the logical
     /// table names and compressed as a server's `SnapshotPatch` carries it.
