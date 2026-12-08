@@ -16,7 +16,7 @@ use connetto_client::builder::sign_in::{SignInKind, WebSignIn};
 use connetto_client::builder::tuning::SyncTuning;
 use connetto_client::{
     ClientBuilder, ClientError, ConnettoClient, ConnettoConnection, FirstThen, Grant,
-    ReconnectPolicy,
+    ReconnectPolicy, Snapshot,
 };
 use connetto_core::auth::{CapabilityKey, CapabilitySubject};
 use connetto_file_client::BrowserHttp;
@@ -67,6 +67,9 @@ pub(crate) struct WebConfig {
     /// The away-and-return gate. Off for an anonymous boot, which has
     /// nothing durable to protect.
     pub(crate) gate: Gate,
+    /// The snapshot a standalone build boots its replica from, `None` for a
+    /// build with a server (R121).
+    pub(crate) standalone: Option<Snapshot>,
 }
 
 impl WebConfig {
@@ -117,6 +120,7 @@ impl WebClientBuilder {
                     redirect_uri: None,
                     auth_db_name: "connetto-auth.sqlite",
                     gate: Gate::off(),
+                    standalone: None,
                 },
             },
         }
@@ -192,6 +196,26 @@ impl WebClientBuilder {
         WebSignedIn { build: self.build }
     }
 
+    /// Boot from `snapshot` with no server, its replica under `prefix` in
+    /// OPFS or in memory where the browser refuses it, dropping the server's
+    /// settings named before (R121).
+    pub fn standalone(mut self, snapshot: Snapshot, prefix: &'static str) -> WebStandalone {
+        self.build.web.schema = self
+            .build
+            .web
+            .schema
+            .acting_as(connetto_core::CallerKind::Authenticated)
+            .with_shared_store(false);
+        let web = &mut self.build.web;
+        web.replica_db_prefix = Some(prefix);
+        web.standalone = Some(snapshot);
+        web.upstream.clear();
+        web.connect_gate = None;
+        web.content_namespace = None;
+        web.content_heal_lost.clear();
+        WebStandalone { build: self.build }
+    }
+
     /// Boot the worker anonymously, with the replica and the device-private
     /// tier in memory.
     ///
@@ -259,6 +283,28 @@ impl WebDurable {
     ///
     /// A [`BootError`] from the storage, unlock, sign-in, replica, connect,
     /// or service setup.
+    pub async fn boot<Id>(self) -> Result<BootedSession<Id>, BootError>
+    where
+        Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
+    {
+        crate::workers::boot_db_worker::<Id>(self.build).await
+    }
+}
+
+/// The standalone stage, a replica booted from a snapshot with no server.
+#[must_use]
+pub struct WebStandalone {
+    build: WebBuild,
+}
+
+impl WebStandalone {
+    /// Boot the worker, running the pending wipes, the key store, the
+    /// replica booted from the snapshot, the relay hub as the terminal
+    /// authority of every tier, and the services.
+    ///
+    /// # Errors
+    ///
+    /// A [`BootError`] from the storage, key, replica, or service setup.
     pub async fn boot<Id>(self) -> Result<BootedSession<Id>, BootError>
     where
         Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
@@ -435,3 +481,4 @@ macro_rules! tab_terminals {
 tab_terminals!(WebClientBuilder);
 tab_terminals!(WebSignedIn);
 tab_terminals!(WebDurable);
+tab_terminals!(WebStandalone);

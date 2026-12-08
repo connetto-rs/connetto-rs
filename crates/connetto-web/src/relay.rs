@@ -577,6 +577,10 @@ struct HubState {
     /// is told the current answer rather than having to wait for the next
     /// change, which may never come.
     sync_status: SyncStatus,
+    /// The keyed application tables of a standalone worker's replica, whose
+    /// writes the hub captures and fans out as their terminal authority,
+    /// `None` for a worker with a server (R121).
+    standalone_tables: Option<Vec<String>>,
     /// The worker's gate state, as the hub's gate controller last said it, so
     /// a tab arriving while the gate is locked starts refusing. `None` until
     /// the gate has been installed and said a state.
@@ -908,6 +912,11 @@ impl RelayHub {
             hub_meta,
             content.as_ref().map(HubContent::archive),
         )?;
+        let standalone_tables = if worker.is_standalone() {
+            Some(worker.standalone_tables().map_err(RelayError::from)?)
+        } else {
+            None
+        };
         let (events_tx, events_rx) = unbounded_channel();
         let gate = Rc::new(GateController::new(Arc::new(HubGateSink {
             events: events_tx.clone(),
@@ -923,7 +932,8 @@ impl RelayHub {
             async move {
                 let mut worker = worker;
                 worker.track_relay_notices();
-                let state = initial_hub_state(&worker, reconnect.as_ref(), local_tables);
+                let state =
+                    initial_hub_state(&worker, reconnect.as_ref(), local_tables, standalone_tables);
                 HubRuntime {
                     worker,
                     state,
@@ -1304,17 +1314,22 @@ fn initial_hub_state<U, F, S>(
     worker: &ConnettoConnection<U>,
     reconnect: Option<&HubReconnect<F, S>>,
     local_tables: HashSet<String>,
+    standalone_tables: Option<Vec<String>>,
 ) -> HubState
 where
     U: Transport,
 {
+    let sync_status = if standalone_tables.is_some() {
+        SyncStatus::Standalone
+    } else if worker.is_connected() {
+        SyncStatus::Connected
+    } else {
+        SyncStatus::Offline
+    };
     let mut state = HubState {
         local_tables,
-        sync_status: if worker.is_connected() {
-            SyncStatus::Connected
-        } else {
-            SyncStatus::Offline
-        },
+        sync_status,
+        standalone_tables,
         stated_generation: worker.share_key_generation(),
         ..HubState::default()
     };
@@ -1664,7 +1679,7 @@ where
             tokio::select! {
                 () = &mut content_wait => Wake::Content,
                 event = events.recv() => Wake::Local(event),
-                event = worker.pump_relay_step(),
+                event = upstream_step(worker),
                     if !retry.flush.is_waiting() && !retry.held_flush.is_waiting() => Wake::Upstream(event),
                 // Always ready, so the walk shares the cycle with every other source
                 // rather than holding it or being starved by it.
@@ -4177,6 +4192,17 @@ where
         )));
         return Ok(());
     }
+    if state.standalone_tables.is_some() {
+        if !staged.is_empty() {
+            reject_mutation(
+                &out,
+                tab_seq,
+                "a standalone replica keeps no files".to_owned(),
+            );
+            return Ok(());
+        }
+        return handle_standalone_mutation(worker, state, id, client_id, &out, tab_seq, changeset);
+    }
     // The tab sent logical names, and a split table's view refuses the replay.
     let map = worker.policy_tables().clone();
     let changeset = rename_to_physical(changeset, &map)?;
@@ -4235,6 +4261,96 @@ where
                 settled: false,
             },
         );
+    }
+    Ok(())
+}
+
+/// Commit a tab's synced mutation on a standalone replica, acknowledging it
+/// at once and fanning out its effect, triggers included, under logical
+/// names (R121).
+fn handle_standalone_mutation<U>(
+    worker: &mut ConnettoConnection<U>,
+    state: &mut HubState,
+    id: TabId,
+    client_id: rosetta_uuid::Uuid,
+    out: &UnboundedSender<TabOut>,
+    tab_seq: u64,
+    changeset: &[u8],
+) -> Result<(), TabFault>
+where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
+    let Some(tables) = &state.standalone_tables else {
+        return Ok(());
+    };
+    let map = worker.policy_tables().clone();
+    let physical = rename_to_physical(changeset, &map)?;
+    let Ok(seq) = i64::try_from(tab_seq) else {
+        return Err(TabFault::Close("sequence overflows storage".to_owned()));
+    };
+    let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
+        let effect = {
+            let session_err =
+                |err: diesel_sqlite_session::SessionError| TabApplyError::Session(err.to_string());
+            let mut record = conn.create_session().map_err(session_err)?;
+            for table in tables {
+                record.attach_by_name(table).map_err(session_err)?;
+            }
+            replay_aborting(conn, &physical, &|_| MAIN_SCHEMA)?;
+            record.changeset().map_err(session_err)?
+        };
+        record_tab_watermark(conn, client_id, seq)?;
+        Ok(effect)
+    });
+    let effect = match applied {
+        Ok(effect) => effect,
+        Err(TabApplyError::Apply(detail)) => {
+            reject_mutation(
+                out,
+                tab_seq,
+                format!("worker replica apply failed: {detail}"),
+            );
+            return Ok(());
+        }
+        Err(TabApplyError::Db(err)) => return Err(RelayError::from(err).into()),
+        Err(TabApplyError::Session(detail)) => return Err(RelayError::Session(detail).into()),
+    };
+    if let Some(tab) = state.tabs.get_mut(&id) {
+        tab.applied_watermark = Some(tab_seq);
+    }
+    let _ = out.send(TabOut::Control(ControlMessage::MutationApplied(
+        MutationApplied {
+            client_seq: tab_seq,
+        },
+    )));
+    let effect = if effect.is_empty() {
+        None
+    } else {
+        let logical = rename_to_logical(&effect, &map)?;
+        let tables = changeset_tables(&logical)?;
+        let payload = zstd::encode_all(logical.as_slice(), ZSTD_LEVEL).map_err(RelayError::from)?;
+        Some((tables, payload))
+    };
+    let cursor = relay_cursor(worker);
+    for (identifier, tab) in &mut state.tabs {
+        let message = effect.as_ref().and_then(|(tables, payload)| {
+            let sub = tab
+                .subs
+                .iter()
+                .find(|sub| !sub.tables.is_disjoint(tables))?;
+            Some(BulkMessage::LivePatch(LivePatch::new(
+                sub.sub_id.clone(),
+                cursor.clone(),
+                payload.clone(),
+            )))
+        });
+        if *identifier == id {
+            enqueue_tab_settlement(tab, tab_seq, message.is_some());
+        }
+        if let Some(message) = message {
+            enqueue_tab_frame(tab, TabDeliverable::Rows(message));
+        }
     }
     Ok(())
 }
@@ -5366,6 +5482,36 @@ fn rename_to_physical(changeset: &[u8], map: &PolicyTables) -> Result<Vec<u8>, R
         return Ok(changeset.to_vec());
     }
     Ok(parsed.into())
+}
+
+/// Rewrite a changeset of the physical backing tables onto the logical names
+/// a tab's mirror reads, returning the bytes unchanged when no table was
+/// split.
+fn rename_to_logical(changeset: &[u8], map: &PolicyTables) -> Result<Vec<u8>, RelayError> {
+    if map.is_empty() {
+        return Ok(changeset.to_vec());
+    }
+    let mut parsed = ParsedDiffSet::parse(changeset)
+        .map_err(|err| RelayError::Patch(format!("renaming a standalone write: {err:?}")))?;
+    if parsed.rename_tables(&mut |table: &str| map.logical(table).map(str::to_owned)) == 0 {
+        return Ok(changeset.to_vec());
+    }
+    Ok(parsed.into())
+}
+
+/// The worker's next step, a standalone replica parking once its notices
+/// are drained.
+async fn upstream_step<U>(
+    worker: &mut ConnettoConnection<U>,
+) -> Result<Option<ClientEvent>, ClientError>
+where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
+    if worker.is_standalone() {
+        return worker.pump_one_or(core::future::pending()).await;
+    }
+    worker.pump_relay_step().await
 }
 
 /// Demux one worker aggregate frame to the tab that owns its multiplexed

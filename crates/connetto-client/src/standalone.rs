@@ -27,10 +27,8 @@ use crate::{
     replica_db_name, schema_ddl_rows, server_wins,
 };
 
-#[cfg(feature = "native-transport")]
 mod durable;
 
-#[cfg(feature = "native-transport")]
 pub(crate) use durable::{Found, inspect};
 
 /// What a standalone replica boots from, the identity it acts as, the bundle
@@ -145,8 +143,26 @@ where
     T::Error: Display,
 {
     /// Whether the replica was booted from a snapshot with no server.
-    pub(crate) fn is_standalone(&self) -> bool {
+    #[must_use]
+    pub fn is_standalone(&self) -> bool {
         self.config.standalone.is_some()
+    }
+
+    /// Whether no server exists behind this connection, a standalone
+    /// replica or a relay tab whose hub stated
+    /// [`SyncStatus::Standalone`](connetto_core::messages::SyncStatus::Standalone).
+    pub(crate) fn has_no_server(&self) -> bool {
+        self.is_standalone() || self.standalone_hub
+    }
+
+    /// The keyed application tables of `main`, the ones a write on a
+    /// standalone replica changes and a relay fans out (R121).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the catalog cannot be read.
+    pub fn standalone_tables(&mut self) -> Result<Vec<String>, ClientError> {
+        crate::outbox::keyed_table_names(&mut self.db, "main")
     }
 
     /// Apply the snapshot's seed as a first sync applies a server's
@@ -202,13 +218,19 @@ where
         })
     }
 
-    /// Refuse what a standalone replica cannot do.
+    /// Refuse what a replica with no server cannot do, on a standalone
+    /// replica and on a relay tab of a standalone hub alike, the tab still
+    /// attaching to its hub.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Standalone`] with `refusal` on a standalone replica.
+    /// [`ClientError::Standalone`] with `refusal` where no server exists.
     pub(crate) fn refuse_standalone(&self, refusal: StandaloneRefusal) -> Result<(), ClientError> {
-        if self.is_standalone() {
+        let refused = match refusal {
+            StandaloneRefusal::Server => self.is_standalone(),
+            _ => self.has_no_server(),
+        };
+        if refused {
             return Err(ClientError::Standalone(refusal));
         }
         Ok(())

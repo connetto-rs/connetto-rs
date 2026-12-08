@@ -387,6 +387,12 @@ fn wire_subscriptions(
     if local_count == tables.len() {
         return Vec::new();
     }
+    whole_table_specs(local, tables)
+}
+
+/// One whole-table subscription per synced table of `tables`, sorted for a
+/// deterministic order.
+fn whole_table_specs(local: &HashSet<String>, tables: &HashSet<String>) -> Vec<SubscriptionSpec> {
     let mut synced: Vec<&str> = tables
         .iter()
         .filter(|table| !local.contains(*table))
@@ -932,10 +938,66 @@ type ApplyComputed =
 
 /// One computed handle's driver-side state (a scalar value, a keyed map or
 /// a row answer), with the id of the shared wire subscription that feeds it.
-struct ComputedEntry {
+struct ComputedEntry<T: Transport> {
     sub_id: String,
     wire_id: String,
     apply: ApplyComputed,
+    /// How a relay tab answers the handle from its own mirror once its hub
+    /// states that no server exists, absent on any other connection.
+    local: Option<LocalAnswer<T>>,
+}
+
+/// A computed handle answered by re-executing it on the mirror, the tables
+/// it reads and the start that publishes its first answer and returns the
+/// refresh that keeps it current.
+struct LocalAnswer<T: Transport> {
+    tables: HashSet<String>,
+    start: StartLocal<T>,
+}
+
+type StartLocal<T> =
+    Box<dyn FnOnce(&mut ConnettoConnection<T>) -> Result<Refresh<T>, ClientError> + Send>;
+
+/// Run `run_local` over the inlined query and publish its rows, filed by
+/// position, to `publish`, reporting whether the answer moved.
+fn local_answer<T, X>(
+    inlined: String,
+    run_local: RunLocal<X>,
+    publish: Arc<RwLock<Answer<X>>>,
+) -> impl FnMut(&mut ConnettoConnection<T>) -> Result<bool, ClientError> + Send
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+    X: PartialEq + Send + Sync + 'static,
+{
+    move |conn: &mut ConnettoConnection<T>| -> Result<bool, ClientError> {
+        let now = conn.now_secs()?;
+        let fresh: BTreeMap<Vec<u8>, X> = run_local(conn.conn(), &inlined)?
+            .into_iter()
+            .enumerate()
+            .map(|(position, row)| (crate::aggregates::position_key(position).to_vec(), row))
+            .collect();
+        let mut slot = publish.write().unwrap_or_else(PoisonError::into_inner);
+        slot.as_of = Some(now);
+        let moved_any = slot.rows != fresh;
+        slot.rows = fresh;
+        Ok(moved_any)
+    }
+}
+
+/// The refresh of a locally answered handle, waking it whenever its answer
+/// moves.
+fn local_refresh<T, F>(mut local: F, changed: watch::Sender<u64>) -> Refresh<T>
+where
+    T: Transport,
+    F: FnMut(&mut ConnettoConnection<T>) -> Result<bool, ClientError> + Send + 'static,
+{
+    Box::new(move |conn: &mut ConnettoConnection<T>| {
+        if local(conn)? {
+            changed.send_modify(|generation| *generation += 1);
+        }
+        Ok(())
+    })
 }
 
 /// One unsynced handle's driver-side state: the snapshot it reads and the
@@ -964,7 +1026,7 @@ struct WireSub {
 struct State<T: Transport> {
     conn: ConnettoConnection<T>,
     registry: Vec<LiveEntry<T>>,
-    computed: Vec<ComputedEntry>,
+    computed: Vec<ComputedEntry<T>>,
     wire: Vec<WireSub>,
     /// The wire subs whose computed frames a locked gate held, each rebuilt
     /// whole once the gate opens.
@@ -2289,7 +2351,7 @@ where
         let mut state = self.shared.lock_interrupting().await;
         state.conn.refuse_withheld(&parsed.tables)?;
 
-        let standalone = state.conn.is_standalone();
+        let standalone = state.conn.has_no_server();
         let local_count = parsed
             .tables
             .intersection(state.conn.local_tables())
@@ -2314,37 +2376,46 @@ where
                 }
             }
             let inlined = inline_binds(&sql, &binds)?;
-            let publish = Arc::clone(&answer);
-            let local = move |conn: &mut ConnettoConnection<T>| -> Result<bool, ClientError> {
-                let now = conn.now_secs()?;
-                let fresh: BTreeMap<Vec<u8>, X> = run_local(conn.conn(), &inlined)?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, row)| {
-                        (crate::aggregates::position_key(position).to_vec(), row)
-                    })
-                    .collect();
-                let mut slot = publish.write().unwrap_or_else(PoisonError::into_inner);
-                slot.as_of = Some(now);
-                let moved_any = slot.rows != fresh;
-                slot.rows = fresh;
-                Ok(moved_any)
-            };
+            let mut local = local_answer(inlined, run_local, Arc::clone(&answer));
             local(&mut state.conn)?;
-            let refresh = Box::new(move |conn: &mut ConnettoConnection<T>| {
-                if local(conn)? {
-                    tx.send_modify(|generation| *generation += 1);
-                }
-                Ok(())
-            });
+            let wire_ids =
+                attach_mirror_tables(&mut state, &self.shared, &sub_id, &parsed.tables).await?;
             state.registry.push(LiveEntry {
                 sub_id: sub_id.clone(),
                 tables: parsed.tables,
-                refresh,
-                wire_ids: Vec::new(),
+                refresh: local_refresh(local, tx),
+                wire_ids,
             });
             return Ok((LiveHandleCore::new(sub_id, rx, &self.shared.reaper), answer));
         }
+
+        let local = if state.conn.is_relay_mirror() {
+            let (query, query_binds, tables, publish, changed) = (
+                sql.clone(),
+                binds.clone(),
+                parsed.tables.clone(),
+                Arc::clone(&answer),
+                tx.clone(),
+            );
+            let run_local = match tier {
+                ComputedTier::Local(run_local) | ComputedTier::Refused { run_local, .. } => {
+                    run_local
+                }
+            };
+            Some(LocalAnswer {
+                tables,
+                start: Box::new(move |conn: &mut ConnettoConnection<T>| {
+                    let inlined = inline_binds(&query, &query_binds)?;
+                    let mut local = local_answer(inlined, run_local, publish);
+                    if local(conn)? {
+                        changed.send_modify(|generation| *generation += 1);
+                    }
+                    Ok(local_refresh(local, changed))
+                }),
+            })
+        } else {
+            None
+        };
 
         let mut apply = answer_apply(load, sql.clone(), binds.clone(), Arc::clone(&answer), tx);
         apply(state.conn.conn(), Moved::All)?;
@@ -2360,6 +2431,7 @@ where
             sub_id: sub_id.clone(),
             wire_id,
             apply,
+            local,
         });
         Ok((LiveHandleCore::new(sub_id, rx, &self.shared.reaper), answer))
     }
@@ -3225,6 +3297,75 @@ where
     Ok(wire_id)
 }
 
+/// Subscribe the rows of every synced table a handle answered on a relay
+/// tab's mirror reads, since the mirror holds only what it subscribes.
+async fn attach_mirror_tables<T>(
+    state: &mut State<T>,
+    shared: &Shared<T>,
+    holder: &str,
+    tables: &HashSet<String>,
+) -> Result<Vec<String>, ClientError>
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
+    if !(state.conn.is_relay_mirror() && state.conn.has_no_server()) {
+        return Ok(Vec::new());
+    }
+    let specs = whole_table_specs(state.conn.local_tables(), tables);
+    let mut wire_ids = Vec::with_capacity(specs.len());
+    for spec in specs {
+        wire_ids.push(attach_wire(state, shared, holder, spec, Duration::ZERO).await?);
+    }
+    Ok(wire_ids)
+}
+
+/// Move a relay tab's computed handles to re-execution on its mirror once
+/// its hub stated that no server exists (R121).
+///
+/// # Errors
+///
+/// [`ClientError`] when a subscription cannot be sent.
+async fn answer_from_mirror<T>(state: &mut State<T>, shared: &Shared<T>) -> Result<(), ClientError>
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
+    let (moving, staying): (Vec<_>, Vec<_>) = core::mem::take(&mut state.computed)
+        .into_iter()
+        .partition(|entry| entry.local.is_some());
+    state.computed = staying;
+    let mut released = Vec::new();
+    for entry in moving {
+        release_wire(&mut state.wire, &entry.wire_id, &mut released);
+        let Some(local) = entry.local else {
+            continue;
+        };
+        let refresh = match (local.start)(&mut state.conn) {
+            Ok(refresh) => refresh,
+            Err(err) => {
+                let _ = shared.events.send(ClientEvent::NonFatal {
+                    related_to: Some(entry.sub_id),
+                    detail: format!("answering a watch from the mirror failed: {err}"),
+                });
+                continue;
+            }
+        };
+        let wire_ids = attach_mirror_tables(state, shared, &entry.sub_id, &local.tables).await?;
+        state.registry.push(LiveEntry {
+            sub_id: entry.sub_id,
+            tables: local.tables,
+            refresh,
+            wire_ids,
+        });
+    }
+    for sub_id in released {
+        state.conn.release_subscription(&sub_id)?;
+        let _ = shared.events.send(ClientEvent::WatchReleased { sub_id });
+    }
+    Ok(())
+}
+
 /// Drain the reaper queue: remove each dropped handle's driver-side entry,
 /// then cancel the wire subscriptions that backed it. A local tier handle has
 /// none, so its retirement is purely local. Entries are removed before any
@@ -4073,6 +4214,15 @@ where
     // the session either way, and the entry is already out of the registry, so
     // nothing re-declares it.
     if let Err(err) = drain_dropped(&mut *state, &shared.reaper, &shared.events).await {
+        if is_disconnect(&err) {
+            return Drained::Recover;
+        }
+        return Drained::Fail(err);
+    }
+    if state.conn.has_no_server()
+        && state.computed.iter().any(|entry| entry.local.is_some())
+        && let Err(err) = answer_from_mirror(&mut *state, shared).await
+    {
         if is_disconnect(&err) {
             return Drained::Recover;
         }

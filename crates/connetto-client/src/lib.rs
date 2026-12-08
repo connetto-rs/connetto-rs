@@ -160,8 +160,6 @@ pub use away::{
 };
 #[cfg(feature = "native-transport")]
 pub use builder::BackgroundOutcome;
-#[cfg(feature = "native-transport")]
-pub use builder::CoreStandaloneDurable;
 #[cfg(feature = "native-auth")]
 pub use builder::native::NativeSession;
 #[cfg(feature = "native-transport")]
@@ -175,8 +173,8 @@ pub use builder::sign_in::{AccountChooser, Keyring, KeyringAuth, StoredAuth};
 pub use builder::sign_in::{NativeSignIn, NoKeyring};
 pub use builder::{
     AttachContent, ClientBuilder, ContentPlace, CoreClient, CoreDurable, CorePump, CoreSignedIn,
-    CoreStandalone, Gate, Located, REPLICA_PREFIX, ReplicaPlace, SyncSchema, SyncTuning,
-    TierStepRefused,
+    CoreStandalone, CoreStandaloneDurable, Gate, Located, REPLICA_PREFIX, ReplicaPlace, SyncSchema,
+    SyncTuning, TierStepRefused,
 };
 pub use cipher::{ReplicaKey, UnlockError};
 pub use drain::DrainTimer;
@@ -5452,6 +5450,11 @@ pub struct ConnettoConnection<T: Transport> {
     /// holding each frame until [`Self::ack_courier_notice`] names it, rather
     /// than acking it at once (R78 decision 41 as amended).
     relays_courier_notices: bool,
+    /// Whether the hub this relay tab mirrors stated
+    /// [`SyncStatus::Standalone`], so the tab answers its computed watches
+    /// from its own mirror and refuses what a standalone replica refuses
+    /// (R121).
+    standalone_hub: bool,
     /// How many handshakes this connection has completed.
     #[cfg(feature = "device-identity")]
     handshakes: u64,
@@ -6117,6 +6120,7 @@ where
             attach_replay: AttachReplay::Idle,
             notices: VecDeque::new(),
             relays_courier_notices: false,
+            standalone_hub: false,
             #[cfg(feature = "device-identity")]
             handshakes: 0,
             db,
@@ -10314,6 +10318,7 @@ where
         &mut self,
         change: ShareKeyChange,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), ClientError>>, ClientError> {
+        self.refuse_standalone(StandaloneRefusal::ShareKeys)?;
         let request_id = share_key_request_id();
         self.wire()?
             .transport
@@ -13420,7 +13425,12 @@ where
             }
             ControlMessage::RateLimited(limited) => Ok(Some(self.rate_limited(limited))),
             // A relay's reachability rides this connection's own state event, a tab reading its world through it.
-            ControlMessage::SyncStatus(status) => Ok(Some(ClientEvent::SyncStatus(status))),
+            ControlMessage::SyncStatus(status) => {
+                if status == SyncStatus::Standalone {
+                    self.standalone_hub = true;
+                }
+                Ok(Some(ClientEvent::SyncStatus(status)))
+            }
             // The worker's gate state rides the client's own gate event, the application acting on it.
             ControlMessage::GateState(state) => Ok(Some(match state {
                 GateState::Locked => ClientEvent::Locked,
