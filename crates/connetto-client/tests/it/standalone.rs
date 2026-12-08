@@ -15,7 +15,7 @@ use connetto_core::bots::{BotList, Verb};
 use diesel::prelude::*;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 
-use super::support::{self, NeverDial, Script};
+use super::support::{self, NeverDial, Script, translated};
 
 #[cfg(feature = "native-transport")]
 mod durable;
@@ -122,20 +122,6 @@ diesel::table! {
         body -> Text,
         editor_id -> Nullable<Text>,
     }
-}
-
-fn translated(document: &str) -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                document,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
-        .expect("translate the sources"),
-    )
 }
 
 fn schema() -> SyncSchema {
