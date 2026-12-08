@@ -289,6 +289,34 @@ fn a_snapshot_of_another_bundle_is_refused() {
     assert_eq!(build, schema().version());
 }
 
+#[test]
+fn a_seed_row_the_replica_refuses_refuses_the_boot() {
+    let table = SimpleTable::new(
+        "orders",
+        &[("id", ""), ("owner_id", ""), ("quantity", "")],
+        &[0],
+    );
+    let ownerless = Insert::<_, String, Vec<u8>>::from(table)
+        .set(0, Value::Integer(1))
+        .expect("set id")
+        .set(1, Value::Null)
+        .expect("set owner_id")
+        .set(2, Value::Integer(1))
+        .expect("set quantity");
+    let patchset = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+        .insert(ownerless)
+        .build();
+    let seed = zstd::encode_all(patchset.as_slice(), 3).expect("compress the seed");
+    let snapshot = Snapshot::new(ALICE, schema().version(), seed).expect("serializes");
+    let Err(refused) = builder().standalone(snapshot).open_driven() else {
+        panic!("a seed whose row the replica refuses must refuse the boot");
+    };
+    let ClientError::Standalone(StandaloneRefusal::SeedRefused { table }) = refused else {
+        panic!("expected the seed refusal, got {refused}");
+    };
+    assert_eq!(table, "orders");
+}
+
 #[tokio::test]
 async fn a_server_attach_a_share_key_change_and_an_import_are_refused() {
     let mut connection = open();

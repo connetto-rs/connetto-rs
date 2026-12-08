@@ -17,7 +17,7 @@ use connetto_core::traits::Transport;
 use diesel::SqliteConnection;
 use diesel::connection::SimpleConnection as _;
 use diesel::prelude::*;
-use diesel_sqlite_session::SqliteSessionExt as _;
+use diesel_sqlite_session::{ApplyFlags, ConflictAction, ConflictType, SqliteSessionExt as _};
 use serde::Serialize;
 
 use crate::builder::REPLICA_PREFIX;
@@ -137,6 +137,13 @@ pub enum StandaloneRefusal {
     /// writes the boot would lose.
     #[error("the replica was not booted from a snapshot")]
     NotStandalone,
+    /// A seed row the replica's constraints refuse, in the table named by
+    /// its logical name.
+    #[error("the snapshot's seed holds a row table {table} refuses")]
+    SeedRefused {
+        /// The logical name of the table refusing the row.
+        table: String,
+    },
 }
 
 impl<T> ConnettoConnection<T>
@@ -165,7 +172,7 @@ where
         let seed = Self::physical(&self.config, &snapshot)?;
         let _exempt = ExemptWrites::raise(&self.write_flags);
         self.db.transaction(|connection| {
-            land_seed(connection, seed.as_deref())?;
+            land_seed(connection, seed.as_deref(), &self.config.policy_tables)?;
             record_seed(connection, &snapshot)
         })
     }
@@ -198,7 +205,7 @@ where
                     ))?;
                 }
             }
-            land_seed(connection, seed.as_deref())
+            land_seed(connection, seed.as_deref(), &self.config.policy_tables)
         })
     }
 
@@ -319,14 +326,43 @@ where
     }
 }
 
-/// Apply a physical seed with the server-wins resolver.
-fn land_seed(connection: &mut SqliteConnection, seed: Option<&[u8]>) -> Result<(), ClientError> {
-    match seed {
-        Some(bytes) => connection
-            .apply_patchset(bytes, server_wins)
-            .map_err(|err| ClientError::Apply(err.to_string())),
-        None => Ok(()),
+/// Apply a physical seed with the server-wins resolver, refusing a row the
+/// replica's constraints refuse rather than dropping it.
+///
+/// # Errors
+///
+/// [`StandaloneRefusal::SeedRefused`] naming the refusing table, and
+/// [`ClientError::Apply`] when the apply fails otherwise.
+pub(super) fn land_seed(
+    connection: &mut SqliteConnection,
+    seed: Option<&[u8]>,
+    tables: &crate::PolicyTables,
+) -> Result<(), ClientError> {
+    let Some(bytes) = seed else {
+        return Ok(());
+    };
+    let refused = core::cell::RefCell::new(None);
+    let applied = connection.apply_changeset_with(
+        bytes,
+        ApplyFlags::empty(),
+        |_| true,
+        |conflict| {
+            if conflict.conflict_type() == ConflictType::Constraint {
+                refused.replace(Some(conflict.table().to_owned()));
+                return ConflictAction::Abort;
+            }
+            server_wins(conflict.conflict_type())
+        },
+    );
+    if let Some(physical) = refused.into_inner() {
+        let table = tables.logical(&physical).map_or(physical, str::to_owned);
+        return Err(ClientError::Standalone(StandaloneRefusal::SeedRefused {
+            table,
+        }));
     }
+    applied
+        .map(drop)
+        .map_err(|err| ClientError::Apply(err.to_string()))
 }
 
 /// The seed a standalone replica was booted from, `NULL` until it lands.

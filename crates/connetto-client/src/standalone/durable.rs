@@ -95,8 +95,8 @@ where
         };
         let _exempt = ExemptWrites::raise(&self.write_flags);
         self.db.transaction(|connection| {
-            land_seed(connection, seed.as_deref())?;
-            land_seed(connection, dropped.as_deref())?;
+            land_seed(connection, seed.as_deref(), &self.config.policy_tables)?;
+            land_seed(connection, dropped.as_deref(), &self.config.policy_tables)?;
             record_seed(connection, &snapshot)
         })
     }
