@@ -155,8 +155,8 @@ where
         self.is_standalone() || self.standalone_hub
     }
 
-    /// The keyed application tables of `main`, the ones a write on a
-    /// standalone replica changes and a relay fans out (R121).
+    /// The keyed physical tables of `main`, the ones a write on a standalone
+    /// replica changes and a relay fans out (R121).
     ///
     /// # Errors
     ///

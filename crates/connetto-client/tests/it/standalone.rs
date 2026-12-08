@@ -232,6 +232,18 @@ async fn the_connection_states_standalone() {
 }
 
 #[test]
+fn the_tables_a_write_changes_are_the_physical_tables_of_the_document() {
+    let mut tables: Vec<String> = open()
+        .standalone_tables()
+        .expect("read the catalog")
+        .into_iter()
+        .filter(|table| !table.starts_with("connetto_"))
+        .collect();
+    tables.sort_unstable();
+    assert_eq!(tables, ["fields_rls", "order_log_rls", "orders_rls"]);
+}
+
+#[test]
 fn every_seeded_row_reads_back_and_fires_no_trigger() {
     let mut connection = open();
     assert_eq!(order_rows(connection.conn()), owned(&SEEDED));
