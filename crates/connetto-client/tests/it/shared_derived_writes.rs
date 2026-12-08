@@ -1392,3 +1392,34 @@ async fn malformed_held_overlay_archive_leaves_the_receiving_identity_unchanged(
     assert_eq!(rows(&mut target), baseline());
     assert_eq!(target.unsynced(), [] as [connetto_client::UnsyncedWrite; 0]);
 }
+
+#[tokio::test]
+async fn a_watch_follows_a_write_to_a_shared_table() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    let (client, pump) = connetto_client::ConnettoClient::with_pump(connection);
+    let pump = tokio::spawn(pump);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut query: connetto_client::LiveQuery<(i64, String, Option<String>)> = client
+            .watch(effects::table.order(effects::id))
+            .await
+            .expect("watch the shared effects");
+        client
+            .write(|database| {
+                diesel::update(effects::table.find(10))
+                    .set(effects::label.eq("edited"))
+                    .execute(database)
+            })
+            .await
+            .expect("edit effect 10");
+        while query.rows().first().map(|row| row.1.as_str()) != Some("edited") {
+            query.changed().await.expect("refresh effect 10");
+        }
+        client.close().await;
+        pump.await.expect("join live pump");
+    })
+    .await
+    .expect("the edit reaches the watch");
+}

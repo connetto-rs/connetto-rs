@@ -268,3 +268,22 @@ async fn a_row_watch_on_a_tab_mirrors_the_table_its_policy_reads() {
     .await
     .unwrap_or_else(|_| panic!("the notes stayed {:?}", rows.rows()));
 }
+
+#[tokio::test]
+async fn a_count_reading_no_table_answers_on_a_standalone_tab_and_mirrors_nothing() {
+    let (client, script, _pump) = tab().await;
+    hub_states_standalone(&client, &script).await;
+    let mut constant = client
+        .watch_value(diesel::select(
+            diesel::dsl::sql::<diesel::sql_types::BigInt>("count(*)"),
+        ))
+        .await
+        .expect("watch a count over no table");
+    settle(&mut constant, 1).await;
+    let _count: LiveValue<i64> = client
+        .watch_value(notes::table.count())
+        .await
+        .expect("watch the note count");
+    let rows = subscription_of(&script, NOTES, 1).await;
+    assert_eq!(subscription_where(&script, 1, |_| true).await, rows);
+}
