@@ -289,8 +289,8 @@ fn a_snapshot_of_another_bundle_is_refused() {
     assert_eq!(build, schema().version());
 }
 
-#[test]
-fn a_seed_row_the_replica_refuses_refuses_the_boot() {
+/// A seed of one `orders` row with no owner, which `NOT NULL` refuses.
+fn ownerless_seed() -> Vec<u8> {
     let table = SimpleTable::new(
         "orders",
         &[("id", ""), ("owner_id", ""), ("quantity", "")],
@@ -306,15 +306,46 @@ fn a_seed_row_the_replica_refuses_refuses_the_boot() {
     let patchset = PatchSet::<SimpleTable, String, Vec<u8>>::new()
         .insert(ownerless)
         .build();
-    let seed = zstd::encode_all(patchset.as_slice(), 3).expect("compress the seed");
-    let snapshot = Snapshot::new(ALICE, schema().version(), seed).expect("serializes");
-    let Err(refused) = builder().standalone(snapshot).open_driven() else {
-        panic!("a seed whose row the replica refuses must refuse the boot");
-    };
-    let ClientError::Standalone(StandaloneRefusal::SeedRefused { table }) = refused else {
-        panic!("expected the seed refusal, got {refused}");
-    };
-    assert_eq!(table, "orders");
+    zstd::encode_all(patchset.as_slice(), 3).expect("compress the seed")
+}
+
+/// A schema whose `orders` table carries no policy, so no split table
+/// renames a seed before it lands.
+fn unsplit() -> SyncSchema {
+    support::bundle(
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, owner_id TEXT NOT NULL, \
+         quantity BIGINT NOT NULL);",
+    )
+}
+
+#[test]
+fn a_seed_row_the_replica_refuses_refuses_the_boot() {
+    for schema in [schema(), unsplit()] {
+        let snapshot =
+            Snapshot::new(ALICE, schema.version(), ownerless_seed()).expect("serializes");
+        let Err(refused) = ClientBuilder::new(schema, NeverDial::<Script>::default())
+            .standalone(snapshot)
+            .open_driven()
+        else {
+            panic!("a seed whose row the replica refuses must refuse the boot");
+        };
+        let ClientError::Standalone(StandaloneRefusal::SeedRefused { table }) = refused else {
+            panic!("expected the seed refusal, got {refused}");
+        };
+        assert_eq!(table, "orders");
+    }
+}
+
+#[test]
+fn a_seed_that_is_no_diffset_is_refused_where_it_lands() {
+    let garbage = zstd::encode_all(&b"not a diffset"[..], 3).expect("compress the seed");
+    let snapshot = Snapshot::new(ALICE, unsplit().version(), garbage).expect("serializes");
+    assert!(matches!(
+        ClientBuilder::new(unsplit(), NeverDial::<Script>::default())
+            .standalone(snapshot)
+            .open_driven(),
+        Err(ClientError::Apply(_))
+    ));
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use sqlite_diff_rs::{ChangeSet, DiffOps, SimpleTable};
 
 use super::{
     ALICE, DOCUMENT, SEEDED, Script, insert_order, logged, order_inserts, order_rows, orders,
-    owned, schema, seed, translated,
+    owned, ownerless_seed, schema, seed, translated, unsplit,
 };
 use crate::support::{self, NeverDial, SharedKeys};
 
@@ -269,13 +269,25 @@ async fn a_file_its_first_boot_left_empty_is_built_again() {
     assert_eq!(order_rows(again.conn()), owned(&SEEDED));
 }
 
-/// A schema whose `orders` table carries no policy, so no split table
-/// renames a seed before the merge reads it.
-fn unsplit() -> SyncSchema {
-    support::bundle(
-        "CREATE TABLE orders (id BIGINT PRIMARY KEY, owner_id TEXT NOT NULL, \
-         quantity BIGINT NOT NULL);",
-    )
+#[tokio::test]
+async fn a_changed_seed_with_a_row_the_replica_refuses_changes_nothing() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let keys = SharedKeys::default();
+    let mut first = booted(dir.path(), &keys).await;
+    insert_order(first.conn(), 3, ALICE).expect("alice adds an order");
+    drop(first);
+    let Err(refused) = boot_from(schema(), ownerless_seed(), dir.path(), keys.clone()).await else {
+        panic!("a changed seed whose row the replica refuses must refuse the boot");
+    };
+    let ClientError::Standalone(StandaloneRefusal::SeedRefused { table }) = refused else {
+        panic!("expected the seed refusal, got {refused}");
+    };
+    assert_eq!(table, "orders");
+    let mut kept = booted(dir.path(), &keys).await;
+    assert_eq!(
+        order_rows(kept.conn()),
+        owned(&[SEEDED[0], SEEDED[1], (3, ALICE, 1)])
+    );
 }
 
 #[tokio::test]
