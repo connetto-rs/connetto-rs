@@ -150,3 +150,38 @@ async fn a_standalone_worker_serves_its_tabs_and_resumes_after_a_reload() {
     let mut count = watch_count(&reloaded).await;
     settle(&mut count, 3, "the replica after a reload").await;
 }
+
+/// Run `step`, failing after 20 seconds.
+async fn within<Output>(step: impl Future<Output = Output>, what: &str) -> Output {
+    let mut step = pin!(step);
+    let mut deadline = pin!(sleep(Duration::from_secs(20)));
+    core::future::poll_fn(|context| {
+        if let Poll::Ready(output) = step.as_mut().poll(context) {
+            return Poll::Ready(output);
+        }
+        assert!(
+            deadline.as_mut().poll(context).is_pending(),
+            "{what}: no answer"
+        );
+        Poll::Pending
+    })
+    .await
+}
+
+#[wasm_bindgen_test]
+async fn a_wake_leaves_a_standalone_worker_serving() {
+    common::clear_the_pool().await;
+    let seed = seed();
+    let leader_lock = format!("connetto-standalone-wake-{}", harness::unique_base());
+
+    let first = attach(&leader_lock, &seed).await;
+    let mut first_count = watch_count(&first).await;
+    settle(&mut first_count, 1, "the seed").await;
+    connetto_web::visibility::report_wake();
+    within(insert_order(&first), "a write after a wake").await;
+    settle(&mut first_count, 2, "a write after a wake").await;
+
+    let second = within(attach(&leader_lock, &seed), "a tab after a wake").await;
+    let mut second_count = within(watch_count(&second), "a watch after a wake").await;
+    settle(&mut second_count, 2, "a tab after a wake").await;
+}
