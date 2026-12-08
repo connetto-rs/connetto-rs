@@ -61,18 +61,17 @@ use diesel::connection::SimpleConnection;
 use diesel::{Connection, SqliteConnection};
 use pg2sqlite::manifest::WrapperKind;
 use pg2sqlite::prelude::{
-    Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, TranslationWarning, UuidRepresentation,
+    ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, TranslationWarning,
+    UuidRepresentation,
 };
 use pg2sqlite::script::{FreshFiles, Script};
 use sql_traits::errors::DeploymentError;
 use sql_traits::prelude::{Deployment, RowField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::{
-    AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, CreateView, DataType,
-    ObjectNamePart, Statement, TableConstraint,
+    AlterTable, AlterTableOperation, CreateTable, CreateView, DataType, ObjectNamePart, Statement,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Location, Token};
+use sqlparser::parser::Parser;
 use thiserror::Error;
 mod acknowledge;
 mod boundary;
@@ -648,7 +647,8 @@ impl<'a> Documents<'a> {
 /// The options are connetto's, not the caller's. They fix the `uuidv4` representation
 /// and function, the `rls_audit` table, the `connetto_write_exempt` and
 /// `connetto_delivering` functions, the `jsonb` functions and collation, the
-/// caller, subjects and bot-list
+/// case folds, the regular expression match, arrays as JSON array text, every
+/// foreign key left to the server, the caller, subjects and bot-list
 /// mappings built from the core constants, and the [`deployment`]
 /// description. `K` names the capability key type,
 /// which fixes the subjects setting and separator the deployment declares.
@@ -732,7 +732,7 @@ fn translated<K: CapabilityKey, Id: BotRegistryIdSql>(
 ) -> Result<TranslationReport, SchemaError> {
     let schema_sql = with_registry::<Id>(documents.schema);
     let policies_sql = documents.policies;
-    let mut translator = parsed_documents(&without_references(&schema_sql)?, "")?;
+    let mut translator = parsed_documents(&schema_sql, "")?;
     let cap = cap_policies_inner(&schema_sql, policies_sql)?;
     // In the order a migration applies them: a role exists before a policy
     // names it, and a grant follows the tables it names.
@@ -798,7 +798,8 @@ fn kind_copy<K: CapabilityKey>(
         .translate_with_report(&options)
         .map_err(|err| SchemaError::Translate(err.to_string()))?;
     let replica_ddl = statements_to_ddl(report.script.iter());
-    validate(&replica_ddl, "replica")?;
+    let functions = helper_functions(&report.script);
+    validate(&replica_ddl, "replica", &functions)?;
     let connection_ddl = connection_program(&report.script)?;
     let manifest = translator
         .translation_manifest(&options)
@@ -816,7 +817,7 @@ fn kind_copy<K: CapabilityKey>(
             helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
         )
         .with_connection_ddl(connection_ddl)
-        .with_helper_functions(helper_functions(report.script))
+        .with_helper_functions(functions)
         .with_shared_tables(shared.iter().cloned());
     if !shared.is_empty() {
         let shared_options =
@@ -835,14 +836,15 @@ fn kind_copy<K: CapabilityKey>(
                     SharedOverlay::new(entry.logical, entry.physical, overlay, shared_write)
                 })
         });
-        let layout = shared_layout(&shared_report.script)?
+        let functions = helper_functions(&shared_report.script);
+        let layout = shared_layout(&shared_report.script, &functions)?
             .with_overlays(overlays)
             .with_helper_tables(
                 helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
             );
         copy = copy
             .with_shared_layout(layout)
-            .with_helper_functions(helper_functions(shared_report.script));
+            .with_helper_functions(functions);
     }
     Ok((copy, report.warnings))
 }
@@ -862,127 +864,6 @@ fn helper_tables(
     })
 }
 
-/// `schema_sql` with every column `REFERENCES` and table `FOREIGN KEY` clause
-/// removed.
-///
-/// A replica is a partial copy, so visibility, paging and eviction all leave
-/// a child without its parent, and SQLite enforcing the server's references
-/// there could only refuse what the server already accepted (R92). A
-/// statement declaring one is rendered back from its parsed form without it,
-/// an `ALTER TABLE` adding nothing else is dropped, and every other statement
-/// passes through as its source text.
-fn without_references(schema_sql: &str) -> Result<String, SchemaError> {
-    let unparsable = |err: ParserError| {
-        SchemaError::Translate(format!("the schema document does not parse: {err}"))
-    };
-    let mut parser = Parser::new(&PostgreSqlDialect {})
-        .try_with_sql(schema_sql)
-        .map_err(unparsable)?;
-    let lines = line_starts(schema_sql);
-    let mut out = String::with_capacity(schema_sql.len());
-    loop {
-        while parser.consume_token(&Token::SemiColon) {}
-        let start = parser.peek_token_ref();
-        if start.token == Token::EOF {
-            return Ok(out);
-        }
-        let from = offset(schema_sql, &lines, start.span.start);
-        let mut statement = parser.parse_statement().map_err(unparsable)?;
-        match drop_references(&mut statement) {
-            Dropped::Nothing => {
-                let to = offset(schema_sql, &lines, parser.get_current_token().span.end);
-                out.push_str(&schema_sql[from..to]);
-            }
-            Dropped::Some => out.push_str(&statement.to_string()),
-            Dropped::All => continue,
-        }
-        out.push_str(";\n");
-    }
-}
-
-/// What removing a statement's references left of it.
-enum Dropped {
-    /// It declared none.
-    Nothing,
-    /// It declared some and keeps the rest.
-    Some,
-    /// It declared nothing else.
-    All,
-}
-
-/// Remove the references `statement` declares.
-fn drop_references(statement: &mut Statement) -> Dropped {
-    let mut dropped = false;
-    match statement {
-        Statement::CreateTable(table) => {
-            table.constraints.retain(|constraint| {
-                let reference = matches!(constraint, TableConstraint::ForeignKey(_));
-                dropped |= reference;
-                !reference
-            });
-            for column in &mut table.columns {
-                dropped |= drop_column_references(column);
-            }
-        }
-        Statement::AlterTable(alter) => {
-            alter.operations.retain_mut(|operation| match operation {
-                AlterTableOperation::AddConstraint {
-                    constraint: TableConstraint::ForeignKey(_),
-                    ..
-                } => {
-                    dropped = true;
-                    false
-                }
-                AlterTableOperation::AddColumn { column_def, .. } => {
-                    dropped |= drop_column_references(column_def);
-                    true
-                }
-                _ => true,
-            });
-            if alter.operations.is_empty() {
-                return Dropped::All;
-            }
-        }
-        _ => {}
-    }
-    if dropped {
-        Dropped::Some
-    } else {
-        Dropped::Nothing
-    }
-}
-
-/// Remove a column's `REFERENCES`, reporting whether it had one.
-fn drop_column_references(column: &mut ColumnDef) -> bool {
-    let before = column.options.len();
-    column
-        .options
-        .retain(|option| !matches!(option.option, ColumnOption::ForeignKey(_)));
-    column.options.len() != before
-}
-
-/// The byte offset each line of `text` starts at.
-fn line_starts(text: &str) -> Vec<usize> {
-    core::iter::once(0)
-        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-        .collect()
-}
-
-/// The byte offset of a tokenizer location, whose line and column both count
-/// from one and whose column counts characters.
-fn offset(text: &str, lines: &[usize], at: Location) -> usize {
-    let line = usize::try_from(at.line)
-        .unwrap_or(usize::MAX)
-        .saturating_sub(1);
-    let column = usize::try_from(at.column)
-        .unwrap_or(usize::MAX)
-        .saturating_sub(1);
-    let start = lines.get(line).copied().unwrap_or(text.len());
-    text[start..]
-        .char_indices()
-        .nth(column)
-        .map_or(text.len(), |(at, _)| start + at)
-}
 /// The local tier a build translates beside its synced schema, and the
 /// directory of its exports the build reads its tier history from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1098,25 +979,30 @@ fn translate_tier(tier_sql: &str) -> Result<TranslatedTier, SchemaError> {
         .translate_with_report(&options)
         .map_err(|err| SchemaError::Translate(err.to_string()))?;
     let ddl = statements_to_ddl(report.script.iter());
-    validate(&ddl, "local tier")?;
+    let functions = helper_functions(&report.script);
+    validate(&ddl, "local tier", &functions)?;
     let manifest = tier
         .translation_manifest(&options)
         .map_err(|error| SchemaError::Translate(error.to_string()))?;
     Ok(TranslatedTier {
         ddl,
-        functions: helper_functions(report.script).collect(),
+        functions,
         helpers: helper_tables(manifest.helpers, "connetto_local").collect(),
     })
 }
 
 /// The helpers `script` calls as table-valued functions, as a bundle carries them.
-fn helper_functions(script: Script) -> impl Iterator<Item = HelperFunction<String>> {
-    script.functions.into_iter().map(|function| HelperFunction {
-        name: function.name,
-        parameters: function.parameters,
-        columns: function.columns,
-        body: function.body.to_string(),
-    })
+fn helper_functions(script: &Script) -> Vec<HelperFunction<String>> {
+    script
+        .functions
+        .iter()
+        .map(|function| HelperFunction {
+            name: function.name.clone(),
+            parameters: function.parameters.clone(),
+            columns: function.columns.clone(),
+            body: function.body.to_string(),
+        })
+        .collect()
 }
 
 /// Print a rerun trigger for the history directory and every file in it,
@@ -1278,8 +1164,10 @@ pub(crate) fn emit_to<K: CapabilityKey, Id: BotRegistryIdSql>(
 
 /// The fixed option set every document translates under: the `uuidv4`
 /// representation and function, the `rls_audit` table, the
-/// `connetto_write_exempt` and `connetto_delivering` functions and
-/// connetto's `jsonb` functions and collation.
+/// `connetto_write_exempt` and `connetto_delivering` functions, connetto's
+/// `jsonb` functions and collation, its case folds and its regular expression
+/// match, arrays stored as JSON array text, with every foreign key left to the
+/// server.
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
@@ -1288,6 +1176,10 @@ fn options() -> Pg2SqliteOptions {
         .with_rls_exemption_function(WRITE_EXEMPTION_FUNCTION)
         .with_delivery_function(DELIVERY_FUNCTION)
         .with_jsonb_functions(connetto_core::schema::jsonb_functions())
+        .with_case_fold_functions(connetto_core::schema::case_fold_functions())
+        .with_regex_functions(connetto_core::schema::regex_functions())
+        .with_array_representation(ArrayRepresentation::Json)
+        .with_foreign_keys_omitted()
 }
 
 /// The pg2sqlite options a client's query reverse translates under on the
@@ -1335,7 +1227,8 @@ pub fn query_options<K: CapabilityKey>(
 /// of the replica, and one it can only read is read-only there. The replica
 /// runs every trigger whole, so a client sees the rows its writes derive at
 /// once, and keeps the marked rows out of its upload, so a client write never
-/// uploads a row its caller may not insert.
+/// uploads a row its caller may not insert. The source's seed rows stay on
+/// the server, which syncs them, since a copy is always created empty.
 ///
 /// # Errors
 ///
@@ -1348,7 +1241,8 @@ fn kind_options<K: CapabilityKey>(
 ) -> Result<Pg2SqliteOptions, SchemaError> {
     Ok(query_options::<K>(reader_role, kind_roles, unset_settings)?
         .with_acting_role(kind_roles.role(kind))
-        .with_server_derived_write_function(DERIVED_WRITE_FUNCTION))
+        .with_server_derived_write_function(DERIVED_WRITE_FUNCTION)
+        .with_seed_rows_omitted())
 }
 
 /// Parse the documents into one translator, in the given order.
@@ -1446,7 +1340,8 @@ fn statements_to_ddl<'a>(statements: impl Iterator<Item = &'a Statement>) -> Str
 }
 
 /// A throwaway in-memory database with connetto's `jsonb` functions and
-/// collation registered, as every replica connection has them.
+/// collation, case folds and regular expression match registered, as every
+/// replica connection has them.
 fn probe(tier: &'static str) -> Result<SqliteConnection, SchemaError> {
     let refused = |detail: String| SchemaError::Sqlite { tier, detail };
     let mut probe =
@@ -1454,17 +1349,45 @@ fn probe(tier: &'static str) -> Result<SqliteConnection, SchemaError> {
     connetto_core::schema::jsonb_functions()
         .register(&mut probe)
         .map_err(|err| refused(err.to_string()))?;
+    connetto_core::schema::case_fold_functions()
+        .register(&mut probe)
+        .map_err(|err| refused(err.to_string()))?;
+    connetto_core::schema::regex_functions()
+        .register(&mut probe)
+        .map_err(|err| refused(err.to_string()))?;
     Ok(probe)
 }
 
 /// Apply `ddl` to a [`probe`] and fail when SQLite refuses it.
-fn validate(ddl: &str, tier: &'static str) -> Result<(), SchemaError> {
-    probe(tier)?
-        .batch_execute(ddl)
-        .map_err(|err| SchemaError::Sqlite {
+fn validate(
+    ddl: &str,
+    tier: &'static str,
+    functions: &[HelperFunction<String>],
+) -> Result<(), SchemaError> {
+    let mut probe = probe(tier)?;
+    register_helper_functions(&mut probe, tier, functions)?;
+    probe.batch_execute(ddl).map_err(|err| SchemaError::Sqlite {
+        tier,
+        detail: err.to_string(),
+    })
+}
+
+/// Registers the helpers a program calls as table-valued functions on
+/// `probe`, as every replica connection registers them before running it.
+fn register_helper_functions(
+    probe: &mut SqliteConnection,
+    tier: &'static str,
+    functions: &[HelperFunction<String>],
+) -> Result<(), SchemaError> {
+    functions.iter().try_for_each(|function| {
+        function.register(probe).map_err(|err| SchemaError::Sqlite {
             tier,
-            detail: err.to_string(),
+            detail: format!(
+                "the helper function {} cannot be registered: {err}",
+                function.name
+            ),
         })
+    })
 }
 
 /// The views a translation creates, read off the `CREATE VIEW` statements it
@@ -1495,7 +1418,10 @@ fn connection_program(script: &Script) -> Result<String, SchemaError> {
 /// The shared store's four lifecycle programs, compiled from the shared
 /// translation's script and validated against a throwaway database with the
 /// store attached.
-fn shared_layout(script: &Script) -> Result<SharedLayout, SchemaError> {
+fn shared_layout(
+    script: &Script,
+    functions: &[HelperFunction<String>],
+) -> Result<SharedLayout, SchemaError> {
     let fresh_both = selection(script, FreshFiles::Both, "the both-fresh program")?;
     let fresh_main = selection(script, FreshFiles::Main, "the main-fresh program")?;
     let fresh_shared = selection(script, FreshFiles::Attached, "the shared-fresh program")?;
@@ -1503,7 +1429,7 @@ fn shared_layout(script: &Script) -> Result<SharedLayout, SchemaError> {
     // The both-fresh program creates every file object, so applying it to a
     // throwaway database with the store attached is what proves SQLite accepts
     // the placement.
-    validate_shared(&fresh_both)?;
+    validate_shared(&fresh_both, functions)?;
     Ok(SharedLayout::new(
         fresh_both,
         fresh_main,
@@ -1526,9 +1452,10 @@ fn selection(
 
 /// Apply `program` to a [`probe`] with the shared store attached, failing
 /// when SQLite refuses it.
-fn validate_shared(program: &str) -> Result<(), SchemaError> {
+fn validate_shared(program: &str, functions: &[HelperFunction<String>]) -> Result<(), SchemaError> {
     let tier = "shared store";
     let mut probe = probe(tier)?;
+    register_helper_functions(&mut probe, tier, functions)?;
     probe
         .batch_execute("ATTACH ':memory:' AS connetto_shared")
         .and_then(|()| probe.batch_execute(program))
@@ -3602,6 +3529,12 @@ mod tests {
         connetto_core::schema::jsonb_functions()
             .register(conn)
             .expect("register the jsonb functions");
+        connetto_core::schema::case_fold_functions()
+            .register(conn)
+            .expect("register the case folds");
+        connetto_core::schema::regex_functions()
+            .register(conn)
+            .expect("register the regular expression match");
         exemption
     }
 
