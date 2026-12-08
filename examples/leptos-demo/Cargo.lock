@@ -695,6 +695,7 @@ version = "0.0.0"
 dependencies = [
  "connetto-core",
  "diesel",
+ "libsqlite3-sys",
  "pg2sqlite",
  "serde",
  "sql-traits",
@@ -2671,12 +2672,12 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#76bafb771d431a6d9da8ac7d2f30f8a7cb6e2080"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#8a412a711d54860ac0fdbae3bd2778cfbcc67f20"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
  "sql-traits",
- "sql-values 0.8.0",
+ "sql-values 0.9.0",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
@@ -2688,11 +2689,11 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#76bafb771d431a6d9da8ac7d2f30f8a7cb6e2080"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#8a412a711d54860ac0fdbae3bd2778cfbcc67f20"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
- "sql-values 0.8.0",
+ "sql-values 0.9.0",
 ]
 
 [[package]]
@@ -3850,14 +3851,14 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d1cef43175b3d5fc97a5c27bd5fc41547b1bddc8"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d1ff3a5941cd6a8b84835a394b4cd965046968d4"
 dependencies = [
  "geometric-traits",
  "once_cell",
  "recursive",
  "serde",
  "sha2",
- "sql-values 0.8.0",
+ "sql-values 0.9.0",
  "sqlparser",
  "sqlparser-canonicalize",
  "sqlparser-expr-eval",
@@ -3884,8 +3885,8 @@ dependencies = [
 
 [[package]]
 name = "sql-values"
-version = "0.8.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#b858b06d914f15d3c2e4ac4d8cce4570186d36b1"
+version = "0.9.0"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#ade15f6ad5b608f44ce311ba1d8597efaa03b958"
 dependencies = [
  "jiff",
  "thiserror 2.0.21",
@@ -3955,7 +3956,7 @@ source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#
 dependencies = [
  "recursive",
  "seahash",
- "sql-values 0.8.0",
+ "sql-values 0.9.0",
  "sqlparser",
  "sqlparser-expr-eval",
  "thiserror 2.0.21",
@@ -3964,12 +3965,12 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#cc24d815ad5b881f447453369175210e512f23ca"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f953ec157340465a317e4950d7d6c84c54675ca8"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
- "sql-values 0.8.0",
+ "sql-values 0.9.0",
  "sqlparser",
 ]
 
@@ -3998,7 +3999,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#d4e04790587ecee76141c9ac8ee8d5e1da99a128"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#648830e9f10b240c89c4908dc76713fbae07a10e"
 dependencies = [
  "proc-macro2",
  "quote",
