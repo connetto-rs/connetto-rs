@@ -944,6 +944,10 @@ impl RelayHub {
         };
         let (events_tx, events_rx) = unbounded_channel();
         let (changes, _) = tokio::sync::broadcast::channel(STANDALONE_CHANGES);
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the gate takes an `Arc` on every target, and a hub stays on one wasm thread"
+        )]
         let gate = Rc::new(GateController::new(Arc::new(HubGateSink {
             events: events_tx.clone(),
         })));

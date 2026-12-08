@@ -610,6 +610,20 @@ fn a_recorded_colleague_write_names_what_it_changed_under_logical_names() {
 }
 
 #[test]
+fn a_recorded_colleague_write_that_changes_no_row_names_nothing() {
+    let mut connection = open();
+    let (updated, changeset) = connection
+        .write_as_recorded(&Colleague::person(BOB), |connection| {
+            diesel::update(orders::table.filter(orders::id.eq(999)))
+                .set(orders::quantity.eq(5))
+                .execute(connection)
+        })
+        .expect("a write matching no row lands");
+    assert_eq!(updated, 0);
+    assert_eq!(changeset, Vec::<u8>::new());
+}
+
+#[test]
 fn a_trigger_refuses_the_colleagues_write_to_a_field_the_visitor_holds() {
     let mut connection = open();
     connection
