@@ -48,6 +48,8 @@ homepage = "https://github.com/connetto-rs/connetto-rs"
 connetto-core = { path = "crates/connetto-core", version = "0.0.0" }
 connetto-exchange = { path = "crates/connetto-exchange", version = "0.0.0" }
 connetto-translate = { path = "crates/connetto-translate", version = "0.0.0" }
+# The deployment schema connetto runs on, its SQL read from the checked out repository.
+connetto-schema-source = { git = "https://github.com/connetto-rs/connetto-schema", branch = "main" }
 arc-swap = "1.9"
 # The push token a client binds to its session and the server sends to, with
 # its `serde` so it rides the control plane and the binding table.

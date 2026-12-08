@@ -17,13 +17,16 @@ workspace = true
 [dependencies]
 # The shape reader the generated boundaries are diffed with needs SQLite, and
 # the validation connection registers the `jsonb` set every replica has.
-connetto-core = { workspace = true, features = ["sqlite-shape", "sqlite-jsonb"] }
+connetto-core = { workspace = true, features = ["sqlite-shape", "sqlite-functions"] }
 # Tracked on main, the same way the other root crates track it.
 pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", default-features = false, features = ["std"] }
 # The deployment description both translators read, built once here.
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
 # Applies the translated DDL to a throwaway database so a bad translation fails the build.
 diesel = { workspace = true, features = ["returning_clauses_for_sqlite_3_35"] }
+# The SQLite the clients ship, so the throwaway database judges the DDL as a
+# replica does, whatever SQLite the build host has.
+libsqlite3-sys = { version = ">=0.40, <0.41", features = ["bundled"] }
 # View names and policy reads are read off the AST, resolved by the root patch blocks.
 sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
 thiserror.workspace = true
@@ -32,6 +35,7 @@ toml = "0.8"
 serde = { workspace = true }
 
 [dev-dependencies]
+connetto-schema-source.workspace = true
 connetto-demo-deployment = { path = "../../examples/deployment" }
 # The history directories the boundary and emit tests keep.
 tempfile = "3"

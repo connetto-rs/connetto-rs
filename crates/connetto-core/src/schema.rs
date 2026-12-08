@@ -197,10 +197,36 @@ pub const JSONB_COLLATION: &str = "connetto_jsonb";
 /// pg2sqlite's `jsonb` functions and collation under [`JSONB_FUNCTION`],
 /// [`JSONB_TEXT_FUNCTION`] and [`JSONB_COLLATION`], the set the translation
 /// names and every replica connection registers.
-#[cfg(feature = "sqlite-jsonb")]
+#[cfg(feature = "sqlite-functions")]
 #[must_use]
 pub fn jsonb_functions() -> pg2sqlite_runtime::JsonbFunctions {
     pg2sqlite_runtime::JsonbFunctions::new(JSONB_FUNCTION, JSONB_TEXT_FUNCTION, JSONB_COLLATION)
+}
+
+/// The SQLite function a translated `lower` calls, folding as the server does.
+pub const LOWER_FUNCTION: &str = "connetto_lower";
+
+/// The SQLite function a translated `upper` calls, folding as the server does.
+pub const UPPER_FUNCTION: &str = "connetto_upper";
+
+/// pg2sqlite's case folds under [`LOWER_FUNCTION`] and [`UPPER_FUNCTION`],
+/// which the translation names and every replica connection registers.
+#[cfg(feature = "sqlite-functions")]
+#[must_use]
+pub fn case_fold_functions() -> pg2sqlite_runtime::CaseFoldFunctions {
+    pg2sqlite_runtime::CaseFoldFunctions::new(LOWER_FUNCTION, UPPER_FUNCTION)
+}
+
+/// The SQLite function a translated `~` and `!~` call, matching as the server
+/// does.
+pub const REGEX_FUNCTION: &str = "connetto_regex_match";
+
+/// pg2sqlite's regular expression match under [`REGEX_FUNCTION`], which the
+/// translation names and every replica connection registers.
+#[cfg(feature = "sqlite-functions")]
+#[must_use]
+pub fn regex_functions() -> pg2sqlite_runtime::RegexFunctions {
+    pg2sqlite_runtime::RegexFunctions::new(REGEX_FUNCTION)
 }
 
 /// The table the RLS translation's monitoring triggers write violations to.
