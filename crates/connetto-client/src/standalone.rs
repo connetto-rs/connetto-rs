@@ -333,7 +333,7 @@ where
 ///
 /// [`StandaloneRefusal::SeedRefused`] naming the refusing table, and
 /// [`ClientError::Apply`] when the apply fails otherwise.
-pub(super) fn land_seed(
+fn land_seed(
     connection: &mut SqliteConnection,
     seed: Option<&[u8]>,
     tables: &crate::PolicyTables,
