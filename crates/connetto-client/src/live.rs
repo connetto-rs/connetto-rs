@@ -405,6 +405,24 @@ fn whole_table_specs(local: &HashSet<String>, tables: &HashSet<String>) -> Vec<S
         .collect()
 }
 
+/// The tables a relay tab's watch over `sql` reads through its views and
+/// policies beyond the `named` ones, which the tab mirrors too since its hub
+/// serves only the tables a subscription names, and none on any other
+/// connection.
+fn read_beyond<T: Transport>(
+    conn: &mut ConnettoConnection<T>,
+    sql: &str,
+    binds: &[SqliteValue],
+    named: &HashSet<String>,
+) -> Result<HashSet<String>, ClientError> {
+    if !conn.is_relay_mirror() {
+        return Ok(HashSet::new());
+    }
+    let mut read = conn.tables_read(&inline_binds(sql, binds)?)?;
+    read.retain(|table| !named.contains(table));
+    Ok(read)
+}
+
 /// The lowercased tables a row subscription's rows come from, its outer
 /// query's own `FROM` and `JOIN`s, or `None` for an aggregate, whose answer
 /// rests in its own `_connetto_stat_<query_id>` table. A membership term's
@@ -1881,7 +1899,8 @@ where
         // Refused before the first local read, which the replica would fail
         // on a table this kind's copy lacks.
         state.conn.refuse_withheld(&parsed.tables)?;
-        let tables = parsed.tables;
+        let mut tables = parsed.tables;
+        let beyond = read_beyond(&mut state.conn, &sql, &binds, &tables)?;
         let seq = self.shared.next_live.fetch_add(1, Ordering::Relaxed);
         let sub_id = format!("live-{seq}");
 
@@ -1913,9 +1932,11 @@ where
         // handle: the requirement is that the synced side stays live and
         // covering while the handle exists, and whole-table subscribe is the
         // disposable v1 mechanism (predicate pushdown is a later refinement).
-        let specs = wire_subscriptions(state.conn.local_tables(), &tables, || {
+        let mut specs = wire_subscriptions(state.conn.local_tables(), &tables, || {
             SubscriptionSpec::new(sql).with_binds(binds)
         });
+        specs.extend(whole_table_specs(state.conn.local_tables(), &beyond));
+        tables.extend(beyond);
         let mut wire_ids = Vec::with_capacity(specs.len());
         for spec in specs {
             let wire_id = attach_wire(state, &self.shared, &sub_id, spec, grace).await?;
@@ -2375,14 +2396,15 @@ where
                     return Err(ClientError::Session(refusal.to_owned()));
                 }
             }
+            let mut tables = parsed.tables;
+            tables.extend(read_beyond(&mut state.conn, &sql, &binds, &tables)?);
             let inlined = inline_binds(&sql, &binds)?;
             let mut local = local_answer(inlined, run_local, Arc::clone(&answer));
             local(&mut state.conn)?;
-            let wire_ids =
-                attach_mirror_tables(&mut state, &self.shared, &sub_id, &parsed.tables).await?;
+            let wire_ids = attach_mirror_tables(&mut state, &self.shared, &sub_id, &tables).await?;
             state.registry.push(LiveEntry {
                 sub_id: sub_id.clone(),
-                tables: parsed.tables,
+                tables,
                 refresh: local_refresh(local, tx),
                 wire_ids,
             });
@@ -2390,13 +2412,10 @@ where
         }
 
         let local = if state.conn.is_relay_mirror() {
-            let (query, query_binds, tables, publish, changed) = (
-                sql.clone(),
-                binds.clone(),
-                parsed.tables.clone(),
-                Arc::clone(&answer),
-                tx.clone(),
-            );
+            let mut tables = parsed.tables;
+            tables.extend(read_beyond(&mut state.conn, &sql, &binds, &tables)?);
+            let (query, query_binds, publish, changed) =
+                (sql.clone(), binds.clone(), Arc::clone(&answer), tx.clone());
             let run_local = match tier {
                 ComputedTier::Local(run_local) | ComputedTier::Refused { run_local, .. } => {
                     run_local

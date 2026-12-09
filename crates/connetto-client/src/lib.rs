@@ -2980,6 +2980,39 @@ struct ExportKeyRow {
     key_columns: i64,
 }
 
+/// One step of a statement's `EXPLAIN` program, the cursor opens among them.
+#[derive(diesel::QueryableByName)]
+struct PlanStep {
+    /// The step's opcode.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    opcode: String,
+    /// The root page an open reads.
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    p2: i32,
+    /// The index of the database holding that root page.
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    p3: i32,
+}
+
+/// One database of `PRAGMA database_list`.
+#[derive(diesel::QueryableByName)]
+struct PlannedDatabase {
+    /// The database's index, the one a [`PlanStep`] names.
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    seq: i32,
+    /// The database's schema name.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    name: String,
+}
+
+/// The table a root page belongs to.
+#[derive(diesel::QueryableByName)]
+struct PlannedTable {
+    /// The table, the one an index root page indexes included.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    tbl_name: String,
+}
+
 /// Every row of one schema, as the change record an import applies.
 ///
 /// The rows are diffed against empty twins, which is what the relay does to
@@ -13131,31 +13164,16 @@ where
     /// for the live-query refresh: a query narrowed through a membership
     /// still has to re-run when the membership moves (R27).
     pub(crate) fn take_changed_unfiltered(&mut self) -> Vec<String> {
-        let tables = &self.config.policy_tables;
-        let overlays = self
-            .config
-            .shared_layout
-            .as_ref()
-            .map_or(&[][..], |layout| layout.overlays());
-        let internal_tables = &self.internal_tables;
-        let mut named: Vec<String> = self
+        let this: &Self = self;
+        let mut named: Vec<String> = this
             .changed
             .lock()
             .map(|mut set| {
                 set.iter_mut()
                     .flat_map(|(schema, names)| {
-                        let excluded = internal_tables.get(schema);
-                        names.drain().filter(move |name| {
-                            !excluded.is_some_and(|tables| tables.contains(name))
-                        })
-                    })
-                    .filter(|name| !is_internal_table(name))
-                    .map(|name| match tables.logical(&name) {
-                        Some(logical) => logical.to_owned(),
-                        None => overlays
-                            .iter()
-                            .find(|overlay| overlay.overlay().eq_ignore_ascii_case(&name))
-                            .map_or(name, |overlay| overlay.logical().to_owned()),
+                        names
+                            .drain()
+                            .filter_map(move |name| this.application_name(schema, name))
                     })
                     .collect()
             })
@@ -13163,6 +13181,77 @@ where
         named.sort();
         named.dedup();
         named
+    }
+
+    /// The name the application reads table `name` of `schema` by, or `None`
+    /// for a table the replica keeps for itself.
+    fn application_name(&self, schema: &str, name: String) -> Option<String> {
+        if is_internal_table(&name)
+            || self
+                .internal_tables
+                .get(schema)
+                .is_some_and(|tables| tables.contains(&name))
+        {
+            return None;
+        }
+        if let Some(logical) = self.config.policy_tables.logical(&name) {
+            return Some(logical.to_owned());
+        }
+        let overlays = self
+            .config
+            .shared_layout
+            .as_ref()
+            .map_or(&[][..], |layout| layout.overlays());
+        Some(
+            overlays
+                .iter()
+                .find(|overlay| overlay.overlay().eq_ignore_ascii_case(&name))
+                .map_or(name, |overlay| overlay.logical().to_owned()),
+        )
+    }
+
+    /// The lowercased application tables SQLite reads to answer `sql`, through
+    /// every view and policy it expands, read off the statement's own plan.
+    /// A `temp` table is the connection's own and never among them.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the statement cannot be planned or the catalog
+    /// read.
+    pub(crate) fn tables_read(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
+        let steps: Vec<PlanStep> =
+            diesel::sql_query(format!("EXPLAIN {sql}")).load(&mut self.db)?;
+        let mut pages: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        for step in steps {
+            if matches!(step.opcode.as_str(), "OpenRead" | "ReopenIdx") {
+                pages.entry(step.p3).or_default().push(step.p2.to_string());
+            }
+        }
+        let mut tables = HashSet::new();
+        if pages.is_empty() {
+            return Ok(tables);
+        }
+        let databases: Vec<PlannedDatabase> =
+            diesel::sql_query("PRAGMA database_list").load(&mut self.db)?;
+        for database in databases
+            .into_iter()
+            .filter(|database| database.name != "temp")
+        {
+            let Some(roots) = pages.get(&database.seq) else {
+                continue;
+            };
+            let read: Vec<PlannedTable> = diesel::sql_query(format!(
+                "SELECT tbl_name FROM {}.sqlite_master WHERE rootpage IN ({})",
+                quote_ident(&database.name),
+                roots.join(", ")
+            ))
+            .load(&mut self.db)?;
+            tables.extend(read.into_iter().filter_map(|table| {
+                self.application_name(&database.name, table.tbl_name)
+                    .map(|name| name.to_lowercase())
+            }));
+        }
+        Ok(tables)
     }
 
     /// Close the transport.

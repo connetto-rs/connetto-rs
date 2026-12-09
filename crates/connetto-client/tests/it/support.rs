@@ -525,6 +525,60 @@ pub fn key_gated_notes() -> SyncSchema {
     )
 }
 
+/// A document whose `notes` show only the rows of a team some `members` row
+/// names, so a read of `notes` reads `members` through the policy.
+pub const TEAM_NOTES: &str = "-- connetto:major 1
+CREATE TABLE members (
+    id BIGINT PRIMARY KEY,
+    team_id TEXT NOT NULL
+);
+
+ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY members_select ON members FOR SELECT USING (true);
+
+CREATE POLICY members_insert ON members FOR INSERT WITH CHECK (true);
+
+CREATE TABLE notes (
+    id BIGINT PRIMARY KEY,
+    team_id TEXT NOT NULL
+);
+
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY notes_select ON notes
+    FOR SELECT
+    USING (team_id IN (SELECT team_id FROM members));
+";
+
+/// The schema the translation of `document` builds.
+pub fn translated(document: &str) -> SyncSchema {
+    SyncSchema::new(
+        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
+            connetto_translate::Documents::new(
+                document,
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+        )
+        .expect("translate the sources"),
+    )
+}
+
+/// One `(id, team_id)` row of a [`TEAM_NOTES`] table, as a snapshot inserts it.
+pub fn team_row(table: &str, id: i64, team: &str) -> Insert<SimpleTable, String, Vec<u8>> {
+    Insert::from(SimpleTable::new(
+        table,
+        &[("id", ""), ("team_id", "")],
+        &[0],
+    ))
+    .set(0, Value::Integer(id))
+    .expect("set id")
+    .set(1, Value::Text(team.to_owned()))
+    .expect("set team_id")
+}
+
 /// A tab mirror of [`key_gated_notes`] attached to a scripted relay that has
 /// acknowledged it, its pump running.
 pub async fn relay_tab() -> (
@@ -532,15 +586,25 @@ pub async fn relay_tab() -> (
     Script,
     tokio::task::JoinHandle<()>,
 ) {
+    relay_tab_of(key_gated_notes()).await
+}
+
+/// A tab mirror of `schema` attached to a scripted relay that has
+/// acknowledged it, its pump running.
+pub async fn relay_tab_of(
+    schema: SyncSchema,
+) -> (
+    connetto_client::ConnettoClient<Script>,
+    Script,
+    tokio::task::JoinHandle<()>,
+) {
     let script = Script::default();
     script.say(handshake_ack());
-    let mut conn = connetto_client::ClientBuilder::new(
-        key_gated_notes().relay_mirror(),
-        NeverDial::<Script>::default(),
-    )
-    .with_client_id("tab")
-    .open_driven()
-    .expect("the mirror opens");
+    let mut conn =
+        connetto_client::ClientBuilder::new(schema.relay_mirror(), NeverDial::<Script>::default())
+            .with_client_id("tab")
+            .open_driven()
+            .expect("the mirror opens");
     conn.attach(script.clone())
         .await
         .expect("the relay acknowledges the tab");
