@@ -1839,7 +1839,8 @@ where
         }
     }
 
-    /// Probe the standing link and recover when the probe cannot be sent.
+    /// Probe the standing link and recover when the probe cannot be sent, a
+    /// standalone hub having no link to probe.
     async fn catch_up<F, S>(
         &mut self,
         reconnect: Option<&mut HubReconnect<F, S>>,
@@ -1849,6 +1850,9 @@ where
         F: TransportFactory<Transport = U>,
         S: Sleeper,
     {
+        if self.worker.is_standalone() {
+            return Ok(true);
+        }
         match self.worker.probe_now().await {
             Ok(()) if self.worker.is_connected() => Ok(true),
             Ok(()) => {
