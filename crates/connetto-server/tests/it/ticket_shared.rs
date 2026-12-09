@@ -42,24 +42,24 @@ pub(crate) const KEY_GRANT: &str = "key:k1";
 
 /// The predicate every identity-only case installs: the fixture's
 /// `connetto_visible_files` admits a file when the bound identity is alice.
-pub(crate) const ADMITS_ALICE: &str = "current_setting('app.user_id', true) = 'alice'";
+pub(crate) const ADMITS_ALICE: &str =
+    "current_setting('app.user_id', true) = 'f7d8be13-2a72-5104-bd02-7a5964737a91'";
 
 /// Admits when [`KEY_GRANT`]'s subject is among the packed subjects, in the
 /// `ANY(string_to_array(..))` form chapter 12 gives a capability predicate.
 pub(crate) const ADMITS_KEY: &str =
     "'key:k1' = ANY(string_to_array(current_setting('app.subjects', true), ','))";
 
-/// Admits a caller whose identity is bound to the empty string, the blank
-/// identity chapter 08 forbids. An unbound setting reads as NULL and fails
-/// this comparison, so only a path that binds `""` is admitted here.
-pub(crate) const ADMITS_BLANK_IDENTITY: &str = "current_setting('app.user_id', true) = ''";
+/// Admits the file when its owner, alice, is the bound identity read as a UUID.
+/// An anonymous caller binds `''`, which reads as NULL and owns nothing.
+pub(crate) const ADMITS_ALICES_FILE: &str = "'f7d8be13-2a72-5104-bd02-7a5964737a91'::uuid = NULLIF(current_setting('app.user_id', true), '')::uuid";
 
 /// Admits either half, which is the union row of chapter 08's arrival table.
-pub(crate) const ADMITS_ALICE_OR_KEY: &str = "current_setting('app.user_id', true) = 'alice' OR 'key:k1' = ANY(string_to_array(current_setting('app.subjects', true), ','))";
+pub(crate) const ADMITS_ALICE_OR_KEY: &str = "current_setting('app.user_id', true) = 'f7d8be13-2a72-5104-bd02-7a5964737a91' OR 'key:k1' = ANY(string_to_array(current_setting('app.subjects', true), ','))";
 
 /// [`ADMITS_ALICE`] for a deployment that named its own identity setting.
 pub(crate) const ADMITS_ALICE_UNDER_OWN_SETTING: &str =
-    "current_setting('app.who', true) = 'alice'";
+    "current_setting('app.who', true) = 'f7d8be13-2a72-5104-bd02-7a5964737a91'";
 
 /// The setting name [`ADMITS_ALICE_UNDER_OWN_SETTING`] reads.
 pub(crate) const OWN_SETTING: &str = "app.who";
@@ -344,7 +344,7 @@ pub(crate) async fn setup_slow_reader(fixture: &Fixture) -> Pool<AsyncPgConnecti
                  PERFORM pg_sleep(2); \
                  RETURN ARRAY( \
                      SELECT id FROM unnest(file_ids) AS id \
-                     WHERE current_setting('app.user_id', true) = 'alice' \
+                     WHERE current_setting('app.user_id', true) = 'f7d8be13-2a72-5104-bd02-7a5964737a91' \
                  ); \
              END; $$",
             "GRANT USAGE ON SCHEMA public TO app_reader",
@@ -391,7 +391,15 @@ pub(crate) async fn do_handshake_with(
 
 /// Complete a handshake for `identity`, presenting its login grant.
 pub(crate) async fn do_handshake(client: &mut LoopbackTransport, identity: &str) {
-    do_handshake_with(client, identity, &[&format!("user:{identity}")]).await;
+    do_handshake_with(
+        client,
+        identity,
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user(identity)
+        )],
+    )
+    .await;
 }
 
 /// Complete an anonymous handshake, presenting no grant at all.
@@ -422,7 +430,7 @@ pub(crate) async fn request_ticket_for(
             request_id: request_id.to_owned(),
             file_id,
             verb,
-            for_owner: for_owner.map(ToOwned::to_owned),
+            for_owner: for_owner.map(connetto_test_harness::ids::user),
         }))
         .await
         .expect("send ticket request");
@@ -443,7 +451,6 @@ pub(crate) type TicketManager<S> = SessionManager<
     NoConnector,
     InMemoryOplog,
     String,
-    String,
     S,
 >;
 
@@ -457,7 +464,7 @@ pub(crate) fn build_manager_named_setting<
 >(
     reader_pool: Pool<AsyncPgConnection>,
     roster: RosterAuth,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     signer: S,
     user_setting: &str,
 ) -> Arc<TicketManager<S>> {
@@ -478,7 +485,7 @@ pub(crate) fn build_manager_answering<
 >(
     reader_pool: Pool<AsyncPgConnection>,
     roster: RosterAuth,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     signer: S,
     user_setting: &str,
     authority: Arc<dyn HandshakeAuthority>,
@@ -544,7 +551,7 @@ pub(crate) fn build_manager_with_guard<
 >(
     reader_pool: Pool<AsyncPgConnection>,
     roster: RosterAuth,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     signer: S,
 ) -> Arc<TicketManager<S>> {
     build_manager_named_setting(reader_pool, roster, guard, signer, DEFAULT_USER_SETTING)
@@ -626,7 +633,10 @@ pub(crate) async fn open_session_with_handshake<S: ContentTicketSigner + Send + 
         signer,
         throttle,
         identity,
-        &[&format!("user:{identity}")],
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user(identity)
+        )],
     )
     .await
 }

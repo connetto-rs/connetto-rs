@@ -34,7 +34,7 @@ diesel::table! {
     }
 }
 
-connetto_client::connetto_bot_tables!(String, diesel::sql_types::Text);
+connetto_client::connetto_bot_tables!();
 
 /// The in-process client, offline, so a written change stays local.
 fn client() -> ConnettoConnection<LoopbackTransport> {
@@ -58,18 +58,20 @@ async fn install_lands_connettos_rows_and_the_membership_row_as_one_change() {
             .transaction::<(), ClientError, _>(|tx| {
                 install::<ConnettoBots, _>(
                     tx,
-                    Install {
-                        installation: "inst-1".to_owned(),
+                    &Install {
+                        installation: connetto_test_harness::ids::user("inst-1"),
                         bot,
-                        owner: "owner-1".to_owned(),
+                        owner: connetto_test_harness::ids::user("owner-1"),
                         accepted_version: 1,
                         optional_tables: vec!["orders".to_owned()],
                     },
                 )?;
                 diesel::insert_into(membership::table)
                     .values((
-                        membership::installation.eq("inst-1"),
-                        membership::member.eq("owner-1"),
+                        membership::installation
+                            .eq(connetto_test_harness::ids::user("inst-1").to_string()),
+                        membership::member
+                            .eq(connetto_test_harness::ids::user("owner-1").to_string()),
                     ))
                     .execute(tx)?;
                 Ok(())
@@ -96,21 +98,25 @@ async fn install_lands_connettos_rows_and_the_membership_row_as_one_change() {
         "the change names the app's membership row: {tables:?}"
     );
     // The rows are durable in the replica.
-    let installations: Vec<(String, Vec<u8>, String, i32)> = connetto_installations::table
-        .load(replica)
-        .expect("the installation loads");
+    let installations: Vec<(rosetta_uuid::Uuid, Vec<u8>, rosetta_uuid::Uuid, i32)> =
+        connetto_installations::table
+            .load(replica)
+            .expect("the installation loads");
     assert_eq!(installations.len(), 1, "one installation row");
     let (id, stored_bot, owner, version) = &installations[0];
-    assert_eq!(id, "inst-1");
+    assert_eq!(id, &connetto_test_harness::ids::user("inst-1"));
     assert_eq!(stored_bot, &bot.as_bytes().to_vec());
-    assert_eq!(owner, "owner-1");
+    assert_eq!(owner, &connetto_test_harness::ids::user("owner-1"));
     assert_eq!(*version, 1);
-    let optional: Vec<(String, String)> = connetto_installation_optional_tables::table
+    let optional: Vec<(rosetta_uuid::Uuid, String)> = connetto_installation_optional_tables::table
         .load(replica)
         .expect("the optional tables load");
     assert_eq!(
         optional,
-        vec![("inst-1".to_owned(), "orders".to_owned())],
+        vec![(
+            connetto_test_harness::ids::user("inst-1"),
+            "orders".to_owned()
+        )],
         "the accepted optional table is recorded"
     );
 }
@@ -122,7 +128,7 @@ async fn install_lands_connettos_rows_and_the_membership_row_as_one_change() {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct CodeRow {
     code_hash: Vec<u8>,
-    creator: String,
+    creator: rosetta_uuid::Uuid,
     bot: Option<Vec<u8>>,
     expires_at: String,
     used_at: Option<String>,
@@ -137,7 +143,7 @@ async fn a_minted_code_stores_only_its_hash_and_returns_its_display_form() {
     let bot = Uuid::new_v4();
     let code = create_registration_code::<ConnettoBots, _>(
         client.conn(),
-        "owner-1".to_owned(),
+        connetto_test_harness::ids::user("owner-1"),
         Some(bot),
         Duration::from_secs(3600),
     )
@@ -157,7 +163,8 @@ async fn a_minted_code_stores_only_its_hash_and_returns_its_display_form() {
         "the stored hash is the code's SHA-256"
     );
     assert_eq!(
-        row.creator, "owner-1",
+        row.creator,
+        connetto_test_harness::ids::user("owner-1"),
         "the creator is the signed-in person"
     );
     assert_eq!(
@@ -186,18 +193,20 @@ async fn an_install_naming_an_empty_or_duplicate_optional_table_is_refused() {
                 .transaction::<(), ClientError, _>(|tx| {
                     install::<ConnettoBots, _>(
                         tx,
-                        Install {
-                            installation: "inst-1".to_owned(),
+                        &Install {
+                            installation: connetto_test_harness::ids::user("inst-1"),
                             bot,
-                            owner: "owner-1".to_owned(),
+                            owner: connetto_test_harness::ids::user("owner-1"),
                             accepted_version: 1,
                             optional_tables,
                         },
                     )?;
                     diesel::insert_into(membership::table)
                         .values((
-                            membership::installation.eq("inst-1"),
-                            membership::member.eq("owner-1"),
+                            membership::installation
+                                .eq(connetto_test_harness::ids::user("inst-1").to_string()),
+                            membership::member
+                                .eq(connetto_test_harness::ids::user("owner-1").to_string()),
                         ))
                         .execute(tx)?;
                     Ok(())
@@ -209,7 +218,7 @@ async fn an_install_naming_an_empty_or_duplicate_optional_table_is_refused() {
             "the refusal is the install's own validation: {refused:?}"
         );
         let replica = client.conn();
-        let installations: Vec<String> = connetto_installations::table
+        let installations: Vec<rosetta_uuid::Uuid> = connetto_installations::table
             .select(connetto_installations::id)
             .load(replica)
             .expect("the installations table loads");

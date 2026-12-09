@@ -44,7 +44,10 @@ async fn native_client(
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, name)
-                .with_grant(connetto_core::messages::Grant::new(format!("user:{name}")))
+                .with_grant(connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user(name)
+                )))
                 .with_cursor(resume)
                 .with_cursor_subjects(core::iter::empty::<&str>()),
         ))
@@ -109,7 +112,11 @@ async fn peer_close_during_an_auth_retry_releases_the_queued_resume() {
             .refused
             .iter()
             .skip(refused_before)
-            .any(|watchers| watchers.iter().any(|user| user == "gone"));
+            .any(|watchers| {
+                watchers
+                    .iter()
+                    .any(|user| *user == connetto_test_harness::ids::user("gone"))
+            });
         assert!(
             !retried_departed,
             "a visibility question still names the closed peer"
@@ -178,7 +185,11 @@ async fn websocket_close_during_an_auth_retry_releases_the_queued_resume() {
             .refused
             .iter()
             .skip(refused_before)
-            .any(|watchers| watchers.iter().any(|user| user == "gone"));
+            .any(|watchers| {
+                watchers
+                    .iter()
+                    .any(|user| *user == connetto_test_harness::ids::user("gone"))
+            });
         assert!(
             !retried_departed,
             "a visibility question still names the closed peer"
@@ -227,7 +238,9 @@ async fn a_silent_server_close_during_a_paused_catchup_releases_the_worker() {
             .subscribe("SELECT * FROM orders WHERE quantity = 3")
             .await;
         assert_eq!(
-            manager.close_person("gone").await,
+            manager
+                .close_person(&connetto_test_harness::ids::user("gone"))
+                .await,
             1,
             "the close names the paused session"
         );
@@ -282,7 +295,10 @@ async fn a_fatal_server_close_during_a_paused_catchup_delivers_its_fatal() {
         assert!(
             manager
                 .close_session(
-                    connetto_core::SessionId::from_token_hash("user:gone"),
+                    connetto_core::SessionId::from_token_hash(&format!(
+                        "user:{}",
+                        connetto_test_harness::ids::user("gone")
+                    )),
                     FatalErrorReason::SessionRevoked,
                 )
                 .await,

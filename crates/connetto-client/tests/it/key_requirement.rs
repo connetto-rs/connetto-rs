@@ -49,7 +49,7 @@ fn refused<T>(result: Result<T, ClientError>) -> Vec<String> {
 
 #[test]
 fn translated_full_text_helpers_need_no_application_key_acceptance() {
-    let bundle = connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+    let bundle = connetto_translate::translate_shared::<String>(
         connetto_translate::Documents::new(
             "-- connetto:major 1
              CREATE TABLE documents (id INT PRIMARY KEY, body TEXT NOT NULL);

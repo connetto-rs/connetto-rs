@@ -88,8 +88,10 @@ fn options() -> Pg2SqliteOptions {
 /// false at rest.
 fn build_db(ddl: &str, user: &'static str) -> (SqliteConnection, Arc<AtomicBool>) {
     let mut conn = SqliteConnection::establish(":memory:").expect("open sqlite");
-    current_app_user_utils::register_nondeterministic_impl(&mut conn, move || user.to_string())
-        .expect("register current_app_user");
+    current_app_user_utils::register_nondeterministic_impl(&mut conn, move || {
+        connetto_test_harness::ids::user(user).to_string()
+    })
+    .expect("register current_app_user");
     let exempt = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&exempt);
     conn.register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(
@@ -165,10 +167,10 @@ fn count(conn: &mut SqliteConnection, table: &str) -> i64 {
 fn server_changeset(server: &mut SqliteConnection) -> Vec<u8> {
     let mut session = server.create_session().expect("session");
     session.attach_all().expect("attach");
-    diesel::sql_query("INSERT INTO orders (id, owner_id, quantity) VALUES (1, 'alice', 5)")
+    diesel::sql_query("INSERT INTO orders (id, owner_id, quantity) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 5)")
         .execute(server)
         .expect("insert alice");
-    diesel::sql_query("INSERT INTO orders (id, owner_id, quantity) VALUES (2, 'bob', 7)")
+    diesel::sql_query("INSERT INTO orders (id, owner_id, quantity) VALUES (2, '515e93c6-3782-59db-96be-ad5b8cf872a5', 7)")
         .execute(server)
         .expect("insert bob");
     session.changeset().expect("changeset")
@@ -260,7 +262,7 @@ fn captured_local_write_renames_back_to_logical() {
     let mut capture = replica.create_session().expect("capture session");
     capture.attach_all().expect("attach");
     diesel::sql_query(format!(
-        "INSERT INTO \"{logical}\" (id, owner_id, quantity) VALUES (3, 'alice', 9)"
+        "INSERT INTO \"{logical}\" (id, owner_id, quantity) VALUES (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 9)"
     ))
     .execute(&mut replica)
     .expect("write through the view");

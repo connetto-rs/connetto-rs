@@ -48,7 +48,7 @@ diesel::table! {
 
 fn schema() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::translate_shared::<String>(
             connetto_translate::Documents::new(
                 SCHEMA,
                 "",
@@ -271,7 +271,7 @@ async fn before_trigger_writes_report_only_the_application_table() {
     let server = Script::default();
     server.say(support::handshake_ack());
     let schema = SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::translate_shared::<String>(
             connetto_translate::Documents::new(
                 SCHEMA,
                 "",
@@ -1077,7 +1077,7 @@ mod peer_overlays {
 CREATE POLICY effects_read ON effects FOR SELECT USING (true);
 CREATE POLICY effects_insert ON effects FOR INSERT WITH CHECK (true);
 CREATE POLICY effects_update ON effects FOR UPDATE
-USING (current_setting('app.user_id', true) = 'alice' OR label IN ('waiting', 'provisional'))
+USING (NULLIF(current_setting('app.user_id', true), '')::uuid = 'f7d8be13-2a72-5104-bd02-7a5964737a91'::uuid OR label IN ('waiting', 'provisional'))
 WITH CHECK (label <> 'forbidden');
 CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
 
@@ -1097,7 +1097,7 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
     ) -> (ConnettoConnection<Script>, Script) {
         let definition = format!("{SCHEMA}\nALTER TABLE effects ENABLE ROW LEVEL SECURITY;");
         let schema = SyncSchema::new(
-            connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+            connetto_translate::translate_shared::<String>(
                 connetto_translate::Documents::new(
                     &definition,
                     policies,
@@ -1262,7 +1262,7 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
     async fn peer_insert_cannot_replace_a_row_whose_deletion_is_denied() {
         let policies = POLICIES.replace(
             "FOR DELETE USING (true)",
-            "FOR DELETE USING (current_setting('app.user_id', true) = 'alice')",
+            "FOR DELETE USING (NULLIF(current_setting('app.user_id', true), '')::uuid = 'f7d8be13-2a72-5104-bd02-7a5964737a91'::uuid)",
         );
         let mut fixture = fixture_with_policies(&policies).await;
         let [body] = captured(
@@ -1301,7 +1301,7 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
         fixture
             .receiver
             .retract_peer_entry(
-                &author("overlay-peer", "peer-writer", Some("*")),
+                &author("overlay-peer", "peer-writer", Some("*")).key_id,
                 &connetto_core::exchange::Retraction {
                     seq: 7,
                     cause: connetto_core::exchange::RetractCause::Conflict,

@@ -84,13 +84,9 @@ pub(crate) async fn bind_writer<W: crate::writer_schema::ConnettoWriterSchema>(
 /// The one renderer of a caller's values. A half the caller does not hold
 /// stays absent, never `""`, so an owner comparison is NULL and hides the row
 /// while a public predicate still returns its own.
-pub(crate) fn rendered_caller<Id: Display, Key: CapabilityKey>(
-    caller: &Principal<Id, Key>,
-) -> ContentCaller {
+pub(crate) fn rendered_caller<Key: CapabilityKey>(caller: &Principal<Key>) -> ContentCaller {
     ContentCaller::new(
-        caller
-            .identity()
-            .map(|identity| identity.user_id.to_string()),
+        caller.identity().map(|identity| identity.user_id),
         login_session(caller),
         Key::subjects(caller.capabilities()),
         bot_list_for(caller),
@@ -103,7 +99,7 @@ pub(crate) fn rendered_caller<Id: Display, Key: CapabilityKey>(
 /// An identity resolves only from a login, whose handle the auth store minted
 /// and keeps. A share key's run has a handle minted for it and never stored,
 /// so it names none.
-pub(crate) fn login_session<Id, Key>(caller: &Principal<Id, Key>) -> Option<SessionId> {
+pub(crate) fn login_session<Key>(caller: &Principal<Key>) -> Option<SessionId> {
     caller.identity().map(|_| caller.session_id())
 }
 
@@ -113,7 +109,7 @@ pub(crate) fn login_session<Id, Key>(caller: &Principal<Id, Key>) -> Option<Sess
 ///
 /// The wildcard for a caller holding nothing, and the list's own text for the
 /// login that resolved one, read from the caller the one place it lives.
-pub(crate) fn bot_list_for<Id: Display, Key: CapabilityKey>(caller: &Principal<Id, Key>) -> String {
+pub(crate) fn bot_list_for<Key: CapabilityKey>(caller: &Principal<Key>) -> String {
     caller.bot_list().map_or_else(
         || connetto_core::BOT_LIST_WILDCARD.to_owned(),
         connetto_core::bots::BotList::text,
@@ -131,10 +127,7 @@ pub(crate) fn bot_list_for<Id: Display, Key: CapabilityKey>(caller: &Principal<I
 /// The one keying for every meter. Keying on the identity alone would hand a
 /// key-only caller a fresh allowance on every reconnect, because the fallback
 /// is per run while the grants it presents are not.
-pub(crate) fn meter_key<Id: Display, Key: CapabilityKey>(
-    caller: &Principal<Id, Key>,
-    run: impl Display,
-) -> String {
+pub(crate) fn meter_key<Key: CapabilityKey>(caller: &Principal<Key>, run: impl Display) -> String {
     rendered_caller(caller)
         .storage_key(Key::SEPARATOR)
         .unwrap_or_else(|| run.to_string())
@@ -208,8 +201,8 @@ const NO_ROLE: &str = "none";
 
 impl CallerBinding {
     /// Render `caller` under the deployment's key binding and `settings`.
-    pub(crate) fn of<Id: Display, Key: CapabilityKey>(
-        caller: &Principal<Id, Key>,
+    pub(crate) fn of<Key: CapabilityKey>(
+        caller: &Principal<Key>,
         settings: &BindingSettings,
     ) -> Self {
         Self {
@@ -238,8 +231,7 @@ impl CallerBinding {
         let user = self
             .caller
             .identity()
-            .unwrap_or_else(|| unset.absent_user())
-            .to_owned();
+            .map_or_else(String::new, ToString::to_string);
         let subjects = self
             .caller
             .packed_subjects(self.separator)
@@ -526,23 +518,21 @@ pub enum ShareError {
 /// Held beside [`AuthService`](crate::AuthService) at startup and called from
 /// the application's own handler, so the application keeps its routing, its
 /// request shape and its rate limits.
-pub struct CapabilityIssuer<P, R, Id> {
+pub struct CapabilityIssuer<P, R> {
     authority: Arc<TokenAuthority>,
     policy: Arc<P>,
     rows: Arc<R>,
     ttl: Duration,
     max_ttl: Duration,
-    /// Sink for the durable record of a successful mint, which ending the
-    /// minting session reads back (R105 decision 5). It also fixes `Id`, so
-    /// no separate marker is needed.
-    audit: crate::audit::AuditHook<Id>,
+    /// Records mints for session revocation.
+    audit: crate::audit::AuditHook,
     /// The reader-pool gate the mint's reads take a share permit from. `None`
     /// leaves them ungated, the pre-R39 behaviour.
     reader: Option<ReaderGate>,
     watchers: crate::auth::WatcherContext,
 }
 
-impl<P, R, Id> CapabilityIssuer<P, R, Id> {
+impl<P, R> CapabilityIssuer<P, R> {
     /// Build over the token authority, the visibility policy, the row source
     /// the shared row is read through, the lifetimes the deployment
     /// configured, and the audit sink every successful mint is recorded in,
@@ -557,7 +547,7 @@ impl<P, R, Id> CapabilityIssuer<P, R, Id> {
         policy: Arc<P>,
         rows: Arc<R>,
         config: &AuthConfig,
-        audit: crate::audit::AuditHook<Id>,
+        audit: crate::audit::AuditHook,
     ) -> Self {
         Self {
             authority,
@@ -617,18 +607,17 @@ impl<P, R, Id> CapabilityIssuer<P, R, Id> {
     /// reader share full.
     pub async fn issue<Key>(
         &self,
-        caller: &Principal<Id, Key>,
+        caller: &Principal<Key>,
         table: &str,
         key: &[Value<Postgres>],
         level: ShareLevel,
         ttl: Option<Duration>,
     ) -> Result<IssuedCapability<Key>, ShareError>
     where
-        Id: Clone + Display,
         Key: MintCapabilityKey,
-        P: VisibilityPolicy<Watcher = crate::auth::Watcher<Id, Key>, Backend = Postgres>,
+        P: VisibilityPolicy<Watcher = crate::auth::Watcher<Key>, Backend = Postgres>,
         P::Error: Display,
-        R: RowSource<Id, Key>,
+        R: RowSource<Key>,
     {
         let ttl = match ttl {
             Some(requested) if requested > self.max_ttl => {
@@ -714,7 +703,7 @@ impl<P, R, Id> CapabilityIssuer<P, R, Id> {
         (self.audit)(
             crate::audit::AuthEvent::new(
                 caller.session_id(),
-                caller.identity().map(|ctx| ctx.user_id.clone()),
+                caller.identity().map(|ctx| ctx.user_id),
                 crate::audit::AuthOp::CapabilityMinted,
             )
             .about_row(table, shared_row)
@@ -823,7 +812,7 @@ mod tests {
         let mut identified: Principal = Principal::unidentified(handle(5));
         identified
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new("key:k1"),
+                context: AuthContext::new(connetto_test_harness::ids::user("key:k1")),
                 session_id: handle(5),
                 bot_list: None,
             }))
@@ -855,7 +844,7 @@ mod tests {
 
         let mut bot: Principal = Principal::unidentified(handle(2));
         bot.accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new("bot-a"),
+            context: AuthContext::new(connetto_test_harness::ids::user("bot-a")),
             session_id: handle(2),
             bot_list: Some(BotList::new([
                 ("t".to_owned(), Verb::Read),
@@ -870,8 +859,8 @@ mod tests {
         );
     }
 
-    /// A caller holding nothing binds `''` for exactly the halves the
-    /// deployment declared may be unset, and the absent marker for the rest.
+    /// A caller holding nothing binds `''` for the user and for subjects the
+    /// deployment declared may be unset, and the absent marker otherwise.
     #[test]
     fn an_absent_half_binds_as_its_declaration_reads_it() {
         let anonymous: Principal =
@@ -883,20 +872,14 @@ mod tests {
         };
         let statement =
             |setting: &str, value: &str| format!("SELECT set_config('{setting}', '{value}', true)");
-        for (unset, user, subjects) in [
-            (UnsetSettings::ALWAYS_BOUND, marker, marker),
-            (UnsetSettings::ALWAYS_BOUND.with_user(), "", marker),
-            (UnsetSettings::ALWAYS_BOUND.with_subjects(), marker, ""),
-            (
-                UnsetSettings::ALWAYS_BOUND.with_user().with_subjects(),
-                "",
-                "",
-            ),
+        for (unset, subjects) in [
+            (UnsetSettings::ALWAYS_BOUND, marker),
+            (UnsetSettings::ALWAYS_BOUND.with_subjects(), ""),
         ] {
             assert_eq!(
                 bound(unset),
                 [
-                    statement(DEFAULT_USER_SETTING, user),
+                    statement(DEFAULT_USER_SETTING, ""),
                     statement(<String as CapabilityKey>::SETTING, subjects),
                     statement(
                         connetto_core::BOT_LIST_SETTING,
@@ -922,7 +905,7 @@ mod tests {
         let mut signed_in: Principal = Principal::unidentified(session);
         signed_in
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new("alice"),
+                context: AuthContext::new(connetto_test_harness::ids::user("alice")),
                 session_id: session,
                 bot_list: None,
             }))

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::ClientError;
 use crate::ClientEvent;
-use crate::drain::tests::{Conn, major, queue, replica};
+use crate::drain::tests::{Conn, major, queue};
 use crate::enrolment::task::Link;
 use crate::enrolment::{EnrolHandle, Enroller, KeptList, run};
 
@@ -187,7 +187,7 @@ impl Device {
             positive_serial(serial),
         );
         let certificate_end = held.leaf.not_after();
-        let mut conn = replica();
+        let mut conn = crate::drain::tests::replica_signed_in("drain", super::ALICE);
         for (id, captured) in (1..).zip(majors) {
             queue(&mut conn, WriterRef::Device(key_id), id, major(*captured));
         }

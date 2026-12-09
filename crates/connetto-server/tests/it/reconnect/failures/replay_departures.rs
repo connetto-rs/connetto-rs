@@ -33,9 +33,13 @@ impl VisibilityPolicy for QuantityCeiling {
             let user = watcher
                 .principal
                 .identity()
-                .map(|identity| identity.user_id.as_str());
-            let granted = matches!(user, Some("leader" | "strict" | "open"));
-            let denied = user == Some("strict") && quantity >= 50;
+                .map(|identity| identity.user_id);
+            let granted = user.is_some_and(|user| {
+                ["leader", "strict", "open"]
+                    .into_iter()
+                    .any(|name| user == connetto_test_harness::ids::user(name))
+            });
+            let denied = user == Some(connetto_test_harness::ids::user("strict")) && quantity >= 50;
             *verdict = if granted && !denied {
                 Verdict::Allow
             } else {

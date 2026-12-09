@@ -160,11 +160,11 @@ pub struct TokenExchangeRequest {
 /// request) fills `user_id` and must not fill `refresh_token`: its credential
 /// rides the cookie named by that id.
 #[derive(Debug, Deserialize)]
-pub struct RefreshRequest<Id> {
+pub struct RefreshRequest {
     /// The refresh token to rotate. Native contract only.
     pub refresh_token: Option<String>,
     /// The account whose cookie carries the credential. Browser contract only.
-    pub user_id: Option<Id>,
+    pub user_id: Option<rosetta_uuid::Uuid>,
 }
 
 /// The `POST /auth/logout` body.
@@ -172,7 +172,7 @@ pub struct RefreshRequest<Id> {
 /// The native contract fills `refresh_token`. The browser contract fills
 /// `user_id` and revokes through that account's cookie.
 #[derive(Debug, Deserialize)]
-pub struct LogoutRequest<Id> {
+pub struct LogoutRequest {
     /// The refresh token whose session is to be revoked. It authenticates the
     /// request as well as naming the session, which is why no access token is
     /// needed: a device logging out holds the credential it is destroying, and
@@ -180,7 +180,7 @@ pub struct LogoutRequest<Id> {
     pub refresh_token: Option<String>,
     /// The account whose cookie carries the credential to revoke. Browser
     /// contract only.
-    pub user_id: Option<Id>,
+    pub user_id: Option<rosetta_uuid::Uuid>,
 }
 
 /// The token pair returned by the callback, the token exchange, and refresh.
@@ -188,7 +188,7 @@ pub struct LogoutRequest<Id> {
 /// It carries no key material: the per-replica encryption key is minted on the
 /// device that owns the replica.
 #[derive(Debug, Serialize)]
-pub struct TokenResponse<Id> {
+pub struct TokenResponse {
     /// The short-lived access token, presented as one grant on the handshake.
     pub access_token: String,
     /// The rotating refresh token. Absent under the browser contract, where
@@ -201,14 +201,14 @@ pub struct TokenResponse<Id> {
     /// The typed `user_id` this session belongs to, serialized as the
     /// deployment's own id so the client deserializes it back into that type
     /// and names its replica file from it, with no text on the identity path.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// Unix-seconds instant the local session lapses without a further
     /// refresh, for the client's proactive unsynced-data warning.
     pub session_expires_at: u64,
 }
 
-impl<Id> From<TokenPair<Id>> for TokenResponse<Id> {
-    fn from(pair: TokenPair<Id>) -> Self {
+impl From<TokenPair> for TokenResponse {
+    fn from(pair: TokenPair) -> Self {
         Self {
             access_token: pair.access_token,
             refresh_token: Some(pair.refresh_token),
@@ -227,7 +227,7 @@ pub struct AuthState<D: ConnettoSchema> {
     service: Arc<AuthService<D>>,
     registry: Arc<ProviderRegistry>,
     pending: Arc<PendingLogins>,
-    codes: Arc<AuthCodes<D::Id>>,
+    codes: Arc<AuthCodes>,
     redirect_policy: RedirectPolicy,
 }
 
@@ -422,7 +422,7 @@ fn is_marked_request(headers: &HeaderMap) -> Result<bool, AuthApiError> {
 /// canonical byte source, matching the replica-name derivation, and base64url
 /// keeps the name inside the RFC 6265 token characters whatever the id type
 /// spells.
-fn refresh_cookie_name<Id: Serialize>(user_id: &Id) -> Result<String, AuthApiError> {
+fn refresh_cookie_name(user_id: &rosetta_uuid::Uuid) -> Result<String, AuthApiError> {
     let encoded = serde_json::to_vec(user_id).map_err(|_| AuthApiError::InvalidRequest)?;
     Ok(format!(
         "{REFRESH_COOKIE_PREFIX}{}",
@@ -593,7 +593,7 @@ async fn token<D: ConnettoSchema>(
     jar: CookieJar,
     headers: HeaderMap,
     Json(request): Json<TokenExchangeRequest>,
-) -> Result<(CookieJar, Json<TokenResponse<D::Id>>), AuthApiError> {
+) -> Result<(CookieJar, Json<TokenResponse>), AuthApiError> {
     let marked = is_marked_request(&headers)?;
     let issued = state
         .codes
@@ -630,8 +630,8 @@ async fn refresh<D: ConnettoSchema>(
     State(state): State<AuthState<D>>,
     jar: CookieJar,
     headers: HeaderMap,
-    Json(request): Json<RefreshRequest<D::Id>>,
-) -> Result<(CookieJar, Json<TokenResponse<D::Id>>), AuthApiError> {
+    Json(request): Json<RefreshRequest>,
+) -> Result<(CookieJar, Json<TokenResponse>), AuthApiError> {
     let marked = is_marked_request(&headers)?;
     let presented = if marked {
         // The account names the cookie and the cookie carries the credential.
@@ -686,7 +686,7 @@ async fn refresh<D: ConnettoSchema>(
             }
             return Err(AuthApiError::InvalidCredential);
         }
-        let name = refresh_cookie_name(*user_id)?;
+        let name = refresh_cookie_name(user_id)?;
         let cookie = refresh_cookie(
             name,
             pair.refresh_token,
@@ -721,7 +721,7 @@ async fn logout<D: ConnettoSchema>(
     State(state): State<AuthState<D>>,
     jar: CookieJar,
     headers: HeaderMap,
-    Json(request): Json<LogoutRequest<D::Id>>,
+    Json(request): Json<LogoutRequest>,
 ) -> Result<Response, AuthApiError> {
     let marked = is_marked_request(&headers)?;
     if marked {
@@ -817,11 +817,11 @@ mod tests {
     }
     #[test]
     fn the_cookie_name_is_the_prefix_over_base64url_of_the_serde_form() {
-        // The quotes are part of the serde JSON form of a String id, and the
+        // The quotes are part of the serde JSON form of the id, and the
         // encoding is base64url without padding, a valid cookie-name token.
         assert_eq!(
-            refresh_cookie_name(&"erin".to_owned()).expect("serializable"),
-            format!("{REFRESH_COOKIE_PREFIX}ImVyaW4i"),
+            refresh_cookie_name(&connetto_test_harness::ids::user("erin")).expect("serializable"),
+            format!("{REFRESH_COOKIE_PREFIX}IjVjZDE1NzA1LTEwMTAtNTNmNC1hZGI3LThmNDc3YTFlYTM4YSI"),
         );
     }
 

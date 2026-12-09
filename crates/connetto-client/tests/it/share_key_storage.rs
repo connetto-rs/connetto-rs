@@ -215,7 +215,8 @@ impl ShareKeyStore for EphemeralShareKeys {
 
 /// The replica name a held credential for `user` takes.
 fn replica_name(user: &str) -> String {
-    replica_db_name(REPLICA_PREFIX, user).expect("a string identity serializes")
+    replica_db_name(REPLICA_PREFIX, &connetto_test_harness::ids::user(user))
+        .expect("a UUID identity serializes")
 }
 
 /// The seed every visibility test reads back, one row per subject.

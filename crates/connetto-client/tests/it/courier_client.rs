@@ -62,9 +62,9 @@ fn seed_sql() -> String {
     format!(
         "INSERT INTO _connetto_peer_entry \
          (author, seq, state, major, origin, digest, changeset, account, bot_list, received_at, position) \
-         VALUES (x'{author}', 1, 1, 1, NULL, x'0707070707070707070707070707070707070707070707070707070707070707', x'68656c64', 'courier-author', NULL, 1, 1); \
+         VALUES (x'{author}', 1, 1, 1, NULL, x'0707070707070707070707070707070707070707070707070707070707070707', x'68656c64', x'7df03ed0c83856d98a3308761452cc6a', NULL, 1, 1); \
          INSERT INTO _connetto_peer_cursor (author, account, seq, head, offer, expires_at) \
-         VALUES (x'{author}', 'courier-author', 0, zeroblob(32), x'{offer}', {CERT_END})",
+         VALUES (x'{author}', x'7df03ed0c83856d98a3308761452cc6a', 0, zeroblob(32), x'{offer}', {CERT_END})",
         offer = hex(&offer_bytes())
     )
 }

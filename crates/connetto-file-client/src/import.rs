@@ -123,7 +123,7 @@ pub(crate) fn apply_content_import<T: Transport, R>(
                         database,
                         file_id,
                         custody.author_key.as_ref().map(<[u8; 32]>::as_slice),
-                        custody.owner.as_deref(),
+                        custody.owner,
                         custody.settled_seen_at,
                     )?,
                 }

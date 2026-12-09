@@ -6791,6 +6791,10 @@ mod tests {
         )
     }
 
+    fn user(name: &str) -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+    }
+
     /// A worker signed in as `token`, opened offline.
     fn offline_signed_in(
         ddl: &str,
@@ -6798,8 +6802,8 @@ mod tests {
         offline_build(ddl)
             .signed_in(
                 connetto_client::HeldCredential::new(
-                    connetto_client::Grant::new("user:token"),
-                    "token",
+                    connetto_client::Grant::new(format!("user:{}", user("token"))),
+                    &user("token"),
                 )
                 .expect("a string identity serializes"),
             )
@@ -7599,7 +7603,11 @@ mod tests {
                 Err::<LoopbackTransport, _>("no redial")
             })
             .signed_in(
-                HeldCredential::new(Grant::new("user:audit-gate"), "audit-gate").expect("identity"),
+                HeldCredential::new(
+                    Grant::new(format!("user:{}", user("audit-gate"))),
+                    &user("audit-gate"),
+                )
+                .expect("identity"),
             )
             .open_driven()
             .expect("open audit worker");
@@ -7838,7 +7846,10 @@ mod tests {
             Err::<LoopbackTransport, _>("no redial")
         })
         .with_share_keys(Vec::<(Grant, CapabilitySubject<String>)>::new())
-        .signed_in(HeldCredential::new(Grant::new("user:gate"), "gate").expect("identity"))
+        .signed_in(
+            HeldCredential::new(Grant::new(format!("user:{}", user("gate"))), &user("gate"))
+                .expect("identity"),
+        )
         .durable(
             At(storage.db_url(name)),
             Holding(ReplicaKey::from_bytes([0x47; ReplicaKey::LEN])),
@@ -8371,8 +8382,8 @@ mod tests {
         })
         .signed_in(
             connetto_client::HeldCredential::new(
-                connetto_client::Grant::new("user:token"),
-                "token",
+                connetto_client::Grant::new(format!("user:{}", user("token"))),
+                &user("token"),
             )
             .expect("a string identity serializes"),
         )

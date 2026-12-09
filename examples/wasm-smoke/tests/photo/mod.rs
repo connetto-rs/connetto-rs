@@ -20,7 +20,7 @@ diesel::table! {
     photos (id) {
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         content_id -> diesel::sql_types::Binary,
         content_state -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
     }
@@ -32,7 +32,7 @@ diesel::table! {
 pub struct Photo {
     pub id: rosetta_uuid::Uuid,
     pub order_id: rosetta_uuid::Uuid,
-    pub owner_id: String,
+    pub owner_id: rosetta_uuid::Uuid,
     pub content_id: Vec<u8>,
     pub content_state: Option<String>,
 }
@@ -112,7 +112,7 @@ pub async fn connect_tab(
 pub async fn stage_photo(
     content: &TabContent<BroadcastChannel>,
     client: &ConnettoClient<MessageTransport<BroadcastChannel>>,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
     bytes: &[u8],
 ) -> (FileId, rosetta_uuid::Uuid) {
     let staged = connetto_demo_support::web::stage_photo(

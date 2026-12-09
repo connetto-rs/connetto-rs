@@ -47,7 +47,6 @@ use connetto_server::builder::{
     ContentSettings, Database, OidcProvider, ServerBuilder, ServerHandle, ServerSchema, StoreSpec,
     TokenKeys,
 };
-use connetto_server::capability::MintCapabilityKey;
 use connetto_server::{CookieSameSite, RuntimeWritableCatalog};
 use connetto_test_harness::stack::{
     DEMO_DEPLOYMENT, KeyDir, SYNC_PORT_VAR, display_command, ensure_server_bin, exe_name, ports,
@@ -925,7 +924,7 @@ struct Share {
 /// audience the server binary runs with, so the handshake it is presented to
 /// resolves it into the caller's subject set.
 async fn seed_share(fixture: &Fixture, keys: &KeyDir) -> Result<Share> {
-    let subject = <String as MintCapabilityKey>::mint();
+    let subject = uuid::Uuid::new_v4().to_string();
     let photo = uuid::Uuid::new_v4().to_string();
     let order = uuid::Uuid::new_v4().to_string();
     fixture

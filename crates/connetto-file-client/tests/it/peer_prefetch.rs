@@ -37,7 +37,7 @@ async fn receiver(dir: &std::path::Path) -> (ConnettoClient<Scripted>, Device) {
 fn author_of(device: &Peer) -> PeerAuthor {
     PeerAuthor {
         key_id: device.key_id().as_bytes().to_vec(),
-        account: "anna".to_owned(),
+        account: connetto_test_harness::ids::user("anna"),
         bot_list: Some("*".to_owned()),
     }
 }

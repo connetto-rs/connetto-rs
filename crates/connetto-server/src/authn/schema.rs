@@ -41,9 +41,9 @@ pub type Statement<'c, T> = Pin<Box<dyn Future<Output = QueryResult<T>> + Send +
 /// The rotation columns a locked session read returns, with the database's
 /// verdict on the session's two deadlines.
 #[derive(Debug, Clone)]
-pub struct SessionRow<Id> {
+pub struct SessionRow {
     /// The typed user id the session carries.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// The refresh-secret hash currently valid for the session.
     pub current_refresh_hash: Vec<u8>,
     /// Whether the session was ended before either deadline.
@@ -57,11 +57,11 @@ pub struct SessionRow<Id> {
 /// The row a sign-in inserts, every value the session table records about
 /// how the session began.
 #[derive(Debug, Clone)]
-pub struct NewSession<Id, Desc> {
+pub struct NewSession<Desc> {
     /// The connetto-minted session id.
     pub session_id: SessionId,
     /// The typed user id the session carries.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// Hash of the first refresh secret.
     pub current_refresh_hash: Vec<u8>,
     /// How long the session stays refreshable without a refresh.
@@ -90,11 +90,11 @@ pub struct SessionStamps {
 /// How one session began and when it last refreshed, what a person needs to
 /// tell their sessions apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionRecord<Id, Desc> {
+pub struct SessionRecord<Desc> {
     /// The connetto-minted session id.
     pub session_id: SessionId,
     /// Whose session it is.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// The configured provider the sign-in came through.
     pub provider: String,
     /// The issuer the identity was verified from.
@@ -115,16 +115,6 @@ pub struct SessionRecord<Id, Desc> {
 /// database's clock and judged against it (chapter 21), so the values are
 /// [`crate::db_clock`] expressions the statement runs.
 pub trait ConnettoStoreSchema: Send + Sync + 'static {
-    /// The developer's typed distributed user id, the `sessions.user_id`
-    /// value.
-    type Id: serde::Serialize
-        + serde::de::DeserializeOwned
-        + Clone
-        + core::fmt::Display
-        + Send
-        + Sync
-        + 'static;
-
     /// The application's description of a session, one column per field,
     /// which its describe callback returns at each sign-in. `()` when the
     /// deployment declares none.
@@ -143,7 +133,7 @@ pub trait ConnettoStoreSchema: Send + Sync + 'static {
     /// from the database's clock, and return the three.
     fn new_session(
         conn: &mut AsyncPgConnection,
-        session: NewSession<Self::Id, Self::Descriptor>,
+        session: NewSession<Self::Descriptor>,
     ) -> Statement<'_, SessionStamps>;
 
     /// How the session began and when it last refreshed, absent when the id
@@ -151,20 +141,20 @@ pub trait ConnettoStoreSchema: Send + Sync + 'static {
     fn session_record(
         conn: &mut AsyncPgConnection,
         session_id: SessionId,
-    ) -> Statement<'_, Option<SessionRecord<Self::Id, Self::Descriptor>>>;
+    ) -> Statement<'_, Option<SessionRecord<Self::Descriptor>>>;
 
     /// Every live session of `user`, oldest first: not revoked, and neither
     /// deadline passed by the database's clock.
     fn sessions_of(
         conn: &mut AsyncPgConnection,
-        user: Self::Id,
-    ) -> Statement<'_, Vec<SessionRecord<Self::Id, Self::Descriptor>>>;
+        user: rosetta_uuid::Uuid,
+    ) -> Statement<'_, Vec<SessionRecord<Self::Descriptor>>>;
 
     /// Revoke `session` when it is `user`'s and not yet revoked, answering
     /// whether it was.
     fn end_owned(
         conn: &mut AsyncPgConnection,
-        user: Self::Id,
+        user: rosetta_uuid::Uuid,
         session: SessionId,
     ) -> Statement<'_, bool>;
 
@@ -172,7 +162,7 @@ pub trait ConnettoStoreSchema: Send + Sync + 'static {
     /// revoked.
     fn end_all_of(
         conn: &mut AsyncPgConnection,
-        user: Self::Id,
+        user: rosetta_uuid::Uuid,
         keep: Option<SessionId>,
     ) -> Statement<'_, Vec<SessionId>>;
 
@@ -189,7 +179,7 @@ pub trait ConnettoStoreSchema: Send + Sync + 'static {
     fn session_row_for_update(
         conn: &mut AsyncPgConnection,
         session_id: SessionId,
-    ) -> Statement<'_, Option<SessionRow<Self::Id>>>;
+    ) -> Statement<'_, Option<SessionRow>>;
 
     /// Rotate the refresh hash, slide the idle deadline and stamp the last
     /// refresh time by the database's clock, returning the row's idle and
@@ -206,13 +196,13 @@ pub trait ConnettoStoreSchema: Send + Sync + 'static {
     fn revoke_update(
         conn: &mut AsyncPgConnection,
         session_id: SessionId,
-    ) -> Statement<'_, Option<Self::Id>>;
+    ) -> Statement<'_, Option<rosetta_uuid::Uuid>>;
 
     /// Mark every session not yet revoked as revoked, answering each one
     /// with its account.
     fn revoke_every_update(
         conn: &mut AsyncPgConnection,
-    ) -> Statement<'_, Vec<(Self::Id, SessionId)>>;
+    ) -> Statement<'_, Vec<(rosetta_uuid::Uuid, SessionId)>>;
 
     /// Store a session's retained provider tokens, stamping the expiry from
     /// the database's clock when the provider stated a lifetime, replacing
@@ -244,10 +234,7 @@ pub trait ConnettoStoreSchema: Send + Sync + 'static {
     fn forget_every_provider_token(conn: &mut AsyncPgConnection) -> Statement<'_, ()>;
 }
 
-/// Generate the default connetto auth tables and their [`ConnettoStoreSchema`]
-/// impl, parameterized by the developer's `Id` type and its diesel SQL type,
-/// and optionally the application's session descriptor with each field's SQL
-/// type.
+/// Generate the auth tables with an optional application session descriptor.
 ///
 /// This is a convenience default only: the tables are the developer's to define
 /// however they like, and [`ConnettoStoreSchema`] is the real contract,
@@ -261,23 +248,23 @@ pub trait ConnettoStoreSchema: Send + Sync + 'static {
 /// disagrees with the type does not compile. With no descriptor it is `()`.
 ///
 /// ```ignore
-/// connetto_server::connetto_auth_tables!(String, diesel::sql_types::Text;);
+/// connetto_server::connetto_auth_tables!();
 /// let store = DbAuthStore::<ConnettoAuthSchema>::new(pool, lifetimes, hooks);
 /// ```
 #[doc(hidden)]
 #[macro_export]
 macro_rules! connetto_auth_tables {
-    ($id:ty, $id_sql:ty; $($desc:ident)::+ { $($field:ident : $field_sql:ty),* $(,)? }) => {
+    ( $($desc:ident)::+ { $($field:ident : $field_sql:ty),* $(,)? }) => {
         $crate::connetto_auth_tables!(
-            @emit $id, $id_sql; {$($desc)::+}; ($($desc)::+ { $($field),* }); None;
+            @emit {$($desc)::+}; ($($desc)::+ { $($field),* }); None;
             $($field : $field_sql),*
         );
     };
-    ($id:ty, $id_sql:ty $(;)?) => {
-        $crate::connetto_auth_tables!(@emit $id, $id_sql; {()}; (()); Some(()););
+    ( $(;)?) => {
+        $crate::connetto_auth_tables!(@emit {()}; (()); Some(()););
     };
     (
-        @emit $id:ty, $id_sql:ty; {$($desc:tt)*}; ($($shape:tt)*); $undescribed:expr;
+        @emit  {$($desc:tt)*}; ($($shape:tt)*); $undescribed:expr;
         $($field:ident : $field_sql:ty),*
     ) => {
         diesel::table! {
@@ -288,8 +275,8 @@ macro_rules! connetto_auth_tables {
                 /// The connetto-minted session id, the durable handle every
                 /// other contract keys on.
                 session_id -> diesel::sql_types::Uuid,
-                /// Whose session it is, in the deployment's own id type.
-                user_id -> $id_sql,
+                /// The session's user.
+                user_id -> $crate::rosetta_uuid::sql_types::Uuid,
                 /// Hash of the refresh secret currently valid for this session.
                 /// Presenting a rotated-out one is treated as theft.
                 current_refresh_hash -> diesel::sql_types::Binary,
@@ -330,12 +317,11 @@ macro_rules! connetto_auth_tables {
             }
         }
 
-        /// The default connetto auth schema over the developer's `Id` type.
+        /// The default auth schema.
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoAuthSchema;
 
         impl $crate::authn::schema::ConnettoStoreSchema for ConnettoAuthSchema {
-            type Id = $id;
             type Descriptor = $($desc)*;
             const TABLES: &'static [&'static str] =
                 &["connetto_sessions", "connetto_provider_tokens"];
@@ -346,7 +332,7 @@ macro_rules! connetto_auth_tables {
 
             fn new_session(
                 conn: &mut diesel_async::AsyncPgConnection,
-                session: $crate::authn::schema::NewSession<Self::Id, Self::Descriptor>,
+                session: $crate::authn::schema::NewSession< Self::Descriptor>,
             ) -> $crate::authn::schema::Statement<'_, $crate::authn::schema::SessionStamps> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
@@ -416,13 +402,13 @@ macro_rules! connetto_auth_tables {
                 session_id: $crate::SessionId,
             ) -> $crate::authn::schema::Statement<
                 '_,
-                Option<$crate::authn::schema::SessionRecord<Self::Id, Self::Descriptor>>,
+                Option<$crate::authn::schema::SessionRecord< Self::Descriptor>>,
             > {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
                     use diesel::OptionalExtension as _;
                     let found: Option<(
-                        Self::Id,
+                        $crate::rosetta_uuid::Uuid,
                         String,
                         String,
                         $crate::authn::schema::Instant,
@@ -465,17 +451,17 @@ macro_rules! connetto_auth_tables {
 
             fn sessions_of(
                 conn: &mut diesel_async::AsyncPgConnection,
-                user: Self::Id,
+                user: $crate::rosetta_uuid::Uuid,
             ) -> $crate::authn::schema::Statement<
                 '_,
-                Vec<$crate::authn::schema::SessionRecord<Self::Id, Self::Descriptor>>,
+                Vec<$crate::authn::schema::SessionRecord< Self::Descriptor>>,
             > {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
                     use diesel::BoolExpressionMethods as _;
                     let rows: Vec<(
                         $crate::SessionId,
-                        Self::Id,
+                        $crate::rosetta_uuid::Uuid,
                         String,
                         String,
                         $crate::authn::schema::Instant,
@@ -542,7 +528,7 @@ macro_rules! connetto_auth_tables {
 
             fn end_owned(
                 conn: &mut diesel_async::AsyncPgConnection,
-                user: Self::Id,
+                user: $crate::rosetta_uuid::Uuid,
                 session: $crate::SessionId,
             ) -> $crate::authn::schema::Statement<'_, bool> {
                 Box::pin(async move {
@@ -566,7 +552,7 @@ macro_rules! connetto_auth_tables {
 
             fn end_all_of(
                 conn: &mut diesel_async::AsyncPgConnection,
-                user: Self::Id,
+                user: $crate::rosetta_uuid::Uuid,
                 keep: Option<$crate::SessionId>,
             ) -> $crate::authn::schema::Statement<'_, Vec<$crate::SessionId>> {
                 Box::pin(async move {
@@ -631,13 +617,13 @@ macro_rules! connetto_auth_tables {
                 session_id: $crate::SessionId,
             ) -> $crate::authn::schema::Statement<
                 '_,
-                Option<$crate::authn::schema::SessionRow<Self::Id>>,
+                Option<$crate::authn::schema::SessionRow>,
             > {
                 Box::pin(async move {
                     use diesel::ExpressionMethods;
                     use diesel::OptionalExtension as _;
                     use diesel_async::RunQueryDsl;
-                    let found: Option<(Self::Id, Vec<u8>, bool, bool, bool)> =
+                    let found: Option<($crate::rosetta_uuid::Uuid, Vec<u8>, bool, bool, bool)> =
                         diesel::QueryDsl::for_update(diesel::QueryDsl::select(
                             diesel::QueryDsl::filter(
                                 connetto_sessions::table,
@@ -712,7 +698,7 @@ macro_rules! connetto_auth_tables {
             fn revoke_update(
                 conn: &mut diesel_async::AsyncPgConnection,
                 session_id: $crate::SessionId,
-            ) -> $crate::authn::schema::Statement<'_, Option<Self::Id>> {
+            ) -> $crate::authn::schema::Statement<'_, Option<$crate::rosetta_uuid::Uuid>> {
                 Box::pin(async move {
                     use diesel::BoolExpressionMethods as _;
                     use diesel::ExpressionMethods as _;
@@ -735,7 +721,7 @@ macro_rules! connetto_auth_tables {
 
             fn revoke_every_update(
                 conn: &mut diesel_async::AsyncPgConnection,
-            ) -> $crate::authn::schema::Statement<'_, Vec<(Self::Id, $crate::SessionId)>> {
+            ) -> $crate::authn::schema::Statement<'_, Vec<($crate::rosetta_uuid::Uuid, $crate::SessionId)>> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
                     diesel_async::RunQueryDsl::get_results(

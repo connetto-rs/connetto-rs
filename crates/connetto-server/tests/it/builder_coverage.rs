@@ -78,7 +78,7 @@ diesel::table! {
 
 diesel::table! {
     connetto_bans (user_id) {
-        user_id -> Text,
+        user_id -> rosetta_uuid::sql_types::Uuid,
         reason -> Text,
     }
 }
@@ -199,7 +199,7 @@ async fn seed_owned_rls(pool: &Pool<AsyncPgConnection>, fixture: &Fixture, user_
     exec(pool, "ALTER TABLE owned ENABLE ROW LEVEL SECURITY").await;
     exec(
         pool,
-        "CREATE POLICY owned_p ON owned USING (owner = current_setting('app.user_id', true))",
+        "CREATE POLICY owned_p ON owned USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid)",
     )
     .await;
     provision_cap_policies(pool, OWNED_PG_DDL, OWNED_POLICIES).await;
@@ -899,7 +899,7 @@ async fn the_abuse_setter_bans_the_identity_that_crosses() {
     fixture.provision_auth_tables().await;
     exec(
         &pool,
-        "CREATE TABLE connetto_bans (user_id TEXT PRIMARY KEY, \
+        "CREATE TABLE connetto_bans (user_id UUID PRIMARY KEY, \
          session UUID NOT NULL, reason TEXT NOT NULL, \
          banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
     )
@@ -955,7 +955,7 @@ async fn the_abuse_setter_bans_the_identity_that_crosses() {
     loop {
         let mut conn = pool.get().await.expect("a connection");
         let banned: i64 = connetto_bans::table
-            .filter(connetto_bans::user_id.eq(user_id.clone()))
+            .filter(connetto_bans::user_id.eq(user_id))
             .count()
             .get_result(&mut *conn)
             .await
@@ -1123,12 +1123,14 @@ async fn a_per_viewer_statistic_keeps_the_viewers_rows_over_the_production_wirin
 
     let (alice_access, minted_alice, _) = mint_tokens(&base, "alice").await;
     assert_eq!(
-        minted_alice, alice_id,
+        minted_alice.to_string(),
+        alice_id,
         "the login resolves to the identity the row was seeded under"
     );
     let (bob_access, minted_bob, _) = mint_tokens(&base, "bob").await;
     assert_eq!(
-        minted_bob, bob_id,
+        minted_bob.to_string(),
+        bob_id,
         "the login resolves to the identity the row was seeded under"
     );
 
@@ -1163,141 +1165,6 @@ async fn a_per_viewer_statistic_keeps_the_viewers_rows_over_the_production_wirin
     http.abort();
 }
 
-/// A table owned through a `uuid`, whose policy reads the identity through
-/// `NULLIF` so a caller holding none compares against NULL.
-const UUID_OWNED_PG_DDL: &str = "-- connetto:major 1\n\
-     CREATE TABLE uuid_owned (id INT PRIMARY KEY, owner UUID, body TEXT);";
-
-/// The policy a deployment writes when the identity may be unset.
-const UUID_OWNED_POLICIES: &str = "ALTER TABLE uuid_owned ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY uuid_owned_p ON uuid_owned \
-     USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
-
-/// The number of rows the snapshot of `sub_id` delivers.
-async fn snapshot_count(client: &mut WebSocketTransport<TcpStream>, sub_id: &str) -> usize {
-    client
-        .send_control(ControlMessage::Subscribe(Subscribe {
-            sub_id: sub_id.to_owned(),
-            spec: SubscriptionSpec::new("SELECT * FROM uuid_owned"),
-        }))
-        .await
-        .expect("send the subscription");
-    match next_control(client).await {
-        ControlMessage::SnapshotBegin(snapshot) if snapshot.sub_id == sub_id => {}
-        other => panic!("the snapshot opened with {other:?} instead"),
-    }
-    let mut rows = 0;
-    loop {
-        let frame = tokio::time::timeout(BOUND, client.recv())
-            .await
-            .expect("the transport answers")
-            .expect("the transport stays open");
-        match frame {
-            Some(IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch))) => {
-                let raw = zstd::decode_all(patch.patchset_zstd.as_slice())
-                    .expect("decompress the patchset");
-                // An empty page carries no header to tell the two formats apart.
-                rows += match sqlite_diff_rs::ParsedDiffSet::parse(&raw).expect("parse the page") {
-                    sqlite_diff_rs::ParsedDiffSet::Patchset(set) => set.iter().count(),
-                    sqlite_diff_rs::ParsedDiffSet::Changeset(set) => set.iter().count(),
-                };
-            }
-            Some(IncomingFrame::Control(ControlMessage::SnapshotEnd(end))) => {
-                assert_eq!(end.sub_id, sub_id);
-                return rows;
-            }
-            other => panic!("expected a page or the end of the read, got {other:?}"),
-        }
-    }
-}
-
-/// A deployment declaring the identity may be unset reads a caller holding
-/// none as `''`, so its policy's `NULLIF(..)::uuid` compares against NULL and
-/// answers no row where the absent marker would fail the cast. The same
-/// documents without the declaration refuse to build, since the policy then
-/// reads a setting that is always bound as if it were not.
-#[tokio::test]
-async fn an_identity_declared_unset_reads_an_anonymous_caller_as_nobody() {
-    let _keyring = isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    let pool = admin_pool(&fixture).await;
-
-    let idp = MockOauth::start().await;
-    let alice_id =
-        connetto_server::authn::identity::deterministic_uuid(idp.issuer(), "alice").to_string();
-    for stmt in [
-        "DROP TABLE IF EXISTS uuid_owned CASCADE",
-        "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') \
-         THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
-        UUID_OWNED_PG_DDL,
-        "GRANT USAGE ON SCHEMA public TO app_reader",
-        "GRANT SELECT ON uuid_owned TO app_reader",
-        "GRANT SELECT ON auth_events TO app_reader",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
-        &format!("INSERT INTO uuid_owned VALUES (1, '{alice_id}', 'alice seed')"),
-    ] {
-        exec(&pool, stmt).await;
-    }
-    for stmt in UUID_OWNED_POLICIES.split_inclusive(';') {
-        exec(&pool, stmt).await;
-    }
-    provision_cap_policies(&pool, UUID_OWNED_PG_DDL, UUID_OWNED_POLICIES).await;
-    fixture.start_replication(&["uuid_owned"]).await;
-    fixture.provision_auth_tables().await;
-    fixture
-        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
-        .await;
-
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind a listener");
-    let port = listener.local_addr().expect("local address").port();
-    let schema = ServerSchema::new(
-        UUID_OWNED_PG_DDL,
-        UUID_OWNED_POLICIES,
-        connetto_test_harness::FIXTURE_ROLES,
-        connetto_test_harness::FIXTURE_READER,
-    );
-    refused(
-        builder_with(&fixture, port, &idp, schema.clone(), "uuid_owned")
-            .build()
-            .await,
-        "a NULLIF over an always-bound identity",
-    );
-    let builder = builder_with(
-        &fixture,
-        port,
-        &idp,
-        schema
-            .with_unset_settings(connetto_core::auth::UnsetSettings::ALWAYS_BOUND.with_uuid_user()),
-        "uuid_owned",
-    );
-    let base = format!("http://127.0.0.1:{port}");
-    let parts = builder.build().await.expect("the deployment assembles");
-    let stream = tokio::spawn(parts.change_stream);
-    let http = tokio::spawn(async move { axum::serve(listener, parts.router).await });
-    wait_ready(&base).await;
-
-    let addr = format!("127.0.0.1:{port}");
-    let mut anonymous = anonymous_session(&addr, "nobody").await;
-    assert_eq!(
-        snapshot_count(&mut anonymous, "anonymous").await,
-        0,
-        "a caller holding no identity reads no owned row, and the read succeeds"
-    );
-    let (alice_access, minted_alice, _) = mint_tokens(&base, "alice").await;
-    assert_eq!(minted_alice, alice_id);
-    let mut alice = live_session_as(&addr, &alice_access, "alice-uuid").await;
-    assert_eq!(
-        snapshot_count(&mut alice, "alice").await,
-        1,
-        "alice reads the row she owns"
-    );
-    stream.abort();
-    http.abort();
-}
 /// A row inserted straight into Postgres moves the live count of every
 /// subscriber, including one that subscribes after the count first booted.
 /// The table carries no row policies of its own, but the cap connetto
@@ -1466,8 +1333,8 @@ async fn an_erasure_record_names_who_asked() {
     struct Row {
         #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
         session: Option<uuid::Uuid>,
-        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-        user_id: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<rosetta_uuid::sql_types::Uuid>)]
+        user_id: Option<rosetta_uuid::Uuid>,
         #[diesel(sql_type = diesel::sql_types::Text)]
         op: String,
         #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
@@ -1485,13 +1352,16 @@ async fn an_erasure_record_names_who_asked() {
     let session = connetto_server::SessionId::from_uuid(uuid::Uuid::new_v4());
     parts
         .handle
-        .record_erasure("anna".to_owned(), &DataRequester::Session(session))
+        .record_erasure(
+            connetto_test_harness::ids::user("anna"),
+            &DataRequester::Session(session),
+        )
         .await
         .expect("a session's erasure is recorded");
     parts
         .handle
         .record_erasure(
-            "bruno".to_owned(),
+            connetto_test_harness::ids::user("bruno"),
             &DataRequester::Operator("staff:marco".to_owned()),
         )
         .await
@@ -1509,13 +1379,13 @@ async fn an_erasure_record_names_who_asked() {
         vec![
             Row {
                 session: Some(*session.as_uuid()),
-                user_id: Some("anna".to_owned()),
+                user_id: Some(connetto_test_harness::ids::user("anna")),
                 op: "data_erased".to_owned(),
                 acted_by: None,
             },
             Row {
                 session: None,
-                user_id: Some("bruno".to_owned()),
+                user_id: Some(connetto_test_harness::ids::user("bruno")),
                 op: "data_erased".to_owned(),
                 acted_by: Some("staff:marco".to_owned()),
             },

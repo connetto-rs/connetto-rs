@@ -263,9 +263,10 @@ async fn commit_past_the_identity_quota_answers_507() {
     // The refused manifest stays uncommitted: nothing was made true.
     let mut conn = connect_admin(&fx.pg.url_admin).await;
     let committed: bool = diesel::sql_query(
-        "SELECT committed FROM _cfs_manifests WHERE file_id = $1 AND uploaded_by = 'user:alice'",
+        "SELECT committed FROM _cfs_manifests WHERE file_id = $1 AND uploaded_by = $2",
     )
     .bind::<Bytea, _>(third.file_id.as_bytes().as_slice())
+    .bind::<diesel::sql_types::Text, _>(format!("user:{}", crate::fixture::user("alice")))
     .get_result(&mut conn)
     .await
     .map(|r: CommittedFlag| r.committed)
@@ -437,7 +438,7 @@ async fn a_commit_waits_on_the_uploaders_advisory_lock() {
         .await
         .unwrap();
     diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind::<Text, _>("user:alice")
+        .bind::<Text, _>("user:f7d8be13-2a72-5104-bd02-7a5964737a91")
         .execute(&mut blocker)
         .await
         .unwrap();
@@ -472,9 +473,10 @@ async fn a_commit_waits_on_the_uploaders_advisory_lock() {
 
     let mut conn = connect_admin(&fx.pg.url_admin).await;
     let committed: bool = diesel::sql_query(
-        "SELECT committed FROM _cfs_manifests WHERE file_id = $1 AND uploaded_by = 'user:alice'",
+        "SELECT committed FROM _cfs_manifests WHERE file_id = $1 AND uploaded_by = $2",
     )
     .bind::<Bytea, _>(staged.file_id.as_bytes().as_slice())
+    .bind::<diesel::sql_types::Text, _>(format!("user:{}", crate::fixture::user("alice")))
     .get_result(&mut conn)
     .await
     .map(|r: CommittedFlag| r.committed)

@@ -9,7 +9,7 @@ use connetto_server::ThrottleConfig;
 use connetto_test_harness::{Fixture, RosterAuth, WITHHELD_ID};
 
 use super::ticket_shared::{
-    ADMITS_ALICE_OR_KEY, ADMITS_ALICE_UNDER_OWN_SETTING, ADMITS_BLANK_IDENTITY, ADMITS_KEY,
+    ADMITS_ALICE_OR_KEY, ADMITS_ALICE_UNDER_OWN_SETTING, ADMITS_ALICES_FILE, ADMITS_KEY,
     BrokenSigner, FILE_ID, KEY_GRANT, OWN_SETTING, OkSigner, RecordingSigner,
     open_session_named_setting, open_session_with_grants, open_session_with_handshake,
     request_ticket, setup_reader, setup_reader_admitting,
@@ -39,7 +39,11 @@ async fn visible_file_yields_grant() {
     assert_eq!(request_id, "req-1", "request_id is echoed");
     assert_eq!(
         url,
-        format!("https://cdn.example.com/files/{:02x}/alice", FILE_ID[0]),
+        format!(
+            "https://cdn.example.com/files/{:02x}/{}",
+            FILE_ID[0],
+            connetto_test_harness::ids::user("alice")
+        ),
         "URL comes from OkSigner"
     );
 
@@ -151,11 +155,12 @@ async fn key_only_caller_gets_a_ticket() {
     server.await.expect("join").expect("session ok");
 }
 
-/// An unidentified caller must leave the identity setting unbound, not bound to `""`.
+/// An unidentified caller is admitted by nothing, even by a file owner policy
+/// whose comparison reads the identity setting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unidentified_caller_binds_nothing() {
+async fn an_unidentified_caller_is_admitted_by_nothing() {
     let fixture = Fixture::acquire().await;
-    let reader_pool = setup_reader_admitting(&fixture, ADMITS_BLANK_IDENTITY).await;
+    let reader_pool = setup_reader_admitting(&fixture, ADMITS_ALICES_FILE).await;
 
     let (mut client, server) = open_session_with_grants(
         reader_pool,
@@ -176,23 +181,23 @@ async fn unidentified_caller_binds_nothing() {
     assert_eq!(related_to.as_deref(), Some("req-anon"), "request_id echoed");
     assert_eq!(
         detail, CONTENT_TICKET_REFUSED,
-        "blank identity must not be admitted"
+        "a caller with no identity owns no file"
     );
 
     client.close().await.expect("close");
     server.await.expect("join").expect("session ok");
 }
 
-/// A connection that already served an identified caller must not let the next
-/// caller, holding nothing, be read as the blank identity.
+/// A pooled connection reused after a signed-in caller carries no identity
+/// into the next caller, who holds nothing and sees no file.
 ///
 /// Postgres keeps a custom setting's placeholder for the life of the session
 /// once anything has bound it, so the pool hands the next caller a connection
-/// where an unbound identity reads as `''` rather than NULL.
+/// where the setting still exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reused_connection_carries_no_blank_identity() {
+async fn a_reused_connection_carries_no_identity() {
     let fixture = Fixture::acquire().await;
-    let reader_pool = setup_reader_admitting(&fixture, ADMITS_BLANK_IDENTITY).await;
+    let reader_pool = setup_reader_admitting(&fixture, ADMITS_ALICES_FILE).await;
 
     // Alice first, so the pooled connection has the setting bound once, which
     // is what leaves the placeholder behind.
@@ -203,10 +208,17 @@ async fn a_reused_connection_carries_no_blank_identity() {
         OkSigner,
         &ThrottleConfig::default(),
         "alice",
-        &["user:alice"],
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
     )
     .await;
-    let _ = request_ticket(&mut alice, "req-alice", FILE_ID, ContentVerb::Read).await;
+    let resp = request_ticket(&mut alice, "req-alice", FILE_ID, ContentVerb::Read).await;
+    assert!(
+        matches!(resp, ControlMessage::ContentTicketGrant(_)),
+        "alice owns the file, got {resp:?}"
+    );
     alice.close().await.expect("close");
     alice_server.await.expect("join").expect("session ok");
 
@@ -232,7 +244,7 @@ async fn a_reused_connection_carries_no_blank_identity() {
     );
     assert_eq!(
         detail, CONTENT_TICKET_REFUSED,
-        "the placeholder must not read as a blank identity"
+        "the reused connection must not carry alice's identity"
     );
 
     anon.close().await.expect("close");
@@ -245,11 +257,13 @@ async fn identity_plus_key_is_the_union() {
     let fixture = Fixture::acquire().await;
     let reader_pool = setup_reader_admitting(&fixture, ADMITS_ALICE_OR_KEY).await;
 
+    let alice = format!("user:{}", connetto_test_harness::ids::user("alice"));
+    let bob = format!("user:{}", connetto_test_harness::ids::user("bob"));
     for (session_id, grants, should_grant) in [
-        ("alice-only", vec!["user:alice"], true),
+        ("alice-only", vec![alice.as_str()], true),
         ("key-only", vec![KEY_GRANT], true),
-        ("alice-and-key", vec!["user:alice", KEY_GRANT], true),
-        ("bob-only", vec!["user:bob"], false),
+        ("alice-and-key", vec![alice.as_str(), KEY_GRANT], true),
+        ("bob-only", vec![bob.as_str()], false),
     ] {
         let (mut client, server) = open_session_with_grants(
             reader_pool.clone(),
@@ -294,7 +308,10 @@ async fn a_ticket_policy_may_name_its_own_identity_setting() {
         OkSigner,
         &ThrottleConfig::default(),
         "alice",
-        &["user:alice"],
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
         OWN_SETTING,
     )
     .await;
@@ -307,7 +324,11 @@ async fn a_ticket_policy_may_name_its_own_identity_setting() {
     assert_eq!(request_id, "req-own-setting", "request_id is echoed");
     assert_eq!(
         url,
-        format!("https://cdn.example.com/files/{:02x}/alice", FILE_ID[0]),
+        format!(
+            "https://cdn.example.com/files/{:02x}/{}",
+            FILE_ID[0],
+            connetto_test_harness::ids::user("alice")
+        ),
         "the ticket path uses the deployment's named setting"
     );
 

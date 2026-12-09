@@ -33,7 +33,7 @@ fn connect_to(manager: &Arc<Manager>) -> Client {
     super::loopback_session::connect(|end| Arc::clone(manager).serve(end))
 }
 
-fn guard(seed: Duration, triggered: Duration) -> Arc<RequestGuard<String>> {
+fn guard(seed: Duration, triggered: Duration) -> Arc<RequestGuard> {
     Arc::new(RequestGuard::new(
         ThrottleConfig::default()
             .with_identified(TierLimits::identified().with_read_timeout(seed))
@@ -47,7 +47,7 @@ fn full_manager(
     catalog_ddl: &str,
     schema_ddl: &str,
     auth: RosterAuth,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     snapshot_pool: Pool<AsyncPgConnection>,
     write_pool: Pool<AsyncPgConnection>,
 ) -> Arc<Manager> {
@@ -199,7 +199,10 @@ async fn a_poisoned_computed_read_ends_alone_without_a_retry() {
 
             let mut computed_client = connect_to(&manager);
             computed_client
-                .handshake_with("aggregator", "user:aggregator")
+                .handshake_with(
+                    "aggregator",
+                    &format!("user:{}", connetto_test_harness::ids::user("aggregator")),
+                )
                 .await;
             computed_client
                 .subscribe("cheapest", "SELECT MIN(n) FROM counts")
@@ -212,7 +215,12 @@ async fn a_poisoned_computed_read_ends_alone_without_a_retry() {
             assert_eq!(super::reexec::integer(&seeded), 10);
 
             let mut row_client = connect_to(&manager);
-            row_client.handshake_with("reader", "user:reader").await;
+            row_client
+                .handshake_with(
+                    "reader",
+                    &format!("user:{}", connetto_test_harness::ids::user("reader")),
+                )
+                .await;
             row_client.subscribe("rows", "SELECT * FROM counts").await;
             row_client.expect_snapshot("rows").await;
 
@@ -308,7 +316,12 @@ async fn a_transient_read_pause_resumes_delivery_without_ending_anything() {
     );
 
     let mut client = connect_to(&manager);
-    client.handshake_with("watcher", "user:watcher").await;
+    client
+        .handshake_with(
+            "watcher",
+            &format!("user:{}", connetto_test_harness::ids::user("watcher")),
+        )
+        .await;
     client
         .subscribe("smallest", "SELECT MIN(n) FROM counts")
         .await;
@@ -404,7 +417,12 @@ async fn a_listed_code_raised_for_real_pauses_and_resumes_delivery() {
     );
 
     let mut client = connect_to(&manager);
-    client.handshake_with("watcher", "user:watcher").await;
+    client
+        .handshake_with(
+            "watcher",
+            &format!("user:{}", connetto_test_harness::ids::user("watcher")),
+        )
+        .await;
     client
         .subscribe("smallest", "SELECT MIN(n) FROM gated")
         .await;
@@ -454,7 +472,12 @@ async fn seeded(
     seed: connetto_core::messages::SqliteValue,
 ) -> Client {
     let mut client = connect_to(manager);
-    client.handshake_with(label, &format!("user:{label}")).await;
+    client
+        .handshake_with(
+            label,
+            &format!("user:{}", connetto_test_harness::ids::user(label)),
+        )
+        .await;
     client.subscribe(label, sql).await;
     client.expect_aggregate_columns(label).await;
     let ControlMessage::AggregateUpdate(update) = client.next_control().await else {

@@ -34,14 +34,15 @@ use crate::support::{RecordingHttp, Scripted, attach_content, cold_over, started
 /// setter writes, each person reading only their own rows, which the device,
 /// signed in as the suite's tester, curates whole.
 const PHOTO_SCHEMA: &str = "-- connetto:major 1\n \
-                            CREATE TABLE photos (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+                            CREATE TABLE photos (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
                             content_id BYTEA NOT NULL, thumb_id BYTEA, content_state TEXT); \
                             ALTER TABLE photos ENABLE ROW LEVEL SECURITY;";
 
 const PHOTO_POLICIES: &str = "CREATE POLICY photos_read ON photos FOR SELECT \
-                              USING (owner = current_setting('app.user_id', true)); \
+                              USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                               CREATE POLICY photos_curate ON photos FOR SELECT \
-                              USING (current_setting('app.user_id', true) IN ('tester', 'curator')); \
+                              USING (NULLIF(current_setting('app.user_id', true), '')::uuid IN \
+                              ('a86364c9-602b-594c-ab4e-7def2fb4ccb0'::uuid, '4ae45032-b3b8-574f-bbea-c6da3ffbf850'::uuid)); \
                               CREATE POLICY photos_insert ON photos FOR INSERT WITH CHECK (true); \
                               CREATE POLICY photos_update ON photos FOR UPDATE USING (true) \
                               WITH CHECK (true);";
@@ -52,7 +53,7 @@ diesel::table! {
         /// Primary key.
         id -> BigInt,
         /// The row's owner.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// The file the row names.
         content_id -> Binary,
         /// The photo's thumbnail, a file of its own.
@@ -135,7 +136,7 @@ diesel::table! {
         /// The author's key id.
         author -> Binary,
         /// The author's account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The last verified sequence.
         seq -> BigInt,
         /// The chain hash at it.
@@ -166,7 +167,7 @@ impl Devices {
     pub fn device(&self, account: &str, serial: u8) -> Peer {
         self.deployment.device(
             &self.issuer,
-            account,
+            connetto_test_harness::ids::user(account),
             whole_second(),
             DAY,
             [serial; 16],
@@ -293,14 +294,12 @@ pub async fn replica_with(
     http: RecordingHttp,
 ) -> (ConnettoClient<Scripted>, Device) {
     let schema = SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                PHOTO_SCHEMA,
-                PHOTO_POLICIES,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            PHOTO_SCHEMA,
+            PHOTO_POLICIES,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the photo schema"),
     );
     let mut conn = cold_over::<Scripted>(&dir.join("replica.sqlite"), schema).await;
@@ -432,7 +431,7 @@ pub fn listener(mut events: mpsc::UnboundedReceiver<PeerEvent>) -> mpsc::Unbound
 
 /// Stages `bytes` as photo `id` owned by `owner`.
 pub async fn stage(content: &Device, id: i64, owner: &str, bytes: &[u8]) -> FileId {
-    let owner = owner.to_owned();
+    let owner = connetto_test_harness::ids::user(owner);
     let (file_id, ()) = content
         .stage(bytes, MimeClass::Generic, move |conn, file_id| {
             diesel::insert_into(photos::table)
@@ -452,6 +451,7 @@ pub async fn stage(content: &Device, id: i64, owner: &str, bytes: &[u8]) -> File
 /// Inserts photo `id` owned by `owner` naming `file_id`, whose bytes the
 /// device never held.
 pub async fn name_file(client: &ConnettoClient<Scripted>, id: i64, owner: &str, file_id: [u8; 32]) {
+    let owner = connetto_test_harness::ids::user(owner);
     client
         .with_conn(|conn| {
             diesel::insert_into(photos::table)
@@ -469,6 +469,7 @@ pub async fn name_file(client: &ConnettoClient<Scripted>, id: i64, owner: &str, 
 
 /// Hands photo `id` to `owner`.
 pub async fn hand_over(client: &ConnettoClient<Scripted>, id: i64, owner: &str) {
+    let owner = connetto_test_harness::ids::user(owner);
     let now = client
         .with_conn(|conn| {
             diesel::update(photos::table.filter(photos::id.eq(id)))
@@ -477,7 +478,7 @@ pub async fn hand_over(client: &ConnettoClient<Scripted>, id: i64, owner: &str) 
             photos::table
                 .filter(photos::id.eq(id))
                 .select(photos::owner)
-                .first::<String>(conn.conn())
+                .first::<rosetta_uuid::Uuid>(conn.conn())
         })
         .await
         .expect("the replica is open")
@@ -773,7 +774,7 @@ pub fn fetches(asked: &Mutex<Vec<Media>>) -> Vec<(u64, u64)> {
 
 /// The photo table on an author's plain replica, the columns the policy
 /// table has.
-const PLAIN_PHOTOS: &str = "CREATE TABLE photos (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+const PLAIN_PHOTOS: &str = "CREATE TABLE photos (id INTEGER PRIMARY KEY, owner BLOB NOT NULL, \
                             content_id BLOB NOT NULL, thumb_id BLOB, content_state TEXT)";
 
 /// One captured queue entry's body.
@@ -812,7 +813,7 @@ pub async fn captured_photo(
     diesel::insert_into(photos::table)
         .values((
             photos::id.eq(id),
-            photos::owner.eq("anna"),
+            photos::owner.eq(connetto_test_harness::ids::user("anna")),
             photos::content_id.eq(content),
             photos::thumb_id.eq(thumb),
         ))

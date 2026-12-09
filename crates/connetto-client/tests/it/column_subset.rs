@@ -19,13 +19,13 @@ use diesel::prelude::*;
 /// `body` is nullable in `notes` and required in `pages`, the two ways a
 /// column a subscription leaves out can be declared.
 const PG_DDL: &str = "-- connetto:major 1
-CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, body TEXT);
-CREATE TABLE pages (id INT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);";
+CREATE TABLE notes (id INT PRIMARY KEY, owner UUID NOT NULL, title TEXT NOT NULL, body TEXT);
+CREATE TABLE pages (id INT PRIMARY KEY, owner UUID NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);";
 
 const POLICIES: &str = "ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY notes_p ON notes USING (owner = current_setting('app.user_id', true));
+CREATE POLICY notes_p ON notes USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);
 ALTER TABLE pages ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pages_p ON pages USING (owner = current_setting('app.user_id', true));";
+CREATE POLICY pages_p ON pages USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 /// How long a frame that should arrive is given.
 const DELIVERY: Duration = Duration::from_secs(30);
@@ -36,7 +36,7 @@ diesel::table! {
         /// Row key.
         id -> Integer,
         /// Whose note it is.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// The column the subscription names.
         title -> Text,
         /// The column the subscription leaves out.
@@ -50,7 +50,7 @@ diesel::table! {
         /// Row key.
         id -> Integer,
         /// Whose page it is.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// The column the subscription names.
         title -> Text,
         /// The required column the subscription leaves out.
@@ -58,14 +58,12 @@ diesel::table! {
     }
 }
 fn schema() -> connetto_core::schema::SchemaBundle {
-    connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(
-            PG_DDL,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        PG_DDL,
+        POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("translate the sources")
 }
 
@@ -91,8 +89,8 @@ async fn server(fixture: &Fixture) -> Server {
         .await;
     fixture
         .exec(
-            "INSERT INTO notes (id, owner, title, body) VALUES (1, 'alice', 'kept', 'server body'); \
-             INSERT INTO pages (id, owner, title, body) VALUES (1, 'alice', 'kept', 'server body')",
+            "INSERT INTO notes (id, owner, title, body) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'kept', 'server body'); \
+             INSERT INTO pages (id, owner, title, body) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'kept', 'server body')",
         )
         .await;
     let reader = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;

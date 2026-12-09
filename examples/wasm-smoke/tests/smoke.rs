@@ -28,7 +28,7 @@ const QUERY: &str = "SELECT * FROM orders WHERE quantity > 0";
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -39,7 +39,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     quantity: i64,
     created_at: String,
 }
@@ -90,10 +90,7 @@ async fn full_sync_loop_in_a_dedicated_worker() {
         .into_iter()
         .collect();
     diesel::insert_into(orders::table)
-        .values((
-            orders::owner_id.eq(identity.as_str()),
-            orders::quantity.eq(7_i64),
-        ))
+        .values((orders::owner_id.eq(identity), orders::quantity.eq(7_i64)))
         .execute(conn.conn())
         .expect("local insert");
     let id: rosetta_uuid::Uuid = orders::table

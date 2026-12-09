@@ -10,6 +10,7 @@ use connetto_core::SessionId;
 use connetto_core::device_cert::{AttestationLevel, KeyId};
 use connetto_server::device_cert::{Enrolment, EnrolmentStore, Recorded, Revocation};
 use connetto_test_harness::Fixture;
+use connetto_test_harness::ids;
 use diesel::ExpressionMethods as _;
 use diesel_async::RunQueryDsl as _;
 
@@ -24,9 +25,9 @@ mod schema {
 
     connetto_server::connetto_schema! {
         pub struct PhoneSchema;
-        id: String => diesel::sql_types::Text,
+
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
         device_descriptor: Phone {
             name: diesel::sql_types::Text,
             model: diesel::sql_types::Nullable<diesel::sql_types::Text>,
@@ -38,7 +39,7 @@ use schema::{Phone, PhoneSchema};
 
 const DDL: [&str; 3] = [
     "CREATE TABLE connetto_device_enrolments (\
-     key_id BYTEA PRIMARY KEY, user_id TEXT NOT NULL, session_id UUID NOT NULL, \
+     key_id BYTEA PRIMARY KEY, user_id UUID NOT NULL, session_id UUID NOT NULL, \
      enrolled_at TIMESTAMPTZ NOT NULL, last_seen TIMESTAMPTZ NOT NULL, revoked_at TIMESTAMPTZ, \
      public_key BYTEA NOT NULL, attestation TEXT NOT NULL, bot_list TEXT, \
      name TEXT NOT NULL, model TEXT)",
@@ -81,9 +82,9 @@ fn enrolment(
     issuer: KeyId,
     at: SystemTime,
     attestation: AttestationLevel,
-) -> Enrolment<String> {
+) -> Enrolment {
     Enrolment {
-        user: user.to_owned(),
+        user: ids::user(user),
         key,
         serial: [serial; 16],
         issuer,
@@ -149,7 +150,7 @@ async fn a_key_enrols_renews_and_lists_its_typed_descriptor() {
     );
 
     let devices = store
-        .devices(&mut connection, &"alice".to_owned())
+        .devices(&mut connection, &ids::user("alice"))
         .await
         .expect("devices");
     assert_eq!(
@@ -173,7 +174,7 @@ async fn a_key_enrols_renews_and_lists_its_typed_descriptor() {
     );
     assert!(
         store
-            .devices(&mut connection, &"bob".to_owned())
+            .devices(&mut connection, &ids::user("bob"))
             .await
             .expect("bob")
             .is_empty(),
@@ -207,7 +208,7 @@ async fn a_key_held_by_one_account_is_refused_to_another() {
     );
     assert_eq!(
         store
-            .revoke(&mut connection, Some(&"bob".to_owned()), key(1), now)
+            .revoke(&mut connection, Some(&ids::user("bob")), key(1), now)
             .await
             .expect("bob revokes"),
         Revocation::NotFound,
@@ -215,7 +216,7 @@ async fn a_key_held_by_one_account_is_refused_to_another() {
     );
     assert!(
         store
-            .devices(&mut connection, &"bob".to_owned())
+            .devices(&mut connection, &ids::user("bob"))
             .await
             .expect("bob")
             .is_empty(),
@@ -243,11 +244,11 @@ async fn a_revoked_key_names_its_session_once_and_never_enrols_again() {
 
     assert_eq!(
         store
-            .revoke(&mut connection, Some(&"alice".to_owned()), key(1), now)
+            .revoke(&mut connection, Some(&ids::user("alice")), key(1), now)
             .await
             .expect("revoke"),
         Revocation::Revoked {
-            user: "alice".to_owned(),
+            user: ids::user("alice"),
             session: last_session
         },
         "the session that last renewed the key is the one to close"
@@ -441,7 +442,7 @@ async fn a_descriptor_of_another_shape_is_refused_and_recorded_nowhere() {
     );
     assert!(
         store
-            .devices(&mut connection, &"alice".to_owned())
+            .devices(&mut connection, &ids::user("alice"))
             .await
             .expect("alice")
             .is_empty(),
@@ -476,11 +477,11 @@ async fn a_key_record_reports_its_account_revocation_and_liveness() {
     );
 
     let found = store
-        .key_record(&mut connection, Some(&"alice".to_owned()), alice_key)
+        .key_record(&mut connection, Some(&ids::user("alice")), alice_key)
         .await
         .expect("record")
         .expect("the key is enrolled under alice");
-    assert_eq!(found.user, "alice");
+    assert_eq!(found.user, ids::user("alice"));
     assert!(!found.revoked, "the enrolment is not revoked");
     assert!(
         found.certificate_live,
@@ -490,7 +491,7 @@ async fn a_key_record_reports_its_account_revocation_and_liveness() {
 
     assert!(
         store
-            .key_record(&mut connection, Some(&"bob".to_owned()), alice_key)
+            .key_record(&mut connection, Some(&ids::user("bob")), alice_key)
             .await
             .expect("bob")
             .is_none(),
@@ -506,7 +507,7 @@ async fn a_key_record_reports_its_account_revocation_and_liveness() {
     );
     assert!(
         store
-            .key_record(&mut connection, Some(&"alice".to_owned()), key(2))
+            .key_record(&mut connection, Some(&ids::user("alice")), key(2))
             .await
             .expect("unknown")
             .is_none(),
@@ -529,7 +530,7 @@ async fn a_key_record_reports_its_account_revocation_and_liveness() {
         Recorded::Granted { first: true }
     );
     let expired = store
-        .key_record(&mut connection, Some(&"bob".to_owned()), key(3))
+        .key_record(&mut connection, Some(&ids::user("bob")), key(3))
         .await
         .expect("bob")
         .expect("enrolled");
@@ -539,11 +540,11 @@ async fn a_key_record_reports_its_account_revocation_and_liveness() {
     );
 
     store
-        .revoke(&mut connection, Some(&"alice".to_owned()), alice_key, now)
+        .revoke(&mut connection, Some(&ids::user("alice")), alice_key, now)
         .await
         .expect("revoke");
     let revoked = store
-        .key_record(&mut connection, Some(&"alice".to_owned()), alice_key)
+        .key_record(&mut connection, Some(&ids::user("alice")), alice_key)
         .await
         .expect("after")
         .expect("still enrolled");

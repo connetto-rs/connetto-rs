@@ -157,7 +157,7 @@ async fn settled_path(pool: &Pool<AsyncPgConnection>, writer: i64, seq: i64) -> 
 /// run reaches the database and the writer binding is what decides.
 fn writing_manager(
     pool: &Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     session: SessionConfig,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     ManagerBuilder::new(

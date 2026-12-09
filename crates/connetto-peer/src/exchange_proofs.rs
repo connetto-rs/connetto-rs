@@ -117,7 +117,7 @@ async fn a_trusted_pair(chunk: usize) {
     let joiner_issuer = deployment.add_issuer(now, [2; 16]);
     let host = deployment.device(
         &host_issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -125,7 +125,7 @@ async fn a_trusted_pair(chunk: usize) {
     );
     let joiner = deployment.device(
         &joiner_issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -233,7 +233,7 @@ async fn a_foreign_root_is_refused_both_ways_with_no_offer() {
     let foreign_issuer = foreign.add_issuer(now, [1; 16]);
     let home_host = home.device(
         &home_issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -241,7 +241,7 @@ async fn a_foreign_root_is_refused_both_ways_with_no_offer() {
     );
     let home_joiner = home.device(
         &home_issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -249,7 +249,7 @@ async fn a_foreign_root_is_refused_both_ways_with_no_offer() {
     );
     let foreign_host = foreign.device(
         &foreign_issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -257,7 +257,7 @@ async fn a_foreign_root_is_refused_both_ways_with_no_offer() {
     );
     let foreign_joiner = foreign.device(
         &foreign_issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -292,7 +292,7 @@ async fn an_expired_joiner_gets_no_offer() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -302,7 +302,7 @@ async fn an_expired_joiner_gets_no_offer() {
     // it while the joiner's accepts the host's still-valid chain.
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now - 2 * DAY,
         DAY,
         [2; 16],
@@ -339,7 +339,7 @@ async fn a_version_mismatch_is_refused() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -347,7 +347,7 @@ async fn a_version_mismatch_is_refused() {
     );
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -410,7 +410,7 @@ async fn a_silent_host_times_out_at_the_bound() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -418,7 +418,7 @@ async fn a_silent_host_times_out_at_the_bound() {
     );
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -595,7 +595,7 @@ fn lone_leaf(deployment: &Deployment, now: SystemTime, serial: [u8; 16]) -> (Rcg
         .root_signer()
         .issue(
             &request,
-            "lone",
+            crate::tests::user("lone"),
             now,
             DAY,
             CertificateSerial::new(serial).expect("the serial is positive"),
@@ -615,7 +615,7 @@ async fn a_joiner_that_presents_no_issuer_is_refused_without_the_offer() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -678,7 +678,7 @@ async fn a_host_that_presents_no_issuer_gets_no_fetch() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -740,7 +740,7 @@ async fn a_joiner_that_breaks_the_frame_protocol_where_its_lists_come() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -748,7 +748,7 @@ async fn a_joiner_that_breaks_the_frame_protocol_where_its_lists_come() {
     );
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -820,7 +820,7 @@ async fn a_joiner_offer_where_its_lists_come_keeps_its_payload_out_of_its_name()
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -828,7 +828,7 @@ async fn a_joiner_offer_where_its_lists_come_keeps_its_payload_out_of_its_name()
     );
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -886,7 +886,7 @@ async fn a_host_that_breaks_the_frame_protocol_where_the_offer_comes() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -894,7 +894,7 @@ async fn a_host_that_breaks_the_frame_protocol_where_the_offer_comes() {
     );
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -932,7 +932,7 @@ async fn a_host_that_sends_a_ping_where_the_offer_comes() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -940,7 +940,7 @@ async fn a_host_that_sends_a_ping_where_the_offer_comes() {
     );
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],
@@ -987,7 +987,7 @@ async fn a_host_that_closes_before_its_offer_refuses_the_fetch() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -995,7 +995,7 @@ async fn a_host_that_closes_before_its_offer_refuses_the_fetch() {
     );
     let joiner = deployment.device(
         &issuer,
-        "joiner",
+        crate::tests::user("joiner"),
         now,
         DAY,
         [2; 16],

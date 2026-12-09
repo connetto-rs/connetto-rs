@@ -22,7 +22,10 @@ async fn an_outage_stalls_delivery_loudly_and_recovers_without_a_reconnect() {
 
     let mut watcher = server.connect();
     watcher
-        .handshake_with("outage-watcher", "user:fanout-owner#watch")
+        .handshake_with(
+            "outage-watcher",
+            "user:dee102a9-da71-54c2-af18-1aa62e7ce2b1#watch",
+        )
         .await;
     watcher
         .subscribe("items", "SELECT * FROM items WHERE id > 0")
@@ -34,7 +37,7 @@ async fn an_outage_stalls_delivery_loudly_and_recovers_without_a_reconnect() {
     // it immediately.
     reachable.store(false, Ordering::Release);
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (7, 'fanout-owner', 'withheld')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (7, 'dee102a9-da71-54c2-af18-1aa62e7ce2b1', 'withheld')")
         .await;
 
     // The ingest loop holds the event until an attempt succeeds, so the pause ends the window a delivery could slip into.
@@ -68,7 +71,10 @@ async fn an_outage_stalls_delivery_loudly_and_recovers_without_a_reconnect() {
     // The injected failure leaves the independent snapshot pool available.
     let mut fresh = server.connect();
     fresh
-        .handshake_with("outage-fresh", "user:fanout-owner#fresh")
+        .handshake_with(
+            "outage-fresh",
+            "user:dee102a9-da71-54c2-af18-1aa62e7ce2b1#fresh",
+        )
         .await;
     fresh
         .subscribe("items", "SELECT * FROM items WHERE id > 0")
@@ -124,7 +130,10 @@ async fn a_write_the_server_cannot_judge_is_not_called_unauthorized() {
 
     let mut watcher = server.connect();
     watcher
-        .handshake_with("outage-writer", "user:fanout-owner#write")
+        .handshake_with(
+            "outage-writer",
+            "user:dee102a9-da71-54c2-af18-1aa62e7ce2b1#write",
+        )
         .await;
     reachable.store(false, Ordering::Release);
 
@@ -141,7 +150,7 @@ async fn a_write_the_server_cannot_judge_is_not_called_unauthorized() {
                 &[0],
                 vec![
                     RowValue::Integer(9),
-                    RowValue::Text("fanout-owner".to_owned()),
+                    RowValue::Text(connetto_test_harness::ids::user("fanout-owner").to_string()),
                     RowValue::Text("refused".to_owned()),
                 ],
             ),

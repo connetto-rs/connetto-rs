@@ -228,8 +228,11 @@ async fn stranded_worker(
         once(CountingTransport::new(ticket_requests, ticket_sent)),
     )
     .signed_in(
-        HeldCredential::new(connetto_client::Grant::new("user:tester"), "tester")
-            .expect("a string identity serializes"),
+        HeldCredential::new(
+            connetto_client::Grant::new(format!("user:{}", user("tester"))),
+            &user("tester"),
+        )
+        .expect("a string identity serializes"),
     )
     .durable(
         At { url, exists: false },
@@ -390,4 +393,8 @@ fn start_content_hub(
         pump.await.expect("hub pump");
     });
     hub
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

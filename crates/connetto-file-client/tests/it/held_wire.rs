@@ -155,8 +155,11 @@ async fn held_file_offline() -> (TempDir, FileId) {
 /// Stages each file before a major-changing reopen.
 async fn held_files_offline(files: &[&[u8]]) -> (TempDir, Vec<FileId>) {
     let dir = tempdir().expect("temp dir");
-    let credential =
-        HeldCredential::new(Grant::new("user:tester"), "tester").expect("a string identity");
+    let credential = HeldCredential::new(
+        Grant::new("user:a86364c9-602b-594c-ab4e-7def2fb4ccb0"),
+        &connetto_test_harness::ids::user("tester"),
+    )
+    .expect("a user identity");
     let (_client, content) = {
         let conn = ClientBuilder::new(schema(1), || async {
             Err::<LoopbackTransport, _>("no server")
@@ -196,8 +199,11 @@ async fn held_files_offline(files: &[&[u8]]) -> (TempDir, Vec<FileId>) {
 
 /// Reopens the replica at major 2, so the rebuild holds the staged file.
 async fn reopen_held(dir: &TempDir) -> ConnettoConnection<LoopbackTransport> {
-    let credential =
-        HeldCredential::new(Grant::new("user:tester"), "tester").expect("a string identity");
+    let credential = HeldCredential::new(
+        Grant::new("user:a86364c9-602b-594c-ab4e-7def2fb4ccb0"),
+        &connetto_test_harness::ids::user("tester"),
+    )
+    .expect("a user identity");
     ClientBuilder::new(schema(2), || async {
         Err::<LoopbackTransport, _>("no server")
     })
@@ -1164,7 +1170,11 @@ async fn redialled(dir: &TempDir) -> Redialled {
     let (core, pump) = ClientBuilder::new(schema(2), factory)
         .with_content_hooks(content_hooks())
         .signed_in(
-            HeldCredential::new(Grant::new("user:tester"), "tester").expect("a string identity"),
+            HeldCredential::new(
+                Grant::new("user:a86364c9-602b-594c-ab4e-7def2fb4ccb0"),
+                &connetto_test_harness::ids::user("tester"),
+            )
+            .expect("a user identity"),
         )
         .durable(
             At(dir.path().join("replica.sqlite")),

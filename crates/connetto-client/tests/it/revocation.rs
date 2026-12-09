@@ -35,7 +35,7 @@ const SUB: &str = "items";
 /// The replica's shape. `INTEGER PRIMARY KEY` rather than `INT`, because SQLite
 /// only treats the former as the rowid alias a patchset delete matches on.
 const SQLITE_DDL: &str = "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, \
-                          owner TEXT NOT NULL, team_id INTEGER NOT NULL, label TEXT);";
+                          owner BLOB NOT NULL, team_id INTEGER NOT NULL, label TEXT);";
 
 /// The member the fixture seeds, so this one's access is never touched.
 const SETTLED: &str = "fanout-owner";
@@ -66,7 +66,7 @@ diesel::table! {
         /// Row key.
         id -> Integer,
         /// Whose row it is, unread by the policy here.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// The team whose members may read the row.
         team_id -> Integer,
         /// Payload, unread here.
@@ -263,7 +263,8 @@ async fn a_withdrawn_grant_takes_the_rows_off_the_device() {
     // The grant: a row of the membership table, which the client never reads.
     fixture
         .exec(&format!(
-            "INSERT INTO team_members (team_id, member) VALUES (1, '{WITHDRAWN}')"
+            "INSERT INTO team_members (team_id, member) VALUES (1, '{}')",
+            connetto_test_harness::ids::user(WITHDRAWN)
         ))
         .await;
 
@@ -273,7 +274,10 @@ async fn a_withdrawn_grant_takes_the_rows_off_the_device() {
     pump_to_membership(&mut withdrawn, "team_members").await;
 
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (41, 'someone', 1, 'shared')")
+        .exec(&format!(
+            "INSERT INTO items (id, owner, team_id, label) VALUES (41, '{}', 1, 'shared')",
+            connetto_test_harness::ids::user("someone")
+        ))
         .await;
     pump_to_live(&mut withdrawn, SUB).await;
     assert_eq!(
@@ -292,7 +296,8 @@ async fn a_withdrawn_grant_takes_the_rows_off_the_device() {
 
     fixture
         .exec(&format!(
-            "DELETE FROM team_members WHERE member = '{WITHDRAWN}'"
+            "DELETE FROM team_members WHERE member = '{}'",
+            connetto_test_harness::ids::user(WITHDRAWN)
         ))
         .await;
     // The membership move takes the row off live, so no replacement is owed.

@@ -102,11 +102,9 @@ impl crate::traits::HandshakeAuthority<String> for TestGrantChecker {
                 let (user_id, entries) = bot.split_once('#').ok_or_else(|| {
                     crate::traits::GrantRefused::Invalid("a bot grant names no entries".to_owned())
                 })?;
-                if user_id.is_empty() {
-                    return Err(crate::traits::GrantRefused::Invalid(
-                        "a bot grant named no user".to_owned(),
-                    ));
-                }
+                let user_id = user_id
+                    .parse::<rosetta_uuid::Uuid>()
+                    .map_err(|error| crate::traits::GrantRefused::Invalid(error.to_string()))?;
                 let mut list = Vec::new();
                 if !entries.is_empty() {
                     for entry in entries.split(crate::schema::BOT_LIST_SEPARATOR) {
@@ -143,11 +141,9 @@ impl crate::traits::HandshakeAuthority<String> for TestGrantChecker {
                 )));
             };
             let user_id = named.split_once('#').map_or(named, |(user, _run)| user);
-            if user_id.is_empty() {
-                return Err(crate::traits::GrantRefused::Invalid(
-                    "a login grant named no user".to_owned(),
-                ));
-            }
+            let user_id = user_id
+                .parse::<rosetta_uuid::Uuid>()
+                .map_err(|error| crate::traits::GrantRefused::Invalid(error.to_string()))?;
             Ok(crate::traits::CheckedGrant {
                 subject: crate::auth::Subject::Identity(crate::auth::VerifiedSession {
                     context: crate::auth::AuthContext::new(user_id),
@@ -611,6 +607,10 @@ mod tests {
 
     use super::TestGrantChecker;
 
+    fn user(name: &str) -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+    }
+
     fn check(grant: &str) -> Result<CheckedGrant, GrantRefused> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -622,13 +622,13 @@ mod tests {
     /// a person's grant resolves none.
     #[test]
     fn a_bot_grant_binds_the_list_it_names() {
-        let subject = check("bot:bot-a#t:read,t:insert")
+        let subject = check("bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t:read,t:insert")
             .expect("the grant resolves")
             .subject;
         let Subject::Identity(session) = subject else {
             panic!("a bot grant resolves a login");
         };
-        assert_eq!(session.context.user_id, "bot-a");
+        assert_eq!(session.context.user_id, user("bot-a"));
         let list = session.bot_list.expect("the grant names a list");
         assert_eq!(
             list.entries(),
@@ -638,7 +638,9 @@ mod tests {
             ]
         );
 
-        let subject = check("user:alice").expect("the grant resolves").subject;
+        let subject = check("user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+            .expect("the grant resolves")
+            .subject;
         let Subject::Identity(person) = subject else {
             panic!("a person grant resolves a login");
         };
@@ -648,7 +650,9 @@ mod tests {
     /// A bot grant naming no entries binds the empty list, which sees nothing.
     #[test]
     fn a_bot_grant_with_no_entries_is_an_empty_list() {
-        let subject = check("bot:bot-a#").expect("the grant resolves").subject;
+        let subject = check("bot:b99f4831-57bf-50f4-a895-92dd36b6357e#")
+            .expect("the grant resolves")
+            .subject;
         let Subject::Identity(session) = subject else {
             panic!("a bot grant resolves a login");
         };
@@ -659,12 +663,12 @@ mod tests {
     #[test]
     fn a_bot_grant_entry_outside_the_shape_is_refused() {
         for grant in [
-            "bot:bot-a",
+            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e",
             "bot:#t:read",
-            "bot:bot-a#t:drop",
-            "bot:bot-a#t",
-            "bot:bot-a#:read",
-            "bot:bot-a#t:read,,",
+            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t:drop",
+            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t",
+            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#:read",
+            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t:read,,",
         ] {
             assert!(check(grant).is_err(), "{grant:?} is refused");
         }
@@ -692,7 +696,7 @@ mod tests {
             }
         );
 
-        let login = check("user:alice").expect("the grant resolves");
+        let login = check("user:f7d8be13-2a72-5104-bd02-7a5964737a91").expect("the grant resolves");
         assert_eq!(login.expires_at, None);
     }
 

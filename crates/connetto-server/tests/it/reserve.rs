@@ -388,7 +388,15 @@ async fn an_identified_caller_completes_under_anonymous_saturation() {
     // The phase's own sentence: with every other connection held by
     // unidentified callers, an identified caller still completes a handshake
     // and a snapshot.
-    let (mut alice, _alice) = connect(&manager, "alice", &["user:alice"]).await;
+    let (mut alice, _alice) = connect(
+        &manager,
+        "alice",
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
+    )
+    .await;
     send_subscribe(&mut alice, "alice-fast", "SELECT * FROM fast_rows").await;
     let served = settle(&mut alice).await;
     assert!(

@@ -16,7 +16,7 @@ use crate::builder::{CoreBuild, WebConfig};
 
 /// What the boot resolved about its replica, which the services and the
 /// booted session report read.
-pub(crate) struct BootReplicaSpec<Id> {
+pub(crate) struct BootReplicaSpec {
     /// The replica's name in the pool, the bare prefix for an anonymous boot.
     pub(crate) replica_db_name: String,
     /// The account key the identity is addressed by.
@@ -26,7 +26,7 @@ pub(crate) struct BootReplicaSpec<Id> {
     /// Whether the replica was already in the pool.
     pub(crate) existing: bool,
     /// The identity a provider login established.
-    pub(crate) identity: Option<Id>,
+    pub(crate) identity: Option<rosetta_uuid::Uuid>,
     /// Unix seconds when the local session lapses.
     pub(crate) session_expires_at: Option<u64>,
 }
@@ -133,15 +133,12 @@ async fn run_unlock_ceremony(
 
 /// Resolve the sign-in, enrolling the gate after a first login when the
 /// build keeps it on and nothing was enrolled before.
-pub(super) async fn resolve_boot_sign_in<Id>(
+pub(super) async fn resolve_boot_sign_in(
     config: &WebConfig,
     storage: &crate::storage::ReplicaStorage,
     key_store: &crate::auth::IdbKeyStore,
     was_enrolled: bool,
-) -> Result<Option<ResolvedSignIn<Id>>, BootError>
-where
-    Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
-{
+) -> Result<Option<ResolvedSignIn>, BootError> {
     let Some(kind) = config.sign_in.clone() else {
         crate::unlock::set_custody(Custody::Ephemeral);
         return Ok(None);
@@ -150,7 +147,7 @@ where
         db_name: config.auth_db_name,
         storage,
     };
-    let resolved = resolve_sign_in::<Id>(kind, &store, config.redirect_uri.as_deref())
+    let resolved = resolve_sign_in(kind, &store, config.redirect_uri.as_deref())
         .await
         .map_err(BootError::SessionAcquisition)?;
     // A first run on a gated build enrols only after the login resolved an
@@ -204,15 +201,15 @@ async fn run_enrol_ceremony(key_store: &crate::auth::IdbKeyStore) -> Result<(), 
 /// application's prefix, provisioning the key of a fresh one first, since
 /// only the browser mints keys here. An anonymous boot opens in memory, and
 /// its content root key is minted for this worker and never stored.
-pub(super) async fn open_worker<Id>(
+pub(super) async fn open_worker(
     core: CoreBuild,
     config: &WebConfig,
-    resolved: Option<ResolvedSignIn<Id>>,
+    resolved: Option<ResolvedSignIn>,
     storage: &crate::storage::ReplicaStorage,
     key_store: &Rc<crate::auth::IdbKeyStore>,
 ) -> Result<
     (
-        BootReplicaSpec<Id>,
+        BootReplicaSpec,
         ConnettoConnection<BrowserSocket>,
         Option<[u8; 32]>,
     ),
@@ -297,7 +294,7 @@ pub(super) async fn open_worker<Id>(
 /// Open a standalone worker's replica from `snapshot` in the pool under
 /// `prefix`, minting its key first where none is stored, since only the
 /// browser mints keys here.
-pub(super) async fn open_standalone<Id>(
+pub(super) async fn open_standalone(
     core: CoreBuild,
     snapshot: Snapshot,
     prefix: &'static str,
@@ -305,7 +302,7 @@ pub(super) async fn open_standalone<Id>(
     key_store: &Rc<crate::auth::IdbKeyStore>,
 ) -> Result<
     (
-        BootReplicaSpec<Id>,
+        BootReplicaSpec,
         ConnettoConnection<BrowserSocket>,
         Option<[u8; 32]>,
     ),

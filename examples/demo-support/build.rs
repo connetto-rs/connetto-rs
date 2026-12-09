@@ -10,7 +10,7 @@
 
 fn main() {
     #[cfg(feature = "client")]
-    connetto_translate::emit::<String, connetto_translate::TextIds>(
+    connetto_translate::emit::<String>(
         [
             std::path::Path::new("../deployment/schema.sql"),
             std::path::Path::new("../deployment/policies.sql"),

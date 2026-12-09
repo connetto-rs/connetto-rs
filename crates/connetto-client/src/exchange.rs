@@ -8,6 +8,7 @@ use connetto_core::messages::WriterRef;
 use connetto_core::traits::Transport;
 use connetto_core::{Major, SchemaVersion};
 use diesel::prelude::*;
+use rosetta_uuid::Uuid;
 use sha2::{Digest as _, Sha256};
 
 use crate::peer::PeerAuthor;
@@ -15,7 +16,7 @@ use crate::{ClientError, ConnettoConnection, ExemptWrites, author, majors};
 
 /// Creates the per-author cursor beside the replica's other bookkeeping.
 pub(crate) const PEER_CURSOR_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_peer_cursor \
-     (author BLOB PRIMARY KEY, account TEXT NOT NULL, seq INTEGER NOT NULL, \
+     (author BLOB PRIMARY KEY, account BLOB NOT NULL, seq INTEGER NOT NULL, \
       head BLOB NOT NULL, offer BLOB NOT NULL, expires_at INTEGER NOT NULL)";
 
 /// How long past the moment a cursor is stored an author's certificate counts
@@ -63,7 +64,7 @@ diesel::table! {
         /// The author's key id.
         author -> Binary,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The last verified sequence.
         seq -> BigInt,
         /// The chain hash at it.
@@ -166,8 +167,8 @@ pub(crate) fn offer_of(
 pub(crate) fn offer_and_account(
     db: &mut SqliteConnection,
     author: &[u8],
-) -> Result<Option<(Vec<u8>, String)>, ClientError> {
-    let row: Option<(Vec<u8>, String)> = dsl::_connetto_peer_cursor
+) -> Result<Option<(Vec<u8>, Uuid)>, ClientError> {
+    let row: Option<(Vec<u8>, Uuid)> = dsl::_connetto_peer_cursor
         .filter(dsl::author.eq(author))
         .select((dsl::offer, dsl::account))
         .first(db)
@@ -187,7 +188,7 @@ pub(crate) fn all_cursors(
     #[derive(diesel::Queryable)]
     struct Row {
         author: Vec<u8>,
-        account: String,
+        account: Uuid,
         seq: i64,
         head: Vec<u8>,
         offer: Vec<u8>,
@@ -269,7 +270,7 @@ pub(crate) fn courier_lapsed(
 pub(crate) fn upsert_cursor(
     db: &mut SqliteConnection,
     author: &[u8],
-    account: &str,
+    account: Uuid,
     cursor: &Frontier,
     offer: &[u8],
     expires_at: i64,
@@ -502,7 +503,7 @@ where
         expires_at: i64,
     ) -> Result<(), ClientError> {
         for retraction in &offer.offer.retractions {
-            self.retract_peer_entry(author, retraction)?;
+            self.retract_peer_entry(&author.key_id, retraction)?;
         }
         if let Some(settled) = &offer.offer.settled {
             self.adjudicate_peer_frontier(&author.key_id, settled.seq)?;
@@ -513,7 +514,7 @@ where
         diesel::insert_into(dsl::_connetto_peer_cursor)
             .values((
                 dsl::author.eq(&author.key_id),
-                dsl::account.eq(&author.account),
+                dsl::account.eq(author.account),
                 dsl::seq.eq(seq),
                 dsl::head.eq(cursor.head.as_slice()),
                 dsl::offer.eq(&encoded),
@@ -522,7 +523,7 @@ where
             .on_conflict(dsl::author)
             .do_update()
             .set((
-                dsl::account.eq(&author.account),
+                dsl::account.eq(author.account),
                 dsl::seq.eq(seq),
                 dsl::head.eq(cursor.head.as_slice()),
                 dsl::offer.eq(&encoded),

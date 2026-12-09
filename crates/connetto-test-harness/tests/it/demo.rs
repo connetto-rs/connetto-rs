@@ -13,7 +13,6 @@ use connetto_client::{
     ClientEvent, KeyValue, KeyringAuth, LiveQuery, NativeClient, NativeTransport, SyncSchema,
     provisional::ProvisionalRow,
 };
-use connetto_core::bots::TextIds;
 use connetto_core::device_cert::DeviceCertificate;
 use connetto_core::messages::MutationRejectReason;
 use connetto_test_harness::native_client;
@@ -41,7 +40,7 @@ diesel::table! {
         /// The team the note settles against.
         team_id -> Text,
         /// Who wrote the note.
-        author_id -> Text,
+        author_id -> Binary,
         /// The note's body.
         body -> Text,
     }
@@ -53,7 +52,7 @@ diesel::table! {
         /// Primary key the replica mints when the insert omits it.
         id -> Binary,
         /// Who the order belongs to.
-        owner_id -> Text,
+        owner_id -> Binary,
         /// Item count.
         quantity -> BigInt,
         /// When the order was written, the replica's canonical UTC text.
@@ -67,14 +66,14 @@ diesel::table! {
         /// The team the membership sits in.
         team_id -> Text,
         /// The account the membership names.
-        member_id -> Text,
+        member_id -> Binary,
     }
 }
 
 /// The translated bundle the builds present.
 pub fn bundle() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String, TextIds>(connetto_translate::Documents::new(
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
             DEMO_DEPLOYMENT.schema,
             DEMO_DEPLOYMENT.policies,
             DEMO_DEPLOYMENT.roles,
@@ -223,7 +222,7 @@ pub async fn note_bodies<C>(client: &NativeClient<NativeTransport, C>) -> Vec<St
 
 /// The replica's orders owners in order, the view answering the read.
 pub async fn orders_owners<C>(client: &NativeClient<NativeTransport, C>) -> Vec<String> {
-    client
+    let owners: Vec<Vec<u8>> = client
         .client()
         .with_conn(|conn| {
             orders::table
@@ -233,12 +232,25 @@ pub async fn orders_owners<C>(client: &NativeClient<NativeTransport, C>) -> Vec<
                 .expect("read the orders")
         })
         .await
-        .expect("the read runs")
+        .expect("the read runs");
+    owners.iter().map(|owner| uuid_text(owner)).collect()
+}
+
+/// The canonical text of a user id the replica holds as its 16 bytes.
+pub fn uuid_text(bytes: &[u8]) -> String {
+    let bytes: [u8; 16] = bytes.try_into().expect("a user id is 16 bytes");
+    rosetta_uuid::Uuid::from(bytes).to_string()
+}
+
+/// The 16 bytes the replica holds for the user id `text`.
+pub fn uuid_bytes(text: &str) -> Vec<u8> {
+    let id: rosetta_uuid::Uuid = text.parse().expect("a canonical user id");
+    <[u8; 16]>::from(id).to_vec()
 }
 
 /// The replica's membership rows in order.
 pub async fn roster<C>(client: &NativeClient<NativeTransport, C>) -> Vec<(String, String)> {
-    client
+    let rows: Vec<(String, Vec<u8>)> = client
         .client()
         .with_conn(|conn| {
             team_members::table
@@ -248,7 +260,10 @@ pub async fn roster<C>(client: &NativeClient<NativeTransport, C>) -> Vec<(String
                 .expect("read the roster")
         })
         .await
-        .expect("the read runs")
+        .expect("the read runs");
+    rows.into_iter()
+        .map(|(team, member)| (team, uuid_text(&member)))
+        .collect()
 }
 
 /// The live handles one replica holds for the roster and the notes, kept
@@ -258,8 +273,8 @@ pub async fn roster<C>(client: &NativeClient<NativeTransport, C>) -> Vec<(String
     reason = "the fields are the live handles, held to keep the subscriptions declared"
 )]
 pub struct Watches {
-    roster: LiveQuery<(String, String)>,
-    notes: LiveQuery<(String, String, String)>,
+    roster: LiveQuery<(String, Vec<u8>)>,
+    notes: LiveQuery<(String, Vec<u8>, String)>,
 }
 
 /// Declare the roster and notes watches on the client's shared session, the
@@ -323,7 +338,7 @@ pub async fn write_note<C>(
             diesel::insert_into(team_notes::table)
                 .values((
                     team_notes::team_id.eq(team),
-                    team_notes::author_id.eq(author),
+                    team_notes::author_id.eq(uuid_bytes(author)),
                     team_notes::body.eq(body),
                 ))
                 .execute(conn.conn())
@@ -447,7 +462,7 @@ pub async fn write_order<C>(client: &NativeClient<NativeTransport, C>, owner: &s
         .with_conn(|conn| {
             diesel::insert_into(orders::table)
                 .values((
-                    orders::owner_id.eq(owner),
+                    orders::owner_id.eq(uuid_bytes(owner)),
                     orders::quantity.eq(quantity),
                     orders::created_at.eq(rosetta_utc::TimestampUTC::from(ORDER_INSTANT)),
                 ))
@@ -464,7 +479,7 @@ pub async fn wait_session<C>(client: &NativeClient<NativeTransport, C>) -> Strin
     let until = Instant::now() + BOUND;
     loop {
         if let Some(session) = client.session() {
-            return session.user_id().to_owned();
+            return session.user_id().to_string();
         }
         assert!(
             Instant::now() < until,

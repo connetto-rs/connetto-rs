@@ -108,8 +108,12 @@ async fn snapshot_failure_is_nonfatal_and_the_session_survives() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "nonfatal-client")
-                .with_grant(connetto_core::messages::Grant::new("user:nonfatal-client")),
+            Handshake::new(PROTOCOL_VERSION, "nonfatal-client").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("nonfatal-client")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -203,8 +207,12 @@ async fn refusals_are_byte_identical_across_causes() {
 
             client
                 .send_control(ControlMessage::Handshake(
-                    Handshake::new(PROTOCOL_VERSION, "probe-client")
-                        .with_grant(connetto_core::messages::Grant::new("user:probe-client")),
+                    Handshake::new(PROTOCOL_VERSION, "probe-client").with_grant(
+                        connetto_core::messages::Grant::new(format!(
+                            "user:{}",
+                            connetto_test_harness::ids::user("probe-client")
+                        )),
+                    ),
                 ))
                 .await
                 .expect("send handshake");
@@ -429,7 +437,10 @@ async fn a_resuming_refusal_is_as_bare_as_a_fresh_one() {
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, "resume-probe")
-                .with_grant(connetto_core::messages::Grant::new("user:resume-probe"))
+                .with_grant(connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("resume-probe")
+                )))
                 .with_cursor(resume)
                 .with_cursor_subjects(core::iter::empty::<&str>()),
         ))
@@ -566,8 +577,9 @@ async fn next_restart_or_refusal<T: Transport>(client: &mut T) -> RestartOrRefus
 async fn client_handshake<T: Transport>(client: &mut T, user: &str) {
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, user)
-                .with_grant(connetto_core::messages::Grant::new(format!("user:{user}"))),
+            Handshake::new(PROTOCOL_VERSION, user).with_grant(connetto_core::messages::Grant::new(
+                format!("user:{}", connetto_test_harness::ids::user(user)),
+            )),
         ))
         .await
         .expect("send handshake");

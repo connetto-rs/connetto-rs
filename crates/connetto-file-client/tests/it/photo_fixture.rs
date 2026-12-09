@@ -97,8 +97,11 @@ where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<LoopbackTransport, &'static str>> + Send + 'static,
 {
-    let credential =
-        HeldCredential::new(Grant::new(grant), "alice").expect("a string identity serializes");
+    let credential = HeldCredential::new(
+        Grant::new(grant),
+        &connetto_test_harness::ids::user("alice"),
+    )
+    .expect("the identity serializes");
     let (running, pump) = ClientBuilder::new(
         SyncSchema::new(
             SchemaBundle::new(
@@ -298,7 +301,7 @@ where
             diesel::insert_into(photos::table)
                 .values((
                     photos::id.eq(1),
-                    photos::owner.eq("alice"),
+                    photos::owner.eq(connetto_test_harness::ids::user("alice").to_string()),
                     photos::content_id.eq(file_id.as_bytes().to_vec()),
                     photos::edited_at.eq("t0"),
                 ))

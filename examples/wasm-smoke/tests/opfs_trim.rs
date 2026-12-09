@@ -37,7 +37,7 @@ fn replica_key() -> ReplicaKey {
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -47,7 +47,7 @@ diesel::table! {
     photos (id) {
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         content_id -> diesel::sql_types::Bytea,
         content_state -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
     }
@@ -133,10 +133,7 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
         .into_iter()
         .collect();
     diesel::insert_into(orders::table)
-        .values((
-            orders::owner_id.eq(user_id.as_str()),
-            orders::quantity.eq(1_i64),
-        ))
+        .values((orders::owner_id.eq(user_id), orders::quantity.eq(1_i64)))
         .execute(conn.conn())
         .expect("seed row insert");
     let order_id: rosetta_uuid::Uuid = orders::table
@@ -151,7 +148,7 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
         diesel::insert_into(photos::table)
             .values((
                 photos::order_id.eq(order_id),
-                photos::owner_id.eq(user_id.as_str()),
+                photos::owner_id.eq(user_id),
                 photos::content_id.eq(&payload),
             ))
             .execute(conn.conn())
@@ -173,7 +170,7 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
     // since each row was written and deleted before it, and deletes those
     // records, which lands every page they held on the freelist and leaves
     // the file alone.
-    diesel::delete(photos::table.filter(photos::owner_id.eq(user_id.as_str())))
+    diesel::delete(photos::table.filter(photos::owner_id.eq(user_id)))
         .execute(conn.conn())
         .expect("grow row delete");
     diesel::delete(orders::table.filter(orders::id.eq(order_id)))

@@ -6,11 +6,7 @@
 //! [`create_registration_code`] mints a one-time code, stores only its
 //! SHA-256, and returns the code to show once.
 //!
-//! The registry `table!` definitions and the typed writes live in
-//! [`connetto_bot_tables!`](crate::connetto_bot_tables), which the app invokes
-//! once with the deployment's `Id` type; both functions are generic over the
-//! [`ClientBotTables`] impl it emits, so they hold the table-agnostic logic
-//! (minting, hashing, the code's display form, the expiry) beside it.
+//! [`connetto_bot_tables!`](crate::connetto_bot_tables) supplies the registry's typed SQLite writes.
 
 use std::collections::BTreeSet;
 #[cfg(any(feature = "native-transport", feature = "native-auth"))]
@@ -23,14 +19,8 @@ use uuid::Uuid;
 
 use crate::ClientError;
 
-/// The client's bot registry tables, implemented by
-/// [`connetto_bot_tables!`](crate::connetto_bot_tables) with the deployment's
-/// `Id` and the replica's typed writes. The replica is always the client's
-/// local SQLite, so the writes are bound to the SQLite backend rather than
-/// left to the caller.
+/// The client's typed SQLite bot registry writes.
 pub trait ClientBotTables {
-    /// The deployment's principal id.
-    type Id: Clone;
     /// Write the installations row and its optional-table children. The caller
     /// owns the surrounding transaction, so a refused change rolls the app's
     /// membership row and these rows back together.
@@ -41,9 +31,9 @@ pub trait ClientBotTables {
     /// written, or if the installation is already present.
     fn write_installation<C: Connection<Backend = Sqlite>>(
         conn: &mut C,
-        installation: Self::Id,
+        installation: rosetta_uuid::Uuid,
         bot: Vec<u8>,
-        owner: Self::Id,
+        owner: rosetta_uuid::Uuid,
         accepted_version: i32,
         optional_tables: &[String],
     ) -> diesel::QueryResult<()>;
@@ -56,31 +46,26 @@ pub trait ClientBotTables {
     fn write_code<C: Connection<Backend = Sqlite>>(
         conn: &mut C,
         code_hash: Vec<u8>,
-        creator: Self::Id,
+        creator: rosetta_uuid::Uuid,
         bot: Option<Vec<u8>>,
         expires_at: String,
     ) -> diesel::QueryResult<()>;
 }
 
-/// The client's bot registry tables, the [`connetto_core::connetto_registry_tables!`]
-/// replica preset plus a [`ClientBotTables`] impl with the typed writes. Invoke
-/// once with the deployment's `Id` Rust type and its SQL type; the app names
-/// the same tables connetto's writes use, so the add and the app's membership
-/// row upload as one change.
+/// Declare the client's bot registry tables and typed writes.
 #[macro_export]
 macro_rules! connetto_bot_tables {
-    ($id:ty, $id_sql:ty) => {
-        connetto_core::connetto_registry_tables!(replica, $id_sql);
-        /// The default client bot registry tables over the deployment's `Id`.
+    () => {
+        connetto_core::connetto_registry_tables!(replica);
+        /// The default client bot registry tables.
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoBots;
         impl $crate::bots::ClientBotTables for ConnettoBots {
-            type Id = $id;
             fn write_installation<C: diesel::Connection<Backend = diesel::sqlite::Sqlite>>(
                 conn: &mut C,
-                installation: Self::Id,
+                installation: rosetta_uuid::Uuid,
                 bot: Vec<u8>,
-                owner: Self::Id,
+                owner: rosetta_uuid::Uuid,
                 accepted_version: i32,
                 optional_tables: &[String],
             ) -> diesel::QueryResult<()> {
@@ -104,7 +89,7 @@ macro_rules! connetto_bot_tables {
             fn write_code<C: diesel::Connection<Backend = diesel::sqlite::Sqlite>>(
                 conn: &mut C,
                 code_hash: Vec<u8>,
-                creator: Self::Id,
+                creator: rosetta_uuid::Uuid,
                 bot: Option<Vec<u8>>,
                 expires_at: String,
             ) -> diesel::QueryResult<()> {
@@ -127,13 +112,13 @@ macro_rules! connetto_bot_tables {
 /// The app writes its membership row beside these in the same local
 /// transaction and uploads the one change, which lands whole or is refused
 /// whole. connetto never learns the deployment's membership table.
-pub struct Install<T: ClientBotTables> {
-    /// The deployment's id of the installation, minted by the admin's app.
-    pub installation: T::Id,
+pub struct Install {
+    /// The installation's UUID.
+    pub installation: rosetta_uuid::Uuid,
     /// The bot it runs.
     pub bot: Uuid,
     /// The owner it serves.
-    pub owner: T::Id,
+    pub owner: rosetta_uuid::Uuid,
     /// The list version the admin accepted.
     pub accepted_version: i32,
     /// The optional tables the installation accepted. [`install`] refuses an
@@ -154,7 +139,7 @@ pub struct Install<T: ClientBotTables> {
 /// twice, and [`ClientError::Db`] when a write fails.
 pub fn install<T: ClientBotTables, C: Connection<Backend = Sqlite>>(
     conn: &mut C,
-    install: Install<T>,
+    install: &Install,
 ) -> Result<(), ClientError> {
     for (index, table) in install.optional_tables.iter().enumerate() {
         if table.is_empty() {
@@ -197,7 +182,7 @@ pub fn install<T: ClientBotTables, C: Connection<Backend = Sqlite>>(
 #[cfg(any(feature = "native-transport", feature = "native-auth"))]
 pub fn create_registration_code<T: ClientBotTables, C: Connection<Backend = Sqlite>>(
     conn: &mut C,
-    creator: T::Id,
+    creator: rosetta_uuid::Uuid,
     for_bot: Option<Uuid>,
     valid_for: Duration,
 ) -> Result<String, ClientError> {

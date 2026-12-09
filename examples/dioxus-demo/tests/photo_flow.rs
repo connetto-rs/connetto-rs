@@ -52,7 +52,7 @@ const SUITE_LOCK_PHOTO: &str = "connetto-dioxus-photo-suite-photo";
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
     }
 }
@@ -61,7 +61,7 @@ diesel::table! {
     photos (id) {
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         content_id -> diesel::sql_types::Binary,
         content_state -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
     }
@@ -72,7 +72,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     quantity: i64,
 }
 
@@ -82,7 +82,7 @@ struct Order {
 struct Photo {
     id: rosetta_uuid::Uuid,
     order_id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     content_id: Vec<u8>,
     content_state: Option<String>,
 }
@@ -196,7 +196,7 @@ async fn walk_login(login_url: &str) -> (String, String) {
     )
 }
 
-async fn mint_session() -> (String, String) {
+async fn mint_session() -> (String, rosetta_uuid::Uuid) {
     let storage = ReplicaStorage::in_memory();
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -204,13 +204,13 @@ async fn mint_session() -> (String, String) {
     let store = AccountStore::open(&storage.db_url(&db)).expect("account index");
     let auth =
         BrowserAuthenticator::new(&Auth::new(AUTH_BASE, AUTH_PROVIDER), auth_landing(), None);
-    let pending = match auth.acquire::<String>(&store).await.expect("acquire") {
+    let pending = match auth.acquire(&store).await.expect("acquire") {
         Acquired::NeedLogin(p) => p,
         Acquired::Access(_) => panic!("fresh index cannot refresh silently"),
     };
     let (code, state) = walk_login(&pending.login_url).await;
     let session = auth
-        .complete::<String>(&pending, &code, &state, &store)
+        .complete(&pending, &code, &state, &store)
         .await
         .expect("complete login");
     drop(store);
@@ -358,14 +358,11 @@ async fn a_tab_order_reaches_the_replica_through_the_demo_boot_path() {
         .expect("live query");
 
     let qty = 77_i64;
-    let id_str = identity.clone();
+    let id_str = identity;
     client
         .with_conn(move |conn| {
             diesel::insert_into(orders::table)
-                .values((
-                    orders::owner_id.eq(id_str.as_str()),
-                    orders::quantity.eq(qty),
-                ))
+                .values((orders::owner_id.eq(id_str), orders::quantity.eq(qty)))
                 .execute(conn.conn())
         })
         .await
@@ -446,10 +443,7 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
                     .into_iter()
                     .collect();
                 diesel::insert_into(orders::table)
-                    .values((
-                        orders::owner_id.eq(identity.as_str()),
-                        orders::quantity.eq(1_i64),
-                    ))
+                    .values((orders::owner_id.eq(identity), orders::quantity.eq(1_i64)))
                     .execute(conn)?;
                 let order_id = orders::table
                     .select(orders::id)
@@ -465,7 +459,7 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
                 diesel::insert_into(photos::table)
                     .values((
                         photos::order_id.eq(order_id),
-                        photos::owner_id.eq(identity.as_str()),
+                        photos::owner_id.eq(identity),
                         photos::content_id.eq(file_id.as_bytes().to_vec()),
                         photos::content_state.eq::<Option<String>>(None),
                     ))

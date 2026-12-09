@@ -43,7 +43,7 @@ async fn a_marker_that_cannot_refresh_is_replaced_by_a_fresh_login() {
     // The startup meets that marker and logs in through the tab.
     let logins_served = play_the_tab();
     worker_builder()
-        .boot::<String>()
+        .boot()
         .await
         .expect("the startup recovers from a marker with no cookie");
     assert_eq!(

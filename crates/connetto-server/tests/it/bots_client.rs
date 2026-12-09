@@ -47,25 +47,25 @@ diesel::table! {
         /// The installation the membership belongs to.
         installation -> Text,
         /// The member the installation serves.
-        member -> Text,
+        member -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
-connetto_client::connetto_bot_tables!(String, diesel::sql_types::Text);
+connetto_client::connetto_bot_tables!();
 type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, PgReadConnector>;
 
 /// The deployment's Postgres tables, beside the registry tables connetto
 /// appends.
 const DEPLOYMENT_DDL: &str = "-- connetto:major 1\nCREATE TABLE orders (id INT PRIMARY KEY, \
-    label TEXT); CREATE TABLE membership (installation TEXT PRIMARY KEY, member TEXT NOT NULL);";
+    label TEXT); CREATE TABLE membership (installation TEXT PRIMARY KEY, member UUID NOT NULL);";
 
 /// The deployment's rule on its membership table: the writer administers the
 /// row's owner.
 const MEMBERSHIP_POLICY: &str = "\
 ALTER TABLE membership ENABLE ROW LEVEL SECURITY; \
 CREATE POLICY membership_admin ON membership \
-USING (member = current_setting('app.user_id', true)) \
-WITH CHECK (member = current_setting('app.user_id', true));";
+USING (member = NULLIF(current_setting('app.user_id', true), '')::uuid) \
+WITH CHECK (member = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 static SERVER_DDL: LazyLock<String> =
     LazyLock::new(|| format!("{DEPLOYMENT_DDL}{}", connetto_server::defaults::BOTS_DDL));
@@ -97,11 +97,8 @@ fn statements(document: &str) -> Vec<String> {
 /// gate it.
 /// Returns the admin pool and the writer pool.
 async fn setup(fixture: &Fixture) -> (Pool<AsyncPgConnection>, Pool<AsyncPgConnection>) {
-    let cap = connetto_translate::cap_policies::<connetto_core::bots::TextIds>(
-        DEPLOYMENT_DDL,
-        MEMBERSHIP_POLICY,
-    )
-    .expect("the cap rules generate");
+    let cap = connetto_translate::cap_policies(DEPLOYMENT_DDL, MEMBERSHIP_POLICY)
+        .expect("the cap rules generate");
     let mut out: Vec<String> = Vec::new();
     out.push(
         "DROP TABLE IF EXISTS connetto_installation_optional_tables, \
@@ -169,14 +166,12 @@ fn manager(
 /// tables and rule with the registry and the cap connetto appends.
 fn bundle() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                DEPLOYMENT_DDL,
-                MEMBERSHIP_POLICY,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            DEPLOYMENT_DDL,
+            MEMBERSHIP_POLICY,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     )
 }
@@ -185,14 +180,12 @@ fn bundle() -> SyncSchema {
 /// so the row uploads and the fixture's rule is the one that refuses it.
 fn bundle_without_membership_rule() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                DEPLOYMENT_DDL,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            DEPLOYMENT_DDL,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     )
 }
@@ -219,8 +212,14 @@ async fn client(
     });
     let mut held = Some(client_end);
     let dial = move || std::future::ready(held.take().ok_or(DialRefused::Exhausted));
-    let credential =
-        HeldCredential::new(Grant::new("user:alice"), "alice").expect("the credential holds");
+    let credential = HeldCredential::new(
+        Grant::new(format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )),
+        &connetto_test_harness::ids::user("alice"),
+    )
+    .expect("the credential holds");
     let mut client = ClientBuilder::new(schema, dial)
         .signed_in(credential)
         .connect_driven()
@@ -308,7 +307,7 @@ fn registration(code: &str, key: &Ed25519KeyPair, nonce: &[u8; 32]) -> RegisterB
 /// The code row the server holds, read through the registry's typed table.
 async fn code_row(pool: &Pool<AsyncPgConnection>, hash: &[u8; 32]) {
     let mut conn = pool.get().await.expect("a connection");
-    let (stored, creator, bot): (Vec<u8>, String, Option<uuid::Uuid>) =
+    let (stored, creator, bot): (Vec<u8>, rosetta_uuid::Uuid, Option<uuid::Uuid>) =
         connetto_server::defaults::connetto_registration_codes::table
             .filter(
                 connetto_server::defaults::connetto_registration_codes::code_hash.eq(hash.to_vec()),
@@ -326,7 +325,11 @@ async fn code_row(pool: &Pool<AsyncPgConnection>, hash: &[u8; 32]) {
         hash.to_vec(),
         "the row is keyed by the code's SHA-256"
     );
-    assert_eq!(creator, "alice", "the creator is the signed-in person");
+    assert_eq!(
+        creator,
+        connetto_test_harness::ids::user("alice"),
+        "the creator is the signed-in person"
+    );
     assert!(bot.is_none(), "a first registration names no bot");
 }
 
@@ -347,7 +350,7 @@ async fn code_spent(pool: &Pool<AsyncPgConnection>, hash: [u8; 32]) -> bool {
 
 /// The bot's owner and key on the server, read through the registry's typed
 /// table.
-async fn bot_row(pool: &Pool<AsyncPgConnection>, bot: Uuid) -> (String, Vec<u8>) {
+async fn bot_row(pool: &Pool<AsyncPgConnection>, bot: Uuid) -> (rosetta_uuid::Uuid, Vec<u8>) {
     let mut conn = pool.get().await.expect("a connection");
     connetto_server::defaults::connetto_bots::table
         .filter(connetto_server::defaults::connetto_bots::id.eq(bot))
@@ -375,6 +378,7 @@ async fn list_tables(pool: &Pool<AsyncPgConnection>, bot: Uuid) -> Vec<String> {
 /// Seed a registered bot and its list version one on the server, the way a
 /// settlement lands, so an installation's foreign key names a real bot.
 async fn seed_bot(pool: &Pool<AsyncPgConnection>, bot: Uuid, owner: &str) {
+    let owner = connetto_test_harness::ids::user(owner);
     let mut conn = pool.get().await.expect("a connection");
     diesel::insert_into(connetto_server::defaults::connetto_bots::table)
         .values((
@@ -401,7 +405,7 @@ async fn seed_bot(pool: &Pool<AsyncPgConnection>, bot: Uuid, owner: &str) {
 }
 
 /// The installation ids the server holds.
-async fn server_installations(pool: &Pool<AsyncPgConnection>) -> Vec<String> {
+async fn server_installations(pool: &Pool<AsyncPgConnection>) -> Vec<rosetta_uuid::Uuid> {
     let mut conn = pool.get().await.expect("a connection");
     connetto_server::defaults::connetto_installations::table
         .select(connetto_server::defaults::connetto_installations::id)
@@ -422,6 +426,7 @@ async fn server_membership(pool: &Pool<AsyncPgConnection>) -> Vec<String> {
 
 /// The optional tables the server holds for one installation.
 async fn server_optional_tables(pool: &Pool<AsyncPgConnection>, installation: &str) -> Vec<String> {
+    let installation = connetto_test_harness::ids::user(installation);
     let mut conn = pool.get().await.expect("a connection");
     connetto_server::defaults::connetto_installation_optional_tables::table
         .filter(
@@ -448,7 +453,7 @@ async fn a_code_pushed_by_the_client_registers_the_bot() {
     // through the person's cap rules.
     let code = create_registration_code::<ConnettoBots, _>(
         client.conn(),
-        "alice".to_owned(),
+        connetto_test_harness::ids::user("alice"),
         None,
         Duration::from_secs(3600),
     )
@@ -493,7 +498,11 @@ async fn a_code_pushed_by_the_client_registers_the_bot() {
     // The settlement is in the database, in the bot row, the list row and
     // the spent code.
     let (owner, public_key) = bot_row(&admin, bot_id).await;
-    assert_eq!(owner, "alice", "the code's creator owns the bot");
+    assert_eq!(
+        owner,
+        connetto_test_harness::ids::user("alice"),
+        "the code's creator owns the bot"
+    );
     assert_eq!(
         public_key,
         key.public_key().as_ref(),
@@ -518,7 +527,7 @@ async fn a_code_with_a_character_outside_the_alphabet_is_refused() {
     let mut client = client(&manager, bundle()).await;
     let code = create_registration_code::<ConnettoBots, _>(
         client.conn(),
-        "alice".to_owned(),
+        connetto_test_harness::ids::user("alice"),
         None,
         Duration::from_secs(3600),
     )
@@ -594,17 +603,18 @@ async fn an_install_for_an_unadministered_owner_is_refused_whole() {
             .transaction::<(), ClientError, _>(|tx| {
                 install::<ConnettoBots, _>(
                     tx,
-                    Install {
-                        installation: "inst-1".to_owned(),
+                    &Install {
+                        installation: connetto_test_harness::ids::user("inst-1"),
                         bot,
-                        owner: "bob".to_owned(),
+                        owner: connetto_test_harness::ids::user("bob"),
                         accepted_version: 1,
                         optional_tables: vec!["orders".to_owned()],
                     },
                 )?;
                 let row = diesel::insert_into(membership::table).values((
-                    membership::installation.eq("inst-1"),
-                    membership::member.eq("bob"),
+                    membership::installation
+                        .eq(connetto_test_harness::ids::user("inst-1").to_string()),
+                    membership::member.eq(connetto_test_harness::ids::user("bob")),
                 ));
                 diesel::query_dsl::methods::ExecuteDsl::<SqliteConnection>::execute(row, tx)?;
                 Ok(())
@@ -637,7 +647,7 @@ async fn an_install_for_an_unadministered_owner_is_refused_whole() {
     // ... and none survives on the replica, which rolled the add back.
     let replica = client.conn();
     let query = connetto_installations::table.select(connetto_installations::id);
-    let installations: Vec<String> =
+    let installations: Vec<rosetta_uuid::Uuid> =
         diesel::prelude::RunQueryDsl::<SqliteConnection>::load(query, replica)
             .expect("the installations table loads");
     assert!(installations.is_empty(), "the replica rolled the add back");
@@ -679,17 +689,18 @@ async fn an_install_for_the_administered_owner_lands_whole() {
             .transaction::<(), ClientError, _>(|tx| {
                 install::<ConnettoBots, _>(
                     tx,
-                    Install {
-                        installation: "inst-1".to_owned(),
+                    &Install {
+                        installation: connetto_test_harness::ids::user("inst-1"),
                         bot,
-                        owner: "alice".to_owned(),
+                        owner: connetto_test_harness::ids::user("alice"),
                         accepted_version: 1,
                         optional_tables: vec!["orders".to_owned()],
                     },
                 )?;
                 let row = diesel::insert_into(membership::table).values((
-                    membership::installation.eq("inst-1"),
-                    membership::member.eq("alice"),
+                    membership::installation
+                        .eq(connetto_test_harness::ids::user("inst-1").to_string()),
+                    membership::member.eq(connetto_test_harness::ids::user("alice")),
                 ));
                 diesel::query_dsl::methods::ExecuteDsl::<SqliteConnection>::execute(row, tx)?;
                 Ok(())
@@ -713,7 +724,7 @@ async fn an_install_for_the_administered_owner_lands_whole() {
     let installations = server_installations(&admin).await;
     assert_eq!(
         installations,
-        vec!["inst-1".to_owned()],
+        vec![connetto_test_harness::ids::user("inst-1")],
         "the server holds the installation"
     );
     assert_eq!(
@@ -723,14 +734,15 @@ async fn an_install_for_the_administered_owner_lands_whole() {
     );
     assert_eq!(
         server_membership(&admin).await,
-        vec!["inst-1".to_owned()],
+        vec![connetto_test_harness::ids::user("inst-1").to_string()],
         "the server holds the app's membership row"
     );
     // The replica keeps the add beside its membership row.
     let replica = client.conn();
     let query = connetto_installations::table.select(connetto_installations::id);
-    let kept: Vec<String> = diesel::prelude::RunQueryDsl::<SqliteConnection>::load(query, replica)
-        .expect("the installations table loads");
-    assert_eq!(kept, vec!["inst-1".to_owned()]);
+    let kept: Vec<rosetta_uuid::Uuid> =
+        diesel::prelude::RunQueryDsl::<SqliteConnection>::load(query, replica)
+            .expect("the installations table loads");
+    assert_eq!(kept, vec![connetto_test_harness::ids::user("inst-1")]);
     client.close().await.expect("close the client");
 }

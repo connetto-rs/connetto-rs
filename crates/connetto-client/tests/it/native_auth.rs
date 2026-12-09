@@ -34,9 +34,9 @@ use rosetta_uuid::Uuid;
 
 connetto_server::connetto_schema! {
     struct TypedAuthSchema;
-    id: Uuid => rosetta_uuid::sql_types::Uuid,
+
     audit_row_key: Uuid => rosetta_uuid::sql_types::Uuid,
-    audit_ddl: connetto_server::connetto_audit_ddl!("UUID", "UUID"),
+    audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
 }
 
 /// A fixed namespace for the deterministic `subject` to `Uuid` mapping,
@@ -124,7 +124,7 @@ async fn spawn_auth_server_with_service(
 /// fixtures.
 async fn spawn_typed_auth_server() -> (String, MockOauth, Fixture) {
     let fixture = Fixture::acquire().await;
-    fixture.provision_auth_tables_over("UUID").await;
+    fixture.provision_auth_tables().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind typed auth server");
@@ -168,11 +168,11 @@ async fn spawn_typed_auth_server() -> (String, MockOauth, Fixture) {
 }
 
 /// Drive the full loopback login against `base` as `subject`.
-async fn login_as(base: &str, subject: &str) -> AcquiredSession<Uuid> {
+async fn login_as(base: &str, subject: &str) -> AcquiredSession {
     let store: SharedRefresh = Arc::new(MemoryRefreshStore::default());
     NativeAuthenticator::new(base.to_owned(), MOCK_OAUTH_PROVIDER, store, None)
         .with_browser_opener(fake_browser(subject))
-        .login::<Uuid>()
+        .login()
         .await
         .expect("typed login")
 }
@@ -238,11 +238,10 @@ async fn native_login_refreshes_and_silently_reacquires() {
     let login =
         NativeAuthenticator::new(base.clone(), MOCK_OAUTH_PROVIDER, Arc::clone(&store), None)
             .with_browser_opener(fake_browser("native-user"))
-            .login::<String>()
+            .login()
             .await
             .expect("login");
     assert!(!login.access_token.is_empty(), "access token acquired");
-    assert!(!login.user_id.is_empty(), "login carries a user_id");
     assert!(
         login.session_expires_at > std::time::SystemTime::now(),
         "session expiry is in the future"
@@ -268,10 +267,7 @@ async fn native_login_refreshes_and_silently_reacquires() {
     );
 
     // A silent refresh rotates the stored refresh token and keeps the identity.
-    let refreshed = authenticator
-        .refresh_access::<String>()
-        .await
-        .expect("refresh");
+    let refreshed = authenticator.refresh_access().await.expect("refresh");
     assert!(!refreshed.access_token.is_empty(), "refreshed access token");
     assert_eq!(refreshed.user_id, login.user_id, "identity is continuous");
     let second_refresh = store
@@ -299,7 +295,7 @@ async fn native_login_refreshes_and_silently_reacquires() {
         Some(encoded_account),
     )
     .with_browser_opener(panicking);
-    let session = silent.acquire::<String>().await.expect("silent acquire");
+    let session = silent.acquire().await.expect("silent acquire");
     assert!(
         !session.access_token.is_empty(),
         "silent acquire returns an access token"
@@ -319,7 +315,7 @@ async fn a_first_login_refreshes_for_its_own_reconnect() {
         NativeAuthenticator::new(base, MOCK_OAUTH_PROVIDER, Arc::clone(&store), None)
             .with_browser_opener(fake_browser("first-run-user")),
     );
-    let login = authenticator.login::<String>().await.expect("login");
+    let login = authenticator.login().await.expect("login");
     let account = encode_identity(&login.user_id).expect("encode account");
     let issued = store
         .load(&account)
@@ -452,7 +448,7 @@ async fn a_logout_revokes_the_session_and_clears_the_local_credential() {
     let login =
         NativeAuthenticator::new(base.clone(), MOCK_OAUTH_PROVIDER, Arc::clone(&store), None)
             .with_browser_opener(fake_browser("native-user"))
-            .login::<String>()
+            .login()
             .await
             .expect("login");
 
@@ -517,7 +513,7 @@ async fn a_logout_revokes_the_session_and_clears_the_local_credential() {
     .with_browser_opener(Arc::new(|_url: &str| {
         panic!("no browser during a refresh attempt")
     }));
-    match resurrect.refresh_access::<String>().await {
+    match resurrect.refresh_access().await {
         Err(ClientError::Auth(_)) => {}
         Err(other) => panic!("expected a rejected credential, got {other:?}"),
         Ok(_) => panic!("a revoked session must not rotate its refresh token"),
@@ -540,7 +536,7 @@ async fn a_first_login_logout_revokes_its_own_session() {
     let authenticator =
         NativeAuthenticator::new(base, MOCK_OAUTH_PROVIDER, Arc::clone(&store), None)
             .with_browser_opener(fake_browser("first-run-user"));
-    let login = authenticator.login::<String>().await.expect("login");
+    let login = authenticator.login().await.expect("login");
     let account = encode_identity(&login.user_id).expect("encode account");
 
     authenticator.logout().await.expect("logout");
@@ -567,7 +563,8 @@ async fn a_first_login_logout_revokes_its_own_session() {
 async fn an_offline_logout_still_clears_local_state_and_says_the_revoke_failed() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
     // The encoded form of the id the mock provider would return on a real login.
-    let encoded_account = encode_identity("native-user").expect("encode offline account");
+    let encoded_account = encode_identity(&connetto_test_harness::ids::user("native-user"))
+        .expect("encode offline account");
     let store: SharedRefresh = Arc::new(MemoryRefreshStore::default());
     store
         .store(&encoded_account, "session-id.secret")
@@ -737,7 +734,7 @@ async fn a_claimed_redirect_login_completes_through_the_apps_session() {
         Arc::new(ScriptedSession::new("mobile-user")),
     ));
 
-    let login = authenticator.login::<String>().await.expect("login");
+    let login = authenticator.login().await.expect("login");
 
     let account = encode_identity(&login.user_id).expect("encode account");
     assert!(
@@ -770,7 +767,7 @@ async fn a_claimed_redirect_with_a_foreign_state_is_refused() {
     session.forge_state = true;
     let authenticator = claimed(&base, &store, Arc::new(session));
 
-    match authenticator.login::<String>().await {
+    match authenticator.login().await {
         Err(ClientError::Auth(message)) => assert!(message.contains("state"), "{message}"),
         other => panic!(
             "expected a state refusal, got {:?}",
@@ -792,8 +789,7 @@ async fn a_login_finishes_in_the_process_its_redirect_restarts() {
     dying.die = true;
     let delivered = Arc::clone(&dying.delivered);
     let first = claimed(&base, &store, Arc::new(dying));
-    let killed =
-        tokio::time::timeout(std::time::Duration::from_secs(10), first.login::<String>()).await;
+    let killed = tokio::time::timeout(std::time::Duration::from_secs(10), first.login()).await;
     assert!(
         killed.is_err(),
         "the first process never finishes its login"
@@ -806,7 +802,7 @@ async fn a_login_finishes_in_the_process_its_redirect_restarts() {
     };
     let opened = Arc::clone(&restarted.opened);
     let second = claimed(&base, &store, Arc::new(restarted));
-    let login = second.login::<String>().await.expect("the resumed login");
+    let login = second.login().await.expect("the resumed login");
 
     assert_eq!(
         opened.load(std::sync::atomic::Ordering::Relaxed),
@@ -839,7 +835,7 @@ async fn a_restarted_process_starts_over_on_a_foreign_redirect() {
     dying.forge_state = true;
     let delivered = Arc::clone(&dying.delivered);
     let first = claimed(&base, &store, Arc::new(dying));
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first.login::<String>()).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first.login()).await;
     drop(first);
 
     let restarted = ScriptedSession {
@@ -848,7 +844,7 @@ async fn a_restarted_process_starts_over_on_a_foreign_redirect() {
     };
     let opened = Arc::clone(&restarted.opened);
     let second = claimed(&base, &store, Arc::new(restarted));
-    second.login::<String>().await.expect("a fresh login");
+    second.login().await.expect("a fresh login");
     assert_eq!(
         opened.load(std::sync::atomic::Ordering::Relaxed),
         1,
@@ -868,7 +864,7 @@ async fn a_restarted_process_starts_over_when_the_resumed_code_is_refused() {
     dying.die = true;
     let delivered = Arc::clone(&dying.delivered);
     let first = claimed(&base, &store, Arc::new(dying));
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first.login::<String>()).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first.login()).await;
     drop(first);
     let redirect = delivered.lock().expect("slot").take().expect("a redirect");
     let (before, after) = redirect.split_once("code=").expect("a code");
@@ -881,7 +877,7 @@ async fn a_restarted_process_starts_over_when_the_resumed_code_is_refused() {
     };
     let opened = Arc::clone(&restarted.opened);
     let second = claimed(&base, &store, Arc::new(restarted));
-    let login = second.login::<String>().await.expect("a fresh login");
+    let login = second.login().await.expect("a fresh login");
     assert_eq!(
         opened.load(std::sync::atomic::Ordering::Relaxed),
         1,
@@ -905,7 +901,7 @@ async fn a_restarted_process_without_a_redirect_starts_over() {
     let mut dying = ScriptedSession::new("mobile-user");
     dying.die = true;
     let first = claimed(&base, &store, Arc::new(dying));
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first.login::<String>()).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first.login()).await;
     drop(first);
     assert!(
         store.accounts().await.expect("accounts").is_empty(),
@@ -914,7 +910,7 @@ async fn a_restarted_process_without_a_redirect_starts_over() {
 
     let restarted = ScriptedSession::new("mobile-user");
     let second = claimed(&base, &store, Arc::new(restarted));
-    let login = second.login::<String>().await.expect("a fresh login");
+    let login = second.login().await.expect("a fresh login");
     assert_eq!(
         store.accounts().await.expect("accounts"),
         vec![encode_identity(&login.user_id).expect("encode account")],
@@ -1074,7 +1070,7 @@ async fn a_provider_build_reports_its_session_and_forgets_its_device() {
     replay.store(&account, &issued).await.expect("store");
     let refused = NativeAuthenticator::new(base, MOCK_OAUTH_PROVIDER, replay, Some(account))
         .with_browser_opener(no_browser())
-        .refresh_access::<String>()
+        .refresh_access()
         .await;
     assert!(
         refused.is_err(),
@@ -1173,8 +1169,11 @@ async fn a_background_run_whose_account_store_is_locked_answers_gated() {
 #[tokio::test]
 async fn a_background_entry_beside_an_open_client_answers_foreground_before_its_own_refusals() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
-    let credential = connetto_client::HeldCredential::new(Grant::new("user:open"), "open")
-        .expect("the credential holds");
+    let credential = connetto_client::HeldCredential::new(
+        Grant::new("user:a4487ac4-8c93-579f-90cd-e58fc85400e1"),
+        &connetto_test_harness::ids::user("open"),
+    )
+    .expect("the credential holds");
     let (client, pump) = Box::pin(offline_builder().signed_in(credential).connect_with_pump())
         .await
         .expect("the in-memory client opens");
@@ -1419,7 +1418,7 @@ impl SharedAccounts {
         .await;
         let bob_session = bob_client.session().expect("bob's session");
         let bob = bob_session.account().to_owned();
-        let bob_replica = replica_db_name(connetto_client::REPLICA_PREFIX, &bob_session.user_id())
+        let bob_replica = replica_db_name(connetto_client::REPLICA_PREFIX, bob_session.user_id())
             .expect("bob's replica name");
         Box::pin(queue_write(
             &bob_client,
@@ -1600,7 +1599,7 @@ impl TwoAccounts {
         .await;
         let bob_session = bob_client.session().expect("bob's session");
         let bob = bob_session.account().to_owned();
-        let bob_replica = replica_db_name(connetto_client::REPLICA_PREFIX, &bob_session.user_id())
+        let bob_replica = replica_db_name(connetto_client::REPLICA_PREFIX, bob_session.user_id())
             .expect("bob's replica name");
         let bob_queued = Box::pin(queue_write(
             &bob_client,
@@ -1630,7 +1629,7 @@ impl TwoAccounts {
         let alice_session = alice_client.session().expect("alice's session");
         let alice = alice_session.account().to_owned();
         let alice_replica =
-            replica_db_name(connetto_client::REPLICA_PREFIX, &alice_session.user_id())
+            replica_db_name(connetto_client::REPLICA_PREFIX, alice_session.user_id())
                 .expect("alice's replica name");
         let alice_queued = Box::pin(queue_write(
             &alice_client,
@@ -1717,15 +1716,13 @@ async fn deleting_a_stored_account_refuses_without_destroying_anything() {
 /// policy, so the replica holds the policy views the build's map names.
 fn policy_schema() -> connetto_client::SyncSchema {
     connetto_client::SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                "-- connetto:major 1\nCREATE TABLE items (id INT PRIMARY KEY, label TEXT);",
-                "ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            "-- connetto:major 1\nCREATE TABLE items (id INT PRIMARY KEY, label TEXT);",
+            "ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
                  CREATE POLICY items_p ON items USING (true) WITH CHECK (true);",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     )
 }
@@ -1800,7 +1797,7 @@ async fn the_live_account_deletes_another_stored_account() {
     replay.store(bob, bob_token).await.expect("store");
     let refused = NativeAuthenticator::new(base, MOCK_OAUTH_PROVIDER, replay, Some(bob.clone()))
         .with_browser_opener(no_browser())
-        .refresh_access::<String>()
+        .refresh_access()
         .await;
     assert!(
         refused.is_err(),

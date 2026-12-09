@@ -235,7 +235,10 @@ where
         server.serve(server_transport).await.expect("session ok");
     });
     let mut handshake = Handshake::new(PROTOCOL_VERSION, client_id).with_grant(
-        connetto_core::messages::Grant::new(format!("user:{client_id}")),
+        connetto_core::messages::Grant::new(format!(
+            "user:{}",
+            connetto_test_harness::ids::user(client_id)
+        )),
     );
     if let Some(cursor) = resume {
         handshake = handshake
@@ -1001,7 +1004,10 @@ async fn open_scripted_as(
         }
     });
     let handshake = Handshake::new(PROTOCOL_VERSION, name)
-        .with_grant(connetto_core::messages::Grant::new(format!("user:{name}")))
+        .with_grant(connetto_core::messages::Grant::new(format!(
+            "user:{}",
+            connetto_test_harness::ids::user(name)
+        )))
         .with_cursor(resume)
         .with_cursor_subjects(core::iter::empty::<&str>());
     client
@@ -1505,7 +1511,7 @@ async fn open_restarted_session(
     });
     let handshake = Handshake::new(PROTOCOL_VERSION, "client-a")
         .with_grant(connetto_core::messages::Grant::new(
-            "user:client-a".to_owned(),
+            format!("user:{}", connetto_test_harness::ids::user("client-a")).to_owned(),
         ))
         .with_cursor(resume)
         .with_cursor_subjects(core::iter::empty::<&str>());
@@ -1848,7 +1854,9 @@ where
         server.serve(server_transport).await.expect("session ok");
     });
     let mut handshake = Handshake::new(PROTOCOL_VERSION, "client-a").with_grant(
-        connetto_core::messages::Grant::new("user:client-a".to_owned()),
+        connetto_core::messages::Grant::new(
+            format!("user:{}", connetto_test_harness::ids::user("client-a")).to_owned(),
+        ),
     );
     if let Some(cursor) = resume {
         handshake = handshake

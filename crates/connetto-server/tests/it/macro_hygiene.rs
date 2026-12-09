@@ -11,9 +11,9 @@ mod colliding {
 
     connetto_server::connetto_schema! {
         pub struct HygieneSchema;
-        id: String => diesel::sql_types::Text,
+
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
     }
 
     /// A query the caller builds through its own named imports.
@@ -36,7 +36,10 @@ mod colliding {
         SelectDsl::select(
             FilterDsl::filter(
                 connetto_bans::table,
-                diesel::ExpressionMethods::eq(connetto_bans::user_id, "alice"),
+                diesel::ExpressionMethods::eq(
+                    connetto_bans::user_id,
+                    connetto_test_harness::ids::user("alice"),
+                ),
             ),
             connetto_bans::reason,
         )

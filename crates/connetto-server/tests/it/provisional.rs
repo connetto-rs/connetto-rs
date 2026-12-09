@@ -161,6 +161,7 @@ async fn insert_writer_row(
     key_id: [u8; 32],
     frontier: i64,
 ) -> i64 {
+    let user = connetto_test_harness::ids::user(user);
     let mut conn = pool.get().await.expect("admin connection");
     diesel::insert_into(_connetto_writers::table)
         .values((
@@ -253,7 +254,7 @@ impl Enrolments {
 
 fn manager(
     pool: &Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     let manager = ManagerBuilder::new(
@@ -333,7 +334,16 @@ async fn a_ruling_answers_every_row_of_the_verdict_table() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, ack) = client
-        .handshake_challenge_writing("pv-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "pv-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     assert!(
         ack.writer.is_none(),
@@ -377,7 +387,12 @@ async fn a_ruling_answers_every_row_of_the_verdict_table() {
     // bob, who never met the author, asks.
     let (server_transport, mut recv) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
-    super::ticket_shared::do_handshake_with(&mut recv, "pv-recv", &["user:bob"]).await;
+    super::ticket_shared::do_handshake_with(
+        &mut recv,
+        "pv-recv",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
 
     let reply = ask_provisional(
         &mut recv,
@@ -509,7 +524,12 @@ async fn an_overbound_or_forged_ask_is_refused() {
 
     let (server_transport, mut recv) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
-    super::ticket_shared::do_handshake_with(&mut recv, "pv-recv", &["user:bob"]).await;
+    super::ticket_shared::do_handshake_with(
+        &mut recv,
+        "pv-recv",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
 
     // x1, a valid offer but one sequence past the manifest bound.
     let bound = connetto_core::exchange::MAX_MANIFEST_ROWS;
@@ -636,7 +656,12 @@ async fn an_unreadable_record_table_fails_the_ask() {
 
     let (server_transport, mut recv) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
-    super::ticket_shared::do_handshake_with(&mut recv, "pv-recv", &["user:bob"]).await;
+    super::ticket_shared::do_handshake_with(
+        &mut recv,
+        "pv-recv",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
     recv.send_control(ControlMessage::ProvisionalStatus(ProvisionalStatus {
         request_id: "s1".to_owned(),
         author: x1_id,
@@ -675,7 +700,12 @@ async fn a_follow_up_ask_for_the_same_author_gets_its_own_verdicts() {
 
     let (server_transport, mut recv) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
-    super::ticket_shared::do_handshake_with(&mut recv, "pv-recv", &["user:bob"]).await;
+    super::ticket_shared::do_handshake_with(
+        &mut recv,
+        "pv-recv",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
 
     // the first ask stands.
     let offer = x1.signed_offer(Some(Frontier {
@@ -741,7 +771,16 @@ async fn a_prune_keeps_the_refusals_while_the_writer_row_stands() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let issue_ack = client
-        .handshake_challenge_writing("pv-prune-1", &["user:alice"], None, issue_writer(), None)
+        .handshake_challenge_writing(
+            "pv-prune-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            issue_writer(),
+            None,
+        )
         .await
         .1;
     let number = issue_ack
@@ -768,7 +807,10 @@ async fn a_prune_keeps_the_refusals_while_the_writer_row_stands() {
     let _ = client
         .handshake_challenge_writing(
             "pv-prune-2",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             number_writer(number),
             Some(2),
@@ -797,7 +839,10 @@ async fn a_prune_keeps_the_refusals_while_the_writer_row_stands() {
     let (challenge, _ack) = client
         .handshake_challenge_writing(
             "pv-prune-3",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             WriterRequest::Device,
             None,
@@ -838,7 +883,12 @@ async fn a_prune_keeps_the_refusals_while_the_writer_row_stands() {
     // and the pruned applied sequence answered settled.
     let (server_transport, mut recv) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
-    super::ticket_shared::do_handshake_with(&mut recv, "pv-recv", &["user:bob"]).await;
+    super::ticket_shared::do_handshake_with(
+        &mut recv,
+        "pv-recv",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
     let reply = ask_provisional(
         &mut recv,
         ProvisionalStatus {

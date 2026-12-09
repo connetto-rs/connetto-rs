@@ -19,6 +19,7 @@ workspace = true
 connetto-core.workspace = true
 blake3 = "1.8"
 indexmap = "2"
+rosetta-uuid = { version = "0.2.0", features = ["serde"] }
 serde.workspace = true
 serde_bytes.workspace = true
 sha2 = "0.10"
@@ -26,3 +27,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 rmp-serde.workspace = true
+# The placement tests name accounts by the v5 UUIDs the test harness derives.
+uuid = { version = "1", default-features = false, features = ["v5"] }

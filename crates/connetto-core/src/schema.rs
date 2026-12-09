@@ -614,7 +614,7 @@ impl SchemaBundle {
         for field in [
             CALLER_FUNCTION,
             SUBJECTS_FUNCTION,
-            user_field(self.unset_settings),
+            "uuid",
             presence_field(self.unset_settings.subjects_may_be_unset()),
         ] {
             field_into(&mut hasher, field);
@@ -941,15 +941,6 @@ const fn presence_field(may_be_unset: bool) -> &'static str {
     if may_be_unset { "1" } else { "0" }
 }
 
-/// The user setting's declaration as one hash field.
-const fn user_field(unset: UnsetSettings) -> &'static str {
-    if unset.user_is_uuid() {
-        "uuid"
-    } else {
-        presence_field(unset.user_may_be_unset())
-    }
-}
-
 /// The policy pairs as one hash field, lowercased, sorted, logical then
 /// physical per pair, and NUL-joined.
 fn pairs_field(pairs: &[(String, String)]) -> String {
@@ -1216,13 +1207,7 @@ mod tests {
                 )
                 .version(),
             reference()
-                .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_user())
-                .version(),
-            reference()
                 .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_subjects())
-                .version(),
-            reference()
-                .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_uuid_user())
                 .version(),
         ];
         assert_ne!(base, varied[0], "the schema source is part of the version");
@@ -1244,15 +1229,7 @@ mod tests {
         );
         assert_ne!(
             base, varied[5],
-            "whether the user setting may be unset is part of the version"
-        );
-        assert_ne!(
-            base, varied[6],
             "whether the subjects setting may be unset is part of the version"
-        );
-        assert_ne!(
-            varied[5], varied[7],
-            "whether the identity is a uuid is part of the version"
         );
     }
 
@@ -1415,7 +1392,7 @@ mod tests {
                 "orders\u{0}orders_rls_violations",
             ]);
         }
-        fields.extend([CALLER_FUNCTION, SUBJECTS_FUNCTION, "0", "0"]);
+        fields.extend([CALLER_FUNCTION, SUBJECTS_FUNCTION, "uuid", "0"]);
         assert_eq!(bundle.version().hash(), &manual_digest(&fields)[..]);
     }
 

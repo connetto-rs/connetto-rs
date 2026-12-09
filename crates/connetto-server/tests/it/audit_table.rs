@@ -83,7 +83,11 @@ async fn every_auth_op_round_trips_through_postgres() {
     for op in all {
         let session = SessionId::from_uuid(uuid::Uuid::new_v4());
         diesel_async::RunQueryDsl::execute(
-            ConnettoAudit::audit_insert(AuthEvent::new(session, Some("alice".to_owned()), op)),
+            ConnettoAudit::audit_insert(AuthEvent::new(
+                session,
+                Some(connetto_test_harness::ids::user("alice")),
+                op,
+            )),
             &mut conn,
         )
         .await
@@ -107,9 +111,9 @@ async fn courier_receipts_are_visible_only_to_the_author_and_actual_courier() {
     let fixture = Fixture::acquire().await;
     reset_audit_table(fixture.admin()).await;
     let mut conn = fixture.admin().get().await.expect("connection");
-    let author = "alice".to_owned();
-    let courier = "bob".to_owned();
-    let unrelated = "mallory".to_owned();
+    let author = connetto_test_harness::ids::user("alice");
+    let courier = connetto_test_harness::ids::user("bob");
+    let unrelated = connetto_test_harness::ids::user("mallory");
     for (op, writer, seq) in [
         (AuthOp::WriteCouriered, 7, 8),
         (AuthOp::WriteCouriered, 7, 8),
@@ -118,12 +122,9 @@ async fn courier_receipts_are_visible_only_to_the_author_and_actual_courier() {
         (AuthOp::WriteCouriered, 17, 11),
         (AuthOp::WriteRedelivered, 7, 12),
     ] {
-        let mut event = AuthEvent::new(
-            SessionId::from_uuid(uuid::Uuid::new_v4()),
-            Some(author.clone()),
-            op,
-        )
-        .about_courier(courier.clone());
+        let mut event =
+            AuthEvent::new(SessionId::from_uuid(uuid::Uuid::new_v4()), Some(author), op)
+                .about_courier(courier);
         event.writer = Some(writer);
         event.seq = Some(seq);
         diesel_async::RunQueryDsl::execute(ConnettoAudit::audit_insert(event), &mut conn)
@@ -192,7 +193,11 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
         assert_eq!(table.as_ref(), "auth_events");
         assert_eq!(
             data.get("user_id").and_then(ColumnValue::as_str),
-            Some("audit-publication-reader")
+            Some(
+                connetto_test_harness::ids::user("audit-publication-reader")
+                    .to_string()
+                    .as_str()
+            )
         );
         assert_eq!(
             data.get("op").and_then(ColumnValue::as_str),
@@ -252,7 +257,7 @@ async fn a_mint_names_its_row_and_a_logout_does_not() {
         ConnettoAudit::audit_insert(
             AuthEvent::new(
                 mint_session,
-                Some("alice".to_owned()),
+                Some(connetto_test_harness::ids::user("alice")),
                 AuthOp::CapabilityMinted,
             )
             .about_row("orders", vec![Value::Uuid(shared_row)])
@@ -267,7 +272,7 @@ async fn a_mint_names_its_row_and_a_logout_does_not() {
     diesel_async::RunQueryDsl::execute(
         ConnettoAudit::audit_insert(AuthEvent::new(
             logout_session,
-            Some("alice".to_owned()),
+            Some(connetto_test_harness::ids::user("alice")),
             AuthOp::LoggedOut,
         )),
         &mut conn,
@@ -328,9 +333,17 @@ async fn a_login_names_its_provider_and_a_logout_does_not() {
 
     let session = SessionId::from_uuid(uuid::Uuid::new_v4());
     for event in [
-        AuthEvent::new(session, Some("alice".to_owned()), AuthOp::LoggedIn)
-            .about_login("google", "https://accounts.google.com"),
-        AuthEvent::new(session, Some("alice".to_owned()), AuthOp::LoggedOut),
+        AuthEvent::new(
+            session,
+            Some(connetto_test_harness::ids::user("alice")),
+            AuthOp::LoggedIn,
+        )
+        .about_login("google", "https://accounts.google.com"),
+        AuthEvent::new(
+            session,
+            Some(connetto_test_harness::ids::user("alice")),
+            AuthOp::LoggedOut,
+        ),
     ] {
         diesel_async::RunQueryDsl::execute(ConnettoAudit::audit_insert(event), &mut conn)
             .await
@@ -395,8 +408,12 @@ async fn the_database_clock_stamps_the_row() {
 }
 
 /// One login event for `session`, as `user` signs in.
-fn login(session: SessionId, user: &str) -> AuthEvent<String> {
-    AuthEvent::new(session, Some(user.to_owned()), AuthOp::LoggedIn)
+fn login(session: SessionId, user: &str) -> AuthEvent {
+    AuthEvent::new(
+        session,
+        Some(connetto_test_harness::ids::user(user)),
+        AuthOp::LoggedIn,
+    )
 }
 
 /// The sessions of the rows landed so far, read by time, once `count` of
@@ -511,7 +528,7 @@ async fn a_row_that_cannot_be_inserted_is_dropped_and_the_next_lands() {
         let mut conn = fixture.admin().get().await.expect("connection");
         for statement in [
             "CREATE OR REPLACE FUNCTION refuse_mallory() RETURNS trigger LANGUAGE plpgsql AS \
-             $$ BEGIN IF NEW.user_id = 'mallory' THEN RAISE EXCEPTION 'refused'; END IF; \
+             $$ BEGIN IF NEW.user_id = '05b825f1-37bb-5b69-8b75-60f36a9b4b66' THEN RAISE EXCEPTION 'refused'; END IF; \
              RETURN NEW; END $$",
             "CREATE TRIGGER refuse_mallory BEFORE INSERT ON auth_events \
              FOR EACH ROW EXECUTE FUNCTION refuse_mallory()",
@@ -581,7 +598,7 @@ fn a_row_for_a_stopped_writer_is_logged_as_dropped() {
 async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
     type Row = (
         Option<SessionId>,
-        Option<String>,
+        Option<rosetta_uuid::Uuid>,
         AuthOp,
         Option<String>,
         Option<i64>,
@@ -594,9 +611,17 @@ async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
 
     let session = SessionId::from_uuid(uuid::Uuid::new_v4());
     for event in [
-        AuthEvent::new(session, Some("anna".to_owned()), AuthOp::DataDownloaded)
-            .about_download("ab12", 4096),
-        AuthEvent::by_operator(Some("anna".to_owned()), AuthOp::DataErased, "staff:marco"),
+        AuthEvent::new(
+            session,
+            Some(connetto_test_harness::ids::user("anna")),
+            AuthOp::DataDownloaded,
+        )
+        .about_download("ab12", 4096),
+        AuthEvent::by_operator(
+            Some(connetto_test_harness::ids::user("anna")),
+            AuthOp::DataErased,
+            "staff:marco",
+        ),
     ] {
         diesel_async::RunQueryDsl::execute(ConnettoAudit::audit_insert(event), &mut conn)
             .await
@@ -622,7 +647,7 @@ async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
         vec![
             (
                 Some(session),
-                Some("anna".to_owned()),
+                Some(connetto_test_harness::ids::user("anna")),
                 AuthOp::DataDownloaded,
                 Some("ab12".to_owned()),
                 Some(4096),
@@ -630,7 +655,7 @@ async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
             ),
             (
                 None,
-                Some("anna".to_owned()),
+                Some(connetto_test_harness::ids::user("anna")),
                 AuthOp::DataErased,
                 None,
                 None,
@@ -647,7 +672,11 @@ async fn an_awaited_row_that_cannot_be_written_fails_the_caller() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     reset_audit_table(fixture.admin()).await;
-    let event = AuthEvent::by_operator(Some("anna".to_owned()), AuthOp::DataErased, "staff:marco");
+    let event = AuthEvent::by_operator(
+        Some(connetto_test_harness::ids::user("anna")),
+        AuthOp::DataErased,
+        "staff:marco",
+    );
 
     record_awaited::<ConnettoDefaults>(fixture.admin(), event.clone())
         .await

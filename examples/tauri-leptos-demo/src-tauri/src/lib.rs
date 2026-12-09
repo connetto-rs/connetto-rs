@@ -249,7 +249,7 @@ async fn team_note_accounts(
             if let Some(record) = client.provenance("team_notes", &key).await?
                 && record.state == connetto_client::provisional::ProvisionalState::Provisional
             {
-                accounts.insert(identifier, record.account);
+                accounts.insert(identifier, record.account.to_string());
             }
         }
         Ok(accounts)
@@ -518,7 +518,9 @@ async fn wipe(app: &AppHandle, core: &Arc<Core>, session: Arc<Parts>, force: boo
     let account = user_id(&session);
     match session.native.forget_device(force).await {
         Ok(()) => {
-            forget_name(app, &account);
+            if let Some(account) = account {
+                forget_name(app, &account.to_string());
+            }
             *core.slot.lock() = Slot::Empty;
             drop(session);
             start(app.clone(), core, AccountChoice::LastUsed);
@@ -538,7 +540,9 @@ async fn wipe(app: &AppHandle, core: &Arc<Core>, session: Arc<Parts>, force: boo
             });
         }
         Err(ForgetError::Incomplete(report)) => {
-            forget_name(app, &account);
+            if let Some(account) = account {
+                forget_name(app, &account.to_string());
+            }
             *core.slot.lock() = Slot::Empty;
             drop(session);
             tracing::error!(%report, "the wipe left a report");
@@ -599,7 +603,7 @@ fn cancel_logout(core: &Arc<Core>) {
 async fn add_order(core: &Arc<Core>) -> Result<(), CommandError> {
     let session = core.session().ok_or(CommandError::NotReady)?;
     let client = session.native.client().clone();
-    let identity = user_id(&session);
+    let identity = user_id(&session).ok_or(CommandError::NotReady)?;
     support::add_order(&client, &identity, support::fresh_quantity()).await?;
     Ok(())
 }
@@ -616,7 +620,7 @@ async fn remove_order(core: &Arc<Core>, identifier: &str) -> Result<(), CommandE
 
 async fn stage_photo(core: &Arc<Core>, name: String, bytes: Vec<u8>) -> Result<(), CommandError> {
     let session = core.session().ok_or(CommandError::NotReady)?;
-    let identity = user_id(&session);
+    let identity = user_id(&session).ok_or(CommandError::NotReady)?;
     let line = match support::mime_from_extension(std::path::Path::new(&name)) {
         None => "not an image: only .jpg .jpeg .png are accepted".to_owned(),
         Some(mime) => {
@@ -746,7 +750,7 @@ async fn free_up_space(core: &Arc<Core>) -> Result<(), CommandError> {
 async fn add_team_note(core: &Arc<Core>, team: String, body: String) -> Result<(), CommandError> {
     let session = core.session().ok_or(CommandError::NotReady)?;
     let client = session.native.client().clone();
-    let author = user_id(&session);
+    let author = user_id(&session).ok_or(CommandError::NotReady)?;
     let body = body.trim().to_owned();
     if body.is_empty() {
         core.update(|v| {
@@ -1125,12 +1129,9 @@ async fn import(core: &Arc<Core>, bytes: Vec<u8>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The identity a client write names on the row, empty while none is live.
-fn user_id(session: &Parts) -> String {
-    session
-        .native
-        .session()
-        .map_or_else(String::new, |session| session.user_id().to_owned())
+/// The identity a client write names on the row.
+fn user_id(session: &Parts) -> Option<Uuid> {
+    session.native.session().map(|session| *session.user_id())
 }
 
 /// A file id from its 64-hex spelling, `None` on any other length or digit.
@@ -1333,7 +1334,7 @@ async fn setup(core: Arc<Core>, data_dir: PathBuf, choice: AccountChoice) -> any
     let session = native.session();
     let (user, account, accounts) = match session {
         Some(session) => (
-            session.user_id().to_owned(),
+            session.user_id().to_string(),
             session.account().to_owned(),
             session.accounts().to_vec(),
         ),
@@ -1701,6 +1702,9 @@ async fn write_backend(
     mut commands: mpsc::UnboundedReceiver<BackendCmd>,
 ) {
     use diesel_async::AsyncConnection as _;
+    let Ok(user) = user.parse::<Uuid>() else {
+        return;
+    };
     let mut pg = match diesel_async::AsyncPgConnection::establish(&pg_url).await {
         Ok(pg) => pg,
         Err(err) => {
@@ -1712,7 +1716,7 @@ async fn write_backend(
         let insert = diesel_async::RunQueryDsl::execute(
             diesel::insert_into(support::orders::table)
                 .values((
-                    support::orders::owner_id.eq(user.as_str()),
+                    support::orders::owner_id.eq(user),
                     support::orders::quantity.eq(support::fresh_quantity()),
                 ))
                 .on_conflict_do_nothing(),
@@ -1778,9 +1782,12 @@ async fn feed_own_name(
     data_dir: PathBuf,
     account: String,
 ) {
+    let Ok(identifier) = account.parse::<Uuid>() else {
+        return;
+    };
     support::follow_own_name(
         client,
-        account.clone(),
+        identifier,
         |name| {
             let mut names = support::native::read_stored_names(&data_dir);
             if !names.remember(&account, name) {

@@ -10,7 +10,7 @@
 //! ```sql
 //! CREATE TABLE connetto_bots (
 //!     id UUID PRIMARY KEY,                 -- minted by connetto at registration
-//!     owner <Id> NOT NULL,                 -- the registration code's creator
+//!     owner UUID NOT NULL,
 //!     name TEXT NOT NULL,
 //!     public_key BYTEA NOT NULL CHECK (octet_length(public_key) = 32),
 //!     list_version INT NOT NULL,           -- the current list version
@@ -18,7 +18,7 @@
 //! );
 //! CREATE TABLE connetto_registration_codes (
 //!     code_hash BYTEA PRIMARY KEY,         -- SHA-256 of the code
-//!     creator <Id> NOT NULL,
+//!     creator UUID NOT NULL,
 //!     bot UUID REFERENCES connetto_bots (id),  -- NULL for a first registration
 //!     expires_at TIMESTAMPTZ NOT NULL,
 //!     used_at TIMESTAMPTZ
@@ -32,13 +32,13 @@
 //!     PRIMARY KEY (bot, version, table_name, verb)
 //! );
 //! CREATE TABLE connetto_installations (
-//!     id <Id> PRIMARY KEY,                 -- the deployment's Id, minted by the admin's app
+//!     id UUID PRIMARY KEY,
 //!     bot UUID NOT NULL REFERENCES connetto_bots (id),
-//!     owner <Id> NOT NULL,                 -- the owner it serves
+//!     owner UUID NOT NULL,
 //!     accepted_version INT NOT NULL
 //! );
 //! CREATE TABLE connetto_installation_optional_tables (
-//!     installation <Id> NOT NULL REFERENCES connetto_installations (id),
+//!     installation UUID NOT NULL REFERENCES connetto_installations (id),
 //!     table_name TEXT NOT NULL,
 //!     PRIMARY KEY (installation, table_name)
 //! );
@@ -59,9 +59,6 @@ use diesel_async::{AsyncConnection as _, AsyncPgConnection};
 
 #[doc(hidden)]
 pub use uuid::Uuid;
-
-#[doc(hidden)]
-pub use connetto_core::bots::BotRegistryIdSql;
 
 /// One statement of a [`ConnettoBotSchema`], run on a borrowed connection.
 pub type Statement<'c, T> = Pin<Box<dyn Future<Output = QueryResult<T>> + Send + 'c>>;
@@ -121,10 +118,10 @@ pub struct ListRow {
 
 /// The code row a hash names, locked `FOR UPDATE` until the transaction ends.
 #[derive(Debug, Clone)]
-pub struct CodeFacts<Id> {
+pub struct CodeFacts {
     /// The signed-in person who created the code, the bot its registration
     /// will own.
-    pub creator: Id,
+    pub creator: rosetta_uuid::Uuid,
     /// The bot the code names, absent for a first registration.
     pub bot: Option<Uuid>,
     /// Whether a registration spent the code.
@@ -135,11 +132,11 @@ pub struct CodeFacts<Id> {
 
 /// A bot row the registration inserts.
 #[derive(Debug, Clone)]
-pub struct NewBot<Id> {
+pub struct NewBot {
     /// The id connetto minted at the first registration.
     pub id: Uuid,
     /// The registration code's creator.
-    pub owner: Id,
+    pub owner: rosetta_uuid::Uuid,
     /// The name the registration gave it.
     pub name: String,
     /// Its Ed25519 public key, 32 bytes.
@@ -174,11 +171,11 @@ pub fn __public_key(bytes: &[u8]) -> QueryResult<[u8; 32]> {
 /// An installation as stored: the bot it runs, the owner it serves and the
 /// list version its admin accepted, with the optional table names it took.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Installation<Id> {
+pub struct Installation {
     /// The bot the installation runs.
     pub bot: Uuid,
     /// The owner it serves.
-    pub owner: Id,
+    pub owner: rosetta_uuid::Uuid,
     /// The list version the admin accepted.
     pub accepted_version: i32,
     /// The optional tables it accepted.
@@ -189,9 +186,9 @@ pub struct Installation<Id> {
 /// sessions lists it so they can remove one they did not make (R105
 /// decision 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstalledApp<Id> {
+pub struct InstalledApp {
     /// The installation's id, the row the person deletes to remove it.
-    pub installation: Id,
+    pub installation: rosetta_uuid::Uuid,
     /// The app it runs.
     pub app: Uuid,
     /// The app's name.
@@ -228,17 +225,10 @@ pub enum RegistryError {
 /// Every function runs at most one statement on the connection it is handed,
 /// inside the transaction the store opened, and decides nothing.
 pub trait ConnettoBotSchema: Send + Sync + 'static {
-    /// The deployment's typed distributed user id.
-    type Id: Clone + core::fmt::Display + Send + Sync + 'static;
-
     /// The tables this member reads and writes, by name, which startup
     /// requires to exist, since every connection can register a bot (R98
     /// decision 5).
     const TABLES: &'static [&'static str];
-
-    /// The registry `Id` column's SQL type, which names the registry DDL the
-    /// deployment's schema document carries and the translated schema uses.
-    type IdSql: BotRegistryIdSql;
 
     /// The code row `code_hash` names, locked `FOR UPDATE`, and its creator,
     /// the bot it names, whether it spent and whether it lapsed by the
@@ -246,13 +236,13 @@ pub trait ConnettoBotSchema: Send + Sync + 'static {
     fn code_facts(
         conn: &mut AsyncPgConnection,
         code_hash: [u8; 32],
-    ) -> Statement<'_, Option<CodeFacts<Self::Id>>>;
+    ) -> Statement<'_, Option<CodeFacts>>;
 
     /// Mark the code used, stamped by the statement's `now()`.
     fn use_code(conn: &mut AsyncPgConnection, code_hash: [u8; 32]) -> Statement<'_, ()>;
 
     /// Insert a bot row.
-    fn insert_bot(conn: &mut AsyncPgConnection, bot: NewBot<Self::Id>) -> Statement<'_, ()>;
+    fn insert_bot(conn: &mut AsyncPgConnection, bot: NewBot) -> Statement<'_, ()>;
 
     /// The bot's `list_version` and `public_key`, locked `FOR UPDATE`, absent
     /// when the bot row is gone.
@@ -287,14 +277,14 @@ pub trait ConnettoBotSchema: Send + Sync + 'static {
     /// id names no installation.
     fn installation<'c>(
         conn: &'c mut AsyncPgConnection,
-        installation: &'c Self::Id,
-    ) -> Statement<'c, Option<Installation<Self::Id>>>;
+        installation: &'c rosetta_uuid::Uuid,
+    ) -> Statement<'c, Option<Installation>>;
 
     /// Every installation `owner` owns, with the app each runs.
     fn installations_of(
         conn: &mut AsyncPgConnection,
-        owner: Self::Id,
-    ) -> Statement<'_, Vec<InstalledApp<Self::Id>>>;
+        owner: rosetta_uuid::Uuid,
+    ) -> Statement<'_, Vec<InstalledApp>>;
 }
 
 /// The bot registry over the deployment's registry tables, `D`'s `Bots`
@@ -410,7 +400,7 @@ impl<S: ConnettoBotSchema> PgBotRegistry<S> {
     /// [`RegistryError::Query`] when a statement failed.
     pub async fn effective_list(
         &self,
-        installation: &S::Id,
+        installation: &rosetta_uuid::Uuid,
     ) -> Result<Vec<(String, Verb)>, RegistryError> {
         let mut conn = self.pool.get().await.map_err(RegistryError::Pool)?;
         let installation = S::installation(&mut conn, installation)
@@ -446,67 +436,62 @@ impl<S: ConnettoBotSchema> PgBotRegistry<S> {
     }
 }
 
-/// Generate the default bot registry tables and their
-/// [`ConnettoBotSchema`] impl, over the deployment's `Id` SQL type, plus the
-/// tables' DDL with that type in the id columns, [`BOTS_DDL`], which a
-/// deployment includes in its schema document.
-///
-/// Invoked at module scope with `diesel` in scope, it emits the five
-/// `diesel::table!` modules and a unit struct `ConnettoBots`.
+/// Generate the bot registry tables and their [`ConnettoBotSchema`] implementation.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! connetto_bots_tables {
-    ($id:ty, $id_sql:ty) => {
-        connetto_core::connetto_registry_tables!(pg, $id_sql);
+    () => {
+        connetto_core::connetto_registry_tables!(pg);
 
-        /// The registry tables' DDL over the deployment's `Id` SQL type,
-        /// which a deployment includes in its schema document.
-        pub const BOTS_DDL: &str = <$id_sql as $crate::bots::BotRegistryIdSql>::DDL;
+        /// Apply before accepting bot registrations.
+        pub const BOTS_DDL: &str = connetto_core::bots::REGISTRY_DDL_UUID;
 
-        /// The default bot registry tables over the deployment's `Id`.
+        /// The default bot registry schema.
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoBots;
 
         impl $crate::bots::ConnettoBotSchema for ConnettoBots {
-            type Id = $id;
-            type IdSql = $id_sql;
             const TABLES: &'static [&'static str] = connetto_core::bots::REGISTRY_TABLES;
 
             fn code_facts(
                 conn: &mut diesel_async::AsyncPgConnection,
                 code_hash: [u8; 32],
-            ) -> $crate::bots::Statement<'_, Option<$crate::bots::CodeFacts<Self::Id>>> {
+            ) -> $crate::bots::Statement<'_, Option<$crate::bots::CodeFacts>> {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, OptionalExtension as _, QueryDsl};
                     use diesel_async::RunQueryDsl;
-                    let found: Option<($id, Option<$crate::bots::Uuid>, bool, bool)> =
-                        RunQueryDsl::first(
-                            QueryDsl::for_update(QueryDsl::select(
-                                QueryDsl::filter(
-                                    connetto_registration_codes::table,
-                                    connetto_registration_codes::code_hash.eq(code_hash.to_vec()),
-                                ),
-                                (
-                                    connetto_registration_codes::creator,
-                                    connetto_registration_codes::bot,
-                                    connetto_registration_codes::used_at.is_not_null(),
-                                    // The minting device's clock wrote the
-                                    // expiry, so it gets `DEVICE_SKEW` (chapter 21).
-                                    connetto_registration_codes::expires_at.le(diesel::dsl::sql::<
-                                        diesel::sql_types::Timestamptz,
-                                    >(
-                                        "now() - make_interval(secs => ",
-                                    )
-                                    .bind::<diesel::sql_types::Double, _>(
-                                        $crate::db_clock::DEVICE_SKEW_SECS,
-                                    )
-                                    .sql(")")),
-                                ),
-                            )),
-                            conn,
-                        )
-                        .await
-                        .optional()?;
+                    let found: Option<(
+                        $crate::rosetta_uuid::Uuid,
+                        Option<$crate::bots::Uuid>,
+                        bool,
+                        bool,
+                    )> = RunQueryDsl::first(
+                        QueryDsl::for_update(QueryDsl::select(
+                            QueryDsl::filter(
+                                connetto_registration_codes::table,
+                                connetto_registration_codes::code_hash.eq(code_hash.to_vec()),
+                            ),
+                            (
+                                connetto_registration_codes::creator,
+                                connetto_registration_codes::bot,
+                                connetto_registration_codes::used_at.is_not_null(),
+                                // The minting device's clock wrote the
+                                // expiry, so it gets `DEVICE_SKEW` (chapter 21).
+                                connetto_registration_codes::expires_at.le(diesel::dsl::sql::<
+                                    diesel::sql_types::Timestamptz,
+                                >(
+                                    "now() - make_interval(secs => ",
+                                )
+                                .bind::<diesel::sql_types::Double, _>(
+                                    $crate::db_clock::DEVICE_SKEW_SECS,
+                                )
+                                .sql(")")),
+                            ),
+                        )),
+                        conn,
+                    )
+                    .await
+                    .optional()?;
                     Ok(
                         found.map(|(creator, bot, spent, expired)| $crate::bots::CodeFacts {
                             creator,
@@ -540,7 +525,7 @@ macro_rules! connetto_bots_tables {
 
             fn insert_bot(
                 conn: &mut diesel_async::AsyncPgConnection,
-                bot: $crate::bots::NewBot<Self::Id>,
+                bot: $crate::bots::NewBot,
             ) -> $crate::bots::Statement<'_, ()> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
@@ -709,8 +694,8 @@ macro_rules! connetto_bots_tables {
 
             fn installation<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                installation: &'c Self::Id,
-            ) -> $crate::bots::Statement<'c, Option<$crate::bots::Installation<Self::Id>>> {
+                installation: &'c $crate::rosetta_uuid::Uuid,
+            ) -> $crate::bots::Statement<'c, Option<$crate::bots::Installation>> {
                 Box::pin(async move {
                     use diesel::{
                         ExpressionMethods as _, JoinOnDsl as _, NullableExpressionMethods as _,
@@ -731,20 +716,24 @@ macro_rules! connetto_bots_tables {
                         joined,
                         connetto_installation_optional_tables::table_name,
                     );
-                    let rows: Vec<($crate::bots::Uuid, $id, i32, Option<String>)> =
-                        RunQueryDsl::load(
-                            QueryDsl::select(
-                                ordered,
-                                (
-                                    connetto_installations::bot,
-                                    connetto_installations::owner,
-                                    connetto_installations::accepted_version,
-                                    connetto_installation_optional_tables::table_name.nullable(),
-                                ),
+                    let rows: Vec<(
+                        $crate::bots::Uuid,
+                        $crate::rosetta_uuid::Uuid,
+                        i32,
+                        Option<String>,
+                    )> = RunQueryDsl::load(
+                        QueryDsl::select(
+                            ordered,
+                            (
+                                connetto_installations::bot,
+                                connetto_installations::owner,
+                                connetto_installations::accepted_version,
+                                connetto_installation_optional_tables::table_name.nullable(),
                             ),
-                            conn,
-                        )
-                        .await?;
+                        ),
+                        conn,
+                    )
+                    .await?;
                     if rows.is_empty() {
                         return Ok(None);
                     }
@@ -761,11 +750,11 @@ macro_rules! connetto_bots_tables {
 
             fn installations_of(
                 conn: &mut diesel_async::AsyncPgConnection,
-                owner: Self::Id,
-            ) -> $crate::bots::Statement<'_, Vec<$crate::bots::InstalledApp<Self::Id>>> {
+                owner: $crate::rosetta_uuid::Uuid,
+            ) -> $crate::bots::Statement<'_, Vec<$crate::bots::InstalledApp>> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
-                    let installed: Vec<($id, $crate::bots::Uuid)> =
+                    let installed: Vec<($crate::rosetta_uuid::Uuid, $crate::bots::Uuid)> =
                         diesel_async::RunQueryDsl::load(
                             diesel::QueryDsl::select(
                                 diesel::QueryDsl::filter(

@@ -142,7 +142,7 @@ fn a_thousand_random_serials_read_back_as_issued() {
         let leaf = issuer
             .issue(
                 &request,
-                "alice",
+                connetto_test_harness::ids::user("alice"),
                 start(),
                 DAY,
                 serial,

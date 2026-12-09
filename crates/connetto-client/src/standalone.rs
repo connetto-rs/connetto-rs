@@ -18,7 +18,6 @@ use diesel::SqliteConnection;
 use diesel::connection::SimpleConnection as _;
 use diesel::prelude::*;
 use diesel_sqlite_session::{ApplyFlags, ConflictAction, ConflictType, SqliteSessionExt as _};
-use serde::Serialize;
 
 use crate::builder::REPLICA_PREFIX;
 use crate::caller_binding::AuthorBinding;
@@ -34,7 +33,7 @@ pub(crate) use durable::{Found, inspect};
 /// What a standalone replica boots from, the identity it acts as, the bundle
 /// version it was built for and the rows it starts with.
 pub struct Snapshot {
-    caller: String,
+    caller: rosetta_uuid::Uuid,
     replica_name: String,
     bundle: SchemaVersion,
     seed: Vec<u8>,
@@ -46,20 +45,16 @@ impl Snapshot {
     /// under their logical table names, the bytes a server's `SnapshotPatch`
     /// carries.
     ///
-    /// The caller function answers the id's `Display` rendering and the
-    /// replica takes [`replica_db_name`] over the id's serde encoding, as a
-    /// [`HeldCredential`](crate::HeldCredential) names them.
-    ///
     /// # Errors
     ///
     /// [`ClientError::Session`] when the id cannot be serialized.
-    pub fn new<Id: Serialize + Display + ?Sized>(
-        user_id: &Id,
+    pub fn new(
+        user_id: &rosetta_uuid::Uuid,
         bundle: SchemaVersion,
         seed: Vec<u8>,
     ) -> Result<Self, ClientError> {
         Ok(Self {
-            caller: user_id.to_string(),
+            caller: *user_id,
             replica_name: replica_db_name(REPLICA_PREFIX, user_id)?,
             bundle,
             seed,
@@ -73,7 +68,7 @@ impl Snapshot {
     }
 
     /// The caller value, the replica name, the bundle version and the seed.
-    pub(crate) fn into_parts(self) -> (String, String, SchemaVersion, Vec<u8>) {
+    pub(crate) fn into_parts(self) -> (rosetta_uuid::Uuid, String, SchemaVersion, Vec<u8>) {
         (self.caller, self.replica_name, self.bundle, self.seed)
     }
 }
@@ -84,27 +79,25 @@ impl Snapshot {
 /// colleague holds no share key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Colleague {
-    caller: String,
+    caller: rosetta_uuid::Uuid,
     bot_list: String,
 }
 
 impl Colleague {
-    /// A person, the caller function answering the id's `Display` rendering
-    /// and the bot list the wildcard every person's connection carries.
+    /// A person with unrestricted bot-list visibility.
     #[must_use]
-    pub fn person<Id: Display + ?Sized>(user_id: &Id) -> Self {
+    pub fn person(user_id: &rosetta_uuid::Uuid) -> Self {
         Self {
-            caller: user_id.to_string(),
+            caller: *user_id,
             bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
         }
     }
 
-    /// An app installation whose caller is the id's `Display` rendering,
-    /// held to `bot_list` as its bot session is.
+    /// An app installation held to `bot_list`.
     #[must_use]
-    pub fn app<Id: Display + ?Sized>(caller_id: &Id, bot_list: &BotList) -> Self {
+    pub fn app(caller_id: &rosetta_uuid::Uuid, bot_list: &BotList) -> Self {
         Self {
-            caller: caller_id.to_string(),
+            caller: *caller_id,
             bot_list: bot_list.text(),
         }
     }

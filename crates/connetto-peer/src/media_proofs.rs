@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use connetto_core::device_cert::{AttestationLevel, DeviceIdentity};
 use connetto_exchange::MAX_MANIFEST_ROWS;
-use connetto_exchange::media::{MAX_OWNER_BYTES, MAX_PIECE_BYTES, MAX_REPORT_ENTRIES, Media};
+use connetto_exchange::media::{MAX_PIECE_BYTES, MAX_REPORT_ENTRIES, Media};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
@@ -25,7 +25,7 @@ fn media_messages(request_id: u64) -> [Media; 9] {
             request_id,
             chunks: vec![([2; 32], 6_291_456), ([3; 32], 17)],
             last: true,
-            owner: Some("anna".to_owned()),
+            owner: Some(crate::tests::user("anna")),
         },
         Media::Fetch {
             request_id,
@@ -92,7 +92,7 @@ async fn every_media_message_at_its_bounds_encodes_under_the_ceiling() {
             request_id: 1,
             chunks: vec![([0xff; 32], u64::MAX); MAX_MANIFEST_ROWS],
             last: true,
-            owner: Some("\u{10ffff}".repeat(MAX_OWNER_BYTES / 4)),
+            owner: Some(crate::tests::user("anna")),
         }),
         PeerFrame::Media(Media::Piece {
             request_id: 2,
@@ -178,7 +178,7 @@ async fn linked_nodes_deliver_each_media_message_in_order_naming_the_sender() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -186,7 +186,7 @@ async fn linked_nodes_deliver_each_media_message_in_order_naming_the_sender() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -238,7 +238,7 @@ async fn a_media_send_to_an_unlinked_peer_hands_the_message_back() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -264,7 +264,7 @@ async fn a_media_message_over_the_bounds_is_refused_both_ways() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -272,7 +272,7 @@ async fn a_media_message_over_the_bounds_is_refused_both_ways() {
     );
     let over = deployment.device(
         &issuer,
-        "over",
+        crate::tests::user("over"),
         now,
         DAY,
         [2; 16],

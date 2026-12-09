@@ -254,8 +254,8 @@ fn one_kind(terms: &[TermDescription], side: TermCaller) -> Result<ScalarFamily,
 ///
 /// An empty set is refused too: a filter reading the subject set could never
 /// deliver to a caller holding none.
-fn caller_subjects<Id: core::fmt::Display, Key: CapabilityKey>(
-    identity: Option<&AuthContext<Id>>,
+fn caller_subjects<Key: CapabilityKey>(
+    identity: Option<&AuthContext>,
     capabilities: &[CapabilitySubject<Key>],
     kind: ScalarFamily,
 ) -> Result<Vec<PgValue<Postgres>>, SubscribeRefusal> {
@@ -512,7 +512,7 @@ fn membership_label(member_table: &str) -> String {
     async_fn_in_trait,
     reason = "the futures are bound by MaybeSend, which is Send on native, so the auto trait warning does not apply"
 )]
-pub trait SnapshotSource<Id = String, Key = String>: Send + Sync {
+pub trait SnapshotSource<Key = String>: Send + Sync {
     /// Snapshot-source error.
     ///
     /// [`FailedRead`] because the session answers each failure class
@@ -532,7 +532,7 @@ pub trait SnapshotSource<Id = String, Key = String>: Send + Sync {
         &self,
         select_sql: &str,
         binds: &[SqliteValue],
-        caller: &Principal<Id, Key>,
+        caller: &Principal<Key>,
     ) -> Result<SnapshotEstimate, Self::Error>;
 
     /// Produce one page of the initial rows for `select_sql`, authorized as
@@ -563,7 +563,7 @@ pub trait SnapshotSource<Id = String, Key = String>: Send + Sync {
         &self,
         select_sql: &str,
         binds: &[SqliteValue],
-        caller: &Principal<Id, Key>,
+        caller: &Principal<Key>,
         page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error>;
 
@@ -589,7 +589,7 @@ pub trait SnapshotSource<Id = String, Key = String>: Send + Sync {
         member_table: &str,
         member_subject: &str,
         member_keys: &[String],
-        caller: &Principal<Id, Key>,
+        caller: &Principal<Key>,
     ) -> Result<Option<TermSeedRead>, Self::Error> {
         let _ = (seed_sql, member_table, member_subject, member_keys, caller);
         Ok(None)
@@ -1342,8 +1342,8 @@ where
 /// subscription no other term still needs (R27 decision 7), returning the
 /// route and registration of each to release. Synchronous so the callers'
 /// futures stay no deeper than their own awaits.
-fn take_row_subscription<Id, Key>(
-    state: &mut SessionState<Id, Key>,
+fn take_row_subscription<Key>(
+    state: &mut SessionState<Key>,
     label: &str,
 ) -> Vec<(u64, SubscriptionId)> {
     state.paging.retain(|read| read.label != label);
@@ -1440,7 +1440,7 @@ impl Resume {
 
 /// The word for a checked subject in the log, so a refusal can be counted and
 /// filtered by kind without parsing a sentence.
-const fn subject_kind<Id, Key>(subject: &Subject<Id, Key>) -> &'static str {
+const fn subject_kind<Key>(subject: &Subject<Key>) -> &'static str {
     match subject {
         Subject::Identity(_) => "user",
         Subject::Capability(_) => "key",
@@ -1483,9 +1483,9 @@ fn rendered_keys<Key: CapabilityKey>(keys: &[CapabilitySubject<Key>]) -> BTreeSe
     keys.iter().map(|key| key.key().to_string()).collect()
 }
 /// What a list of grants resolved to.
-struct ResolvedGrants<Id, Key> {
+struct ResolvedGrants<Key> {
     /// The caller the grants name, on the handle they were checked for.
-    principal: Principal<Id, Key>,
+    principal: Principal<Key>,
     /// When each resolved key dies, in Unix seconds by its rendering.
     key_expiry: BTreeMap<String, u64>,
     /// How many grants were refused.
@@ -1561,12 +1561,13 @@ fn resync_reason(record: &ChangeRecord, table: String) -> FullResyncReason {
     }
 }
 
-/// Whether a writer row's account is the caller's, the Display rendering
-/// standing in for the id's equality at this edge, the same spelling every
-/// Postgres binding and registry key uses.
-fn same_account<Id: core::fmt::Display>(row_user: Option<&Id>, caller_user: Option<&Id>) -> bool {
+/// Whether the writer and caller name the same account.
+fn same_account(
+    row_user: Option<&rosetta_uuid::Uuid>,
+    caller_user: Option<&rosetta_uuid::Uuid>,
+) -> bool {
     match (row_user, caller_user) {
-        (Some(owner), Some(caller)) => owner.to_string() == caller.to_string(),
+        (Some(owner), Some(caller)) => owner == caller,
         _ => false,
     }
 }
@@ -1733,7 +1734,7 @@ type RowOwner = (u64, SubscriptionId);
 
 /// Whether the row subscription labelled `label` is still the registration
 /// `owner` names.
-fn holds_label<Id, Key>(state: &SessionState<Id, Key>, label: &str, owner: RowOwner) -> bool {
+fn holds_label<Key>(state: &SessionState<Key>, label: &str, owner: RowOwner) -> bool {
     state
         .subs
         .get(label)
@@ -1742,11 +1743,7 @@ fn holds_label<Id, Key>(state: &SessionState<Id, Key>, label: &str, owner: RowOw
 
 /// Whether the computed subscription labelled `label` is still the one `owner`
 /// names.
-fn holds_computed<Id, Key>(
-    state: &SessionState<Id, Key>,
-    label: &str,
-    owner: SubscriptionId,
-) -> bool {
+fn holds_computed<Key>(state: &SessionState<Key>, label: &str, owner: SubscriptionId) -> bool {
     state
         .computed_subs
         .get(label)
@@ -1754,9 +1751,9 @@ fn holds_computed<Id, Key>(
 }
 
 /// Hand `marker` to the client behind the patches its credits hold back.
-async fn send_settled<T: Transport, Id, Key>(
+async fn send_settled<T: Transport, Key>(
     transport: &mut T,
-    state: &mut SessionState<Id, Key>,
+    state: &mut SessionState<Key>,
     marker: connetto_core::messages::WritesSettled,
 ) -> Result<(), SessionError> {
     enqueue_and_flush(
@@ -1773,9 +1770,9 @@ async fn send_settled<T: Transport, Id, Key>(
 /// Discard `patch`, issued for a registration that no longer holds its label,
 /// still sending its `marker`, because a marker is the writer's one answer for
 /// its writes.
-async fn drop_stale_patch<T: Transport, Id, Key>(
+async fn drop_stale_patch<T: Transport, Key>(
     transport: &mut T,
-    state: &mut SessionState<Id, Key>,
+    state: &mut SessionState<Key>,
     patch: &LivePatch,
     marker: Option<connetto_core::messages::WritesSettled>,
 ) -> Result<(), SessionError> {
@@ -1848,7 +1845,7 @@ impl From<&'static str> for Refusal {
 /// Route from a `subql` consumer id back to the owning session's outbound
 /// channel.
 #[derive(Clone)]
-struct Route<Id, Key> {
+struct Route<Key> {
     /// The durable handle folded to the `u64` subql keys this session's
     /// per-subscription cursors on, stable across reconnects.
     session_key: u64,
@@ -1861,7 +1858,7 @@ struct Route<Id, Key> {
     /// The subscribing session's caller, consulted per event for the read
     /// filter before a live patch is delivered. Shared rather than copied,
     /// because the fan-out clones one route per subscriber per event.
-    principal: Arc<Principal<Id, Key>>,
+    principal: Arc<Principal<Key>>,
     /// The table this subscription reads, absent when the translated SQL names
     /// none the parser recognises. What a moved grant is matched against (R7).
     table: Option<String>,
@@ -1881,7 +1878,7 @@ struct Route<Id, Key> {
     fence: Option<Arc<ReadFence>>,
 }
 
-impl<Id, Key> Route<Id, Key> {
+impl<Key> Route<Key> {
     /// The registration this route delivers for.
     fn owner(&self) -> RowOwner {
         (self.consumer_id, self.sub_id)
@@ -2041,9 +2038,7 @@ struct AggRoute {
 struct LiveSession {
     connection_num: u64,
     tx: OutboundTx,
-    /// The identity's rendering, absent for a caller with no identity, so a ban
-    /// can find every connection one person holds.
-    user: Option<String>,
+    user: Option<rosetta_uuid::Uuid>,
 }
 
 /// One author's open provisional question on one connection (R77 decision 11):
@@ -2081,17 +2076,17 @@ struct ProvisionalSessionQ {
 }
 
 /// What a completed handshake establishes for the run loop.
-struct HandshakeOutcome<Id, Key> {
+struct HandshakeOutcome<Key> {
     connection_num: u64,
     resume_expires_at: SystemTime,
-    principal: Arc<Principal<Id, Key>>,
+    principal: Arc<Principal<Key>>,
     resume: Resume,
     /// What is left of the connection's wait on reconnect-log reads after the handshake's.
     resume_read_budget: Duration,
     /// The writer this connection writes as, resolved at the handshake for a
     /// number request and set by the `BindDevice` for a device one, absent
     /// before that bind.
-    writer: Option<BoundWriter<Id>>,
+    writer: Option<BoundWriter>,
     /// The challenge nonce of the round the handshake settled, the message a
     /// device key signs to bind its writer (R75).
     bind_nonce: [u8; 32],
@@ -2211,12 +2206,7 @@ fn page_rows(budget: u64, width: u32) -> u32 {
 /// question. This is so the developer hears it from connetto rather than from
 /// a complaint about a slow device. `budget` floors the comparison, so a tiny
 /// first delivery does not warn on its second frame.
-fn note_delivered<Id, Key>(
-    state: &mut SessionState<Id, Key>,
-    label: &str,
-    bytes: u64,
-    budget: u64,
-) {
+fn note_delivered<Key>(state: &mut SessionState<Key>, label: &str, bytes: u64, budget: u64) {
     let Some(row) = state.subs.get_mut(label) else {
         return;
     };
@@ -2344,8 +2334,8 @@ struct MissedReplay {
 }
 
 /// The writer a connection writes as, with the key its row is read again by.
-struct BoundWriter<Id> {
-    row: WriterRow<Id>,
+struct BoundWriter {
+    row: WriterRow,
     key: WriterKey,
 }
 
@@ -2362,7 +2352,7 @@ struct WriterSession {
     writer: connetto_core::messages::WriterRef,
 }
 
-struct SessionState<Id, Key> {
+struct SessionState<Key> {
     credits: u32,
     pending: VecDeque<Deliverable>,
     input: HeldInput,
@@ -2385,14 +2375,14 @@ struct SessionState<Id, Key> {
     computed_subs: HashMap<String, ComputedSub>,
     outbound: OutboundTx,
     /// The caller, established at handshake and consulted per read and write.
-    principal: Arc<Principal<Id, Key>>,
+    principal: Arc<Principal<Key>>,
     /// The `MutationHeader` awaiting its paired `MutationPatch`.
     pending_header: Option<MutationHeader>,
     /// The writer this connection writes as (R75), resolved at the handshake
     /// for a number request and set by the `BindDevice` for a device one,
     /// absent before that bind. Its row's `frontier` is the per-connection
     /// cache of the writer's durable frontier.
-    writer: Option<BoundWriter<Id>>,
+    writer: Option<BoundWriter>,
     /// The connetto-minted session id from the verified token.
     session_id: SessionId,
     connection_num: u64,
@@ -2431,7 +2421,7 @@ struct SessionState<Id, Key> {
     enrol_challenge: Option<crate::device_cert::PendingChallenge>,
     /// The courier range open on this connection, one at a time (R78
     /// decision 30).
-    courier: Option<CourierRun<Id, Key>>,
+    courier: Option<CourierRun<Key>>,
     /// The courier notice frames this connection was sent, by frame id, each
     /// holding the notice rows the frame carried, so its ack deletes exactly
     /// those (R78 decision 39).
@@ -2455,7 +2445,7 @@ const CATCHUP_PAGE: usize = 1_000;
 const CATCHUP_MATCH_CHUNK: usize = 64;
 
 /// One resuming row subscription, waiting for the catch-up walk that serves it.
-struct Enrollment<Id, Key> {
+struct Enrollment<Key> {
     consumer_id: u64,
     /// The client's label, which every replayed patch carries.
     label: String,
@@ -2467,7 +2457,7 @@ struct Enrollment<Id, Key> {
     fence: Option<Arc<ReadFence>>,
     /// The log's position just after the route stood, past which the live path delivers.
     ceiling: Option<PgCommitPosition>,
-    principal: Arc<Principal<Id, Key>>,
+    principal: Arc<Principal<Key>>,
     /// The connection's send budget, which every replayed patch is counted against before it is sent to `deliveries`.
     queue: Arc<SendQueue>,
     /// Where this subscription's deliveries go, drained by its own session under credits.
@@ -2546,17 +2536,17 @@ enum Drained {
 }
 
 /// Serializes catch-up waves independently of their member sessions.
-struct CatchupWalker<Id, Key> {
-    state: parking_lot::Mutex<WalkerState<Id, Key>>,
+struct CatchupWalker<Key> {
+    state: parking_lot::Mutex<WalkerState<Key>>,
     changed: Notify,
 }
 
-struct WalkerState<Id, Key> {
+struct WalkerState<Key> {
     walking: bool,
-    waiting: Vec<Enrollment<Id, Key>>,
+    waiting: Vec<Enrollment<Key>>,
 }
 
-impl<Id, Key> CatchupWalker<Id, Key> {
+impl<Key> CatchupWalker<Key> {
     fn new() -> Self {
         Self {
             state: parking_lot::Mutex::new(WalkerState {
@@ -2567,7 +2557,7 @@ impl<Id, Key> CatchupWalker<Id, Key> {
         }
     }
 
-    fn enroll(&self, enrollment: Enrollment<Id, Key>) -> Option<Vec<Enrollment<Id, Key>>> {
+    fn enroll(&self, enrollment: Enrollment<Key>) -> Option<Vec<Enrollment<Key>>> {
         let mut state = self.state.lock();
         state.waiting.push(enrollment);
         if state.walking {
@@ -2579,13 +2569,13 @@ impl<Id, Key> CatchupWalker<Id, Key> {
 }
 
 /// Releases pending members if their worker unwinds or is canceled.
-struct CatchupGuard<Id, Key> {
-    walker: Arc<CatchupWalker<Id, Key>>,
+struct CatchupGuard<Key> {
+    walker: Arc<CatchupWalker<Key>>,
     held: bool,
 }
 
-impl<Id, Key> CatchupGuard<Id, Key> {
-    fn next_wave(&mut self) -> Option<Vec<Enrollment<Id, Key>>> {
+impl<Key> CatchupGuard<Key> {
+    fn next_wave(&mut self) -> Option<Vec<Enrollment<Key>>> {
         let mut state = self.walker.state.lock();
         state
             .waiting
@@ -2600,7 +2590,7 @@ impl<Id, Key> CatchupGuard<Id, Key> {
     }
 }
 
-impl<Id, Key> Drop for CatchupGuard<Id, Key> {
+impl<Key> Drop for CatchupGuard<Key> {
     fn drop(&mut self) {
         if self.held {
             let mut state = self.walker.state.lock();
@@ -2611,12 +2601,12 @@ impl<Id, Key> Drop for CatchupGuard<Id, Key> {
 }
 
 /// Wakes the worker when this session stops receiving catch-up deliveries.
-struct CatchupReceiver<Id, Key> {
+struct CatchupReceiver<Key> {
     received: mpsc::UnboundedReceiver<WaveMsg>,
-    walker: Arc<CatchupWalker<Id, Key>>,
+    walker: Arc<CatchupWalker<Key>>,
 }
 
-impl<Id, Key> Drop for CatchupReceiver<Id, Key> {
+impl<Key> Drop for CatchupReceiver<Key> {
     fn drop(&mut self) {
         self.received.close();
         self.walker.changed.notify_one();
@@ -2624,8 +2614,8 @@ impl<Id, Key> Drop for CatchupReceiver<Id, Key> {
 }
 
 /// One member of the wave being walked.
-struct Member<Id, Key> {
-    enrollment: Enrollment<Id, Key>,
+struct Member<Key> {
+    enrollment: Enrollment<Key>,
     active: bool,
     /// Whether this wave has sent the member a record yet.
     sent: bool,
@@ -2640,8 +2630,8 @@ enum Before {
     Gap(PgCommitPosition),
 }
 
-impl<Id, Key> Member<Id, Key> {
-    fn new(enrollment: Enrollment<Id, Key>) -> Self {
+impl<Key> Member<Key> {
+    fn new(enrollment: Enrollment<Key>) -> Self {
         Self {
             enrollment,
             active: true,
@@ -2747,7 +2737,7 @@ impl<Id, Key> Member<Id, Key> {
 struct WaveFailed;
 
 /// End the walk with `err` for every member still served.
-fn fail_wave<Id, Key>(members: &mut [Member<Id, Key>], err: &SessionError) -> WaveFailed {
+fn fail_wave<Key>(members: &mut [Member<Key>], err: &SessionError) -> WaveFailed {
     for member in members.iter_mut() {
         // Each member's session ends with its own copy, keeping the variants a caller tells apart.
         let own = match err {
@@ -2775,10 +2765,10 @@ type Narrowed = HashMap<usize, NarrowedPatch>;
 /// distinct set of columns (R108 decisions P2 and P7). A delete carries only
 /// the key and a departing member receives the departure notice, so neither
 /// needs one.
-fn narrowed_for<C: ReadConnector, Id, Key>(
+fn narrowed_for<C: ReadConnector, Key>(
     materializer: &Materializer<ParserDB, RuntimeWritableCatalog, C>,
     event: &PgChangeEvent,
-    members: &[Member<Id, Key>],
+    members: &[Member<Key>],
     reached: &[(usize, bool)],
 ) -> Narrowed {
     let mut narrowed = Narrowed::new();
@@ -2816,15 +2806,14 @@ pub struct SessionManager<
     D,
     C = NoConnector,
     O = InMemoryOplog,
-    Id = <D as ConnettoSchema>::Id,
     Key = String,
     S = NoSigner,
 > where
-    Snap: SnapshotSource<Id, Key>,
-    Auth: PolicyReach<Watcher = Watcher<Id, Key>, Backend = Postgres>,
+    Snap: SnapshotSource<Key>,
+    Auth: PolicyReach<Watcher = Watcher<Key>, Backend = Postgres>,
     C: ReadConnector,
     O: Oplog,
-    D: ConnettoSchema<Id = Id>,
+    D: ConnettoSchema,
     S: ContentTicketSigner,
 {
     materializer: Arc<Mutex<Materializer<ParserDB, RuntimeWritableCatalog, C>>>,
@@ -2835,7 +2824,7 @@ pub struct SessionManager<
     /// Every catalog table's columns, shared with the materializer, which the
     /// session's own reads project without the materializer's mutex.
     shapes: Arc<CatalogShapes>,
-    routes: Mutex<HashMap<u64, Route<Id, Key>>>,
+    routes: Mutex<HashMap<u64, Route<Key>>>,
     /// Held across one event's dispatch and fan-out, and by a session swapping
     /// its share keys, so no patch filtered under the old keys is queued behind
     /// the swap's resends (R95).
@@ -2853,7 +2842,7 @@ pub struct SessionManager<
     /// The internal row filters those questions watch, the consumer id to the
     /// connection and author key that owns it.
     provisional_consumers: Mutex<HashMap<u64, (SessionId, Vec<u8>)>>,
-    courier_audit: Mutex<AuditState<Id>>,
+    courier_audit: Mutex<AuditState>,
     snapshot_source: Snap,
     auth: Auth,
     /// Checks the grants a handshake presents and signs the resume credential
@@ -2861,20 +2850,20 @@ pub struct SessionManager<
     /// identity without changing the manager's type. Required at construction
     /// with no default, because the deleted trusting default was itself the
     /// spoofing hole (R2).
-    authority: Arc<dyn HandshakeAuthority<Id, Key>>,
+    authority: Arc<dyn HandshakeAuthority<Key>>,
     connector: C,
     oplog: O,
     target: PgWriteTarget<D>,
     next_session: AtomicU64,
     next_consumer: AtomicU64,
     /// The one catch-up walk every resuming row subscription shares.
-    catchup: Arc<CatchupWalker<Id, Key>>,
+    catchup: Arc<CatchupWalker<Key>>,
     config: SessionConfig,
     /// Every counter connetto keeps about a caller, shared with the auth
     /// service so the four abuse signals are defined once each.
-    guard: Arc<RequestGuard<Id>>,
+    guard: Arc<RequestGuard>,
     /// The owner pool's push bindings, present only when push is on.
-    push: Option<Arc<dyn crate::push::PushStore<Id>>>,
+    push: Option<Arc<dyn crate::push::PushStore>>,
     /// Backoff for the authorization-service unreachable path on the change
     /// pipeline. When `may_see` or `may_write` returns an error, the ingest
     /// loop retries the same event using this schedule before moving on.
@@ -2953,7 +2942,7 @@ impl Drop for OpenSessionTally {
 
 /// The manager over the `String` ids and keys every construction shares.
 pub(crate) type ConnettoManager<Snap, Auth, D, C, O, S> =
-    SessionManager<Snap, Auth, D, C, O, <D as ConnettoSchema>::Id, String, S>;
+    SessionManager<Snap, Auth, D, C, O, String, S>;
 
 /// End the connection for a courier frame no conforming client sends (R78
 /// decision 29), telling the client why.
@@ -2981,9 +2970,9 @@ async fn courier_violation<T: Transport>(
 /// # Errors
 ///
 /// [`SessionError`] when the transport fails.
-async fn answer_courier<T: Transport, Id, Key>(
+async fn answer_courier<T: Transport, Key>(
     transport: &mut T,
-    run: CourierRun<Id, Key>,
+    run: CourierRun<Key>,
 ) -> Result<(), SessionError> {
     let (request_id, outcome) = run.finish();
     transport
@@ -3015,14 +3004,13 @@ async fn sunset_watch<Snap, Auth, D, C, O, S>(
     manager: Weak<ConnettoManager<Snap, Auth, D, C, O, S>>,
     sunset: time::OffsetDateTime,
 ) where
-    Snap: SnapshotSource<D::Id>,
-    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
+    Snap: SnapshotSource,
+    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,
     O: Oplog,
     D: ConnettoSchema,
-    D::Id: core::fmt::Display + Clone + Send + Sync + 'static,
     S: ContentTicketSigner,
     ConnettoManager<Snap, Auth, D, C, O, S>: Send + Sync + 'static,
 {
@@ -3052,28 +3040,27 @@ pub(crate) fn assemble_manager<Snap, Auth, C, O, D, S>(
     materializer: Materializer<ParserDB, RuntimeWritableCatalog, C>,
     snapshot_source: Snap,
     auth: Auth,
-    authority: Arc<dyn HandshakeAuthority<D::Id>>,
+    authority: Arc<dyn HandshakeAuthority>,
     connector: C,
     oplog: O,
     target: PgWriteTarget<D>,
-    guard: Arc<RequestGuard<D::Id>>,
+    guard: Arc<RequestGuard>,
     config: SessionConfig,
     watchers: WatcherContext,
     rules: Option<Arc<dyn crate::rules::RulesFollower>>,
     signer: S,
     withdrawal_source: Option<Snap>,
     bot_registry: Option<PgBotRegistry<D::Bots>>,
-    push: Option<Arc<dyn crate::push::PushStore<D::Id>>>,
+    push: Option<Arc<dyn crate::push::PushStore>>,
 ) -> Arc<ConnettoManager<Snap, Auth, D, C, O, S>>
 where
-    Snap: SnapshotSource<D::Id> + 'static,
-    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres> + 'static,
+    Snap: SnapshotSource + 'static,
+    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
     O: Oplog + 'static,
     D: ConnettoSchema,
-    D::Id: core::fmt::Display + Clone + Send + Sync + 'static,
     S: ContentTicketSigner + 'static,
     // The sunset watch spawns on the manager's weak handle, which the
     // runtime shares across threads (R107).
@@ -3155,17 +3142,16 @@ enum BindVerdict {
     Revoked,
 }
 
-impl<Snap, Auth, C, O, Id, Key, D, S> SessionManager<Snap, Auth, D, C, O, Id, Key, S>
+impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
 where
-    Snap: SnapshotSource<Id, Key>,
-    Auth: PolicyReach<Watcher = Watcher<Id, Key>, Backend = Postgres>,
+    Snap: SnapshotSource<Key>,
+    Auth: PolicyReach<Watcher = Watcher<Key>, Backend = Postgres>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,
     O: Oplog,
-    Id: core::fmt::Display + Clone + Send + Sync + 'static,
     Key: CapabilityKey,
-    D: ConnettoSchema<Id = Id>,
+    D: ConnettoSchema,
     S: ContentTicketSigner + 'static,
     // A provisional expiry timer spawns a `Send` task on the manager's weak
     // handle (R77 decision 11), which is `Send` only for a `Send + Sync`
@@ -3267,7 +3253,7 @@ where
 
     /// Who a signal is attributed to: the handle for the rate limit, the person
     /// for the abuse tally.
-    pub(crate) fn caller(principal: &Principal<Id, Key>) -> Caller<'_, Id> {
+    pub(crate) fn caller(principal: &Principal<Key>) -> Caller<'_> {
         Caller {
             session: principal.session_id(),
             user: principal.identity().map(|identity| &identity.user_id),
@@ -3292,19 +3278,16 @@ where
         }
     }
 
-    /// Close every live connection the identity rendering as `user` holds,
-    /// telling them nothing, and report how many. A person may hold one per
-    /// device, so a ban that closed only the connection it was detected on
-    /// would leave the others streaming.
+    /// Close every live connection held by `user` and return the count.
     ///
     /// The registry is small and a ban is rare, so this scans rather than
     /// keeping a second index to fall out of step.
-    pub async fn close_person(&self, user: &str) -> usize {
+    pub async fn close_person(&self, user: &rosetta_uuid::Uuid) -> usize {
         let closing: Vec<_> = {
             let mut sessions = self.sessions.lock().await;
             let handles: Vec<SessionId> = sessions
                 .iter()
-                .filter(|(_, live)| live.user.as_deref() == Some(user))
+                .filter(|(_, live)| live.user.as_ref() == Some(user))
                 .map(|(handle, _)| *handle)
                 .collect();
             handles
@@ -3625,7 +3608,7 @@ where
         &self,
         session_id: SessionId,
         connection_num: u64,
-        user: Option<String>,
+        user: Option<rosetta_uuid::Uuid>,
         tx: &OutboundTx,
     ) -> bool {
         let superseded = {
@@ -4205,7 +4188,7 @@ where
         self.revalidate_provisional_targets(&targets).await;
     }
 
-    async fn add_route(&self, consumer_id: u64, route: Route<Id, Key>) {
+    async fn add_route(&self, consumer_id: u64, route: Route<Key>) {
         self.routes.lock().await.insert(consumer_id, route);
     }
 
@@ -4485,7 +4468,7 @@ where
     async fn judge(
         &self,
         event: &PgChangeEvent,
-        watchers: &[Watcher<Id, Key>],
+        watchers: &[Watcher<Key>],
         kept_matters: bool,
     ) -> Result<(Vec<Transition>, Vec<bool>), SessionError> {
         if watchers.is_empty() {
@@ -4534,8 +4517,8 @@ where
     async fn fan_out_rows(
         &self,
         event: &PgChangeEvent,
-        deliveries: Vec<(MatchedPatch, Route<Id, Key>)>,
-    ) -> Result<(), (SessionError, Vec<(MatchedPatch, Route<Id, Key>)>)> {
+        deliveries: Vec<(MatchedPatch, Route<Key>)>,
+    ) -> Result<(), (SessionError, Vec<(MatchedPatch, Route<Key>)>)> {
         let watchers: Vec<_> = deliveries
             .iter()
             .map(|(_, route)| self.watchers.watcher(Arc::clone(&route.principal)))
@@ -4720,7 +4703,7 @@ where
     /// security, which is the snapshot-time visibility question, so a row the
     /// policy forbids never arrives however much the term admits it. Returns
     /// whether the move was served.
-    async fn move_in(&self, route: &Route<Id, Key>, term_move: &TermMove, cursor: &[u8]) -> bool {
+    async fn move_in(&self, route: &Route<Key>, term_move: &TermMove, cursor: &[u8]) -> bool {
         let Some(sql) = narrowed_sql(&route.pg_sql, &term_move.pairs) else {
             return false;
         };
@@ -4758,7 +4741,7 @@ where
         source: &Snap,
         sql: &str,
         binds: &[SqliteValue],
-        route: &Route<Id, Key>,
+        route: &Route<Key>,
     ) -> Option<SnapshotPage> {
         let limits = self.guard.read_limits(Tier::of(&route.principal));
         // The same page budget the subscription's own read uses, so a move
@@ -4811,7 +4794,7 @@ where
     async fn move_out(
         &self,
         event: &PgChangeEvent,
-        route: &Route<Id, Key>,
+        route: &Route<Key>,
         term_move: &TermMove,
         cursor: &[u8],
     ) -> bool {
@@ -4887,7 +4870,7 @@ where
     /// Advance the subscription's cursor to the causing event and queue one
     /// live patch for it. Returns whether it was queued, and a refused advance
     /// is logged, since the caller replaces the subscription in its place.
-    async fn send_move(&self, route: &Route<Id, Key>, cursor: &[u8], payload: Vec<u8>) -> bool {
+    async fn send_move(&self, route: &Route<Key>, cursor: &[u8], payload: Vec<u8>) -> bool {
         let advanced = {
             counters::timed_lock(&self.materializer)
                 .await
@@ -5013,7 +4996,7 @@ where
         &self,
         event: &PgChangeEvent,
         reached: TableId,
-        principal: &Arc<Principal<Id, Key>>,
+        principal: &Arc<Principal<Key>>,
     ) -> bool {
         let changed = event.table_id(self.catalog.as_ref());
         if changed == reached || !self.auth.reaching(changed).contains(&reached) {
@@ -5050,7 +5033,7 @@ where
             return;
         }
         let moved_table = self.event_table(event);
-        let told: Vec<(SessionId, Option<Id>, String)> = {
+        let told: Vec<(SessionId, Option<rosetta_uuid::Uuid>, String)> = {
             let routes = self.routes.lock().await;
             routes
                 .values()
@@ -5088,10 +5071,7 @@ where
                     sent.then(|| {
                         (
                             route.principal.session_id(),
-                            route
-                                .principal
-                                .identity()
-                                .map(|identity| identity.user_id.clone()),
+                            route.principal.identity().map(|identity| identity.user_id),
                             route.label.clone(),
                         )
                     })
@@ -5924,7 +5904,7 @@ where
         transport: &mut T,
         handshake: Handshake,
         nonce: [u8; 32],
-    ) -> Result<Option<HandshakeOutcome<Id, Key>>, SessionError> {
+    ) -> Result<Option<HandshakeOutcome<Key>>, SessionError> {
         if handshake.protocol_version != PROTOCOL_VERSION {
             // Outside any connection context on purpose: no session exists yet,
             // so the handle is absent rather than a stand-in.
@@ -6063,9 +6043,7 @@ where
         let mut resume_read_budget = self.config.resume_read_budget;
         let current_position =
             read_log::<O, _, _>(&mut resume_read_budget, || self.oplog.current_position()).await?;
-        let user_id = principal
-            .identity()
-            .map(|identity| identity.user_id.clone());
+        let user_id = principal.identity().map(|identity| identity.user_id);
         // A number writer issued to a caller with no identity belongs to its run (R75).
         let bind_session = user_id.is_none().then(|| *session_id.as_uuid());
         // The writer reads are the handshake's reader-pool checkouts, so an unidentified caller takes a share permit for them (R39).
@@ -6075,7 +6053,7 @@ where
         else {
             return Ok(None);
         };
-        let mut writer_row: Option<WriterRow<Id>> = None;
+        let mut writer_row: Option<WriterRow> = None;
         let mut writer_secret: Option<WriterSecret> = None;
         let mut writer_grant = None;
         match handshake.writer {
@@ -6092,7 +6070,7 @@ where
                 writer_secret = Some(secret);
                 let (writer, frontier) = self
                     .target
-                    .issue_writer(user_id.clone(), bind_session, &secret)
+                    .issue_writer(user_id, bind_session, &secret)
                     .await
                     .map_err(|err| SessionError::WriteTarget(err.detail()))?;
                 writer_grant = Some(WriterGrant {
@@ -6182,9 +6160,7 @@ where
             .register_connection(
                 session_id,
                 connection_num,
-                principal
-                    .identity()
-                    .map(|identity| identity.user_id.to_string()),
+                principal.identity().map(|identity| identity.user_id),
                 &outbound_tx,
             )
             .await
@@ -6265,7 +6241,7 @@ where
         &self,
         transport: &mut T,
         tier: Tier,
-        principal: &Principal<Id, Key>,
+        principal: &Principal<Key>,
         refused_grants: u32,
         span: &tracing::Span,
     ) -> Option<ReaderPermit> {
@@ -6350,7 +6326,7 @@ where
         &self,
         transport: &mut T,
         patch: &MutationPatch,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<Option<ReaderPermit>, SessionError> {
         let client_seq = patch.client_seq;
         let permit = match self.guard.reader_permit(Tier::of(&state.principal)).await {
@@ -6443,7 +6419,7 @@ where
         &self,
         transport: &mut T,
         request_id: &str,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<Option<ReaderPermit>, SessionError> {
         match self.guard.reader_permit(Tier::of(&state.principal)).await {
             Ok(permit) => Ok(Some(permit)),
@@ -6476,7 +6452,7 @@ where
     /// and an attacker who can cause an outage cannot suspend their own ban.
     async fn refuse_if_banned(
         &self,
-        principal: &Principal<Id, Key>,
+        principal: &Principal<Key>,
         span: &tracing::Span,
     ) -> Result<bool, SessionError> {
         let Some(identity) = principal.identity() else {
@@ -6545,7 +6521,7 @@ where
         handle: SessionId,
         grants: &[Grant],
         source: GrantSource<'_>,
-    ) -> ResolvedGrants<Id, Key> {
+    ) -> ResolvedGrants<Key> {
         let mut resolved = ResolvedGrants {
             principal: Principal::unidentified(handle),
             key_expiry: BTreeMap::new(),
@@ -6636,7 +6612,7 @@ where
     }
 
     /// Initializes a registered connection from its completed handshake.
-    fn session_state(&self, outcome: HandshakeOutcome<Id, Key>) -> SessionState<Id, Key> {
+    fn session_state(&self, outcome: HandshakeOutcome<Key>) -> SessionState<Key> {
         let refused = self
             .guard
             .refused_grants(Self::caller(&outcome.principal), outcome.refused_grants);
@@ -6681,7 +6657,7 @@ where
     async fn run_session<T: Transport>(
         self: Arc<Self>,
         mut transport: T,
-        outcome: HandshakeOutcome<Id, Key>,
+        outcome: HandshakeOutcome<Key>,
     ) -> Result<(), SessionError>
     where
         Snap: 'static,
@@ -6763,7 +6739,7 @@ where
         ended.and(cleanup)
     }
 
-    async fn end_session(&self, state: SessionState<Id, Key>) -> Result<(), SessionError> {
+    async fn end_session(&self, state: SessionState<Key>) -> Result<(), SessionError> {
         let cleared = match &self.push {
             Some(store) => store
                 .clear(state.session_id, state.foreground_mark)
@@ -6788,7 +6764,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         incoming: Result<Option<IncomingFrame>, T::Error>,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<bool, SessionError>
     where
         Snap: 'static,
@@ -6838,7 +6814,7 @@ where
         }
     }
 
-    async fn unregister_writer_session(&self, state: &SessionState<Id, Key>) {
+    async fn unregister_writer_session(&self, state: &SessionState<Key>) {
         if let Some(BoundWriter { row, .. }) = &state.writer {
             let mut live = self.writer_sessions.lock().await;
             if let Some(set) = live.get_mut(&row.writer)
@@ -6861,7 +6837,7 @@ where
         &self,
         transport: &mut T,
         outbound: Outbound,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<bool, SessionError> {
         match outbound {
             Outbound::WritesSettled(marker) => send_settled(transport, state, marker).await?,
@@ -6968,7 +6944,7 @@ where
     async fn deliver_live<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         patch: LivePatch,
         marker: Option<connetto_core::messages::WritesSettled>,
     ) -> Result<(), SessionError> {
@@ -6997,7 +6973,7 @@ where
     }
 
     /// Drop every route and registration this connection held.
-    async fn unsubscribe_all(&self, state: SessionState<Id, Key>) {
+    async fn unsubscribe_all(&self, state: SessionState<Key>) {
         for row in state.subs.into_values() {
             let (consumer_id, sub_id) = (row.reg.consumer_id, row.reg.sub_id);
             self.remove_route(consumer_id).await;
@@ -7013,7 +6989,7 @@ where
         }
     }
 
-    fn key_tables(&self, principal: &Arc<Principal<Id, Key>>) -> Vec<String> {
+    fn key_tables(&self, principal: &Arc<Principal<Key>>) -> Vec<String> {
         let watcher = self.watchers.watcher(Arc::clone(principal));
         self.auth
             .depending(Key::SETTING, &watcher)
@@ -7030,7 +7006,7 @@ where
     /// the refused-grant limit closes the session as it closes a handshake. A
     /// change costs one subscription allowance per subscription it reaches, and
     /// its answer is queued behind their resends.
-    async fn replace_share_keys(&self, req: ReplaceShareKeys, state: &mut SessionState<Id, Key>) {
+    async fn replace_share_keys(&self, req: ReplaceShareKeys, state: &mut SessionState<Key>) {
         let ReplaceShareKeys { request_id, keys } = req;
         let resolved = self
             .resolve_grants(state.session_id, &keys, GrantSource::Swap(&request_id))
@@ -7109,7 +7085,7 @@ where
             )));
     }
     /// Drop every held key whose expiry has passed (R95).
-    async fn expire_keys(&self, state: &mut SessionState<Id, Key>) {
+    async fn expire_keys(&self, state: &mut SessionState<Key>) {
         let now = self
             .config
             .key_expiry_now()
@@ -7139,7 +7115,7 @@ where
 
     /// The labels of the row and the computed subscriptions a change of the
     /// caller's share keys reaches.
-    fn reached_by_keys(&self, state: &SessionState<Id, Key>) -> (Vec<String>, Vec<String>) {
+    fn reached_by_keys(&self, state: &SessionState<Key>) -> (Vec<String>, Vec<String>) {
         let key_tables = self.key_tables(&state.principal);
         let rows = state
             .subs
@@ -7163,8 +7139,8 @@ where
     /// old keys is queued before the first resend and none after it.
     async fn swap_keys(
         &self,
-        state: &mut SessionState<Id, Key>,
-        next: Principal<Id, Key>,
+        state: &mut SessionState<Key>,
+        next: Principal<Key>,
         (rows, computed): (Vec<String>, Vec<String>),
         reader_permit: Option<ReaderPermit>,
     ) {
@@ -7217,7 +7193,7 @@ where
     /// can no longer be served.
     async fn register_again(
         &self,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         label: &str,
         rules_changed: bool,
     ) -> Result<(), Refusal> {
@@ -7270,7 +7246,7 @@ where
     async fn rebootstrap_computed<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         sub_id: String,
         retired_id: SubscriptionId,
     ) -> Result<(), SessionError> {
@@ -7346,7 +7322,7 @@ where
         &self,
         transport: &mut T,
         req: ContentTicketRequest,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id;
         let caller = crate::capability::rendered_caller(&state.principal);
@@ -7440,11 +7416,11 @@ where
     /// answers that account (R79 decision 17).
     async fn ticket_carry(
         &self,
-        for_owner: Option<String>,
+        for_owner: Option<rosetta_uuid::Uuid>,
         file_id: [u8; 32],
         verb: ContentVerb,
         request_id: &str,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<Option<ContentCarry>, &'static str> {
         let Some(for_owner) = for_owner else {
             return Ok(None);
@@ -7462,7 +7438,7 @@ where
                 tracing::warn!(request_id, ?err, "content ticket owner check failed");
                 CONTENT_TICKET_SIGNER_ERROR
             })?;
-        if answered.as_deref() != Some(for_owner.as_str()) {
+        if answered != Some(for_owner) {
             return Err(CONTENT_TICKET_REFUSED);
         }
         Ok(Some(ContentCarry { owner: for_owner }))
@@ -7473,7 +7449,7 @@ where
         &self,
         transport: &mut T,
         req: DevicesRequest,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id;
         let answer = match self.enrolling(state) {
@@ -7498,7 +7474,7 @@ where
         &self,
         transport: &mut T,
         req: RevokeDeviceRequest,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id;
         let key = KeyId::from_bytes(req.key_id);
@@ -7545,7 +7521,7 @@ where
     async fn send_revocation_lists<T: Transport>(
         &self,
         transport: &mut T,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) {
         let Ok((enrolment, _)) = self.enrolling(state) else {
             return;
@@ -7574,7 +7550,7 @@ where
     async fn send_courier_notices<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) {
         let Some(identity) = state.principal.identity() else {
             return;
@@ -7647,7 +7623,7 @@ where
     async fn after_revocation(
         &self,
         enrolment: &crate::device_cert::DeviceEnrolment<D>,
-        revoked: crate::device_cert::KeyRevoked<Id>,
+        revoked: crate::device_cert::KeyRevoked,
     ) {
         self.announce_revocation(revoked.session, revoked.lists)
             .await;
@@ -7699,14 +7675,19 @@ where
     /// The installed enrolment and the account enrolling, or why this session cannot enrol.
     fn enrolling(
         &self,
-        state: &SessionState<Id, Key>,
-    ) -> Result<(Arc<crate::device_cert::DeviceEnrolment<D>>, Id), EnrolRefusal> {
+        state: &SessionState<Key>,
+    ) -> Result<
+        (
+            Arc<crate::device_cert::DeviceEnrolment<D>>,
+            rosetta_uuid::Uuid,
+        ),
+        EnrolRefusal,
+    > {
         let user = state
             .principal
             .identity()
             .ok_or(EnrolRefusal::Unidentified)?
-            .user_id
-            .clone();
+            .user_id;
         let enrolment = self
             .device_enrolment
             .get()
@@ -7715,11 +7696,7 @@ where
     }
 
     /// The answer to an enrolment nonce request: the nonce or the refusal.
-    fn enrol_challenge(
-        &self,
-        request_id: String,
-        state: &mut SessionState<Id, Key>,
-    ) -> ControlMessage {
+    fn enrol_challenge(&self, request_id: String, state: &mut SessionState<Key>) -> ControlMessage {
         let answer = self
             .enrolling(state)
             .and_then(|(enrolment, _)| enrolment.challenge(&mut state.enrol_challenge));
@@ -7739,7 +7716,7 @@ where
         &self,
         transport: &mut T,
         req: EnrolRequest,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id.clone();
         let answer = match self.enrolling(state) {
@@ -7768,7 +7745,7 @@ where
     }
 
     /// Remove row and computed subscriptions owned by the client label.
-    async fn handle_unsubscribe(&self, sub_id: &str, state: &mut SessionState<Id, Key>) {
+    async fn handle_unsubscribe(&self, sub_id: &str, state: &mut SessionState<Key>) {
         for (consumer_id, sub_id) in take_row_subscription(state, sub_id) {
             self.remove_route(consumer_id).await;
             self.materializer.lock().await.unregister(sub_id);
@@ -7787,15 +7764,12 @@ where
     async fn bind_push(
         &self,
         binding: connetto_core::messages::PushBinding,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<(), SessionError> {
         if let (Some(store), Some(lease)) = (&self.push, self.config.presence_lease) {
             let binding = crate::push::Binding::new(
                 state.session_id,
-                state
-                    .principal
-                    .identity()
-                    .map(|identity| identity.user_id.clone()),
+                state.principal.identity().map(|identity| identity.user_id),
                 state.resume_expires_at,
                 binding,
                 state.foreground.then_some((state.foreground_mark, lease)),
@@ -7809,7 +7783,7 @@ where
     async fn set_presence(
         &self,
         foreground: bool,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         if let (Some(store), Some(lease)) = (&self.push, self.config.presence_lease) {
             state.foreground = foreground;
@@ -7830,7 +7804,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         msg: ControlMessage,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError>
     where
         Snap: 'static,
@@ -7957,7 +7931,7 @@ where
     async fn handle_courier_notice_ack(
         &self,
         ack: CourierNoticeAck,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let Some(ids) = state.notices.remove(&ack.notice_id) else {
             return Ok(());
@@ -7980,13 +7954,10 @@ where
         &self,
         transport: &mut T,
         bind: BindDevice,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let outcome = match state.principal.identity() {
-            Some(identity) => match self
-                .bind_device(identity.user_id.clone(), &bind, state)
-                .await?
-            {
+            Some(identity) => match self.bind_device(identity.user_id, &bind, state).await? {
                 BindVerdict::Writer(outcome) => outcome,
                 // The device must learn of its revocation.
                 BindVerdict::Revoked => {
@@ -8016,9 +7987,9 @@ where
     /// stands when the key is the caller's own revoked enrolment.
     async fn bind_device(
         &self,
-        user_id: Id,
+        user_id: rosetta_uuid::Uuid,
         bind: &BindDevice,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<BindVerdict, SessionError> {
         let enrolment = self
             .device_enrolment
@@ -8103,12 +8074,12 @@ where
         &self,
         transport: &mut T,
         retire: RetireWriter,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let outcome = match state.principal.identity() {
             Some(identity) => {
                 self.retire_writer(
-                    Some(identity.user_id.clone()),
+                    Some(identity.user_id),
                     state.session_id,
                     &retire.writer,
                     retire.secret.as_ref(),
@@ -8146,7 +8117,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         ask: ProvisionalStatus,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let refused = || {
             ControlMessage::NonFatalError(NonFatalError {
@@ -8300,7 +8271,7 @@ where
     /// number writer is named only with the `secret` it was issued under.
     async fn retire_writer(
         &self,
-        user_id: Option<Id>,
+        user_id: Option<rosetta_uuid::Uuid>,
         session: SessionId,
         writer: &WriterRef,
         secret: Option<&WriterSecret>,
@@ -8389,9 +8360,9 @@ where
     /// [`SessionError::Protocol`] when the enrolment store does not answer.
     async fn retire_unbound_device_key(
         &self,
-        user_id: Id,
+        user_id: rosetta_uuid::Uuid,
         key: &[u8; 32],
-    ) -> Result<Option<WriterRow<Id>>, SessionError> {
+    ) -> Result<Option<WriterRow>, SessionError> {
         let Some(enrolment) = self.device_enrolment.get() else {
             return Ok(None);
         };
@@ -8429,7 +8400,7 @@ where
         &self,
         transport: &mut T,
         range: CourierRange,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         if state.courier.is_some() {
             return courier_violation(transport, &CourierViolation::RangeOpen).await;
@@ -8461,7 +8432,7 @@ where
             self.courier_open(
                 request_id,
                 crate::courier::CourierIdentity {
-                    user_id: identity.user_id.clone(),
+                    user_id: identity.user_id,
                     session: state.session_id,
                 },
                 KeyId::from_bytes(author),
@@ -8491,7 +8462,7 @@ where
         &self,
         transport: &mut T,
         body: CourierBody,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let Some(run) = state.courier.as_mut() else {
             return courier_violation(transport, &CourierViolation::NoRange).await;
@@ -8588,7 +8559,7 @@ where
     /// database fail.
     pub async fn courier_deliver(
         &self,
-        courier: crate::courier::CourierIdentity<Id>,
+        courier: crate::courier::CourierIdentity,
         author: KeyId,
         major: Option<Major>,
         offer: &[u8],
@@ -8638,13 +8609,13 @@ where
     async fn courier_open(
         &self,
         request_id: String,
-        courier: crate::courier::CourierIdentity<Id>,
+        courier: crate::courier::CourierIdentity,
         author: KeyId,
         major: Option<Major>,
         offer: &[u8],
         rows: Vec<ManifestRow>,
         bodies: u32,
-    ) -> Result<CourierRun<Id, Key>, SessionError> {
+    ) -> Result<CourierRun<Key>, SessionError> {
         let author = match self.courier_checks(author, offer, &rows, bodies).await? {
             Ok(author) => author,
             Err(refusal) => return Ok(CourierRun::refused(request_id, rows, bodies, refusal)),
@@ -8689,7 +8660,7 @@ where
         offer: &[u8],
         rows: &[ManifestRow],
         bodies: u32,
-    ) -> Result<Result<CourierAuthor<Id>, CourierRefusal>, SessionError> {
+    ) -> Result<Result<CourierAuthor, CourierRefusal>, SessionError> {
         let Some(signed) = crate::courier::well_formed(offer, rows, bodies) else {
             return Ok(Err(CourierRefusal::Malformed));
         };
@@ -8789,7 +8760,7 @@ where
     /// When one identity cannot settle one run, a guarantee `accept` upholds.
     async fn courier_settle_row(
         &self,
-        mut slot: Slot<'_, Id, Key>,
+        mut slot: Slot<'_, Key>,
         changeset: &[u8],
         payload: &[u8],
     ) -> Result<(), SessionError> {
@@ -8806,9 +8777,9 @@ where
             return Ok(());
         }
         let courier = crate::write_target::CourierSettle {
-            user_id: slot.settling.courier.user_id.clone(),
+            user_id: slot.settling.courier.user_id,
             session: slot.settling.courier.session,
-            author: slot.settling.author.user.clone(),
+            author: slot.settling.author.user,
             device_key: slot.settling.author.key.clone(),
         };
         let settling = &mut *slot.settling;
@@ -8869,10 +8840,7 @@ where
     /// # Panics
     ///
     /// When one identity cannot settle one run, a guarantee `accept` upholds.
-    async fn courier_applier(
-        &self,
-        author: &CourierAuthor<Id>,
-    ) -> Result<Applier<Id, Key>, SessionError> {
+    async fn courier_applier(&self, author: &CourierAuthor) -> Result<Applier<Key>, SessionError> {
         let writer = match author.writer {
             Some(writer) => writer,
             // A live enrolment that never bound takes its row at frontier 0.
@@ -8882,7 +8850,7 @@ where
         let mut principal = Principal::unidentified(session);
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(author.user.clone()),
+                context: AuthContext::new(author.user),
                 session_id: session,
                 bot_list: crate::courier::author_bot_list(author.bot_list.as_deref()),
             }))
@@ -8901,9 +8869,9 @@ where
     ///
     /// [`SessionError::WriteTarget`] when the writer tables fail,
     /// [`SessionError::Protocol`] when the row does not stand.
-    async fn courier_writer(&self, author: &CourierAuthor<Id>) -> Result<i64, SessionError> {
+    async fn courier_writer(&self, author: &CourierAuthor) -> Result<i64, SessionError> {
         self.target
-            .insert_device_writer(Some(author.user.clone()), &author.key)
+            .insert_device_writer(Some(author.user), &author.key)
             .await
             .map_err(|err| SessionError::WriteTarget(err.detail()))?;
         self.target
@@ -8967,7 +8935,7 @@ where
     )]
     async fn courier_entry(
         &self,
-        author: &Arc<Principal<Id, Key>>,
+        author: &Arc<Principal<Key>>,
         session_id: uuid::Uuid,
         major: Option<Major>,
         writer: i64,
@@ -8976,7 +8944,7 @@ where
         payload: &[u8],
         entry_hash: [u8; 32],
         previous_hash: [u8; 32],
-        courier: crate::write_target::CourierSettle<Id>,
+        courier: crate::write_target::CourierSettle,
     ) -> Result<SettledOutcome, SessionError> {
         let mut settle = SettleSpec {
             writer,
@@ -9079,12 +9047,12 @@ where
     /// Returns an error if the writer tables fail or provenance skips the original frontier.
     async fn courier_original(
         &self,
-        author: &Arc<Principal<Id, Key>>,
+        author: &Arc<Principal<Key>>,
         session_id: uuid::Uuid,
         major: Option<Major>,
         origin: Option<Origin>,
         changeset: &[u8],
-        settle: &mut SettleSpec<Id>,
+        settle: &mut SettleSpec,
     ) -> Result<Option<SettledOutcome>, SessionError> {
         // A courier never holds a number's secret, so only a device original
         // reaches here and it names its writer alone.
@@ -9146,8 +9114,8 @@ where
     /// [`SessionError::WriteTarget`] when the writer tables fail.
     async fn courier_settle_refusal(
         &self,
-        author: &Principal<Id, Key>,
-        settle: &SettleSpec<Id>,
+        author: &Principal<Key>,
+        settle: &SettleSpec,
         reason: MutationRejectReason,
     ) -> Result<SettledOutcome, SessionError> {
         let settlement = self
@@ -9223,7 +9191,7 @@ where
     pub(crate) async fn every_op_authorized(
         &self,
         plan: &crate::materializer::WritePlan,
-        caller: &Arc<Principal<Id, Key>>,
+        caller: &Arc<Principal<Key>>,
     ) -> WriteVerdict {
         // The privileges come first, so a refusal PostgreSQL would answer
         // names the table and the kind rather than reading as a policy denial.
@@ -9305,7 +9273,7 @@ where
         &self,
         transport: &mut T,
         patch: MutationPatch,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let client_seq = patch.client_seq;
         let Some(header) = state.pending_header.take() else {
@@ -9474,7 +9442,7 @@ where
     /// Re-read the connection's writer row while the database fails transiently and the write retry budget lasts.
     async fn refresh_writer_row_with_retry(
         &self,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         seq: u64,
     ) -> Result<(), WriteError> {
         let policy =
@@ -9495,10 +9463,7 @@ where
     }
 
     /// Re-read the connection's writer row, so the next write takes its sequence and chain hash from where the frontier stands.
-    async fn refresh_writer_row(
-        &self,
-        state: &mut SessionState<Id, Key>,
-    ) -> Result<(), WriteError> {
+    async fn refresh_writer_row(&self, state: &mut SessionState<Key>) -> Result<(), WriteError> {
         let Some(bound) = state.writer.as_mut() else {
             return Ok(());
         };
@@ -9528,7 +9493,7 @@ where
 
     async fn queue_batch_frontier(
         &self,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         self.refresh_writer_row(state)
             .await
@@ -9573,7 +9538,7 @@ where
         seq: u64,
         bytes: &[u8],
         provenance: Option<Provenance>,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         // A pruned record stands settled, so the client retires its copy.
         let Some(row) = self
@@ -9601,10 +9566,7 @@ where
             self.guard.record(
                 AuthEvent::new(
                     state.session_id,
-                    state
-                        .principal
-                        .identity()
-                        .map(|identity| identity.user_id.clone()),
+                    state.principal.identity().map(|identity| identity.user_id),
                     AuthOp::WriteForked,
                 )
                 .about_write(
@@ -9623,10 +9585,7 @@ where
             self.guard.record(
                 AuthEvent::new(
                     state.session_id,
-                    state
-                        .principal
-                        .identity()
-                        .map(|identity| identity.user_id.clone()),
+                    state.principal.identity().map(|identity| identity.user_id),
                     AuthOp::WriteRedelivered,
                 )
                 .about_write(
@@ -9646,7 +9605,7 @@ where
         transport: &mut T,
         seq: u64,
         row: &SettledRow,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let outcome = SettledOutcome::from_json(&row.outcome)
             .map_err(|err| SessionError::WriteTarget(err.to_string()))?;
@@ -9660,7 +9619,7 @@ where
         transport: &mut T,
         seq: u64,
         outcome: &SettledOutcome,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         match outcome {
             SettledOutcome::Applied => self.ack(transport, seq).await,
@@ -9734,7 +9693,7 @@ where
         patch: &MutationPatch,
         seq: u64,
         bytes: &[u8],
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let writer_row = &state
             .writer
@@ -9790,10 +9749,7 @@ where
                                 self.guard.record(
                                     AuthEvent::new(
                                         state.session_id,
-                                        state
-                                            .principal
-                                            .identity()
-                                            .map(|identity| identity.user_id.clone()),
+                                        state.principal.identity().map(|identity| identity.user_id),
                                         AuthOp::WriteRedelivered,
                                     )
                                     .about_write(
@@ -9891,10 +9847,10 @@ where
         provenance: &Provenance,
         major: Option<Major>,
         bytes: &[u8],
-        caller: &Arc<Principal<Id, Key>>,
+        caller: &Arc<Principal<Key>>,
         session_id: uuid::Uuid,
     ) -> Result<Option<(i64, u64, [u8; 32], [u8; 32])>, SessionError> {
-        let user_id = caller.identity().map(|identity| identity.user_id.clone());
+        let user_id = caller.identity().map(|identity| identity.user_id);
         let bind_session = user_id.is_none().then_some(session_id);
         let row = match provenance.writer {
             WriterRef::Number(number) => {
@@ -9978,14 +9934,14 @@ where
     /// The one `write_couriered` row of a couriered entry this range settled,
     /// absent when the range carries no courier or the sequence stood settled
     /// already.
-    fn record_couriered(&self, settle: &SettleSpec<Id>, fresh: bool) {
+    fn record_couriered(&self, settle: &SettleSpec, fresh: bool) {
         let Some(courier) = settle.courier.as_ref().filter(|_| fresh) else {
             return;
         };
         self.guard.record(
             AuthEvent::new(
                 courier.session,
-                Some(courier.author.clone()),
+                Some(courier.author),
                 AuthOp::WriteCouriered,
             )
             .about_write(
@@ -9994,14 +9950,14 @@ where
                 SettlePath::Courier,
                 SettlePath::Courier,
             )
-            .about_courier(courier.user_id.clone()),
+            .about_courier(courier.user_id),
         );
     }
 
     fn recorded_outcome(
         &self,
-        caller: &Principal<Id, Key>,
-        settle: &SettleSpec<Id>,
+        caller: &Principal<Key>,
+        settle: &SettleSpec,
         settlement: &Settlement,
     ) -> Result<SettledOutcome, SessionError> {
         let row = &settlement.row;
@@ -10014,7 +9970,7 @@ where
             self.guard.record(
                 AuthEvent::new(
                     caller.session_id(),
-                    caller.identity().map(|identity| identity.user_id.clone()),
+                    caller.identity().map(|identity| identity.user_id),
                     operation,
                 )
                 .about_write(
@@ -10039,8 +9995,8 @@ where
         transport: &mut T,
         outcome: Result<WriteOutcome, WriteError>,
         seq: u64,
-        settle: &SettleSpec<Id>,
-        state: &mut SessionState<Id, Key>,
+        settle: &SettleSpec,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         match outcome {
             Ok(WriteOutcome::Applied) => {
@@ -10101,9 +10057,9 @@ where
     async fn settle_and_refuse<T: Transport>(
         &self,
         transport: &mut T,
-        settle: &SettleSpec<Id>,
+        settle: &SettleSpec,
         reason: MutationRejectReason,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         self.settle_refused(transport, settle, &SettledOutcome::Rejected(reason), state)
             .await
@@ -10115,9 +10071,9 @@ where
     async fn settle_prior_refusal<T: Transport>(
         &self,
         transport: &mut T,
-        settle: &SettleSpec<Id>,
+        settle: &SettleSpec,
         refused: &PriorRefusal,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let outcome = match refused {
             PriorRefusal::Rejected(reason) => SettledOutcome::Rejected(reason.clone()),
@@ -10136,9 +10092,9 @@ where
     async fn settle_refused<T: Transport>(
         &self,
         transport: &mut T,
-        settle: &SettleSpec<Id>,
+        settle: &SettleSpec,
         outcome: &SettledOutcome,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let settlement = self
             .target
@@ -10161,10 +10117,10 @@ where
     /// retry budget lasts.
     pub(crate) async fn commit_with_retry(
         &self,
-        caller: &Principal<Id, Key>,
+        caller: &Principal<Key>,
         plan: &crate::materializer::WritePlan,
         payload_zstd: &[u8],
-        settle: &SettleSpec<Id>,
+        settle: &SettleSpec,
     ) -> Result<WriteOutcome, WriteError> {
         let policy =
             RetryPolicy::new().with_max_total_backoff(Some(self.config.write_retry_budget));
@@ -10209,7 +10165,7 @@ where
         transport: &mut T,
         client_seq: u64,
         reason: MutationRejectReason,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         let reaction = self.guard.rejected_write(Self::caller(&state.principal));
         if reaction == Reaction::Close {
@@ -10280,7 +10236,7 @@ where
     async fn seed_for_terms(
         &self,
         terms: &[TermDescription],
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<TermSeed, SubscribeRefusal> {
         let seed = match terms {
             [] => Self::caller_seed(&state.principal),
@@ -10380,12 +10336,12 @@ where
         Ok(seed)
     }
 
-    /// The seed of a filter naming no term, holding the caller untyped.
-    fn caller_seed(principal: &Principal<Id, Key>) -> TermSeed {
+    /// The caller seed for a filter naming no membership term.
+    fn caller_seed(principal: &Principal<Key>) -> TermSeed {
         TermSeed {
             subscriber: principal
                 .identity()
-                .map(|identity| PgValue::String(identity.user_id.to_string())),
+                .map(|identity| PgValue::Uuid(identity.user_id.into())),
             subjects: principal
                 .capabilities()
                 .iter()
@@ -10411,7 +10367,7 @@ where
         &self,
         consumer_id: u64,
         sub: &Subscribe,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<Registered, SubscribeRefusal> {
         let mut materializer = self.materializer.lock().await;
         let watcher = self.watchers.watcher(Arc::clone(&state.principal));
@@ -10424,7 +10380,7 @@ where
         let subscriber = state
             .principal
             .identity()
-            .map(|identity| PgValue::String(identity.user_id.to_string()));
+            .map(|identity| PgValue::Uuid(identity.user_id.into()));
         let subjects: Vec<PgValue<Postgres>> = state
             .principal
             .capabilities()
@@ -10482,7 +10438,7 @@ where
     /// identity nor a subject is refused.
     fn viewer_read_setup(
         &self,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Option<crate::reexec::ConnettoReadSetup> {
         let binding = crate::capability::CallerBinding::of(&state.principal, self.target.binding());
         // Both settings are bound either way, an unheld half taking the value
@@ -10500,7 +10456,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError>
     where
         Snap: 'static,
@@ -10629,7 +10585,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         tier: Tier,
         reg: RowRegistration,
         reader_permit: ReaderPermit,
@@ -10740,7 +10696,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         reg: RowRegistration,
         tier: Tier,
         permit: Option<ReaderPermit>,
@@ -10813,7 +10769,7 @@ where
     async fn open_membership_subscription<T: Transport>(
         self: &Arc<Self>,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         tier: Tier,
         member: &MemberTable,
         permit: ReaderPermit,
@@ -10921,7 +10877,7 @@ where
     async fn attach_row_route(
         &self,
         sub: &Subscribe,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         reg: &RowRegistration,
         fence: Option<Arc<ReadFence>>,
     ) {
@@ -10975,7 +10931,7 @@ where
     async fn resnapshot_row<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         sub_label: &str,
         reason: &FullResyncReason,
         permit: Option<ReaderPermit>,
@@ -11066,7 +11022,7 @@ where
     async fn snapshot_row<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         start: ReadStart,
         resync: Option<FullResyncReason>,
     ) -> Result<(), SessionError> {
@@ -11180,7 +11136,7 @@ where
     async fn replay_missed<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         for replay in std::mem::take(&mut state.missed) {
             let unseen = replay.fence.unseen();
@@ -11275,7 +11231,7 @@ where
     /// Whether rows of a transaction `fence` could not see may have left a log whose oldest entry is `min`, asked after the reads that would have returned them.
     async fn fence_dropped(
         &self,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         fence: &ReadFence,
         min: Option<PgCommitPosition>,
     ) -> Result<bool, SessionError> {
@@ -11329,7 +11285,7 @@ where
     async fn send_page<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         label: &str,
         patchset: Vec<u8>,
     ) -> Result<u64, SessionError> {
@@ -11361,7 +11317,7 @@ where
     async fn complete_snapshot<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         label: String,
         cursor: Cursor,
         delivered: u64,
@@ -11408,7 +11364,7 @@ where
     async fn pump_page<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
         if state.credits == 0 || !state.pending.is_empty() {
             return Ok(());
@@ -11521,7 +11477,7 @@ where
     async fn restart_or_refuse<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         start: ReadStart,
         detail: &str,
     ) -> Result<(), SessionError> {
@@ -11566,7 +11522,7 @@ where
     async fn refuse_subscription<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         label: &str,
         refusal: impl Into<Refusal>,
     ) -> Result<(), SessionError> {
@@ -11585,7 +11541,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         reg: &RowRegistration,
         from: PgCommitPosition,
         fence: Option<Arc<ReadFence>>,
@@ -11689,10 +11645,10 @@ where
     async fn drain_catchup<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         reg: &RowRegistration,
         label: &str,
-        received: &mut CatchupReceiver<Id, Key>,
+        received: &mut CatchupReceiver<Key>,
     ) -> Result<CatchupWait<Drained>, SessionError> {
         let session_key = state.session_id.as_u64_key();
         loop {
@@ -11772,9 +11728,9 @@ where
     async fn wait_catchup<T: Transport, R>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         work: impl Future<Output = R>,
-        until: impl Fn(&SessionState<Id, Key>) -> Option<R>,
+        until: impl Fn(&SessionState<Key>) -> Option<R>,
     ) -> Result<CatchupWait<R>, SessionError> {
         tokio::pin!(work);
         loop {
@@ -11813,11 +11769,11 @@ where
     /// Own every wave until no live enrollment remains.
     async fn run_catchup(
         self: Arc<Self>,
-        mut wave: Vec<Enrollment<Id, Key>>,
-        mut guard: CatchupGuard<Id, Key>,
+        mut wave: Vec<Enrollment<Key>>,
+        mut guard: CatchupGuard<Key>,
     ) {
         loop {
-            let mut members: Vec<Member<Id, Key>> = wave
+            let mut members: Vec<Member<Key>> = wave
                 .into_iter()
                 .filter(|enrollment| !enrollment.deliveries.is_closed())
                 .map(Member::new)
@@ -11863,7 +11819,7 @@ where
     /// each fenced member's snapshot missed, then the gap from the lowest
     /// cursor to the highest watermark a page at a time.
     ///
-    async fn walk_log(&self, members: &mut [Member<Id, Key>]) -> Result<(), WaveFailed> {
+    async fn walk_log(&self, members: &mut [Member<Key>]) -> Result<(), WaveFailed> {
         let mut budget = self.config.resume_read_budget;
         let index: HashMap<u64, usize> = members
             .iter()
@@ -11959,7 +11915,7 @@ where
     /// End each open fenced member a transaction its fence missed may have left the log for, asked after the missed read and the window that would have returned it.
     async fn end_fence_dropped(
         &self,
-        members: &mut [Member<Id, Key>],
+        members: &mut [Member<Key>],
         budget: &mut Duration,
         min: PgCommitPosition,
     ) -> Result<(), WaveFailed> {
@@ -11997,7 +11953,7 @@ where
     /// Read and deduplicate the transactions each live member's snapshot missed.
     async fn catchup_missed(
         &self,
-        members: &mut [Member<Id, Key>],
+        members: &mut [Member<Key>],
         budget: &mut Duration,
     ) -> Result<BTreeMap<PgCommitPosition, ChangeRecord>, WaveFailed> {
         let mut missed = BTreeMap::new();
@@ -12038,7 +11994,7 @@ where
     /// `before` says what precedes the first of `records`, and with it whether they are the records a fenced snapshot missed below each member's cursor rather than the gap after it.
     async fn walk_records(
         &self,
-        members: &mut [Member<Id, Key>],
+        members: &mut [Member<Key>],
         index: &HashMap<u64, usize>,
         consumers: &HashSet<u64>,
         records: &[ChangeRecord],
@@ -12113,7 +12069,7 @@ where
     /// `before`.
     async fn deliver_record(
         &self,
-        members: &mut [Member<Id, Key>],
+        members: &mut [Member<Key>],
         record: &ChangeRecord,
         mut reached: Vec<(usize, bool)>,
         narrowed: &Narrowed,
@@ -12226,10 +12182,10 @@ where
     /// Retry visibility only for recipients whose sessions still receive this record.
     async fn walk_verdicts(
         &self,
-        members: &mut [Member<Id, Key>],
+        members: &mut [Member<Key>],
         event: &PgChangeEvent,
         reached: &mut Vec<(usize, bool)>,
-        watchers: &mut Vec<Watcher<Id, Key>>,
+        watchers: &mut Vec<Watcher<Key>>,
     ) -> Option<Transitions> {
         let mut verdicts = Transitions::new();
         let mut attempt: u32 = 0;
@@ -12342,7 +12298,7 @@ where
         transport: &mut T,
         record: &ChangeRecord,
         departing: bool,
-        watchers: &[Watcher<Id, Key>],
+        watchers: &[Watcher<Key>],
         verdicts: &mut Transitions,
     ) -> Result<Replayed, SessionError> {
         let event = record.event();
@@ -12450,7 +12406,7 @@ where
         &self,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Id, Key>,
+        state: &mut SessionState<Key>,
         capture: ComputedCapture,
         reads_subjects: bool,
         resync: Option<FullResyncReason>,
@@ -12546,7 +12502,7 @@ where
     async fn first_answer(
         &self,
         capture: &ComputedCapture,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) -> Result<Vec<ComputedChange>, String> {
         let subscription_id = capture.subscription_id;
         let caller_setup = || {
@@ -12758,10 +12714,9 @@ mod tests {
 
         fn verdict(&self, watcher: &crate::Watcher<String>) -> subql::visibility::Verdict {
             if self.caller.is_some_and(|caller| {
-                watcher
-                    .principal
-                    .identity()
-                    .is_some_and(|identity| identity.user_id == caller)
+                watcher.principal.identity().is_some_and(|identity| {
+                    identity.user_id == connetto_test_harness::ids::user(caller)
+                })
             }) {
                 subql::visibility::Verdict::Allow
             } else {
@@ -13156,8 +13111,8 @@ mod tests {
     }
 
     /// The identity half of a caller, as a handshake resolves it.
-    fn identity(user: &str) -> AuthContext<String> {
-        AuthContext::new(user.to_owned())
+    fn identity(user: &str) -> AuthContext {
+        AuthContext::new(connetto_test_harness::ids::user(user))
     }
 
     /// A caller is a set, so every key it holds is seeded beside the
@@ -13174,7 +13129,7 @@ mod tests {
         assert_eq!(
             subjects,
             vec![
-                PgValue::String("alice".to_owned()),
+                PgValue::String(connetto_test_harness::ids::user("alice").to_string()),
                 PgValue::String("key:a".to_owned()),
                 PgValue::String("key:b".to_owned()),
             ]

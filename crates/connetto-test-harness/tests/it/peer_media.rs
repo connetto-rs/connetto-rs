@@ -55,7 +55,7 @@ diesel::table! {
         /// The order the photo hangs off.
         order_id -> Binary,
         /// Who owns the parent order.
-        owner_id -> Text,
+        owner_id -> Binary,
         /// The full image.
         content_id -> Binary,
         /// `NULL` until the file server commit writes `available`.
@@ -360,9 +360,15 @@ async fn run_camp() {
     // Alice takes the photo offline, in the team, through the demo's staging,
     // which makes the thumbnail and posts the row naming both files.
     let full = photo_png(1, 1024, 1024);
-    let (full_id, _) = stage_photo(&alice_content, &full, MimeClass::Png, &alice_id, Some(TEAM))
-        .await
-        .expect("stage the photo");
+    let (full_id, _) = stage_photo(
+        &alice_content,
+        &full,
+        MimeClass::Png,
+        &alice_id.parse().expect("a user UUID"),
+        Some(TEAM),
+    )
+    .await
+    .expect("stage the photo");
     let thumb_id = thumb_of(&alice, full_id).await;
 
     let alice_addr = wait_peer_address(&alice, BOUND)

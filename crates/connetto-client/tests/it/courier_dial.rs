@@ -94,9 +94,9 @@ fn seed_sql() -> String {
     format!(
         "INSERT INTO _connetto_peer_entry \
          (author, seq, state, major, origin, digest, changeset, account, bot_list, received_at, position) \
-         VALUES (x'{author}', 1, 1, 1, NULL, x'0707070707070707070707070707070707070707070707070707070707070707', x'68656c64', 'courier-author', NULL, 1, 1); \
+         VALUES (x'{author}', 1, 1, 1, NULL, x'0707070707070707070707070707070707070707070707070707070707070707', x'68656c64', x'7df03ed0c83856d98a3308761452cc6a', NULL, 1, 1); \
          INSERT INTO _connetto_peer_cursor (author, account, seq, head, offer, expires_at) \
-         VALUES (x'{author}', 'courier-author', 0, zeroblob(32), x'{offer}', {CERT_END})",
+         VALUES (x'{author}', x'7df03ed0c83856d98a3308761452cc6a', 0, zeroblob(32), x'{offer}', {CERT_END})",
         offer = hex(&offer_bytes())
     )
 }
@@ -208,7 +208,7 @@ async fn fake_auth() -> (String, tokio::task::JoinHandle<()>) {
     let answer = json!({
         "access_token": ACCESS_TOKEN,
         "refresh_token": REFRESH_TOKEN,
-        "user_id": SUBJECT,
+        "user_id": connetto_test_harness::ids::user(SUBJECT),
         "session_expires_at": CERT_END,
     });
     let router = axum::Router::new().route(
@@ -244,7 +244,7 @@ async fn dial_build(
     });
     let sign_in = Auth::new(base, "dial")
         .with_account(AccountChoice::Account(
-            encode_identity(SUBJECT).expect("the id serializes"),
+            encode_identity(&connetto_test_harness::ids::user(SUBJECT)).expect("the id serializes"),
         ))
         .keyring(APP_DIAL);
     let (native, pump) = Box::pin(
@@ -310,7 +310,8 @@ async fn dial_backoff_phase() {
     let tokens = KeyringStore::new(APP_DIAL);
     tokens
         .store(
-            &encode_identity(SUBJECT).expect("the id serializes"),
+            &encode_identity(&connetto_test_harness::ids::user(SUBJECT))
+                .expect("the id serializes"),
             REFRESH_TOKEN,
         )
         .await

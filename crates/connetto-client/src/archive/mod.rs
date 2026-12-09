@@ -113,7 +113,7 @@ pub(crate) struct Archive<'a> {
     pub(crate) major: Option<Major>,
     /// The account it was made under, absent when the deployment names no
     /// caller.
-    pub(crate) account: Option<String>,
+    pub(crate) account: Option<rosetta_uuid::Uuid>,
     /// The synced replica's rows, absent under [`ExportScope::Unsynced`].
     pub(crate) synced_rows: Option<Vec<u8>>,
     /// The device-private tier's rows, absent when no tier is attached.
@@ -184,7 +184,7 @@ pub(crate) struct ArchivedPeerEntry {
     /// The entry's body, as stored, absent for a digest-only entry.
     pub(crate) changeset: Option<Vec<u8>>,
     /// The author's certificate account.
-    pub(crate) account: String,
+    pub(crate) account: rosetta_uuid::Uuid,
     /// The author's certificate bot list, absent when it carried none.
     pub(crate) bot_list: Option<String>,
     /// The wall clock the entry was received at, in seconds.
@@ -197,7 +197,7 @@ pub(crate) struct ArchivedPeerCursor {
     /// The author's key id.
     pub(crate) author: Vec<u8>,
     /// The author's certificate account.
-    pub(crate) account: String,
+    pub(crate) account: rosetta_uuid::Uuid,
     /// The last verified sequence.
     pub(crate) seq: i64,
     /// The chain hash at it.
@@ -224,7 +224,7 @@ pub(crate) struct Incoming {
     /// The application schema major it was made under.
     pub(crate) major: Option<Major>,
     /// The account it was made under.
-    pub(crate) account: Option<String>,
+    pub(crate) account: Option<rosetta_uuid::Uuid>,
     /// Whether it carries the synced replica's rows at all.
     pub(crate) synced_present: bool,
     /// The device-private tier's rows.

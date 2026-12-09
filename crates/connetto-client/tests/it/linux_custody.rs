@@ -109,8 +109,11 @@ async fn open(url: &str, fresh: bool) -> ConnettoConnection<FakeTransport> {
         move || core::future::ready(once.take().ok_or("spent")),
     )
     .signed_in(
-        HeldCredential::new(Grant::new("user:token"), "token")
-            .expect("a string identity serializes"),
+        HeldCredential::new(
+            Grant::new("user:938198f9-8fc3-50d8-9bc2-35a4df153963"),
+            &connetto_test_harness::ids::user("token"),
+        )
+        .expect("a string identity serializes"),
     )
     .durable(
         At {

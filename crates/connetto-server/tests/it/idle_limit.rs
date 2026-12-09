@@ -101,7 +101,10 @@ async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
 async fn open_session(client: &mut impl Transport) {
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, SUBJECT).with_grant(Grant::new("user:reader")),
+            Handshake::new(PROTOCOL_VERSION, SUBJECT).with_grant(Grant::new(format!(
+                "user:{}",
+                connetto_test_harness::ids::user("reader")
+            ))),
         ))
         .await
         .expect("send handshake");

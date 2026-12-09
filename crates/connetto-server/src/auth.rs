@@ -1,6 +1,5 @@
 //! Swappable PostgreSQL authorization and caller context.
 
-use std::fmt::Display;
 use std::sync::Arc;
 
 use connetto_core::auth::{CapabilityKey, KindRoles, Principal, UnsetSettings};
@@ -21,15 +20,15 @@ use crate::catalog_shapes::{ShownColumns, shown_columns};
 use crate::rules::{LiveDatabase, Rules, SetupError};
 
 /// The caller and columns a policy judges.
-pub struct Watcher<Id, Key = String> {
+pub struct Watcher<Key = String> {
     /// The authenticated identity and held capabilities.
-    pub principal: Arc<Principal<Id, Key>>,
+    pub principal: Arc<Principal<Key>>,
     /// The role and settings used for policy evaluation.
     pub request: Request,
     shown: Arc<ShownColumns>,
 }
 
-impl<Id, Key> Reader for Watcher<Id, Key> {
+impl<Key> Reader for Watcher<Key> {
     fn request(&self) -> &Request {
         &self.request
     }
@@ -62,10 +61,7 @@ impl WatcherContext {
 
     /// State one caller for a policy question.
     #[must_use]
-    pub fn watcher<Id: Display, Key: CapabilityKey>(
-        &self,
-        principal: Arc<Principal<Id, Key>>,
-    ) -> Watcher<Id, Key> {
+    pub fn watcher<Key: CapabilityKey>(&self, principal: Arc<Principal<Key>>) -> Watcher<Key> {
         let request = CallerBinding::of(&principal, &self.binding).request();
         Watcher {
             principal,
@@ -75,17 +71,17 @@ impl WatcherContext {
     }
 }
 
-enum Generation<Id, Key> {
-    Documents(PostgresPolicy<ParserDB, Watcher<Id, Key>>),
-    Live(PostgresPolicy<LiveDatabase, Watcher<Id, Key>>),
+enum Generation<Key> {
+    Documents(PostgresPolicy<ParserDB, Watcher<Key>>),
+    Live(PostgresPolicy<LiveDatabase, Watcher<Key>>),
 }
 
 /// Verdicts and reach published as one generation.
-pub struct Authorization<Id, Key = String> {
-    generation: Arc<arc_swap::ArcSwap<Generation<Id, Key>>>,
+pub struct Authorization<Key = String> {
+    generation: Arc<arc_swap::ArcSwap<Generation<Key>>>,
 }
 
-impl<Id, Key> Clone for Authorization<Id, Key> {
+impl<Key> Clone for Authorization<Key> {
     fn clone(&self) -> Self {
         Self {
             generation: Arc::clone(&self.generation),
@@ -93,7 +89,7 @@ impl<Id, Key> Clone for Authorization<Id, Key> {
     }
 }
 
-impl<Id, Key> Authorization<Id, Key> {
+impl<Key> Authorization<Key> {
     /// Build a policy over the reader pool.
     ///
     /// # Errors
@@ -131,10 +127,8 @@ macro_rules! forward {
     };
 }
 
-impl<Id: Send + Sync + 'static, Key: Send + Sync + 'static> VisibilityPolicy
-    for Authorization<Id, Key>
-{
-    type Watcher = Watcher<Id, Key>;
+impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
+    type Watcher = Watcher<Key>;
     type Error = PostgresPolicyError;
     type Backend = Postgres;
 
@@ -177,7 +171,7 @@ impl<Id: Send + Sync + 'static, Key: Send + Sync + 'static> VisibilityPolicy
     }
 }
 
-impl<Id: Send + Sync + 'static, Key: Send + Sync + 'static> PolicyReach for Authorization<Id, Key> {
+impl<Key: Send + Sync + 'static> PolicyReach for Authorization<Key> {
     fn reaching(&self, table: TableId) -> Arc<[TableId]> {
         forward!(self.generation.load_full(), policy => policy.reaching(table))
     }

@@ -67,11 +67,9 @@ mod thumbnails {
     }
 }
 
-/// The user the test's devices sign in as, and the `owner_id` every row names.
-/// The deployment's visibility policies compare `owner_id` against
-/// `current_setting('app.user_id')`, which the server binds from the
-/// credential's user id.
-const OWNER: &str = "alice";
+fn owner() -> rosetta_uuid::Uuid {
+    connetto_test_harness::ids::user("alice")
+}
 
 /// Stage, upload, flip, resolve, fetch, and archive round trip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -120,7 +118,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     // transaction, the same row the pick handler writes.
     let (file_id, photo_id) = a_content
         .stage(PHOTO, MimeClass::Jpeg, |conn, file_id| {
-            stage_photo_row(conn, file_id, OWNER, None, None)
+            stage_photo_row(conn, file_id, &owner(), None, None)
         })
         .await
         .expect("stage demo photo");
@@ -480,7 +478,7 @@ where
 {
     // One user on several devices, each device its own session and its own
     // directory, so an archive from one restores on another.
-    let credential = HeldCredential::new(Grant::new(format!("user:{OWNER}#{name}")), OWNER)
+    let credential = HeldCredential::new(Grant::new(format!("user:{}#{name}", owner())), &owner())
         .expect("a string identity serializes");
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).expect("the device directory");

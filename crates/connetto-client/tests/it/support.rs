@@ -129,7 +129,7 @@ pub fn bundle(ddl: &str) -> SyncSchema {
 
 /// A translated before trigger with its helper inventory.
 pub fn helper_bundle() -> SchemaBundle {
-    connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+    connetto_translate::translate_shared::<String>(
         connetto_translate::Documents::new(
             "-- connetto:major 1
              CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL);
@@ -152,14 +152,21 @@ pub fn helper_bundle() -> SchemaBundle {
 /// credential's caller and the subject it presents agree.
 #[must_use]
 pub fn held(user_id: &str) -> HeldCredential {
-    HeldCredential::new(Grant::new(format!("user:{user_id}")), user_id)
-        .expect("a held credential serializes its id")
+    HeldCredential::new(
+        Grant::new(format!(
+            "user:{}",
+            connetto_test_harness::ids::user(user_id)
+        )),
+        &connetto_test_harness::ids::user(user_id),
+    )
+    .expect("a held credential serializes its id")
 }
 
 /// A held credential for `user_id` presenting the caller's own grant.
 #[must_use]
 pub fn held_grant(grant: Grant, user_id: &str) -> HeldCredential {
-    HeldCredential::new(grant, user_id).expect("a held credential serializes its id")
+    HeldCredential::new(grant, &connetto_test_harness::ids::user(user_id))
+        .expect("a held credential serializes its id")
 }
 
 /// A key store holding the suite's test replica key under the credential's name.
@@ -554,14 +561,12 @@ CREATE POLICY notes_select ON notes
 /// The schema the translation of `document` builds.
 pub fn translated(document: &str) -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                document,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            document,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     )
 }

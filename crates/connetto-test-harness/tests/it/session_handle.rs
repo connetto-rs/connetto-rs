@@ -47,10 +47,13 @@ async fn serve(fixture: &Fixture) -> Server {
             .with_replication(["notes"]),
         snapshot,
         HarnessAuth::roster(
-            RosterAuth::granting("alice", tables)
-                .and("bob")
-                .and("carol")
-                .withholding(WITHHELD_ID),
+            RosterAuth::granting(
+                connetto_test_harness::ids::user("alice").to_string(),
+                tables,
+            )
+            .and(connetto_test_harness::ids::user("bob").to_string())
+            .and(connetto_test_harness::ids::user("carol").to_string())
+            .withholding(WITHHELD_ID),
         ),
         fixture.admin().clone(),
         fixture.admin().clone(),
@@ -98,7 +101,9 @@ async fn revocation_closes_an_idle_connection() {
     let server = serve(&fixture).await;
 
     let mut client = server.connect();
-    let ack = client.handshake_with("conn-label", "user:alice").await;
+    let ack = client
+        .handshake_with("conn-label", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     let handle = SessionId::from_str(&ack.session_token).expect("the ack carries the handle");
     await_registered(&server, 1).await;
 
@@ -127,9 +132,12 @@ async fn shutdown_closes_every_live_connection() {
     let server = serve(&fixture).await;
 
     let mut alice = server.connect();
-    alice.handshake_with("alice-device", "user:alice").await;
+    alice
+        .handshake_with("alice-device", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     let mut bob = server.connect();
-    bob.handshake_with("bob-device", "user:bob").await;
+    bob.handshake_with("bob-device", "user:515e93c6-3782-59db-96be-ad5b8cf872a5")
+        .await;
 
     await_registered(&server, 2).await;
 
@@ -158,7 +166,9 @@ async fn revocation_closes_a_subscribed_connection() {
     let server = serve(&fixture).await;
 
     let mut client = server.connect();
-    let ack = client.handshake_with("conn-label", "user:alice").await;
+    let ack = client
+        .handshake_with("conn-label", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     let handle = SessionId::from_str(&ack.session_token).expect("the ack carries the handle");
     client.subscribe("notes", "SELECT * FROM notes").await;
     let _ = client.expect_snapshot("notes").await;
@@ -187,12 +197,16 @@ async fn a_second_connection_on_one_handle_supersedes_the_first() {
     let server = serve(&fixture).await;
 
     let mut first = server.connect();
-    let first_ack = first.handshake_with("first", "user:alice").await;
+    let first_ack = first
+        .handshake_with("first", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
 
     // A second connection presenting the same credential resolves to the same
     // durable handle, so it takes the session over.
     let mut second = server.connect();
-    let second_ack = second.handshake_with("second", "user:alice").await;
+    let second_ack = second
+        .handshake_with("second", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     assert_eq!(
         first_ack.session_token, second_ack.session_token,
         "one caller, one handle, regardless of how many sockets it opens"
@@ -234,14 +248,18 @@ async fn a_handle_does_not_survive_a_change_of_caller() {
     let server = serve(&fixture).await;
 
     let mut alice = server.connect();
-    let alice_ack = alice.handshake_with("shared-device", "user:alice").await;
+    let alice_ack = alice
+        .handshake_with("shared-device", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice.subscribe("notes", "SELECT * FROM notes").await;
     let _ = alice.expect_snapshot("notes").await;
     alice.close().await;
 
     // The same device, the same client label, a different caller.
     let mut bob = server.connect();
-    let bob_ack = bob.handshake_with("shared-device", "user:bob").await;
+    let bob_ack = bob
+        .handshake_with("shared-device", "user:515e93c6-3782-59db-96be-ad5b8cf872a5")
+        .await;
     assert_ne!(
         alice_ack.session_token, bob_ack.session_token,
         "a change of caller starts a new run"
@@ -286,7 +304,9 @@ async fn the_frontier_resumes_on_the_writer_across_a_reconnect() {
     let server = serve(&fixture).await;
 
     let mut first = server.connect();
-    let first_ack = first.handshake_with("socket-one", "user:alice").await;
+    let first_ack = first
+        .handshake_with("socket-one", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     let first_writer = first_ack
         .writer
         .expect("a number handshake is granted a number writer");
@@ -314,7 +334,7 @@ async fn the_frontier_resumes_on_the_writer_across_a_reconnect() {
     let second_ack = second
         .handshake_writing(
             "socket-two",
-            &["user:alice"],
+            &["user:f7d8be13-2a72-5104-bd02-7a5964737a91"],
             None,
             number_writer(first_writer.number),
             None,
@@ -339,7 +359,9 @@ async fn the_frontier_resumes_on_the_writer_across_a_reconnect() {
 
     // A different account shares none of it.
     let mut other = server.connect();
-    let other_ack = other.handshake_with("socket-three", "user:carol").await;
+    let other_ack = other
+        .handshake_with("socket-three", "user:80370ebb-d9b5-5f12-a3fb-db3631157840")
+        .await;
     let other_writer = other_ack
         .writer
         .expect("a number handshake is granted a number writer");
@@ -360,7 +382,9 @@ async fn the_ack_carries_a_parseable_durable_handle() {
     let server = serve(&fixture).await;
 
     let mut client = server.connect();
-    let ack = client.handshake_with("labelled", "user:alice").await;
+    let ack = client
+        .handshake_with("labelled", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     assert!(
         SessionId::from_str(&ack.session_token).is_ok(),
         "the handle is a durable session id, not a per-connection label: {}",

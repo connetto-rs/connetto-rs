@@ -18,18 +18,20 @@ use super::peer_support::{
     author, board_rows, captured, held_entries, insert_order, manifest, order_rows, provenance_of,
     receiver, stored_entries, write_board,
 };
+use connetto_test_harness::ids::user;
+
 use super::support::Script;
 
 /// The author replica's schema, no policies, so its own writes capture
 /// whatever it chooses.
-const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner BLOB NOT NULL, \
                           status TEXT NOT NULL); \
                           CREATE TABLE boards (id INTEGER PRIMARY KEY, label TEXT NOT NULL);";
 
 /// The receiver replica's source, the same table behind translated policies,
 /// so a peer apply is judged as the author.
 const POLICY_SCHEMA: &str = "-- connetto:major 1\n \
-                             CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+                             CREATE TABLE orders (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
                              status TEXT NOT NULL); \
                              CREATE TABLE boards (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
                              ALTER TABLE orders ENABLE ROW LEVEL SECURITY; \
@@ -39,12 +41,12 @@ const POLICY_SCHEMA: &str = "-- connetto:major 1\n \
 /// `boards` admits every person, so two authors can write one row.
 const POLICIES: &str = "CREATE POLICY orders_read ON orders FOR SELECT USING (true); \
                         CREATE POLICY orders_insert ON orders FOR INSERT \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_update ON orders FOR UPDATE \
-                        USING (owner = current_setting('app.user_id', true)) \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid) \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_delete ON orders FOR DELETE \
-                        USING (owner = current_setting('app.user_id', true)); \
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY boards_open ON boards FOR ALL USING (true) WITH CHECK (true);";
 
 diesel::table! {
@@ -53,7 +55,7 @@ diesel::table! {
         /// The author's key id.
         author -> Binary,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The sequence the receiver verified.
         seq -> BigInt,
         /// The digest of the changeset at the sequence.
@@ -86,7 +88,7 @@ fn seed_cursor<T>(
     diesel::insert_into(_connetto_peer_cursor::table)
         .values((
             _connetto_peer_cursor::author.eq(author_id),
-            _connetto_peer_cursor::account.eq(account),
+            _connetto_peer_cursor::account.eq(user(account)),
             _connetto_peer_cursor::seq.eq(seq),
             _connetto_peer_cursor::head.eq(head),
             _connetto_peer_cursor::offer.eq(offer),
@@ -201,8 +203,8 @@ async fn an_import_reapplies_the_archived_entries_in_both_scopes() {
         assert_eq!(
             order_rows(&mut r2),
             vec![
-                (1, "peer-anna".to_owned(), "a".to_owned()),
-                (2, "peer-anna".to_owned(), "b".to_owned()),
+                (1, user("peer-anna"), "a".to_owned()),
+                (2, user("peer-anna"), "b".to_owned()),
             ]
         );
         let rows = r2.provisional_rows().expect("read the records");
@@ -345,8 +347,8 @@ async fn an_archived_cursor_ahead_of_the_receiver_applies_only_what_is_new() {
     assert_eq!(
         order_rows(&mut r2),
         vec![
-            (1, "peer-anna".to_owned(), "a".to_owned()),
-            (2, "peer-anna".to_owned(), "b".to_owned()),
+            (1, user("peer-anna"), "a".to_owned()),
+            (2, user("peer-anna"), "b".to_owned()),
         ]
     );
     let events = drain_events(&mut r2).await;
@@ -509,8 +511,8 @@ async fn an_own_unsent_write_holds_its_key_over_the_archived_entry() {
     assert_eq!(
         order_rows(&mut r2),
         vec![
-            (1, "r77".to_owned(), "mine".to_owned()),
-            (2, "peer-anna".to_owned(), "theirs".to_owned()),
+            (1, user("r77"), "mine".to_owned()),
+            (2, user("peer-anna"), "theirs".to_owned()),
         ]
     );
     let rows = r2.provisional_rows().expect("read the records");
@@ -567,7 +569,7 @@ fn store_raw_entry<T>(
     .bind::<diesel::sql_types::BigInt, _>(major)
     .bind::<diesel::sql_types::Binary, _>(manifest(1, body).digest.to_vec())
     .bind::<diesel::sql_types::Binary, _>(body)
-    .bind::<diesel::sql_types::Text, _>(&author.account)
+    .bind::<rosetta_uuid::sql_types::Uuid, _>(author.account)
     .execute(conn.conn())
     .expect("store the entry");
 }
@@ -638,7 +640,7 @@ async fn archived_entries_without_a_cursor_land_only_above_the_receivers() {
 
     assert_eq!(
         order_rows(&mut r2),
-        vec![(2, "peer-anna".to_owned(), "b".to_owned())]
+        vec![(2, user("peer-anna"), "b".to_owned())]
     );
     assert_eq!(
         cursor_row(&mut r2, b"author-a"),
@@ -687,8 +689,9 @@ async fn a_cursor_with_a_corrupt_head_refuses_the_export() {
     let (mut r1, _) = receiver(POLICY_SCHEMA, POLICIES).await;
     diesel::sql_query(
         "INSERT INTO _connetto_peer_cursor (author, account, seq, head, offer, expires_at) \
-         VALUES (x'aa', 'peer-anna', 1, x'0102', x'00', 4102444800)",
+         VALUES (x'aa', ?, 1, x'0102', x'00', 4102444800)",
     )
+    .bind::<rosetta_uuid::sql_types::Uuid, _>(user("peer-anna"))
     .execute(r1.conn())
     .expect("seed a corrupt cursor");
     assert!(matches!(
@@ -807,7 +810,7 @@ async fn every_held_entry_and_the_certificate_end_survive_the_archive() {
     assert_eq!(expiry_of(&mut r2, b"author-a"), 4_000_000_000);
     assert_eq!(
         order_rows(&mut r2),
-        vec![(2, "peer-anna".to_owned(), "b".to_owned())],
+        vec![(2, user("peer-anna"), "b".to_owned())],
         "only the provisional entry applies"
     );
 }

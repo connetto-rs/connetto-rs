@@ -52,7 +52,7 @@ pub(super) async fn served_with(fixture: &Fixture, config: Option<PushConfig>) -
     fixture.provision_auth_tables().await;
     exec(&pool, "DROP TABLE IF EXISTS connetto_push_bindings").await;
     if config.is_some() {
-        exec(&pool, "CREATE TABLE connetto_push_bindings (session_id UUID PRIMARY KEY, user_id TEXT, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL, alerts BOOLEAN NOT NULL, anonymous_until TIMESTAMPTZ, foreground_until TIMESTAMPTZ, foreground_by UUID, bound_at TIMESTAMPTZ NOT NULL, CHECK ((user_id IS NULL) = (anonymous_until IS NOT NULL)))").await;
+        exec(&pool, "CREATE TABLE connetto_push_bindings (session_id UUID PRIMARY KEY, user_id UUID, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL, alerts BOOLEAN NOT NULL, anonymous_until TIMESTAMPTZ, foreground_until TIMESTAMPTZ, foreground_by UUID, bound_at TIMESTAMPTZ NOT NULL, CHECK ((user_id IS NULL) = (anonymous_until IS NOT NULL)))").await;
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let port = listener.local_addr().expect("address").port();
@@ -136,7 +136,7 @@ pub(super) async fn barrier(client: &mut WebSocketTransport<TcpStream>) {
 
 type Stored = (
     uuid::Uuid,
-    Option<String>,
+    Option<rosetta_uuid::Uuid>,
     String,
     bool,
     Option<connetto_server::authn::schema::Instant>,
@@ -192,7 +192,7 @@ async fn bindings_replace_addresses_and_follow_session_revocation() {
         .expect("bind");
     barrier(&mut signed).await;
     let rows = stored(&served).await;
-    assert_eq!(rows[0].1.as_deref(), Some(account.as_str()));
+    assert_eq!(rows[0].1, Some(account));
     assert_eq!(rows[0].2, expected);
     assert!(rows[0].3);
     assert!(rows[0].4.is_none());

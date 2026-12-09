@@ -44,9 +44,12 @@ fn schema() -> SyncSchema {
 fn seed(conn: &mut ConnettoConnection<LoopbackTransport>) {
     diesel::insert_into(notes::table)
         .values([
-            (notes::id.eq(1), notes::owner.eq("alice")),
-            (notes::id.eq(2), notes::owner.eq("key:a")),
-            (notes::id.eq(3), notes::owner.eq("key:b")),
+            (
+                notes::id.eq(1),
+                notes::owner.eq(connetto_test_harness::ids::user("alice").to_string()),
+            ),
+            (notes::id.eq(2), notes::owner.eq("key:a".to_owned())),
+            (notes::id.eq(3), notes::owner.eq("key:b".to_owned())),
         ])
         .execute(conn.conn())
         .expect("seed cached rows");

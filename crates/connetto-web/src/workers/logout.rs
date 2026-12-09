@@ -389,7 +389,7 @@ async fn forget_stored(
             return Err(StoredForgetRefusal::UnknownAccount);
         }
     }
-    let identity: serde_json::Value = connetto_client::decode_identity(account)
+    let identity = connetto_client::decode_identity(account)
         .map_err(|error| StoredForgetRefusal::Unreadable(error.to_string()))?;
     let name = connetto_client::replica_db_name(&config.replica_db_prefix, &identity)
         .map_err(|error| StoredForgetRefusal::Unreadable(error.to_string()))?;

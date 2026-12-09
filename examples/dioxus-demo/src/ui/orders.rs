@@ -53,7 +53,7 @@ pub fn OrdersPane() -> Element {
                         let identity = add_uid.clone();
                         spawn(async move {
                             let quantity = support::fresh_quantity();
-                            if let Err(err) = support::add_order(&client, &identity, quantity).await {
+                            if let Err(err) = support::add_order(&client, &identity.parse().expect("signed-in UUID"), quantity).await {
                                 tracing::error!(error = %err, "order insert failed");
                             }
                         });

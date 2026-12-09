@@ -241,7 +241,7 @@ async fn offline_device_a(
     let factory_server = Arc::clone(server);
     let client = device(
         &replica_root.join("a.sqlite"),
-        "user:alice#writer",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#writer",
         move || {
             let gate = Arc::clone(&factory_gate);
             let server = Arc::clone(&factory_server);
@@ -274,7 +274,7 @@ async fn connect_device_b(
     let server = Arc::clone(server);
     device(
         &replica_root.join("b.sqlite"),
-        "user:alice#reader",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#reader",
         move || {
             let server = Arc::clone(&server);
             async move { Ok(server.attach()) }

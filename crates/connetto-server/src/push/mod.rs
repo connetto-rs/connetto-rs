@@ -4,7 +4,7 @@
 //! ```sql
 //! CREATE TABLE connetto_push_bindings (
 //!     session_id UUID PRIMARY KEY,
-//!     user_id <IdSqlType>,
+//!     user_id UUID,
 //!     address TEXT NOT NULL UNIQUE,
 //!     token TEXT NOT NULL,
 //!     alerts BOOLEAN NOT NULL,
@@ -132,11 +132,11 @@ impl PushConfig {
 
 /// A binding prepared for the deployment's transaction.
 #[derive(Debug)]
-pub struct Binding<Id> {
+pub struct Binding {
     /// The run receiving pushes.
     pub session: SessionId,
     /// The signed-in account, absent on anonymous runs.
-    pub user: Option<Id>,
+    pub user: Option<rosetta_uuid::Uuid>,
     /// The provider's device address.
     pub address: String,
     /// The complete token encoded as `JSON`.
@@ -151,12 +151,10 @@ pub struct Binding<Id> {
 
 /// Statements over the deployment's push table, within the caller's transaction.
 pub trait ConnettoPushSchema: Send + Sync + 'static {
-    /// The deployment's account identifier.
-    type Id: Clone + Send + Sync + 'static;
     /// Tables startup checks when push is enabled.
     const TABLES: &'static [&'static str];
     /// Locks the address, transfers it and replaces the session's binding.
-    fn bind(connection: &mut AsyncPgConnection, binding: Binding<Self::Id>) -> Statement<'_, ()>;
+    fn bind(connection: &mut AsyncPgConnection, binding: Binding) -> Statement<'_, ()>;
     /// Sets this connection's foreground lease on an existing binding.
     fn foreground(
         connection: &mut AsyncPgConnection,
@@ -266,9 +264,9 @@ pub type PushFuture<'operation> =
     core::pin::Pin<Box<dyn Future<Output = Result<(), PushError>> + Send + 'operation>>;
 
 /// Push operations with deployment generics confined to the factory.
-pub trait PushStore<Id>: Send + Sync {
+pub trait PushStore: Send + Sync {
     /// Binds under the session lock when the run is signed in.
-    fn bind(&self, binding: Binding<Id>) -> PushFuture<'_>;
+    fn bind(&self, binding: Binding) -> PushFuture<'_>;
     /// Marks an existing binding as foreground.
     fn foreground(&self, session: SessionId, mark: uuid::Uuid, lease: Duration) -> PushFuture<'_>;
     /// Renews a matching connection's foreground lease.
@@ -279,9 +277,7 @@ pub trait PushStore<Id>: Send + Sync {
 
 /// Builds the deployment's push store on its owner pool.
 #[must_use]
-pub fn pg_push_store<D: ConnettoSchema>(
-    pool: Pool<AsyncPgConnection>,
-) -> Arc<dyn PushStore<D::Id>> {
+pub fn pg_push_store<D: ConnettoSchema>(pool: Pool<AsyncPgConnection>) -> Arc<dyn PushStore> {
     Arc::new(PgPushStore::<D> {
         pool,
         schema: PhantomData,
@@ -312,8 +308,8 @@ struct PgPushStore<D> {
     schema: PhantomData<fn() -> D>,
 }
 
-impl<D: ConnettoSchema> PushStore<D::Id> for PgPushStore<D> {
-    fn bind(&self, binding: Binding<D::Id>) -> PushFuture<'_> {
+impl<D: ConnettoSchema> PushStore for PgPushStore<D> {
+    fn bind(&self, binding: Binding) -> PushFuture<'_> {
         Box::pin(async move {
             let mut connection = self
                 .pool
@@ -420,11 +416,11 @@ impl<D: ConnettoSchema> WakeStore for PgPushStore<D> {
     }
 }
 
-impl<Id> Binding<Id> {
+impl Binding {
     /// Encodes the token and extracts its provider address.
     pub(crate) fn new(
         session: SessionId,
-        user: Option<Id>,
+        user: Option<rosetta_uuid::Uuid>,
         expiry: std::time::SystemTime,
         binding: PushBinding,
         foreground: Option<(uuid::Uuid, Duration)>,
@@ -455,14 +451,14 @@ impl<Id> Binding<Id> {
 /// Emits the default deployment push table and its statements.
 #[macro_export]
 macro_rules! connetto_push_table {
-    ($id:ty, $id_sql:ty $(,)?) => {
+    ( $(,)?) => {
         diesel::table! {
             /// Device bindings keyed by caller run.
             connetto_push_bindings (session_id) {
                 /// The owning run.
                 session_id -> diesel::sql_types::Uuid,
                 /// The signed-in account.
-                user_id -> diesel::sql_types::Nullable<$id_sql>,
+                user_id -> diesel::sql_types::Nullable<$crate::rosetta_uuid::sql_types::Uuid>,
                 /// The unique provider address.
                 address -> diesel::sql_types::Text,
                 /// The complete token as `JSON`.
@@ -483,11 +479,10 @@ macro_rules! connetto_push_table {
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoPush;
         impl $crate::push::ConnettoPushSchema for ConnettoPush {
-            type Id = $id;
             const TABLES: &'static [&'static str] = &["connetto_push_bindings"];
             fn bind(
                 connection: &mut diesel_async::AsyncPgConnection,
-                binding: $crate::push::Binding<Self::Id>,
+                binding: $crate::push::Binding,
             ) -> $crate::authn::schema::Statement<'_, ()> {
                 Box::pin(async move {
                     use connetto_push_bindings as bindings;
@@ -731,7 +726,7 @@ mod tests {
     use std::time::SystemTime;
 
     fn address(token: Token) -> String {
-        Binding::<String>::new(
+        Binding::new(
             SessionId::from_uuid(uuid::Uuid::nil()),
             None,
             SystemTime::UNIX_EPOCH,

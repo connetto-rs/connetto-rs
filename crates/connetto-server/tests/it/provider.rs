@@ -245,7 +245,7 @@ async fn accessor_refreshes_an_expired_provider_token() {
         .await
         .expect("login");
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -287,7 +287,7 @@ async fn accessor_returns_a_still_valid_token_unrefreshed() {
         .await
         .expect("login");
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -409,7 +409,7 @@ async fn expired_session(
         .await
         .expect("login");
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {

@@ -31,9 +31,9 @@ mod app {
 
     connetto_server::connetto_schema! {
         pub struct Described;
-        id: String => diesel::sql_types::Text,
+
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
         session_descriptor: Place { place: diesel::sql_types::Text },
     }
 }
@@ -46,7 +46,7 @@ const AUDIT_BOUND: Duration = Duration::from_secs(10);
 async fn create_described_tables(pool: &Pool<AsyncPgConnection>) {
     for stmt in [
         "CREATE TABLE connetto_sessions (\
-         session_id UUID PRIMARY KEY, user_id TEXT NOT NULL, \
+         session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
          current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
          absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
          created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \
@@ -124,7 +124,7 @@ async fn a_sign_in_records_where_it_came_from_and_tells_the_application() {
     let mut conn = pool.get().await.expect("a connection");
     let (session, stored_user, provider, issuer, stored_place, refreshed_at): (
         uuid::Uuid,
-        String,
+        rosetta_uuid::Uuid,
         String,
         String,
         String,

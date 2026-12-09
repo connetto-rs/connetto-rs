@@ -136,17 +136,26 @@ async fn two_viewers_get_their_own_statistic_over_an_rls_table() {
     let fixture = Fixture::acquire().await;
     let manager = manager(&fixture).await;
     fixture
-        .exec("INSERT INTO notes VALUES (1, 'alice'), (2, 'alice'), (3, 'alice'), (10, 'bob')")
+        .exec("INSERT INTO notes VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (10, '515e93c6-3782-59db-96be-ad5b8cf872a5')")
         .await;
 
     let mut alice = connect(&manager);
-    alice.handshake_with("alice", "user:alice").await;
+    alice
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     alice.subscribe("mine", QUERY).await;
     let seed = next_aggregate(&mut alice, "mine").await;
     assert_eq!(count_of(&seed), 3, "alice counts only her own rows");
 
     let mut bob = connect(&manager);
-    bob.handshake_with("bob", "user:bob").await;
+    bob.handshake_with(
+        "bob",
+        &format!("user:{}", connetto_test_harness::ids::user("bob")),
+    )
+    .await;
     bob.subscribe("mine", QUERY).await;
     let seed = next_aggregate(&mut bob, "mine").await;
     assert_eq!(count_of(&seed), 1, "bob counts only his own row");
@@ -154,12 +163,14 @@ async fn two_viewers_get_their_own_statistic_over_an_rls_table() {
     // A change to alice's rows: her count moves, bob's does not. The
     // re-execution reads the source, so the fixture moves first and the
     // emulated change stream then triggers the per-viewer re-reads.
-    fixture.exec("INSERT INTO notes VALUES (4, 'alice')").await;
+    fixture
+        .exec("INSERT INTO notes VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
+        .await;
     let mut source = PgSqliteEmuSource::open_in_memory(EMU_DDL).expect("open emu source");
     apply(
         &mut source,
         &manager,
-        "INSERT INTO notes VALUES (4, 'alice')",
+        "INSERT INTO notes VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91')",
     )
     .await;
     let moved = next_aggregate(&mut alice, "mine").await;
@@ -207,7 +218,7 @@ async fn a_key_only_viewer_gets_its_own_statistic() {
     let fixture = Fixture::acquire().await;
     let manager = manager_under(&fixture, OWNER_IS_CALLER_OR_SUBJECT, SessionConfig::new()).await;
     fixture
-        .exec("INSERT INTO notes VALUES (1, 'key:k1'), (2, 'key:k1'), (10, 'alice')")
+        .exec("INSERT INTO notes VALUES (1, 'key:k1'), (2, 'key:k1'), (10, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
 
     let mut holder = connect(&manager);
@@ -282,11 +293,16 @@ async fn a_grouped_statistic_over_an_rls_table_keeps_its_rows() {
     let fixture = Fixture::acquire().await;
     let manager = manager(&fixture).await;
     fixture
-        .exec("INSERT INTO notes VALUES (1, 'alice'), (2, 'alice'), (10, 'bob')")
+        .exec("INSERT INTO notes VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (10, '515e93c6-3782-59db-96be-ad5b8cf872a5')")
         .await;
 
     let mut alice = connect(&manager);
-    alice.handshake_with("alice", "user:alice").await;
+    alice
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     alice
         .subscribe(
             "by-owner",
@@ -299,7 +315,9 @@ async fn a_grouped_statistic_over_an_rls_table_keeps_its_rows() {
         seed.change,
         connetto_core::messages::AggregateChange::Replace {
             rows: vec![vec![
-                connetto_core::messages::SqliteValue::Text("alice".to_owned()),
+                connetto_core::messages::SqliteValue::Text(
+                    connetto_test_harness::ids::user("alice").to_string()
+                ),
                 connetto_core::messages::SqliteValue::Integer(2),
             ]],
         },

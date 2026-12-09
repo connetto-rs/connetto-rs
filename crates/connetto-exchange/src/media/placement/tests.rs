@@ -10,10 +10,15 @@ use crate::media::{Media, MediaAction, MediaLinks};
 const FILE: [u8; 32] = [7; 32];
 const NO_RATES: &BTreeMap<[u8; 32], u64> = &BTreeMap::new();
 
-fn candidate(key: u8, account: &'static str, room: u64) -> Candidate<'static> {
+/// The fixture account named `name`, the v5 UUID the test harness derives.
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+}
+
+fn candidate(key: u8, account: &str, room: u64) -> Candidate<'static> {
     Candidate {
         key: [key; 32],
-        account,
+        account: user(account),
         room,
         rates: NO_RATES,
     }
@@ -595,7 +600,7 @@ impl World {
                 Some(Peer {
                     candidate: Candidate {
                         key,
-                        account: "same",
+                        account: user("same"),
                         room: report.room(),
                         rates: report.rates(),
                     },
@@ -611,7 +616,7 @@ impl World {
             copies: self.copies,
             me: Candidate {
                 key: device.key,
-                account: "same",
+                account: user("same"),
                 room: device.room,
                 rates: NO_RATES,
             },

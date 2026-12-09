@@ -32,7 +32,7 @@ const SETTLE: Duration = Duration::from_secs(20);
 diesel::table! {
     photos (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
@@ -41,7 +41,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
 }
 
 /// Boot the photo tier in a worker holding no share key.

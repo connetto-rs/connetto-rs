@@ -68,11 +68,11 @@ pub struct SessionOrigin<Desc> {
 /// A newly minted session: its id, the identity it carries, and the first
 /// refresh token to hand the client.
 #[derive(Debug, Clone)]
-pub struct IssuedSession<Id = String> {
+pub struct IssuedSession {
     /// The connetto-minted session id, named by the access token's `sid`.
     pub session_id: SessionId,
     /// The identity the session's access tokens carry.
-    pub context: AuthContext<Id>,
+    pub context: AuthContext,
     /// The refresh token to hand the client. Presented back to rotate.
     pub refresh_token: String,
     /// When this session stops being refreshable if never used again: the
@@ -86,11 +86,11 @@ pub struct IssuedSession<Id = String> {
 /// The result of a successful refresh: the rotated token plus the identity to
 /// mint the new access token from.
 #[derive(Debug, Clone)]
-pub struct RefreshOutcome<Id = String> {
+pub struct RefreshOutcome {
     /// The session that was refreshed.
     pub session_id: SessionId,
     /// The identity to mint the new access token from.
-    pub context: AuthContext<Id>,
+    pub context: AuthContext,
     /// The rotated refresh token, replacing the presented one.
     pub refresh_token: String,
     /// When this session stops being refreshable if never used again, the
@@ -277,7 +277,7 @@ mod db {
         async fn ended_in(
             &self,
             conn: &mut AsyncPgConnection,
-            user: &D::Id,
+            user: &rosetta_uuid::Uuid,
             sessions: &[SessionId],
             cause: EndCause,
         ) -> Result<(), AuthStoreError> {
@@ -305,12 +305,17 @@ mod db {
 
         /// Tell [`committed`](AuthHooks::committed) that `sessions` of `user`
         /// ended, once their transaction committed. Nothing when none did.
-        pub(crate) fn tell_ended(&self, user: &D::Id, sessions: &[SessionId], cause: EndCause) {
+        pub(crate) fn tell_ended(
+            &self,
+            user: &rosetta_uuid::Uuid,
+            sessions: &[SessionId],
+            cause: EndCause,
+        ) {
             if sessions.is_empty() {
                 return;
             }
             self.hooks.committed(CommittedNotice::SessionsEnded {
-                user_id: user.clone(),
+                user_id: *user,
                 sessions: sessions.to_vec(),
                 cause,
             });
@@ -324,11 +329,11 @@ mod db {
         pub(crate) async fn end_all_of_in(
             &self,
             conn: &mut AsyncPgConnection,
-            user: &D::Id,
+            user: &rosetta_uuid::Uuid,
             keep: Option<SessionId>,
             cause: EndCause,
         ) -> Result<Vec<SessionId>, AuthStoreError> {
-            let ended = <D::Auth as ConnettoStoreSchema>::end_all_of(conn, user.clone(), keep)
+            let ended = <D::Auth as ConnettoStoreSchema>::end_all_of(conn, *user, keep)
                 .await
                 .map_err(backend)?;
             self.ended_in(conn, user, &ended, cause).await?;
@@ -342,11 +347,11 @@ mod db {
         pub(crate) async fn end_owned_in(
             &self,
             conn: &mut AsyncPgConnection,
-            user: &D::Id,
+            user: &rosetta_uuid::Uuid,
             session: SessionId,
             cause: EndCause,
         ) -> Result<bool, AuthStoreError> {
-            let ended = <D::Auth as ConnettoStoreSchema>::end_owned(conn, user.clone(), session)
+            let ended = <D::Auth as ConnettoStoreSchema>::end_owned(conn, *user, session)
                 .await
                 .map_err(backend)?;
             if ended {
@@ -364,7 +369,7 @@ mod db {
             conn: &mut AsyncPgConnection,
             session: SessionId,
             cause: EndCause,
-        ) -> Result<Option<D::Id>, AuthStoreError> {
+        ) -> Result<Option<rosetta_uuid::Uuid>, AuthStoreError> {
             let user = <D::Auth as ConnettoStoreSchema>::revoke_update(conn, session)
                 .await
                 .map_err(backend)?;
@@ -406,8 +411,8 @@ mod db {
             identity: &ResolvedIdentity,
             origin: SessionOrigin<Desc<D>>,
             retained: Option<&RetainedProviderToken>,
-            bans: Option<&dyn BanStore<D::Id>>,
-        ) -> Result<(IssuedSession<D::Id>, SessionRecord<D::Id, Desc<D>>), AuthStoreError> {
+            bans: Option<&dyn BanStore>,
+        ) -> Result<(IssuedSession, SessionRecord<Desc<D>>), AuthStoreError> {
             let claims = &identity.verified_claims();
             let secret = new_refresh_secret();
             let current_refresh_hash = hash_secret(&secret).to_vec();
@@ -437,7 +442,7 @@ mod db {
                         conn,
                         NewSession {
                             session_id,
-                            user_id: user_id.clone(),
+                            user_id,
                             current_refresh_hash,
                             idle_window: lifetimes.idle_window(),
                             absolute_ceiling: lifetimes.absolute_ceiling(),
@@ -476,7 +481,7 @@ mod db {
             let issued = IssuedSession {
                 session_id,
                 context: AuthContext {
-                    user_id: record.user_id.clone(),
+                    user_id: record.user_id,
                 },
                 refresh_token: format_refresh(session_id, &secret),
                 session_expires_at: expires_at.into(),
@@ -494,7 +499,7 @@ mod db {
         pub async fn session_record(
             &self,
             session_id: SessionId,
-        ) -> Result<Option<SessionRecord<D::Id, Desc<D>>>, AuthStoreError> {
+        ) -> Result<Option<SessionRecord<Desc<D>>>, AuthStoreError> {
             let mut conn = self.pool.get().await.map_err(backend)?;
             <D::Auth as ConnettoStoreSchema>::session_record(&mut conn, session_id)
                 .await
@@ -509,10 +514,10 @@ mod db {
         /// [`AuthStoreError::Backend`] when the read fails.
         pub async fn sessions_of(
             &self,
-            user: &D::Id,
-        ) -> Result<Vec<SessionRecord<D::Id, Desc<D>>>, AuthStoreError> {
+            user: &rosetta_uuid::Uuid,
+        ) -> Result<Vec<SessionRecord<Desc<D>>>, AuthStoreError> {
             let mut conn = self.pool.get().await.map_err(backend)?;
-            <D::Auth as ConnettoStoreSchema>::sessions_of(&mut conn, user.clone())
+            <D::Auth as ConnettoStoreSchema>::sessions_of(&mut conn, *user)
                 .await
                 .map_err(backend)
         }
@@ -528,7 +533,7 @@ mod db {
         /// the update fails.
         pub async fn end_owned(
             &self,
-            user: &D::Id,
+            user: &rosetta_uuid::Uuid,
             session: SessionId,
             cause: EndCause,
         ) -> Result<bool, AuthStoreError> {
@@ -555,7 +560,7 @@ mod db {
         /// when the update fails.
         pub async fn end_all_of(
             &self,
-            user: &D::Id,
+            user: &rosetta_uuid::Uuid,
             keep: Option<SessionId>,
             cause: EndCause,
         ) -> Result<Vec<SessionId>, AuthStoreError> {
@@ -600,7 +605,7 @@ mod db {
         pub async fn rotate_refresh(
             &self,
             refresh_token: &str,
-        ) -> Result<RefreshOutcome<D::Id>, AuthStoreError> {
+        ) -> Result<RefreshOutcome, AuthStoreError> {
             let (session_id, secret) =
                 split_refresh(refresh_token).ok_or(AuthStoreError::NotFound)?;
             let presented_hash = hash_secret(secret).to_vec();
@@ -611,7 +616,7 @@ mod db {
                 conn.transaction::<_, AuthStoreError, _>(async move |conn| {
                     // The lapsed verdict is the database's, judged in the
                     // statement (chapter 21).
-                    let row: Option<SessionRow<D::Id>> =
+                    let row: Option<SessionRow> =
                         <D::Auth as ConnettoStoreSchema>::session_row_for_update(conn, session_id)
                             .await
                             .map_err(backend)?;
@@ -681,7 +686,7 @@ mod db {
             &self,
             session_id: SessionId,
             cause: EndCause,
-        ) -> Result<Option<D::Id>, AuthStoreError> {
+        ) -> Result<Option<rosetta_uuid::Uuid>, AuthStoreError> {
             let mut conn = self.pool.get().await.map_err(backend)?;
             let ended = conn
                 .transaction::<_, AuthStoreError, _>(async move |conn| {
@@ -721,17 +726,12 @@ mod db {
                             .await
                             .map_err(backend)?;
                     }
-                    // `D::Id` is neither `Ord` nor `Hash`, and its text form
-                    // is the identity it parses back from.
-                    let mut accounts: BTreeMap<String, (D::Id, Vec<SessionId>)> = BTreeMap::new();
+                    let mut accounts: BTreeMap<rosetta_uuid::Uuid, Vec<SessionId>> =
+                        BTreeMap::new();
                     for (user, session) in revoked {
-                        accounts
-                            .entry(user.to_string())
-                            .or_insert_with(|| (user, Vec::new()))
-                            .1
-                            .push(session);
+                        accounts.entry(user).or_default().push(session);
                     }
-                    for (user, sessions) in accounts.values() {
+                    for (user, sessions) in &accounts {
                         self.hooks
                             .sessions_ended(
                                 conn,
@@ -747,7 +747,7 @@ mod db {
                 })
                 .await?;
             let mut revoked = 0_usize;
-            for (user, sessions) in accounts.values() {
+            for (user, sessions) in &accounts {
                 revoked += sessions.len();
                 self.tell_ended(user, sessions, cause);
             }

@@ -10,13 +10,15 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use rosetta_uuid::Uuid;
+
 /// One device a placement ranks.
 #[derive(Clone, Copy, Debug)]
 pub struct Candidate<'a> {
     /// The device's key id.
     pub key: [u8; 32],
     /// The account its certificate names.
-    pub account: &'a str,
+    pub account: Uuid,
     /// The bytes it has left for copies held for others.
     pub room: u64,
     /// Its measured rate from each device it fetched from, by key id.
@@ -140,7 +142,7 @@ pub fn score(file: &[u8; 32], key: &[u8; 32], room: u64) -> f64 {
 pub fn rank<'a>(
     file: &[u8; 32],
     candidates: &[Candidate<'a>],
-    covered: &BTreeSet<&str>,
+    covered: &BTreeSet<Uuid>,
 ) -> Vec<Candidate<'a>> {
     let mut scored: Vec<(f64, u64, Candidate<'a>)> = candidates
         .iter()
@@ -164,7 +166,7 @@ pub fn rank<'a>(
         .into_iter()
         .map(|(_, _, candidate)| candidate)
         .partition(|candidate| {
-            !covered.contains(candidate.account) && accounts.insert(candidate.account)
+            !covered.contains(&candidate.account) && accounts.insert(candidate.account)
         });
     first.into_iter().chain(second).collect()
 }
@@ -179,7 +181,7 @@ pub fn takers<'a>(
     size: u64,
     candidates: &[Candidate<'a>],
     sources: &[[u8; 32]],
-    covered: &BTreeSet<&str>,
+    covered: &BTreeSet<Uuid>,
 ) -> Vec<Candidate<'a>> {
     let roomy: Vec<Candidate<'a>> = candidates
         .iter()
@@ -254,7 +256,7 @@ pub fn decide(placement: &Placement<'_>) -> Verdict {
     match placement.mine {
         Mine::Absent => {
             let missing = placement.copies.saturating_sub(unmarked);
-            let covered: BTreeSet<&str> = holding(View::Held)
+            let covered: BTreeSet<Uuid> = holding(View::Held)
                 .map(|peer| peer.candidate.account)
                 .collect();
             let mut candidates = others;
@@ -268,7 +270,7 @@ pub fn decide(placement: &Placement<'_>) -> Verdict {
                 && covered.len() < unmarked
                 && ranked
                     .first()
-                    .is_some_and(|candidate| !covered.contains(candidate.account));
+                    .is_some_and(|candidate| !covered.contains(&candidate.account));
             let pulls = ranked
                 .into_iter()
                 .take(missing + usize::from(spread))

@@ -30,7 +30,7 @@ const LABEL: &str = "statistic";
 const CALLER: &str = "rebootstrap-caller";
 type Manager =
     Arc<SessionManager<PgSnapshotSource, SessionPolicy, ConnettoDefaults, PgReadConnector>>;
-type State = SessionState<String, String>;
+type State = SessionState<String>;
 
 async fn manager(fixture: &Fixture) -> Manager {
     manager_for(fixture, TierLimits::anonymous(), None).await
@@ -128,7 +128,7 @@ fn identified(mut state: State) -> State {
     let mut principal = (*state.principal).clone();
     principal
         .accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(CALLER),
+            context: AuthContext::new(connetto_test_harness::ids::user(CALLER)),
             session_id: state.session_id,
             bot_list: None,
         }))

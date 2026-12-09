@@ -186,8 +186,11 @@ async fn signed_in_stage_presents_the_held_credentials_grant() {
     let builder = ClientBuilder::new(bundle(), Once::new(client_end));
     let conn = builder
         .signed_in(
-            connetto_client::HeldCredential::new(Grant::new("user:core"), "alice")
-                .expect("a held credential"),
+            connetto_client::HeldCredential::new(
+                Grant::new("user:70152bee-5955-50a0-85d0-ab1b8121bbe4"),
+                &connetto_test_harness::ids::user("alice"),
+            )
+            .expect("a held credential"),
         )
         .connect_driven()
         .await
@@ -195,14 +198,14 @@ async fn signed_in_stage_presents_the_held_credentials_grant() {
     drop(conn);
     assert_eq!(
         presented.await.expect("the server task ran"),
-        Some(Grant::new("user:core")),
+        Some(Grant::new("user:70152bee-5955-50a0-85d0-ab1b8121bbe4")),
         "the held credential's grant presented at the handshake"
     );
 }
 
 diesel::define_sql_function! {
     /// The caller function the signed-in build registers on the replica.
-    fn current_app_user() -> diesel::sql_types::Text;
+    fn current_app_user() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
 }
 
 /// The caller function a held credential binds answers the id's `Display`
@@ -213,56 +216,23 @@ async fn signed_in_build_answers_the_caller_function_with_the_display_identity()
     let builder = ClientBuilder::new(bundle(), Once::new(snapshot_server()));
     let mut conn = builder
         .signed_in(
-            connetto_client::HeldCredential::new(Grant::new("user:identity"), &"alice".to_owned())
-                .expect("a held credential"),
+            connetto_client::HeldCredential::new(
+                Grant::new("user:9d3f889c-45a7-5429-a0f2-8e61c8838f10"),
+                &connetto_test_harness::ids::user("alice"),
+            )
+            .expect("a held credential"),
         )
         .connect_driven()
         .await
         .expect("connect driven");
-    let caller: String = diesel::select(current_app_user())
+    let caller: Option<String> = diesel::select(current_app_user())
         .get_result(conn.conn())
         .expect("read the caller");
     assert_eq!(
-        caller, "alice",
+        caller,
+        Some(connetto_test_harness::ids::user("alice").to_string()),
         "the replica answers the id's Display rendering, not its serde form"
     );
-}
-
-/// An anonymous build answers the caller function the way the server binds an
-/// absent identity: `''` where the bundle declares the identity may be unset,
-/// and the absent marker where it does not.
-#[tokio::test]
-async fn an_anonymous_caller_answers_as_its_bundle_declares() {
-    let unset = connetto_core::auth::UnsetSettings::ALWAYS_BOUND.with_user();
-    for (schema, expected) in [
-        (bundle(), connetto_core::auth::absent_marker()),
-        (
-            SyncSchema::new(
-                SchemaBundle::new(
-                    SOURCE,
-                    "policies",
-                    connetto_core::ReplicaCopy::new(
-                        DDL,
-                        Vec::<(String, String)>::new(),
-                        Vec::<String>::new(),
-                    ),
-                    None::<&str>,
-                )
-                .expect("the source declares major 1")
-                .with_unset_settings(unset),
-            ),
-            "",
-        ),
-    ] {
-        let mut conn = ClientBuilder::new(schema, Once::new(snapshot_server()))
-            .connect_driven()
-            .await
-            .expect("connect driven");
-        let caller: String = diesel::select(current_app_user())
-            .get_result(conn.conn())
-            .expect("read the caller");
-        assert_eq!(caller, expected);
-    }
 }
 
 /// A key store that records every name it is asked for, so the test can name
@@ -344,9 +314,11 @@ impl connetto_core::traits::ReplicaKeyStore for RecordingKeyStore {
 async fn signed_in_build_names_the_key_record_from_the_identity_itself() {
     let dir = tempfile::tempdir().expect("a data directory");
     let store = RecordingKeyStore::new();
-    let credential =
-        connetto_client::HeldCredential::new(Grant::new("user:durable"), &"alice".to_owned())
-            .expect("a held credential");
+    let credential = connetto_client::HeldCredential::new(
+        Grant::new("user:0a5829fd-867a-5f5d-9fae-50cde3dc0017"),
+        &connetto_test_harness::ids::user("alice"),
+    )
+    .expect("a held credential");
     let expected = credential.replica_name().to_owned();
     let builder = ClientBuilder::new(bundle(), Once::new(snapshot_server()));
     let (client, pump) = builder
@@ -540,9 +512,11 @@ async fn zero_attempt_policy_ends_the_pump_with_closed() {
 async fn a_durable_build_takes_freshness_from_the_file_and_never_rekeys() {
     let dir = tempfile::tempdir().expect("a data directory");
     let store = RecordingKeyStore::new();
-    let credential =
-        connetto_client::HeldCredential::new(Grant::new("user:fresh"), &"fresh".to_owned())
-            .expect("a held credential");
+    let credential = connetto_client::HeldCredential::new(
+        Grant::new("user:08353ad6-72eb-5959-b6d1-1854088d7e91"),
+        &connetto_test_harness::ids::user("fresh"),
+    )
+    .expect("a held credential");
     let name = credential.replica_name().to_owned();
     let open = |store: RecordingKeyStore| {
         ClientBuilder::new(bundle(), NeverDial::<LoopbackTransport>::default())
@@ -633,9 +607,11 @@ impl connetto_core::traits::ReplicaKeyStore for LostKeys {
 async fn a_replica_whose_key_the_platform_lost_is_wiped_and_started_fresh() {
     let dir = tempfile::tempdir().expect("a data directory");
     let store = RecordingKeyStore::new();
-    let credential =
-        connetto_client::HeldCredential::new(Grant::new("user:lost"), &"lost".to_owned())
-            .expect("a held credential");
+    let credential = connetto_client::HeldCredential::new(
+        Grant::new("user:e2e366be-7f00-5fc5-ba87-b4a728db33f9"),
+        &connetto_test_harness::ids::user("lost"),
+    )
+    .expect("a held credential");
     let name = credential.replica_name().to_owned();
     let open = |keys: LostKeys| {
         ClientBuilder::new(bundle(), NeverDial::<LoopbackTransport>::default())
@@ -732,8 +708,11 @@ fn identity_server(identity: TabIdentity) -> LoopbackTransport {
 async fn a_tab_adopts_the_identity_its_worker_states() {
     let mut worker = ClientBuilder::new(bundle(), Once::new(snapshot_server()))
         .signed_in(
-            connetto_client::HeldCredential::new(Grant::new("user:alice"), &"alice".to_owned())
-                .expect("a held credential"),
+            connetto_client::HeldCredential::new(
+                Grant::new("user:f7d8be13-2a72-5104-bd02-7a5964737a91"),
+                &connetto_test_harness::ids::user("alice"),
+            )
+            .expect("a held credential"),
         )
         .connect_driven()
         .await
@@ -746,14 +725,10 @@ async fn a_tab_adopts_the_identity_its_worker_states() {
         .connect_driven()
         .await
         .expect("the tab connects");
-    let before: String = diesel::select(current_app_user())
+    let before: Option<String> = diesel::select(current_app_user())
         .get_result(tab.conn())
         .expect("read the caller");
-    assert_eq!(
-        before,
-        connetto_core::auth::absent_marker(),
-        "an anonymous tab answers nobody"
-    );
+    assert_eq!(before, None, "an anonymous tab answers nobody");
     loop {
         match tab.pump_one().await.expect("pump") {
             ClientEvent::IdentityStated => break,
@@ -761,10 +736,14 @@ async fn a_tab_adopts_the_identity_its_worker_states() {
             _ => {}
         }
     }
-    let caller: String = diesel::select(current_app_user())
+    let caller: Option<String> = diesel::select(current_app_user())
         .get_result(tab.conn())
         .expect("read the caller");
-    assert_eq!(caller, "alice", "the tab answers the worker's user");
+    assert_eq!(
+        caller,
+        Some(connetto_test_harness::ids::user("alice").to_string()),
+        "the tab answers the worker's user"
+    );
 }
 
 /// A build handed a transport it already opened speaks over that one first,

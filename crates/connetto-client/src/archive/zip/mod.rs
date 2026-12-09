@@ -17,7 +17,7 @@ pub(super) struct Manifest<'a> {
     pub(super) schema_fingerprint: String,
     pub(super) major: Option<connetto_core::Major>,
     #[serde(default)]
-    pub(super) account: Option<String>,
+    pub(super) account: Option<rosetta_uuid::Uuid>,
     #[serde(default)]
     pub(super) derived_marks: std::borrow::Cow<'a, [(connetto_core::messages::WriterRef, u64)]>,
     pub(super) compression: String,

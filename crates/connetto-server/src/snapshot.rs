@@ -198,7 +198,7 @@ pub struct SourceRow {
     async_fn_in_trait,
     reason = "the futures are bound by MaybeSend, which is Send on native, so the auto trait warning does not apply"
 )]
-pub trait RowSource<Id = String, Key = String> {
+pub trait RowSource<Key = String> {
     /// Failure to reach the row, as distinct from not finding one.
     type Error: core::fmt::Display;
 
@@ -211,7 +211,7 @@ pub trait RowSource<Id = String, Key = String> {
     /// The row `key` names in `table`, or [`None`] when the caller sees none.
     async fn read_row(
         &self,
-        caller: &Principal<Id, Key>,
+        caller: &Principal<Key>,
         table: &str,
         key: &[Value<Postgres>],
     ) -> Result<Option<SourceRow>, Self::Error>;
@@ -221,8 +221,6 @@ pub use pg::PgSnapshotSource;
 pub(crate) use pg::{BinaryRows, attach_binds};
 
 mod pg {
-    use core::fmt::Display;
-
     use diesel::row::{Field, NamedRow, Row};
     use diesel::sql_types::{BigInt, Binary, Double, Nullable, Text};
     use diesel::{ExpressionMethods, QueryDsl, QueryableByName, sql_query};
@@ -620,10 +618,9 @@ mod pg {
         })
     }
 
-    impl<DB, Id, Key> RowSource<Id, Key> for PgSnapshotSource<DB>
+    impl<DB, Key> RowSource<Key> for PgSnapshotSource<DB>
     where
         DB: DatabaseLike + Send + Sync,
-        Id: Display + Send + Sync,
         Key: CapabilityKey,
     {
         type Error = SnapshotError;
@@ -635,7 +632,7 @@ mod pg {
 
         async fn read_row(
             &self,
-            caller: &Principal<Id, Key>,
+            caller: &Principal<Key>,
             table: &str,
             key: &[Value<Postgres>],
         ) -> Result<Option<SourceRow>, SnapshotError> {
@@ -704,10 +701,9 @@ mod pg {
         }
     }
 
-    impl<DB, Id, Key> SnapshotSource<Id, Key> for PgSnapshotSource<DB>
+    impl<DB, Key> SnapshotSource<Key> for PgSnapshotSource<DB>
     where
         DB: DatabaseLike + Send + Sync,
-        Id: Display + Send + Sync,
         Key: CapabilityKey,
     {
         type Error = SnapshotError;
@@ -716,7 +712,7 @@ mod pg {
             &self,
             select_sql: &str,
             binds: &[SqliteValue],
-            caller: &Principal<Id, Key>,
+            caller: &Principal<Key>,
         ) -> Result<SnapshotEstimate, Self::Error> {
             let table = table_from_select(select_sql)?;
             let binding = CallerBinding::of(caller, &self.binding);
@@ -791,7 +787,7 @@ mod pg {
             &self,
             select_sql: &str,
             binds: &[SqliteValue],
-            caller: &Principal<Id, Key>,
+            caller: &Principal<Key>,
             page: &PageSpec,
         ) -> Result<SnapshotPage, Self::Error> {
             let plan = self.plan_page(select_sql, binds, page)?;
@@ -920,7 +916,7 @@ mod pg {
             member_table: &str,
             member_subject: &str,
             member_keys: &[String],
-            caller: &Principal<Id, Key>,
+            caller: &Principal<Key>,
         ) -> Result<Option<TermSeedRead>, SnapshotError> {
             let binding = CallerBinding::of(caller, &self.binding);
             let seed = seed_sql.to_owned();

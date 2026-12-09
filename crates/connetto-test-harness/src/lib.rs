@@ -52,6 +52,7 @@ pub mod android_phone;
 pub mod demo;
 pub mod events;
 pub mod fanout;
+pub mod ids;
 pub mod inspector;
 pub mod ios_signing;
 pub mod leg;
@@ -113,8 +114,7 @@ pub fn step(name: &str) {
 /// bodies, matching `Insert::<_, String, Vec<u8>>`.
 pub type RowValue = Value<String, Vec<u8>>;
 
-/// The default deployment schema over `Id = String`, the shape every
-/// harness-backed test uses, matching [`WRITERS_DDL`].
+/// The default deployment schema used by harness-backed tests.
 pub use connetto_server::defaults::ConnettoDefaults;
 
 /// The logical replication slot the CDC source follows. Matches the server
@@ -778,7 +778,7 @@ pub const WRITERS_DDL: &str = "DO $$ BEGIN \
     EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
     CREATE TABLE IF NOT EXISTS _connetto_writers \
     (writer BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, \
-     user_id TEXT, \
+     user_id UUID, \
      session_id UUID, \
      device_key BYTEA UNIQUE, \
      frontier BIGINT NOT NULL DEFAULT 0, \
@@ -802,8 +802,8 @@ pub const WRITERS_DDL: &str = "DO $$ BEGIN \
      PRIMARY KEY (session_id, writer)); \
     CREATE TABLE IF NOT EXISTS _connetto_courier_notices \
     (id BIGSERIAL PRIMARY KEY, \
-     user_id TEXT NOT NULL, \
-     courier_user_id TEXT NOT NULL, \
+     user_id UUID NOT NULL, \
+     courier_user_id UUID NOT NULL, \
      device_key BYTEA NOT NULL, \
      seq BIGINT NOT NULL, \
      outcome TEXT NOT NULL)";
@@ -820,16 +820,14 @@ pub async fn provision_writers(pool: &Pool<AsyncPgConnection>) {
 /// (R105 decision 5), matching `docs/architecture/08-authorization.md` and the
 /// default schema's audit member, created only where missing. It names the
 /// settle-path enum, so [`WRITERS_DDL`] runs first.
-pub const AUDIT_DDL: &str = connetto_server::connetto_audit_ddl!(provision, "TEXT", "UUID");
+pub const AUDIT_DDL: &str = connetto_server::connetto_audit_ddl!(provision, "UUID");
 
 /// Create the reference audit enum and table if missing, as admin.
 pub async fn provision_audit(pool: &Pool<AsyncPgConnection>) {
     exec(pool, AUDIT_DDL).await;
 }
 
-/// The bot registry tables' DDL over the default schema's `TEXT` ids (R91),
-/// which every server requires, so the fixture creates them with the writer
-/// and epoch tables.
+/// The bot registry tables required by every server.
 pub const BOTS_DDL: &str = connetto_server::defaults::BOTS_DDL;
 
 /// Create the bot registry tables, as admin, readable by every role a test
@@ -870,17 +868,15 @@ pub async fn provision_cap_policies(
     schema_sql: &str,
     policies_sql: &str,
 ) {
-    let cap =
-        connetto_translate::cap_policies::<connetto_core::bots::TextIds>(schema_sql, policies_sql)
-            .unwrap_or_else(|err| panic!("the cap document generates: {err}"));
+    let cap = connetto_translate::cap_policies(schema_sql, policies_sql)
+        .unwrap_or_else(|err| panic!("the cap document generates: {err}"));
     if !cap.is_empty() {
         // The document is not idempotent, and the registry tables it caps
         // persist across the tests that share one Postgres, so a re-provision
         // would refuse the re-create. Drop the rules it (re)creates first.
-        let tables = connetto_translate::schema_tables(&connetto_translate::with_registry::<
-            connetto_core::bots::TextIds,
-        >(schema_sql))
-        .expect("the schema with the registry parses");
+        let tables =
+            connetto_translate::schema_tables(&connetto_translate::with_registry(schema_sql))
+                .expect("the schema with the registry parses");
         for table in &tables {
             for suffix in ["open", "cap_read", "cap_insert", "cap_update", "cap_delete"] {
                 exec(
@@ -964,7 +960,7 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
     exec(
         pool,
         "CREATE TABLE IF NOT EXISTS connetto_device_enrolments \
-         (key_id BYTEA PRIMARY KEY, user_id TEXT NOT NULL, session_id UUID NOT NULL, \
+         (key_id BYTEA PRIMARY KEY, user_id UUID NOT NULL, session_id UUID NOT NULL, \
           enrolled_at TIMESTAMPTZ NOT NULL, last_seen TIMESTAMPTZ NOT NULL, \
           revoked_at TIMESTAMPTZ, public_key BYTEA NOT NULL, attestation TEXT NOT NULL, \
           bot_list TEXT)",
@@ -1412,22 +1408,13 @@ impl Fixture {
     /// Create the database auth store's tables in the reference shape
     /// (`11-authentication.md`), for a server run with `CONNETTO_AUTH=database`.
     pub async fn provision_auth_tables(&self) {
-        self.provision_auth_tables_over("TEXT").await;
-    }
-
-    /// Create the auth tables in the reference shape with `user_id` of the
-    /// Postgres type `user_id_type`, for a schema whose `Id` maps to it.
-    pub async fn provision_auth_tables_over(&self, user_id_type: &str) {
-        let sessions = format!(
+        self.setup(&[
             "CREATE TABLE connetto_sessions (\
-             session_id UUID PRIMARY KEY, user_id {user_id_type} NOT NULL, \
+             session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
              current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
              absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
              created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \
-             provider TEXT NOT NULL, issuer TEXT NOT NULL)"
-        );
-        self.setup(&[
-            sessions.as_str(),
+             provider TEXT NOT NULL, issuer TEXT NOT NULL)",
             "CREATE TABLE connetto_provider_tokens (\
              session_id UUID PRIMARY KEY REFERENCES connetto_sessions (session_id) ON DELETE CASCADE, \
              issuer TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT, \
@@ -1438,7 +1425,7 @@ impl Fixture {
 
     /// Create the auth tables and build the database auth store over them in
     /// the default schema, enforcing `lifetimes` and resolving identity to a
-    /// deterministic UUID v5 string over `(issuer, subject)`.
+    /// deterministic UUID v5 over `(issuer, subject)`.
     pub async fn auth_store(
         &self,
         lifetimes: RefreshLifetimes,
@@ -1482,14 +1469,13 @@ impl Fixture {
 
     /// Record `session` as a live session of `user`, the session a device
     /// enrolling during it names, without a sign-in.
-    pub async fn live_session(&self, user: &str, session: connetto_core::SessionId) {
+    pub async fn live_session(&self, user: &rosetta_uuid::Uuid, session: connetto_core::SessionId) {
         self.exec(&format!(
             "INSERT INTO connetto_sessions (session_id, user_id, current_refresh_hash, \
              idle_deadline, absolute_deadline, created_at, provider, issuer) \
              VALUES ('{session}', '{user}', '\\x00', now() + interval '1 day', \
              now() + interval '30 days', now(), 'test', 'https://issuer.example')",
             session = session.as_uuid(),
-            user = user.replace('\'', "''"),
         ))
         .await;
     }
@@ -1813,7 +1799,6 @@ type HarnessManager = SessionManager<
     PgReadConnector,
     InMemoryOplog,
     String,
-    String,
     BoxSigner,
 >;
 
@@ -1835,7 +1820,7 @@ pub struct ServerConfig {
     session: SessionConfig,
     /// The counters the server meters and tallies against. Supply one built
     /// from tight thresholds to trip a limit or a ban inside a test.
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     /// The policy deployment used for membership planning.
     deployment: Option<Deployment>,
     /// The caller mapping reverse translation rewrites the client's local caller
@@ -1908,7 +1893,7 @@ impl ServerConfig {
 
     /// The counters the server meters and tallies against.
     #[must_use]
-    pub fn with_guard(mut self, guard: Arc<RequestGuard<String>>) -> Self {
+    pub fn with_guard(mut self, guard: Arc<RequestGuard>) -> Self {
         self.guard = guard;
         self
     }
@@ -2242,7 +2227,7 @@ impl Client {
     /// doubles as the login subject, which the stand-in checker maps to
     /// `app.user_id` under RLS.
     pub async fn handshake(&mut self, client_id: &str) {
-        self.handshake_with(client_id, &format!("user:{client_id}"))
+        self.handshake_with(client_id, &format!("user:{}", ids::user(client_id)))
             .await;
     }
 

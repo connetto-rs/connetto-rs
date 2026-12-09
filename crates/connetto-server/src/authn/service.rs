@@ -41,7 +41,7 @@ use crate::schema::ConnettoSchema;
 /// the device that owns the replica, so the server never sees, stores, or
 /// forwards one.
 #[derive(Debug, Clone)]
-pub struct TokenPair<Id> {
+pub struct TokenPair {
     /// The short-lived access token, presented as a grant on the handshake.
     pub access_token: String,
     /// The rotating refresh token, presented back to the refresh endpoint.
@@ -52,7 +52,7 @@ pub struct TokenPair<Id> {
     /// the deployment's own id rather than as text. The client selects its
     /// replica file from it, so a re-authentication resolving to a different
     /// identity opens a different file instead of resuming this one's.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// Unix-seconds instant the local session lapses if never refreshed again.
     /// The client warns before it passes with unsynced data queued.
     pub session_expires_at_secs: u64,
@@ -155,14 +155,14 @@ pub struct AuthService<D: ConnettoSchema> {
     revocation_hook: std::sync::OnceLock<SessionRevocationHook>,
     /// Sink for the durable record of access changes, set once at startup.
     /// `None` records nothing.
-    audit_hook: std::sync::OnceLock<crate::audit::AuditHook<D::Id>>,
+    audit_hook: std::sync::OnceLock<crate::audit::AuditHook>,
     /// The application's describe callback, `None` when the deployment
     /// declares no description.
     describer: Option<SessionDescriber<Desc<D>>>,
     /// Every counter connetto keeps about a caller, shared with the session
     /// manager because the failed-renewal signal fires here and the other three
     /// fire there.
-    guard: Arc<RequestGuard<D::Id>>,
+    guard: Arc<RequestGuard>,
 }
 
 /// Observes a session revocation. Fired synchronously after the store revoke
@@ -198,7 +198,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     pub fn new(
         authority: Arc<TokenAuthority>,
         store: Arc<DbAuthStore<D>>,
-        guard: Arc<RequestGuard<D::Id>>,
+        guard: Arc<RequestGuard>,
     ) -> Self {
         Self {
             authority,
@@ -229,7 +229,7 @@ impl<D: ConnettoSchema> AuthService<D> {
 
     /// The counters this service shares with the session manager.
     #[must_use]
-    pub fn guard(&self) -> &Arc<RequestGuard<D::Id>> {
+    pub fn guard(&self) -> &Arc<RequestGuard> {
         &self.guard
     }
 
@@ -245,12 +245,12 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// Unset, connetto records nothing, which is the right default: the table
     /// is the deployment's and connetto emits no DDL, so a deployment that has
     /// not created it must not have writes attempted against it.
-    pub fn set_audit_hook(&self, hook: crate::audit::AuditHook<D::Id>) {
+    pub fn set_audit_hook(&self, hook: crate::audit::AuditHook) {
         let _ = self.audit_hook.set(hook);
     }
 
     /// Record one access change, if a sink is attached.
-    fn record(&self, event: crate::audit::AuthEvent<D::Id>) {
+    fn record(&self, event: crate::audit::AuthEvent) {
         if let Some(hook) = self.audit_hook.get() {
             hook(event);
         }
@@ -280,7 +280,7 @@ impl<D: ConnettoSchema> AuthService<D> {
         &self,
         identity: &ResolvedIdentity,
         origin: SessionOrigin<Desc<D>>,
-    ) -> Result<TokenPair<D::Id>, AuthError> {
+    ) -> Result<TokenPair, AuthError> {
         self.sign_in(identity, origin, None).await
     }
 
@@ -296,7 +296,7 @@ impl<D: ConnettoSchema> AuthService<D> {
         &self,
         login: &VerifiedLogin,
         origin: SessionOrigin<Desc<D>>,
-    ) -> Result<TokenPair<D::Id>, AuthError> {
+    ) -> Result<TokenPair, AuthError> {
         self.sign_in(&login.identity, origin, Some(&login.retained))
             .await
     }
@@ -312,7 +312,7 @@ impl<D: ConnettoSchema> AuthService<D> {
         identity: &ResolvedIdentity,
         origin: SessionOrigin<Desc<D>>,
         retained: Option<&RetainedProviderToken>,
-    ) -> Result<TokenPair<D::Id>, AuthError> {
+    ) -> Result<TokenPair, AuthError> {
         let now = SystemTime::now();
         let (issued, record) = self
             .store
@@ -333,13 +333,13 @@ impl<D: ConnettoSchema> AuthService<D> {
         self.record(
             crate::audit::AuthEvent::new(
                 issued.session_id,
-                Some(issued.context.user_id.clone()),
+                Some(issued.context.user_id),
                 crate::audit::AuthOp::LoggedIn,
             )
             .about_login(record.provider.clone(), record.issuer.clone()),
         );
         self.store.hooks().committed(CommittedNotice::SignedIn {
-            user_id: record.user_id.clone(),
+            user_id: record.user_id,
             claims: identity.verified_claims(),
             session: record,
         });
@@ -420,7 +420,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// # Errors
     ///
     /// [`AuthError`] if the token is invalid, expired, reused, or the mint fails.
-    pub async fn refresh(&self, refresh_token: &str) -> Result<TokenPair<D::Id>, AuthError> {
+    pub async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, AuthError> {
         // Parse the session id before touching the store. A token that does not
         // parse names nothing, so skip all metering and let the store return its
         // own error unchanged.
@@ -543,8 +543,8 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// Every live session of `user`, oldest first.
     pub(crate) async fn sessions_of(
         &self,
-        user: &D::Id,
-    ) -> Result<Vec<SessionRecord<D::Id, Desc<D>>>, AuthError> {
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<SessionRecord<Desc<D>>>, AuthError> {
         Ok(self.store.sessions_of(user).await?)
     }
 
@@ -553,7 +553,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// session was `user`'s and still live.
     pub(crate) async fn end_session(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         session: SessionId,
     ) -> Result<bool, AuthError> {
         if !self
@@ -572,7 +572,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// is kept. Answers the sessions it ended.
     pub(crate) async fn end_sessions(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         keep: Option<SessionId>,
     ) -> Result<Vec<SessionId>, AuthError> {
         let (op, cause) = if keep.is_some() {
@@ -593,7 +593,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// tell the hooks.
     pub(crate) fn ended_elsewhere(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         sessions: &[SessionId],
         op: crate::audit::AuthOp,
         cause: EndCause,
@@ -606,7 +606,7 @@ impl<D: ConnettoSchema> AuthService<D> {
 
     /// Refuse `user` when the ban list holds a ban on it, and when the list
     /// cannot be read.
-    async fn refuse_banned(&self, user: &D::Id) -> Result<(), AuthError> {
+    async fn refuse_banned(&self, user: &rosetta_uuid::Uuid) -> Result<(), AuthError> {
         match self.guard.banned(user).await {
             Ok(None) => Ok(()),
             Ok(Some(_)) => Err(AuthError::Banned),
@@ -616,7 +616,7 @@ impl<D: ConnettoSchema> AuthService<D> {
 
     /// Close the live connection of `session`, revoked in a device
     /// revocation's transaction, and record `session_revoked`.
-    pub(crate) fn ended_with_device(&self, user: &D::Id, session: SessionId) {
+    pub(crate) fn ended_with_device(&self, user: &rosetta_uuid::Uuid, session: SessionId) {
         tracing::info!(session = %session, "the revoked device's session ended");
         self.notify_revoked(session);
         self.record(crate::audit::AuthEvent::new(
@@ -634,14 +634,10 @@ impl<D: ConnettoSchema> AuthService<D> {
     }
 
     /// Close an ended session's live connection and record why it ended.
-    fn ended(&self, user: &D::Id, session: SessionId, op: crate::audit::AuthOp) {
+    fn ended(&self, user: &rosetta_uuid::Uuid, session: SessionId, op: crate::audit::AuthOp) {
         tracing::info!(session = %session, cause = op.label(), "session ended");
         self.notify_revoked(session);
-        self.record(crate::audit::AuthEvent::new(
-            session,
-            Some(user.clone()),
-            op,
-        ));
+        self.record(crate::audit::AuthEvent::new(session, Some(*user), op));
     }
 
     /// The person and session a login access token names, once its signature
@@ -658,10 +654,10 @@ impl<D: ConnettoSchema> AuthService<D> {
     pub(crate) async fn verify_live(
         &self,
         access_token: &str,
-    ) -> Result<VerifiedSession<D::Id>, LivenessError> {
+    ) -> Result<VerifiedSession, LivenessError> {
         let checked = self
             .authority
-            .check_grant::<D::Id, serde::de::IgnoredAny>(&Grant::new(access_token))
+            .check_grant::<serde::de::IgnoredAny>(&Grant::new(access_token))
             .map_err(|_| LivenessError::Refused)?;
         let Subject::Identity(session) = checked.subject else {
             return Err(LivenessError::Refused);
@@ -794,16 +790,16 @@ impl<D: ConnettoSchema> connetto_core::SessionLiveness for ConnettoHandshakeAuth
     }
 }
 
-impl<D, Key> HandshakeAuthority<D::Id, Key> for ConnettoHandshakeAuthority<D>
+impl<D, Key> HandshakeAuthority<Key> for ConnettoHandshakeAuthority<D>
 where
     D: ConnettoSchema,
     Key: DeserializeOwned + Send + 'static,
 {
-    fn check_grant<'a>(&'a self, grant: &'a Grant) -> GrantCheckFuture<'a, D::Id, Key> {
+    fn check_grant<'a>(&'a self, grant: &'a Grant) -> GrantCheckFuture<'a, Key> {
         Box::pin(async move {
             let checked = self
                 .authority
-                .check_grant::<D::Id, Key>(grant)
+                .check_grant::<Key>(grant)
                 .map_err(|err| GrantRefused::Invalid(err.to_string()))?;
             let subject = match checked.subject {
                 // Only a login has something to keep alive. A capability is

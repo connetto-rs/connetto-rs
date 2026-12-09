@@ -59,14 +59,14 @@ diesel::table! {
 fn caller(identity: &str) -> Principal {
     let mut principal: Principal = Principal::unidentified(SessionId::from_token_hash(identity));
     let _ = principal.accept(Subject::Identity(VerifiedSession {
-        context: AuthContext::new(identity),
+        context: AuthContext::new(connetto_test_harness::ids::user(identity)),
         session_id: SessionId::from_token_hash(identity),
         bot_list: None,
     }));
     principal
 }
 
-type Issuer = CapabilityIssuer<Authorization<String>, PgSnapshotSource, String>;
+type Issuer = CapabilityIssuer<Authorization<String>, PgSnapshotSource>;
 
 /// Both tables with alice's row 1 in each, and an issuer judging on them.
 async fn issuer(fixture: &Fixture) -> Issuer {
@@ -76,7 +76,7 @@ async fn issuer(fixture: &Fixture) -> Issuer {
     diesel::insert_into(journals::table)
         .values((
             journals::id.eq(1),
-            journals::owner.eq("alice"),
+            journals::owner.eq(connetto_test_harness::ids::user("alice").to_string()),
             journals::body.eq("a"),
         ))
         .execute(&mut *connection)
@@ -85,7 +85,7 @@ async fn issuer(fixture: &Fixture) -> Issuer {
     diesel::insert_into(ledgers::table)
         .values((
             ledgers::id.eq(1),
-            ledgers::owner.eq("alice"),
+            ledgers::owner.eq(connetto_test_harness::ids::user("alice").to_string()),
             ledgers::body.eq("a"),
         ))
         .execute(&mut *connection)

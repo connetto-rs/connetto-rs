@@ -33,18 +33,24 @@ async fn a_changed_row_matches_only_the_caller_its_policy_admits() {
     let server = visibility_fixture(&fixture).await;
 
     let mut alice = server.connect();
-    alice.handshake_with("fold-alice", "user:alice#fold").await;
+    alice
+        .handshake_with(
+            "fold-alice",
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91#fold",
+        )
+        .await;
     alice.subscribe("items", QUERY).await;
     alice.expect_snapshot("items").await;
 
     let mut bob = server.connect();
-    bob.handshake_with("fold-bob", "user:bob#fold").await;
+    bob.handshake_with("fold-bob", "user:515e93c6-3782-59db-96be-ad5b8cf872a5#fold")
+        .await;
     bob.subscribe("items", QUERY).await;
     bob.expect_snapshot("items").await;
 
     let before = counters::snapshot();
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (41, 'alice', 'hers')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (41, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'hers')")
         .await;
     let patch = alice.wait_for_live(DELIVERY).await;
     assert!(

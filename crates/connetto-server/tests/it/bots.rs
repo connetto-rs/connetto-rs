@@ -57,6 +57,7 @@ async fn code(
     bot: Option<uuid::Uuid>,
     expires_in_secs: i64,
 ) {
+    let creator = connetto_test_harness::ids::user(creator);
     let bot = bot.map_or_else(|| "NULL".to_owned(), |id| format!("'{id}'"));
     exec(
         pool,
@@ -142,7 +143,7 @@ async fn code_state(pool: &Pool<AsyncPgConnection>, hash: [u8; 32]) -> CodeState
 }
 
 struct BotRow {
-    owner: String,
+    owner: rosetta_uuid::Uuid,
     list_version: i32,
     public_key: Vec<u8>,
 }
@@ -150,7 +151,7 @@ struct BotRow {
 /// The bot's owner, current list version and key.
 async fn bot_row(pool: &Pool<AsyncPgConnection>, bot: uuid::Uuid) -> BotRow {
     let mut conn = pool.get().await.expect("a connection");
-    let (owner, list_version, public_key): (String, i32, Vec<u8>) =
+    let (owner, list_version, public_key): (rosetta_uuid::Uuid, i32, Vec<u8>) =
         connetto_server::defaults::connetto_bots::table
             .filter(connetto_server::defaults::connetto_bots::id.eq(bot))
             .select((
@@ -212,6 +213,8 @@ async fn installation(
     accepted_version: i32,
     optional: &[&str],
 ) {
+    let id = connetto_test_harness::ids::user(id);
+    let owner = connetto_test_harness::ids::user(owner);
     exec(
         pool,
         &format!(
@@ -249,7 +252,11 @@ async fn a_first_registration_mints_the_bot_its_list_and_spends_the_code() {
     assert_eq!(registered.version, 1, "a first registration is version 1");
 
     let row = bot_row(&pool, registered.bot).await;
-    assert_eq!(row.owner, "alice", "the code's creator owns the bot");
+    assert_eq!(
+        row.owner,
+        connetto_test_harness::ids::user("alice"),
+        "the code's creator owns the bot"
+    );
     assert_eq!(row.list_version, 1);
     assert_eq!(row.public_key, key(1).to_vec());
     assert_eq!(
@@ -507,7 +514,10 @@ async fn a_changed_list_registers_version_two_and_leaves_version_one() {
     let accepted: i32 = {
         let mut conn = pool.get().await.expect("a connection");
         connetto_server::defaults::connetto_installations::table
-            .filter(connetto_server::defaults::connetto_installations::id.eq("inst-1"))
+            .filter(
+                connetto_server::defaults::connetto_installations::id
+                    .eq(connetto_test_harness::ids::user("inst-1")),
+            )
             .select(connetto_server::defaults::connetto_installations::accepted_version)
             .first(&mut *conn)
             .await
@@ -571,7 +581,7 @@ async fn an_installation_sees_its_required_entries_plus_its_accepted_optional_ta
     installation(&pool, "inst-1", registered.bot, "carol", 1, &["invoices"]).await;
 
     let effective = store
-        .effective_list(&"inst-1".to_owned())
+        .effective_list(&connetto_test_harness::ids::user("inst-1"))
         .await
         .expect("the installation is known");
     assert_eq!(
@@ -585,7 +595,7 @@ async fn an_installation_sees_its_required_entries_plus_its_accepted_optional_ta
     );
 
     let refused = store
-        .effective_list(&"stranger".to_owned())
+        .effective_list(&connetto_test_harness::ids::user("stranger"))
         .await
         .expect_err("an installation nobody added is refused");
     assert!(

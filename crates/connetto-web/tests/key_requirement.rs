@@ -116,8 +116,11 @@ async fn open_at(
 ) -> Result<ConnettoConnection<FakeTransport>, ClientError> {
     ClientBuilder::new(schema, once(FakeTransport::accepting()))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:test"), "test")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("test"))),
+                &user("test"),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(
             At {
@@ -294,4 +297,8 @@ async fn an_accepted_tier_table_records_nothing_and_a_later_one_is_caught() {
 
     storage.delete_db(&tier).expect("the tier handle is free");
     storage.delete_db(name).expect("and the replica's");
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

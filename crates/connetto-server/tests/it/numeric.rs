@@ -170,7 +170,12 @@ async fn a_scaled_decimal_column_travels_as_minor_units_both_ways() {
     let fixture = Fixture::acquire().await;
     let server = stack(&fixture).await;
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     // `amount > 100` is a dollar in the replica's minor units, so Postgres
     // answers `amount > 1.00` and the cheaper row stays out.
@@ -229,7 +234,12 @@ async fn a_table_keyed_by_a_scaled_decimal_pages_streams_and_takes_writes() {
     let fixture = Fixture::acquire().await;
     let server = stack(&fixture).await;
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     // Every page resumes past the last key it delivered, compared as the
     // decimal Postgres holds, so each of the 200 rows arrives exactly once.

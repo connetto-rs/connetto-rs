@@ -180,7 +180,7 @@ async fn async_pg_snapshot_reads_rows() {
         .snapshot_page(
             "SELECT * FROM orders WHERE quantity > 0",
             &[],
-            &connetto_core::Principal::<String, String>::unidentified(
+            &connetto_core::Principal::<String>::unidentified(
                 connetto_core::SessionId::from_token_hash("test-user"),
             ),
             &PageSpec {
@@ -272,7 +272,7 @@ async fn async_pg_snapshot_uuid_is_blob16() {
         .snapshot_page(
             "SELECT * FROM things",
             &[],
-            &connetto_core::Principal::<String, String>::unidentified(
+            &connetto_core::Principal::<String>::unidentified(
                 connetto_core::SessionId::from_token_hash("test-user"),
             ),
             &PageSpec {
@@ -398,8 +398,12 @@ async fn async_pg_reexec_bootstraps_min() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "aggregator")
-                .with_grant(connetto_core::messages::Grant::new("user:aggregator")),
+            Handshake::new(PROTOCOL_VERSION, "aggregator").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("aggregator")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -1251,8 +1255,12 @@ async fn async_pg_delta_aggregate_bootstraps_family() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "aggregator")
-                .with_grant(connetto_core::messages::Grant::new("user:aggregator")),
+            Handshake::new(PROTOCOL_VERSION, "aggregator").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("aggregator")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -1375,7 +1383,7 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
         .snapshot_page(
             &reg.pg_sql,
             &binds,
-            &connetto_core::Principal::<String, String>::unidentified(
+            &connetto_core::Principal::<String>::unidentified(
                 connetto_core::SessionId::from_token_hash("test-user"),
             ),
             &PageSpec {
@@ -1468,7 +1476,7 @@ async fn a_page_cursor_fences_the_snapshot_it_was_read_under() {
         .snapshot_page(
             "SELECT * FROM fenced",
             &[],
-            &connetto_core::Principal::<String, String>::unidentified(
+            &connetto_core::Principal::<String>::unidentified(
                 connetto_core::SessionId::from_token_hash("test-user"),
             ),
             &PageSpec {
@@ -1538,7 +1546,7 @@ async fn a_page_cursor_never_falls_behind_a_commit_made_before_the_read() {
             .snapshot_page(
                 "SELECT * FROM watermarked",
                 &[],
-                &connetto_core::Principal::<String, String>::unidentified(
+                &connetto_core::Principal::<String>::unidentified(
                     connetto_core::SessionId::from_token_hash("test-user"),
                 ),
                 &PageSpec {

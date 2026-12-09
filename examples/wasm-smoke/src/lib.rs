@@ -124,10 +124,10 @@ pub mod build {
     ///
     /// # Panics
     ///
-    /// When the identity cannot be serialized, which a string always can.
+    /// When the identity cannot be serialized.
     #[must_use]
-    pub fn held(token: String, user_id: &str) -> HeldCredential {
-        HeldCredential::new(Grant::new(token), user_id).expect("a string identity serializes")
+    pub fn held(token: String, user_id: &rosetta_uuid::Uuid) -> HeldCredential {
+        HeldCredential::new(Grant::new(token), user_id).expect("a UUID identity serializes")
     }
 
     /// A replica file in the sahpool pool under a name the suite picks,
@@ -300,9 +300,14 @@ pub mod workers {
     /// OPFS file for the standalone suite, a replica no server ever sees.
     pub const STANDALONE_DB_NAME: &str = "connetto-standalone-relay.sqlite";
     /// The identity the standalone suite's snapshot acts as.
-    pub const STANDALONE_USER: &str = "standalone-user";
+    pub fn standalone_user() -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"standalone-user").into()
+    }
+
     /// The colleague the standalone suite's worker script writes as.
-    pub const STANDALONE_COLLEAGUE: &str = "standalone-colleague";
+    pub fn standalone_colleague() -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"standalone-colleague").into()
+    }
 
     /// The demo schema this build was compiled against.
     #[must_use]
@@ -332,9 +337,6 @@ pub mod workers {
     #[wasm_bindgen]
     pub async fn db_worker_boot() -> Result<(), JsValue> {
         connetto_web::logging::init_console();
-        // `Id` names the user id the server mints. The server requires a session
-        // from the dev identity provider, so the worker authenticates before
-        // connecting and names the replica after the acquired identity.
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-upstream", DEMO_QUERY)
             .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
@@ -342,7 +344,7 @@ pub mod workers {
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
             .with_gate(connetto_client::Gate::off())
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)
@@ -369,7 +371,7 @@ pub mod workers {
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
             .with_gate(connetto_client::Gate::off())
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)
@@ -409,14 +411,14 @@ pub mod workers {
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
             .with_gate(connetto_client::Gate::off())
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)
     }
 
     /// DB worker entry point for the standalone suite, booting a replica
-    /// from a snapshot acting as [`STANDALONE_USER`] seeded with `seed`.
+    /// from a snapshot acting as [`standalone_user`] seeded with `seed`.
     ///
     /// # Errors
     ///
@@ -425,11 +427,11 @@ pub mod workers {
     pub async fn db_worker_standalone_boot(seed: Vec<u8>) -> Result<(), JsValue> {
         connetto_web::logging::init_console();
         let schema = demo_schema();
-        let snapshot = connetto_client::Snapshot::new(STANDALONE_USER, schema.version(), seed)
+        let snapshot = connetto_client::Snapshot::new(&standalone_user(), schema.version(), seed)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, schema)
             .standalone(snapshot, STANDALONE_DB_NAME)
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)
@@ -439,7 +441,7 @@ pub mod workers {
     /// standalone boot with a colleague script serving `channel`.
     ///
     /// The script posts `ready` once it listens. A `write:<id>:<quantity>`
-    /// message makes the colleague insert one order of [`STANDALONE_USER`],
+    /// message makes the colleague insert one order of [`standalone_user`],
     /// answered `wrote:<id>:ok` or `wrote:<id>:err:<reason>`, and every
     /// committed write is posted as `change:<author>:<tables>`.
     ///
@@ -453,11 +455,11 @@ pub mod workers {
     ) -> Result<(), JsValue> {
         connetto_web::logging::init_console();
         let schema = demo_schema();
-        let snapshot = connetto_client::Snapshot::new(STANDALONE_USER, schema.version(), seed)
+        let snapshot = connetto_client::Snapshot::new(&standalone_user(), schema.version(), seed)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         let session = connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, schema)
             .standalone(snapshot, STANDALONE_DB_NAME)
-            .boot::<String>()
+            .boot()
             .await
             .map_err(JsValue::from)?;
         serve_colleague(session.worker, &channel)
@@ -514,7 +516,7 @@ pub mod workers {
                 let worker = worker.clone();
                 let answerer = answerer.clone();
                 spawn_local(async move {
-                    let colleague = connetto_client::Colleague::person(STANDALONE_COLLEAGUE);
+                    let colleague = connetto_client::Colleague::person(&standalone_colleague());
                     let written = worker
                         .write_as(colleague, move |connection| {
                             use diesel::RunQueryDsl as _;
@@ -522,7 +524,7 @@ pub mod workers {
                                 "INSERT INTO orders (id, owner_id, quantity, created_at) \
                                  VALUES (randomblob(16), ?, ?, '2026-01-01 00:00:00.000000+00:00')",
                             )
-                            .bind::<diesel::sql_types::Text, _>(STANDALONE_USER)
+                            .bind::<rosetta_uuid::sql_types::Uuid, _>(standalone_user())
                             .bind::<diesel::sql_types::BigInt, _>(quantity)
                             .execute(connection)
                         })
@@ -562,7 +564,7 @@ pub mod workers {
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
             .with_gate(connetto_client::Gate::off())
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)
@@ -584,7 +586,7 @@ pub mod workers {
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-unlock-auth.sqlite")
             .durable(UNLOCK_DB_NAME)
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)
@@ -618,7 +620,7 @@ pub mod workers {
             .with_auth_db_name("connetto-gate-auth.sqlite")
             .durable(GATE_DB_NAME)
             .with_gate(connetto_client::Gate::default().with_recheck(recheck))
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)
@@ -640,7 +642,7 @@ pub mod workers {
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-gate-auth.sqlite")
             .durable(GATE_DB_NAME)
-            .boot::<String>()
+            .boot()
             .await
             .map(drop)
             .map_err(JsValue::from)

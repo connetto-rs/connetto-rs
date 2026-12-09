@@ -72,7 +72,10 @@ async fn spawn_server(manager: Arc<Manager>) -> std::net::SocketAddr {
 
 /// The login credential reused across restarts.
 fn credential() -> HeldCredential {
-    super::support::held_grant(Grant::new("user:token#restart"), "token")
+    super::support::held_grant(
+        Grant::new("user:938198f9-8fc3-50d8-9bc2-35a4df153963#restart"),
+        "token",
+    )
 }
 
 /// Connect the durable replica in `dir` to the server at `addr`.

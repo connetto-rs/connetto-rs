@@ -39,7 +39,7 @@ diesel::table! {
         /// The file awaiting upload.
         file_id -> Binary,
         /// The account a carried upload credits.
-        carried_for -> Nullable<Text>,
+        carried_for -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -51,7 +51,7 @@ diesel::table! {
         /// When the device learned the row settled, in Unix seconds.
         settled_seen_at -> Nullable<BigInt>,
         /// The account credited by a carried upload.
-        owner -> Nullable<Text>,
+        owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -61,7 +61,7 @@ diesel::table! {
         /// The author's key id.
         author -> Binary,
         /// The author's account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The last verified sequence.
         seq -> BigInt,
         /// The chain hash at it.
@@ -77,7 +77,7 @@ diesel::table! {
 fn anna() -> PeerAuthor {
     PeerAuthor {
         key_id: vec![7; 32],
-        account: "anna".to_owned(),
+        account: connetto_test_harness::ids::user("anna"),
         bot_list: Some("*".to_owned()),
     }
 }
@@ -272,7 +272,8 @@ impl Holder {
                 diesel::insert_into(_connetto_content_outbox::table)
                     .values((
                         _connetto_content_outbox::file_id.eq(file_id.as_bytes().to_vec()),
-                        _connetto_content_outbox::carried_for.eq("anna"),
+                        _connetto_content_outbox::carried_for
+                            .eq(connetto_test_harness::ids::user("anna")),
                     ))
                     .execute(conn.conn())
             })
@@ -282,7 +283,7 @@ impl Holder {
     }
 
     /// The write tickets the device asked for.
-    fn writes(&self) -> Vec<Option<String>> {
+    fn writes(&self) -> Vec<Option<rosetta_uuid::Uuid>> {
         self.server
             .tickets()
             .into_iter()
@@ -381,7 +382,7 @@ async fn a_courier_uploads_its_copy_at_once_credited_to_the_author() {
         .await;
     assert_eq!(
         holder.writes(),
-        [Some("anna".to_owned())],
+        [Some(connetto_test_harness::ids::user("anna"))],
         "the courier's upload is credited to anna, with no wait"
     );
 }
@@ -403,11 +404,17 @@ async fn a_holder_uploads_once_its_wait_ran_out_credited_to_the_author() {
             .await;
         })
         .await;
-    assert_eq!(holder.writes(), [Some("anna".to_owned())]);
+    assert_eq!(
+        holder.writes(),
+        [Some(connetto_test_harness::ids::user("anna"))]
+    );
     holder
         .reported(async {
             assert_eq!(holder.device.flush_outbox().await.expect("flush again"), 0);
-            assert_eq!(holder.writes(), [Some("anna".to_owned())]);
+            assert_eq!(
+                holder.writes(),
+                [Some(connetto_test_harness::ids::user("anna"))]
+            );
             assert!(matches!(
                 holder
                     .device
@@ -441,7 +448,10 @@ async fn a_refused_upload_goes_with_the_copy_once_the_state_reads_available() {
             .await;
         })
         .await;
-    assert_eq!(holder.writes(), [Some("anna".to_owned())]);
+    assert_eq!(
+        holder.writes(),
+        [Some(connetto_test_harness::ids::user("anna"))]
+    );
     assert_eq!(
         holder
             .device
@@ -455,7 +465,10 @@ async fn a_refused_upload_goes_with_the_copy_once_the_state_reads_available() {
     holder
         .reported(async {
             assert_eq!(holder.device.flush_outbox().await.expect("flush"), 0);
-            assert_eq!(holder.writes(), [Some("anna".to_owned())]);
+            assert_eq!(
+                holder.writes(),
+                [Some(connetto_test_harness::ids::user("anna"))]
+            );
             assert!(matches!(
                 holder
                     .device
@@ -526,7 +539,8 @@ async fn an_upload_cancelled_while_a_walk_runs_never_goes_up() {
             diesel::insert_into(_connetto_content_outbox::table)
                 .values((
                     _connetto_content_outbox::file_id.eq(carried.as_bytes().to_vec()),
-                    _connetto_content_outbox::carried_for.eq("anna"),
+                    _connetto_content_outbox::carried_for
+                        .eq(connetto_test_harness::ids::user("anna")),
                 ))
                 .execute(conn.conn())
         })
@@ -613,7 +627,7 @@ async fn a_copy_taken_over_after_its_row_settled_uploads_for_the_same_owner() {
         .await;
     assert_eq!(
         taker.writes(),
-        [Some("anna".to_owned())],
+        [Some(connetto_test_harness::ids::user("anna"))],
         "the taker credits the owner the leaving holder named"
     );
 }
@@ -694,7 +708,10 @@ async fn a_running_holder_uploads_each_copy_when_its_stagger_expires() {
                 matches!(event, ContentEvent::Uploaded { .. })
             })
             .await;
-            assert_eq!(holder.writes(), [Some("anna".to_owned())]);
+            assert_eq!(
+                holder.writes(),
+                [Some(connetto_test_harness::ids::user("anna"))]
+            );
             next_about(&mut events, second, |event| {
                 matches!(event, ContentEvent::Uploaded { .. })
             })
@@ -703,7 +720,10 @@ async fn a_running_holder_uploads_each_copy_when_its_stagger_expires() {
         .await;
     assert_eq!(
         holder.writes(),
-        [Some("anna".to_owned()), Some("anna".to_owned())]
+        [
+            Some(connetto_test_harness::ids::user("anna")),
+            Some(connetto_test_harness::ids::user("anna"))
+        ]
     );
 }
 
@@ -721,7 +741,7 @@ async fn custody_without_an_owner_waits_for_its_authors_cursor() {
             conn.conn()
                 .transaction::<_, diesel::result::Error, _>(|db| {
                     diesel::update(_connetto_content_custody::table)
-                        .set(_connetto_content_custody::owner.eq(None::<String>))
+                        .set(_connetto_content_custody::owner.eq(None::<rosetta_uuid::Uuid>))
                         .execute(db)?;
                     diesel::delete(_connetto_peer_cursor::table).execute(db)
                 })
@@ -732,7 +752,7 @@ async fn custody_without_an_owner_waits_for_its_authors_cursor() {
     holder
         .reported(async {
             assert_eq!(holder.device.flush_outbox().await.expect("flush"), 0);
-            assert_eq!(holder.writes(), Vec::<Option<String>>::new());
+            assert_eq!(holder.writes(), Vec::<Option<rosetta_uuid::Uuid>>::new());
             assert_eq!(
                 holder.device.bytes(holder.file_id).await.expect("read"),
                 Some(pseudorandom(61, 300_000))
@@ -749,7 +769,10 @@ async fn custody_without_an_owner_waits_for_its_authors_cursor() {
             .await;
         })
         .await;
-    assert_eq!(holder.writes(), [Some("anna".to_owned())]);
+    assert_eq!(
+        holder.writes(),
+        [Some(connetto_test_harness::ids::user("anna"))]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -802,6 +825,9 @@ async fn losing_a_carried_copy_releases_custody_without_reporting_authored_loss(
         "custody loss is not authored loss"
     );
     assert_eq!(holder.device.flush_outbox().await.expect("flush again"), 0);
-    assert_eq!(holder.writes(), [Some("anna".to_owned())]);
+    assert_eq!(
+        holder.writes(),
+        [Some(connetto_test_harness::ids::user("anna"))]
+    );
     assert_eq!(http.sent().len(), 1, "no incomplete upload is committed");
 }

@@ -37,15 +37,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use connetto_core::bots::BotRegistryIdSql;
-
 use connetto_core::auth::CapabilityKey;
 /// The declaration of which caller settings may be unset, which build
 /// scripts pass to `emit`, re-exported beside [`Documents`].
 pub use connetto_core::auth::UnsetSettings;
-/// The registry id markers build scripts and other diesel-free callers pass
-/// for `emit` and `translate`, re-exported beside [`translate`].
-pub use connetto_core::bots::{TextIds, UuidIds};
 use connetto_core::sql::quote_ident;
 use connetto_core::{
     APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
@@ -284,11 +279,8 @@ pub fn schema_tables(schema_sql: &str) -> Result<Vec<String>, SchemaError> {
 /// # Errors
 ///
 /// [`SchemaError::Translate`] when either document does not parse.
-pub fn cap_policies<Id: BotRegistryIdSql>(
-    schema_sql: &str,
-    policies_sql: &str,
-) -> Result<String, SchemaError> {
-    let schema_sql = with_registry::<Id>(schema_sql);
+pub fn cap_policies(schema_sql: &str, policies_sql: &str) -> Result<String, SchemaError> {
+    let schema_sql = with_registry(schema_sql);
     cap_policies_inner(&schema_sql, policies_sql)
 }
 
@@ -324,13 +316,13 @@ fn cap_policies_inner(schema_sql: &str, policies_sql: &str) -> Result<String, Sc
 /// The schema document connetto translates, the deployment's own document
 /// with the registry tables connetto appends, a `;` between the deployment's
 /// last statement and the registry DDL.
-pub fn with_registry<Id: BotRegistryIdSql>(schema_sql: &str) -> String {
+pub fn with_registry(schema_sql: &str) -> String {
     let mut out = schema_sql.trim_end().to_owned();
     if !out.ends_with(';') {
         out.push(';');
     }
     out.push('\n');
-    out.push_str(<Id as BotRegistryIdSql>::DDL);
+    out.push_str(connetto_core::bots::registry_ddl());
     out
 }
 
@@ -346,23 +338,18 @@ pub fn with_registry<Id: BotRegistryIdSql>(schema_sql: &str) -> String {
 /// catalog and be refused at preflight, where the read-in-full probe finds it
 /// absent.
 ///
-/// The shapes match the reference DDL the test harness provisions, the writer
-/// tables' and the enrolment base table's. The `user_id` column follows the
-/// deployment's id type `Id` the way the registry's id columns do, so the
-/// catalog decodes a non-text deployment's writer and enrolment rows as the
-/// deployment stores them. The settle-path enum is declared with the labels
-/// the server decodes, so the drift guard compares the live enum against them.
+/// User columns carry UUIDs and the settle-path enum matches the server's labels.
 #[must_use]
-pub fn with_bookkeeping<Id: BotRegistryIdSql>(schema_sql: &str, devices: bool) -> String {
+pub fn with_bookkeeping(schema_sql: &str, devices: bool) -> String {
     let mut out = schema_sql.trim_end().to_owned();
     if !out.ends_with(';') {
         out.push(';');
     }
     out.push('\n');
-    out.push_str(&bookkeeping_ddl::<Id>());
+    out.push_str(bookkeeping_ddl());
     if devices {
         out.push_str(";\n");
-        out.push_str(&enrolment_ddl::<Id>());
+        out.push_str(enrolment_ddl());
     }
     // The enrolment and settled statements carry no terminator of their own,
     // so end the document with one; a caller that appends a policy document
@@ -373,16 +360,13 @@ pub fn with_bookkeeping<Id: BotRegistryIdSql>(schema_sql: &str, devices: bool) -
     out
 }
 
-/// The settle-path enum, then the writer and settled tables' DDL over the
-/// deployment's id type `Id`, `;`-terminated, the tables that stand with or
-/// without device identity.
+/// The settle-path enum and writer bookkeeping schema.
 #[must_use]
-pub fn bookkeeping_ddl<Id: BotRegistryIdSql>() -> String {
-    format!(
-        "CREATE TYPE connetto_settle_path AS ENUM ('direct', 'restore', 'courier'); \
+pub fn bookkeeping_ddl() -> &'static str {
+    "CREATE TYPE connetto_settle_path AS ENUM ('direct', 'restore', 'courier'); \
          CREATE TABLE _connetto_writers \
          (writer BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, \
-          user_id {}, \
+          user_id UUID, \
           session_id UUID, \
           device_key BYTEA UNIQUE, \
           frontier BIGINT NOT NULL DEFAULT 0, \
@@ -397,28 +381,22 @@ pub fn bookkeeping_ddl<Id: BotRegistryIdSql>() -> String {
           outcome TEXT NOT NULL, \
           path connetto_settle_path NOT NULL, \
           settled_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
-          PRIMARY KEY (writer, seq))",
-        Id::ID_SQL_TYPE
-    )
+          PRIMARY KEY (writer, seq))"
 }
 
-/// The device enrolment table's DDL over the deployment's id type `Id`,
-/// present only with device identity.
+/// The device enrolment schema.
 #[must_use]
-pub fn enrolment_ddl<Id: BotRegistryIdSql>() -> String {
-    format!(
-        "CREATE TABLE connetto_device_enrolments \
+pub fn enrolment_ddl() -> &'static str {
+    "CREATE TABLE connetto_device_enrolments \
          (key_id BYTEA PRIMARY KEY, \
-          user_id {} NOT NULL, \
+          user_id UUID NOT NULL, \
           session_id UUID NOT NULL, \
           enrolled_at TIMESTAMPTZ NOT NULL, \
           last_seen TIMESTAMPTZ NOT NULL, \
           revoked_at TIMESTAMPTZ, \
           public_key BYTEA NOT NULL, \
           attestation TEXT NOT NULL, \
-          bot_list TEXT)",
-        Id::ID_SQL_TYPE
-    )
+          bot_list TEXT)"
 }
 
 /// The bookkeeping tables' names, in the order [`bookkeeping_ddl`] creates
@@ -442,11 +420,8 @@ pub const BOOKKEEPING_TABLES: &[&str] = &[
 /// [`SchemaError::SharedTableUndeclared`] for a name the synced schema does
 /// not declare, and [`SchemaError::Translate`] when the schema does not
 /// parse.
-pub fn shared_tables<Id: BotRegistryIdSql>(
-    schema_sql: &str,
-    tables: &[&str],
-) -> Result<Vec<String>, SchemaError> {
-    let schema_sql = with_registry::<Id>(schema_sql);
+pub fn shared_tables(schema_sql: &str, tables: &[&str]) -> Result<Vec<String>, SchemaError> {
+    let schema_sql = with_registry(schema_sql);
     let declared = schema_tables(&schema_sql)?;
     let mut shared: Vec<String> = Vec::new();
     for listed in tables {
@@ -516,18 +491,12 @@ pub fn deployment<K: CapabilityKey>(
         reader_role,
         kind_roles.iter().map(|(_, role)| role),
         [
-            presence(
-                SessionSetting::value(
-                    connetto_core::auth::DEFAULT_USER_SETTING,
-                    SettingValue::Caller(if unset.user_is_uuid() {
-                        DataType::Uuid
-                    } else {
-                        DataType::Text
-                    }),
-                )?
-                .with_absent_value(unset.absent_user()),
-                unset.user_may_be_unset(),
-            ),
+            SessionSetting::value(
+                connetto_core::auth::DEFAULT_USER_SETTING,
+                SettingValue::Caller(DataType::Uuid),
+            )?
+            .with_absent_value(unset.absent_user())
+            .may_be_unset(),
             presence(
                 SessionSetting::value(K::SETTING, set(K::SEPARATOR))?
                     .with_absent_value(unset.absent_subjects()),
@@ -673,10 +642,8 @@ impl<'a> Documents<'a> {
 /// role among them, [`SchemaError::Deployment`] as [`deployment`],
 /// [`SchemaError::Major`] when the schema source does not declare its
 /// major, and [`SchemaError::Sqlite`] when a replica DDL is not accepted.
-pub fn translate<K: CapabilityKey, Id: BotRegistryIdSql>(
-    documents: Documents<'_>,
-) -> Result<SchemaBundle, SchemaError> {
-    translated::<K, Id>(documents, &[], None).map(|report| report.bundle)
+pub fn translate<K: CapabilityKey>(documents: Documents<'_>) -> Result<SchemaBundle, SchemaError> {
+    translated::<K>(documents, &[], None).map(|report| report.bundle)
 }
 
 /// A translated deployment and every warning pg2sqlite raised translating its
@@ -695,10 +662,10 @@ pub struct TranslationReport {
 /// # Errors
 ///
 /// As [`translate`].
-pub fn translate_with_report<K: CapabilityKey, Id: BotRegistryIdSql>(
+pub fn translate_with_report<K: CapabilityKey>(
     documents: Documents<'_>,
 ) -> Result<TranslationReport, SchemaError> {
-    translated::<K, Id>(documents, &[], None)
+    translated::<K>(documents, &[], None)
 }
 
 /// Translate a deployment's source documents with connetto's fixed options,
@@ -715,22 +682,22 @@ pub fn translate_with_report<K: CapabilityKey, Id: BotRegistryIdSql>(
 ///
 /// As [`translate`], plus [`SchemaError::SharedTableUndeclared`] when the
 /// list names a table the schema does not declare.
-pub fn translate_shared<K: CapabilityKey, Id: BotRegistryIdSql>(
+pub fn translate_shared<K: CapabilityKey>(
     documents: Documents<'_>,
     shared: &[&str],
 ) -> Result<SchemaBundle, SchemaError> {
-    let shared = shared_tables::<Id>(documents.schema, shared)?;
-    translated::<K, Id>(documents, &shared, None).map(|report| report.bundle)
+    let shared = shared_tables(documents.schema, shared)?;
+    translated::<K>(documents, &shared, None).map(|report| report.bundle)
 }
 
 /// Translate each caller's synced tier and carry the local tier's helpers.
 /// Warnings describe the unshared translations.
-fn translated<K: CapabilityKey, Id: BotRegistryIdSql>(
+fn translated<K: CapabilityKey>(
     documents: Documents<'_>,
     shared: &[String],
     tier: Option<&TranslatedTier>,
 ) -> Result<TranslationReport, SchemaError> {
-    let schema_sql = with_registry::<Id>(documents.schema);
+    let schema_sql = with_registry(documents.schema);
     let policies_sql = documents.policies;
     let mut translator = parsed_documents(&schema_sql, "")?;
     let cap = cap_policies_inner(&schema_sql, policies_sql)?;
@@ -1071,7 +1038,7 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
 /// [`SchemaError::Sqlite`] for a refused local tier, the tier history errors
 /// for a build with a tier, and [`SchemaError::TierHistory`] when the history
 /// does not reach the bundle's major.
-pub fn emit<K: CapabilityKey, Id: BotRegistryIdSql>(
+pub fn emit<K: CapabilityKey>(
     sources: [&Path; 3],
     reader_role: &str,
     kind_roles: &KindRoles,
@@ -1081,7 +1048,7 @@ pub fn emit<K: CapabilityKey, Id: BotRegistryIdSql>(
     shared: &[&str],
 ) -> Result<(), SchemaError> {
     let out_dir = std::env::var("OUT_DIR").map_err(|_| SchemaError::MissingOutDir)?;
-    emit_to::<K, Id>(
+    emit_to::<K>(
         sources,
         reader_role,
         kind_roles,
@@ -1103,7 +1070,7 @@ pub fn emit<K: CapabilityKey, Id: BotRegistryIdSql>(
     clippy::too_many_arguments,
     reason = "Each input is a separate document or declaration of the deployment's build."
 )]
-pub(crate) fn emit_to<K: CapabilityKey, Id: BotRegistryIdSql>(
+pub(crate) fn emit_to<K: CapabilityKey>(
     sources: [&Path; 3],
     reader_role: &str,
     kind_roles: &KindRoles,
@@ -1125,8 +1092,8 @@ pub(crate) fn emit_to<K: CapabilityKey, Id: BotRegistryIdSql>(
         std::fs::read_to_string(sources[1])?,
         std::fs::read_to_string(sources[2])?,
     ];
-    let cap = cap_policies::<Id>(&schema_sql, &policies_sql)?;
-    let shared = shared_tables::<Id>(&schema_sql, shared)?;
+    let cap = cap_policies(&schema_sql, &policies_sql)?;
+    let shared = shared_tables(&schema_sql, shared)?;
     let tier = match tier {
         Some(tier) => Some((
             tier,
@@ -1134,7 +1101,7 @@ pub(crate) fn emit_to<K: CapabilityKey, Id: BotRegistryIdSql>(
         )),
         None => None,
     };
-    let report = translated::<K, Id>(
+    let report = translated::<K>(
         Documents::new(&schema_sql, &policies_sql, &roles_sql, reader_role)
             .with_kind_roles(kind_roles)
             .with_unset_settings(unset_settings),
@@ -1680,11 +1647,6 @@ fn borrowed_slice(names: &[String]) -> String {
 /// The `bundle()` expression naming which caller settings may be unset.
 fn unset_settings_expression(unset: UnsetSettings) -> String {
     let mut expression = "connetto_core::auth::UnsetSettings::ALWAYS_BOUND".to_owned();
-    if unset.user_is_uuid() {
-        expression.push_str(".with_uuid_user()");
-    } else if unset.user_may_be_unset() {
-        expression.push_str(".with_user()");
-    }
     if unset.subjects_may_be_unset() {
         expression.push_str(".with_subjects()");
     }
@@ -1826,8 +1788,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            cap_policies::<connetto_core::bots::TextIds>(&schema, policies)
-                .expect("the documents parse"),
+            cap_policies(&schema, policies).expect("the documents parse"),
             expected.join(";\n")
         );
     }
@@ -1844,8 +1805,7 @@ mod tests {
         );
         let policies = "CREATE POLICY notes_p ON notes FOR ALL USING \
                         (owner = current_setting('app.user_id', true));";
-        let cap = cap_policies::<connetto_core::bots::TextIds>(&schema, policies)
-            .expect("the documents parse");
+        let cap = cap_policies(&schema, policies).expect("the documents parse");
         assert!(
             !cap.contains("notes_connetto_open"),
             "the schema document enabled row-level security, so the cap adds \
@@ -1867,9 +1827,7 @@ mod tests {
         let policies = "ALTER TABLE items ENABLE ROW LEVEL SECURITY;\n\
                         CREATE POLICY items_p ON items FOR ALL USING \
                         (owner = current_setting('app.user_id', true));";
-        let bundle =
-            translate::<String, connetto_core::bots::TextIds>(documents(&schema, policies))
-                .expect("translates");
+        let bundle = translate::<String>(documents(&schema, policies)).expect("translates");
         let replica_ddl = bundle.copy(CallerKind::Authenticated).replica_ddl();
         assert!(
             replica_ddl.contains("current_bot_list"),
@@ -1913,10 +1871,8 @@ mod tests {
                         CREATE POLICY notes_staff ON notes FOR ALL TO support_staff \
                           USING (true);";
         let roles = format!("{ROLES}\nCREATE ROLE support_staff;");
-        let bundle = translate::<String, connetto_core::bots::TextIds>(Documents::new(
-            &schema, policies, &roles, READER,
-        ))
-        .expect("a policy for a role outside connetto refuses nothing");
+        let bundle = translate::<String>(Documents::new(&schema, policies, &roles, READER))
+            .expect("a policy for a role outside connetto refuses nothing");
         let anonymous = bundle.shared_copy(CallerKind::Anon);
         for kind in [
             CallerKind::BotInstallation,
@@ -1939,8 +1895,12 @@ mod tests {
             let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
             conn.batch_execute(bundle.copy(kind).replica_ddl())
                 .expect("apply the replica DDL");
-            let exemption = register_replica_functions(&mut conn, "alice", "*");
-            for (id, owner) in [(1, "alice"), (2, "bob")] {
+            let exemption =
+                register_replica_functions(&mut conn, "f7d8be13-2a72-5104-bd02-7a5964737a91", "*");
+            for (id, owner) in [
+                (1, "f7d8be13-2a72-5104-bd02-7a5964737a91"),
+                (2, "515e93c6-3782-59db-96be-ad5b8cf872a5"),
+            ] {
                 diesel::insert_into(notes::table)
                     .values((
                         notes::id.eq(id),
@@ -1973,15 +1933,19 @@ mod tests {
         let policies = "ALTER TABLE docs ENABLE ROW LEVEL SECURITY; \
                         CREATE POLICY docs_owner ON docs FOR ALL \
                           USING (body->>'owner' = current_setting('app.user_id', true));";
-        let bundle = translate::<String, TextIds>(documents(&schema, policies))
+        let bundle = translate::<String>(documents(&schema, policies))
             .expect("a jsonb column under a policy translates");
         let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
-        let exemption = register_replica_functions(&mut conn, "alice", BOT_LIST_WILDCARD);
+        let exemption = register_replica_functions(
+            &mut conn,
+            "f7d8be13-2a72-5104-bd02-7a5964737a91",
+            BOT_LIST_WILDCARD,
+        );
         conn.batch_execute(bundle.copy(CallerKind::Authenticated).replica_ddl())
             .expect("the replica DDL applies");
         conn.batch_execute(
             "INSERT INTO docs (id, body) VALUES \
-             (1, '{\"owner\": \"alice\"}'), (2, '{\"owner\": \"bob\"}')",
+             (1, '{\"owner\": \"f7d8be13-2a72-5104-bd02-7a5964737a91\"}'), (2, '{\"owner\": \"515e93c6-3782-59db-96be-ad5b8cf872a5\"}')",
         )
         .expect("the exempt writes land");
         exemption.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2019,9 +1983,8 @@ mod tests {
                      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
                      GRANT SELECT, INSERT ON notes TO anon, authenticated, bot_installation, bot, delegated;\n\
                      GRANT SELECT ON note_log TO anon, authenticated, bot_installation, bot, delegated;";
-        let report =
-            translate_with_report::<String, TextIds>(Documents::new(&schema, "", roles, READER))
-                .expect("a derived write translates");
+        let report = translate_with_report::<String>(Documents::new(&schema, "", roles, READER))
+            .expect("a derived write translates");
         assert!(
             !report.warnings.iter().any(|warning| matches!(
                 warning,
@@ -2031,7 +1994,11 @@ mod tests {
             report.warnings
         );
         let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
-        let exemption = register_replica_functions(&mut conn, "alice", BOT_LIST_WILDCARD);
+        let exemption = register_replica_functions(
+            &mut conn,
+            "f7d8be13-2a72-5104-bd02-7a5964737a91",
+            BOT_LIST_WILDCARD,
+        );
         conn.batch_execute(report.bundle.copy(CallerKind::Authenticated).replica_ddl())
             .expect("the replica DDL applies");
         exemption.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2269,7 +2236,7 @@ mod tests {
     }
 
     fn shared(tables: &[&str]) -> Result<Vec<String>, SchemaError> {
-        shared_tables::<connetto_core::bots::TextIds>(SHARING_SCHEMA, tables)
+        shared_tables(SHARING_SCHEMA, tables)
     }
 
     /// A listed table comes back as the schema spells it, once.
@@ -2286,7 +2253,7 @@ mod tests {
     /// (R11 B4), and translates with its policies.
     #[test]
     fn a_caller_dependent_table_is_shareable() {
-        let bundle = translate_shared::<String, connetto_core::bots::TextIds>(
+        let bundle = translate_shared::<String>(
             documents(
                 &format!("-- connetto:major 1\n{SHARING_SCHEMA}"),
                 &sharing_policies(),
@@ -2329,11 +2296,9 @@ mod tests {
                          code TEXT, label TEXT DEFAULT 'x' CHECK (label <> '')); \
                        CREATE TABLE pins (id INT PRIMARY KEY, note_id INT);";
         let bundle =
-            translate::<String, connetto_core::bots::TextIds>(documents(&majored(with), ""))
-                .expect("translates with references");
-        let plain =
-            translate::<String, connetto_core::bots::TextIds>(documents(&majored(without), ""))
-                .expect("translates without references");
+            translate::<String>(documents(&majored(with), "")).expect("translates with references");
+        let plain = translate::<String>(documents(&majored(without), ""))
+            .expect("translates without references");
         for kind in CallerKind::ALL {
             assert_eq!(
                 bundle.copy(kind).replica_ddl(),
@@ -2385,8 +2350,8 @@ mod tests {
 
     #[test]
     fn a_uuid_identity_that_may_be_unset_reads_as_owner_or_nobody_on_the_replica() {
-        let unset = UnsetSettings::ALWAYS_BOUND.with_uuid_user();
-        let bundle = translate::<String, TextIds>(
+        let unset = UnsetSettings::ALWAYS_BOUND;
+        let bundle = translate::<String>(
             documents(UUID_OWNER_SCHEMA, UUID_OWNER_POLICIES).with_unset_settings(unset),
         )
         .expect("a policy reading the user setting through NULLIF translates");
@@ -2469,8 +2434,8 @@ mod tests {
     /// does not bind yet opens only the caller's own row and the public one.
     #[test]
     fn connetto_schema_settings_translate_and_read_as_unset_on_the_replica() {
-        let unset = UnsetSettings::ALWAYS_BOUND.with_uuid_user().with_subjects();
-        let bundle = translate::<String, TextIds>(
+        let unset = UnsetSettings::ALWAYS_BOUND.with_subjects();
+        let bundle = translate::<String>(
             documents(SCHEMA_SETTINGS_SCHEMA, SCHEMA_SETTINGS_POLICIES).with_unset_settings(unset),
         )
         .expect("every setting connetto-schema reads is declared");
@@ -2548,7 +2513,7 @@ mod tests {
         let (sources, _, _) = emit_inputs(dir.path(), 1);
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
-        emit_to::<String, TextIds>(
+        emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -2597,7 +2562,7 @@ mod tests {
         std::fs::write(&roles, ROLES).expect("the roles source writes");
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
-        emit_to::<String, TextIds>(
+        emit_to::<String>(
             [schema.as_path(), policies.as_path(), roles.as_path()],
             READER,
             KindRoles::defaults(),
@@ -2608,9 +2573,8 @@ mod tests {
             &out,
         )
         .expect("emits");
-        let bundle =
-            translate::<String, TextIds>(Documents::new(&schema_sql, policies_sql, ROLES, READER))
-                .expect("translates");
+        let bundle = translate::<String>(Documents::new(&schema_sql, policies_sql, ROLES, READER))
+            .expect("translates");
         let helpers = bundle.copy(CallerKind::Authenticated).helper_functions();
         assert!(
             helpers.iter().any(|helper| helper.name == "is_public"),
@@ -2656,7 +2620,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        emit_to::<String, TextIds>(
+        emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -2703,7 +2667,7 @@ mod tests {
         .expect("write local history");
         let output = directory.path().join("out");
         std::fs::create_dir_all(&output).expect("create output");
-        emit_to::<String, TextIds>(
+        emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -2744,7 +2708,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, dir.path().join("absent"));
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -2779,7 +2743,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -2809,7 +2773,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -2842,7 +2806,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3034,7 +2998,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
         std::fs::remove_file(&tier).expect("the source deletes");
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3047,7 +3011,7 @@ mod tests {
         .expect_err("a missing tier source refuses");
         assert!(matches!(err, SchemaError::Io(_)));
         std::fs::write(&tier, "not a Postgres document").expect("the source writes");
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3085,7 +3049,7 @@ mod tests {
             Err(SchemaError::Deployment(_))
         ));
         assert!(matches!(
-            translate::<OnIdentity, TextIds>(documents(&majored("CREATE TABLE t (id INT);"), "")),
+            translate::<OnIdentity>(documents(&majored("CREATE TABLE t (id INT);"), "")),
             Err(SchemaError::Deployment(_))
         ));
     }
@@ -3099,7 +3063,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         std::fs::write(&sources[2], "CREATE ROLE someone_else LOGIN;").expect("the roles write");
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3112,7 +3076,7 @@ mod tests {
         .expect_err("a roles document without the reader refuses");
         assert!(err.to_string().contains(READER), "{err}");
         std::fs::remove_file(&sources[2]).expect("the roles source deletes");
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3143,7 +3107,7 @@ mod tests {
         let source = TierSource::new(&tier, &history);
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
-        let result = emit_to::<String, TextIds>(
+        let result = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3172,7 +3136,7 @@ mod tests {
             std::env::var("OUT_DIR").is_err(),
             "cargo leaves OUT_DIR unset for tests"
         );
-        let err = emit::<String, TextIds>(
+        let err = emit::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3193,7 +3157,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(out.join("connetto-cap-policies.sql"))
             .expect("the blocking directory writes");
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3209,7 +3173,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("the output directory writes");
         std::fs::create_dir_all(out.join("connetto-translate.rs"))
             .expect("the blocking directory writes");
-        let err = emit_to::<String, TextIds>(
+        let err = emit_to::<String>(
             paths(&sources),
             READER,
             KindRoles::defaults(),
@@ -3238,7 +3202,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let emitted = |acknowledged: &Acknowledgements| {
-            emit_to::<String, TextIds>(
+            emit_to::<String>(
                 paths(&sources),
                 READER,
                 KindRoles::defaults(),
@@ -3372,7 +3336,7 @@ mod tests {
 
     /// The bundle a build of the consumer schema sharing `words` produces.
     fn shared_consumer_bundle() -> connetto_core::SchemaBundle {
-        translate_shared::<String, connetto_core::bots::TextIds>(
+        translate_shared::<String>(
             documents(SHARED_CONSUMER_SCHEMA, SHARED_CONSUMER_POLICIES),
             &["words"],
         )
@@ -3390,7 +3354,7 @@ mod tests {
                FOR EACH ROW EXECUTE FUNCTION derive_entry();",
         );
         let documents = documents(&schema, "");
-        let bundle = translate_shared::<String, TextIds>(documents, &["entries"])
+        let bundle = translate_shared::<String>(documents, &["entries"])
             .expect("a shared derived table translates");
         let layout = bundle
             .copy(CallerKind::Authenticated)
@@ -3405,7 +3369,7 @@ mod tests {
             overlays[0].shared_write(),
             "entries_rls_pg2sqlite_shared_write"
         );
-        let unshared = translate::<String, TextIds>(Documents::new(&schema, "", ROLES, READER))
+        let unshared = translate::<String>(Documents::new(&schema, "", ROLES, READER))
             .expect("the unshared schema translates");
         assert_eq!(bundle.version(), unshared.version());
         for (fresh_main, fresh_shared) in
@@ -3428,7 +3392,11 @@ mod tests {
             assert!(creates(overlays[0].shared_write()));
         }
         let mut connection = conn_with_shared(":memory:");
-        let exemption = register_replica_functions(&mut connection, "alice", BOT_LIST_WILDCARD);
+        let exemption = register_replica_functions(
+            &mut connection,
+            "f7d8be13-2a72-5104-bd02-7a5964737a91",
+            BOT_LIST_WILDCARD,
+        );
         connection
             .batch_execute(layout.sql(true, true))
             .expect("initialize the layout");
@@ -3573,7 +3541,7 @@ mod tests {
         let mut conn = conn_with_shared(":memory:");
         conn.batch_execute(layout.sql(true, true))
             .expect("apply the fresh layout");
-        register_replica_functions(&mut conn, "alice", "*");
+        register_replica_functions(&mut conn, "f7d8be13-2a72-5104-bd02-7a5964737a91", "*");
         diesel::insert_into(words::table)
             .values((words::id.eq(1), words::word.eq("hello")))
             .execute(&mut conn)
@@ -3582,7 +3550,7 @@ mod tests {
             .values((
                 notes::id.eq(1),
                 notes::word_id.eq(1),
-                notes::owner_id.eq("alice"),
+                notes::owner_id.eq("f7d8be13-2a72-5104-bd02-7a5964737a91"),
                 notes::body.eq("b"),
             ))
             .execute(&mut conn)
@@ -3621,7 +3589,7 @@ mod tests {
                 .expect("attach the shared store");
             conn.batch_execute(layout.sql(true, true))
                 .expect("apply the fresh layout");
-            register_replica_functions(&mut conn, "alice", "*");
+            register_replica_functions(&mut conn, "f7d8be13-2a72-5104-bd02-7a5964737a91", "*");
             diesel::insert_into(words::table)
                 .values((words::id.eq(1), words::word.eq("hello")))
                 .execute(&mut conn)
@@ -3635,12 +3603,12 @@ mod tests {
             .expect("attach the existing shared store");
         conn.batch_execute(layout.sql(true, false))
             .expect("apply the main-fresh layout");
-        register_replica_functions(&mut conn, "alice", "*");
+        register_replica_functions(&mut conn, "f7d8be13-2a72-5104-bd02-7a5964737a91", "*");
         diesel::insert_into(notes::table)
             .values((
                 notes::id.eq(1),
                 notes::word_id.eq(1),
-                notes::owner_id.eq("alice"),
+                notes::owner_id.eq("f7d8be13-2a72-5104-bd02-7a5964737a91"),
                 notes::body.eq("b"),
             ))
             .execute(&mut conn)
@@ -3678,7 +3646,7 @@ mod tests {
                 .expect("attach the shared store");
             conn.batch_execute(layout.sql(true, true))
                 .expect("apply the fresh layout");
-            register_replica_functions(&mut conn, "alice", "*");
+            register_replica_functions(&mut conn, "f7d8be13-2a72-5104-bd02-7a5964737a91", "*");
             diesel::insert_into(words::table)
                 .values((words::id.eq(1), words::word.eq("hello")))
                 .execute(&mut conn)
@@ -3689,7 +3657,7 @@ mod tests {
             .expect("attach the shared store");
         conn.batch_execute(layout.sql(false, false))
             .expect("apply the reopen layout");
-        register_replica_functions(&mut conn, "alice", "*");
+        register_replica_functions(&mut conn, "f7d8be13-2a72-5104-bd02-7a5964737a91", "*");
         let words: Vec<String> = words::table
             .select(words::word)
             .load(&mut conn)
@@ -3702,11 +3670,9 @@ mod tests {
     /// does.
     #[test]
     fn sharing_a_table_does_not_change_the_wire_version() {
-        let unshared = translate::<String, connetto_core::bots::TextIds>(documents(
-            SHARED_CONSUMER_SCHEMA,
-            SHARED_CONSUMER_POLICIES,
-        ))
-        .expect("translates unshared");
+        let unshared =
+            translate::<String>(documents(SHARED_CONSUMER_SCHEMA, SHARED_CONSUMER_POLICIES))
+                .expect("translates unshared");
         let shared = shared_consumer_bundle();
         assert_eq!(
             unshared.version(),
@@ -3720,29 +3686,11 @@ mod tests {
     #[test]
     fn a_source_without_the_directive_is_refused_by_the_translation() {
         assert!(matches!(
-            translate::<String, connetto_core::bots::TextIds>(documents(
+            translate::<String>(documents(
                 "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT);",
                 ""
             )),
             Err(SchemaError::Major(connetto_core::MajorError::Missing))
         ));
-    }
-
-    /// The bookkeeping `user_id` columns follow the deployment's id type the
-    /// way the registry's do, so a non-text deployment's writer and enrolment
-    /// rows decode as the deployment stores them (R77 decision 11).
-    #[test]
-    fn bookkeeping_ddl_follows_the_deployment_id_type() {
-        let text = bookkeeping_ddl::<connetto_core::bots::TextIds>();
-        assert!(text.contains("user_id TEXT"));
-        let uuid = bookkeeping_ddl::<connetto_core::bots::UuidIds>();
-        assert!(uuid.contains("user_id UUID"));
-        assert!(!uuid.contains("user_id TEXT"));
-
-        let text_enrol = enrolment_ddl::<connetto_core::bots::TextIds>();
-        assert!(text_enrol.contains("user_id TEXT NOT NULL"));
-        let uuid_enrol = enrolment_ddl::<connetto_core::bots::UuidIds>();
-        assert!(uuid_enrol.contains("user_id UUID NOT NULL"));
-        assert!(!uuid_enrol.contains("user_id TEXT"));
     }
 }

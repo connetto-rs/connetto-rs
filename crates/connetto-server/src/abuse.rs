@@ -388,10 +388,10 @@ pub enum Enforcement {
 /// the duration it carries always mean something. A caller with no identity has
 /// its connection closed and produces none of these.
 #[derive(Debug, Clone)]
-pub struct Crossing<Id> {
+pub struct Crossing {
     /// The person, in the deployment's own id type rather than the rendering
     /// connetto tallies against.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// The handle the crossing happened on.
     pub session: SessionId,
     /// Which signal crossed.
@@ -420,9 +420,9 @@ pub type EnforcementFuture<'a> =
 /// Called from a spawned task: a slow answer must not delay the caller, and an
 /// attacker triggering many crossings must not turn the defence into the
 /// amplifier.
-pub trait EnforcementPolicy<Id>: Send + Sync + 'static {
+pub trait EnforcementPolicy: Send + Sync + 'static {
     /// Answer one crossing.
-    fn on_threshold<'a>(&'a self, crossing: &'a Crossing<Id>) -> EnforcementFuture<'a> {
+    fn on_threshold<'a>(&'a self, crossing: &'a Crossing) -> EnforcementFuture<'a> {
         let proposed = crossing.proposed;
         Box::pin(async move { proposed })
     }
@@ -432,22 +432,14 @@ pub trait EnforcementPolicy<Id>: Send + Sync + 'static {
 ///
 /// Two things per site, because the two features key differently: the handle
 /// meters the rate and the person tallies the abuse.
-#[derive(Debug)]
-pub struct Caller<'a, Id> {
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
     /// The durable handle this run holds, and the tally key for a caller with
     /// no identity.
     pub session: SessionId,
     /// The person, when the handshake resolved one.
-    pub user: Option<&'a Id>,
+    pub user: Option<&'a rosetta_uuid::Uuid>,
 }
-
-impl<Id> Clone for Caller<'_, Id> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Id> Copy for Caller<'_, Id> {}
 
 /// What the site that reported a signal must do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

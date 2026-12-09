@@ -129,9 +129,9 @@ impl StandaloneWorker {
 }
 
 /// What a standalone boot resolved, with the handle onto its hub.
-pub struct StandaloneSession<Id> {
+pub struct StandaloneSession {
     /// What the boot resolved about the session it opened.
-    pub booted: BootedSession<Id>,
+    pub booted: BootedSession,
     /// The handle a colleague script writes and follows changes through.
     pub worker: StandaloneWorker,
 }

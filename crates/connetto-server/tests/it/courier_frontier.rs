@@ -152,7 +152,7 @@ pub(super) async fn notes(pool: &Pool<AsyncPgConnection>) -> Vec<Note> {
 
 /// The writer's account, frontier, head and retirement state, read as admin.
 pub(super) struct WriterFacts {
-    user: Option<String>,
+    user: Option<rosetta_uuid::Uuid>,
     frontier: i64,
     head: Option<Vec<u8>>,
     retired: bool,
@@ -168,7 +168,7 @@ pub(super) async fn writer_facts(pool: &Pool<AsyncPgConnection>, writer: i64) ->
             _connetto_writers::head,
             _connetto_writers::retired_at.is_not_null(),
         ))
-        .get_result::<(Option<String>, i64, Option<Vec<u8>>, bool)>(&mut *conn)
+        .get_result::<(Option<rosetta_uuid::Uuid>, i64, Option<Vec<u8>>, bool)>(&mut *conn)
         .await
         .expect("read the writer row");
     WriterFacts {
@@ -213,11 +213,11 @@ pub(super) async fn settled_rows(pool: &Pool<AsyncPgConnection>, writer: i64) ->
 
 /// Collects the audit events the guard emits, in order.
 #[derive(Default)]
-pub(super) struct Captured(Arc<Mutex<Vec<AuthEvent<String>>>>);
+pub(super) struct Captured(Arc<Mutex<Vec<AuthEvent>>>);
 
 impl Captured {
     /// A fresh sink with its audit hook.
-    fn new() -> (Self, AuditHook<String>) {
+    fn new() -> (Self, AuditHook) {
         let captured = Self::default();
         let sink = Arc::clone(&captured.0);
         let hook = Arc::new(move |event| sink.lock().push(event));
@@ -225,7 +225,7 @@ impl Captured {
     }
 
     /// The writer-state events, `write_forked` and `write_redelivered`.
-    fn write_events(&self) -> Vec<AuthEvent<String>> {
+    fn write_events(&self) -> Vec<AuthEvent> {
         self.0
             .lock()
             .iter()
@@ -235,7 +235,7 @@ impl Captured {
     }
 
     /// The `write_couriered` events, the ones a courier range settled.
-    pub(super) fn couriered_events(&self) -> Vec<AuthEvent<String>> {
+    pub(super) fn couriered_events(&self) -> Vec<AuthEvent> {
         self.0
             .lock()
             .iter()
@@ -253,7 +253,7 @@ impl Enrolments {
     async fn renew(&self, key: &KeyPair, user: &str, expires_at: SystemTime) {
         let key_id = *KeyId::of_public_key(&key.subject_public_key_info()).as_bytes();
         let record = Enrolment {
-            user: user.to_owned(),
+            user: connetto_test_harness::ids::user(user),
             key: KeyId::from_bytes(key_id),
             serial: *uuid::Uuid::new_v4().as_bytes(),
             issuer: KeyId::from_bytes([9; 32]),
@@ -407,9 +407,9 @@ pub(super) fn settled_offer(key: &KeyPair, key_id: [u8; 32], settled: &Frontier)
 
 /// The account and session an in-process range settles under, a fresh
 /// session each time, since the audit row names it.
-fn courier_caller(user: &str) -> connetto_server::courier::CourierIdentity<String> {
+fn courier_caller(user: &str) -> connetto_server::courier::CourierIdentity {
     connetto_server::courier::CourierIdentity {
-        user_id: user.to_owned(),
+        user_id: connetto_test_harness::ids::user(user),
         session: SessionId::from_uuid(uuid::Uuid::new_v4()),
     }
 }
@@ -419,7 +419,7 @@ fn courier_caller(user: &str) -> connetto_server::courier::CourierIdentity<Strin
 /// raises included.
 async fn try_deliver_as<A>(
     manager: &Arc<SessionManager<NoSnapshot, A, ConnettoDefaults>>,
-    courier: connetto_server::courier::CourierIdentity<String>,
+    courier: connetto_server::courier::CourierIdentity,
     key: &KeyPair,
     key_id: [u8; 32],
     chain: &Chain,
@@ -448,7 +448,7 @@ where
 /// entry, settling under `courier`.
 pub(super) async fn deliver_as<A>(
     manager: &Arc<SessionManager<NoSnapshot, A, ConnettoDefaults>>,
-    courier: connetto_server::courier::CourierIdentity<String>,
+    courier: connetto_server::courier::CourierIdentity,
     key: &KeyPair,
     key_id: [u8; 32],
     chain: &Chain,
@@ -538,7 +538,7 @@ pub(super) fn roster() -> RosterAuth {
 
 pub(super) fn writing_manager(
     pool: &Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
     session: SessionConfig,
 ) -> Manager {
@@ -548,7 +548,7 @@ pub(super) fn writing_manager(
 /// A manager asking `auth` whether each write may land.
 pub(super) fn manager_over<A>(
     pool: &Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
     session: SessionConfig,
     auth: A,
@@ -585,7 +585,7 @@ where
 }
 
 /// A guard auditing into a fresh sink.
-pub(super) fn audited_guard() -> (Captured, Arc<RequestGuard<String>>) {
+pub(super) fn audited_guard() -> (Captured, Arc<RequestGuard>) {
     let (captured, hook) = Captured::new();
     let guard = Arc::new(RequestGuard::new(
         ThrottleConfig::default(),
@@ -657,7 +657,7 @@ pub(super) async fn settle_directly(
     let (challenge, _) = client
         .handshake_challenge_writing(
             "direct",
-            &[&format!("user:{user}")],
+            &[&format!("user:{}", connetto_test_harness::ids::user(user))],
             None,
             WriterRequest::Device,
             None,
@@ -712,21 +712,22 @@ pub(super) enum Bans {
     Unreachable(&'static str),
 }
 
-impl BanStore<String> for Bans {
+impl BanStore for Bans {
     fn check<'a>(
         &'a self,
         _connection: &'a mut AsyncPgConnection,
-        user_id: &'a String,
+        user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Option<Ban>> {
         let answer = match self {
-            Self::Refusing(banned) => Ok((user_id == banned).then(|| Ban {
-                session: SessionId::from_uuid(uuid::Uuid::nil()),
-                reason: "test".to_owned(),
-                banned_at: SystemTime::now().into(),
-                expires_at: None,
-                applies: true,
-            })),
-            Self::Unreachable(unread) if user_id == unread => {
+            Self::Refusing(banned) => Ok((*user_id == connetto_test_harness::ids::user(banned))
+                .then(|| Ban {
+                    session: SessionId::from_uuid(uuid::Uuid::nil()),
+                    reason: "test".to_owned(),
+                    banned_at: SystemTime::now().into(),
+                    expires_at: None,
+                    applies: true,
+                })),
+            Self::Unreachable(unread) if *user_id == connetto_test_harness::ids::user(unread) => {
                 Err(BanError::new("the ban table is unreachable"))
             }
             Self::Unreachable(_) => Ok(None),
@@ -737,7 +738,7 @@ impl BanStore<String> for Bans {
     fn impose<'a>(
         &'a self,
         _connection: &'a mut AsyncPgConnection,
-        _ban: NewBan<String>,
+        _ban: NewBan,
     ) -> BanFuture<'a, ()> {
         Box::pin(core::future::ready(Ok(())))
     }
@@ -745,7 +746,7 @@ impl BanStore<String> for Bans {
     fn lift<'a>(
         &'a self,
         _connection: &'a mut AsyncPgConnection,
-        _user_id: &'a String,
+        _user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, bool> {
         Box::pin(core::future::ready(Ok(false)))
     }
@@ -869,7 +870,7 @@ async fn a_good_courier_range_settles_the_authors_entries_under_courier() {
     let facts = writer_facts(fixture.admin(), writer).await;
     assert_eq!(
         facts.user,
-        Some("alice".to_owned()),
+        Some(connetto_test_harness::ids::user("alice")),
         "the range applies as the author"
     );
     assert_eq!(facts.frontier, 2);
@@ -1410,7 +1411,12 @@ async fn a_courier_range_for_a_retired_author_is_refused() {
     )
     .await;
     let (mut client, server) = loopback_client(&manager);
-    client.handshake_with("ret-2", "user:alice").await;
+    client
+        .handshake_with(
+            "ret-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client.retire_writer("r1", WriterRef::Device(key_id)).await;
     assert_eq!(answer.outcome, WriterOutcome::Retired);
     client.close().await;
@@ -1661,7 +1667,16 @@ async fn a_direct_reupload_of_a_courier_settled_entry_is_answered_from_the_recor
 
     let (mut client, server) = loopback_client(&manager);
     let (challenge, _) = client
-        .handshake_challenge_writing("reup-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "reup-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     // The couriered settle's notice frame stands for the author and arrives
     // before the bind answer.
@@ -1688,7 +1703,10 @@ async fn a_direct_reupload_of_a_courier_settled_entry_is_answered_from_the_recor
         );
     };
     assert_eq!(event.op, AuthOp::WriteRedelivered);
-    assert_eq!(event.user_id.as_deref(), Some("alice"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("alice"))
+    );
     assert_eq!(event.writer, Some(writer));
     assert_eq!(event.seq, Some(1));
     assert_eq!(event.path, Some(SettlePath::Courier));
@@ -1787,7 +1805,10 @@ async fn a_sweep_keeps_an_expired_writers_records_and_a_renewed_key_keeps_delive
     let (challenge, _) = client
         .handshake_challenge_writing(
             "sweep-exp-1",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             WriterRequest::Device,
             None,
@@ -2602,8 +2623,14 @@ async fn a_fresh_couriered_settle_writes_one_write_couriered_row_naming_both_acc
     for (i, expected) in [1_i64, 2_i64].into_iter().enumerate() {
         let event = &events[i];
         assert_eq!(event.session, Some(caller.session));
-        assert_eq!(event.user_id.as_deref(), Some("alice"));
-        assert_eq!(event.courier_user_id.as_deref(), Some("bob"));
+        assert_eq!(
+            event.user_id,
+            Some(connetto_test_harness::ids::user("alice"))
+        );
+        assert_eq!(
+            event.courier_user_id,
+            Some(connetto_test_harness::ids::user("bob"))
+        );
         assert_eq!(event.writer, Some(writer));
         assert_eq!(event.seq, Some(expected));
         assert_eq!(event.path, Some(SettlePath::Courier));
@@ -2644,8 +2671,14 @@ async fn a_refused_couriered_settle_writes_its_write_couriered_row() {
     let [event] = events.as_slice() else {
         panic!("the refused settle audits once, got {}", events.len());
     };
-    assert_eq!(event.user_id.as_deref(), Some("alice"));
-    assert_eq!(event.courier_user_id.as_deref(), Some("bob"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("alice"))
+    );
+    assert_eq!(
+        event.courier_user_id,
+        Some(connetto_test_harness::ids::user("bob"))
+    );
     assert_eq!(event.writer, Some(writer));
     assert_eq!(event.seq, Some(1));
     assert_eq!(event.path, Some(SettlePath::Courier));
@@ -2826,8 +2859,8 @@ async fn a_couriered_settle_writes_its_notice_row() {
         panic!("one notice stands, got {:?}", rows.len());
     };
     assert!(*id > 0);
-    assert_eq!(author.as_str(), "alice");
-    assert_eq!(courier.as_str(), "bob");
+    assert_eq!(*author, connetto_test_harness::ids::user("alice"));
+    assert_eq!(*courier, connetto_test_harness::ids::user("bob"));
     assert_eq!(*device_key, key_id.to_vec());
     assert_eq!(*seq, 1);
     assert_eq!(outcome, &SettledOutcome::Applied.json());
@@ -2836,7 +2869,14 @@ async fn a_couriered_settle_writes_its_notice_row() {
 /// The account's standing notice rows, by id.
 async fn notice_rows(
     pool: &Pool<AsyncPgConnection>,
-) -> Vec<(i64, String, String, Vec<u8>, i64, String)> {
+) -> Vec<(
+    i64,
+    rosetta_uuid::Uuid,
+    rosetta_uuid::Uuid,
+    Vec<u8>,
+    i64,
+    String,
+)> {
     let mut conn = pool.get().await.expect("admin connection");
     _connetto_courier_notices::table
         .select((

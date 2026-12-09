@@ -203,7 +203,7 @@ pub fn teams_line(teams: &[String]) -> String {
 
 /// `members: <count>`, the picked team's synced roster.
 #[must_use]
-pub fn members_line(members: &[String]) -> String {
+pub fn members_line<Member>(members: &[Member]) -> String {
     format!("members: {}", members.len())
 }
 

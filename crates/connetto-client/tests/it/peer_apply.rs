@@ -27,12 +27,14 @@ use super::peer_support::{
     hold_cursor, insert_order, manifest, order_rows, orders, orders_patch, orders_payload,
     provenance_of, pump_to, receiver, receiver_holding, stored_entries, write_board,
 };
+use connetto_test_harness::ids::user;
+
 use super::support::{self, Script};
 
 /// The author replica's schema: the same tables, no policies, so its own
 /// writes capture whatever it chooses, a `notes` table the receiver's build
 /// does not declare, and the `vocabulary` a shared receiver keeps in its store.
-const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner BLOB NOT NULL, \
                           status TEXT NOT NULL); \
                           CREATE TABLE boards (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
                           CREATE TABLE shares (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
@@ -44,7 +46,7 @@ const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT
 /// The receiver replica's source: the same tables behind translated
 /// policies, so a peer apply is judged as the author.
 const POLICY_SCHEMA: &str = "-- connetto:major 1\n \
-                             CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+                             CREATE TABLE orders (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
                              status TEXT NOT NULL); \
                              CREATE TABLE boards (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
                              CREATE TABLE shares (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
@@ -62,12 +64,12 @@ const POLICY_SCHEMA: &str = "-- connetto:major 1\n \
 /// `pairs` is open, its key declared in the other order than its columns.
 const POLICIES: &str = "CREATE POLICY orders_read ON orders FOR SELECT USING (true); \
                         CREATE POLICY orders_insert ON orders FOR INSERT \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_update ON orders FOR UPDATE \
-                        USING (owner = current_setting('app.user_id', true)) \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid) \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_delete ON orders FOR DELETE \
-                        USING (owner = current_setting('app.user_id', true)); \
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY boards_open ON boards FOR ALL USING (true) WITH CHECK (true); \
                         CREATE POLICY pairs_open ON pairs FOR ALL USING (true) WITH CHECK (true); \
                         CREATE POLICY shares_read ON shares FOR SELECT USING (true); \
@@ -81,7 +83,7 @@ where
     T::Error: core::fmt::Display,
 {
     diesel::update(orders::table.filter(orders::id.eq(id)))
-        .set((orders::owner.eq(owner), orders::status.eq(status)))
+        .set((orders::owner.eq(user(owner)), orders::status.eq(status)))
         .execute(conn.conn())
         .expect("update the order");
 }
@@ -137,14 +139,17 @@ async fn a_policy_passing_author_write_lands() {
             assert_eq!(record.key, vec![KeyValue::Int(1)]);
             assert_eq!(record.author, "author-a".as_bytes());
             assert_eq!(record.seq, 7);
-            assert_eq!(record.account, "peer-anna");
+            assert_eq!(
+                record.account,
+                connetto_test_harness::ids::user("peer-anna")
+            );
             assert_eq!(record.state, ProvisionalState::Provisional);
         }
         other => panic!("the entry should apply, it {other:?}"),
     }
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
     let record = recv
         .provenance("orders", &[KeyValue::Int(1)])
@@ -285,8 +290,8 @@ async fn receiver_owned_key_keeps_the_receiver_value(queued: bool) {
     assert_eq!(
         order_rows(&mut recv),
         vec![
-            (2, "r77".to_owned(), "mine".to_owned()),
-            (3, "peer-anna".to_owned(), "theirs".to_owned()),
+            (2, user("r77"), "mine".to_owned()),
+            (3, user("peer-anna"), "theirs".to_owned()),
         ]
     );
     let rows = recv.provisional_rows().expect("read the records");
@@ -349,7 +354,7 @@ async fn a_second_author_displaces_the_first_and_a_retraction_restores_it() {
     assert_eq!(record.displaced_seq, Some(7));
 
     recv.retract_peer_entry(
-        &b,
+        &b.key_id,
         &Retraction {
             seq: 8,
             cause: RetractCause::Conflict,
@@ -366,7 +371,10 @@ async fn a_second_author_displaces_the_first_and_a_retraction_restores_it() {
         .expect("the first author's provenance is restored");
     assert_eq!(record.author, "author-a".as_bytes());
     assert_eq!(record.seq, 7);
-    assert_eq!(record.account, "peer-anna");
+    assert_eq!(
+        record.account,
+        connetto_test_harness::ids::user("peer-anna")
+    );
     assert_eq!(record.state, ProvisionalState::Provisional);
     assert_eq!(record.displaced_author, None);
     // The retraction took its entry and left the first author's.
@@ -420,7 +428,7 @@ async fn a_retraction_inverts_a_delete_and_names_its_cause() {
     assert_eq!(record.seq, 9);
 
     recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 9,
             cause: RetractCause::Abandoned,
@@ -429,7 +437,7 @@ async fn a_retraction_inverts_a_delete_and_names_its_cause() {
     .expect("retract the delete");
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())],
+        vec![(1, user("peer-anna"), "open".to_owned())],
         "the inversion restores the deleted row"
     );
     let rows = recv.provisional_rows().expect("read the records");
@@ -479,7 +487,7 @@ async fn a_retraction_with_the_displaced_entry_gone_keeps_no_record() {
     // The key's record names the second entry, the first author displaced,
     // so the first author's retraction inverts nothing and raises nothing.
     recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Abandoned,
@@ -497,7 +505,7 @@ async fn a_retraction_with_the_displaced_entry_gone_keeps_no_record() {
     // the first author's value, and the displaced entry being gone the key
     // keeps no record.
     recv.retract_peer_entry(
-        &b,
+        &b.key_id,
         &Retraction {
             seq: 8,
             cause: RetractCause::Abandoned,
@@ -535,7 +543,7 @@ async fn a_retraction_with_the_displaced_entry_gone_keeps_no_record() {
     // A retraction of an entry the receiver never stored does nothing and
     // raises nothing.
     recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Abandoned,
@@ -673,7 +681,7 @@ async fn adjudication_at_a_frontier_moves_records_and_retains_entries() {
     // The rows stay: adjudication hands them to ordinary coverage.
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "closed".to_owned())]
+        vec![(1, user("peer-anna"), "closed".to_owned())]
     );
 }
 
@@ -760,10 +768,10 @@ async fn a_resync_reapplies_stored_entries_ahead_of_the_pending_writes() {
     assert_eq!(
         order_rows(&mut recv),
         vec![
-            (1, "peer-anna".to_owned(), "open".to_owned()),
-            (2, "r77".to_owned(), "mine".to_owned()),
-            (3, "peer-bob".to_owned(), "open".to_owned()),
-            (9, "r77".to_owned(), "kept".to_owned()),
+            (1, user("peer-anna"), "open".to_owned()),
+            (2, user("r77"), "mine".to_owned()),
+            (3, user("peer-bob"), "open".to_owned()),
+            (9, user("r77"), "kept".to_owned()),
         ]
     );
 
@@ -779,9 +787,9 @@ async fn a_resync_reapplies_stored_entries_ahead_of_the_pending_writes() {
     assert_eq!(
         order_rows(&mut recv),
         vec![
-            (1, "peer-anna".to_owned(), "open".to_owned()),
-            (2, "r77".to_owned(), "mine".to_owned()),
-            (3, "peer-bob".to_owned(), "open".to_owned()),
+            (1, user("peer-anna"), "open".to_owned()),
+            (2, user("r77"), "mine".to_owned()),
+            (3, user("peer-bob"), "open".to_owned()),
         ]
     );
     let rows = recv.provisional_rows().expect("read the records");
@@ -843,7 +851,7 @@ async fn a_retraction_of_an_insert_takes_the_row_away() {
     recv.apply_peer_entry(&a, &manifest(7, &bodies[0]), &bodies[0])
         .expect("apply the insert");
     recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Abandoned,
@@ -870,13 +878,13 @@ async fn a_retraction_of_an_insert_takes_the_row_away() {
 /// writes only their own rows of.
 const OWNED_ORDERS_SCHEMA: &str = "-- connetto:major 1\n \
                                    CREATE TABLE orders (id INTEGER PRIMARY KEY, \
-                                   owner TEXT NOT NULL, status TEXT NOT NULL); \
+                                   owner UUID NOT NULL, status TEXT NOT NULL); \
                                    ALTER TABLE orders ENABLE ROW LEVEL SECURITY;";
 
 /// Each person reads and writes only the orders they own.
 const OWNED_ORDERS_POLICIES: &str = "CREATE POLICY orders_owned ON orders \
-                                     USING (owner = current_setting('app.user_id', true)) \
-                                     WITH CHECK (owner = current_setting('app.user_id', true));";
+                                     USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid) \
+                                     WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 /// A retraction of a person's insert takes the row away on a receiver that
 /// cannot read it, since the author's own policies judged the insert.
@@ -915,7 +923,7 @@ async fn a_retraction_takes_away_a_row_the_receiver_cannot_read() {
     );
     assert_eq!(stored_orders(&mut recv), 1, "the author's order lands");
     recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Abandoned,
@@ -971,7 +979,7 @@ async fn an_update_or_delete_of_another_owners_row_is_refused() {
         );
         assert_eq!(
             order_rows(&mut recv),
-            vec![(1, "peer-bob".to_owned(), "open".to_owned())]
+            vec![(1, user("peer-bob"), "open".to_owned())]
         );
         let rows = recv.provisional_rows().expect("read the records");
         let record = provenance_of(&rows, "orders", &[KeyValue::Int(1)]).expect("bob's record");
@@ -1090,12 +1098,12 @@ async fn a_stored_body_that_is_no_captured_changeset_fails_the_retraction() {
     ] {
         rewrite_stored_bodies(&mut recv, &body);
         let err = recv
-            .retract_peer_entry(&a, &retraction)
+            .retract_peer_entry(&a.key_id, &retraction)
             .expect_err("the stored body is no changeset");
         assert!(err.to_string().contains(says), "{says}: {err}");
         assert_eq!(
             order_rows(&mut recv),
-            vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+            vec![(1, user("peer-anna"), "open".to_owned())]
         );
         assert_eq!(recv.provisional_rows().expect("read the records").len(), 1);
         assert_eq!(
@@ -1145,7 +1153,7 @@ async fn a_failed_entry_write_rolls_the_apply_back() {
     assert!(matches!(out, PeerApplyOutcome::Applied { .. }), "{out:?}");
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
 }
 
@@ -1169,7 +1177,7 @@ async fn a_verdict_whose_entry_cannot_go_changes_nothing() {
         )
         .expect("pin the entries");
     let retracted = recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Abandoned,
@@ -1185,7 +1193,7 @@ async fn a_verdict_whose_entry_cannot_go_changes_nothing() {
     }
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
     let rows = recv.provisional_rows().expect("read the records");
     let record = provenance_of(&rows, "orders", &[KeyValue::Int(1)]).expect("the record");
@@ -1226,7 +1234,7 @@ async fn a_holding_the_store_refuses_fails_every_peer_step() {
         .apply_peer_entry(&a, &manifest(8, &board), &board)
         .map(|_| ());
     let retracted = recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Abandoned,
@@ -1262,7 +1270,7 @@ async fn a_holding_the_store_refuses_fails_every_peer_step() {
     assert_eq!(board_rows(&mut recv), Vec::new());
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
     let rows = recv.provisional_rows().expect("read the records");
     let record = provenance_of(&rows, "orders", &[KeyValue::Int(1)]).expect("the record");
@@ -1304,7 +1312,7 @@ async fn a_record_the_store_refuses_fails_the_apply_and_the_verdicts() {
         .apply_peer_entry(&a, &manifest(8, &bodies[1]), &bodies[1])
         .map(|_| ());
     let retracted = recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Abandoned,
@@ -1325,7 +1333,7 @@ async fn a_record_the_store_refuses_fails_the_apply_and_the_verdicts() {
     assert_eq!(board_rows(&mut recv), Vec::new());
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
     let rows = recv.provisional_rows().expect("read the records");
     let record = provenance_of(&rows, "orders", &[KeyValue::Int(1)]).expect("the record");
@@ -1356,10 +1364,10 @@ async fn a_retraction_of_an_update_restores_the_changed_columns() {
     }
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "closed".to_owned())]
+        vec![(1, user("peer-anna"), "closed".to_owned())]
     );
     recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 8,
             cause: RetractCause::Conflict,
@@ -1368,7 +1376,7 @@ async fn a_retraction_of_an_update_restores_the_changed_columns() {
     .expect("retract the update");
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
     assert_eq!(
         stored_entries(&mut recv),
@@ -1403,7 +1411,7 @@ async fn unreadable_bookkeeping_fails_every_peer_step() {
             .batch_execute(&format!("ALTER TABLE {table} RENAME TO _connetto_hidden"))
             .expect("hide the bookkeeping");
         let applied = recv.apply_peer_entry(&a, &second, &bodies[1]).map(|_| ());
-        let retracted = recv.retract_peer_entry(&a, &retraction);
+        let retracted = recv.retract_peer_entry(&a.key_id, &retraction);
         let adjudicated = recv.adjudicate_peer_frontier(&a.key_id, 7);
         for (step, result) in [
             ("apply", applied),
@@ -1422,7 +1430,7 @@ async fn unreadable_bookkeeping_fails_every_peer_step() {
         assert_eq!(board_rows(&mut recv), Vec::new());
         assert_eq!(
             order_rows(&mut recv),
-            vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+            vec![(1, user("peer-anna"), "open".to_owned())]
         );
     }
     assert_eq!(
@@ -1512,7 +1520,10 @@ async fn an_entry_with_an_unkeyed_op_is_refused_whole() {
             Insert::from(keyed)
                 .set(0, Value::Integer(1))
                 .expect("id")
-                .set(1, Value::Text("peer-anna".to_owned()))
+                .set(
+                    1,
+                    Value::Blob(AsRef::<[u8; 16]>::as_ref(&user("peer-anna")).to_vec()),
+                )
                 .expect("owner")
                 .set(2, Value::Text("open".to_owned()))
                 .expect("status"),
@@ -1572,7 +1583,7 @@ async fn a_refused_undo_fails_the_retraction_whole() {
         cause: RetractCause::Abandoned,
     };
     let err = recv
-        .retract_peer_entry(&a, &retraction)
+        .retract_peer_entry(&a.key_id, &retraction)
         .expect_err("the undo is refused");
     assert!(
         err.to_string().contains("refused putting back"),
@@ -1580,7 +1591,7 @@ async fn a_refused_undo_fails_the_retraction_whole() {
     );
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
     let rows = recv.provisional_rows().expect("read the records");
     let record = provenance_of(&rows, "orders", &[KeyValue::Int(1)]).expect("the record");
@@ -1601,7 +1612,7 @@ async fn a_refused_undo_fails_the_retraction_whole() {
     recv.conn()
         .batch_execute("DROP TRIGGER keep_orders")
         .expect("take the undo again");
-    recv.retract_peer_entry(&a, &retraction)
+    recv.retract_peer_entry(&a.key_id, &retraction)
         .expect("retract the insert");
     assert_eq!(order_rows(&mut recv), Vec::new());
     assert_eq!(stored_entries(&mut recv), Vec::new());
@@ -1745,7 +1756,7 @@ async fn a_provisional_row_stays_until_its_verdict() {
     recv.tidy().expect("tidy");
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())],
+        vec![(1, user("peer-anna"), "open".to_owned())],
         "no subscription holds the row, its provisional record does"
     );
     recv.adjudicate_peer_frontier(&a.key_id, 7)
@@ -1818,8 +1829,8 @@ async fn a_beyond_history_resync_keeps_a_provisional_row() {
     assert_eq!(
         order_rows(&mut recv),
         vec![
-            (1, "r77".to_owned(), "x".to_owned()),
-            (2, "peer-anna".to_owned(), "open".to_owned()),
+            (1, user("r77"), "x".to_owned()),
+            (2, user("peer-anna"), "open".to_owned()),
         ],
         "the unheld row 3 goes and the provisional row 2 stays"
     );
@@ -1855,7 +1866,7 @@ async fn a_provisional_row_outlives_its_subscription() {
     recv.unsubscribe("a").await.expect("unsubscribe");
     assert_eq!(
         order_rows(&mut recv),
-        vec![(9, "peer-anna".to_owned(), "moved".to_owned())],
+        vec![(9, user("peer-anna"), "moved".to_owned())],
         "the ended subscription's row 8 goes, the provisional row 9 stays"
     );
 }
@@ -1882,7 +1893,7 @@ async fn a_retraction_releases_only_a_key_left_without_a_record() {
         seq,
         cause: RetractCause::Abandoned,
     };
-    recv.retract_peer_entry(&b, &retract(8))
+    recv.retract_peer_entry(&b.key_id, &retract(8))
         .expect("retract the second entry");
     recv.tidy().expect("tidy");
     assert_eq!(
@@ -1897,7 +1908,7 @@ async fn a_retraction_releases_only_a_key_left_without_a_record() {
         .expect("apply a third entry over the first");
     recv.adjudicate_peer_frontier(&a.key_id, 7)
         .expect("the first author's entry goes");
-    recv.retract_peer_entry(&b, &retract(9))
+    recv.retract_peer_entry(&b.key_id, &retract(9))
         .expect("retract the third entry");
     recv.tidy().expect("tidy");
     assert_eq!(
@@ -1913,17 +1924,17 @@ async fn shared_receiver() -> (ConnettoConnection<Script>, Script) {
     let script = Script::default();
     script.say(support::handshake_ack());
     let schema = SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::translate_shared::<String>(
             connetto_translate::Documents::new(
                 "-- connetto:major 1\n \
-         CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
          status TEXT NOT NULL); \
          CREATE TABLE vocabulary (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
          ALTER TABLE orders ENABLE ROW LEVEL SECURITY; \
          ALTER TABLE vocabulary ENABLE ROW LEVEL SECURITY;",
                 "CREATE POLICY orders_read ON orders FOR SELECT USING (true); \
          CREATE POLICY orders_insert ON orders FOR INSERT \
-         WITH CHECK (owner = current_setting('app.user_id', true)); \
+         WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
          CREATE POLICY vocabulary_open ON vocabulary FOR ALL USING (true) WITH CHECK (true);",
                 connetto_test_harness::FIXTURE_ROLES,
                 connetto_test_harness::FIXTURE_READER,
@@ -1988,7 +1999,7 @@ async fn a_peer_entry_reaches_a_shared_table_through_the_store() {
     );
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "open".to_owned())]
+        vec![(1, user("peer-anna"), "open".to_owned())]
     );
     let records = recv.provisional_rows().expect("read the records");
     assert!(provenance_of(&records, "vocabulary", &[KeyValue::Int(5)]).is_some());
@@ -2029,7 +2040,7 @@ async fn a_retraction_undoes_a_shared_row_in_the_store() {
     recv.apply_peer_entry(&a, &manifest(7, &body), &body)
         .expect("apply the entry");
     recv.retract_peer_entry(
-        &a,
+        &a.key_id,
         &Retraction {
             seq: 7,
             cause: RetractCause::Conflict,
@@ -2127,7 +2138,7 @@ async fn a_replacement_snapshot_is_no_verdict(reason: FullResyncReason) {
     );
     assert_eq!(
         order_rows(&mut recv),
-        vec![(1, "peer-anna".to_owned(), "taken".to_owned())],
+        vec![(1, user("peer-anna"), "taken".to_owned())],
         "{reason:?}: the author's value stands over the replacement's"
     );
     let rows = recv.provisional_rows().expect("read the records");

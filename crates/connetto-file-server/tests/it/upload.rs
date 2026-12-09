@@ -1131,9 +1131,10 @@ async fn commit_setter_failure_rolls_back_retry_succeeds() {
     let committed: bool = diesel_async::RunQueryDsl::get_result(
         diesel::sql_query(
             "SELECT committed FROM _cfs_manifests \
-             WHERE file_id = $1 AND uploaded_by = 'user:alice'",
+             WHERE file_id = $1 AND uploaded_by = $2",
         )
-        .bind::<diesel::sql_types::Bytea, _>(file_id.as_bytes().as_ref()),
+        .bind::<diesel::sql_types::Bytea, _>(file_id.as_bytes().as_ref())
+        .bind::<diesel::sql_types::Text, _>(format!("user:{}", crate::fixture::user("alice"))),
         &mut admin_conn,
     )
     .await
@@ -1305,7 +1306,7 @@ async fn recommit_of_committed_manifest_still_runs_the_setter() {
     let calls: i64 = diesel_async::RunQueryDsl::get_result(
         diesel::sql_query(
             "SELECT COUNT(*) AS calls FROM public.setter_calls \
-             WHERE p_file_id = $1 AND p_new_state = 'available' AND p_caller = 'alice'",
+             WHERE p_file_id = $1 AND p_new_state = 'available' AND p_caller = 'f7d8be13-2a72-5104-bd02-7a5964737a91'",
         )
         .bind::<diesel::sql_types::Bytea, _>(file_id.as_bytes().as_ref()),
         &mut admin_conn,

@@ -35,45 +35,38 @@ use crate::throttle::{AuthThrottle, ByteThrottle, Counters, HandleThrottle, Thro
 /// Fired from the spawned ban task, so an async close belongs on a spawned task
 /// inside the hook, exactly as
 /// [`SessionRevocationHook`](crate::authn::service::SessionRevocationHook) does.
-/// The argument is the identity's rendering, which is what the connection
-/// registry holds.
-pub type PersonCloseHook = Arc<dyn Fn(String) + Send + Sync>;
+pub type PersonCloseHook = Arc<dyn Fn(rosetta_uuid::Uuid) + Send + Sync>;
 
 /// Ends a banned identity's sessions inside the ban's own transaction, and
 /// closes them once it commits, so the server ends every session of it
 /// (R105 decision 8). The deployment points it at its auth service.
-pub trait BannedSessions<Id>: Send + Sync {
+pub trait BannedSessions: Send + Sync {
     /// End every live session of `user_id` on `transaction`, the ban's,
     /// answering the sessions ended. An error rolls the ban back.
     fn end<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        user_id: &'a Id,
+        user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Vec<SessionId>>;
 
     /// The ban's transaction committed, with `sessions` of `user_id` ended.
-    fn ended(&self, user_id: &Id, sessions: &[SessionId]);
+    fn ended(&self, user_id: &rosetta_uuid::Uuid, sessions: &[SessionId]);
 }
 
 /// Who a session belongs to, as this process saw it succeed.
-///
-/// Both forms are kept: the rendering because an `Id` guarantees no `Eq + Hash`,
-/// and the id itself because the enforcement callback must receive the same type
-/// the application sees everywhere else.
 #[derive(Debug)]
-struct Owner<Id> {
-    rendering: String,
-    id: Id,
+struct Owner {
+    id: rosetta_uuid::Uuid,
     seen: Instant,
 }
 
 /// The per-person tallies, one per signal.
 #[derive(Debug)]
 struct PersonTallies {
-    refused_grants: Counters<String>,
-    unresolvable_subscriptions: Counters<String>,
-    rejected_writes: Counters<String>,
-    failed_renewals: Counters<String>,
+    refused_grants: Counters<rosetta_uuid::Uuid>,
+    unresolvable_subscriptions: Counters<rosetta_uuid::Uuid>,
+    rejected_writes: Counters<rosetta_uuid::Uuid>,
+    failed_renewals: Counters<rosetta_uuid::Uuid>,
 }
 
 impl PersonTallies {
@@ -86,7 +79,7 @@ impl PersonTallies {
         }
     }
 
-    const fn of(&self, signal: Signal) -> &Counters<String> {
+    const fn of(&self, signal: Signal) -> &Counters<rosetta_uuid::Uuid> {
         match signal {
             Signal::RefusedGrant => &self.refused_grants,
             Signal::UnresolvableSubscription => &self.unresolvable_subscriptions,
@@ -125,12 +118,12 @@ impl ConnectionTallies {
 }
 
 /// The ban list and the owner pool its reads and writes run on.
-struct BanList<Id> {
+struct BanList {
     pool: Pool<AsyncPgConnection>,
-    store: Arc<dyn BanStore<Id>>,
+    store: Arc<dyn BanStore>,
 }
 
-impl<Id> Clone for BanList<Id> {
+impl Clone for BanList {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
@@ -139,7 +132,7 @@ impl<Id> Clone for BanList<Id> {
     }
 }
 
-impl<Id: 'static> BanList<Id> {
+impl BanList {
     /// An owner connection for one read or write of the list.
     async fn connection(
         &self,
@@ -155,13 +148,10 @@ impl<Id: 'static> BanList<Id> {
     /// sessions ended.
     async fn impose(
         &self,
-        ban: NewBan<Id>,
-        banned: Option<&dyn BannedSessions<Id>>,
-    ) -> Result<Vec<SessionId>, BanError>
-    where
-        Id: Clone + Send + Sync,
-    {
-        let user_id = ban.user_id.clone();
+        ban: NewBan,
+        banned: Option<&dyn BannedSessions>,
+    ) -> Result<Vec<SessionId>, BanError> {
+        let user_id = ban.user_id;
         let mut connection = self.connection().await?;
         connection
             .transaction::<_, BanError, _>(async move |connection| {
@@ -182,27 +172,27 @@ impl<Id: 'static> BanList<Id> {
 /// without a ban list connetto has no table to write, since the table is the
 /// deployment's and connetto emits no DDL, so a crossing is logged and nothing
 /// else. The per-connection close needs no table and works regardless.
-pub struct RequestGuard<Id> {
+pub struct RequestGuard {
     handles: HandleThrottle,
     auth: AuthThrottle,
     bytes: ByteThrottle,
-    owners: Mutex<HashMap<SessionId, Owner<Id>>>,
+    owners: Mutex<HashMap<SessionId, Owner>>,
     abuse: AbuseConfig,
     person_retain: Duration,
     key_cap: usize,
     person: PersonTallies,
     connection: ConnectionTallies,
-    bans: Option<BanList<Id>>,
-    enforcement: Option<Arc<dyn EnforcementPolicy<Id>>>,
-    audit: OnceLock<AuditHook<Id>>,
+    bans: Option<BanList>,
+    enforcement: Option<Arc<dyn EnforcementPolicy>>,
+    audit: OnceLock<AuditHook>,
     close: OnceLock<PersonCloseHook>,
-    banned: OnceLock<Arc<dyn BannedSessions<Id>>>,
+    banned: OnceLock<Arc<dyn BannedSessions>>,
     reader: Option<ReaderGate>,
 }
 
 // Hand-written because four fields are trait objects. What a reader wants is
 // the thresholds and which collaborators are attached.
-impl<Id> core::fmt::Debug for RequestGuard<Id> {
+impl core::fmt::Debug for RequestGuard {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RequestGuard")
             .field("abuse", &self.abuse)
@@ -216,19 +206,13 @@ impl<Id> core::fmt::Debug for RequestGuard<Id> {
     }
 }
 
-impl<Id> Default for RequestGuard<Id>
-where
-    Id: Clone + core::fmt::Display + Send + Sync + 'static,
-{
+impl Default for RequestGuard {
     fn default() -> Self {
         Self::new(ThrottleConfig::default(), AbuseConfig::default())
     }
 }
 
-impl<Id> RequestGuard<Id>
-where
-    Id: Clone + core::fmt::Display + Send + Sync + 'static,
-{
+impl RequestGuard {
     /// Build every counter for `throttle` and `abuse`.
     #[must_use]
     pub fn new(throttle: ThrottleConfig, abuse: AbuseConfig) -> Self {
@@ -261,7 +245,7 @@ where
     /// one connetto cannot ban and cannot refuse a banned caller at the
     /// handshake, so a crossing is only logged.
     #[must_use]
-    pub fn with_bans(mut self, pool: Pool<AsyncPgConnection>, bans: Arc<dyn BanStore<Id>>) -> Self {
+    pub fn with_bans(mut self, pool: Pool<AsyncPgConnection>, bans: Arc<dyn BanStore>) -> Self {
         self.bans = Some(BanList { pool, store: bans });
         self
     }
@@ -269,7 +253,7 @@ where
     /// Attach the application's answer to a crossing. Without one connetto uses
     /// its own proposal, which is a permanent ban.
     #[must_use]
-    pub fn with_enforcement(mut self, policy: Arc<dyn EnforcementPolicy<Id>>) -> Self {
+    pub fn with_enforcement(mut self, policy: Arc<dyn EnforcementPolicy>) -> Self {
         self.enforcement = Some(policy);
         self
     }
@@ -310,7 +294,7 @@ where
     ///
     /// A second call is ignored, matching the sink on
     /// [`AuthService`](crate::AuthService).
-    pub fn set_audit_hook(&self, hook: AuditHook<Id>) {
+    pub fn set_audit_hook(&self, hook: AuditHook) {
         let _ = self.audit.set(hook);
     }
 
@@ -319,7 +303,7 @@ where
     ///
     /// Here rather than on the session manager because the sink is already
     /// attached here, so a producer needs no second wiring point.
-    pub(crate) fn record(&self, event: AuthEvent<Id>) {
+    pub(crate) fn record(&self, event: AuthEvent) {
         if let Some(audit) = self.audit.get() {
             audit(event);
         }
@@ -333,7 +317,7 @@ where
 
     /// Attach what ends each banned identity's sessions in the ban's
     /// transaction, once, after the auth service exists.
-    pub fn set_banned_sessions(&self, banned: Arc<dyn BannedSessions<Id>>) {
+    pub fn set_banned_sessions(&self, banned: Arc<dyn BannedSessions>) {
         let _ = self.banned.set(banned);
     }
 
@@ -364,7 +348,7 @@ where
 
     /// Record that `session` belongs to `account`, learned from an attempt that
     /// succeeded, so a later failure naming it can be attributed.
-    pub(crate) fn learn_owner(&self, session: SessionId, account: &Id) {
+    pub(crate) fn learn_owner(&self, session: SessionId, account: &rosetta_uuid::Uuid) {
         let now = Instant::now();
         let retain = self.auth.retain();
         let mut owners = self.owners.lock().expect("guard owners poisoned");
@@ -372,8 +356,7 @@ where
         owners.insert(
             session,
             Owner {
-                rendering: account.to_string(),
-                id: account.clone(),
+                id: *account,
                 seen: now,
             },
         );
@@ -382,10 +365,7 @@ where
     /// Whether renewals naming `session` are already refused.
     pub(crate) fn refresh_blocked(&self, session: SessionId) -> Option<Duration> {
         let owner = self.owner_of(session);
-        self.auth.refresh_blocked(
-            session,
-            owner.as_ref().map(|(rendering, _)| rendering.as_str()),
-        )
+        self.auth.refresh_blocked(session, owner.as_ref())
     }
 
     /// Report one failed renewal naming `session`, returning the wait when a
@@ -397,11 +377,8 @@ where
     /// to avoid.
     pub(crate) fn refresh_failed(&self, session: SessionId) -> Option<Duration> {
         let owner = self.owner_of(session);
-        let wait = self.auth.refresh_failed(
-            session,
-            owner.as_ref().map(|(rendering, _)| rendering.as_str()),
-        );
-        if let Some((_, id)) = owner {
+        let wait = self.auth.refresh_failed(session, owner.as_ref());
+        if let Some(id) = owner {
             self.person_signal(&id, session, Signal::FailedRenewal, 1);
         }
         wait
@@ -409,17 +386,17 @@ where
 
     /// Report `refusals` refused share keys, attributed to the caller the
     /// handshake resolved.
-    pub(crate) fn refused_grants(&self, caller: Caller<'_, Id>, refusals: u32) -> Reaction {
+    pub(crate) fn refused_grants(&self, caller: Caller<'_>, refusals: u32) -> Reaction {
         self.signal(caller, Signal::RefusedGrant, refusals)
     }
 
     /// Report one subscription naming a table or column that does not resolve.
-    pub(crate) fn unresolvable_subscription(&self, caller: Caller<'_, Id>) -> Reaction {
+    pub(crate) fn unresolvable_subscription(&self, caller: Caller<'_>) -> Reaction {
         self.signal(caller, Signal::UnresolvableSubscription, 1)
     }
 
     /// Report one write the policy rejected.
-    pub(crate) fn rejected_write(&self, caller: Caller<'_, Id>) -> Reaction {
+    pub(crate) fn rejected_write(&self, caller: Caller<'_>) -> Reaction {
         self.signal(caller, Signal::RejectedWrite, 1)
     }
 
@@ -447,7 +424,10 @@ where
     /// Fails closed: an unreadable list is an error rather than an absence, so a
     /// ban can never lapse because a table was briefly unreadable, and an
     /// attacker who can cause an outage cannot suspend their own ban.
-    pub(crate) async fn banned(&self, user_id: &Id) -> Result<Option<Ban>, BanError> {
+    pub(crate) async fn banned(
+        &self,
+        user_id: &rosetta_uuid::Uuid,
+    ) -> Result<Option<Ban>, BanError> {
         let Some(bans) = self.bans.as_ref() else {
             return Ok(None);
         };
@@ -461,7 +441,7 @@ where
 
     /// The ban list a sign-in reads inside its own transaction, `None` when
     /// none is attached.
-    pub(crate) fn ban_store(&self) -> Option<&dyn BanStore<Id>> {
+    pub(crate) fn ban_store(&self) -> Option<&dyn BanStore> {
         self.bans.as_ref().map(|bans| &*bans.store)
     }
 
@@ -474,7 +454,7 @@ where
     /// # Errors
     ///
     /// [`BanError`] if the ban list cannot be reached.
-    pub async fn lift_ban(&self, user_id: &Id) -> Result<bool, BanError> {
+    pub async fn lift_ban(&self, user_id: &rosetta_uuid::Uuid) -> Result<bool, BanError> {
         let Some(bans) = self.bans.as_ref() else {
             return Ok(false);
         };
@@ -489,7 +469,7 @@ where
         if let Some(audit) = self.audit.get() {
             audit(AuthEvent::new(
                 ban.session,
-                Some(user_id.clone()),
+                Some(*user_id),
                 AuthOp::BanLifted,
             ));
         }
@@ -497,18 +477,18 @@ where
     }
 
     /// The account `session` belongs to, when this process has seen it succeed.
-    fn owner_of(&self, session: SessionId) -> Option<(String, Id)> {
+    fn owner_of(&self, session: SessionId) -> Option<rosetta_uuid::Uuid> {
         let now = Instant::now();
         let retain = self.auth.retain();
         let owners = self.owners.lock().expect("guard owners poisoned");
         owners
             .get(&session)
             .filter(|owner| now.saturating_duration_since(owner.seen) < retain)
-            .map(|owner| (owner.rendering.clone(), owner.id.clone()))
+            .map(|owner| owner.id)
     }
 
     /// Route one signal to the tier that can act on it.
-    fn signal(&self, caller: Caller<'_, Id>, signal: Signal, times: u32) -> Reaction {
+    fn signal(&self, caller: Caller<'_>, signal: Signal, times: u32) -> Reaction {
         if times == 0 {
             return Reaction::Continue;
         }
@@ -527,14 +507,19 @@ where
     /// the `sid` claim inside the access token, minted fresh at every login, so
     /// keying there would let a signed-in caller clear every tally by signing
     /// out and back in and would give one person on three devices three tallies.
-    fn person_signal(&self, user: &Id, session: SessionId, signal: Signal, times: u32) {
+    fn person_signal(
+        &self,
+        user: &rosetta_uuid::Uuid,
+        session: SessionId,
+        signal: Signal,
+        times: u32,
+    ) {
         let limit = self.abuse.person().limit(signal);
-        let key = user.to_string();
         let now = Instant::now();
         let mut crossed = None;
         for _ in 0..times {
             let count = self.person.of(signal).tally(
-                &key,
+                user,
                 Some(limit.window()),
                 self.person_retain,
                 self.key_cap,
@@ -550,7 +535,7 @@ where
             return;
         };
         self.enforce(Crossing {
-            user_id: user.clone(),
+            user_id: *user,
             session,
             signal,
             limit: limit.max(),
@@ -593,7 +578,7 @@ where
 
     /// Ask what the crossing costs and carry the answer out, off the caller's
     /// path.
-    fn enforce(&self, crossing: Crossing<Id>) {
+    fn enforce(&self, crossing: Crossing) {
         let Some(bans) = self.bans.clone() else {
             tracing::warn!(
                 user = %crossing.user_id,
@@ -631,7 +616,7 @@ where
                 crossing.limit,
                 crossing.window.as_secs()
             );
-            let ban = NewBan::starting_now(crossing.user_id.clone(), crossing.session, reason, ttl);
+            let ban = NewBan::starting_now(crossing.user_id, crossing.session, reason, ttl);
             let ended = match bans.impose(ban, banned.as_deref()).await {
                 Ok(ended) => ended,
                 Err(error) => {
@@ -654,7 +639,7 @@ where
             if let Some(audit) = audit {
                 audit(AuthEvent::new(
                     crossing.session,
-                    Some(crossing.user_id.clone()),
+                    Some(crossing.user_id),
                     AuthOp::Banned,
                 ));
             }
@@ -665,7 +650,7 @@ where
             // connections it holds until they end on their own, which defeats
             // "immediately" for a transport whose connections are long lived.
             if let Some(close) = close {
-                close(crossing.user_id.to_string());
+                close(crossing.user_id);
             } else {
                 tracing::warn!(
                     user = %crossing.user_id,
@@ -687,7 +672,7 @@ mod tests {
         SessionId::from_uuid(uuid::Uuid::new_v4())
     }
 
-    fn guard(person: u32, connection: u32) -> RequestGuard<String> {
+    fn guard(person: u32, connection: u32) -> RequestGuard {
         let abuse = AbuseLimits::new()
             .with_person(PersonLimits::new().with_unresolvable_subscriptions(person, MINUTE))
             .with_connection(ConnectionLimits::new().with_unresolvable_subscriptions(connection))
@@ -701,7 +686,7 @@ mod tests {
     async fn an_unidentified_caller_is_closed_on_its_connection_threshold() {
         let guard = guard(10, 2);
         let session = handle();
-        let caller = Caller::<String> {
+        let caller = Caller {
             session,
             user: None,
         };
@@ -714,7 +699,7 @@ mod tests {
     async fn forgetting_a_connection_returns_its_allowance() {
         let guard = guard(10, 2);
         let session = handle();
-        let caller = Caller::<String> {
+        let caller = Caller {
             session,
             user: None,
         };
@@ -732,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn an_identified_caller_is_not_closed_by_the_connection_tier() {
         let guard = guard(10, 2);
-        let user = "alice".to_owned();
+        let user = connetto_test_harness::ids::user("alice");
         let caller = Caller {
             session: handle(),
             user: Some(&user),
@@ -752,7 +737,7 @@ mod tests {
     #[tokio::test]
     async fn two_handles_of_one_person_share_a_tally() {
         let guard = guard(2, 1);
-        let user = "alice".to_owned();
+        let user = connetto_test_harness::ids::user("alice");
         let first = Caller {
             session: handle(),
             user: Some(&user),
@@ -769,11 +754,11 @@ mod tests {
         // The same two handles with no identity are two separate tallies, which
         // is the contrast that makes the pairing above meaningful: each gets its
         // own per-connection allowance of one.
-        let anon_first = Caller::<String> {
+        let anon_first = Caller {
             session: first.session,
             user: None,
         };
-        let anon_second = Caller::<String> {
+        let anon_second = Caller {
             session: second.session,
             user: None,
         };
@@ -789,10 +774,15 @@ mod tests {
     async fn no_ban_list_means_no_ban() {
         let guard = guard(2, 1);
         assert!(!guard.bans_configured());
-        assert!(!guard.lift_ban(&"alice".to_owned()).await.expect("lift"));
+        assert!(
+            !guard
+                .lift_ban(&connetto_test_harness::ids::user("alice"))
+                .await
+                .expect("lift")
+        );
         assert!(
             guard
-                .banned(&"alice".to_owned())
+                .banned(&connetto_test_harness::ids::user("alice"))
                 .await
                 .expect("check")
                 .is_none()

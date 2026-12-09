@@ -205,7 +205,11 @@ async fn a_live_identity_undoes_a_closed_identitys_shared_queue() {
     assert_eq!(ids(&mut alice), [1, 5]);
     alice
         .forget_shared_identity(
-            &connetto_client::replica_db_name(REPLICA_PREFIX, &"bob").unwrap(),
+            &connetto_client::replica_db_name(
+                REPLICA_PREFIX,
+                &connetto_test_harness::ids::user("bob"),
+            )
+            .unwrap(),
             pending.changesets.iter().map(Vec::as_slice),
         )
         .unwrap();

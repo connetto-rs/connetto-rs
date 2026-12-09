@@ -37,8 +37,8 @@ use crate::write_target::PgWriteTarget;
 /// deployment's to wire, a shared handle or two reads of one pool.
 pub struct ManagerBuilder<Snap, Auth, D, C, O, S>
 where
-    Snap: SnapshotSource<D::Id>,
-    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
+    Snap: SnapshotSource,
+    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -48,10 +48,10 @@ where
     materializer: Materializer<ParserDB, RuntimeWritableCatalog, C>,
     snapshot_source: Snap,
     auth: Auth,
-    authority: Arc<dyn HandshakeAuthority<D::Id>>,
+    authority: Arc<dyn HandshakeAuthority>,
     connector: C,
     target: PgWriteTarget<D>,
-    guard: Option<Arc<RequestGuard<D::Id>>>,
+    guard: Option<Arc<RequestGuard>>,
     session: Option<SessionConfig>,
     oplog: O,
     watchers: WatcherContext,
@@ -59,13 +59,13 @@ where
     signer: S,
     withdrawal_source: Option<Snap>,
     bot_registry: Option<PgBotRegistry<D::Bots>>,
-    push_store: Option<Arc<dyn crate::push::PushStore<D::Id>>>,
+    push_store: Option<Arc<dyn crate::push::PushStore>>,
 }
 
 impl<Snap, Auth, D, C> ManagerBuilder<Snap, Auth, D, C, InMemoryOplog, NoSigner>
 where
-    Snap: SnapshotSource<D::Id>,
-    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
+    Snap: SnapshotSource,
+    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -77,7 +77,7 @@ where
         materializer: Materializer<ParserDB, RuntimeWritableCatalog, C>,
         snapshot_source: Snap,
         auth: Auth,
-        authority: Arc<dyn HandshakeAuthority<D::Id>>,
+        authority: Arc<dyn HandshakeAuthority>,
         connector: C,
         target: PgWriteTarget<D>,
     ) -> Self {
@@ -103,8 +103,8 @@ where
 
 impl<Snap, Auth, D, C, O, S> ManagerBuilder<Snap, Auth, D, C, O, S>
 where
-    Snap: SnapshotSource<D::Id>,
-    Auth: PolicyReach<Watcher = Watcher<D::Id, String>, Backend = Postgres>,
+    Snap: SnapshotSource,
+    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -113,7 +113,7 @@ where
 {
     /// The counters the server meters and tallies against.
     #[must_use]
-    pub fn with_guard(mut self, guard: Arc<RequestGuard<D::Id>>) -> Self {
+    pub fn with_guard(mut self, guard: Arc<RequestGuard>) -> Self {
         self.guard = Some(guard);
         self
     }
@@ -139,7 +139,7 @@ where
     ///
     /// The manager uses it only when its session configuration turns push on.
     #[must_use]
-    pub fn with_push_store(mut self, store: Arc<dyn crate::push::PushStore<D::Id>>) -> Self {
+    pub fn with_push_store(mut self, store: Arc<dyn crate::push::PushStore>) -> Self {
         self.push_store = Some(store);
         self
     }
@@ -261,7 +261,6 @@ where
         Auth: 'static,
         Auth::Error: core::fmt::Display + FailedAuthorization,
         C: 'static,
-        D::Id: core::fmt::Display + Clone + Send + Sync + 'static,
         O: 'static,
         S: 'static,
         crate::session::ConnettoManager<Snap, Auth, D, C, O, S>: Send + Sync,

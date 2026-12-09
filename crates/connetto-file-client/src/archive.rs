@@ -43,7 +43,7 @@ struct ChunkRecord {
 struct CustodyRecord {
     /// The provisional row author's key id in lowercase hex.
     author_key: Option<String>,
-    owner: Option<String>,
+    owner: Option<rosetta_uuid::Uuid>,
     settled_seen_at: Option<i64>,
 }
 
@@ -63,7 +63,7 @@ pub(crate) struct Custody {
     /// The key id of the provisional row's author.
     pub(crate) author_key: Option<[u8; 32]>,
     /// The account a carried upload credits.
-    pub(crate) owner: Option<String>,
+    pub(crate) owner: Option<rosetta_uuid::Uuid>,
     /// When the exporting device learned the row settled, in Unix seconds.
     pub(crate) settled_seen_at: Option<i64>,
 }
@@ -98,7 +98,7 @@ pub(crate) fn declare_content(files: &[Carried]) -> Result<ContentDeclaration, C
                 .collect(),
             custody: carried.custody.as_ref().map(|custody| CustodyRecord {
                 author_key: custody.author_key.as_ref().map(hex),
-                owner: custody.owner.clone(),
+                owner: custody.owner,
                 settled_seen_at: custody.settled_seen_at,
             }),
         })

@@ -65,7 +65,12 @@ async fn serve(fixture: &Fixture, every: Duration) -> Server {
 
 async fn connect(server: &Server) -> Client {
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     client
 }
 

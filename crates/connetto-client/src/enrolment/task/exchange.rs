@@ -262,7 +262,7 @@ impl<L: Link> Run<L> {
     ) {
         let author = PeerAuthor {
             key_id: peer.key().as_bytes().to_vec(),
-            account: peer.account().to_owned(),
+            account: peer.account(),
             bot_list,
         };
         let cursor = match self.link.peer_cursor(author.key_id.clone()).await {

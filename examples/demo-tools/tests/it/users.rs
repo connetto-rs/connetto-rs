@@ -18,12 +18,12 @@ diesel::define_sql_function! {
 }
 
 /// Read account ids as an authenticated caller with the wildcard bot list.
-async fn visible_to(reader_url: &str, caller: &str) -> Vec<String> {
+async fn visible_to(reader_url: &str, caller: &rosetta_uuid::Uuid) -> Vec<rosetta_uuid::Uuid> {
     let mut connection = AsyncPgConnection::establish(reader_url)
         .await
         .expect("the reader connects");
     diesel::select((
-        set_config("app.user_id", caller, false),
+        set_config("app.user_id", caller.to_string(), false),
         set_config(
             connetto_core::schema::BOT_LIST_SETTING,
             connetto_core::schema::BOT_LIST_WILDCARD,
@@ -71,7 +71,7 @@ async fn a_sign_in_registers_its_account_once_and_teammates_read_it() {
     let (_, alice, _) = mint_tokens(&base, "alice").await;
     assert_eq!(
         alice,
-        deterministic_uuid(idp.issuer(), "alice").to_string(),
+        deterministic_uuid(idp.issuer(), "alice"),
         "the account keeps the id the default hooks answer"
     );
     let (_, again, _) = mint_tokens(&base, "alice").await;
@@ -80,16 +80,16 @@ async fn a_sign_in_registers_its_account_once_and_teammates_read_it() {
     let (_, carol, _) = mint_tokens(&base, "carol").await;
 
     let mut connection = provisioned.fixture.admin().get().await.expect("the owner");
-    let mut rows: Vec<(String, String)> = users::table
+    let mut rows: Vec<(rosetta_uuid::Uuid, String)> = users::table
         .select((users::id, users::login_name))
         .load(&mut connection)
         .await
         .expect("read the users");
     rows.sort();
     let mut expected = vec![
-        (alice.clone(), "alice".to_owned()),
-        (bob.clone(), "bob".to_owned()),
-        (carol.clone(), "carol".to_owned()),
+        (alice, "alice".to_owned()),
+        (bob, "bob".to_owned()),
+        (carol, "carol".to_owned()),
     ];
     expected.sort();
     assert_eq!(rows, expected, "one row per account, named by its subject");
@@ -108,7 +108,7 @@ async fn a_sign_in_registers_its_account_once_and_teammates_read_it() {
         DEMO_DEPLOYMENT.reader_role,
         DEMO_DEPLOYMENT.reader_role,
     );
-    let mut crew = vec![alice.clone(), bob.clone()];
+    let mut crew = vec![alice, bob];
     crew.sort();
     assert_eq!(
         visible_to(&reader, &alice).await,
@@ -117,7 +117,7 @@ async fn a_sign_in_registers_its_account_once_and_teammates_read_it() {
     );
     assert_eq!(
         visible_to(&reader, &carol).await,
-        vec![carol.clone()],
+        vec![carol],
         "carol, alone in her team, reads only her own"
     );
 }

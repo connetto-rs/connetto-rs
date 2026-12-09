@@ -20,7 +20,12 @@ use super::{
 use crate::support::{self, NeverDial, SharedKeys};
 
 fn snapshot_of(schema: &SyncSchema, rows: &[(i64, &str, i64)]) -> Snapshot {
-    Snapshot::new(ALICE, schema.version(), seed(rows)).expect("the identity serializes")
+    Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        schema.version(),
+        seed(rows),
+    )
+    .expect("the identity serializes")
 }
 
 async fn boot_from<KS>(
@@ -32,7 +37,12 @@ async fn boot_from<KS>(
 where
     KS: ReplicaKeyStore<Error = ClientError> + Send + 'static,
 {
-    let snapshot = Snapshot::new(ALICE, schema.version(), seed).expect("the identity serializes");
+    let snapshot = Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        schema.version(),
+        seed,
+    )
+    .expect("the identity serializes");
     ClientBuilder::new(schema, NeverDial::<Script>::default())
         .standalone(snapshot)
         .durable(DataDir::new(dir), key_store)
@@ -395,8 +405,12 @@ async fn a_running_client_keeps_its_writes_across_a_reload() {
 async fn a_boot_that_stopped_before_its_seed_landed_boots_again() {
     let dir = tempfile::tempdir().expect("a data directory");
     let keys = SharedKeys::default();
-    let broken = Snapshot::new(ALICE, schema().version(), b"not zstd".to_vec())
-        .expect("the identity serializes");
+    let broken = Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        schema().version(),
+        b"not zstd".to_vec(),
+    )
+    .expect("the identity serializes");
     let refused = ClientBuilder::new(schema(), NeverDial::<Script>::default())
         .standalone(broken)
         .durable(DataDir::new(dir.path()), keys.clone())

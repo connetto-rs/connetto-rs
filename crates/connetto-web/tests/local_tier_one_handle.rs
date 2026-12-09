@@ -136,8 +136,11 @@ async fn connect_at(
 ) -> Result<ConnettoConnection<FakeTransport>, ClientError> {
     ClientBuilder::new(schema, once(FakeTransport::accepting()))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:tester"), "tester")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("tester"))),
+                &user("tester"),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(
             At {
@@ -161,8 +164,11 @@ async fn open_at(
 ) -> Result<ConnettoConnection<FakeTransport>, ClientError> {
     ClientBuilder::new(schema, once(FakeTransport::accepting()))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:tester"), "tester")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("tester"))),
+                &user("tester"),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(
             At {
@@ -318,4 +324,8 @@ async fn the_replica_clock_works_in_the_browser() {
         "the replica clock reads {} seconds, which is not a real time",
         now.secs
     );
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

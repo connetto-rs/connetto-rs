@@ -26,7 +26,7 @@ wasm_bindgen_test_configure!(run_in_dedicated_worker);
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -37,12 +37,12 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     quantity: i64,
     created_at: String,
 }
 
-async fn connect(token: String, identity: String) -> ConnettoConnection<BrowserSocket> {
+async fn connect(token: String, identity: rosetta_uuid::Uuid) -> ConnettoConnection<BrowserSocket> {
     let transport = BrowserSocket::connect(DEMO_WS_URL)
         .await
         .expect("connect to connetto-server");
@@ -57,8 +57,7 @@ async fn connect(token: String, identity: String) -> ConnettoConnection<BrowserS
 async fn page_live_query_reloads_on_another_clients_write() {
     let (token, identity) = common::mint_session().await;
     // The observing client runs in a dedicated worker, same as the data tier.
-    let (observer, pump) =
-        ConnettoClient::with_pump(connect(token.clone(), identity.clone()).await);
+    let (observer, pump) = ConnettoClient::with_pump(connect(token.clone(), identity).await);
     wasm_bindgen_futures::spawn_local(pump);
     let mut live: LiveQuery<Order> = orders::table
         .order(orders::id)
@@ -73,7 +72,7 @@ async fn page_live_query_reloads_on_another_clients_write() {
     // superseding the observer's. Same fixed user, so it owns what it writes
     // and the observer, that user too, is allowed to see it.
     let (writer_token, _) = common::mint_session().await;
-    let mut writer = connect(writer_token, identity.clone()).await;
+    let mut writer = connect(writer_token, identity).await;
     let before: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
         .select(orders::id)
         .load::<rosetta_uuid::Uuid>(writer.conn())
@@ -81,10 +80,7 @@ async fn page_live_query_reloads_on_another_clients_write() {
         .into_iter()
         .collect();
     diesel::insert_into(orders::table)
-        .values((
-            orders::owner_id.eq(identity.as_str()),
-            orders::quantity.eq(5_i64),
-        ))
+        .values((orders::owner_id.eq(identity), orders::quantity.eq(5_i64)))
         .execute(writer.conn())
         .expect("writer insert");
     let id: rosetta_uuid::Uuid = orders::table

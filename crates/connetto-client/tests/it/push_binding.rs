@@ -236,8 +236,11 @@ async fn push_binding_background_run_attaches_background() {
     )
     .with_dialer(dialer)
     .signed_in(
-        connetto_client::HeldCredential::new(connetto_client::Grant::new("user:push"), "push")
-            .expect("credential"),
+        connetto_client::HeldCredential::new(
+            connetto_client::Grant::new("user:ec6be4dd-d3b1-59e8-ac39-d20d5d456e24"),
+            &connetto_test_harness::ids::user("push"),
+        )
+        .expect("credential"),
     )
     .durable(
         directory.path(),

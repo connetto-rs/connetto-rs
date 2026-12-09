@@ -250,7 +250,10 @@ impl Peer {
             if let ControlMessage::Handshake(hello) =
                 self.control(bound, "recovery handshake").await
             {
-                assert_eq!(hello.grants, vec![Grant::new("user:audit")]);
+                assert_eq!(
+                    hello.grants,
+                    vec![Grant::new(format!("user:{}", user("audit")))]
+                );
                 return;
             }
         }
@@ -321,7 +324,11 @@ impl Harness {
                     FirstThen::new(initial, || ready(Err(FakeTransportError::Closed))),
                 )
                 .signed_in(
-                    HeldCredential::new(Grant::new("user:audit"), "audit").expect("audit identity"),
+                    HeldCredential::new(
+                        Grant::new(format!("user:{}", user("audit"))),
+                        &user("audit"),
+                    )
+                    .expect("audit identity"),
                 )
                 .connect_driven(),
             )
@@ -507,4 +514,8 @@ impl Tab {
             }
         }
     }
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

@@ -424,7 +424,7 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
         "DROP TABLE IF EXISTS _connetto_writers",
         OWNED_PG_DDL,
         "ALTER TABLE owned ENABLE ROW LEVEL SECURITY",
-        "CREATE POLICY owned_p ON owned USING (owner = current_setting('app.user_id', true))",
+        "CREATE POLICY owned_p ON owned USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid)",
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') \
          THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
         "GRANT USAGE ON SCHEMA public TO app_reader",
@@ -441,7 +441,11 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
     )
     .await;
     provision_cap_policies(&pool, OWNED_PG_DDL, OWNED_POLICIES).await;
-    exec(&pool, "INSERT INTO owned VALUES (1, 'alice', 'seed')").await;
+    exec(
+        &pool,
+        "INSERT INTO owned VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'seed')",
+    )
+    .await;
     fixture.start_replication(&["owned"]).await;
     fixture.provision_auth_tables().await;
     fixture

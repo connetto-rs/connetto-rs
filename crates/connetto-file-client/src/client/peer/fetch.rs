@@ -73,7 +73,7 @@ pub(super) struct Fetch {
     pub(super) purpose: Purpose,
     /// The account the holder's last manifest run named its custody copy
     /// uploaded for.
-    pub(super) owner: Option<String>,
+    pub(super) owner: Option<rosetta_uuid::Uuid>,
 }
 
 /// What a fetch is for, which sets its queue, its holders and its end.
@@ -375,7 +375,7 @@ where
         manifest: &Manifest,
         budget: u64,
         takes_over: bool,
-        owner: Option<String>,
+        owner: Option<rosetta_uuid::Uuid>,
     ) -> Result<bool, ContentError> {
         let _writing = self.content_writes.lock().await;
         let store = self.store_for(FETCHED_CLASS);
@@ -417,7 +417,7 @@ where
         manifest: &Manifest,
         budget: u64,
         takes_over: bool,
-        owner: Option<String>,
+        owner: Option<rosetta_uuid::Uuid>,
     ) -> Result<Option<Keeper>, ContentError> {
         let declared = &self.peer_content;
         let file_id = manifest.file_id();
@@ -511,7 +511,7 @@ mod tests {
 
     fn peer(key: u8) -> DeviceIdentity {
         DeviceIdentity::from_uri(&format!(
-            "connetto://00000000-0000-0000-0000-00000000004f/account/anna/device/{}",
+            "connetto://00000000-0000-0000-0000-00000000004f/account/00000000-0000-0000-0000-0000000000a1/device/{}",
             format!("{key:02x}").repeat(32)
         ))
         .expect("a canonical identity")

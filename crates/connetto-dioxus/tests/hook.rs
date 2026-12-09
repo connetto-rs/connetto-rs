@@ -317,8 +317,11 @@ async fn use_live_renders_and_follows_cdc() {
 
     let client = NativeClientBuilder::new(format!("ws://{addr}/"), schema())
         .signed_in(
-            HeldCredential::new(Grant::new("user:dioxus-test"), "dioxus-test")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                Grant::new("user:00f57400-c566-525d-9c73-b8c1e36f4273"),
+                &connetto_test_harness::ids::user("dioxus-test"),
+            )
+            .expect("a string identity serializes"),
         )
         .connect()
         .await

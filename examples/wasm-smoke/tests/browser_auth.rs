@@ -134,19 +134,15 @@ async fn login_as(
     subject: &str,
     account: Option<String>,
     store: &AccountStore,
-) -> connetto_web::auth::BrowserSession<String> {
+) -> connetto_web::auth::BrowserSession {
     let authenticator = authenticator_for(PROVIDER, account);
-    let pending = match authenticator
-        .acquire::<String>(store)
-        .await
-        .expect("acquire")
-    {
+    let pending = match authenticator.acquire(store).await.expect("acquire") {
         Acquired::NeedLogin(pending) => pending,
         Acquired::Access(_) => panic!("addressing no stored account cannot refresh silently"),
     };
     let (code, state) = walk_the_login(&pending.login_url, subject).await;
     authenticator
-        .complete::<String>(&pending, &code, &state, store)
+        .complete(&pending, &code, &state, store)
         .await
         .expect("complete the login")
 }
@@ -173,7 +169,7 @@ async fn a_browser_login_and_logout_round_trip_against_a_real_stack() {
     // Nothing is stored, so pass None: this is a first run.
     let first_auth = stack_authenticator(None);
 
-    let pending = match first_auth.acquire::<String>(&store).await.expect("acquire") {
+    let pending = match first_auth.acquire(&store).await.expect("acquire") {
         Acquired::NeedLogin(pending) => pending,
         Acquired::Access(_) => panic!("an empty account index cannot silently refresh"),
     };
@@ -192,7 +188,7 @@ async fn a_browser_login_and_logout_round_trip_against_a_real_stack() {
     // appears in the body: the same response set the `HttpOnly` cookie, which
     // this crate cannot read.
     let session = first_auth
-        .complete::<String>(&pending, &code, &state, &store)
+        .complete(&pending, &code, &state, &store)
         .await
         .expect("complete the login");
     assert!(
@@ -200,7 +196,7 @@ async fn a_browser_login_and_logout_round_trip_against_a_real_stack() {
         "the worker holds an access token"
     );
     assert!(
-        !session.user_id.is_empty(),
+        session.user_id != rosetta_uuid::Uuid::from([0; 16]),
         "and the identity the provider asserted"
     );
 
@@ -222,11 +218,7 @@ async fn a_browser_login_and_logout_round_trip_against_a_real_stack() {
     // no interactive login, the same identity. The authenticator for this knows
     // which account to try.
     let authenticator = stack_authenticator(Some(account.clone()));
-    let refreshed = match authenticator
-        .acquire::<String>(&store)
-        .await
-        .expect("acquire again")
-    {
+    let refreshed = match authenticator.acquire(&store).await.expect("acquire again") {
         Acquired::Access(session) => session,
         Acquired::NeedLogin(_) => panic!("the cookie the login set must refresh silently"),
     };
@@ -277,7 +269,7 @@ async fn a_browser_login_and_logout_round_trip_against_a_real_stack() {
     // too, rather than merely un-carried, is pinned natively in
     // `authn_flow::marked_logout_revokes_and_clears_only_that_cookie`.
     match stack_authenticator(Some(account.clone()))
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("acquire after logout")
     {
@@ -319,7 +311,7 @@ async fn a_marker_whose_credential_is_gone_never_signs_the_other_account_in() {
 
     // One real account, signed in for real, so its cookie genuinely refreshes.
     let pending = match stack_authenticator(None)
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("acquire")
     {
@@ -328,7 +320,7 @@ async fn a_marker_whose_credential_is_gone_never_signs_the_other_account_in() {
     };
     let (code, state) = walk_the_login(&pending.login_url, "present-user").await;
     let session = stack_authenticator(None)
-        .complete::<String>(&pending, &code, &state, &store)
+        .complete(&pending, &code, &state, &store)
         .await
         .expect("complete the login");
     let present = encode_identity(&session.user_id).expect("encode the account key");
@@ -336,7 +328,10 @@ async fn a_marker_whose_credential_is_gone_never_signs_the_other_account_in() {
     // A second account this device once held and has since signed out of. The
     // marker still names it, which is what a sign-out of the last-used account
     // leaves behind.
-    let departed = encode_identity(&"departed-account").expect("encode the departed account");
+    let departed_identity: rosetta_uuid::Uuid = "1be8eec3-86ae-5015-ab48-548c826106be"
+        .parse()
+        .expect("fixture identity");
+    let departed = encode_identity(&departed_identity).expect("encode the departed account");
     store
         .remember(&departed)
         .expect("point the marker at the departed account");
@@ -349,7 +344,7 @@ async fn a_marker_whose_credential_is_gone_never_signs_the_other_account_in() {
         .expect("a marker is set");
     assert_eq!(boot, departed, "the boot reads the departed account");
     match stack_authenticator(Some(boot))
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("an absent account is not an error")
     {
@@ -364,7 +359,7 @@ async fn a_marker_whose_credential_is_gone_never_signs_the_other_account_in() {
     // it was: presenting it would have refreshed it, so this succeeding on a
     // second pass is what a fallback implementation would have done first.
     match stack_authenticator(Some(present.clone()))
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("address the present account directly")
     {
@@ -440,7 +435,7 @@ async fn two_real_logins_leave_two_accounts_signed_in_at_once() {
     // the worker has been replaced, and it is the per-account cookie doing it:
     // adding the second person left the first one's cookie usable.
     let switched = match stack_authenticator(Some(first_account.clone()))
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("acquire against the first account")
     {

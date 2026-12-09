@@ -92,7 +92,7 @@ fn pair(now: std::time::SystemTime) -> (Deployment, Peer, Peer) {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -100,7 +100,7 @@ fn pair(now: std::time::SystemTime) -> (Deployment, Peer, Peer) {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -183,7 +183,7 @@ async fn a_renewal_re_registers_under_a_new_fingerprint() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -191,7 +191,7 @@ async fn a_renewal_re_registers_under_a_new_fingerprint() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],

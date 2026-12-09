@@ -143,7 +143,11 @@ async fn a_plain_oauth_login_mints_a_session_under_the_issuer_label() {
         &json!({ "id": 583_231, "login": "octocat" }),
     )
     .await;
-    let user_id = body["user_id"].as_str().expect("a user id").to_owned();
+    let user_id: rosetta_uuid::Uuid = body["user_id"]
+        .as_str()
+        .expect("a user id")
+        .parse()
+        .expect("a uuid user id");
 
     let sessions = store
         .sessions_of(&user_id)

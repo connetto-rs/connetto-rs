@@ -102,7 +102,10 @@ where
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, name)
-                .with_grant(connetto_core::messages::Grant::new(format!("user:{name}")))
+                .with_grant(connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user(name)
+                )))
                 .with_cursor(resume)
                 .with_cursor_subjects(core::iter::empty::<&str>()),
         ))
@@ -165,7 +168,10 @@ async fn parked_client(
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, name)
-                .with_grant(connetto_core::messages::Grant::new(format!("user:{name}")))
+                .with_grant(connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user(name)
+                )))
                 .with_cursor(resume)
                 .with_cursor_subjects(core::iter::empty::<&str>()),
         ))
@@ -358,7 +364,7 @@ async fn expect_recovered_orders(client: &mut LoopbackTransport, events: &[PgCha
 #[derive(Default)]
 struct AuthState {
     down: bool,
-    refused: Vec<Vec<String>>,
+    refused: Vec<Vec<rosetta_uuid::Uuid>>,
 }
 
 struct OutageAuth {
@@ -396,7 +402,6 @@ impl VisibilityPolicy for OutageAuth {
                                 .identity()
                                 .expect("identified watcher")
                                 .user_id
-                                .clone()
                         })
                         .collect(),
                 );
@@ -448,10 +453,9 @@ impl VisibilityPolicy for SelectiveOutage {
             let mut state = self.state.lock().expect("auth state");
             if state.down
                 && watchers.iter().any(|watcher| {
-                    watcher
-                        .principal
-                        .identity()
-                        .is_some_and(|identity| identity.user_id == "gone")
+                    watcher.principal.identity().is_some_and(|identity| {
+                        identity.user_id == connetto_test_harness::ids::user("gone")
+                    })
                 })
             {
                 state.refused.push(
@@ -463,7 +467,6 @@ impl VisibilityPolicy for SelectiveOutage {
                                 .identity()
                                 .expect("identified watcher")
                                 .user_id
-                                .clone()
                         })
                         .collect(),
                 );
@@ -514,10 +517,9 @@ impl VisibilityPolicy for PermanentRefusal {
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
         if watchers.iter().any(|watcher| {
-            watcher
-                .principal
-                .identity()
-                .is_some_and(|identity| identity.user_id == "refused")
+            watcher.principal.identity().is_some_and(|identity| {
+                identity.user_id == connetto_test_harness::ids::user("refused")
+            })
         }) {
             self.arrived.notify_one();
             tokio::time::timeout(WAIT, self.release.notified())
@@ -635,7 +637,12 @@ async fn shared_wave_auth_outage_pauses_every_match_then_replays_in_order() {
             for watchers in &state.refused {
                 let mut watchers = watchers.clone();
                 watchers.sort();
-                assert_eq!(watchers, ["first", "second"]);
+                let mut expected = [
+                    connetto_test_harness::ids::user("first"),
+                    connetto_test_harness::ids::user("second"),
+                ];
+                expected.sort();
+                assert_eq!(watchers, expected);
             }
             state.down = false;
         }
@@ -963,7 +970,11 @@ async fn canceled_record_recipient_does_not_hold_the_shared_walker() {
         .refused
         .iter()
         .skip(refused_before)
-        .any(|watchers| watchers.iter().any(|user| user == "gone"));
+        .any(|watchers| {
+            watchers
+                .iter()
+                .any(|user| *user == connetto_test_harness::ids::user("gone"))
+        });
     assert!(
         !queried_departed,
         "a permission question still names the canceled caller"
@@ -1051,7 +1062,11 @@ async fn shared_record_cancellation(fixture: &Fixture, gone_first: bool) {
         .refused
         .iter()
         .skip(refused_before)
-        .any(|watchers| watchers.iter().any(|user| user == "gone"));
+        .any(|watchers| {
+            watchers
+                .iter()
+                .any(|user| *user == connetto_test_harness::ids::user("gone"))
+        });
     assert!(
         !queried_departed,
         "a permission question still names the canceled caller"
@@ -1127,7 +1142,7 @@ async fn a_missed_transaction_waits_out_an_authorization_outage_behind_its_snaps
         let mut state = state.lock().expect("auth state");
         assert_eq!(
             state.refused.first().map(Vec::as_slice),
-            Some(["client-a".to_owned()].as_slice()),
+            Some([connetto_test_harness::ids::user("client-a")].as_slice()),
             "the replay asked about the snapshot's caller"
         );
         state.down = false;

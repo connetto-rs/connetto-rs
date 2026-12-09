@@ -21,13 +21,13 @@ use connetto_test_harness::server_fixture::with_user_url;
 const SETUP: [&str; 8] = [
     "CREATE ROLE frls_owner LOGIN PASSWORD 'frls_owner'",
     "CREATE ROLE frls_other LOGIN PASSWORD 'frls_other'",
-    "CREATE TABLE frls_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL)",
+    "CREATE TABLE frls_members (project_id BIGINT NOT NULL, user_id UUID NOT NULL)",
     "ALTER TABLE frls_members OWNER TO frls_owner",
     "ALTER TABLE frls_members ENABLE ROW LEVEL SECURITY",
     "CREATE POLICY frls_members_p ON frls_members USING \
-     (user_id = current_setting('app.user_id', true))",
+     (user_id = NULLIF(current_setting('app.user_id', true), '')::uuid)",
     "GRANT SELECT ON frls_members TO frls_other",
-    "INSERT INTO frls_members VALUES (1, 'alice')",
+    "INSERT INTO frls_members VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')",
 ];
 
 const TABLE: &str = "frls_members";

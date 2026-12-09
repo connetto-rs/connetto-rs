@@ -69,7 +69,9 @@ async fn a_write_applies_as_the_callers_kind_role() {
     .await;
 
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with("alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     client
         .upload(
             1,

@@ -205,7 +205,16 @@ fn subscription_limits(identified: u32, anonymous: u32) -> ThrottleConfig {
 async fn an_over_limit_subscription_is_refused_and_the_session_survives() {
     let fixture = Fixture::acquire().await;
     let manager = manager(&fixture, &subscription_limits(2, 2));
-    let (mut client, server, _) = connect(&manager, "greedy", &["user:greedy"], None).await;
+    let (mut client, server, _) = connect(
+        &manager,
+        "greedy",
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("greedy")
+        )],
+        None,
+    )
+    .await;
 
     for nth in 0..2 {
         let settled = subscribe(&mut client, &format!("sub-{nth}"), QUERY).await;
@@ -256,7 +265,16 @@ async fn the_two_tiers_are_different_allowances() {
     visitor.close().await.expect("close visitor");
     visitor_server.await.expect("join visitor server");
 
-    let (mut member, member_server, _) = connect(&manager, "member", &["user:member"], None).await;
+    let (mut member, member_server, _) = connect(
+        &manager,
+        "member",
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("member")
+        )],
+        None,
+    )
+    .await;
     for nth in 0..3 {
         let served = subscribe(&mut member, &format!("m{nth}"), QUERY).await;
         assert!(
@@ -308,7 +326,16 @@ async fn the_anonymous_limit_holds_across_a_reconnection() {
 async fn a_rate_refusal_and_a_schema_refusal_stay_distinguishable() {
     let fixture = Fixture::acquire().await;
     let manager = manager(&fixture, &subscription_limits(2, 2));
-    let (mut client, server, _) = connect(&manager, "prober", &["user:prober"], None).await;
+    let (mut client, server, _) = connect(
+        &manager,
+        "prober",
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("prober")
+        )],
+        None,
+    )
+    .await;
 
     // R38 keeps every schema refusal byte-identical so a caller cannot learn
     // what exists. A rate refusal reports only the caller's own quota, so it
@@ -352,13 +379,30 @@ async fn too_many_connections_on_one_handle_are_closed() {
         .with_anonymous(TierLimits::anonymous().with_connections(2, WINDOW));
     let manager = manager(&fixture, &throttle);
 
-    let (client, server, resume) = connect(&manager, "flapper", &["user:flapper"], None).await;
+    let (client, server, resume) = connect(
+        &manager,
+        "flapper",
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("flapper")
+        )],
+        None,
+    )
+    .await;
     drop(client);
     server.await.expect("join first");
 
     let (client, server, resume) = {
-        let (client, server, token) =
-            connect(&manager, "flapper", &["user:flapper"], Some(resume)).await;
+        let (client, server, token) = connect(
+            &manager,
+            "flapper",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("flapper")
+            )],
+            Some(resume),
+        )
+        .await;
         (client, server, token)
     };
     drop(client);
@@ -374,7 +418,10 @@ async fn too_many_connections_on_one_handle_are_closed() {
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, "flapper")
-                .with_grant(Grant::new("user:flapper"))
+                .with_grant(Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("flapper")
+                )))
                 .with_resume_token(resume),
         ))
         .await

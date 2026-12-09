@@ -390,7 +390,7 @@ impl Default for PendingLogins {
 /// It holds no key material. The per-replica encryption key is minted on the
 /// device, so `AuthCodes` never becomes a window in which the server holds one.
 #[derive(Debug, Clone)]
-pub struct IssuedAuthCode<Id> {
+pub struct IssuedAuthCode {
     /// The access token to hand back on redemption.
     pub access_token: String,
     /// The refresh token to hand back on redemption.
@@ -398,7 +398,7 @@ pub struct IssuedAuthCode<Id> {
     /// The access token lifetime in seconds.
     pub expires_in_secs: u64,
     /// The typed `user_id` the redeemed pair belongs to.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// Unix-seconds instant the local session lapses without a further refresh.
     pub session_expires_at_secs: u64,
     /// The client's PKCE S256 challenge that the redeeming verifier must match.
@@ -406,8 +406,8 @@ pub struct IssuedAuthCode<Id> {
 }
 
 /// A one-time code with the instant it was issued, for TTL expiry.
-struct CodeEntry<Id> {
-    code: IssuedAuthCode<Id>,
+struct CodeEntry {
+    code: IssuedAuthCode,
     created_at: Instant,
 }
 
@@ -415,13 +415,13 @@ struct CodeEntry<Id> {
 /// single-use, and time-limited: a code is removed the moment it is redeemed,
 /// an entry past `AUTH_CODE_TTL` is refused and dropped, and when the cap is
 /// reached expired codes go first, then the oldest.
-pub struct AuthCodes<Id> {
-    inner: std::sync::Mutex<HashMap<String, CodeEntry<Id>>>,
+pub struct AuthCodes {
+    inner: std::sync::Mutex<HashMap<String, CodeEntry>>,
     cap: usize,
     ttl: Duration,
 }
 
-impl<Id> AuthCodes<Id> {
+impl AuthCodes {
     /// A store holding at most `cap` outstanding codes, each valid for `ttl`.
     #[must_use]
     pub fn new(cap: usize, ttl: Duration) -> Self {
@@ -437,7 +437,7 @@ impl<Id> AuthCodes<Id> {
     /// # Panics
     ///
     /// Panics if the inner mutex is poisoned by a thread that panicked while holding it.
-    pub fn issue(&self, issued: IssuedAuthCode<Id>) -> String {
+    pub fn issue(&self, issued: IssuedAuthCode) -> String {
         let now = Instant::now();
         let code = format!(
             "{}{}",
@@ -463,14 +463,14 @@ impl<Id> AuthCodes<Id> {
     ///
     /// Panics if the inner mutex is poisoned by a thread that panicked while holding it.
     #[must_use]
-    pub fn redeem(&self, code: &str) -> Option<IssuedAuthCode<Id>> {
+    pub fn redeem(&self, code: &str) -> Option<IssuedAuthCode> {
         let now = Instant::now();
         let entry = self.inner.lock().expect("auth codes lock").remove(code)?;
         (!is_expired(entry.created_at, now, self.ttl)).then_some(entry.code)
     }
 }
 
-impl<Id> Default for AuthCodes<Id> {
+impl Default for AuthCodes {
     fn default() -> Self {
         Self::new(4096, AUTH_CODE_TTL)
     }
@@ -507,12 +507,12 @@ mod tests {
         }
     }
 
-    fn sample_code() -> IssuedAuthCode<String> {
+    fn sample_code() -> IssuedAuthCode {
         IssuedAuthCode {
             access_token: "access".to_owned(),
             refresh_token: "refresh".to_owned(),
             expires_in_secs: 900,
-            user_id: "user".to_owned(),
+            user_id: connetto_test_harness::ids::user("user"),
             session_expires_at_secs: 0,
             code_challenge: "challenge".to_owned(),
         }

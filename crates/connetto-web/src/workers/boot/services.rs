@@ -196,9 +196,9 @@ pub(super) async fn hold_alive_lock() {
     DB_ALIVE.with(|cell| cell.borrow_mut().replace(alive));
 }
 
-pub(super) async fn start_boot_services<Id>(
+pub(super) async fn start_boot_services(
     config: &WebConfig,
-    spec: &BootReplicaSpec<Id>,
+    spec: &BootReplicaSpec,
     worker: ConnettoConnection<BrowserSocket>,
     content_root_key: Option<[u8; 32]>,
     key_store: &std::rc::Rc<crate::auth::IdbKeyStore>,

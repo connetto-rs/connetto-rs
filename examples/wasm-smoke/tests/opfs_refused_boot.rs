@@ -22,7 +22,7 @@ async fn a_signed_in_boot_without_opfs_reports_a_replica_in_memory() {
     refuse_opfs();
     let logins_served = play_the_tab();
     let booted = worker_builder()
-        .boot::<String>()
+        .boot()
         .await
         .expect("the startup completes without OPFS");
     assert_eq!(

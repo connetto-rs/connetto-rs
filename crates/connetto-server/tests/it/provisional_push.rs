@@ -305,7 +305,16 @@ async fn open_pending(
     let _dave = tokio::spawn(manager.clone().serve(server_transport));
     let mut dave_client = Client::new(dave_raw);
     let (challenge, _ack) = dave_client
-        .handshake_challenge_writing("pp-1", &["user:dave"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "pp-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("dave")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let answer = dave_client
         .bind_device("pp-dave", dave_id, dave.bind_signature(&challenge.nonce))
@@ -314,7 +323,12 @@ async fn open_pending(
 
     let (server_transport, mut bob) = loopback();
     let _bob = tokio::spawn(manager.clone().serve(server_transport));
-    do_handshake_with(&mut bob, "pp-bob", &["user:bob"]).await;
+    do_handshake_with(
+        &mut bob,
+        "pp-bob",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
     let ControlMessage::ProvisionalVerdicts(first) = ask(
         &mut bob,
         ProvisionalStatus {
@@ -409,7 +423,7 @@ async fn a_refused_write_pushes_its_cause_to_the_open_ask() {
 diesel::table! {
     connetto_device_enrolments (key_id) {
         key_id -> Binary,
-        user_id -> Text,
+        user_id -> rosetta_uuid::sql_types::Uuid,
         session_id -> Uuid,
         enrolled_at -> Timestamptz,
         last_seen -> Timestamptz,
@@ -474,7 +488,16 @@ async fn bind_dave(
     let _dave = tokio::spawn(manager.clone().serve(server_transport));
     let mut dave_client = Client::new(dave_raw);
     let (challenge, _ack) = dave_client
-        .handshake_challenge_writing("pp-1", &["user:dave"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "pp-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("dave")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let answer = dave_client
         .bind_device("pp-dave", dave_id, dave.bind_signature(&challenge.nonce))
@@ -521,7 +544,12 @@ async fn a_final_answer_opens_no_question() {
 
     let (server_transport, mut bob) = loopback();
     let _bob = tokio::spawn(manager.clone().serve(server_transport));
-    do_handshake_with(&mut bob, "pf-bob", &["user:bob"]).await;
+    do_handshake_with(
+        &mut bob,
+        "pf-bob",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
     let ControlMessage::ProvisionalVerdicts(answer) = ask(
         &mut bob,
         ProvisionalStatus {
@@ -682,7 +710,12 @@ async fn a_bookkeeping_subscription_is_refused(
 ) {
     let (server_transport, mut client) = loopback();
     let _server = tokio::spawn(manager.serve(server_transport));
-    do_handshake_with(&mut client, "bk-bob", &["user:bob"]).await;
+    do_handshake_with(
+        &mut client,
+        "bk-bob",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
             sub_id: "bk-sub".to_owned(),
@@ -747,7 +780,7 @@ async fn a_writers_subscription_is_refused() {
         manager,
         &fixture,
         "_connetto_writers",
-        "INSERT INTO _connetto_writers (user_id) VALUES ('bk')",
+        "INSERT INTO _connetto_writers (user_id) VALUES ('a607245e-317e-5648-8e89-b723009e7433')",
     )
     .await;
 }
@@ -785,7 +818,7 @@ async fn an_enrolments_subscription_is_refused() {
         "connetto_device_enrolments",
         "INSERT INTO connetto_device_enrolments (key_id, user_id, session_id, enrolled_at, \
          last_seen, public_key, attestation) \
-         VALUES ('\\x02', 'bk', gen_random_uuid(), now(), now(), '\\x03', 'unproven')",
+         VALUES ('\\x02', 'a607245e-317e-5648-8e89-b723009e7433', gen_random_uuid(), now(), now(), '\\x03', 'unproven')",
     )
     .await;
 }
@@ -812,7 +845,7 @@ async fn a_revoked_enrolment_pushes_abandoned_to_the_open_ask() {
         .exec(&format!(
             "INSERT INTO connetto_device_enrolments (key_id, user_id, session_id, \
              enrolled_at, last_seen, public_key, attestation) \
-             VALUES ('\\x{key_hex}', 'dave', '{session}', now(), now(), \
+             VALUES ('\\x{key_hex}', 'be980997-4b11-5b32-b3a3-03bad4afd393', '{session}', now(), now(), \
                      '\\x{spki_hex}', 'unproven')",
             session = uuid::Uuid::new_v4(),
         ))
@@ -880,7 +913,12 @@ async fn an_ask_beyond_the_open_bound_is_refused_naming_the_ask() {
 
     let (server_transport, mut bob) = loopback();
     let _bob = tokio::spawn(manager.clone().serve(server_transport));
-    do_handshake_with(&mut bob, "pb-bob", &["user:bob"]).await;
+    do_handshake_with(
+        &mut bob,
+        "pb-bob",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
 
     let offer = dave.signed_offer(Some(Frontier {
         seq: newest,
@@ -958,7 +996,12 @@ async fn a_closed_session_drops_its_open_question() {
 
     let (server_transport, mut bob2) = loopback();
     let _bob2 = tokio::spawn(manager.clone().serve(server_transport));
-    do_handshake_with(&mut bob2, "cs-bob2", &["user:bob"]).await;
+    do_handshake_with(
+        &mut bob2,
+        "cs-bob2",
+        &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+    )
+    .await;
     let ControlMessage::ProvisionalVerdicts(answer) = ask(
         &mut bob2,
         ProvisionalStatus {

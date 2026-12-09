@@ -100,19 +100,17 @@ diesel::table! {
 /// the builder opened, for both the policy's `WITH CHECK` and its `USING`.
 #[test]
 fn builder_schema_registers_the_helpers_its_policies_call() {
-    let bundle = connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(
-            "-- connetto:major 1
+    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        "-- connetto:major 1
 CREATE TABLE public_ids (id INT PRIMARY KEY);
 CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
-            "CREATE FUNCTION is_public(p_id INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+        "CREATE FUNCTION is_public(p_id INT) RETURNS BOOLEAN LANGUAGE sql STABLE
     AS $$ SELECT EXISTS (SELECT 1 FROM public_ids WHERE id = p_id) $$;
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_public ON docs USING (is_public(id)) WITH CHECK (is_public(id));",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("translate the sources");
     assert!(
         !bundle
@@ -165,16 +163,14 @@ CREATE POLICY docs_public ON docs USING (is_public(id)) WITH CHECK (is_public(id
 fn a_build_opens_the_copy_of_the_kind_it_acts_as() {
     use connetto_core::CallerKind;
 
-    let bundle = connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(
-            "-- connetto:major 1
+    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        "-- connetto:major 1
 CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
-            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_signed_in ON docs TO authenticated USING (true) WITH CHECK (true);",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("translate the sources");
     let open = |schema: SyncSchema| {
         ClientBuilder::new(
@@ -222,16 +218,14 @@ async fn a_kind_is_refused_a_subscription_to_a_table_its_copy_lacks() {
         "{}\nREVOKE ALL ON secrets FROM anon;",
         connetto_test_harness::FIXTURE_ROLES
     );
-    let bundle = connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(
-            "-- connetto:major 1
+    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        "-- connetto:major 1
 CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
 CREATE TABLE secrets (id INT PRIMARY KEY, body TEXT);",
-            "",
-            &roles,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("translate the sources");
     let mut conn = ClientBuilder::new(
         SyncSchema::new(bundle),
@@ -267,15 +261,13 @@ fn a_write_the_kind_may_not_make_is_refused_with_the_table_and_the_kind() {
         "{}\nREVOKE INSERT, UPDATE, DELETE ON docs FROM anon;",
         connetto_test_harness::FIXTURE_ROLES
     );
-    let bundle = connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(
-            "-- connetto:major 1
+    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        "-- connetto:major 1
 CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
-            "",
-            &roles,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("translate the sources");
     let open = |schema: SyncSchema| {
         ClientBuilder::new(

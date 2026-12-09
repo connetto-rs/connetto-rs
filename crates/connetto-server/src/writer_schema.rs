@@ -191,15 +191,15 @@ pub type Statement<'c, T> = Pin<Box<dyn Future<Output = QueryResult<T>> + Send +
 /// One standing courier notice row, the id the ack's delete takes, the
 /// courier's account, the author's device key, the sequence and the stored
 /// outcome.
-pub type CourierNoticeRow<Id> = (i64, Id, Vec<u8>, i64, String);
+pub type CourierNoticeRow = (i64, rosetta_uuid::Uuid, Vec<u8>, i64, String);
 
 /// One writer's row, as the schema reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriterRow<Id> {
+pub struct WriterRow {
     /// The server-issued writer number; a number writer's number is this.
     pub writer: i64,
     /// The account the writer belongs to, absent for an anonymous caller.
-    pub user_id: Option<Id>,
+    pub user_id: Option<rosetta_uuid::Uuid>,
     /// The device key's id, absent for a number writer.
     pub device_key: Option<Vec<u8>>,
     /// The highest settled sequence, 0 when nothing settled.
@@ -227,7 +227,7 @@ pub struct SettledRow {
 
 /// One session's bind of one writer, as the schema reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionBind<Id> {
+pub struct SessionBind {
     /// The auth-store session that bound the writer.
     pub session_id: uuid::Uuid,
     /// The writer's frontier plus one at the session's first bind.
@@ -235,7 +235,7 @@ pub struct SessionBind<Id> {
     /// When the session first bound it.
     pub bound_at: SystemTime,
     /// The writer's row.
-    pub writer: WriterRow<Id>,
+    pub writer: WriterRow,
 }
 
 /// The writer tables, laundered one statement per member.
@@ -243,10 +243,6 @@ pub struct SessionBind<Id> {
 /// Every `fn` member builds the statement it names; the impl runs it on the
 /// connection the caller holds, inside the caller's transaction.
 pub trait ConnettoWriterSchema: Send + Sync + 'static {
-    /// The deployment's typed distributed user id, the same one the store
-    /// schema carries.
-    type Id: Clone + core::fmt::Display + Send + Sync + 'static;
-
     /// The tables this member reads and writes, by name, which startup
     /// requires to exist (R98 decision 5).
     const TABLES: &'static [&'static str];
@@ -273,7 +269,7 @@ pub trait ConnettoWriterSchema: Send + Sync + 'static {
     /// [`writer_secret_hash`] of the secret the number is issued under.
     fn issue(
         conn: &mut AsyncPgConnection,
-        user_id: Option<Self::Id>,
+        user_id: Option<rosetta_uuid::Uuid>,
         session_id: Option<uuid::Uuid>,
         secret_hash: [u8; 32],
     ) -> Statement<'_, (i64, i64)>;
@@ -288,28 +284,28 @@ pub trait ConnettoWriterSchema: Send + Sync + 'static {
     fn by_number<'c>(
         conn: &'c mut AsyncPgConnection,
         writer: i64,
-        user_id: Option<&'c Self::Id>,
+        user_id: Option<&'c rosetta_uuid::Uuid>,
         session_id: Option<&'c uuid::Uuid>,
         secret_hash: &'c [u8; 32],
-    ) -> Statement<'c, Option<WriterRow<Self::Id>>>;
+    ) -> Statement<'c, Option<WriterRow>>;
     /// `SELECT` the device writer `device_key`, `None` when none exists.
     fn by_key<'c>(
         conn: &'c mut AsyncPgConnection,
         device_key: &'c [u8],
-    ) -> Statement<'c, Option<WriterRow<Self::Id>>>;
+    ) -> Statement<'c, Option<WriterRow>>;
     /// `INSERT ... (user_id, device_key) ON CONFLICT (device_key) DO NOTHING
     /// RETURNING writer, frontier`, the first bind or first provenance of a
     /// device writer, `None` when the row stood already.
     fn insert_key<'c>(
         conn: &'c mut AsyncPgConnection,
-        user_id: Option<Self::Id>,
+        user_id: Option<rosetta_uuid::Uuid>,
         device_key: &'c [u8],
     ) -> Statement<'c, Option<(i64, i64)>>;
     /// The same insert opening the row retired, the retirement of a device
     /// key that never bound, `None` when the row stood already.
     fn insert_retired_key<'c>(
         conn: &'c mut AsyncPgConnection,
-        user_id: Option<Self::Id>,
+        user_id: Option<rosetta_uuid::Uuid>,
         device_key: &'c [u8],
     ) -> Statement<'c, Option<i64>>;
     /// `UPDATE ... SET retired_at = now() WHERE writer AND device_key match
@@ -393,7 +389,7 @@ pub trait ConnettoWriterSchema: Send + Sync + 'static {
     fn binds_of<'c>(
         conn: &'c mut AsyncPgConnection,
         session_id: &'c uuid::Uuid,
-    ) -> Statement<'c, Vec<SessionBind<Self::Id>>>;
+    ) -> Statement<'c, Vec<SessionBind>>;
     /// `INSERT INTO _connetto_courier_notices (user_id, courier_user_id,
     /// device_key, seq, outcome) VALUES`, one notice of a couriered entry
     /// `user_id` settled, run inside the transaction that settles the entry,
@@ -401,8 +397,8 @@ pub trait ConnettoWriterSchema: Send + Sync + 'static {
     /// settle back (R78 decisions 12 and 37).
     fn courier_notice_insert<'c>(
         conn: &'c mut AsyncPgConnection,
-        user_id: &'c Self::Id,
-        courier_user_id: &'c Self::Id,
+        user_id: &'c rosetta_uuid::Uuid,
+        courier_user_id: &'c rosetta_uuid::Uuid,
         device_key: &'c [u8],
         seq: i64,
         outcome: &'c str,
@@ -412,17 +408,15 @@ pub trait ConnettoWriterSchema: Send + Sync + 'static {
     /// [`CourierNoticeRow`]. Empty when the account has none standing.
     fn courier_notices<'c>(
         conn: &'c mut AsyncPgConnection,
-        user_id: &'c Self::Id,
-    ) -> Statement<'c, Vec<CourierNoticeRow<Self::Id>>>;
+        user_id: &'c rosetta_uuid::Uuid,
+    ) -> Statement<'c, Vec<CourierNoticeRow>>;
     /// `DELETE FROM _connetto_courier_notices WHERE id = ANY(...)`, the rows
     /// an acked notice frame carried, reporting how many went. A second ack
     /// of the same ids matches nothing.
     fn courier_notices_delete(conn: &mut AsyncPgConnection, ids: Vec<i64>) -> Statement<'_, i64>;
 }
 
-/// Generate the default connetto writer tables and their
-/// [`ConnettoWriterSchema`] impl, parameterized by the deployment's `Id`
-/// type and the SQL type it stores as.
+/// Generate the writer tables and their [`ConnettoWriterSchema`] implementation.
 ///
 /// A convenience default only: the tables are the deployment's to define
 /// however it likes, and [`ConnettoWriterSchema`] is the real contract,
@@ -436,13 +430,13 @@ pub trait ConnettoWriterSchema: Send + Sync + 'static {
 /// caller needs `diesel` and `diesel_async` in scope.
 ///
 /// ```ignore
-/// connetto_server::connetto_writers_table!(String, diesel::sql_types::Text);
+/// connetto_server::connetto_writers_table!();
 /// // now `ConnettoWriters` implements `ConnettoWriterSchema`.
 /// ```
 #[doc(hidden)]
 #[macro_export]
 macro_rules! connetto_writers_table {
-    ($id:ty, $id_sql:ty $(,)?) => {
+    ( $(,)?) => {
         diesel::table! {
             /// One writer's applied frontier (R75). The `writer` number is
             /// issued by the server and is a number writer's number; a device
@@ -452,7 +446,7 @@ macro_rules! connetto_writers_table {
                 writer -> diesel::sql_types::BigInt,
                 /// The account the writer belongs to, absent for an
                 /// anonymous caller.
-                user_id -> diesel::sql_types::Nullable<$id_sql>,
+                user_id -> diesel::sql_types::Nullable<$crate::rosetta_uuid::sql_types::Uuid>,
                 /// The run's durable handle a number writer is bound to, set
                 /// only for a number writer issued to a caller with no
                 /// identity.
@@ -517,9 +511,9 @@ macro_rules! connetto_writers_table {
                 /// When the notice settled, ordered by the sequence's settle.
                 id -> diesel::sql_types::BigInt,
                 /// The author's account, the notices' recipient.
-                user_id -> $id_sql,
+                user_id -> $crate::rosetta_uuid::sql_types::Uuid,
                 /// The courier's account, the entry's bearer.
-                courier_user_id -> $id_sql,
+                courier_user_id -> $crate::rosetta_uuid::sql_types::Uuid,
                 /// The author's device key, the writer the entry settled
                 /// under.
                 device_key -> diesel::sql_types::Bytea,
@@ -539,12 +533,11 @@ macro_rules! connetto_writers_table {
             _connetto_courier_notices,
         );
 
-        /// The default connetto writer schema over the deployment's `Id` type.
+        /// The default writer schema.
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoWriters;
 
         impl $crate::writer_schema::ConnettoWriterSchema for ConnettoWriters {
-            type Id = $id;
             const WRITERS_TABLE: &'static str = "_connetto_writers";
             const SETTLED_TABLE: &'static str = "_connetto_settled";
             const TABLES: &'static [&'static str] = &[
@@ -556,7 +549,7 @@ macro_rules! connetto_writers_table {
 
             fn issue(
                 conn: &mut diesel_async::AsyncPgConnection,
-                user_id: Option<Self::Id>,
+                user_id: Option<$crate::rosetta_uuid::Uuid>,
                 session_id: Option<uuid::Uuid>,
                 secret_hash: [u8; 32],
             ) -> $crate::writer_schema::Statement<'_, (i64, i64)> {
@@ -579,12 +572,12 @@ macro_rules! connetto_writers_table {
             fn by_number<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
                 writer: i64,
-                user_id: Option<&'c Self::Id>,
+                user_id: Option<&'c $crate::rosetta_uuid::Uuid>,
                 session_id: Option<&'c uuid::Uuid>,
                 secret_hash: &'c [u8; 32],
             ) -> $crate::writer_schema::Statement<
                 'c,
-                Option<$crate::writer_schema::WriterRow<Self::Id>>,
+                Option<$crate::writer_schema::WriterRow>,
             > {
                 Box::pin(async move {
                     use diesel::{
@@ -621,7 +614,7 @@ macro_rules! connetto_writers_table {
                     );
                     let row: Option<(
                         i64,
-                        Option<$id>,
+                        Option<$crate::rosetta_uuid::Uuid>,
                         Option<Vec<u8>>,
                         i64,
                         Option<Vec<u8>>,
@@ -647,7 +640,7 @@ macro_rules! connetto_writers_table {
                 device_key: &'c [u8],
             ) -> $crate::writer_schema::Statement<
                 'c,
-                Option<$crate::writer_schema::WriterRow<Self::Id>>,
+                Option<$crate::writer_schema::WriterRow>,
             > {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, OptionalExtension as _, QueryDsl};
@@ -668,7 +661,7 @@ macro_rules! connetto_writers_table {
                     );
                     let row: Option<(
                         i64,
-                        Option<$id>,
+                        Option<$crate::rosetta_uuid::Uuid>,
                         Option<Vec<u8>>,
                         i64,
                         Option<Vec<u8>>,
@@ -691,7 +684,7 @@ macro_rules! connetto_writers_table {
 
             fn insert_key<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                user_id: Option<Self::Id>,
+                user_id: Option<$crate::rosetta_uuid::Uuid>,
                 device_key: &'c [u8],
             ) -> $crate::writer_schema::Statement<'c, Option<(i64, i64)>> {
                 Box::pin(async move {
@@ -715,7 +708,7 @@ macro_rules! connetto_writers_table {
 
             fn insert_retired_key<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                user_id: Option<Self::Id>,
+                user_id: Option<$crate::rosetta_uuid::Uuid>,
                 device_key: &'c [u8],
             ) -> $crate::writer_schema::Statement<'c, Option<i64>> {
                 Box::pin(async move {
@@ -1035,7 +1028,7 @@ macro_rules! connetto_writers_table {
                 session_id: &'c uuid::Uuid,
             ) -> $crate::writer_schema::Statement<
                 'c,
-                Vec<$crate::writer_schema::SessionBind<Self::Id>>,
+                Vec<$crate::writer_schema::SessionBind>,
             > {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, QueryDsl};
@@ -1079,7 +1072,7 @@ macro_rules! connetto_writers_table {
                         i64,
                         $crate::authn::schema::Instant,
                         i64,
-                        Option<$id>,
+                        Option<$crate::rosetta_uuid::Uuid>,
                         Option<Vec<u8>>,
                         i64,
                         Option<Vec<u8>>,
@@ -1120,8 +1113,8 @@ macro_rules! connetto_writers_table {
 
             fn courier_notice_insert<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                user_id: &'c Self::Id,
-                courier_user_id: &'c Self::Id,
+                user_id: &'c $crate::rosetta_uuid::Uuid,
+                courier_user_id: &'c $crate::rosetta_uuid::Uuid,
                 device_key: &'c [u8],
                 seq: i64,
                 outcome: &'c str,
@@ -1145,8 +1138,8 @@ macro_rules! connetto_writers_table {
 
             fn courier_notices<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                user_id: &'c Self::Id,
-            ) -> $crate::writer_schema::Statement<'c, Vec<(i64, $id, Vec<u8>, i64, String)>>
+                user_id: &'c $crate::rosetta_uuid::Uuid,
+            ) -> $crate::writer_schema::Statement<'c, Vec<(i64, $crate::rosetta_uuid::Uuid, Vec<u8>, i64, String)>>
             {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods, QueryDsl};
@@ -1167,7 +1160,7 @@ macro_rules! connetto_writers_table {
                         ),
                         _connetto_courier_notices::id.asc(),
                     );
-                    let rows: Vec<(i64, $id, Vec<u8>, i64, String)> =
+                    let rows: Vec<(i64, $crate::rosetta_uuid::Uuid, Vec<u8>, i64, String)> =
                         RunQueryDsl::load(query, &mut *conn).await?;
                     Ok(rows)
                 })

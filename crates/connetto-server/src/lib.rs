@@ -149,6 +149,8 @@ pub use reexec::{
     ConnettoReadSetup, FailedRead, NoConnector, PgReadConnector, ReadBudget, ReadFailure,
 };
 pub use reserve::{ReaderGate, ReaderReserve};
+#[doc(hidden)]
+pub use rosetta_uuid;
 pub use row_view::ValuesRow;
 pub use schema::ConnettoSchema;
 pub use session::{

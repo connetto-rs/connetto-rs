@@ -20,6 +20,7 @@ path = "tests/it/mod.rs"
 [dependencies]
 connetto-file-core = { path = "../connetto-file-core" }
 connetto-core = { workspace = true }
+rosetta-uuid = { version = "0.2.0", features = ["serde"] }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 thiserror.workspace = true
@@ -60,3 +61,5 @@ diesel-async = { version = "0.10", default-features = false, features = ["postgr
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The carried-commit test collects what its observer hears.
 parking_lot = "0.12"
+# The fixture identities are the v5 UUIDs the test harness derives from names.
+uuid = { version = "1", default-features = false, features = ["v5"] }

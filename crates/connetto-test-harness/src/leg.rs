@@ -208,14 +208,12 @@ pub async fn run_leg() -> Result<()> {
     let roles_sql = tokio::fs::read_to_string(demo.join("roles.sql"))
         .await
         .context("reading the demo roles")?;
-    let bundle = connetto_translate::translate::<String, connetto_translate::TextIds>(
-        connetto_translate::Documents::new(
-            &schema_sql,
-            &policies_sql,
-            &roles_sql,
-            crate::stack::DEMO_DEPLOYMENT.reader_role,
-        ),
-    )
+    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        &schema_sql,
+        &policies_sql,
+        &roles_sql,
+        crate::stack::DEMO_DEPLOYMENT.reader_role,
+    ))
     .map_err(|err| anyhow!("the demo schema does not translate: {err}"))?;
 
     tokio::fs::create_dir_all(&data_dir)
@@ -686,8 +684,8 @@ fn pump_event(event: ClientEvent, fatal: &tokio::sync::mpsc::UnboundedSender<Str
 fn short_identity(identity: &connetto_core::device_cert::DeviceIdentity) -> String {
     let key = identity.key().to_string();
     let prefix = key.get(..8).unwrap_or_default();
-    let account = identity.account();
-    let short = account.split('-').next().unwrap_or(account);
+    let account = identity.account().to_string();
+    let short = account.split('-').next().unwrap_or(&account);
     format!("{short}/{prefix}")
 }
 

@@ -32,7 +32,7 @@ const UNSENT: &str = "connetto-unsent";
 
 fn schema() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::translate_shared::<String>(
             connetto_translate::Documents::new(
                 SCHEMA,
                 "",

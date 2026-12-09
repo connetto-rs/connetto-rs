@@ -263,7 +263,12 @@ fn build_two(ran: &Arc<AtomicUsize>) -> SyncSchema {
 /// resolves.
 #[must_use]
 pub(super) fn credential(device: &str) -> HeldCredential {
-    super::support::held_grant(Grant::new(format!("user:token#{device}")), "token")
+    super::support::held_grant(
+        Grant::new(format!(
+            "user:938198f9-8fc3-50d8-9bc2-35a4df153963#{device}"
+        )),
+        "token",
+    )
 }
 
 /// Open the build at `dir` with no server reachable, the way an app opens

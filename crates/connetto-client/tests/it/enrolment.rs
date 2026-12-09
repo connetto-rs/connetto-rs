@@ -108,9 +108,9 @@ mod schema {
 
     connetto_server::connetto_schema! {
         pub struct EnrolmentSchema;
-        id: String => diesel::sql_types::Text,
+
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
         device_descriptor: Descriptor {
             name: diesel::sql_types::Text,
             city: diesel::sql_types::Text,
@@ -452,7 +452,7 @@ fn last_used(base: &str, app_id: &str) -> KeyringAuth {
 }
 
 /// The device key record the build's keyring keeps for `user_id`.
-fn device_record(user_id: &str) -> String {
+fn device_record(user_id: &rosetta_uuid::Uuid) -> String {
     device_key_record(&replica_db_name(REPLICA_PREFIX, user_id).expect("a user id serializes"))
 }
 
@@ -517,7 +517,7 @@ async fn wait_for_fresh_certificate(
 
 #[derive(Debug, PartialEq)]
 struct RecordedCertificate {
-    user: String,
+    user: rosetta_uuid::Uuid,
     key: KeyId,
     serial: Vec<u8>,
     issuer: KeyId,
@@ -526,7 +526,14 @@ struct RecordedCertificate {
 
 /// One issued certificate as Postgres holds it, with the account, the key, the
 /// serial, the issuer, and the device's name and city.
-type CertificateRow = (String, Vec<u8>, Vec<u8>, Vec<u8>, String, String);
+type CertificateRow = (
+    rosetta_uuid::Uuid,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    String,
+    String,
+);
 
 /// Read issued certificates and their device descriptors from Postgres.
 async fn records(fixture: &Fixture) -> Vec<RecordedCertificate> {
@@ -773,7 +780,11 @@ fn retiree_manager(fixture: &Fixture) -> Arc<Manager> {
 /// Retire the device writer `key` of the account `user_id` through a harness
 /// client on a test-authority manager, the way an archive importer retires
 /// the writer an archive was made under.
-async fn retire_device(fixture: &Fixture, user_id: &str, key: [u8; 32]) -> WriterAnswer {
+async fn retire_device(
+    fixture: &Fixture,
+    user_id: &rosetta_uuid::Uuid,
+    key: [u8; 32],
+) -> WriterAnswer {
     let (server_end, client_end) = loopback();
     let manager = retiree_manager(fixture);
     tokio::spawn(async move {
@@ -838,14 +849,14 @@ async fn first_connect() {
         .expect("a provider build reports its session");
     let records = records(&fixture).await;
     assert_eq!(records.len(), 1, "one certificate is issued");
-    assert_eq!(records[0].user, session.user_id());
+    assert_eq!(&records[0].user, session.user_id());
     assert_eq!(records[0].key, cert.identity().key());
     assert_eq!(&records[0].serial[..], cert.serial());
     assert_eq!(
         records[0].descriptor,
         rmp_serde::to_vec_named(&descriptor).expect("serializes")
     );
-    assert_eq!(cert.identity().account(), session.user_id());
+    assert_eq!(&cert.identity().account(), session.user_id());
     assert_eq!(
         client.device_key_home(),
         Some(KeyHome::Software),
@@ -861,7 +872,7 @@ impl AuthHooks<EnrolmentSchema> for RefuseEnrolment {
         &'a self,
         transaction: &'a mut diesel_async::AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         <DefaultAuthHooks as AuthHooks<EnrolmentSchema>>::user_for(
             &DefaultAuthHooks,
             transaction,
@@ -872,7 +883,7 @@ impl AuthHooks<EnrolmentSchema> for RefuseEnrolment {
     fn device_enrolled<'a>(
         &'a self,
         _transaction: &'a mut diesel_async::AsyncPgConnection,
-        _enrolled: &'a DeviceEnrolled<'a, String, ()>,
+        _enrolled: &'a DeviceEnrolled<'a, ()>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Err(HookError::Refused("device registration is closed".into())) })
     }

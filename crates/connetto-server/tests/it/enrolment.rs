@@ -40,7 +40,7 @@ use super::ticket_shared::{
 
 #[derive(Debug, PartialEq, Eq, diesel::Queryable)]
 struct CertificateRow {
-    user: String,
+    user: rosetta_uuid::Uuid,
     key_id: Vec<u8>,
     serial: Vec<u8>,
 }
@@ -77,14 +77,14 @@ impl AuthHooks<ConnettoDefaults> for RecordThenRefuse {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         AuthHooks::<ConnettoDefaults>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
     fn device_enrolled<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        enrolled: &'a DeviceEnrolled<'a, String, ()>,
+        enrolled: &'a DeviceEnrolled<'a, ()>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             diesel::insert_into(enrolment_hook_writes::table)
@@ -240,9 +240,15 @@ pub(super) async fn connect(
     let handle = format!("conn-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     match identity {
         Some(identity) => {
-            let grant = format!("user:{identity}#{handle}");
+            let grant = format!(
+                "user:{}#{handle}",
+                connetto_test_harness::ids::user(identity)
+            );
             fixture
-                .live_session(identity, SessionId::from_token_hash(&grant))
+                .live_session(
+                    &connetto_test_harness::ids::user(identity),
+                    SessionId::from_token_hash(&grant),
+                )
                 .await;
             do_handshake_with(&mut client, &handle, &[&grant]).await;
         }
@@ -440,7 +446,10 @@ async fn a_signed_in_device_enrols_and_is_recorded() {
     assert_eq!(chain[1].as_slice(), issuer_cert.as_slice());
     let leaf = DeviceCertificate::parse(&chain[0]).expect("the leaf meets the profile");
     let key_id = KeyId::of_public_key(&key.subject_public_key_info());
-    assert_eq!(leaf.identity().account(), "alice");
+    assert_eq!(
+        leaf.identity().account(),
+        connetto_test_harness::ids::user("alice")
+    );
     assert_eq!(leaf.identity().key(), key_id);
     let lifetime = leaf
         .not_after()
@@ -450,40 +459,37 @@ async fn a_signed_in_device_enrols_and_is_recorded() {
 
     let records = records(&fixture).await;
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].user, "alice");
+    assert_eq!(records[0].user, connetto_test_harness::ids::user("alice"));
     assert_eq!(records[0].key_id.as_slice(), key_id.as_bytes());
     assert_eq!(records[0].serial.as_slice(), leaf.serial());
     let devices = EnrolmentStore::<ConnettoDefaults>::default()
         .devices(
             &mut fixture.admin().get().await.expect("connection"),
-            &"alice".to_owned(),
+            &connetto_test_harness::ids::user("alice"),
         )
         .await
         .expect("devices");
     assert_eq!(devices[0].descriptor, vec![0xc0]);
 }
 
-/// A session presenting the login grant `grant`, on `manager`, a distinct
-/// connection from the ones `connect` opens.
+/// A session of the fixture user `bot` presenting a bot login grant binding
+/// `list`, on `manager`, a distinct connection from the ones `connect` opens.
 async fn connect_granted(
     fixture: &Fixture,
     manager: &Arc<TicketManager<OkSigner>>,
-    grant: &str,
+    bot: &str,
+    list: &str,
 ) -> LoopbackTransport {
     static NEXT: AtomicU32 = AtomicU32::new(10_000);
     let (server_end, mut client) = loopback();
     tokio::spawn(Arc::clone(manager).serve(server_end));
     let handle = format!("conn-granted-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let user = grant
-        .strip_prefix("bot:")
-        .expect("bot grant")
-        .split_once('#')
-        .expect("bot list")
-        .0;
+    let user = connetto_test_harness::ids::user(bot);
+    let grant = format!("bot:{user}#{list}");
     fixture
-        .live_session(user, SessionId::from_token_hash(grant))
+        .live_session(&user, SessionId::from_token_hash(&grant))
         .await;
-    do_handshake_with(&mut client, &handle, &[grant]).await;
+    do_handshake_with(&mut client, &handle, &[&grant]).await;
     client
 }
 
@@ -519,7 +525,7 @@ async fn an_enrolled_certificate_carries_the_sessions_bot_list() {
     );
 
     let key = device_key();
-    let mut bot = connect_granted(&fixture, &manager, "bot:alice#orders:read").await;
+    let mut bot = connect_granted(&fixture, &manager, "alice", "orders:read").await;
     let handed = nonce(&mut bot).await;
     let reply = enrol(&mut bot, &key, handed, None, vec![0xc0]).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
@@ -550,7 +556,7 @@ async fn a_renewal_carries_the_changed_bot_list_and_keeps_the_level() {
     .await;
     let key = device_key();
 
-    let mut first = connect_granted(&fixture, &manager, "bot:alice#orders:read").await;
+    let mut first = connect_granted(&fixture, &manager, "alice", "orders:read").await;
     let handed = nonce(&mut first).await;
     let reply = enrol(&mut first, &key, handed, None, vec![0xc0]).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
@@ -564,7 +570,7 @@ async fn a_renewal_carries_the_changed_bot_list_and_keeps_the_level() {
     );
 
     let mut second =
-        connect_granted(&fixture, &manager, "bot:alice#orders:read,orders:insert").await;
+        connect_granted(&fixture, &manager, "alice", "orders:read,orders:insert").await;
     let handed = nonce(&mut second).await;
     let reply = enrol(&mut second, &key, handed, None, vec![0xc0]).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
@@ -611,7 +617,7 @@ async fn only_a_keys_first_enrolment_tells_the_application() {
     else {
         panic!("expected device enrolment, got {notice:?}");
     };
-    assert_eq!(session.user_id, "alice");
+    assert_eq!(session.user_id, connetto_test_harness::ids::user("alice"));
     assert_eq!(
         enrolled_key,
         KeyId::of_public_key(&key.subject_public_key_info())
@@ -620,7 +626,7 @@ async fn only_a_keys_first_enrolment_tells_the_application() {
     let devices = EnrolmentStore::<ConnettoDefaults>::default()
         .devices(
             &mut fixture.admin().get().await.expect("connection"),
-            &"alice".to_owned(),
+            &connetto_test_harness::ids::user("alice"),
         )
         .await
         .expect("devices");
@@ -722,26 +728,6 @@ async fn a_server_without_an_issuer_refuses() {
         challenge(&mut client).await,
         refused(EnrolRefusal::IssuerUnavailable, "c")
     );
-}
-
-/// An account no certificate can name, one holding a character outside the
-/// identity URI's path set, is refused unidentified and nothing is recorded.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_account_no_certificate_can_name_is_refused() {
-    let fixture = Fixture::acquire().await;
-    let auth = fixture.enrolment_auth(Arc::new(DefaultAuthHooks)).await;
-    let mut client = session(
-        &fixture,
-        Some("al@ice"),
-        Some(DeviceCertConfig::new(issuer().1)),
-        &auth,
-    )
-    .await;
-    let key = device_key();
-    let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
-    assert_eq!(reply, refused(EnrolRefusal::Unidentified, "e"));
-    assert_eq!(records(&fixture).await, Vec::new());
 }
 
 /// An issuer expiring before the certificate would cannot sign it, so the

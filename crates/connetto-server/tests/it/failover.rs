@@ -54,7 +54,6 @@ type Manager = SessionManager<
     NoConnector,
     PgOplog,
     String,
-    String,
     NoSigner,
 >;
 
@@ -100,8 +99,10 @@ async fn connect(manager: &Arc<Manager>, cursor: Option<Cursor>) -> LoopbackTran
             eprintln!("session ended with an error: {error}");
         }
     });
-    let mut handshake =
-        Handshake::new(PROTOCOL_VERSION, CALLER).with_grant(Grant::new(format!("user:{CALLER}")));
+    let mut handshake = Handshake::new(PROTOCOL_VERSION, CALLER).with_grant(Grant::new(format!(
+        "user:{}",
+        connetto_test_harness::ids::user(CALLER)
+    )));
     if let Some(cursor) = cursor {
         handshake = handshake
             .with_cursor(cursor)

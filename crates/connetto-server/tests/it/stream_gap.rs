@@ -32,6 +32,7 @@ use connetto_server::{
     PageSpec, PgOplog, SnapshotEstimate, SnapshotPage, SnapshotSource, catchup_decision, loopback,
     pg_write_target, slot,
 };
+use connetto_test_harness::ids;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use subql::{PgCommit, PgCommitPosition, PgLsn, PgSqliteEmuSource, SourceItem};
 
@@ -313,8 +314,9 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     let session = tokio::spawn(async move { serve.serve(server_end).await });
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "gap-client")
-                .with_grant(connetto_core::messages::Grant::new("user:gap-client")),
+            Handshake::new(PROTOCOL_VERSION, "gap-client").with_grant(
+                connetto_core::messages::Grant::new(format!("user:{}", ids::user("gap-client"))),
+            ),
         ))
         .await
         .expect("send handshake");

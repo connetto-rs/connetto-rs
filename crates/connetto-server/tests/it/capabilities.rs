@@ -120,7 +120,7 @@ async fn setup(fixture: &Fixture) -> Pool<AsyncPgConnection> {
          THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
         "CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT, body TEXT)",
         "CREATE TABLE paper_shares (paper_id INT, viewer TEXT, PRIMARY KEY (paper_id, viewer))",
-        "INSERT INTO papers VALUES (1, 'alice', 'a'), (2, 'bob', 'b'), (3, 'bob', 'c')",
+        "INSERT INTO papers VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'a'), (2, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'b'), (3, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'c')",
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON papers TO app_reader",
         "GRANT SELECT, INSERT, DELETE ON paper_shares TO app_reader",
@@ -162,7 +162,7 @@ fn caller(user: Option<&str>, keys: &[&str]) -> Principal {
     if let Some(user) = user {
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(user),
+                context: AuthContext::new(connetto_test_harness::ids::user(user)),
                 session_id: handle,
                 bot_list: None,
             }))
@@ -178,7 +178,11 @@ fn caller(user: Option<&str>, keys: &[&str]) -> Principal {
 
 /// The fixture's three rows, complete, so the view handed to the policy is the
 /// row rather than only its key.
-const PAPERS: [(i32, &str, &str); 3] = [(1, "alice", "a"), (2, "bob", "b"), (3, "bob", "c")];
+const PAPERS: [(i32, &str, &str); 3] = [
+    (1, "f7d8be13-2a72-5104-bd02-7a5964737a91", "a"),
+    (2, "515e93c6-3782-59db-96be-ad5b8cf872a5", "b"),
+    (3, "515e93c6-3782-59db-96be-ad5b8cf872a5", "c"),
+];
 
 /// Which papers the change path would deliver, asked one row at a time exactly
 /// as the fan-out does, through the same row view a replication event carries.
@@ -348,7 +352,7 @@ async fn a_caller_cannot_mint_a_capability_over_a_resource_it_cannot_read() {
     // below are authorization denials, which go to the log by the split in
     // `08-authorization.md`, so this asserts the half of that split a future
     // change is most likely to break.
-    let recorded: Arc<Mutex<Vec<AuthEvent<String>>>> = Arc::default();
+    let recorded: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
     let sink = Arc::clone(&recorded);
     let issuer = CapabilityIssuer::new(
         authority,
@@ -437,8 +441,8 @@ async fn a_caller_cannot_mint_a_capability_over_a_resource_it_cannot_read() {
         assert!(event.pk.is_some(), "a mint names the row it shared");
     }
     assert_eq!(
-        recorded[0].user_id.as_deref(),
-        Some("alice"),
+        recorded[0].user_id,
+        Some(connetto_test_harness::ids::user("alice")),
         "the mint runs as the caller, so the row names them"
     );
     assert_eq!(
@@ -462,7 +466,9 @@ async fn the_grant_row_itself_is_refused_when_the_sharer_cannot_read_the_paper()
     let reader = setup(&fixture).await;
     let mut conn = reader.get().await.expect("reader connection");
     AsyncRunQueryDsl::execute(
-        sql_query("SELECT set_config('app.user_id', 'bob', false)"),
+        sql_query(
+            "SELECT set_config('app.user_id', '515e93c6-3782-59db-96be-ad5b8cf872a5', false)",
+        ),
         &mut *conn,
     )
     .await
@@ -503,14 +509,14 @@ async fn an_expired_capability_is_refused() {
         .mint_capability(&subject, issued_at, ttl)
         .expect("mint");
     authority
-        .check_grant::<String, String>(&connetto_core::messages::Grant::new(expired))
+        .check_grant::<String>(&connetto_core::messages::Grant::new(expired))
         .expect_err("a capability minted an hour ago with a minute of life is refused");
 
     let live = authority
         .mint_capability(&subject, SystemTime::now(), ttl)
         .expect("mint");
     let checked = authority
-        .check_grant::<String, String>(&connetto_core::messages::Grant::new(live))
+        .check_grant::<String>(&connetto_core::messages::Grant::new(live))
         .expect("a live capability checks out");
     assert_eq!(
         checked.subject,
@@ -648,7 +654,7 @@ impl VisibilityPolicy for ReadOnlyPolicy {
     }
 }
 
-fn issuer_over(policy: ReadOnlyPolicy) -> CapabilityIssuer<ReadOnlyPolicy, AlwaysFound, String> {
+fn issuer_over(policy: ReadOnlyPolicy) -> CapabilityIssuer<ReadOnlyPolicy, AlwaysFound> {
     let config = AuthConfig::default();
     let authority = Arc::new(TokenAuthority::generate(&config).expect("keypair"));
     CapabilityIssuer::new(

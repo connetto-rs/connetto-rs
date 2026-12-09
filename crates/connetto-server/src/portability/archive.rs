@@ -184,7 +184,7 @@ fn bind_row(
 /// What the archive says about itself.
 #[derive(serde::Serialize)]
 pub(super) struct Manifest<'a> {
-    pub(super) person: &'a str,
+    pub(super) person: &'a rosetta_uuid::Uuid,
     pub(super) deployment: &'a str,
     pub(super) postgres_system_identifier: Option<&'a str>,
     pub(super) generated_at: String,
@@ -314,15 +314,13 @@ mod tests {
     /// from the physical table a policy view stands over.
     #[test]
     fn an_archive_table_keeps_the_queried_columns_their_types_and_the_key() {
-        let bundle = connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                "-- connetto:major 1\nCREATE TABLE t (a BIGINT NOT NULL, b TEXT NOT NULL, c BYTEA, \
+        let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            "-- connetto:major 1\nCREATE TABLE t (a BIGINT NOT NULL, b TEXT NOT NULL, c BYTEA, \
                  d DOUBLE PRECISION, PRIMARY KEY (b, a));",
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("the schema translates");
         let copy = bundle.copy(connetto_core::CallerKind::Authenticated);
         assert!(

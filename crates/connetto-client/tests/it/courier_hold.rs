@@ -27,24 +27,24 @@ use super::support::Script;
 
 /// The author replica's schema, no policies, so its writes capture whatever
 /// it chooses.
-const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner BLOB NOT NULL, \
                           status TEXT NOT NULL);";
 
 /// The receiver replica's source, the same table behind translated policies.
 const POLICY_SCHEMA: &str = "-- connetto:major 1\n \
-                             CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+                             CREATE TABLE orders (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
                              status TEXT NOT NULL); \
                              ALTER TABLE orders ENABLE ROW LEVEL SECURITY;";
 
 /// Every person reads `orders` but writes only rows they own.
 const POLICIES: &str = "CREATE POLICY orders_read ON orders FOR SELECT USING (true); \
                         CREATE POLICY orders_insert ON orders FOR INSERT \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_update ON orders FOR UPDATE \
-                        USING (owner = current_setting('app.user_id', true)) \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid) \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_delete ON orders FOR DELETE \
-                        USING (owner = current_setting('app.user_id', true));";
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 /// The key `author-a` names.
 fn anna() -> Vec<u8> {
@@ -266,7 +266,7 @@ async fn a_retraction_takes_unapplied_entries_and_passes_retained_ones() {
     let a = author("author-a", "peer-anna", Some("*"));
     for seq in [7, 8, 9] {
         recv.retract_peer_entry(
-            &a,
+            &a.key_id,
             &Retraction {
                 seq,
                 cause: RetractCause::Conflict,

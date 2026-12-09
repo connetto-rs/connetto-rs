@@ -64,7 +64,7 @@ diesel::table! {
         /// The doc the viewer is named for.
         doc_id -> Integer,
         /// The viewer's user id.
-        viewer -> Text,
+        viewer -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
@@ -91,7 +91,7 @@ where
     Client::new(client_end)
 }
 
-fn guard() -> Arc<RequestGuard<String>> {
+fn guard() -> Arc<RequestGuard> {
     Arc::new(RequestGuard::new(
         ThrottleConfig::default()
             .with_identified(TierLimits::identified().with_read_timeout(Duration::from_secs(30)))
@@ -265,7 +265,7 @@ async fn a_withdrawal_after_a_primary_key_change_uses_the_old_key() {
     fixture.exec("DROP TABLE IF EXISTS notes CASCADE").await;
     fixture.exec(PG).await;
     fixture
-        .exec("INSERT INTO notes (id, owner, body) VALUES (1, 'alice', 'hello')")
+        .exec("INSERT INTO notes (id, owner, body) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'hello')")
         .await;
     fixture.start_replication(&["notes"]).await;
 
@@ -279,7 +279,12 @@ async fn a_withdrawal_after_a_primary_key_change_uses_the_old_key() {
         oplog,
     );
     let mut client = connect_to(&manager);
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     client.subscribe("notes", "SELECT * FROM notes").await;
 
     let applier = Materializer::builder(&engine_ddl(PG))
@@ -310,12 +315,12 @@ async fn a_withdrawal_after_a_primary_key_change_uses_the_old_key() {
 
     // The old image keeps id 1 and owner alice, the new one takes both away.
     fixture
-        .exec("UPDATE notes SET id = 2, owner = 'bob', body = 'moved' WHERE id = 1")
+        .exec("UPDATE notes SET id = 2, owner = '515e93c6-3782-59db-96be-ad5b8cf872a5', body = 'moved' WHERE id = 1")
         .await;
     drain_live(&mut client, &applier, &mut replica).await;
 
     fixture
-        .exec("INSERT INTO notes (id, owner, body) VALUES (4, 'alice', 'again')")
+        .exec("INSERT INTO notes (id, owner, body) VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'again')")
         .await;
     let live = client.try_live(Duration::from_secs(5)).await;
     if let Some(patch) = live.as_ref() {
@@ -374,10 +379,10 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
         .await;
     fixture.exec(INSTANTS_PG).await;
     fixture
-        .exec("INSERT INTO instants (id, owner, at) VALUES (1, 'alice', '2026-01-01 00:00:00+00')")
+        .exec("INSERT INTO instants (id, owner, at) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', '2026-01-01 00:00:00+00')")
         .await;
     fixture
-        .exec("INSERT INTO notes (id, owner, body) VALUES (1, 'alice', 'hello')")
+        .exec("INSERT INTO notes (id, owner, body) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'hello')")
         .await;
     fixture.start_replication(&["instants", "notes"]).await;
 
@@ -391,7 +396,12 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
         oplog,
     );
     let mut client = connect_to(&manager);
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     client.subscribe("instants", "SELECT * FROM instants").await;
     client.subscribe("notes", "SELECT * FROM notes").await;
 
@@ -416,7 +426,11 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
     // bob sees only his own rows, so the hidden row tells him nothing, and the
     // event that refuses alice must keep his subscription flowing.
     let mut bob = connect_to(&manager);
-    bob.handshake_with("bob", "user:bob").await;
+    bob.handshake_with(
+        "bob",
+        &format!("user:{}", connetto_test_harness::ids::user("bob")),
+    )
+    .await;
     bob.subscribe("instants", "SELECT * FROM instants").await;
     let mut bob_replica = client_replica(INSTANTS_SQLITE);
     for patch in bob.expect_snapshot("instants").await {
@@ -466,7 +480,7 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
     );
 
     fixture
-        .exec("INSERT INTO notes (id, owner, body) VALUES (2, 'alice', 'again')")
+        .exec("INSERT INTO notes (id, owner, body) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'again')")
         .await;
     let live = client.try_live(Duration::from_secs(5)).await;
     if let Some(patch) = live.as_ref() {
@@ -494,7 +508,7 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
 
     // bob's own row arrives on the subscription his verdict never reached.
     fixture
-        .exec("INSERT INTO instants (id, owner, at) VALUES (2, 'bob', '2026-01-02 00:00:00+00')")
+        .exec("INSERT INTO instants (id, owner, at) VALUES (2, '515e93c6-3782-59db-96be-ad5b8cf872a5', '2026-01-02 00:00:00+00')")
         .await;
     let bob_live = bob.try_live(Duration::from_secs(5)).await;
     if let Some(patch) = bob_live.as_ref() {
@@ -546,7 +560,12 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
     );
 
     let mut client = connect_to(&manager);
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     client.subscribe("instants", "SELECT * FROM instants").await;
     client.expect_snapshot("instants").await;
     client.subscribe("notes", "SELECT * FROM notes").await;
@@ -568,10 +587,10 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
     // The rows the stream records into the oplog as live changes. The slot
     // predates them, so the stream reaches them.
     fixture
-        .exec("INSERT INTO instants (id, owner, at) VALUES (1, 'alice', '2026-01-01 00:00:00+00')")
+        .exec("INSERT INTO instants (id, owner, at) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', '2026-01-01 00:00:00+00')")
         .await;
     fixture
-        .exec("INSERT INTO notes (id, owner, body) VALUES (1, 'alice', 'hello')")
+        .exec("INSERT INTO notes (id, owner, body) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'hello')")
         .await;
 
     // The cursor a resuming client presents is where the log stood once the
@@ -597,7 +616,7 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
         .exec("UPDATE instants SET at = 'infinity' WHERE id = 1")
         .await;
     fixture
-        .exec("INSERT INTO notes (id, owner, body) VALUES (2, 'alice', 'again')")
+        .exec("INSERT INTO notes (id, owner, body) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'again')")
         .await;
     logged_past(&log, ceiling, &["instants", "notes"]).await;
 
@@ -606,7 +625,12 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
     // for the cursor is the empty set, which is what the identity grant
     // resolved to.
     resumed
-        .handshake_resuming("alice-2", "user:alice", cursor, Some(&[]))
+        .handshake_resuming(
+            "alice-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            cursor,
+            Some(&[]),
+        )
         .await;
     resumed
         .subscribe("instants", "SELECT * FROM instants")
@@ -700,11 +724,11 @@ async fn logged_past(log: &PgOplog, after: PgCommitPosition, tables: &[&str]) ->
 
 /// The guarded table and the membership table that grants it.
 const FLIP_DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT NOT NULL); \
-                        CREATE TABLE members (doc_id INT NOT NULL, viewer TEXT NOT NULL, \
+                        CREATE TABLE members (doc_id INT NOT NULL, viewer UUID NOT NULL, \
                         PRIMARY KEY (doc_id, viewer));";
 /// The replica's own copy of the two tables.
 const FLIP_SQLITE: &str = "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL); \
-                           CREATE TABLE members (doc_id INTEGER NOT NULL, viewer TEXT NOT NULL, \
+                           CREATE TABLE members (doc_id INTEGER NOT NULL, viewer BLOB NOT NULL, \
                            PRIMARY KEY (doc_id, viewer));";
 /// The deployment's read rule on the guarded table, one statement each so the
 /// fixture can run them in order.
@@ -712,7 +736,7 @@ const FLIP_POLICY_STATEMENTS: [&str; 2] = [
     "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
     "CREATE POLICY docs_members ON docs FOR ALL USING (\
        id IN (SELECT doc_id FROM members WHERE viewer = \
-       current_setting('app.user_id', true)))",
+       NULLIF(current_setting('app.user_id', true), '')::uuid))",
 ];
 /// The client's own query, in the replica's dialect: the membership term.
 const FLIP_QUERY: &str = "SELECT * FROM docs WHERE id IN (SELECT doc_id FROM members \
@@ -750,7 +774,9 @@ async fn flip_stack(fixture: &Fixture) -> Server {
     }
     statements.extend(FLIP_POLICY_STATEMENTS);
     statements.push("INSERT INTO docs (id, body) VALUES (1, 'hello')");
-    statements.push("INSERT INTO members (doc_id, viewer) VALUES (1, 'alice')");
+    statements.push(
+        "INSERT INTO members (doc_id, viewer) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')",
+    );
     let reader_role = format!(
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{FLIP_READER}') \
          THEN CREATE ROLE {FLIP_READER} LOGIN PASSWORD '{FLIP_READER}'; END IF; END $$"
@@ -820,7 +846,7 @@ async fn flip_transaction(pool: &Pool<AsyncPgConnection>, statements: &[FlipStat
                 FlipStatement::MembershipLeave => {
                     let leave = diesel::delete(members::table)
                         .filter(members::doc_id.eq(1))
-                        .filter(members::viewer.eq("alice"));
+                        .filter(members::viewer.eq(connetto_test_harness::ids::user("alice")));
                     diesel_async::RunQueryDsl::execute(leave, conn).await?;
                 }
             }
@@ -946,7 +972,12 @@ async fn flip_scenario(label: &str, statements: &[FlipStatement]) {
     let server = flip_stack(&fixture).await;
     let writer = fixture.admin();
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     // The same engine catalog the server classifies with, so the patch's
     // table numbers line up with the replica's (R77 decision 11).
@@ -983,7 +1014,7 @@ async fn flip_scenario(label: &str, statements: &[FlipStatement]) {
         .exec("INSERT INTO docs (id, body) VALUES (2, 'world')")
         .await;
     fixture
-        .exec("INSERT INTO members (doc_id, viewer) VALUES (2, 'alice')")
+        .exec("INSERT INTO members (doc_id, viewer) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
     drain_live_ops(
         &mut client,

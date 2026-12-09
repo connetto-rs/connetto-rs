@@ -49,7 +49,7 @@ async fn fresh_store() -> AccountStore {
 /// What a login leaves behind, written the way the authenticator writes it: the
 /// account listed, and the marker holding the same key.
 fn sign_in(store: &AccountStore, user_id: &str) -> String {
-    let account = connetto_client::encode_identity(&user_id).expect("encode the identity");
+    let account = connetto_client::encode_identity(&user(user_id)).expect("encode the identity");
     store.remember(&account).expect("record the account");
     account
 }
@@ -71,12 +71,8 @@ async fn the_last_used_marker_addresses_the_account_it_names() {
         "and the marker's key addresses a listed account, so a boot needs nothing else"
     );
 
-    let typed: Option<String> = remembered_identity(&store).expect("decode the marker");
-    assert_eq!(
-        typed.as_deref(),
-        Some("alice"),
-        "the same record still reads back as the deployment's own id type"
-    );
+    let typed = remembered_identity(&store).expect("decode the marker");
+    assert_eq!(typed, Some(user("alice")));
 }
 
 /// The last account to sign in wins the marker, which is the cold-boot default.
@@ -131,7 +127,7 @@ async fn a_marker_whose_account_is_gone_asks_for_a_login_and_adopts_nobody() {
 
     let boot = remembered_account(&store).expect("read the marker");
     let acquired = authenticator(boot)
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("an absent account is not an error");
     assert!(
@@ -160,7 +156,7 @@ async fn a_first_run_names_no_account_and_asks_for_a_login() {
     );
 
     let acquired = authenticator(None)
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("an empty index is not an error");
     assert!(
@@ -182,7 +178,7 @@ async fn the_login_goes_to_the_login_origin_while_the_calls_stay_on_the_proxy() 
         None,
     );
     let Acquired::NeedLogin(pending) = authenticator
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("an empty index is not an error")
     else {
@@ -205,12 +201,13 @@ async fn an_account_this_build_cannot_decode_asks_for_a_login() {
     let store = fresh_store().await;
     store.remember("42").expect("an integer-id build's account");
 
-    match authenticator(Some("42".to_owned()))
-        .acquire::<String>(&store)
-        .await
-    {
+    match authenticator(Some("42".to_owned())).acquire(&store).await {
         Ok(Acquired::NeedLogin(_)) => {}
         Ok(Acquired::Access(_)) => panic!("an undecodable account cannot resume"),
         Err(err) => panic!("an undecodable account must ask for a login, got {err}"),
     }
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

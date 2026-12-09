@@ -62,7 +62,7 @@ async fn author_writer(fixture: &Fixture) -> i64 {
     let mut conn = fixture.admin().get().await.expect("admin connection");
     diesel::insert_into(_connetto_writers::table)
         .values((
-            _connetto_writers::user_id.eq("alice"),
+            _connetto_writers::user_id.eq(connetto_test_harness::ids::user("alice")),
             _connetto_writers::device_key.eq(AUTHOR.to_vec()),
             _connetto_writers::frontier.eq(0_i64),
         ))
@@ -184,7 +184,10 @@ impl Harness {
         });
         let mut handshake = Handshake::new(PROTOCOL_VERSION, id);
         if let Some(account) = account {
-            handshake = handshake.with_grant(Grant::new(format!("user:{account}#{id}")));
+            handshake = handshake.with_grant(Grant::new(format!(
+                "user:{}#{id}",
+                connetto_test_harness::ids::user(account)
+            )));
         }
         send(&mut client, ControlMessage::Handshake(handshake)).await;
         let ack = bounded(id, async {
@@ -210,10 +213,10 @@ impl Harness {
             let mut conn = self.fixture.admin().get().await.expect("admin connection");
             let mut event = AuthEvent::new(
                 SessionId::from_uuid(uuid::Uuid::new_v4()),
-                Some("alice".to_owned()),
+                Some(connetto_test_harness::ids::user("alice")),
                 AuthOp::WriteCouriered,
             )
-            .about_courier(courier.to_owned());
+            .about_courier(connetto_test_harness::ids::user(courier));
             event.writer = Some(self.writer);
             event.seq = Some(seq);
             ConnettoAudit::audit_insert(event)
@@ -573,7 +576,7 @@ async fn unrelated_audit_operations_never_witness_courier_receipts() {
     register(&mut client, request("unrelated", &[1], 1_000)).await;
     h.sql(&format!(
         "INSERT INTO auth_events (session, user_id, op, writer, seq, courier_user_id) \
-         VALUES ('{}', 'alice', 'write_redelivered', {}, 1, 'bob')",
+         VALUES ('{}', 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'write_redelivered', {}, 1, '515e93c6-3782-59db-96be-ad5b8cf872a5')",
         uuid::Uuid::new_v4(),
         h.writer,
     ))
@@ -589,7 +592,7 @@ async fn the_connection_sequence_cap_preserves_other_questions_and_cancel_frees_
     assert_eq!(last, 8_192);
     h.sql(&format!(
         "INSERT INTO auth_events (session, user_id, op, writer, seq, courier_user_id) \
-         SELECT '{}', 'alice', 'write_couriered', {}, seq, 'bob' \
+         SELECT '{}', 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'write_couriered', {}, seq, '515e93c6-3782-59db-96be-ad5b8cf872a5' \
          FROM generate_series(1, {}) AS seq",
         uuid::Uuid::new_v4(),
         h.writer,

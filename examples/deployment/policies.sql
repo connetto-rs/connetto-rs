@@ -10,13 +10,13 @@
 -- transaction and the replica answers with the registered current_app_user()
 -- function, so both ends compare against the same identity.
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY orders_p ON orders USING (owner_id = current_setting('app.user_id', true));  -- NOSONAR S1192, SQL DDL has no constants for the caller setting the three policies share
+CREATE POLICY orders_p ON orders USING (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);  -- NOSONAR S1192, SQL DDL has no constants for the caller setting the three policies share
 
 -- The same shape on the composite-key table, so its replica half is split the
 -- same way and its INSTEAD OF triggers have to match a row on two key columns
 -- rather than one.
 ALTER TABLE order_lines ENABLE ROW LEVEL SECURITY;
-CREATE POLICY order_lines_p ON order_lines USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY order_lines_p ON order_lines USING (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
 
 -- The photo rows are visible to the owner of the order they hang off, and the
 -- owner is repeated on the row as it is on order_lines, so the comparison
@@ -37,28 +37,28 @@ CREATE POLICY order_lines_p ON order_lines USING (owner_id = current_setting('ap
 -- there refused.
 ALTER TABLE photos ENABLE ROW LEVEL SECURITY;
 CREATE POLICY photos_read ON photos FOR SELECT USING (
-  owner_id = current_setting('app.user_id', true)
-  OR owner_id = ANY(string_to_array(current_setting('app.subjects', true), ','))
-  OR team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true))
+  owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
+  OR team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
 );
 CREATE POLICY photos_insert ON photos FOR INSERT WITH CHECK (
-  (owner_id = current_setting('app.user_id', true)
-    OR owner_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))
+  (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
   AND (team_id IS NULL
-    OR team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)))
+    OR team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
 );
 CREATE POLICY photos_update ON photos FOR UPDATE USING (
-  owner_id = current_setting('app.user_id', true)
-  OR owner_id = ANY(string_to_array(current_setting('app.subjects', true), ','))
+  owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
 ) WITH CHECK (
-  (owner_id = current_setting('app.user_id', true)
-    OR owner_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))
+  (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
   AND (team_id IS NULL
-    OR team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)))
+    OR team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
 );
 CREATE POLICY photos_delete ON photos FOR DELETE USING (
-  owner_id = current_setting('app.user_id', true)
-  OR owner_id = ANY(string_to_array(current_setting('app.subjects', true), ','))
+  owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
 );
 
 -- The membership rows carry no policy of their own. A policy on the table
@@ -77,7 +77,7 @@ CREATE POLICY teams_read ON teams FOR SELECT USING (true);
 -- the same way on every end of the team.
 ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY team_notes_p ON team_notes USING (
-  team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true))
+  team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
 );
 
 -- An account reads its own name and the names of everyone sharing a team
@@ -86,7 +86,7 @@ CREATE POLICY team_notes_p ON team_notes USING (
 -- statement, and the caller is read once as a scalar subquery.
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 CREATE POLICY users_read ON users FOR SELECT USING (
-  id = (SELECT current_setting('app.user_id', true))
+  id = (SELECT NULLIF(current_setting('app.user_id', true), '')::uuid)
   OR id IN (SELECT member_id FROM team_members WHERE team_id IN (
-    SELECT team_id FROM team_members WHERE member_id = (SELECT current_setting('app.user_id', true))))
+    SELECT team_id FROM team_members WHERE member_id = (SELECT NULLIF(current_setting('app.user_id', true), '')::uuid)))
 );

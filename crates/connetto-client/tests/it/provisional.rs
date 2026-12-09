@@ -71,8 +71,8 @@ struct ProvenanceRecord {
     author: Vec<u8>,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     seq: i64,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    account: String,
+    #[diesel(sql_type = rosetta_uuid::sql_types::Uuid)]
+    account: rosetta_uuid::Uuid,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     received_at: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -117,9 +117,10 @@ fn record_provenance<T>(
         .batch_execute(&format!(
             "INSERT INTO _connetto_provisional \
              (tbl, pk, author, seq, account, received_at, state) \
-             VALUES ('{table}', X'{pk}', X'{author}', {SEQ}, '{ACCOUNT}', {RECEIVED_AT}, {state})",
+             VALUES ('{table}', X'{pk}', X'{author}', {SEQ}, X'{account}', {RECEIVED_AT}, {state})",
             pk = hex(&encode_key(key)),
             author = hex(&author),
+            account = account_hex(),
             state = state.db(),
         ))
         .expect("insert the provenance row");
@@ -132,6 +133,13 @@ fn record_provenance<T>(
             seq = displaced_seq.map_or_else(|| "NULL".to_owned(), |seq| seq.to_string()),
         ))
         .expect("set the displaced record");
+}
+
+/// The 16 bytes of the fixture account, as a SQL blob literal body.
+fn account_hex() -> String {
+    hex(AsRef::<[u8; 16]>::as_ref(
+        &connetto_test_harness::ids::user(ACCOUNT),
+    ))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -156,8 +164,9 @@ where
         .batch_execute(&format!(
             "INSERT INTO _connetto_provisional \
              (tbl, pk, author, seq, account, received_at, state) \
-             VALUES ('{table}', X'{pk}', X'{author}', {SEQ}, '{ACCOUNT}', {RECEIVED_AT}, {state})",
+             VALUES ('{table}', X'{pk}', X'{author}', {SEQ}, X'{account}', {RECEIVED_AT}, {state})",
             author = hex(&author),
+            account = account_hex(),
         ))
         .expect("insert the provenance row");
 }
@@ -239,13 +248,13 @@ async fn connected_shared() -> (ConnettoConnection<Script>, Script) {
     let script = Script::default();
     script.say(support::handshake_ack());
     let schema = SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(connetto_translate::Documents::new("-- connetto:major 1\nCREATE TABLE vocabulary (id INT PRIMARY KEY, label TEXT NOT NULL); \
+        connetto_translate::translate_shared::<String>(connetto_translate::Documents::new("-- connetto:major 1\nCREATE TABLE vocabulary (id INT PRIMARY KEY, label TEXT NOT NULL); \
          CREATE TABLE notes (id INT PRIMARY KEY, vocabulary_id INT NOT NULL, \
-          owner TEXT NOT NULL); \
+          owner UUID NOT NULL); \
          ALTER TABLE vocabulary ENABLE ROW LEVEL SECURITY; \
          ALTER TABLE notes ENABLE ROW LEVEL SECURITY;", "CREATE POLICY vocabulary_read ON vocabulary FOR SELECT USING (id > 0); \
          CREATE POLICY notes_read ON notes FOR SELECT USING \
-         (owner = current_setting('app.user_id', true));", connetto_test_harness::FIXTURE_ROLES, connetto_test_harness::FIXTURE_READER), &["vocabulary"])
+         (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);", connetto_test_harness::FIXTURE_ROLES, connetto_test_harness::FIXTURE_READER), &["vocabulary"])
         .expect("translate the shared vocabulary"),
     );
     let conn = ClientBuilder::new(schema, support::Once::new(script.clone()))
@@ -351,7 +360,7 @@ async fn a_live_patch_on_a_provisional_key_confirms_it() {
             key: vec![KeyValue::Int(2)],
             author,
             seq: SEQ,
-            account: ACCOUNT.to_owned(),
+            account: connetto_test_harness::ids::user(ACCOUNT),
             received_at: RECEIVED_AT,
             state: ProvisionalState::Provisional,
             displaced_author: None,
@@ -507,7 +516,7 @@ async fn reads_return_what_is_stored() {
         key: vec![KeyValue::Int(2)],
         author: author.clone(),
         seq: SEQ,
-        account: ACCOUNT.to_owned(),
+        account: connetto_test_harness::ids::user(ACCOUNT),
         received_at: RECEIVED_AT,
         state: ProvisionalState::Provisional,
         displaced_author: Some(displaced.clone()),
@@ -518,7 +527,7 @@ async fn reads_return_what_is_stored() {
         key: vec![KeyValue::Text("gone".to_owned()), KeyValue::Blob(vec![2])],
         author,
         seq: SEQ,
-        account: ACCOUNT.to_owned(),
+        account: connetto_test_harness::ids::user(ACCOUNT),
         received_at: RECEIVED_AT,
         state: ProvisionalState::Adjudicated,
         displaced_author: None,
@@ -662,7 +671,7 @@ async fn a_live_client_answers_provenance_from_the_table() {
         key: vec![KeyValue::Int(2)],
         author: author.clone(),
         seq: SEQ,
-        account: ACCOUNT.to_owned(),
+        account: connetto_test_harness::ids::user(ACCOUNT),
         received_at: RECEIVED_AT,
         state: ProvisionalState::Provisional,
         displaced_author: Some("r77-local-author".bytes().collect()),
@@ -793,7 +802,7 @@ async fn a_native_client_answers_provenance_from_the_table() {
         key: vec![KeyValue::Int(2)],
         author,
         seq: SEQ,
-        account: ACCOUNT.to_owned(),
+        account: connetto_test_harness::ids::user(ACCOUNT),
         received_at: RECEIVED_AT,
         state: ProvisionalState::Provisional,
         displaced_author: None,

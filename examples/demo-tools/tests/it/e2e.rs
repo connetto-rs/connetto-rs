@@ -448,7 +448,7 @@ pub(super) fn spawn_server_cfg(
 pub(super) fn spawn_client(
     ws: &str,
     db_path: &Path,
-    user: &str,
+    user: &rosetta_uuid::Uuid,
     token: &str,
     write: Option<&str>,
 ) -> ChildGuard {
@@ -472,7 +472,7 @@ pub(super) fn spawn_client(
 pub(super) fn spawn_client_env(
     ws: &str,
     db_path: &Path,
-    user: &str,
+    user: &rosetta_uuid::Uuid,
     schema_sql: &str,
     policies_sql: &str,
     sub_id: &str,
@@ -496,7 +496,7 @@ pub(super) fn spawn_client_env(
             "CONNETTO_READER_ROLE",
             connetto_test_harness::FIXTURE_READER,
         )
-        .env("CONNETTO_USER", user)
+        .env("CONNETTO_USER", user.to_string())
         .env("CONNETTO_TOKEN", token)
         .env("CONNETTO_SUB_ID", sub_id)
         .env("CONNETTO_QUERY", query)
@@ -513,13 +513,13 @@ pub(super) fn spawn_client_env(
 
 /// The `(id, owner)` rows in `owned`, read through the admin pool so RLS hides
 /// none.
-async fn pg_owned_rows(pool: &Pool<AsyncPgConnection>) -> Vec<(i32, String)> {
+async fn pg_owned_rows(pool: &Pool<AsyncPgConnection>) -> Vec<(i32, rosetta_uuid::Uuid)> {
     #[derive(QueryableByName)]
     struct Row {
         #[diesel(sql_type = diesel::sql_types::Integer)]
         id: i32,
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        owner: String,
+        #[diesel(sql_type = rosetta_uuid::sql_types::Uuid)]
+        owner: rosetta_uuid::Uuid,
     }
     let mut conn = pool.get().await.expect("admin connection");
     let rows: Vec<Row> = sql_query("SELECT id, owner FROM owned ORDER BY id")
@@ -642,14 +642,14 @@ async fn e2e_two_clients_snapshot_live_and_reconnect() {
     .await;
     let (ws, auth_base) = (ports.ws(), ports.auth_base());
 
-    let (token_a, _) = mint_token(&auth_base).await;
-    let (token_b, _) = mint_token(&auth_base).await;
+    let (token_a, user_a) = mint_token(&auth_base).await;
+    let (token_b, user_b) = mint_token(&auth_base).await;
 
     let mut dir = ReplicaDir::new();
     let db_a = dir.replica("client-a.db");
     let db_b = dir.replica("client-b.db");
-    let _client_a = spawn_client(&ws, &db_a, "client-a", &token_a, None);
-    let _client_b = spawn_client(&ws, &db_b, "client-b", &token_b, None);
+    let _client_a = spawn_client(&ws, &db_a, &user_a, &token_a, None);
+    let _client_b = spawn_client(&ws, &db_b, &user_b, &token_b, None);
 
     // Snapshot: both clients receive the pre-existing seed row.
     assert_eq!(wait_for_rows(&db_a, 1, secs).await, 1, "client-a snapshot");
@@ -722,8 +722,8 @@ async fn e2e_client_write_lands_in_pg_and_fans_out() {
     .await;
     let (ws, auth_base) = (ports.ws(), ports.auth_base());
 
-    let (token_reader, _) = mint_token(&auth_base).await;
-    let (token_writer, _) = mint_token(&auth_base).await;
+    let (token_reader, user_reader) = mint_token(&auth_base).await;
+    let (token_writer, user_writer) = mint_token(&auth_base).await;
 
     let mut dir = ReplicaDir::new();
     let db_writer = dir.replica("writer.db");
@@ -731,7 +731,7 @@ async fn e2e_client_write_lands_in_pg_and_fans_out() {
 
     // Bring the reader up first and let it snapshot the seed row, so the
     // writer's row can only reach it over CDC, not in the reader's own snapshot.
-    let _reader = spawn_client(&ws, &db_reader, "reader", &token_reader, None);
+    let _reader = spawn_client(&ws, &db_reader, &user_reader, &token_reader, None);
     assert_eq!(
         wait_for_rows(&db_reader, 1, secs).await,
         1,
@@ -741,7 +741,7 @@ async fn e2e_client_write_lands_in_pg_and_fans_out() {
     // The writer subscribes, applies its local insert, and pushes it. The
     // server applies it as app_reader; orders carries no policy so the write is allowed.
     let write = "INSERT INTO orders VALUES (42, 2.5, 4, 'from-writer')";
-    let _writer = spawn_client(&ws, &db_writer, "writer", &token_writer, Some(write));
+    let _writer = spawn_client(&ws, &db_writer, &user_writer, &token_writer, Some(write));
 
     // The write reaches Postgres through the server's write path.
     assert_eq!(
@@ -784,9 +784,9 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
         "DROP TABLE IF EXISTS _connetto_writers",
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') \
          THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
-        "CREATE TABLE owned (id INT PRIMARY KEY, owner TEXT, body TEXT)",
+        "CREATE TABLE owned (id INT PRIMARY KEY, owner UUID, body TEXT)",
         "ALTER TABLE owned ENABLE ROW LEVEL SECURITY",
-        "CREATE POLICY owned_p ON owned USING (owner = current_setting('app.user_id', true))",
+        "CREATE POLICY owned_p ON owned USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid)",
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT, INSERT, UPDATE, DELETE ON owned TO app_reader",
     ] {
@@ -829,6 +829,7 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
     // The store maps (issuer, subject) to a UUID v5, and the RLS policy
     // compares owner against app.user_id, so the owner must be that UUID.
     let (alice_token, alice_id) = mint_token(&auth_base).await;
+    let bob_id = connetto_test_harness::ids::user("bob");
 
     let mut dir = ReplicaDir::new();
     let db = dir.replica("alice.db");
@@ -837,10 +838,11 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
     // does not match her id. Her replica runs the translated policy, so the
     // foreign insert is refused on the device and never sent, and the client
     // stops there once the server has answered the two writes before it.
+    let (alice_owner, bob_owner) = (blob_literal(alice_id), blob_literal(bob_id));
     let writes = format!(
-        "INSERT INTO owned VALUES (1, '{alice_id}', 'mine')\n\
-         INSERT INTO owned VALUES (3, '{alice_id}', 'also mine')\n\
-         INSERT INTO owned VALUES (2, 'bob', 'theirs')"
+        "INSERT INTO owned VALUES (1, {alice_owner}, 'mine')\n\
+         INSERT INTO owned VALUES (3, {alice_owner}, 'also mine')\n\
+         INSERT INTO owned VALUES (2, {bob_owner}, 'theirs')"
     );
     let _alice = spawn_client_env(
         &ws,
@@ -871,9 +873,17 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
     // Postgres holds only alice's rows. Bob's foreign row never left the device.
     assert_eq!(
         pg_owned_rows(&admin).await,
-        vec![(1, alice_id.clone()), (3, alice_id.clone())],
+        vec![(1, alice_id), (3, alice_id)],
         "RLS did not enforce the write policy through the binaries"
     );
+}
+
+/// A UUID as the SQLite blob literal the replica stores it in.
+fn blob_literal(id: rosetta_uuid::Uuid) -> String {
+    format!(
+        "x'{}'",
+        uuid::Uuid::from_bytes(<[u8; 16]>::from(id)).simple()
+    )
 }
 
 /// A server whose port another process took before the server bound it is
@@ -974,11 +984,11 @@ async fn e2e_unrestricted_table_delivers_without_policy() {
     .await;
     let (ws, auth_base) = (ports.ws(), ports.auth_base());
 
-    let (token, _) = mint_token(&auth_base).await;
+    let (token, user) = mint_token(&auth_base).await;
 
     let mut dir = ReplicaDir::new();
     let db = dir.replica("client.db");
-    let _client = spawn_client(&ws, &db, "client", &token, None);
+    let _client = spawn_client(&ws, &db, &user, &token, None);
 
     assert_eq!(
         wait_for_rows(&db, 1, secs).await,
@@ -1573,7 +1583,7 @@ async fn e2e_server_logs_json_to_stdout_with_the_connection_context() {
     let (token, user_id) = mint_token(&ports.auth_base()).await;
     let mut dir = ReplicaDir::new();
     let db = dir.replica("log-probe.db");
-    let client = spawn_client(&ws, &db, "log-probe", &token, None);
+    let client = spawn_client(&ws, &db, &user_id, &token, None);
     assert_eq!(
         wait_for_rows(&db, 1, secs).await,
         1,
@@ -1613,7 +1623,8 @@ async fn e2e_server_logs_json_to_stdout_with_the_connection_context() {
         .find(|line| line["message"] == "connection established")
         .unwrap_or_else(|| panic!("no connection event on stdout: {stdout}"));
     assert_eq!(
-        established["span"]["user"], user_id,
+        established["span"]["user"],
+        user_id.to_string(),
         "the connection context lost the caller's identity"
     );
     assert!(

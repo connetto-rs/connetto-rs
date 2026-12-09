@@ -105,7 +105,12 @@ async fn a_row_that_leaves_a_caller_s_reach_is_taken_off_their_replica() {
     let server = visibility_fixture(&fixture).await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r6-alice", "user:alice#reach").await;
+    alice
+        .handshake_with(
+            "r6-alice",
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91#reach",
+        )
+        .await;
     alice.subscribe("items", QUERY).await;
     let mut replica = Replica::new();
     for patch in alice.expect_snapshot("items").await {
@@ -114,7 +119,7 @@ async fn a_row_that_leaves_a_caller_s_reach_is_taken_off_their_replica() {
 
     // Alice's own row, so she holds it on her device.
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (41, 'alice', 'hers')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (41, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'hers')")
         .await;
     let patch = alice.wait_for_live(DELIVERY).await;
     replica.apply(&patch.patchset_zstd);
@@ -127,7 +132,7 @@ async fn a_row_that_leaves_a_caller_s_reach_is_taken_off_their_replica() {
 
     // The same row, handed to somebody else. Alice may no longer see it.
     fixture
-        .exec("UPDATE items SET owner = 'bob' WHERE id = 41")
+        .exec("UPDATE items SET owner = '515e93c6-3782-59db-96be-ad5b8cf872a5' WHERE id = 41")
         .await;
     if let Some(patch) = alice.try_live(DELIVERY).await {
         replica.apply(&patch.patchset_zstd);
@@ -153,14 +158,16 @@ async fn a_deleted_row_is_not_announced_to_a_caller_who_never_saw_it() {
     let server = visibility_fixture(&fixture).await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r6-alice", "user:alice#tomb").await;
+    alice
+        .handshake_with("r6-alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91#tomb")
+        .await;
     alice.subscribe("items", QUERY).await;
     alice.expect_snapshot("items").await;
 
     // Bob's row. Alice is subscribed to the table and cannot see this row, so
     // nothing about it should ever reach her.
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (42, 'bob', 'his')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (42, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'his')")
         .await;
     assert!(
         alice.try_live(QUIET).await.is_none(),
@@ -199,7 +206,10 @@ async fn catching_up_leaves_the_same_rows_as_staying_connected() {
 
     let mut stayed = server.connect();
     stayed
-        .handshake_with("r6-stayed", "user:alice#stayed")
+        .handshake_with(
+            "r6-stayed",
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91#stayed",
+        )
         .await;
     stayed.subscribe("items", QUERY).await;
     let mut stayed_replica = Replica::new();
@@ -209,7 +219,10 @@ async fn catching_up_leaves_the_same_rows_as_staying_connected() {
 
     let mut resumed = server.connect();
     resumed
-        .handshake_with("r6-resumed", "user:alice#resumed")
+        .handshake_with(
+            "r6-resumed",
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91#resumed",
+        )
         .await;
     resumed.subscribe("items", QUERY).await;
     let mut resumed_replica = Replica::new();
@@ -220,7 +233,7 @@ async fn catching_up_leaves_the_same_rows_as_staying_connected() {
     // One event both callers see, so the resuming one has a cursor to come back
     // with and a row on its device to be taken back later.
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (51, 'alice', 'hers')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (51, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'hers')")
         .await;
     let patch = stayed.wait_for_live(DELIVERY).await;
     stayed_replica.apply(&patch.patchset_zstd);
@@ -237,10 +250,10 @@ async fn catching_up_leaves_the_same_rows_as_staying_connected() {
     resumed.close().await;
 
     for sql in [
-        "INSERT INTO items (id, owner, label) VALUES (52, 'bob', 'his')",
-        "UPDATE items SET owner = 'bob' WHERE id = 51",
+        "INSERT INTO items (id, owner, label) VALUES (52, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'his')",
+        "UPDATE items SET owner = '515e93c6-3782-59db-96be-ad5b8cf872a5' WHERE id = 51",
         "DELETE FROM items WHERE id = 52",
-        "INSERT INTO items (id, owner, label) VALUES (53, 'alice', 'hers too')",
+        "INSERT INTO items (id, owner, label) VALUES (53, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'hers too')",
     ] {
         fixture.exec(sql).await;
     }
@@ -252,8 +265,13 @@ async fn catching_up_leaves_the_same_rows_as_staying_connected() {
     // full resync would also end with the right rows and would prove nothing
     // about the path this test exists for.
     let mut back = server.connect();
-    back.handshake_resuming("r6-resumed", "user:alice#resumed", resume_from, Some(&[]))
-        .await;
+    back.handshake_resuming(
+        "r6-resumed",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#resumed",
+        resume_from,
+        Some(&[]),
+    )
+    .await;
     back.subscribe("items", QUERY).await;
     let mut replaced = false;
     loop {
@@ -311,7 +329,7 @@ async fn a_change_committed_during_a_snapshot_read_survives_a_resume_from_its_cu
     let fixture = Fixture::acquire().await;
     let server = visibility_fixture(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (61, 'alice', 'before')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (61, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'before')")
         .await;
     fixture
         .exec(
@@ -327,11 +345,13 @@ async fn a_change_committed_during_a_snapshot_read_survives_a_resume_from_its_cu
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r6-gap", "user:alice#gap").await;
+    alice
+        .handshake_with("r6-gap", "user:f7d8be13-2a72-5104-bd02-7a5964737a91#gap")
+        .await;
     alice.subscribe("items", QUERY).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (62, 'alice', 'during')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (62, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'during')")
         .await;
 
     let mut replica = Replica::new();
@@ -358,8 +378,13 @@ async fn a_change_committed_during_a_snapshot_read_survives_a_resume_from_its_cu
     alice.close().await;
 
     let mut back = server.connect();
-    back.handshake_resuming("r6-gap", "user:alice#gap", resume_from, Some(&[]))
-        .await;
+    back.handshake_resuming(
+        "r6-gap",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#gap",
+        resume_from,
+        Some(&[]),
+    )
+    .await;
     back.subscribe("items", QUERY).await;
     let mut replaced = false;
     loop {

@@ -45,89 +45,27 @@ pub fn absent_marker() -> &'static str {
     &MARKER
 }
 
-/// Which of the caller's two settings the deployment declares a request may
-/// leave unset, so a caller not holding that half binds `''` instead of
-/// [`absent_marker`], and whether the identity is a `uuid`.
-///
-/// The marker fails any cast a policy applies to the setting, a `uuid` cast
-/// among them, so a deployment whose policies read a setting through
-/// `NULLIF(current_setting(.., true), '')` declares it may be unset, and
-/// Postgres and the replica both read the `''` as absent. Both settings are
-/// always bound by default. The bot list is always held, so it has no flag.
-///
-/// An identity declared a `uuid` lets a policy compare it with a `uuid`
-/// column through a cast, which the translators accept only for a value
-/// declared canonical for the type. Only an identity that may be unset can be
-/// declared so, since the marker an always bound identity takes is no `uuid`.
+/// Controls whether an absent subjects setting binds `''`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct UnsetSettings {
-    user: UserSetting,
     subjects: bool,
 }
 
-/// How the deployment declares the identity setting.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-enum UserSetting {
-    /// Always bound, text.
-    #[default]
-    AlwaysBound,
-    /// May be unset, text.
-    MayBeUnset,
-    /// May be unset, a canonical `uuid` when set.
-    UuidMayBeUnset,
-}
-
 impl UnsetSettings {
-    /// Both settings always bound, an unheld half taking [`absent_marker`].
-    pub const ALWAYS_BOUND: Self = Self {
-        user: UserSetting::AlwaysBound,
-        subjects: false,
-    };
-
-    /// The same declaration, with the user setting a request may leave unset.
-    /// An identity already declared a `uuid` stays one.
-    #[must_use]
-    pub const fn with_user(self) -> Self {
-        Self {
-            user: match self.user {
-                UserSetting::UuidMayBeUnset => UserSetting::UuidMayBeUnset,
-                UserSetting::AlwaysBound | UserSetting::MayBeUnset => UserSetting::MayBeUnset,
-            },
-            ..self
-        }
-    }
-
-    /// The same declaration, with the user setting a request may leave unset
-    /// and holding a canonical `uuid` whenever it is set, which every identity
-    /// the deployment resolves must then be.
-    #[must_use]
-    pub const fn with_uuid_user(self) -> Self {
-        Self {
-            user: UserSetting::UuidMayBeUnset,
-            ..self
-        }
-    }
+    /// For policies requiring a subjects value even when no capability is held.
+    pub const ALWAYS_BOUND: Self = Self { subjects: false };
 
     /// The same declaration, with the subjects setting a request may leave
     /// unset.
     #[must_use]
     pub const fn with_subjects(self) -> Self {
-        Self {
-            subjects: true,
-            ..self
-        }
+        Self { subjects: true }
     }
 
     /// Whether a request may leave the user setting unset.
     #[must_use]
     pub const fn user_may_be_unset(&self) -> bool {
-        !matches!(self.user, UserSetting::AlwaysBound)
-    }
-
-    /// Whether the user setting holds a `uuid` whenever it is set.
-    #[must_use]
-    pub const fn user_is_uuid(&self) -> bool {
-        matches!(self.user, UserSetting::UuidMayBeUnset)
+        true
     }
 
     /// Whether a request may leave the subjects setting unset.
@@ -139,7 +77,7 @@ impl UnsetSettings {
     /// The value the user setting takes for a caller holding no identity.
     #[must_use]
     pub fn absent_user(&self) -> &'static str {
-        absent_value(self.user_may_be_unset())
+        ""
     }
 
     /// The value the subjects setting takes for a caller holding no key.
@@ -269,16 +207,14 @@ impl KindRoles {
 /// Tenant and role belong in the authorization model rather than on the
 /// session, so neither is carried here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthContext<Id = String> {
-    /// Stable user identifier resolved at handshake time. A developer-defined
-    /// distributed id type. Text appears only at the one Postgres GUC bind,
-    /// through [`Display`].
-    pub user_id: Id,
+pub struct AuthContext {
+    /// Stable user identifier resolved at handshake time.
+    pub user_id: rosetta_uuid::Uuid,
 }
 
-impl<Id> AuthContext<Id> {
+impl AuthContext {
     /// Build an [`AuthContext`] from a user id.
-    pub fn new(user_id: impl Into<Id>) -> Self {
+    pub fn new(user_id: impl Into<rosetta_uuid::Uuid>) -> Self {
         Self {
             user_id: user_id.into(),
         }
@@ -296,9 +232,9 @@ impl<Id> AuthContext<Id> {
 /// The bot list rides the login because it is the one grant that resolves
 /// session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedSession<Id = String> {
+pub struct VerifiedSession {
     /// The identity the session carries.
-    pub context: AuthContext<Id>,
+    pub context: AuthContext,
     /// The connetto-minted session id, keyed on by the durable watermark.
     pub session_id: crate::SessionId,
     /// The bot list the login bound, when it resolved one.
@@ -307,10 +243,7 @@ pub struct VerifiedSession<Id = String> {
 
 /// The subject a capability grant names, for example `key:abc123`.
 ///
-/// Generic over the deployment's own key type for the same reason
-/// [`AuthContext`] is generic over its user id: text belongs at the edges, not
-/// in the middle. The key's serde encoding is what the signed token carries,
-/// and its [`Display`] rendering is what reaches Postgres.
+/// The key's serde encoding travels in the token and its [`Display`] rendering reaches Postgres.
 ///
 /// It is not a person and it asserts nothing about what it may do: the
 /// authorization model holds the permission as a relation on this name, so
@@ -347,9 +280,9 @@ impl<Key: core::fmt::Display> core::fmt::Display for CapabilitySubject<Key> {
 /// they name, which is why one checker reads either and no order of checks is
 /// load-bearing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Subject<Id = String, Key = String> {
+pub enum Subject<Key = String> {
     /// A login grant, naming a person and the run the auth store opened.
-    Identity(VerifiedSession<Id>),
+    Identity(VerifiedSession),
     /// A capability grant, naming a subject that is not a person.
     Capability(CapabilitySubject<Key>),
 }
@@ -365,14 +298,14 @@ pub enum Subject<Id = String, Key = String> {
 /// times, so the four cases are the entire space and there is no fifth state to
 /// leave unused.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Principal<Id = String, Key = String> {
+pub struct Principal<Key = String> {
     session_id: SessionId,
-    identity: Option<AuthContext<Id>>,
+    identity: Option<AuthContext>,
     capabilities: Vec<CapabilitySubject<Key>>,
     bot_list: Option<crate::bots::BotList>,
 }
 
-impl<Id, Key> Principal<Id, Key> {
+impl<Key> Principal<Key> {
     /// A caller carrying no identity, on the handle connetto minted for it.
     ///
     /// Capabilities are folded in afterwards with [`accept`](Self::accept), so
@@ -399,7 +332,7 @@ impl<Id, Key> Principal<Id, Key> {
     /// # Errors
     ///
     /// Returns `AmbiguousIdentity` when a second `Subject::Identity` is offered because a run permits only one identity.
-    pub fn accept(&mut self, subject: Subject<Id, Key>) -> Result<(), AmbiguousIdentity> {
+    pub fn accept(&mut self, subject: Subject<Key>) -> Result<(), AmbiguousIdentity> {
         match subject {
             Subject::Capability(subject) => {
                 self.capabilities.push(subject);
@@ -428,7 +361,6 @@ impl<Id, Key> Principal<Id, Key> {
         capabilities: impl IntoIterator<Item = CapabilitySubject<Key>>,
     ) -> Self
     where
-        Id: Clone,
         Key: Display,
     {
         let mut rendered: Vec<String> = Vec::new();
@@ -461,7 +393,7 @@ impl<Id, Key> Principal<Id, Key> {
 
     /// The identity, when a login grant resolved.
     #[must_use]
-    pub const fn identity(&self) -> Option<&AuthContext<Id>> {
+    pub const fn identity(&self) -> Option<&AuthContext> {
         self.identity.as_ref()
     }
 
@@ -497,7 +429,7 @@ impl<Id, Key> Principal<Id, Key> {
 pub struct ContentCarry {
     /// The account the deployment's `connetto_file_owner` answered for the
     /// file, which the manifest records as its uploader.
-    pub owner: String,
+    pub owner: rosetta_uuid::Uuid,
 }
 
 impl ContentCarry {
@@ -510,7 +442,7 @@ impl ContentCarry {
 }
 
 /// The key an identity owns rows and meters under.
-fn identity_key(identity: &str) -> String {
+fn identity_key(identity: &rosetta_uuid::Uuid) -> String {
     format!("user:{identity}")
 }
 
@@ -528,7 +460,7 @@ fn identity_key(identity: &str) -> String {
 /// holding no login, whose ticket ends only at its expiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentCaller {
-    identity: Option<String>,
+    identity: Option<rosetta_uuid::Uuid>,
     session: Option<SessionId>,
     subjects: Vec<String>,
     bot_list: String,
@@ -544,7 +476,7 @@ impl ContentCaller {
     /// the caller to one list.
     #[must_use]
     pub fn new(
-        identity: Option<String>,
+        identity: Option<rosetta_uuid::Uuid>,
         session: Option<SessionId>,
         subjects: impl IntoIterator<Item = String>,
         bot_list: String,
@@ -559,8 +491,8 @@ impl ContentCaller {
 
     /// The identity, when a login grant resolved.
     #[must_use]
-    pub fn identity(&self) -> Option<&str> {
-        self.identity.as_deref()
+    pub fn identity(&self) -> Option<&rosetta_uuid::Uuid> {
+        self.identity.as_ref()
     }
 
     /// The kind this caller acts as, signed in when a login resolved and
@@ -616,10 +548,15 @@ impl ContentCaller {
     /// because a row owned by the joined list matches no single subject and
     /// would hide the file from the caller that uploaded it.
     #[must_use]
-    pub fn attributions(&self) -> Vec<&str> {
+    pub fn attributions(&self) -> Vec<std::borrow::Cow<'_, str>> {
         self.identity().map_or_else(
-            || self.subjects.iter().map(String::as_str).collect(),
-            |identity| vec![identity],
+            || {
+                self.subjects
+                    .iter()
+                    .map(|subject| std::borrow::Cow::Borrowed(subject.as_str()))
+                    .collect()
+            },
+            |identity| vec![std::borrow::Cow::Owned(identity.to_string())],
         )
     }
 
@@ -726,13 +663,17 @@ impl std::error::Error for AmbiguousIdentity {}
 mod tests {
     use super::*;
 
+    fn user(name: &str) -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+    }
+
     fn handle(byte: u8) -> SessionId {
         SessionId::from_uuid(uuid::Uuid::from_bytes([byte; 16]))
     }
 
-    fn login(byte: u8, user: &str) -> Subject {
+    fn login(byte: u8, name: &str) -> Subject {
         Subject::Identity(VerifiedSession {
-            context: AuthContext::new(user),
+            context: AuthContext::new(user(name)),
             session_id: handle(byte),
             bot_list: None,
         })
@@ -762,7 +703,7 @@ mod tests {
         let mut principal: Principal = Principal::unidentified(handle(1));
         principal.accept(login(2, "alice")).unwrap();
         assert_eq!(principal.session_id(), handle(2));
-        assert_eq!(principal.identity().unwrap().user_id, "alice");
+        assert_eq!(principal.identity().unwrap().user_id, user("alice"));
     }
 
     #[test]
@@ -773,7 +714,7 @@ mod tests {
             .unwrap();
         principal.accept(login(2, "alice")).unwrap();
         assert_eq!(principal.session_id(), handle(2));
-        assert_eq!(principal.identity().unwrap().user_id, "alice");
+        assert_eq!(principal.identity().unwrap().user_id, user("alice"));
         assert_eq!(principal.capabilities().len(), 1);
     }
 
@@ -786,7 +727,7 @@ mod tests {
         let mut principal: Principal = Principal::unidentified(handle(1));
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new("bot-a"),
+                context: AuthContext::new(user("bot-a")),
                 session_id: handle(2),
                 bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)])),
             }))
@@ -802,7 +743,7 @@ mod tests {
         ]);
 
         assert_eq!(replaced.session_id(), handle(2));
-        assert_eq!(replaced.identity().unwrap().user_id, "bot-a");
+        assert_eq!(replaced.identity().unwrap().user_id, user("bot-a"));
         assert_eq!(
             replaced.bot_list().unwrap().entries(),
             &[("t".to_owned(), Verb::Read)]
@@ -840,7 +781,7 @@ mod tests {
         let mut principal: Principal = Principal::unidentified(handle(1));
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new("bot-a"),
+                context: AuthContext::new(user("bot-a")),
                 session_id: handle(2),
                 bot_list: Some(BotList::new([
                     ("t".to_owned(), Verb::Read),
@@ -862,7 +803,7 @@ mod tests {
         let mut ambiguous: Principal = Principal::unidentified(handle(5));
         ambiguous
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new("bot-a"),
+                context: AuthContext::new(user("bot-a")),
                 session_id: handle(6),
                 bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)])),
             }))

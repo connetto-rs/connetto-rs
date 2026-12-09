@@ -25,7 +25,7 @@ wasm_bindgen_test_configure!(run_in_dedicated_worker);
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -36,13 +36,13 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     quantity: i64,
     created_at: String,
 }
 
 /// A direct client of the server, signed in with the minted session.
-async fn writer(token: String, identity: &str) -> ConnettoConnection<BrowserSocket> {
+async fn writer(token: String, identity: &rosetta_uuid::Uuid) -> ConnettoConnection<BrowserSocket> {
     let transport = BrowserSocket::connect(DEMO_WS_URL)
         .await
         .expect("connect to connetto-server");
@@ -56,7 +56,7 @@ async fn writer(token: String, identity: &str) -> ConnettoConnection<BrowserSock
 /// Insert one order owned by `identity` and wait for the server's ack.
 async fn write_order(
     writer: &mut ConnettoConnection<BrowserSocket>,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
 ) -> rosetta_uuid::Uuid {
     let before: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
         .select(orders::id)

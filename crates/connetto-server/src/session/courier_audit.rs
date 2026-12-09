@@ -41,10 +41,10 @@ struct Filter {
     subscription: SubscriptionId,
 }
 
-struct Question<Id> {
+struct Question {
     owner: Owner,
     request_id: Arc<str>,
-    viewer: Id,
+    viewer: rosetta_uuid::Uuid,
     author: [u8; 32],
     writer: i64,
     sequences: Vec<i64>,
@@ -54,31 +54,21 @@ struct Question<Id> {
     timer: JoinHandle<()>,
 }
 
-impl<Id> Drop for Question<Id> {
+impl Drop for Question {
     fn drop(&mut self) {
         self.timer.abort();
     }
 }
 
-pub(super) struct AuditState<Id> {
-    questions: HashMap<u64, Question<Id>>,
+#[derive(Default)]
+pub(super) struct AuditState {
+    questions: HashMap<u64, Question>,
     connections: HashMap<Owner, Connection>,
     consumers: HashMap<u64, u64>,
     subscriptions: HashMap<SubscriptionId, u64>,
 }
 
-impl<Id> Default for AuditState<Id> {
-    fn default() -> Self {
-        Self {
-            questions: HashMap::new(),
-            connections: HashMap::new(),
-            consumers: HashMap::new(),
-            subscriptions: HashMap::new(),
-        }
-    }
-}
-
-impl<Id> AuditState<Id> {
+impl AuditState {
     fn token(&self, owner: Owner, request_id: &str) -> Option<u64> {
         self.connections
             .get(&owner)?
@@ -87,7 +77,7 @@ impl<Id> AuditState<Id> {
             .copied()
     }
 
-    fn insert(&mut self, token: u64, question: Question<Id>) {
+    fn insert(&mut self, token: u64, question: Question) {
         let connection = self.connections.entry(question.owner).or_default();
         connection.sequences += question.sequences.len();
         connection
@@ -96,7 +86,7 @@ impl<Id> AuditState<Id> {
         self.questions.insert(token, question);
     }
 
-    fn remove(&mut self, token: u64) -> Option<Question<Id>> {
+    fn remove(&mut self, token: u64) -> Option<Question> {
         let question = self.questions.remove(&token)?;
         if let Some(connection) = self.connections.get_mut(&question.owner) {
             connection.requests.remove(question.request_id.as_ref());
@@ -122,24 +112,23 @@ fn answer(outbound: &OutboundTx, request_id: String, outcome: CourierAuditOutcom
     )));
 }
 
-impl<Snap, Auth, C, O, Id, Key, D, S> SessionManager<Snap, Auth, D, C, O, Id, Key, S>
+impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
 where
-    Snap: SnapshotSource<Id, Key>,
-    Auth: PolicyReach<Watcher = crate::auth::Watcher<Id, Key>, Backend = Postgres>,
+    Snap: SnapshotSource<Key>,
+    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Backend = Postgres>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,
     O: Oplog,
-    Id: core::fmt::Display + Clone + Send + Sync + 'static,
     Key: CapabilityKey,
-    D: ConnettoSchema<Id = Id>,
+    D: ConnettoSchema,
     S: ContentTicketSigner + 'static,
     Self: Send + Sync + 'static,
 {
     pub(super) async fn handle_courier_audit(
         self: &Arc<Self>,
         request: CourierAuditRequest,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
     ) {
         if !request.is_well_formed() || state.principal.identity().is_none() {
             self.cancel_courier_audit(&request.request_id, state).await;
@@ -241,7 +230,7 @@ where
 
     async fn courier_audit_owner(
         &self,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
         deadline: Instant,
     ) -> Result<Owner, CourierAuditOutcome> {
         let sessions = timeout_at(deadline, self.sessions.lock())
@@ -256,10 +245,10 @@ where
 
     async fn open_courier_audit_locked(
         self: &Arc<Self>,
-        audit: &mut AuditState<Id>,
+        audit: &mut AuditState,
         owner: Owner,
         request: CourierAuditRequest,
-        state: &SessionState<Id, Key>,
+        state: &SessionState<Key>,
         deadline: Instant,
     ) {
         let outstanding = audit
@@ -322,7 +311,7 @@ where
             Question {
                 owner,
                 request_id: request.request_id.into(),
-                viewer: identity.user_id.clone(),
+                viewer: identity.user_id,
                 author: request.author,
                 writer,
                 sequences,
@@ -337,7 +326,7 @@ where
 
     async fn reread_courier_audit_locked(
         &self,
-        audit: &mut AuditState<Id>,
+        audit: &mut AuditState,
         token: u64,
         opening: bool,
     ) -> Result<(), SessionError> {
@@ -403,7 +392,7 @@ where
 
     async fn sync_courier_audit_filters(
         &self,
-        audit: &mut AuditState<Id>,
+        audit: &mut AuditState,
         token: u64,
         receipts: &[i64],
         failure: CourierAuditOutcome,
@@ -476,7 +465,7 @@ where
 
     async fn close_courier_audit_locked(
         &self,
-        audit: &mut AuditState<Id>,
+        audit: &mut AuditState,
         token: u64,
         outcome: Option<CourierAuditOutcome>,
     ) {
@@ -513,11 +502,7 @@ where
         }
     }
 
-    pub(super) async fn cancel_courier_audit(
-        &self,
-        request_id: &str,
-        state: &SessionState<Id, Key>,
-    ) {
+    pub(super) async fn cancel_courier_audit(&self, request_id: &str, state: &SessionState<Key>) {
         let _gate = self.dispatch_gate.lock().await;
         let owner = {
             let sessions = self.sessions.lock().await;

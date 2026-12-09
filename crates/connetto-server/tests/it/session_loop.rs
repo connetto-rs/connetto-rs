@@ -162,8 +162,12 @@ async fn loopback_session_full_lifecycle() {
     // Handshake.
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-a")
-                .with_grant(connetto_core::messages::Grant::new("user:client-a")),
+            Handshake::new(PROTOCOL_VERSION, "client-a").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-a")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -318,8 +322,12 @@ async fn closes_at_send_budget(label: &str, budget: u64) {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-a")
-                .with_grant(connetto_core::messages::Grant::new("user:client-a")),
+            Handshake::new(PROTOCOL_VERSION, "client-a").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-a")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -427,8 +435,12 @@ async fn websocket_session_delivers_snapshot_and_live_patch() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-ws")
-                .with_grant(connetto_core::messages::Grant::new("user:client-ws")),
+            Handshake::new(PROTOCOL_VERSION, "client-ws").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-ws")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -659,8 +671,12 @@ async fn loopback_session_composite_key_sync() {
     // Handshake.
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-ck")
-                .with_grant(connetto_core::messages::Grant::new("user:client-ck")),
+            Handshake::new(PROTOCOL_VERSION, "client-ck").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-ck")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");

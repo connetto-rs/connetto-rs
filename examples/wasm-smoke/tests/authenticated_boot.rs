@@ -59,17 +59,13 @@ async fn the_logged_in_startup_runs_and_carries_out_a_pending_delete() {
         let store =
             AccountStore::open(&storage.db_url(ACCOUNT_DB)).expect("open the account index");
         let authenticator = common::authenticator(None);
-        let pending = match authenticator
-            .acquire::<String>(&store)
-            .await
-            .expect("acquire")
-        {
+        let pending = match authenticator.acquire(&store).await.expect("acquire") {
             Acquired::NeedLogin(pending) => pending,
             Acquired::Access(_) => panic!("an empty index cannot refresh"),
         };
         let (code, state) = walk_the_login(&pending.login_url).await;
         authenticator
-            .complete::<String>(&pending, &code, &state, &store)
+            .complete(&pending, &code, &state, &store)
             .await
             .expect("complete the first login")
             .user_id
@@ -103,7 +99,7 @@ async fn the_logged_in_startup_runs_and_carries_out_a_pending_delete() {
     // connects to the sync server, and subscribes.
     let logins_served = play_the_tab();
     let booted_as = worker_builder()
-        .boot::<String>()
+        .boot()
         .await
         .expect("the logged-in startup completes");
 
@@ -111,8 +107,8 @@ async fn the_logged_in_startup_runs_and_carries_out_a_pending_delete() {
     // first login named. An application needs this to say who is signed in without
     // acquiring a second session of its own.
     assert_eq!(
-        booted_as.identity.as_deref(),
-        Some(user_id.as_str()),
+        booted_as.identity,
+        Some(user_id),
         "the startup reports the account it opened the replica for"
     );
     assert!(
@@ -174,10 +170,10 @@ async fn the_logged_in_startup_runs_and_carries_out_a_pending_delete() {
     // needs the network. The test deleted this database before the startup ran,
     // so the record here was written by the login the startup itself performed.
     let store = AccountStore::open(&storage.db_url(ACCOUNT_DB)).expect("reopen the account index");
-    let remembered: Option<String> = remembered_identity(&store).expect("read the record");
+    let remembered = remembered_identity(&store).expect("read the record");
     assert_eq!(
-        remembered.as_deref(),
-        Some(user_id.as_str()),
+        remembered,
+        Some(user_id),
         "the startup remembered the account it signed in as"
     );
     let account = remembered_account(&store)

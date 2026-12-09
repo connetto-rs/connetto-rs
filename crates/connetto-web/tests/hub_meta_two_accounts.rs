@@ -131,8 +131,11 @@ async fn open_replica(
     };
     ClientBuilder::new(schema(), once(FakeTransport::accepting()))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:tester"), identity)
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("tester"))),
+                &user(identity),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(place, Holding(key), share_store().await)
         .with_gate(Gate::off())
@@ -186,8 +189,8 @@ async fn an_account_switch_builds_each_accounts_own_hub() {
 
     // The pool is shared with the other suites in this origin, so start from
     // a known state rather than from whatever an earlier run left.
-    let alice = replica_name(PREFIX, "alice").expect("derive alice");
-    let bob = replica_name(PREFIX, "bob").expect("derive bob");
+    let alice = replica_name(PREFIX, &user("alice")).expect("derive alice");
+    let bob = replica_name(PREFIX, &user("bob")).expect("derive bob");
     let alice_hub = hub_meta_db_name(&alice);
     let bob_hub = hub_meta_db_name(&bob);
     // Every database this test will hold at once, plus a rollback journal for
@@ -273,4 +276,8 @@ async fn an_account_switch_builds_each_accounts_own_hub() {
         Some(MARKER_SEQ),
         "alice's hub state survived the switch"
     );
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

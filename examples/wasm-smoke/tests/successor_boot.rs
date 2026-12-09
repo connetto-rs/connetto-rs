@@ -67,7 +67,7 @@ async fn a_boot_that_starts_while_its_predecessor_holds_the_pool_keeps_its_repli
         .expect("the predecessor holds the pool once it is ready");
     let (booted_tx, mut booted_rx) = oneshot::channel();
     spawn_local(async move {
-        let _ = booted_tx.send(worker_builder().boot::<String>().await);
+        let _ = booted_tx.send(worker_builder().boot().await);
     });
     // Web Locks announce no queued request, so the queue is read until the
     // boot's wait shows in it, unless the boot finishes without waiting.

@@ -13,6 +13,7 @@
 
 use diesel::connection::SimpleConnection as _;
 use diesel::prelude::*;
+use rosetta_uuid::Uuid;
 use sha2::{Digest as _, Sha256};
 
 use crate::provisional::{ProvisionalRow, ProvisionalState};
@@ -21,7 +22,7 @@ use crate::{ClientError, KeyValue};
 /// Creates the entry table beside the replica's other bookkeeping.
 pub(crate) const PEER_ENTRY_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_peer_entry \
      (author BLOB, seq INTEGER, state INTEGER NOT NULL, major INTEGER NOT NULL, origin BLOB, \
-      digest BLOB NOT NULL, changeset BLOB, account TEXT NOT NULL, bot_list TEXT, \
+      digest BLOB NOT NULL, changeset BLOB, account BLOB NOT NULL, bot_list TEXT, \
       received_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY (author, seq))";
 
 diesel::table! {
@@ -44,7 +45,7 @@ diesel::table! {
         /// The entry's body, as received, absent for a digest-only entry.
         changeset -> Nullable<Binary>,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The author's certificate bot list, absent when it carried none.
         bot_list -> Nullable<Text>,
         /// The wall clock the entry was received at, in seconds.
@@ -106,7 +107,7 @@ pub struct PeerAuthor {
     /// The author's device key.
     pub key_id: Vec<u8>,
     /// The certificate's account, the value the caller function binds.
-    pub account: String,
+    pub account: Uuid,
     /// The certificate's bot list, which fails closed as `None`.
     pub bot_list: Option<String>,
 }
@@ -160,7 +161,7 @@ pub(crate) struct Entry {
     /// The entry's body, as stored.
     pub(crate) changeset: Vec<u8>,
     /// The author's certificate account.
-    pub(crate) account: String,
+    pub(crate) account: Uuid,
     /// The author's certificate bot list, which a re-apply binds again.
     pub(crate) bot_list: Option<String>,
     /// The wall clock the entry was received at, in seconds.
@@ -200,7 +201,7 @@ struct StoredEntry {
     origin: Option<Vec<u8>>,
     digest: Vec<u8>,
     changeset: Option<Vec<u8>>,
-    account: String,
+    account: Uuid,
     bot_list: Option<String>,
     received_at: i64,
 }
@@ -482,7 +483,7 @@ pub(crate) fn all_held(
         origin: Option<Vec<u8>>,
         digest: Vec<u8>,
         changeset: Option<Vec<u8>>,
-        account: String,
+        account: Uuid,
         bot_list: Option<String>,
         received_at: i64,
     }
@@ -591,7 +592,7 @@ pub(crate) fn store_entry(
             dsl::origin.eq(origin),
             dsl::digest.eq(entry.row.digest.as_slice()),
             dsl::changeset.eq(entry.body),
-            dsl::account.eq(&author.account),
+            dsl::account.eq(author.account),
             dsl::bot_list.eq(author.bot_list.as_deref()),
             dsl::received_at.eq(entry.received_at),
             dsl::position.eq(entry.position),
@@ -728,7 +729,7 @@ pub(crate) struct OpsContext<'a> {
     /// The entry's queue sequence.
     pub(crate) seq: i64,
     /// The receiver's own account, which a held key's record names.
-    pub(crate) receiver: &'a str,
+    pub(crate) receiver: Uuid,
     /// The wall clock the entry is received at, in seconds.
     pub(crate) now: i64,
 }
@@ -768,7 +769,7 @@ pub(crate) fn apply_ops<'d>(
                 key,
                 author: writer.as_bytes().to_vec(),
                 seq: *pending_seq,
-                account: cx.receiver.to_owned(),
+                account: cx.receiver,
                 received_at: cx.now,
                 state: ProvisionalState::Provisional,
                 displaced_author: Some(cx.author.key_id.clone()),
@@ -787,7 +788,7 @@ pub(crate) fn apply_ops<'d>(
                 key,
                 author: cx.author.key_id.clone(),
                 seq: cx.seq,
-                account: cx.author.account.clone(),
+                account: cx.author.account,
                 received_at: cx.now,
                 state: ProvisionalState::Provisional,
                 displaced_seq: displaced.as_ref().map(|existing| existing.seq),

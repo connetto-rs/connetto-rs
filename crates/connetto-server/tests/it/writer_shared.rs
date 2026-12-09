@@ -163,7 +163,7 @@ impl Enrolments {
         let key = device_key();
         let key_id = *KeyId::of_public_key(&key.subject_public_key_info()).as_bytes();
         let record = Enrolment {
-            user: user.to_owned(),
+            user: connetto_test_harness::ids::user(user),
             key: KeyId::from_bytes(key_id),
             serial: *uuid::Uuid::new_v4().as_bytes(),
             issuer: KeyId::from_bytes([9; 32]),

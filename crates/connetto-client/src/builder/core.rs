@@ -312,7 +312,7 @@ pub(crate) struct RunInputs {
     /// The login grant, absent for an anonymous build.
     pub(crate) login: Option<Grant>,
     /// The caller identity, absent for an anonymous build.
-    pub(crate) caller: Option<String>,
+    pub(crate) caller: Option<rosetta_uuid::Uuid>,
     /// A source of fresh access tokens, consulted on every reconnect.
     pub(crate) token_source: Option<AccessTokenSource>,
     /// The root key the content store encrypts under.
@@ -362,12 +362,12 @@ pub(crate) fn build_config(
     tuning: &SyncTuning,
     client_id: &str,
     login: Option<Grant>,
-    caller: Option<&str>,
+    caller: Option<&rosetta_uuid::Uuid>,
     custody: Custody,
 ) -> ClientConfig {
     storage_config(schema, client_id)
         .with_login(login)
-        .with_caller(CALLER_FUNCTION, caller)
+        .with_caller(CALLER_FUNCTION, caller.copied())
         .with_tuning(*tuning)
         .with_custody(custody)
 }
@@ -717,9 +717,12 @@ where
     /// What `seed` answers, [`ClientError::Session`] when `user_id` cannot be
     /// serialized, and [`ClientError`] on a database failure or when the rows
     /// cannot be captured.
-    pub fn build_snapshot<Id, F>(self, user_id: &Id, seed: F) -> Result<Snapshot, ClientError>
+    pub fn build_snapshot<F>(
+        self,
+        user_id: &rosetta_uuid::Uuid,
+        seed: F,
+    ) -> Result<Snapshot, ClientError>
     where
-        Id: serde::Serialize + Display + ?Sized,
         F: FnOnce(&mut ConnettoConnection<T>) -> Result<(), ClientError>,
     {
         let bundle = self.base.schema.version();
@@ -1233,7 +1236,7 @@ struct DurableResolved<T: Transport, C> {
     /// The replica name the credential carries, which the handshake presents as the client id.
     name: String,
     /// The caller value the server binds.
-    caller: String,
+    caller: rosetta_uuid::Uuid,
     /// The login grant.
     login: Grant,
     /// A source of fresh access tokens, consulted on every reconnect.
@@ -1586,7 +1589,7 @@ struct Driven<T: Transport> {
     base: Base<T, ()>,
     client_id: String,
     login: Option<Grant>,
-    caller: Option<String>,
+    caller: Option<rosetta_uuid::Uuid>,
     custody: Custody,
     token_source: Option<AccessTokenSource>,
     replica: DrivenReplica,
@@ -1606,7 +1609,7 @@ where
             &self.base.tuning,
             &self.client_id,
             self.login.clone(),
-            self.caller.as_deref(),
+            self.caller.as_ref(),
             self.custody,
         );
         fold_config_aspects(config, self.base.share_keys.clone())
@@ -1871,7 +1874,7 @@ where
         &tuning,
         &inputs.client_id,
         inputs.login,
-        inputs.caller.as_deref(),
+        inputs.caller.as_ref(),
         inputs.custody,
     );
     // A browser worker names the hooks before its hub installs content.

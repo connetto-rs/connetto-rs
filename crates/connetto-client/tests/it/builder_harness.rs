@@ -26,11 +26,11 @@ use diesel::prelude::*;
 use tempfile::tempdir;
 
 const PG_DDL: &str = "-- connetto:major 1
-CREATE TABLE orders (id INT PRIMARY KEY, owner TEXT, body TEXT);";
+CREATE TABLE orders (id INT PRIMARY KEY, owner UUID, body TEXT);";
 const POLICIES: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY; \
      CREATE POLICY orders_p ON orders \
-     USING (owner = current_setting('app.user_id', true)) \
-     WITH CHECK (owner = current_setting('app.user_id', true));";
+     USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid) \
+     WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 diesel::table! {
     /// Orders table, primary key id.
@@ -38,7 +38,7 @@ diesel::table! {
         /// Order identifier, the primary key.
         id -> Integer,
         /// The row's owner identity.
-        owner -> Nullable<Text>,
+        owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
         /// The row's body.
         body -> Nullable<Text>,
     }
@@ -49,7 +49,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: i32,
-    owner: Option<String>,
+    owner: Option<rosetta_uuid::Uuid>,
     body: Option<String>,
 }
 
@@ -200,18 +200,19 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
     )
     .await;
     fixture
-        .exec("INSERT INTO orders VALUES (1, 'anon', 'hello')")
+        .exec(&format!(
+            "INSERT INTO orders VALUES (1, '{}', 'hello')",
+            connetto_test_harness::ids::user("anon")
+        ))
         .await;
 
     let schema = SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                PG_DDL,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            PG_DDL,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     );
     let client = NativeClientBuilder::new("ws://127.0.0.1:1", schema)
@@ -229,7 +230,7 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
         live.rows(),
         vec![Order {
             id: 1,
-            owner: Some("anon".to_owned()),
+            owner: Some(connetto_test_harness::ids::user("anon")),
             body: Some("hello".to_owned())
         }],
         "the row the server synced is what the anonymous build reads"
@@ -273,14 +274,12 @@ async fn builder_held_credential_reads_the_callers_own_row() {
             .with_policies(POLICIES)
             .with_session(
                 SessionConfig::new().with_schema_version(Some(
-                    connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-                        connetto_translate::Documents::new(
-                            PG_DDL,
-                            POLICIES,
-                            connetto_test_harness::FIXTURE_ROLES,
-                            connetto_test_harness::FIXTURE_READER,
-                        ),
-                    )
+                    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+                        PG_DDL,
+                        POLICIES,
+                        connetto_test_harness::FIXTURE_ROLES,
+                        connetto_test_harness::FIXTURE_READER,
+                    ))
                     .expect("translate")
                     .version(),
                 )),
@@ -292,24 +291,26 @@ async fn builder_held_credential_reads_the_callers_own_row() {
     )
     .await;
     fixture
-        .exec("INSERT INTO orders VALUES (1, 'alice', 'mine'), (2, 'bob', 'hidden')")
+        .exec("INSERT INTO orders VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'mine'), (2, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'hidden')")
         .await;
 
     let schema = SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                PG_DDL,
-                POLICIES,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            PG_DDL,
+            POLICIES,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     );
     let client = NativeClientBuilder::new("ws://127.0.0.1:1", schema)
         .with_dialer(server_dialer(&server))
         .signed_in(
-            HeldCredential::new(Grant::new("user:alice"), "alice").expect("the credential holds"),
+            HeldCredential::new(
+                Grant::new("user:f7d8be13-2a72-5104-bd02-7a5964737a91"),
+                &connetto_test_harness::ids::user("alice"),
+            )
+            .expect("the credential holds"),
         )
         .connect()
         .await
@@ -325,7 +326,7 @@ async fn builder_held_credential_reads_the_callers_own_row() {
         live.rows(),
         vec![Order {
             id: 1,
-            owner: Some("alice".to_owned()),
+            owner: Some(connetto_test_harness::ids::user("alice")),
             body: Some("mine".to_owned())
         }],
         "the row the caller's identity owns is the only row it reads"
@@ -340,7 +341,7 @@ async fn insert_courier_receipt(fixture: &Fixture, author: &[u8; 32]) {
     let mut conn = fixture.admin().get().await.expect("admin connection");
     let insert = diesel::insert_into(_connetto_writers::table)
         .values((
-            _connetto_writers::user_id.eq("alice"),
+            _connetto_writers::user_id.eq(connetto_test_harness::ids::user("alice")),
             _connetto_writers::device_key.eq(author.as_slice()),
             _connetto_writers::frontier.eq(0_i64),
         ))
@@ -350,10 +351,10 @@ async fn insert_courier_receipt(fixture: &Fixture, author: &[u8; 32]) {
         .expect("insert author writer");
     let mut receipt = AuthEvent::new(
         SessionId::from_uuid(uuid::Uuid::new_v4()),
-        Some("alice".to_owned()),
+        Some(connetto_test_harness::ids::user("alice")),
         AuthOp::WriteCouriered,
     )
-    .about_courier("bob".to_owned());
+    .about_courier(connetto_test_harness::ids::user("bob"));
     receipt.writer = Some(writer);
     receipt.seq = Some(1);
     assert_eq!(
@@ -384,14 +385,12 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
         connetto_test_harness::provision_audit(fixture.admin()).await;
         insert_courier_receipt(&fixture, &AUTHOR).await;
         let schema = SyncSchema::new(
-            connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-                connetto_translate::Documents::new(
-                    PG_DDL,
-                    "",
-                    connetto_test_harness::FIXTURE_ROLES,
-                    connetto_test_harness::FIXTURE_READER,
-                ),
-            )
+            connetto_translate::translate::<String>(connetto_translate::Documents::new(
+                PG_DDL,
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ))
             .expect("translate the sources"),
         );
         let snapshot = PgSnapshotSource::from_ddl(fixture.admin().clone(), &engine_ddl(PG_DDL))
@@ -417,8 +416,14 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
                 NativeClientBuilder::new("ws://127.0.0.1:1", schema.clone())
                     .with_dialer(server_dialer(&server))
                     .signed_in(
-                        HeldCredential::new(Grant::new(format!("user:{account}")), account)
-                            .expect("the credential holds"),
+                        HeldCredential::new(
+                            Grant::new(format!(
+                                "user:{}",
+                                connetto_test_harness::ids::user(account)
+                            )),
+                            &connetto_test_harness::ids::user(account),
+                        )
+                        .expect("the credential holds"),
                     )
                     .connect(),
             )
@@ -479,14 +484,12 @@ async fn builder_durable_replica_reopens_offline_and_reports_its_custody() {
     let dir = tempdir().expect("a temp dir");
     let store = SharedKeyStore::new();
     let schema = SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                NOTES_DDL,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            NOTES_DDL,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     );
 
@@ -494,7 +497,11 @@ async fn builder_durable_replica_reopens_offline_and_reports_its_custody() {
         NativeClientBuilder::new("ws://127.0.0.1:1", schema.clone())
             .with_dialer(super::support::Once::new(quiet_transport()))
             .signed_in(
-                HeldCredential::new(Grant::new("user:bob"), "bob").expect("the credential holds"),
+                HeldCredential::new(
+                    Grant::new("user:515e93c6-3782-59db-96be-ad5b8cf872a5"),
+                    &connetto_test_harness::ids::user("bob"),
+                )
+                .expect("the credential holds"),
             )
             .durable(dir.path(), store.clone(), MemoryRefreshStore::default())
             .connect(),
@@ -525,7 +532,11 @@ async fn builder_durable_replica_reopens_offline_and_reports_its_custody() {
         NativeClientBuilder::new("ws://127.0.0.1:1", schema)
             .with_dialer(super::support::Once::new(quiet_transport()))
             .signed_in(
-                HeldCredential::new(Grant::new("user:bob"), "bob").expect("the credential holds"),
+                HeldCredential::new(
+                    Grant::new("user:515e93c6-3782-59db-96be-ad5b8cf872a5"),
+                    &connetto_test_harness::ids::user("bob"),
+                )
+                .expect("the credential holds"),
             )
             .durable(dir.path(), store, MemoryRefreshStore::default())
             .connect(),

@@ -43,7 +43,7 @@ async fn provision(fixture: &Fixture) {
              USING (owner = current_setting('app.user_id', true))",
             "GRANT USAGE ON SCHEMA public TO app_writer",
             "GRANT SELECT ON notes TO app_writer",
-            "INSERT INTO notes (id, owner, body) VALUES (1, 'alice', 'one'), (2, 'alice', 'two')",
+            "INSERT INTO notes (id, owner, body) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'one'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'two')",
         ])
         .await;
     connetto_test_harness::provision_writers(fixture.admin()).await;
@@ -87,9 +87,17 @@ async fn truncating_a_table_replaces_the_subscription_naming_that_table() {
     let server = spawn(&fixture).await;
 
     let mut alice = server.connect();
-    alice.handshake_with("client-a", "user:alice#reader").await;
     alice
-        .subscribe("notes", "SELECT * FROM notes WHERE owner = 'alice'")
+        .handshake_with(
+            "client-a",
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91#reader",
+        )
+        .await;
+    alice
+        .subscribe(
+            "notes",
+            "SELECT * FROM notes WHERE owner = 'f7d8be13-2a72-5104-bd02-7a5964737a91'",
+        )
         .await;
     let seeded = alice.expect_snapshot("notes").await;
     assert!(
@@ -144,9 +152,14 @@ async fn a_client_offline_across_the_truncate_is_replaced_on_reconnect() {
 
     // Online first, so it holds rows and persists a cursor to come back on.
     let mut alice = server.connect();
-    alice.handshake_with("r48-away", "user:alice#away").await;
     alice
-        .subscribe("notes", "SELECT * FROM notes WHERE owner = 'alice'")
+        .handshake_with("r48-away", "user:f7d8be13-2a72-5104-bd02-7a5964737a91#away")
+        .await;
+    alice
+        .subscribe(
+            "notes",
+            "SELECT * FROM notes WHERE owner = 'f7d8be13-2a72-5104-bd02-7a5964737a91'",
+        )
         .await;
     let seeded = alice.expect_snapshot("notes").await;
     assert!(
@@ -156,7 +169,7 @@ async fn a_client_offline_across_the_truncate_is_replaced_on_reconnect() {
     // A committed row after the snapshot, so the resume cursor names a real
     // position in the log rather than the snapshot's own.
     fixture
-        .exec("INSERT INTO notes (id, owner, body) VALUES (3, 'alice', 'three')")
+        .exec("INSERT INTO notes (id, owner, body) VALUES (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'three')")
         .await;
     let resume_from = alice.wait_for_live(Duration::from_secs(30)).await.cursor;
     alice.close().await;
@@ -164,10 +177,18 @@ async fn a_client_offline_across_the_truncate_is_replaced_on_reconnect() {
     fixture.exec("TRUNCATE notes").await;
 
     let mut back = server.connect();
-    back.handshake_resuming("r48-away", "user:alice#away", resume_from, Some(&[]))
-        .await;
-    back.subscribe("notes", "SELECT * FROM notes WHERE owner = 'alice'")
-        .await;
+    back.handshake_resuming(
+        "r48-away",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#away",
+        resume_from,
+        Some(&[]),
+    )
+    .await;
+    back.subscribe(
+        "notes",
+        "SELECT * FROM notes WHERE owner = 'f7d8be13-2a72-5104-bd02-7a5964737a91'",
+    )
+    .await;
     let (reason, _) = back
         .try_resync("notes", Duration::from_secs(30))
         .await

@@ -9,6 +9,7 @@
 //! the broadcast event stream can drop events.
 
 use diesel::prelude::*;
+use rosetta_uuid::Uuid;
 use sqlite_diff_rs::Value;
 
 use crate::{ClientError, KeyValue};
@@ -17,7 +18,7 @@ use connetto_core::quote_ident;
 /// Creates the provenance table beside the replica's other bookkeeping.
 pub(crate) const PROVISIONAL_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_provisional \
      (tbl TEXT, pk BLOB, author BLOB NOT NULL, seq INTEGER NOT NULL, \
-      account TEXT NOT NULL, received_at INTEGER NOT NULL, state INTEGER NOT NULL, \
+      account BLOB NOT NULL, received_at INTEGER NOT NULL, state INTEGER NOT NULL, \
       displaced_author BLOB, displaced_seq INTEGER, \
       PRIMARY KEY (tbl, pk))";
 
@@ -34,7 +35,7 @@ diesel::table! {
         /// The author's queue sequence the row came from.
         seq -> BigInt,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The wall clock the row was received at, in seconds, for display.
         received_at -> BigInt,
         /// Whether the row still awaits a verdict.
@@ -92,7 +93,7 @@ pub struct ProvisionalRow {
     /// The author's queue sequence the row came from.
     pub seq: i64,
     /// The author's certificate account.
-    pub account: String,
+    pub account: Uuid,
     /// The wall clock the row was received at, in seconds, for display.
     pub received_at: i64,
     /// Whether the row still awaits a verdict.
@@ -111,7 +112,7 @@ struct Stored {
     pk: Vec<u8>,
     author: Vec<u8>,
     seq: i64,
-    account: String,
+    account: Uuid,
     received_at: i64,
     state: i64,
     displaced_author: Option<Vec<u8>>,
@@ -505,7 +506,7 @@ pub(crate) fn upsert_record(
             dsl::pk.eq(&pk),
             dsl::author.eq(&record.author),
             dsl::seq.eq(record.seq),
-            dsl::account.eq(record.account.clone()),
+            dsl::account.eq(record.account),
             dsl::received_at.eq(record.received_at),
             dsl::state.eq(record.state.db()),
             dsl::displaced_author.eq(&record.displaced_author),

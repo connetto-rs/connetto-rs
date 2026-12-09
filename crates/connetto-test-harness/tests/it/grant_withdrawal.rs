@@ -71,11 +71,13 @@ async fn a_withdrawn_grant_takes_the_row_off_the_device() {
 
     // alice is in team 1, which holds the fixture's row 0.
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r86-alice", "user:alice").await;
+    alice
+        .handshake_with("r86-alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice.subscribe("docs", EVERYTHING).await;
     let first = snapshot_rows(&alice.expect_snapshot("docs").await);
     assert!(
@@ -88,14 +90,14 @@ async fn a_withdrawn_grant_takes_the_row_off_the_device() {
     // the withdrawal, may still be on its way. A marker row settles it.
     let before = fixture.committed_position().await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (90, 'bob', 1, 'marker')")
+        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (90, '515e93c6-3782-59db-96be-ad5b8cf872a5', 1, 'marker')")
         .await;
     settle_past(&mut alice, before).await;
 
     // The withdrawal, in the database, exactly as an application would write
     // it. Nothing tells the client directly.
     fixture
-        .exec("DELETE FROM team_members WHERE team_id = 1 AND member = 'alice'")
+        .exec("DELETE FROM team_members WHERE team_id = 1 AND member = 'f7d8be13-2a72-5104-bd02-7a5964737a91'")
         .await;
 
     // The move takes the rows off live, and every row the device held is one

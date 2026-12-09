@@ -176,7 +176,7 @@ fn a_cursor_starts_fresh_and_moves_with_a_skipped_row() {
     let mut conn = replica();
     let author = crate::peer::PeerAuthor {
         key_id: vec![9; 32],
-        account: "anna".to_owned(),
+        account: connetto_test_harness::ids::user("anna"),
         bot_list: None,
     };
     assert_eq!(
@@ -219,7 +219,7 @@ fn a_cursor_starts_fresh_and_moves_with_a_skipped_row() {
 fn writer_author() -> PeerAuthor {
     PeerAuthor {
         key_id: KEY.to_vec(),
-        account: "anna".to_owned(),
+        account: connetto_test_harness::ids::user("anna"),
         bot_list: None,
     }
 }
@@ -251,7 +251,7 @@ fn receiver_of(anna: &mut Conn, seqs: &[u64]) -> (Conn, Vec<Frontier>) {
         .serve_range(KEY, 1, seqs.len() as u64, &own_build())
         .expect("read the range")
         .expect("the range is held");
-    let mut ben = replica();
+    let mut ben = crate::drain::tests::replica_signed_in("drain", "ben");
     let newest = Frontier {
         seq: *seqs.last().expect("a queued entry"),
         head: walk(served.previous, &served.rows),
@@ -464,7 +464,7 @@ fn a_corrupt_held_entry_is_an_error() {
         .expect("drop the body");
     assert!(
         ben.retract_peer_entry(
-            &writer_author(),
+            &writer_author().key_id,
             &Retraction {
                 seq: 1,
                 cause: RetractCause::Conflict,
@@ -514,25 +514,25 @@ fn an_earlier_builds_peer_tables_come_to_the_held_shape() {
         .serve_body(KEY, seqs[0])
         .expect("read the body")
         .expect("the entry is queued");
-    let mut ben = replica();
+    let mut ben = crate::drain::tests::replica_signed_in("drain", "ben");
     ben.db
         .batch_execute(
             "DROP TABLE _connetto_peer_entry; DROP TABLE _connetto_peer_cursor; \
              CREATE TABLE _connetto_peer_entry (author BLOB, seq INTEGER, \
-             major INTEGER NOT NULL, changeset BLOB NOT NULL, account TEXT NOT NULL, \
+             major INTEGER NOT NULL, changeset BLOB NOT NULL, account UUID NOT NULL, \
              bot_list TEXT, received_at INTEGER NOT NULL, position INTEGER NOT NULL, \
              PRIMARY KEY (author, seq)); \
              CREATE TABLE _connetto_peer_cursor (author BLOB PRIMARY KEY, \
-             account TEXT NOT NULL, seq INTEGER NOT NULL, head BLOB NOT NULL, \
+             account UUID NOT NULL, seq INTEGER NOT NULL, head BLOB NOT NULL, \
              offer BLOB NOT NULL)",
         )
         .expect("lay out the earlier tables");
-    diesel::sql_query("INSERT INTO _connetto_peer_entry VALUES (?, 1, 2, ?, 'anna', NULL, 10, 1)")
+    diesel::sql_query("INSERT INTO _connetto_peer_entry VALUES (?, 1, 2, ?, x'4a4df753579f5b2789c15ed6960a5a43', NULL, 10, 1)")
         .bind::<diesel::sql_types::Binary, _>(KEY.as_slice())
         .bind::<diesel::sql_types::Binary, _>(body.as_slice())
         .execute(&mut ben.db)
         .expect("store the earlier entry");
-    diesel::sql_query("INSERT INTO _connetto_peer_cursor VALUES (?, 'anna', 1, zeroblob(32), x'')")
+    diesel::sql_query("INSERT INTO _connetto_peer_cursor VALUES (?, x'4a4df753579f5b2789c15ed6960a5a43', 1, zeroblob(32), x'')")
         .bind::<diesel::sql_types::Binary, _>(KEY.as_slice())
         .execute(&mut ben.db)
         .expect("store the earlier cursor");
@@ -670,11 +670,11 @@ fn corrupt_exchange_bookkeeping_is_an_error() {
     for corruption in [
         format!(
             "INSERT INTO _connetto_peer_cursor (author, account, seq, head, offer, expires_at) \
-             VALUES ({key}, 'anna', -1, zeroblob(32), x'', 0)"
+             VALUES ({key}, x'4a4df753579f5b2789c15ed6960a5a43', -1, zeroblob(32), x'', 0)"
         ),
         format!(
             "INSERT INTO _connetto_peer_cursor (author, account, seq, head, offer, expires_at) \
-             VALUES ({key}, 'anna', 1, zeroblob(31), x'', 0)"
+             VALUES ({key}, x'4a4df753579f5b2789c15ed6960a5a43', 1, zeroblob(31), x'', 0)"
         ),
         "DROP TABLE _connetto_peer_cursor".to_owned(),
     ] {

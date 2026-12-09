@@ -31,15 +31,15 @@ mod app {
 
     connetto_server::connetto_schema! {
         pub struct UuidDefaults;
-        id: uuid::Uuid => diesel::sql_types::Uuid,
+
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("UUID", "UUID"),
+        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
     }
 
     diesel::table! {
         app_writers (writer) {
             writer -> BigInt,
-            user_id -> Nullable<Uuid>,
+            user_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
             session_id -> Nullable<Uuid>,
             device_key -> Nullable<Bytea>,
             frontier -> BigInt,
@@ -73,8 +73,8 @@ mod app {
     diesel::table! {
         app_courier_notices (id) {
             id -> BigInt,
-            user_id -> Uuid,
-            courier_user_id -> Uuid,
+            user_id -> rosetta_uuid::sql_types::Uuid,
+            courier_user_id -> rosetta_uuid::sql_types::Uuid,
             device_key -> Bytea,
             seq -> BigInt,
             outcome -> Text,
@@ -89,7 +89,7 @@ mod app {
     /// The `app_writers` row as the columns the queries select.
     type WriterRowTuple = (
         i64,
-        Option<uuid::Uuid>,
+        Option<rosetta_uuid::Uuid>,
         Option<Vec<u8>>,
         i64,
         Option<Vec<u8>>,
@@ -126,7 +126,6 @@ mod app {
     pub struct AppWriters;
 
     impl ConnettoWriterSchema for AppWriters {
-        type Id = uuid::Uuid;
         const WRITERS_TABLE: &'static str = "app_writers";
         const SETTLED_TABLE: &'static str = "app_settled";
         const TABLES: &'static [&'static str] = &[
@@ -138,7 +137,7 @@ mod app {
 
         fn issue(
             conn: &mut AsyncPgConnection,
-            user_id: Option<Self::Id>,
+            user_id: Option<rosetta_uuid::Uuid>,
             session_id: Option<uuid::Uuid>,
             secret_hash: [u8; 32],
         ) -> Statement<'_, (i64, i64)> {
@@ -161,10 +160,10 @@ mod app {
         fn by_number<'c>(
             conn: &'c mut AsyncPgConnection,
             writer: i64,
-            user_id: Option<&'c Self::Id>,
+            user_id: Option<&'c rosetta_uuid::Uuid>,
             session_id: Option<&'c uuid::Uuid>,
             secret_hash: &'c [u8; 32],
-        ) -> Statement<'c, Option<WriterRow<Self::Id>>> {
+        ) -> Statement<'c, Option<WriterRow>> {
             Box::pin(async move {
                 use diesel::{
                     ExpressionMethods, NullableExpressionMethods, OptionalExtension,
@@ -210,7 +209,7 @@ mod app {
         fn by_key<'c>(
             conn: &'c mut AsyncPgConnection,
             device_key: &'c [u8],
-        ) -> Statement<'c, Option<WriterRow<Self::Id>>> {
+        ) -> Statement<'c, Option<WriterRow>> {
             Box::pin(async move {
                 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
                 use diesel_async::RunQueryDsl;
@@ -241,7 +240,7 @@ mod app {
 
         fn insert_key<'c>(
             conn: &'c mut AsyncPgConnection,
-            user_id: Option<Self::Id>,
+            user_id: Option<rosetta_uuid::Uuid>,
             device_key: &'c [u8],
         ) -> Statement<'c, Option<(i64, i64)>> {
             Box::pin(async move {
@@ -265,7 +264,7 @@ mod app {
 
         fn insert_retired_key<'c>(
             conn: &'c mut AsyncPgConnection,
-            user_id: Option<Self::Id>,
+            user_id: Option<rosetta_uuid::Uuid>,
             device_key: &'c [u8],
         ) -> Statement<'c, Option<i64>> {
             Box::pin(async move {
@@ -520,7 +519,7 @@ mod app {
         fn binds_of<'c>(
             conn: &'c mut AsyncPgConnection,
             session_id: &'c uuid::Uuid,
-        ) -> Statement<'c, Vec<SessionBind<Self::Id>>> {
+        ) -> Statement<'c, Vec<SessionBind>> {
             Box::pin(async move {
                 use diesel::{ExpressionMethods, QueryDsl};
                 use diesel_async::RunQueryDsl;
@@ -577,8 +576,8 @@ mod app {
 
         fn courier_notice_insert<'c>(
             conn: &'c mut AsyncPgConnection,
-            user_id: &'c Self::Id,
-            courier_user_id: &'c Self::Id,
+            user_id: &'c rosetta_uuid::Uuid,
+            courier_user_id: &'c rosetta_uuid::Uuid,
             device_key: &'c [u8],
             seq: i64,
             outcome: &'c str,
@@ -602,23 +601,24 @@ mod app {
 
         fn courier_notices<'c>(
             conn: &'c mut AsyncPgConnection,
-            user_id: &'c Self::Id,
-        ) -> Statement<'c, Vec<(i64, Self::Id, Vec<u8>, i64, String)>> {
+            user_id: &'c rosetta_uuid::Uuid,
+        ) -> Statement<'c, Vec<(i64, rosetta_uuid::Uuid, Vec<u8>, i64, String)>> {
             Box::pin(async move {
                 use diesel::{ExpressionMethods, QueryDsl};
                 use diesel_async::RunQueryDsl as _;
-                let rows: Vec<(i64, uuid::Uuid, Vec<u8>, i64, String)> = app_courier_notices::table
-                    .filter(app_courier_notices::user_id.eq(user_id))
-                    .order(app_courier_notices::id.asc())
-                    .select((
-                        app_courier_notices::id,
-                        app_courier_notices::courier_user_id,
-                        app_courier_notices::device_key,
-                        app_courier_notices::seq,
-                        app_courier_notices::outcome,
-                    ))
-                    .load(&mut *conn)
-                    .await?;
+                let rows: Vec<(i64, rosetta_uuid::Uuid, Vec<u8>, i64, String)> =
+                    app_courier_notices::table
+                        .filter(app_courier_notices::user_id.eq(user_id))
+                        .order(app_courier_notices::id.asc())
+                        .select((
+                            app_courier_notices::id,
+                            app_courier_notices::courier_user_id,
+                            app_courier_notices::device_key,
+                            app_courier_notices::seq,
+                            app_courier_notices::outcome,
+                        ))
+                        .load(&mut *conn)
+                        .await?;
                 Ok(rows)
             })
         }
@@ -642,7 +642,6 @@ mod app {
     pub struct AppSchema;
 
     impl ConnettoSchema for AppSchema {
-        type Id = uuid::Uuid;
         type Auth = ConnettoAuthSchema;
         type Writers = AppWriters;
         type Audit = ConnettoAudit;
@@ -665,12 +664,12 @@ impl AuthHooks<app::AppSchema> for UuidHooks {
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, uuid::Uuid> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         let id = uuid::Uuid::new_v5(
             &NS,
             format!("{}|{}", claims.issuer, claims.subject).as_bytes(),
         );
-        Box::pin(async move { Ok(id) })
+        Box::pin(async move { Ok(id.into()) })
     }
 }
 
@@ -683,8 +682,8 @@ async fn recreate_registry_over_uuid(pool: &Pool<AsyncPgConnection>) {
             exec(pool, statement).await;
         }
     }
-    let registry_cap = connetto_translate::cap_policies::<connetto_core::bots::UuidIds>("", "")
-        .expect("the registry's own cap document");
+    let registry_cap =
+        connetto_translate::cap_policies("", "").expect("the registry's own cap document");
     connetto_test_harness::exec(pool, &registry_cap).await;
     let registry = connetto_core::bots::REGISTRY_TABLES.join(", ");
     exec(pool, &format!("GRANT SELECT ON {registry} TO PUBLIC")).await;
@@ -776,8 +775,7 @@ async fn a_deployment_schema_of_its_own_serves_through_the_builder() {
     wait_ready(&base).await;
 
     let (token, user_id, _refresh) = mint_tokens(&base, "uuid-user").await;
-    let user_id: uuid::Uuid = user_id.parse().expect("the login answers a uuid user id");
-    let stored: uuid::Uuid = app::connetto_sessions::table
+    let stored: rosetta_uuid::Uuid = app::connetto_sessions::table
         .select(app::connetto_sessions::user_id)
         .first(&mut pool.get().await.expect("a connection"))
         .await

@@ -150,7 +150,7 @@ async fn later_sequences_wait_behind_a_deferred_write_and_apply_in_order() {
     expect_pong(&mut client, 1).await;
     assert_eq!(
         notes(&admin).await,
-        vec![(1, "alice".to_owned())],
+        vec![(1, connetto_test_harness::ids::user("alice").to_string())],
         "nothing past the deferred write reaches Postgres"
     );
 
@@ -183,10 +183,10 @@ async fn later_sequences_wait_behind_a_deferred_write_and_apply_in_order() {
     assert_eq!(
         notes(&admin).await,
         vec![
-            (1, "alice".to_owned()),
-            (2, "alice".to_owned()),
-            (3, "alice".to_owned()),
-            (4, "bob".to_owned()),
+            (1, connetto_test_harness::ids::user("alice").to_string()),
+            (2, connetto_test_harness::ids::user("alice").to_string()),
+            (3, connetto_test_harness::ids::user("alice").to_string()),
+            (4, connetto_test_harness::ids::user("bob").to_string()),
         ]
     );
 
@@ -224,7 +224,10 @@ async fn a_patch_larger_than_the_window_is_rejected_not_deferred() {
     // The reject charged nothing and gated nothing: a fitting write applies.
     upload(&mut client, 2, small).await;
     expect_applied(&mut client, 2, "a fitting write after an oversized reject").await;
-    assert_eq!(notes(&admin).await, vec![(1, "alice".to_owned())]);
+    assert_eq!(
+        notes(&admin).await,
+        vec![(1, connetto_test_harness::ids::user("alice").to_string())]
+    );
 
     client.close().await.expect("close client");
     server.await.expect("join server").expect("session ok");

@@ -11,6 +11,10 @@ use super::*;
 const DAY: Duration = Duration::from_hours(24);
 const YEAR: Duration = Duration::from_hours(365 * 24);
 
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+}
+
 fn deployment() -> DeploymentId {
     DeploymentId::from_uuid(uuid::Uuid::from_u128(
         0x4ea7_9187_635b_41c1_a6e9_c46f_30c4_91dc,
@@ -98,12 +102,12 @@ fn verify_chain(
 #[test]
 fn an_identity_round_trips_through_its_uri() {
     let key = KeyId::from_bytes([0xab; 32]);
-    let identity = DeviceIdentity::new(deployment(), "c0ffee-42", key).expect("valid identity");
+    let identity = DeviceIdentity::new(deployment(), user("c0ffee-42"), key);
     let uri = identity.uri();
     assert_eq!(
         uri,
         format!(
-            "connetto://4ea79187-635b-41c1-a6e9-c46f30c491dc/account/c0ffee-42/device/{}",
+            "connetto://4ea79187-635b-41c1-a6e9-c46f30c491dc/account/4b0aef1b-0bee-5e67-8fc8-ae1c5feae920/device/{}",
             "ab".repeat(32)
         )
     );
@@ -115,30 +119,29 @@ fn a_uri_outside_the_identity_form_is_refused() {
     let key = "ab".repeat(32);
     let dep = "4ea79187-635b-41c1-a6e9-c46f30c491dc";
     for uri in [
-        format!("spiffe://{dep}/account/a/device/{key}"),
-        format!("connetto://{}/account/a/device/{key}", dep.to_uppercase()),
-        format!("connetto://not-a-uuid/account/a/device/{key}"),
-        format!("connetto://{dep}/account/a/device/{}", "AB".repeat(32)),
-        format!("connetto://{dep}/account/a/device/{}", "ab".repeat(31)),
-        format!("connetto://{dep}/account/a/device"),
-        format!("connetto://{dep}/account/a/device/{key}/extra"),
+        format!("spiffe://{dep}/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device/{key}"),
+        format!(
+            "connetto://{}/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device/{key}",
+            dep.to_uppercase()
+        ),
+        format!("connetto://not-a-uuid/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device/{key}"),
+        format!(
+            "connetto://{dep}/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device/{}",
+            "AB".repeat(32)
+        ),
+        format!(
+            "connetto://{dep}/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device/{}",
+            "ab".repeat(31)
+        ),
+        format!("connetto://{dep}/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device"),
+        format!("connetto://{dep}/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device/{key}/extra"),
         format!("connetto://{dep}/user/a/device/{key}"),
         format!("connetto://{dep}/account//device/{key}"),
         format!("connetto://{dep}/account/../device/{key}"),
         format!("connetto://{dep}/account/a%2Fb/device/{key}"),
-        format!("connetto://{dep}:443/account/a/device/{key}"),
+        format!("connetto://{dep}:443/account/d720e32d-4765-5177-b65b-42dd7f6e6445/device/{key}"),
     ] {
         assert!(DeviceIdentity::from_uri(&uri).is_err(), "accepted {uri}");
-    }
-}
-
-#[test]
-fn an_account_the_uri_cannot_carry_is_refused() {
-    for account in ["", ".", "..", "a/b", "a b", "é"] {
-        assert!(
-            DeviceIdentity::new(deployment(), account, KeyId::from_bytes([1; 32])).is_err(),
-            "accepted {account:?}"
-        );
     }
 }
 
@@ -158,7 +161,7 @@ fn an_issued_certificate_carries_exactly_the_profile() {
     let leaf = issuer
         .issue(
             &request,
-            "c0ffee-42",
+            user("c0ffee-42"),
             start,
             DAY,
             serial(9),
@@ -171,7 +174,7 @@ fn an_issued_certificate_carries_exactly_the_profile() {
     let expected_key = KeyId::of_public_key(&key.subject_public_key_info());
     assert_eq!(
         cert.identity(),
-        &DeviceIdentity::new(deployment(), "c0ffee-42", expected_key).expect("identity")
+        &DeviceIdentity::new(deployment(), user("c0ffee-42"), expected_key)
     );
     assert_eq!(cert.not_before(), start);
     assert_eq!(cert.not_after(), start + DAY);
@@ -211,7 +214,7 @@ fn a_certificate_carries_the_bot_list_the_issuer_bound() {
         let leaf = issuer
             .issue(
                 &request,
-                "acct",
+                user("acct"),
                 start,
                 DAY,
                 serial(7),
@@ -240,10 +243,9 @@ fn a_certificate_without_the_bot_list_extension_carries_none() {
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
     let identity = DeviceIdentity::new(
         deployment(),
-        "acct",
+        user("acct"),
         KeyId::of_public_key(&leaf_key.subject_public_key_info()),
-    )
-    .expect("identity");
+    );
     let mut p = CertificateParams::default();
     p.distinguished_name = DistinguishedName::new();
     p.is_ca = IsCa::ExplicitNoCa;
@@ -274,10 +276,9 @@ fn a_bot_list_extension_outside_its_form_is_refused() {
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
     let identity = DeviceIdentity::new(
         deployment(),
-        "acct",
+        user("acct"),
         KeyId::of_public_key(&leaf_key.subject_public_key_info()),
-    )
-    .expect("identity");
+    );
     let profile = || leaf_profile(&identity);
     // The inner values the extension may be built with outside its form.
     for value in [
@@ -322,7 +323,7 @@ fn boundary_serials_read_back_as_issued() {
         let leaf = issuer
             .issue(
                 &request,
-                "acct",
+                user("acct"),
                 start,
                 DAY,
                 serial,
@@ -354,7 +355,7 @@ fn fields_the_request_asks_for_are_ignored() {
     let leaf = issuer
         .issue(
             &request,
-            "acct",
+            user("acct"),
             start,
             DAY,
             serial(3),
@@ -410,7 +411,7 @@ fn a_certificate_outliving_its_issuer_is_not_issued() {
         issuer
             .issue(
                 &request,
-                "acct",
+                user("acct"),
                 start + YEAR,
                 31 * DAY,
                 serial(3),
@@ -454,10 +455,9 @@ fn a_certificate_outside_the_profile_is_refused() {
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
     let identity = DeviceIdentity::new(
         deployment(),
-        "acct",
+        user("acct"),
         KeyId::of_public_key(&leaf_key.subject_public_key_info()),
-    )
-    .expect("identity");
+    );
     let profile = || leaf_profile(&identity);
     let sign = |p: CertificateParams| {
         p.signed_by(&leaf_key, &signer)
@@ -486,8 +486,7 @@ fn a_certificate_outside_the_profile_is_refused() {
         .push(rcgen::DnType::CommonName, "someone");
     let mut other_key = profile();
     other_key.subject_alt_names = vec![SanType::URI(
-        DeviceIdentity::new(deployment(), "acct", KeyId::from_bytes([5; 32]))
-            .expect("identity")
+        DeviceIdentity::new(deployment(), user("acct"), KeyId::from_bytes([5; 32]))
             .uri()
             .try_into()
             .expect("uri"),
@@ -592,7 +591,7 @@ fn a_device_key_requests_a_certificate_naming_it() {
     let leaf = issuer
         .issue(
             &request,
-            "acct",
+            user("acct"),
             start,
             DAY,
             serial(5),
@@ -632,7 +631,7 @@ fn issued(issuer: &DeviceIssuer, start: SystemTime, serial: u8) -> Vec<u8> {
     issuer
         .issue(
             &request,
-            "alice",
+            user("alice"),
             start,
             DAY,
             CertificateSerial::new([serial; 16]).expect("the test serial is positive"),

@@ -2496,7 +2496,7 @@ fn stored_unsynced<T: Transport>(
 /// The session a provider sign-in acquired.
 #[cfg(feature = "native-auth")]
 pub struct NativeSession {
-    user_id: String,
+    user_id: rosetta_uuid::Uuid,
     account: String,
     expires_at: std::time::SystemTime,
     accounts: Vec<String>,
@@ -2506,7 +2506,7 @@ pub struct NativeSession {
 impl NativeSession {
     /// The signed-in user id, as the server minted it.
     #[must_use]
-    pub fn user_id(&self) -> &str {
+    pub fn user_id(&self) -> &rosetta_uuid::Uuid {
         &self.user_id
     }
 
@@ -3082,8 +3082,8 @@ async fn resolve_provider_sign_in<K: StorageMarker>(
     }
     let authenticator = Arc::new(authenticator);
     let session = match opening {
-        Opening::Launch => authenticator.acquire::<String>().await?,
-        Opening::Background => authenticator.refresh_access::<String>().await?,
+        Opening::Launch => authenticator.acquire().await?,
+        Opening::Background => authenticator.refresh_access().await?,
     };
     let credential = HeldCredential::new(Grant::new(session.access_token), &session.user_id)?
         .with_token_source(authenticator.token_source());
@@ -3163,7 +3163,11 @@ mod tests {
 
     /// The credential the tests sign in with.
     fn held(user: &str) -> HeldCredential {
-        HeldCredential::new(Grant::new(format!("user:{user}")), user).expect("a held credential")
+        HeldCredential::new(
+            Grant::new(format!("user:{}", connetto_test_harness::ids::user(user))),
+            &connetto_test_harness::ids::user(user),
+        )
+        .expect("a held credential")
     }
 
     /// A device key that stands nowhere, for the build the task runs without
@@ -3348,10 +3352,9 @@ mod tests {
         // The identity the nearby host proves in the exchange.
         let host = connetto_core::device_cert::DeviceIdentity::new(
             connetto_core::device_cert::DeploymentId::from_uuid(uuid::Uuid::from_u128(7)),
-            "host",
+            connetto_test_harness::ids::user("host"),
             connetto_core::device_cert::KeyId::from_bytes([7; 32]),
-        )
-        .expect("an identity holds");
+        );
         let machine_host = host.clone();
         let machine = tokio::spawn(async move {
             let host = machine_host;

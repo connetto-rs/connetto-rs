@@ -4277,7 +4277,7 @@ fn test_request(identity: &str, keys: &[&str], bot_list: &str) -> Request {
     let mut principal: Principal = Principal::unidentified(session);
     principal
         .accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(identity),
+            context: AuthContext::new(connetto_test_harness::ids::user(identity)),
             session_id: session,
             bot_list: None,
         }))
@@ -4949,7 +4949,7 @@ mod audit_privacy_tests {
     use crate::defaults::ConnettoAudit;
 
     const PRIVATE_DDL: &str = concat!(
-        crate::connetto_audit_ddl!("TEXT", "UUID"),
+        crate::connetto_audit_ddl!("UUID"),
         "CREATE TABLE private_receipts (id BIGINT PRIMARY KEY); \
          CREATE SCHEMA \"Audit.Space\"; \
          CREATE TABLE \"Audit.Space\".\"Receipt.Log\" (id BIGINT PRIMARY KEY);"

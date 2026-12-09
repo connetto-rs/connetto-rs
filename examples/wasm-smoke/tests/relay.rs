@@ -37,7 +37,7 @@ const QUERY: &str = "SELECT * FROM orders WHERE quantity > 0";
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -55,7 +55,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     quantity: i64,
     created_at: String,
 }
@@ -68,7 +68,7 @@ struct Note {
     body: String,
 }
 
-async fn connect(token: String, identity: String) -> ConnettoConnection<BrowserSocket> {
+async fn connect(token: String, identity: rosetta_uuid::Uuid) -> ConnettoConnection<BrowserSocket> {
     let transport = BrowserSocket::connect(DEMO_WS_URL)
         .await
         .expect("connect to connetto-server");
@@ -104,7 +104,7 @@ where
 async fn write_row(
     writer: &mut ConnettoConnection<BrowserSocket>,
     nonce: u64,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
 ) -> rosetta_uuid::Uuid {
     let before: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
         .select(orders::id)
@@ -143,12 +143,12 @@ async fn relay_serves_generic_snapshots_and_routes_live_patches() {
 
     // A row that exists before the worker connects: it can only reach the
     // tab through the relay's snapshot leg.
-    let mut writer = connect(writer_token, identity.clone()).await;
+    let mut writer = connect(writer_token, identity).await;
     let snapshot_id = write_row(&mut writer, 1, &identity).await;
 
     // The worker-held upstream connection: subscribe and drain to the
     // snapshot end, so its replica holds the current table.
-    let mut worker = connect(token.clone(), identity.clone()).await;
+    let mut worker = connect(token.clone(), identity).await;
     worker
         .subscribe("relay-upstream", QUERY)
         .await
@@ -241,7 +241,7 @@ async fn relay_forwards_tab_writes_upstream_over_a_message_port() {
     let (observer_token, _) = common::mint_session().await;
     let stage = |message: &str| web_sys::console::log_1(&message.into());
 
-    let mut worker = connect(token.clone(), identity.clone()).await;
+    let mut worker = connect(token.clone(), identity).await;
     worker
         .subscribe("relay-upstream", QUERY)
         .await
@@ -290,10 +290,7 @@ async fn relay_forwards_tab_writes_upstream_over_a_message_port() {
         .into_iter()
         .collect();
     diesel::insert_into(orders::table)
-        .values((
-            orders::owner_id.eq(identity.as_str()),
-            orders::quantity.eq(7_i64),
-        ))
+        .values((orders::owner_id.eq(identity), orders::quantity.eq(7_i64)))
         .execute(tab.conn())
         .expect("tab insert");
     let write_id: rosetta_uuid::Uuid = orders::table

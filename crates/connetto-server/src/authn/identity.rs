@@ -2,7 +2,7 @@
 //!
 //! connetto owns no identities table. The deployment's
 //! [`AuthHooks::user_for`](crate::authn::hooks::AuthHooks::user_for) maps the
-//! [`VerifiedClaims`] to its own typed user id inside the login transaction.
+//! [`VerifiedClaims`] to a user UUID inside the login transaction.
 //! See `docs/architecture/11-authentication.md`.
 
 use uuid::Uuid;
@@ -36,9 +36,10 @@ const CONNETTO_ID_NAMESPACE: Uuid = Uuid::from_u128(0x1d3f_9c8a_4b62_4f1e_9a7d_2
 
 /// Compute the deterministic UUID v5 over `(issuer, subject)`.
 #[must_use]
-pub fn deterministic_uuid(issuer: &str, subject: &str) -> Uuid {
+pub fn deterministic_uuid(issuer: &str, subject: &str) -> rosetta_uuid::Uuid {
     Uuid::new_v5(
         &CONNETTO_ID_NAMESPACE,
         format!("{issuer}|{subject}").as_bytes(),
     )
+    .into()
 }

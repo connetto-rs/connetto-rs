@@ -28,7 +28,7 @@ diesel::table! {
     photos (id) {
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         content_id -> diesel::sql_types::Binary,
         content_state -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
     }
@@ -40,7 +40,7 @@ diesel::table! {
 struct Photo {
     id: rosetta_uuid::Uuid,
     order_id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     content_id: Vec<u8>,
     content_state: Option<String>,
 }

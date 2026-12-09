@@ -61,7 +61,7 @@ pub enum DataRequester {
 
 impl DataRequester {
     /// The audit event this requester leaves for `person`.
-    pub(crate) fn event<Id>(&self, person: Id, op: AuthOp) -> AuthEvent<Id> {
+    pub(crate) fn event(&self, person: rosetta_uuid::Uuid, op: AuthOp) -> AuthEvent {
         match self {
             Self::Session(session) => AuthEvent::new(*session, Some(person), op),
             Self::Operator(acted_by) => AuthEvent::by_operator(Some(person), op, acted_by.clone()),
@@ -415,11 +415,11 @@ struct FileColumns {
 }
 
 /// `binds` with the person put in.
-fn bind_values(binds: &[PortabilityBind], person: &str) -> Vec<SqliteValue> {
+fn bind_values(binds: &[PortabilityBind], person: &rosetta_uuid::Uuid) -> Vec<SqliteValue> {
     binds
         .iter()
         .map(|bind| match bind {
-            PortabilityBind::Person => SqliteValue::Text(person.to_owned()),
+            PortabilityBind::Person => SqliteValue::Text(person.to_string()),
             PortabilityBind::Value(value) => value.clone(),
         })
         .collect()
@@ -599,7 +599,7 @@ fn validate_query(
         .map_err(PortabilityError::Translate)?
         .to_string();
     // Stand-ins only fix each placeholder's type for the compile, the read binds the real values.
-    let standins = wire_binds(&bind_values(&query.binds, ""));
+    let standins = wire_binds(&bind_values(&query.binds, &uuid::Uuid::nil().into()));
     let compiled = subql::compiler::parser::parse_compile_normalize_and_prefilter_with_binds::<
         Postgres,
         _,
@@ -755,7 +755,7 @@ impl PortabilityState {
     /// `sink` and return the bytes it received.
     pub(crate) async fn download<W>(
         &self,
-        person: &str,
+        person: &rosetta_uuid::Uuid,
         session: Option<SessionId>,
         sink: &mut W,
     ) -> Result<u64, DataRequestError>
@@ -914,14 +914,14 @@ impl PortabilityState {
     /// owner pool under the snapshot the reader exported.
     async fn read_all(
         &self,
-        person: &str,
+        person: &rosetta_uuid::Uuid,
         session: Option<SessionId>,
         rows: mpsc::Sender<Batch>,
     ) -> Result<Read, DataRequestError> {
         let session_id = session.unwrap_or_else(|| SessionId::from_uuid(uuid::Uuid::nil()));
-        let mut caller = Principal::<String, String>::unidentified(session_id);
+        let mut caller = Principal::<String>::unidentified(session_id);
         let accepted = caller.accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(person),
+            context: AuthContext::new(*person),
             session_id,
             bot_list: None,
         }));
@@ -984,7 +984,7 @@ impl PortabilityState {
         &self,
         snapshot_id: &str,
         timeout_ms: u32,
-        person: &str,
+        person: &rosetta_uuid::Uuid,
         rows: &mpsc::Sender<Batch>,
         refs: &mut FileRefs,
     ) -> Result<Vec<Located>, DataRequestError> {
@@ -1029,7 +1029,7 @@ impl PortabilityState {
         &self,
         conn: &mut AsyncPgConnection,
         index: usize,
-        person: &str,
+        person: &rosetta_uuid::Uuid,
         rows: &mpsc::Sender<Batch>,
         refs: &mut FileRefs,
     ) -> Result<(), DataRequestError> {

@@ -50,7 +50,7 @@ fn replica_key() -> ReplicaKey {
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -79,7 +79,7 @@ async fn connect(
 /// number the write sits under.
 async fn upload_one(
     writer: &mut ConnettoConnection<BrowserSocket>,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
     expected_seq: u64,
 ) -> (rosetta_uuid::Uuid, u64) {
     let before: HashSet<rosetta_uuid::Uuid> =
@@ -111,7 +111,7 @@ async fn upload_one(
 /// Like [`upload_one`], then pump until the entry's ack settles it.
 async fn settle_one(
     writer: &mut ConnettoConnection<BrowserSocket>,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
     expected_seq: u64,
 ) -> (rosetta_uuid::Uuid, u64) {
     let (id, number) = upload_one(writer, identity, expected_seq).await;
@@ -396,7 +396,7 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked() {
         let insert = Insert::<_, String, Vec<u8>>::from(table)
             .set(0, Value::Blob(<[u8; 16]>::from(id).to_vec()))
             .expect("set the id")
-            .set(1, Value::Text(user_id.clone()))
+            .set(1, Value::Blob(<[u8; 16]>::from(user_id).to_vec()))
             .expect("set the owner")
             .set(2, Value::Integer(5))
             .expect("set the quantity")

@@ -19,7 +19,7 @@
 -- refuses that on the non-null column.
 -- The application schema major R31 routes and refuses connections by.
 -- connetto:major 2
-CREATE TABLE orders (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), owner_id TEXT NOT NULL, quantity BIGINT NOT NULL CHECK (quantity >= 0), created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE orders (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), owner_id UUID NOT NULL, quantity BIGINT NOT NULL CHECK (quantity >= 0), created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 
 -- The lines of an order, keyed by the order and the line number together. It is
 -- the one table here whose key spans two columns, and the translation below
@@ -27,7 +27,7 @@ CREATE TABLE orders (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), owner_id TEX
 -- row on both key columns rather than one. owner_id repeats rather than being
 -- read through the parent order, so the policy settles from the row itself,
 -- which is what keeps the change path free of a round trip.
-CREATE TABLE order_lines (order_id UUID NOT NULL REFERENCES orders(id), line_no INTEGER NOT NULL, owner_id TEXT NOT NULL, quantity BIGINT NOT NULL CHECK (quantity >= 0), PRIMARY KEY (order_id, line_no));
+CREATE TABLE order_lines (order_id UUID NOT NULL REFERENCES orders(id), line_no INTEGER NOT NULL, owner_id UUID NOT NULL, quantity BIGINT NOT NULL CHECK (quantity >= 0), PRIMARY KEY (order_id, line_no));
 
 -- The photo entry: metadata for one file's bytes, attached to an order.
 -- content_id is the BLAKE3 identity the file server stores and serves under,
@@ -43,7 +43,7 @@ CREATE TABLE order_lines (order_id UUID NOT NULL REFERENCES orders(id), line_no 
 -- file reads its own acknowledgement. team_id names the team a photo is
 -- posted to, whose members read it, and stays null for a photo only its
 -- owner sees.
-CREATE TABLE photos (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), order_id UUID NOT NULL REFERENCES orders(id), owner_id TEXT NOT NULL, content_id BYTEA NOT NULL, content_state TEXT, thumb_id BYTEA, team_id TEXT, thumb_state TEXT);
+CREATE TABLE photos (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), order_id UUID NOT NULL REFERENCES orders(id), owner_id UUID NOT NULL, content_id BYTEA NOT NULL, content_state TEXT, thumb_id BYTEA, team_id TEXT, thumb_state TEXT);
 
 -- The catalogue the demo sells from. It has no policy of its own, so every
 -- account reads every row, and it is read-only, since no grant on it admits a
@@ -61,7 +61,7 @@ CREATE TABLE teams (id TEXT PRIMARY KEY CHECK (id <> '' AND length(id) <= 64));
 -- write from the rows alone. member_id repeats the demo's account ids, the
 -- identity a replica settles an author against when the author carries no
 -- subjects (R77).
-CREATE TABLE team_members (team_id TEXT NOT NULL REFERENCES teams(id), member_id TEXT NOT NULL, PRIMARY KEY (team_id, member_id));
+CREATE TABLE team_members (team_id TEXT NOT NULL REFERENCES teams(id), member_id UUID NOT NULL, PRIMARY KEY (team_id, member_id));
 -- The policies on team_notes, photos and users look up the caller's teams by
 -- member_id, which the key does not lead with.
 CREATE INDEX team_members_member_id ON team_members (member_id);
@@ -70,18 +70,12 @@ CREATE INDEX team_members_member_id ON team_members (member_id);
 -- membership rows settle in policies.sql. author_id repeats who wrote the row
 -- the way owner_id repeats who an order belongs to, so the replica that
 -- settles the row against its author knows the author from the row itself.
-CREATE TABLE team_notes (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), team_id TEXT NOT NULL, author_id TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE team_notes (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), team_id TEXT NOT NULL, author_id UUID NOT NULL, body TEXT NOT NULL);
 
 -- One row per account that ever signed in, written by the demo server's
 -- sign-in hooks in the login's own transaction (CONNETTO_USERS=database), so
 -- a failed write fails the sign-in and a failed sign-in leaves no row.
--- id is the account id every other table names, the textual v5 UUID of 36
--- characters, and login_name the subject the account signed in as, which
--- OpenID Connect bounds at 255 ASCII characters. No client writes it, since
--- no grant admits a write and no writer lists it. Row-level security is not
--- forced because the sign-in writes as the owner and every client reads as
--- connetto_reader.
 CREATE TABLE users (
-  id TEXT PRIMARY KEY CHECK (id <> '' AND length(id) <= 36),
+  id UUID PRIMARY KEY,
   login_name TEXT NOT NULL CHECK (login_name <> '' AND length(login_name) <= 255)
 );

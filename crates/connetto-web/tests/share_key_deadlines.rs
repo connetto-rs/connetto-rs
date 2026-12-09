@@ -529,7 +529,7 @@ async fn an_expired_grant_is_swapped_without_any_request() {
             CapabilitySubject::<String>::new(SKD_SUBJECT),
         )])
         .signed_in(
-            HeldCredential::new(Grant::new("user:skd"), "skd")
+            HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
                 .expect("a string identity serializes"),
         )
         .connect_driven()
@@ -750,7 +750,7 @@ async fn an_expired_grant_is_swapped_during_reconnect_backoff() {
             CapabilitySubject::<String>::new(SKD_SUBJECT),
         )])
         .signed_in(
-            HeldCredential::new(Grant::new("user:skd"), "skd")
+            HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
                 .expect("a string identity serializes"),
         )
         .durable(
@@ -866,7 +866,7 @@ async fn the_expiry_saves_while_a_recovery_dial_is_pending() {
             CapabilitySubject::<String>::new(SKD_SUBJECT),
         )])
         .signed_in(
-            HeldCredential::new(Grant::new("user:skd"), "skd")
+            HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
                 .expect("a string identity serializes"),
         )
         .durable(
@@ -1034,7 +1034,7 @@ async fn the_key_win_resumes_a_fresh_attach_without_a_redial() {
             CapabilitySubject::<String>::new(SKD_SUBJECT),
         )])
         .signed_in(
-            HeldCredential::new(Grant::new("user:skd"), "skd")
+            HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
                 .expect("a string identity serializes"),
         )
         .durable(
@@ -1242,7 +1242,8 @@ async fn a_held_ticket_keeps_its_request_through_the_swap() {
         CapabilitySubject::<String>::new(SKD_SUBJECT),
     )])
     .signed_in(
-        HeldCredential::new(Grant::new("user:skd"), "skd").expect("a string identity serializes"),
+        HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
+            .expect("a string identity serializes"),
     )
     .connect_driven();
     let worker = tokio::select! {
@@ -1435,7 +1436,8 @@ async fn a_held_upload_still_reads_the_swap_answer() {
         CapabilitySubject::<String>::new(SKD_SUBJECT),
     )])
     .signed_in(
-        HeldCredential::new(Grant::new("user:skd"), "skd").expect("a string identity serializes"),
+        HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
+            .expect("a string identity serializes"),
     )
     .connect_driven()
     .await
@@ -1704,7 +1706,8 @@ async fn held_major_file_after_expiry(hold_attach: bool) {
         .await
         .expect("content store");
     let archive = ContentArchive::new(store, [17; 32]);
-    let credential = HeldCredential::new(Grant::new("user:skd"), "skd").expect("a string identity");
+    let credential = HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
+        .expect("a string identity");
     let replica_key = ReplicaKey::from_bytes([0x73; ReplicaKey::LEN]);
     let mut old = ClientBuilder::new(held_schema(1), || ready(Err::<Upstream, _>("offline")))
         .signed_in(credential.clone())
@@ -1912,4 +1915,8 @@ async fn a_held_major_ticket_survives_its_keys_expiring() {
 #[wasm_bindgen_test]
 async fn a_held_file_starts_after_expiry_during_drain_attachment() {
     held_major_file_after_expiry(true).await;
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

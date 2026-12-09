@@ -63,7 +63,7 @@ connetto-tauri-page = { path = "../../crates/connetto-tauri-page", optional = tr
 # Client-authored primary keys, one strongly typed `rosetta_uuid::Uuid` that
 # maps to SQLite BLOB and Postgres uuid from a single schema, minted with the
 # browser CSPRNG through getrandom's wasm_js backend.
-rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite"], optional = true }
+rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite", "serde"], optional = true }
 # Local thumbnails travel as `data:` URLs, so the resolved bytes are encoded
 # here.
 base64 = { version = "0.22", optional = true }

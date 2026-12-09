@@ -28,7 +28,7 @@ async fn reset_auth_tables(pool: &Pool<AsyncPgConnection>) {
         "DROP TABLE IF EXISTS connetto_provider_tokens",
         "DROP TABLE IF EXISTS connetto_sessions",
         "CREATE TABLE connetto_sessions (\
-            session_id UUID PRIMARY KEY, user_id TEXT NOT NULL, \
+            session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
             current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
             absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
             created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \

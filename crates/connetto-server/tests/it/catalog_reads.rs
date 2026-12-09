@@ -241,7 +241,12 @@ async fn snapshot_reads_serve_the_catalog_shape_past_an_added_column() {
 
     let server = stack(&fixture).await;
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     client.subscribe("rows", "SELECT id, body FROM notes").await;
     let mut rows = snapshot_rows(&mut client, "rows").await;
     rows.sort_by_key(|row| match row[0] {
@@ -279,7 +284,12 @@ async fn conflict_rereads_never_name_an_added_column() {
 
     let server = stack(&fixture).await;
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     // Row 1 moves under the old major before the expand.
     client
@@ -346,7 +356,12 @@ async fn an_upload_naming_the_added_column_is_refused_as_a_schema_mismatch() {
 
     let server = stack(&fixture).await;
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     for (seq, upload, op) in [
         (1, expanded_insert_changeset(), "insert"),
@@ -400,7 +415,12 @@ async fn a_patchset_insert_lands_in_the_catalog_shape() {
 
     let server = stack(&fixture).await;
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     client
         .upload(
@@ -439,7 +459,12 @@ async fn a_write_past_a_lost_column_is_refused_with_a_constraint_error() {
 
     let server = stack(&fixture).await;
     let mut client = server.connect();
-    client.handshake_with("alice", "user:alice").await;
+    client
+        .handshake_with(
+            "alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     // The live table loses a column the catalog still names.
     fixture.exec("ALTER TABLE notes DROP COLUMN body").await;

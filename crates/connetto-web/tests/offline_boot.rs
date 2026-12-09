@@ -69,7 +69,7 @@ async fn the_worker_starts_with_no_server_reachable() {
     .await
     .expect("mark failing wipe");
     assert!(
-        builder().boot::<String>().await.is_err(),
+        builder().boot().await.is_err(),
         "invalid content namespace must fail the boot"
     );
     assert_eq!(
@@ -104,7 +104,7 @@ async fn the_worker_starts_with_no_server_reachable() {
     // Returns rather than propagating. Before this phase the connect failure
     // came straight back out of here and the worker never existed.
     let booted = builder()
-        .boot::<String>()
+        .boot()
         .await
         .expect("the worker starts with no server reachable");
     let reopened = BrowserStore::install(&worker, namespace)

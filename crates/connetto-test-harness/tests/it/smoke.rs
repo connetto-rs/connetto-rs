@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use connetto_core::messages::ControlMessage;
 use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
+use connetto_test_harness::ids;
 use connetto_test_harness::{
     Fixture, HarnessAuth, ServerConfig, engine_ddl, insert_changeset, pool_for, spawn_server,
     with_user,
@@ -121,15 +122,21 @@ async fn write_lands_under_rls_and_fans_out_over_cdc() {
 
     // Client A subscribes to alice's notes and drains the initial snapshot of
     // the empty table (an empty snapshot may still carry an empty patch frame).
+    let alice = ids::user("alice");
     let mut a = server.connect();
-    a.handshake_with("client-a", "user:alice#reader").await;
-    a.subscribe("notes", "SELECT * FROM notes WHERE owner = 'alice'")
+    a.handshake_with("client-a", &format!("user:{alice}#reader"))
         .await;
+    a.subscribe(
+        "notes",
+        &format!("SELECT * FROM notes WHERE owner = '{alice}'"),
+    )
+    .await;
     let _ = a.expect_snapshot("notes").await;
 
     // Client B applies a local insert of a row it owns.
     let mut b = server.connect();
-    b.handshake_with("client-b", "user:alice#writer").await;
+    b.handshake_with("client-b", &format!("user:{alice}#writer"))
+        .await;
     b.upload(
         1,
         insert_changeset(
@@ -138,7 +145,7 @@ async fn write_lands_under_rls_and_fans_out_over_cdc() {
             &[0],
             vec![
                 Value::Integer(1),
-                Value::Text("alice".to_owned()),
+                Value::Text(alice.to_string()),
                 Value::Text("mine".to_owned()),
                 Value::Text("t1".to_owned()),
             ],
@@ -166,7 +173,7 @@ async fn write_lands_under_rls_and_fans_out_over_cdc() {
     );
 
     // Postgres holds the row, so the write really landed under RLS.
-    assert_eq!(notes(fixture.admin()).await, vec![(1, "alice".to_owned())]);
+    assert_eq!(notes(fixture.admin()).await, vec![(1, alice.to_string())]);
 
     a.close().await;
     b.close().await;

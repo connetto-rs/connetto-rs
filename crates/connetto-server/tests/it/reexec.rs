@@ -214,8 +214,12 @@ async fn reexec_bootstraps_folds_and_retriggers() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "aggregator")
-                .with_grant(connetto_core::messages::Grant::new("user:aggregator")),
+            Handshake::new(PROTOCOL_VERSION, "aggregator").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("aggregator")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -294,7 +298,12 @@ async fn maximum_timestamptz_uses_replica_text() {
     .build();
     let mut client =
         super::loopback_session::connect(|transport| Arc::clone(&manager).serve(transport));
-    client.handshake_with("stamps", "user:stamps").await;
+    client
+        .handshake_with(
+            "stamps",
+            &format!("user:{}", connetto_test_harness::ids::user("stamps")),
+        )
+        .await;
     client
         .subscribe("latest", "SELECT MAX(observed) FROM aggregate_stamps")
         .await;

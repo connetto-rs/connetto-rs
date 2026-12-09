@@ -310,9 +310,37 @@ where
     T: Transport,
     T::Error: core::fmt::Display,
 {
+    replica_as(client_id, tuning, None)
+}
+
+/// [`replica_named`] signed in as the fixture account `account`.
+pub(crate) fn replica_signed_in<T>(client_id: &str, account: &str) -> ConnettoConnection<T>
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
+    replica_as(
+        client_id,
+        crate::SyncTuning::default(),
+        Some(connetto_test_harness::ids::user(account)),
+    )
+}
+
+fn replica_as<T>(
+    client_id: &str,
+    tuning: crate::SyncTuning,
+    account: Option<rosetta_uuid::Uuid>,
+) -> ConnettoConnection<T>
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
     let mut config = ClientConfig::new(client_id)
         .with_schema_major(Some(major(2)))
         .with_schema_version(Some(main_version()));
+    if account.is_some() {
+        config = config.with_caller(connetto_core::CALLER_FUNCTION, account);
+    }
     config.tuning = tuning;
     let mut conn = ConnettoConnection::open(
         &Replica::in_memory(),
@@ -354,7 +382,7 @@ pub(crate) fn hold_entry<T: connetto_core::traits::Transport>(
     };
     let author = PeerAuthor {
         key_id: author.to_vec(),
-        account: "courier-author".to_owned(),
+        account: connetto_test_harness::ids::user("courier-author"),
         bot_list: None,
     };
     let position =
@@ -400,7 +428,7 @@ pub(crate) fn store_offer<T: connetto_core::traits::Transport>(
     crate::exchange::upsert_cursor(
         &mut conn.db,
         author.as_ref(),
-        "courier-author",
+        connetto_test_harness::ids::user("courier-author"),
         &Frontier {
             seq: 0,
             head: GENESIS,
@@ -991,7 +1019,7 @@ pub(crate) mod r78_4c {
         let certificate = issuer
             .issue(
                 &request,
-                "alice",
+                connetto_test_harness::ids::user("alice"),
                 not_before,
                 lifetime,
                 CertificateSerial::new([3; 16]).expect("the serial is positive"),

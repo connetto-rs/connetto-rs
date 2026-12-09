@@ -35,7 +35,7 @@ diesel::table! {
         /// The client-minted key.
         id -> rosetta_uuid::sql_types::Uuid,
         /// Who owns the row, which the policy compares against the caller.
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         /// The line quantity.
         quantity -> diesel::sql_types::BigInt,
         /// When the order was written, local time.
@@ -62,7 +62,7 @@ diesel::table! {
         /// The parent order.
         order_id -> rosetta_uuid::sql_types::Uuid,
         /// Who owns the parent order.
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         /// The BLAKE3 identity the file server stores and serves the bytes under.
         content_id -> diesel::sql_types::Binary,
         /// `NULL` until the file server commit writes `available`.
@@ -94,7 +94,7 @@ diesel::table! {
         /// The team the membership sits in.
         team_id -> diesel::sql_types::Text,
         /// The account the membership names, the demo's account ids.
-        member_id -> diesel::sql_types::Text,
+        member_id -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
@@ -106,7 +106,7 @@ diesel::table! {
         /// The team the note sits in.
         team_id -> diesel::sql_types::Text,
         /// Who wrote the note, which the policy settles the row against.
-        author_id -> diesel::sql_types::Text,
+        author_id -> rosetta_uuid::sql_types::Uuid,
         /// The note's body.
         body -> diesel::sql_types::Text,
     }
@@ -117,7 +117,7 @@ diesel::table! {
     /// everyone sharing a team with it.
     users (id) {
         /// The account id.
-        id -> diesel::sql_types::Text,
+        id -> rosetta_uuid::sql_types::Uuid,
         /// The login name, the identity provider's subject.
         login_name -> diesel::sql_types::Text,
     }
@@ -126,7 +126,7 @@ diesel::table! {
 diesel::define_sql_function! {
     /// The signed-in account's id, the replica's answer for the caller, which
     /// the roster's membership filter compares against.
-    fn current_app_user() -> diesel::sql_types::Text;
+    fn current_app_user() -> rosetta_uuid::sql_types::Uuid;
 }
 
 /// One row of the synced `orders` table.
@@ -137,7 +137,7 @@ pub struct Order {
     /// The row's id.
     pub id: Uuid,
     /// The account the row belongs to.
-    pub owner_id: String,
+    pub owner_id: Uuid,
     /// The order's quantity.
     pub quantity: i64,
     /// When the row was created.
@@ -165,7 +165,7 @@ pub struct Photo {
     /// The order the row belongs to.
     pub order_id: Uuid,
     /// The account the row belongs to.
-    pub owner_id: String,
+    pub owner_id: Uuid,
     /// The content client's identity for the row's bytes.
     pub content_id: Vec<u8>,
     /// The row's content state, absent while the bytes are pending.
@@ -199,7 +199,7 @@ pub struct TeamMember {
     /// The team the membership sits in.
     pub team_id: String,
     /// The account the membership names.
-    pub member_id: String,
+    pub member_id: Uuid,
 }
 
 /// One row of the synced `team_notes` table.
@@ -212,7 +212,7 @@ pub struct TeamNote {
     /// The team the note sits in.
     pub team_id: String,
     /// Who wrote the note.
-    pub author_id: String,
+    pub author_id: Uuid,
     /// The note's body.
     pub body: String,
 }
@@ -225,7 +225,7 @@ pub struct TeamNote {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct User {
     /// The account id.
-    pub id: String,
+    pub id: Uuid,
     /// The login name.
     pub login_name: String,
 }
@@ -416,7 +416,8 @@ pub fn product_rows(products: &[Product]) -> Vec<crate::view::ProductRow> {
 /// The label the account bar shows for a stored credential key, the decoded identity.
 #[must_use]
 pub fn account_label(key: &str) -> String {
-    connetto_client::decode_identity::<String>(key).unwrap_or_else(|_| key.to_owned())
+    connetto_client::decode_identity(key)
+        .map_or_else(|_| key.to_owned(), |identity| identity.to_string())
 }
 
 /// MIME class inferred from a file path extension, or `None` for non-images.
@@ -496,7 +497,7 @@ pub fn make_photo_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
 pub fn stage_photo_row(
     conn: &mut diesel::SqliteConnection,
     file_id: FileId,
-    owner_id: &str,
+    owner_id: &Uuid,
     thumb_id: Option<FileId>,
     team_id: Option<&str>,
 ) -> Result<Uuid, diesel::result::Error> {
@@ -697,8 +698,8 @@ pub struct TeamMembersOf {
 
 impl LiveSpec for TeamMembersOf {
     const NAME: &'static str = "team_members_of";
-    type Row = String;
-    type Handle = LiveQuery<String>;
+    type Row = Uuid;
+    type Handle = LiveQuery<Uuid>;
 
     fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
     where
@@ -763,10 +764,10 @@ impl LiveSpec for UserNames {
 }
 
 impl KeyedSpec for UserNames {
-    type Key = String;
+    type Key = Uuid;
 
-    fn key(row: &User) -> String {
-        row.id.clone()
+    fn key(row: &User) -> Uuid {
+        row.id
     }
 }
 
@@ -775,7 +776,7 @@ impl KeyedSpec for UserNames {
 /// fails with the error passed to `fail` or this future drops.
 pub async fn follow_own_name<Source: LiveSource>(
     source: Source,
-    account: String,
+    account: Uuid,
     mut name: impl FnMut(&str),
     fail: impl FnOnce(ClientError),
 ) {
@@ -802,7 +803,7 @@ pub async fn follow_own_name<Source: LiveSource>(
 pub async fn add_team_note<T>(
     client: &ConnettoClient<T>,
     team: &str,
-    author: &str,
+    author: &Uuid,
     body: &str,
 ) -> Result<usize, ClientError>
 where
@@ -834,7 +835,7 @@ where
 /// named when the kind's copy may not write orders.
 pub async fn add_order<T>(
     client: &ConnettoClient<T>,
-    identity: &str,
+    identity: &Uuid,
     quantity: i64,
 ) -> Result<usize, ClientError>
 where
@@ -1000,7 +1001,7 @@ pub fn provisional_events(event: &ClientEvent) -> Vec<crate::view::TeamEvent> {
             .iter()
             .map(|row| TeamEvent {
                 line: format!("provisional: applied {} {}", row.table, key_text(&row.key)),
-                by: Some(row.account.clone()),
+                by: Some(row.account.to_string()),
             })
             .collect(),
         ClientEvent::ProvisionalConfirmed { rows } => rows
@@ -1066,13 +1067,13 @@ mod team_lines_tests {
         vec![KeyValue::Blob(NOTE_ID.to_vec())]
     }
 
-    fn record(table: &str, account: &str) -> ProvisionalRow {
+    fn record(table: &str, name: &str) -> ProvisionalRow {
         ProvisionalRow {
             table: table.to_owned(),
             key: note_key(),
-            author: account.as_bytes().to_vec(),
+            author: name.as_bytes().to_vec(),
             seq: 3,
-            account: account.to_owned(),
+            account: user(name),
             received_at: 0,
             state: connetto_client::provisional::ProvisionalState::Provisional,
             displaced_author: None,
@@ -1102,16 +1103,19 @@ mod team_lines_tests {
         let note = TeamNote {
             id: NOTE_ID.into(),
             team_id: "camp".to_owned(),
-            author_id: "bob".to_owned(),
+            author_id: user("bob"),
             body: "head to the ridge".to_owned(),
         };
         assert_eq!(
             team_note_line(&note, None),
-            "note: head to the ridge by bob"
+            format!("note: head to the ridge by {}", user("bob"))
         );
         assert_eq!(
             team_note_line(&note, Some("bob@demo.dev")),
-            "note: head to the ridge by bob (provisional from bob@demo.dev)"
+            format!(
+                "note: head to the ridge by {} (provisional from bob@demo.dev)",
+                user("bob")
+            )
         );
         // A wrapped body stays on one line, the page dump's lines holding.
         let wrapped = TeamNote {
@@ -1120,7 +1124,7 @@ mod team_lines_tests {
         };
         assert_eq!(
             team_note_line(&wrapped, None),
-            "note: head to the ridge by bob"
+            format!("note: head to the ridge by {}", user("bob"))
         );
     }
 
@@ -1157,23 +1161,19 @@ mod team_lines_tests {
     #[test]
     fn each_event_stands_its_lines() {
         let id: Uuid = NOTE_ID.into();
+        let bob = user("bob");
         let applied = ClientEvent::ProvisionalApplied {
             author: "bob".as_bytes().to_vec(),
             seq: 3,
-            rows: vec![record("team_notes", "bob@demo.dev")],
+            rows: vec![record("team_notes", "bob")],
         };
         assert_eq!(
             provisional_event_lines(&applied),
-            [format!(
-                "provisional: applied team_notes {id} by bob@demo.dev"
-            )]
+            [format!("provisional: applied team_notes {id} by {bob}")]
         );
-        assert_eq!(
-            provisional_events(&applied)[0].by.as_deref(),
-            Some("bob@demo.dev")
-        );
+        assert_eq!(provisional_events(&applied)[0].by, Some(bob.to_string()));
         let confirmed = ClientEvent::ProvisionalConfirmed {
-            rows: vec![record("team_notes", "bob@demo.dev")],
+            rows: vec![record("team_notes", "bob")],
         };
         assert_eq!(
             provisional_event_lines(&confirmed),
@@ -1226,6 +1226,11 @@ mod team_lines_tests {
 }
 
 #[cfg(test)]
+fn user(name: &str) -> Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+}
+
+#[cfg(test)]
 mod photo_tests {
     use super::*;
     use diesel::connection::SimpleConnection;
@@ -1263,15 +1268,15 @@ mod photo_tests {
     fn staged_photo_names_thumbnail_and_team() {
         let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
         conn.batch_execute(
-            "CREATE TABLE orders (id BLOB PRIMARY KEY, owner_id TEXT NOT NULL, quantity INTEGER NOT NULL);
-             CREATE TABLE photos (id BLOB PRIMARY KEY, order_id BLOB NOT NULL, owner_id TEXT NOT NULL,
+            "CREATE TABLE orders (id BLOB PRIMARY KEY, owner_id BLOB NOT NULL, quantity INTEGER NOT NULL);
+             CREATE TABLE photos (id BLOB PRIMARY KEY, order_id BLOB NOT NULL, owner_id BLOB NOT NULL,
                  content_id BLOB NOT NULL, content_state TEXT, thumb_id BLOB, thumb_state TEXT, team_id TEXT);",
         )
         .unwrap();
         let full = FileId::from_bytes([1; 32]);
         let thumb = FileId::from_bytes([2; 32]);
         for (thumbnail, team) in [(Some(thumb), Some("team")), (None, None)] {
-            let id = stage_photo_row(&mut conn, full, "author", thumbnail, team).unwrap();
+            let id = stage_photo_row(&mut conn, full, &user("author"), thumbnail, team).unwrap();
             let row = photos::table.find(id).first::<Photo>(&mut conn).unwrap();
             assert_eq!(row.content_id, full.as_bytes());
             assert_eq!(
@@ -1295,7 +1300,7 @@ mod live_spec_tests {
     fn rows_cross_messagepack_unchanged() {
         let order = Order {
             id: Uuid::new_v4(),
-            owner_id: "alice".to_owned(),
+            owner_id: user("alice"),
             quantity: 7,
             created_at: chrono::NaiveDate::from_ymd_opt(2026, 11, 17)
                 .and_then(|day| day.and_hms_micro_opt(12, 34, 56, 789))
@@ -1304,7 +1309,7 @@ mod live_spec_tests {
         let photo = Photo {
             id: Uuid::new_v4(),
             order_id: order.id,
-            owner_id: "alice".to_owned(),
+            owner_id: user("alice"),
             content_id: vec![0, 1, 254, 255],
             content_state: None,
             thumb_id: Some(vec![9; 32]),
