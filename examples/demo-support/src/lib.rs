@@ -21,6 +21,9 @@ pub mod nearby;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web;
 
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub mod standalone;
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub mod native;
 

@@ -2764,14 +2764,22 @@ where
     /// Put a standalone replica back to its snapshot and refresh every live
     /// query reading a table the reset moved, with no reload (R121).
     ///
+    /// A relay tab's mirror holds no snapshot, so in a tab of a standalone
+    /// hub the call asks the worker, which re-snapshots every tab's
+    /// subscriptions before answering.
+    ///
     /// # Errors
     ///
-    /// [`ClientError::Locked`] while the gate is locked, and otherwise what
+    /// [`ClientError::Locked`] while the gate is locked, a refusal or no
+    /// answer in time from a tab's worker, and otherwise what
     /// [`ConnettoConnection::reset_to_snapshot`] answers.
     pub async fn reset_to_snapshot(&self) -> Result<(), ClientError> {
         let mut state = self.shared.lock_interrupting().await;
-        if self.shared.gate.is_locked() {
-            return Err(ClientError::Locked);
+        self.allow_relay_request()?;
+        if state.conn.is_relay_mirror() {
+            let answer = state.conn.ask_relay_reset().await?;
+            drop(state);
+            return self.await_relay(answer, "the reset to the snapshot").await;
         }
         state.conn.reset_to_snapshot()?;
         refresh_changed(&mut state, &self.shared.events);

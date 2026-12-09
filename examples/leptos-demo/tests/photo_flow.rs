@@ -13,9 +13,10 @@
 
 mod common;
 
-use common::{connect_tab, glue_url, spawn_worker, stage, walk_login_as};
+use common::{connect_tab, spawn_worker, stage, walk_login_as};
 use connetto_client::dsl::Watchable;
 use connetto_client::{Auth, ClientEvent, ConnettoClient, LiveQuery};
+use connetto_demo_support::web::served_glue_url as glue_url;
 use connetto_file_core::{FileId, MimeClass};
 use connetto_leptos_demo::{AUTH_BASE, auth_landing};
 use connetto_web::auth::{

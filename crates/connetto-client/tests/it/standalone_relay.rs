@@ -11,7 +11,8 @@ use connetto_client::{
 use connetto_core::Cursor;
 use connetto_core::auth::CapabilitySubject;
 use connetto_core::messages::{
-    BulkMessage, ControlMessage, SnapshotBegin, SnapshotEnd, SnapshotPatch,
+    BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, SnapshotBegin, SnapshotEnd,
+    SnapshotPatch, TabResetAnswer, TabResetOutcome,
 };
 use connetto_core::traits::IncomingFrame;
 use diesel::prelude::*;
@@ -267,6 +268,105 @@ async fn a_row_watch_on_a_tab_mirrors_the_table_its_policy_reads() {
     })
     .await
     .unwrap_or_else(|_| panic!("the notes stayed {:?}", rows.rows()));
+}
+
+/// The `count`th reset the tab asked its worker for.
+async fn reset_request(script: &Script, count: usize) -> String {
+    tokio::time::timeout(
+        BOUND,
+        script.until_sent(count, |message| match message {
+            ControlMessage::TabReset(reset) => Some(reset.request_id.clone()),
+            _ => None,
+        }),
+    )
+    .await
+    .expect("the tab asked for the reset in time")
+}
+
+/// Ask for a reset through the tab, answer it with `outcome` and return what
+/// the call answered.
+async fn reset_answered(outcome: TabResetOutcome) -> Result<(), ClientError> {
+    let (client, script, _pump) = tab().await;
+    hub_states_standalone(&client, &script).await;
+    let reset = tokio::spawn({
+        let client = client.clone();
+        async move { client.reset_to_snapshot().await }
+    });
+    let request_id = reset_request(&script, 1).await;
+    script.say(IncomingFrame::Control(ControlMessage::TabResetAnswer(
+        TabResetAnswer {
+            request_id,
+            outcome,
+        },
+    )));
+    tokio::time::timeout(BOUND, reset)
+        .await
+        .expect("the reset answered in time")
+        .expect("the reset task ran")
+}
+
+#[tokio::test]
+async fn a_tab_of_a_standalone_hub_resets_through_its_worker() {
+    reset_answered(TabResetOutcome::Reset)
+        .await
+        .expect("the worker reset the replica");
+}
+
+#[tokio::test]
+async fn a_reset_the_worker_refuses_surfaces_as_the_native_error() {
+    let refused = reset_answered(TabResetOutcome::Refused("no seed".to_owned())).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Session(detail)) if detail == "no seed"),
+        "expected the replica's refusal, got {refused:?}"
+    );
+    let refused = reset_answered(TabResetOutcome::NotStandalone).await;
+    assert!(
+        matches!(
+            refused,
+            Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
+        ),
+        "expected the standalone refusal, got {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_tab_of_a_hub_with_a_server_refuses_a_reset_before_asking() {
+    let (client, script, _pump) = tab().await;
+    let refused = client.reset_to_snapshot().await;
+    assert!(
+        matches!(
+            refused,
+            Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
+        ),
+        "expected the standalone refusal, got {refused:?}"
+    );
+    assert!(
+        script
+            .sent(|message| matches!(message, ControlMessage::TabReset(_)).then_some(()))
+            .is_empty(),
+        "a tab of a hub with a server asks its worker nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_reset_replaces_the_rows_a_tab_holds() {
+    let (client, script, _pump) = tab().await;
+    hub_states_standalone(&client, &script).await;
+    let mut count = client
+        .watch_value(notes::table.count())
+        .await
+        .expect("watch the note count");
+    let rows = subscription_of(&script, NOTES, 1).await;
+    serve_notes(&script, &rows, &[1, 2, 3]);
+    settle(&mut count, 3).await;
+    script.say(IncomingFrame::Control(ControlMessage::FullResyncRequired(
+        FullResyncRequired {
+            sub_id: rows.clone(),
+            reason: FullResyncReason::SnapshotReset,
+        },
+    )));
+    serve_notes(&script, &rows, &[1]);
+    settle(&mut count, 1).await;
 }
 
 #[tokio::test]

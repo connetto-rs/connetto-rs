@@ -20,6 +20,7 @@ pub mod push;
 pub mod reconnect;
 pub mod registration;
 pub mod share_keys;
+pub mod standalone;
 pub mod storage;
 pub mod subscription;
 pub mod unsynced;
@@ -60,6 +61,7 @@ pub use share_keys::{
     ReplaceShareKeys, ShareKeyChange, ShareKeysReplaced, TabShareKeyAnswer, TabShareKeyChange,
     TabShareKeyOutcome,
 };
+pub use standalone::{TabReset, TabResetAnswer, TabResetOutcome};
 pub use storage::{
     SharedStoreUse, StorageUse, StoreBytes, TabStorageAnswer, TabStorageOutcome, TabStorageUse,
 };

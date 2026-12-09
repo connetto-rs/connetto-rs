@@ -166,7 +166,7 @@ The separate workspaces build their own lockfiles:
 |---|---|
 | `crates/connetto-web` | The browser platform on wasm32. The DB worker, the relay, the storage and the custody |
 | `examples/dioxus-demo` | The Dioxus demo for the web, desktop, Android and iOS |
-| `examples/leptos-demo` | The Leptos demo for the browser, and the Tauri app's UI |
+| `examples/leptos-demo` | The Leptos demo for the browser, the Tauri app's UI, and `standalone.html`, the same schema booted from a snapshot with no server (R121) |
 | `examples/yew-web-demo` | The Yew demo for the browser |
 | `examples/wasm-smoke` | The browser smoke suite |
 | `examples/webauthn-unlock` | The passkey unlock proof |

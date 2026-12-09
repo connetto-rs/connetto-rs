@@ -564,6 +564,7 @@ dependencies = [
  "connetto-web",
  "diesel",
  "futures-channel",
+ "futures-util",
  "indexed_db_futures",
  "js-sys",
  "rosetta-uuid",

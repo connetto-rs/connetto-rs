@@ -10,6 +10,13 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# The standalone page, a snapshot booted with no server, served by trunk
+# from standalone.html.
+[[bin]]
+name = "standalone"
+path = "src/bin/standalone.rs"
+required-features = ["web"]
+
 [features]
 default = ["web"]
 # The browser layer, which drives connetto-web in the page and boots the DB

@@ -107,6 +107,7 @@ use super::{
     reconnect::FullResyncRequired,
     registration::{BotRegistered, Challenge, RegisterBot},
     share_keys::{ReplaceShareKeys, ShareKeysReplaced, TabShareKeyAnswer, TabShareKeyChange},
+    standalone::{TabReset, TabResetAnswer},
     storage::{TabStorageAnswer, TabStorageUse},
     subscription::{
         MembershipOpened, SnapshotBegin, SnapshotEnd, Subscribe, SubscriptionNotGranted,
@@ -277,6 +278,11 @@ pub enum ControlMessage {
     TabStorageUse(TabStorageUse),
     /// A relay answers a tab's storage read. Never sent by a real server.
     TabStorageAnswer(TabStorageAnswer),
+    /// A relay tab asks its standalone worker to put the replica back to its
+    /// snapshot (R121). Never sent to a real server, which ignores it.
+    TabReset(TabReset),
+    /// A relay answers a tab's reset. Never sent by a real server.
+    TabResetAnswer(TabResetAnswer),
     /// A relay tells a tab how work held from an older application schema
     /// major settled, since the worker owns the drain (R31). Never sent by a
     /// real server.

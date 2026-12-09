@@ -28,9 +28,9 @@ use connetto_core::{
         NonFatalError, PauseCause, Ping, Pong, Presence, Provenance, ProvisionalStatus,
         ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter,
         RevocationUpdate, RevokeDeviceRequest, ShareKeysReplaced, SignedList, SnapshotBegin,
-        SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe, Verdict,
-        WriterAnswer, WriterGrant, WriterOutcome, WriterRef, WriterRequest, WriterSecret,
-        WritesSettled,
+        SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe, SubscriptionSpec, TabReset,
+        TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant,
+        WriterOutcome, WriterRef, WriterRequest, WriterSecret, WritesSettled,
     },
     version::PROTOCOL_VERSION,
 };
@@ -394,6 +394,9 @@ fn every_resync_reason() -> Vec<FullResyncReason> {
         FullResyncReason::TableRefused {
             table: "orders".to_owned(),
         },
+        // The relay hub's tab reset, when a tab asks its standalone worker to
+        // put the replica back to its snapshot (R121).
+        FullResyncReason::SnapshotReset,
     ];
     for reason in &reasons {
         match reason {
@@ -402,7 +405,8 @@ fn every_resync_reason() -> Vec<FullResyncReason> {
             | FullResyncReason::SnapshotInterrupted
             | FullResyncReason::CursorBeyondHistory
             | FullResyncReason::TableTruncated { .. }
-            | FullResyncReason::TableRefused { .. } => {}
+            | FullResyncReason::TableRefused { .. }
+            | FullResyncReason::SnapshotReset => {}
         }
     }
     reasons
@@ -414,6 +418,23 @@ fn resync_control_round_trips() {
         round_trip_control(&ControlMessage::FullResyncRequired(FullResyncRequired {
             sub_id: "sub-orders".into(),
             reason,
+        }));
+    }
+}
+
+#[test]
+fn tab_reset_control_round_trips() {
+    round_trip_control(&ControlMessage::TabReset(TabReset {
+        request_id: "reset-1".into(),
+    }));
+    for outcome in [
+        TabResetOutcome::Reset,
+        TabResetOutcome::NotStandalone,
+        TabResetOutcome::Refused("the seed does not land".into()),
+    ] {
+        round_trip_control(&ControlMessage::TabResetAnswer(TabResetAnswer {
+            request_id: "reset-1".into(),
+            outcome,
         }));
     }
 }

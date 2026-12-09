@@ -35,6 +35,7 @@ pub mod logging;
 pub mod port;
 pub mod push;
 pub mod relay;
+pub mod standalone;
 pub mod storage;
 pub mod unlock;
 pub mod visibility;
@@ -68,6 +69,10 @@ pub use leader::{LeaderError, Membership, join};
 pub use relay::{
     ExportRefused, ForgetRefused, HubGone, HubNotice, HubReconnect, ImportRefused,
     LeaveSharedRefused, RelayError, RelayHub, TabId,
+};
+pub use standalone::{
+    ChangeAuthor, ChangeStreamError, ColleagueRefused, StandaloneChange, StandaloneChanges,
+    StandaloneSession, StandaloneWorker,
 };
 pub use storage::{
     PendingWipe, ReplicaStorage, SharedWipe, WipeError, mark_wipe_pending, take_pending_wipes,

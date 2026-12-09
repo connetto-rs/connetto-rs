@@ -583,6 +583,47 @@ fn the_visitors_caller_is_restored_after_a_failing_colleague_call() {
 }
 
 #[test]
+fn a_recorded_colleague_write_names_what_it_changed_under_logical_names() {
+    let mut connection = open();
+    let (written, changeset) = connection
+        .write_as_recorded(&Colleague::person(BOB), |connection| {
+            insert_order(connection, 3, BOB).map(|_| "bob's order")
+        })
+        .expect("bob's write lands");
+    assert_eq!(written, "bob's order");
+    let parsed = sqlite_diff_rs::ParsedDiffSet::parse(&changeset).expect("a changeset");
+    let mut tables: Vec<&str> = parsed
+        .table_schemas()
+        .into_iter()
+        .map(|schema| schema.name().as_str())
+        .collect();
+    tables.sort_unstable();
+    assert_eq!(
+        tables,
+        ["order_log", "orders"],
+        "the row and the row its trigger derived, under logical names"
+    );
+    let refused = connection.write_as_recorded(&Colleague::person(BOB), |connection| {
+        insert_order(connection, 3, BOB)
+    });
+    assert!(matches!(refused, Err(ClientError::Db(_))));
+}
+
+#[test]
+fn a_recorded_colleague_write_that_changes_no_row_names_nothing() {
+    let mut connection = open();
+    let (updated, changeset) = connection
+        .write_as_recorded(&Colleague::person(BOB), |connection| {
+            diesel::update(orders::table.filter(orders::id.eq(999)))
+                .set(orders::quantity.eq(5))
+                .execute(connection)
+        })
+        .expect("a write matching no row lands");
+    assert_eq!(updated, 0);
+    assert_eq!(changeset, Vec::<u8>::new());
+}
+
+#[test]
 fn a_trigger_refuses_the_colleagues_write_to_a_field_the_visitor_holds() {
     let mut connection = open();
     connection

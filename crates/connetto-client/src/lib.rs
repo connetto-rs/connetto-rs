@@ -26,9 +26,9 @@ use connetto_core::messages::{
     HeldWork, MutationHeader, MutationPatch, MutationReject, MutationRejectReason, Ping,
     PriorRefusal, Provenance, ReplaceShareKeys, RetireWriter, SUBSCRIPTION_REFUSED,
     SUBSCRIPTION_REFUSED_SCHEMA, ShareKeyChange, SqliteValue, Subscribe, SubscriptionSpec,
-    TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabIdentity, TabShareKeyAnswer,
-    TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse,
-    Unsubscribe, WriterAnswer,
+    TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabIdentity, TabReset, TabResetAnswer,
+    TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer,
+    TabStorageOutcome, TabStorageUse, Unsubscribe, WriterAnswer,
 };
 #[cfg(feature = "device-identity")]
 use connetto_core::messages::{BindDevice, WriterOutcome, writer_bind_message};
@@ -5100,6 +5100,14 @@ fn dismiss_request_id() -> String {
     )
 }
 
+/// A fresh request id for a relay tab's reset to its snapshot.
+fn reset_request_id() -> String {
+    format!(
+        "reset-{}",
+        NEXT_SHARE_KEY_REQUEST.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 static NEXT_DECLARATION_FENCE: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
 
@@ -5658,6 +5666,8 @@ pub struct ConnettoConnection<T: Transport> {
     relay_storage_waits: RelayWaits<StorageUse>,
     /// A relay mirror's refusal dismissals awaiting their answers.
     relay_dismiss_waits: RelayWaits<()>,
+    /// A relay mirror's resets to the snapshot awaiting their answers.
+    relay_reset_waits: RelayWaits<()>,
     /// The earliest parsed expiry of a held key, refreshed at every set
     /// change, so an unrelated frame never parses a grant.
     share_key_expiry: Option<i64>,
@@ -6225,6 +6235,7 @@ where
             relay_share_key_waits: HashMap::new(),
             relay_storage_waits: HashMap::new(),
             relay_dismiss_waits: HashMap::new(),
+            relay_reset_waits: HashMap::new(),
             share_key_expiry: None,
             share_key_deadline: None,
             share_key_armed: 0,
@@ -9860,6 +9871,7 @@ where
         self.relay_share_key_waits.clear();
         self.relay_storage_waits.clear();
         self.relay_dismiss_waits.clear();
+        self.relay_reset_waits.clear();
         // Desired keys and durable coverage survive a transport failure.
         self.share_key_request = None;
         self.declaration_fence = None;
@@ -10049,6 +10061,7 @@ where
             .map(|wait| wait.deadline)
             .chain(self.relay_storage_waits.values().map(|wait| wait.deadline))
             .chain(self.relay_dismiss_waits.values().map(|wait| wait.deadline))
+            .chain(self.relay_reset_waits.values().map(|wait| wait.deadline))
             .min()
         {
             deadline = Some(deadline.map_or(relay, |armed| armed.min(relay)));
@@ -10069,7 +10082,12 @@ where
             expire_relay_waits(&mut self.relay_storage_waits, now, "the storage read");
         let dismiss_expired =
             expire_relay_waits(&mut self.relay_dismiss_waits, now, "the refusal dismissal");
-        let expired = share_key_expired || storage_expired || dismiss_expired;
+        let reset_expired = expire_relay_waits(
+            &mut self.relay_reset_waits,
+            now,
+            "the reset to the snapshot",
+        );
+        let expired = share_key_expired || storage_expired || dismiss_expired || reset_expired;
         if self
             .share_key_request
             .as_ref()
@@ -10411,6 +10429,36 @@ where
         Ok(receiver)
     }
 
+    /// Ask a relay tab's standalone worker to put the replica back to its
+    /// snapshot, and the receiver its answer arrives on, within
+    /// [`SHARE_KEY_REQUEST_WAIT`] (R121).
+    ///
+    /// The receiver fails at once when the connection drops.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Standalone`] with [`StandaloneRefusal::NotStandalone`]
+    /// before anything is sent when the hub stated a server, and
+    /// [`ClientError::Transport`] when the request cannot be sent.
+    pub(crate) async fn ask_relay_reset(
+        &mut self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), ClientError>>, ClientError> {
+        if !self.has_no_server() {
+            return Err(ClientError::Standalone(StandaloneRefusal::NotStandalone));
+        }
+        let request_id = reset_request_id();
+        self.wire()?
+            .transport
+            .send_control(ControlMessage::TabReset(TabReset {
+                request_id: request_id.clone(),
+            }))
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let receiver = relay_wait(&mut self.relay_reset_waits, request_id);
+        self.recompute_share_key_deadline();
+        Ok(receiver)
+    }
+
     /// Hand a relay's answer to the change waiting on it. An answer nobody
     /// waits for arrived after its wait ended, and is dropped.
     fn settle_relay_share_key(&mut self, answer: TabShareKeyAnswer) {
@@ -10455,6 +10503,24 @@ where
             TabDismissOutcome::Dismissed => Ok(()),
             TabDismissOutcome::Locked => Err(ClientError::Locked),
             TabDismissOutcome::Refused(detail) => Err(ClientError::Session(detail)),
+        };
+        let _ = wait.answer.send(outcome);
+        self.recompute_share_key_deadline();
+    }
+
+    /// Hand a relay's reset answer to the call waiting on it. An answer
+    /// nobody waits for arrived after its wait ended, and is dropped.
+    fn settle_relay_reset(&mut self, answer: TabResetAnswer) {
+        let Some(wait) = self.relay_reset_waits.remove(&answer.request_id) else {
+            tracing::debug!(request_id = %answer.request_id, "a reset answer arrived after its wait");
+            return;
+        };
+        let outcome = match answer.outcome {
+            TabResetOutcome::Reset => Ok(()),
+            TabResetOutcome::NotStandalone => {
+                Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
+            }
+            TabResetOutcome::Refused(detail) => Err(ClientError::Session(detail)),
         };
         let _ = wait.answer.send(outcome);
         self.recompute_share_key_deadline();
@@ -12701,6 +12767,10 @@ where
             }
             Some(IncomingFrame::Control(ControlMessage::TabDismissAnswer(answer))) => {
                 self.settle_relay_dismiss(answer);
+                return Ok(None);
+            }
+            Some(IncomingFrame::Control(ControlMessage::TabResetAnswer(answer))) => {
+                self.settle_relay_reset(answer);
                 return Ok(None);
             }
             // The worker's snapshot of its outbox, which a mirror answers

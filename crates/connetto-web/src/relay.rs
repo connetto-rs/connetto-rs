@@ -78,7 +78,7 @@ use crate::workers::helpers::sleep_ms;
 use connetto_client::away::Clock as _;
 use connetto_client::reconnect::{ReconnectPolicy, Sleeper, TransportFactory};
 use connetto_client::{
-    AffectedRow, ClientError, ClientEvent, ConnettoConnection, DrainTimer, ExportScope,
+    AffectedRow, ClientError, ClientEvent, Colleague, ConnettoConnection, DrainTimer, ExportScope,
     GateAskOutcome, GateController, GateSink, ImportChoices, ImportOutcome, KeepaliveTimer,
     PolicyTables, Refused, RelayNotice, ResendTimer, ShareKeyTimer, SystemClock, WriterGrant,
     WriterRequest, replay_aborting, replica_schema, subscription_is_aggregate, subscription_tables,
@@ -89,9 +89,9 @@ use connetto_core::messages::{
     FullResyncRequired, GateState, HandshakeAck, LivePatch, MutationApplied, MutationConflict,
     MutationReject, MutationRejectReason, NonFatalError, Pong, RateLimited, SUBSCRIPTION_REFUSED,
     SnapshotBegin, SnapshotEnd, SnapshotPatch, Subscribe, SubscriptionNotGranted, SubscriptionSpec,
-    SyncStatus, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabShareKeyAnswer,
-    TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse,
-    UnsyncedWork, WriterRef, WritesSettled,
+    SyncStatus, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabReset, TabResetAnswer,
+    TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer,
+    TabStorageOutcome, TabStorageUse, UnsyncedWork, WriterRef, WritesSettled,
 };
 use connetto_core::traits::MaybeSend;
 use connetto_core::{Cursor, IncomingFrame, Major, Transport};
@@ -110,6 +110,16 @@ use diesel_sqlite_session::SqliteSessionExt;
 use futures_util::StreamExt;
 use sqlite_diff_rs::{ChangesetOp, ParsedDiffSet, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::standalone::{ChangeAuthor, ColleagueRefused, StandaloneChange};
+
+/// The change-stream items a standalone worker's script may fall behind by
+/// before the oldest is dropped.
+const STANDALONE_CHANGES: usize = 64;
+
+/// A colleague's diesel write, its value handed out by the closure itself.
+pub(crate) type ColleagueWrite = Box<dyn FnOnce(&mut SqliteConnection) -> diesel::QueryResult<()>>;
+
 /// Zstd level for relayed snapshot payloads, matching the client library default.
 const ZSTD_LEVEL: i32 = 3;
 
@@ -329,6 +339,13 @@ enum HubEvent {
     PushBinding(connetto_core::messages::PushBinding),
     /// Whether any tab is visible, reported to a push-enabled server.
     Presence(bool),
+    /// Run a colleague's write on a standalone worker's replica and fan its
+    /// effect out to the tabs (R121).
+    Colleague(
+        Colleague,
+        ColleagueWrite,
+        futures_channel::oneshot::Sender<Result<(), ClientError>>,
+    ),
 }
 
 impl HubEvent {
@@ -431,6 +448,8 @@ enum TabDeliverable {
     /// The frame closing a snapshot. Ordered, never charged.
     SnapshotComplete(SnapshotEnd),
     WritesSettled(WritesSettled),
+    /// The answer to the tab's reset, behind the fresh rows it announces.
+    ResetAnswered(TabResetAnswer),
 }
 
 impl TabDeliverable {
@@ -581,6 +600,9 @@ struct HubState {
     /// writes the hub captures and fans out as their terminal authority,
     /// `None` for a worker with a server (R121).
     standalone_tables: Option<Vec<String>>,
+    /// The stream a standalone worker's script reads each committed write
+    /// from, `None` for a worker with a server (R121).
+    changes: Option<tokio::sync::broadcast::Sender<StandaloneChange>>,
     /// The worker's gate state, as the hub's gate controller last said it, so
     /// a tab arriving while the gate is locked starts refusing. `None` until
     /// the gate has been installed and said a state.
@@ -675,6 +697,9 @@ pub struct RelayHub {
     /// Its sink states each transition into the hub's event intake, which
     /// forwards it to the tabs.
     gate: Rc<GateController>,
+    /// The stream of a standalone worker's committed writes, never sent on
+    /// by a hub with a server (R121).
+    changes: tokio::sync::broadcast::Sender<StandaloneChange>,
 }
 
 /// Upstream reconnect wiring for a hub: how to make fresh server
@@ -918,6 +943,11 @@ impl RelayHub {
             None
         };
         let (events_tx, events_rx) = unbounded_channel();
+        let (changes, _) = tokio::sync::broadcast::channel(STANDALONE_CHANGES);
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the gate takes an `Arc` on every target, and a hub stays on one wasm thread"
+        )]
         let gate = Rc::new(GateController::new(Arc::new(HubGateSink {
             events: events_tx.clone(),
         })));
@@ -926,14 +956,20 @@ impl RelayHub {
             events: events_tx,
             next_tab: Arc::new(AtomicU64::new(0)),
             gate: Rc::clone(&gate),
+            changes: changes.clone(),
         };
         Ok((
             hub,
             async move {
                 let mut worker = worker;
                 worker.track_relay_notices();
-                let state =
-                    initial_hub_state(&worker, reconnect.as_ref(), local_tables, standalone_tables);
+                let state = initial_hub_state(
+                    &worker,
+                    reconnect.as_ref(),
+                    local_tables,
+                    standalone_tables,
+                    changes,
+                );
                 HubRuntime {
                     worker,
                     state,
@@ -1160,6 +1196,40 @@ impl RelayHub {
         self.events.send(request(reply)).map_err(|_| HubGone)?;
         answer.await.map_err(|_| HubGone)
     }
+
+    /// Follow a standalone worker's committed writes, each the visitor's,
+    /// a colleague's or a reset (R121).
+    pub(crate) fn standalone_changes(&self) -> tokio::sync::broadcast::Receiver<StandaloneChange> {
+        self.changes.subscribe()
+    }
+
+    /// Run `write` as `colleague` on a standalone worker's replica in one
+    /// hub turn, waiting at most `bound` for the turn to answer (R121).
+    ///
+    /// # Errors
+    ///
+    /// [`ColleagueRefused::Gone`] when the hub has ended,
+    /// [`ColleagueRefused::Unanswered`] past `bound`, and
+    /// [`ColleagueRefused::Failed`] with what the replica refused.
+    pub(crate) async fn colleague(
+        &self,
+        colleague: Colleague,
+        write: ColleagueWrite,
+        bound: Duration,
+    ) -> Result<(), ColleagueRefused> {
+        let (reply, answer) = futures_channel::oneshot::channel();
+        self.events
+            .send(HubEvent::Colleague(colleague, write, reply))
+            .map_err(|_| ColleagueRefused::Gone)?;
+        let elapsed = core::pin::pin!(crate::workers::sleep(bound));
+        match futures_util::future::select(answer, elapsed).await {
+            futures_util::future::Either::Left((Ok(outcome), _)) => {
+                outcome.map_err(ColleagueRefused::Failed)
+            }
+            futures_util::future::Either::Left((Err(_), _)) => Err(ColleagueRefused::Gone),
+            futures_util::future::Either::Right(_) => Err(ColleagueRefused::Unanswered(bound)),
+        }
+    }
 }
 
 /// A hub's content wiring: the archive it walks and the transport its
@@ -1315,6 +1385,7 @@ fn initial_hub_state<U, F, S>(
     reconnect: Option<&HubReconnect<F, S>>,
     local_tables: HashSet<String>,
     standalone_tables: Option<Vec<String>>,
+    changes: tokio::sync::broadcast::Sender<StandaloneChange>,
 ) -> HubState
 where
     U: Transport,
@@ -1329,6 +1400,7 @@ where
     let mut state = HubState {
         local_tables,
         sync_status,
+        changes: standalone_tables.is_some().then_some(changes),
         standalone_tables,
         stated_generation: worker.share_key_generation(),
         ..HubState::default()
@@ -2734,6 +2806,10 @@ where
                 state.push_error = Some(error);
             }
         }
+        HubEvent::Colleague(colleague, write, reply) => {
+            let outcome = serve_colleague(worker, state, &colleague, write)?;
+            let _ = reply.send(outcome);
+        }
     }
     Ok(())
 }
@@ -3444,6 +3520,7 @@ fn recovery_interrupts_attach(event: &HubEvent) -> bool {
                     ControlMessage::TabShareKeyChange(_)
                         | ControlMessage::TabStorageUse(_)
                         | ControlMessage::TabDismissRefusal(_)
+                        | ControlMessage::TabReset(_)
                 )
             )
             | HubEvent::Export(_, _)
@@ -3902,6 +3979,10 @@ where
             serve_tab_dismiss_refusal(worker, state, id, request);
             Ok(())
         }
+        ControlMessage::TabReset(request) if tab.handshaken => {
+            serve_tab_reset(worker, state, id, request)?;
+            Ok(())
+        }
         // A tab's receipt of a relayed courier notice frame, the first of
         // which the worker acks upstream, a later one naming a frame the
         // worker no longer holds and sending nothing (R78 decision 41 as
@@ -4331,30 +4412,151 @@ where
     let effect = if effect.is_empty() {
         None
     } else {
-        let logical = rename_to_logical(&effect, &map)?;
-        let tables = changeset_tables(&logical)?;
-        let payload = zstd::encode_all(logical.as_slice(), ZSTD_LEVEL).map_err(RelayError::from)?;
-        Some((tables, payload))
+        live_effect(&rename_to_logical(&effect, &map)?)?
     };
+    fan_out_effect(worker, state, effect.as_ref(), Some((id, tab_seq)));
+    if let Some(effect) = &effect {
+        announce_change(state, &effect.tables, ChangeAuthor::Visitor);
+    }
+    Ok(())
+}
+
+/// A committed write's logical changeset, the tables it touched and the
+/// payload a `LivePatch` carries.
+struct LiveEffect {
+    tables: HashSet<String>,
+    payload: Vec<u8>,
+}
+
+/// The live effect of `logical`, absent when it changed no row.
+///
+/// # Errors
+///
+/// [`RelayError`] when the changeset does not parse or compress.
+fn live_effect(logical: &[u8]) -> Result<Option<LiveEffect>, RelayError> {
+    if logical.is_empty() {
+        return Ok(None);
+    }
+    let tables = changeset_tables(logical)?;
+    let payload = zstd::encode_all(logical, ZSTD_LEVEL)?;
+    Ok(Some(LiveEffect { tables, payload }))
+}
+
+/// Send `effect` to every tab with a subscription on a table it touched,
+/// and settle the writing tab's mutation behind it when `settled` names one.
+fn fan_out_effect<U>(
+    worker: &ConnettoConnection<U>,
+    state: &mut HubState,
+    effect: Option<&LiveEffect>,
+    settled: Option<(TabId, u64)>,
+) where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
     let cursor = relay_cursor(worker);
     for (identifier, tab) in &mut state.tabs {
-        let message = effect.as_ref().and_then(|(tables, payload)| {
+        let message = effect.and_then(|effect| {
             let sub = tab
                 .subs
                 .iter()
-                .find(|sub| !sub.tables.is_disjoint(tables))?;
+                .find(|sub| !sub.tables.is_disjoint(&effect.tables))?;
             Some(BulkMessage::LivePatch(LivePatch::new(
                 sub.sub_id.clone(),
                 cursor.clone(),
-                payload.clone(),
+                effect.payload.clone(),
             )))
         });
-        if *identifier == id {
+        if let Some((writer, tab_seq)) = settled
+            && writer == *identifier
+        {
             enqueue_tab_settlement(tab, tab_seq, message.is_some());
         }
         if let Some(message) = message {
             enqueue_tab_frame(tab, TabDeliverable::Rows(message));
         }
+    }
+}
+
+/// Name a committed write on a standalone worker's change stream.
+fn announce_change(state: &HubState, tables: &HashSet<String>, author: ChangeAuthor) {
+    let Some(changes) = &state.changes else {
+        return;
+    };
+    let mut tables: Vec<String> = tables.iter().cloned().collect();
+    tables.sort_unstable();
+    // A send with no reader drops the item, which no script missed.
+    let _ = changes.send(StandaloneChange { tables, author });
+}
+
+/// Run a colleague's write on a standalone worker's replica, fan its effect
+/// out to every tab reading a touched table and name it on the change
+/// stream. The inner error is the replica's refusal, answered to the caller.
+///
+/// # Errors
+///
+/// [`RelayError`] when the committed effect does not parse or compress.
+fn serve_colleague<U>(
+    worker: &mut ConnettoConnection<U>,
+    state: &mut HubState,
+    colleague: &Colleague,
+    write: ColleagueWrite,
+) -> Result<Result<(), ClientError>, RelayError>
+where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
+    let logical = match worker.write_as_recorded(colleague, write) {
+        Ok(((), logical)) => logical,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Some(effect) = live_effect(&logical)? {
+        fan_out_effect(worker, state, Some(&effect), None);
+        announce_change(state, &effect.tables, ChangeAuthor::Colleague);
+    }
+    Ok(Ok(()))
+}
+
+/// Put a standalone worker's replica back to its snapshot, send every tab
+/// subscription `FullResyncRequired` and a fresh snapshot, name the reset
+/// on the change stream, then answer the asking tab.
+///
+/// # Errors
+///
+/// [`RelayError`] when a fresh snapshot cannot be served.
+fn serve_tab_reset<U>(
+    worker: &mut ConnettoConnection<U>,
+    state: &mut HubState,
+    id: TabId,
+    request: TabReset,
+) -> Result<(), RelayError>
+where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
+    let outcome = match state.standalone_tables.clone() {
+        None => TabResetOutcome::NotStandalone,
+        Some(physical) => match worker.reset_to_snapshot() {
+            Ok(()) => {
+                let map = worker.policy_tables();
+                let tables: HashSet<String> = physical
+                    .iter()
+                    .map(|table| map.logical(table).unwrap_or(table).to_lowercase())
+                    .collect();
+                resnapshot_tabs(worker, state, |_| true, &FullResyncReason::SnapshotReset)?;
+                announce_change(state, &tables, ChangeAuthor::Reset);
+                TabResetOutcome::Reset
+            }
+            Err(error) => TabResetOutcome::Refused(error.to_string()),
+        },
+    };
+    if let Some(tab) = state.tabs.get_mut(&id) {
+        enqueue_tab_frame(
+            tab,
+            TabDeliverable::ResetAnswered(TabResetAnswer {
+                request_id: request.request_id,
+                outcome,
+            }),
+        );
     }
     Ok(())
 }
@@ -5889,13 +6091,33 @@ where
     let Some(worker_tables) = state.resync_tables.get(worker_sub).cloned() else {
         return Ok(());
     };
+    resnapshot_tabs(
+        worker,
+        state,
+        |tables| !tables.is_disjoint(&worker_tables),
+        reason,
+    )
+}
+
+/// Send every tab subscription whose tables `reads` accepts its own
+/// `FullResyncRequired` under `reason`, followed by a fresh snapshot.
+fn resnapshot_tabs<U>(
+    worker: &mut ConnettoConnection<U>,
+    state: &mut HubState,
+    reads: impl Fn(&HashSet<String>) -> bool,
+    reason: &FullResyncReason,
+) -> Result<(), RelayError>
+where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
     let targets: Vec<(TabId, String, HashSet<String>)> = state
         .tabs
         .iter()
         .flat_map(|(id, tab)| {
             tab.subs
                 .iter()
-                .filter(|sub| !sub.tables.is_disjoint(&worker_tables))
+                .filter(|sub| reads(&sub.tables))
                 .map(move |sub| (*id, sub.sub_id.clone(), sub.tables.clone()))
         })
         .collect();
@@ -6259,6 +6481,11 @@ fn flush_tab_bulk(tab: &mut TabState) {
                 let _ = tab
                     .out
                     .send(TabOut::Control(ControlMessage::WritesSettled(marker)));
+            }
+            TabDeliverable::ResetAnswered(answer) => {
+                let _ = tab
+                    .out
+                    .send(TabOut::Control(ControlMessage::TabResetAnswer(answer)));
             }
         }
     }
