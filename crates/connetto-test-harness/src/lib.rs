@@ -1177,6 +1177,7 @@ impl Fixture {
         provision_audit(&admin).await;
         provision_bot_tables(&admin).await;
         exec(&admin, connetto_server::epoch::EPOCH_DDL).await;
+        exec(&admin, connetto_server::durable::DURABLE_DDL).await;
         exec(&admin, connetto_server::epoch::POLICY_CHANGES_DDL).await;
         Self {
             admin_url,

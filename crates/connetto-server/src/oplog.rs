@@ -1125,6 +1125,7 @@ impl Oplog for InMemoryOplog {
     }
 }
 
+pub(crate) use pg::write_commit;
 pub use pg::{PgOplog, PgOplogError};
 
 mod pg {
@@ -1398,6 +1399,12 @@ mod pg {
                 table = quote_ident(&Self::commit_table(&self.table)),
             );
             sql_query(commit_ddl).execute(&mut *conn).await?;
+            // The durable engine's first-receipt marker, added apart so a commit table that predates it gains it too.
+            let marker = format!(
+                "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS first_receipt BOOLEAN NOT NULL DEFAULT FALSE",
+                table = quote_ident(&Self::commit_table(&self.table)),
+            );
+            sql_query(marker).execute(&mut *conn).await?;
             let xid_ddl = format!(
                 "CREATE TABLE IF NOT EXISTS {table} (\
                      xid BIGINT PRIMARY KEY, \
@@ -1548,6 +1555,44 @@ mod pg {
         PgOplogError::Pool(err.to_string())
     }
 
+    /// Record `commit` as the log's last commit and its transaction in the index, on `conn`, so a caller's transaction can carry it.
+    ///
+    /// # Errors
+    ///
+    /// [`PgOplogError`] when a position part is out of range or the write fails.
+    pub(crate) async fn write_commit(
+        conn: &mut diesel_async::AsyncPgConnection,
+        log: &str,
+        commit: PgCommit,
+    ) -> Result<(), PgOplogError> {
+        // A commit's ordinal is `u64::MAX`, which no column holds, and the table stores only what names the commit.
+        let commit_lsn = part_to_i64(commit.position().commit_lsn().0)?;
+        let xid = i64::from(commit.position().xid().0);
+        let end_lsn = part_to_i64(commit.end_lsn().0)?;
+        let table = quote_ident(&PgOplog::commit_table(log));
+        // The 32-bit id a change carries widens to the full id nearest below the server's next one, and a boundary commit carries none.
+        let sql = format!(
+            "WITH recorded AS (\
+                 INSERT INTO {xids} (xid, commit_lsn) \
+                 SELECT next.id - ((next.id % 4294967296) - $2 + 4294967296) % 4294967296, $1 \
+                 FROM (SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS id) next \
+                 WHERE $2 <> 0 \
+                 ON CONFLICT (xid) DO UPDATE SET commit_lsn = EXCLUDED.commit_lsn) \
+             INSERT INTO {table} (commit_lsn, xid, end_lsn) VALUES ($1, $2, $3) \
+             ON CONFLICT (only_row) DO UPDATE SET \
+             commit_lsn = EXCLUDED.commit_lsn, xid = EXCLUDED.xid, end_lsn = EXCLUDED.end_lsn \
+             WHERE {table}.end_lsn < EXCLUDED.end_lsn",
+            xids = quote_ident(&PgOplog::xid_table(log)),
+        );
+        sql_query(sql)
+            .bind::<BigInt, _>(commit_lsn)
+            .bind::<BigInt, _>(xid)
+            .bind::<BigInt, _>(end_lsn)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
     impl Oplog for PgOplog {
         type Error = PgOplogError;
 
@@ -1673,33 +1718,8 @@ mod pg {
         }
 
         async fn record_commit(&self, commit: PgCommit) -> Result<(), PgOplogError> {
-            // A commit's ordinal is `u64::MAX`, which no column holds, and the table stores only what names the commit.
-            let commit_lsn = part_to_i64(commit.position().commit_lsn().0)?;
-            let xid = i64::from(commit.position().xid().0);
-            let end_lsn = part_to_i64(commit.end_lsn().0)?;
             let mut conn = self.pool.get().await.map_err(pool_err)?;
-            let table = quote_ident(&Self::commit_table(&self.table));
-            // The 32-bit id a change carries widens to the full id nearest below the server's next one, and a boundary commit carries none.
-            let sql = format!(
-                "WITH recorded AS (\
-                     INSERT INTO {xids} (xid, commit_lsn) \
-                     SELECT next.id - ((next.id % 4294967296) - $2 + 4294967296) % 4294967296, $1 \
-                     FROM (SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS id) next \
-                     WHERE $2 <> 0 \
-                     ON CONFLICT (xid) DO UPDATE SET commit_lsn = EXCLUDED.commit_lsn) \
-                 INSERT INTO {table} (commit_lsn, xid, end_lsn) VALUES ($1, $2, $3) \
-                 ON CONFLICT (only_row) DO UPDATE SET \
-                 commit_lsn = EXCLUDED.commit_lsn, xid = EXCLUDED.xid, end_lsn = EXCLUDED.end_lsn \
-                 WHERE {table}.end_lsn < EXCLUDED.end_lsn",
-                xids = quote_ident(&Self::xid_table(&self.table)),
-            );
-            sql_query(sql)
-                .bind::<BigInt, _>(commit_lsn)
-                .bind::<BigInt, _>(xid)
-                .bind::<BigInt, _>(end_lsn)
-                .execute(&mut *conn)
-                .await?;
-            Ok(())
+            write_commit(&mut conn, &self.table, commit).await
         }
 
         async fn commits_of(

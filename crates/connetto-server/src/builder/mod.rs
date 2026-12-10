@@ -2403,6 +2403,10 @@ async fn prepare_change_log<D: ConnettoSchema>(
             column: "xid_horizon",
         },
         Artifact::Table(&xid_table),
+        Artifact::TableColumn {
+            table: &commit_table,
+            column: "first_receipt",
+        },
         // Writer frontiers and transaction-completion markers must reach ingestion.
         Artifact::PublishedTable {
             publication,
@@ -2413,6 +2417,7 @@ async fn prepare_change_log<D: ConnettoSchema>(
             table: D::Writers::SETTLED_TABLE,
         },
     ];
+    artifacts.extend(crate::durable::DURABLE_TABLES.map(Artifact::Table));
     // The enrolment table stands only with device identity, so its publication
     // is required only then (R77 decision 11).
     if device_identity {
