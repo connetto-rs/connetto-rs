@@ -28,7 +28,9 @@ use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{LoopbackTransport, loopback};
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, WrapperKind};
+use pg2sqlite::prelude::{
+    Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation, WrapperKind,
+};
 use sqlite_diff_rs::{DiffOps, Insert, ParsedDiffSet, PatchSet, SimpleTable, Value};
 
 /// The Postgres source document, shaped like the demo's: one policy-bearing
@@ -36,7 +38,7 @@ use sqlite_diff_rs::{DiffOps, Insert, ParsedDiffSet, PatchSet, SimpleTable, Valu
 const PG_DDL: &str = "-- connetto:major 1
 CREATE TABLE orders (
     id BIGINT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
+    owner_id UUID NOT NULL,
     quantity BIGINT NOT NULL
 );
 
@@ -44,14 +46,14 @@ ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY orders_p ON orders
     FOR ALL
-    USING (owner_id = current_setting('app.user_id', true));
+    USING (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
 ";
 
 /// Alice may read every order but may insert only her own.
 const SHARED_READ_DDL: &str = "-- connetto:major 1
 CREATE TABLE orders (
     id BIGINT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
+    owner_id UUID NOT NULL,
     quantity BIGINT NOT NULL
 );
 
@@ -63,23 +65,23 @@ CREATE POLICY orders_select ON orders
 
 CREATE POLICY orders_insert ON orders
     FOR INSERT
-    WITH CHECK (owner_id = current_setting('app.user_id', true));
+    WITH CHECK (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
 ";
 
 /// Alice reads through an ownership row but only Bob may create the order.
 const NESTED_OWNERSHIP_DDL: &str = "-- connetto:major 1
 CREATE TABLE order_ownership (
     order_id BIGINT PRIMARY KEY,
-    reader_id TEXT NOT NULL,
-    writer_id TEXT NOT NULL
+    reader_id UUID NOT NULL,
+    writer_id UUID NOT NULL
 );
 
 INSERT INTO order_ownership (order_id, reader_id, writer_id)
-VALUES (1, 'alice', 'bob');
+VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'::uuid, '515e93c6-3782-59db-96be-ad5b8cf872a5'::uuid);
 
 CREATE TABLE orders (
     id BIGINT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
+    owner_id UUID NOT NULL,
     quantity BIGINT NOT NULL
 );
 
@@ -92,7 +94,7 @@ CREATE POLICY orders_select ON orders
             SELECT 1
             FROM order_ownership AS ownership
             WHERE ownership.order_id = orders.id
-              AND ownership.reader_id = current_setting('app.user_id', true)
+              AND ownership.reader_id = NULLIF(current_setting('app.user_id', true), '')::uuid
         )
     );
 
@@ -103,7 +105,7 @@ CREATE POLICY orders_insert ON orders
             SELECT 1
             FROM order_ownership AS ownership
             WHERE ownership.order_id = orders.id
-              AND ownership.writer_id = current_setting('app.user_id', true)
+              AND ownership.writer_id = NULLIF(current_setting('app.user_id', true), '')::uuid
         )
     );
 ";
@@ -113,7 +115,7 @@ CREATE POLICY orders_insert ON orders
 const ORDER_LOG_DDL: &str = "-- connetto:major 1
 CREATE TABLE orders (
     id BIGINT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
+    owner_id UUID NOT NULL,
     quantity BIGINT NOT NULL
 );
 
@@ -121,7 +123,7 @@ ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY orders_p ON orders
     FOR ALL
-    USING (owner_id = current_setting('app.user_id', true));
+    USING (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
 
 CREATE TABLE order_log (
     order_id BIGINT PRIMARY KEY
@@ -148,7 +150,7 @@ diesel::table! {
         /// Order identifier, the primary key.
         id -> BigInt,
         /// Who the row belongs to.
-        owner_id -> Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         /// How many units.
         quantity -> BigInt,
     }
@@ -161,7 +163,7 @@ diesel::table! {
         /// Order identifier, the primary key.
         id -> BigInt,
         /// Who the row belongs to.
-        owner_id -> Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         /// How many units.
         quantity -> BigInt,
     }
@@ -190,6 +192,7 @@ diesel::table! {
 
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
+        .with_uuid_representation(UuidRepresentation::Blob)
         .with_deployment(
             connetto_translate::deployment::<String>(
                 connetto_test_harness::FIXTURE_READER,
@@ -293,7 +296,12 @@ fn snapshot_payload(rows: &[(i64, &str, i64)]) -> Vec<u8> {
         let insert = Insert::<_, String, Vec<u8>>::from(orders_wire_table())
             .set(0, Value::Integer(id))
             .expect("set id")
-            .set(1, Value::Text(owner.to_owned()))
+            .set(
+                1,
+                Value::Blob(
+                    AsRef::<[u8; 16]>::as_ref(&connetto_test_harness::ids::user(owner)).to_vec(),
+                ),
+            )
             .expect("set owner_id")
             .set(2, Value::Integer(quantity))
             .expect("set quantity");
@@ -501,7 +509,7 @@ async fn local_insert_still_obeys_the_owner_check() {
     let error = diesel::insert_into(orders::table)
         .values((
             orders::id.eq(2),
-            orders::owner_id.eq("bob"),
+            orders::owner_id.eq(connetto_test_harness::ids::user("bob")),
             orders::quantity.eq(7),
         ))
         .execute(conn.conn())
@@ -536,7 +544,7 @@ async fn a_delivered_row_fires_no_translated_trigger() {
     diesel::insert_into(orders::table)
         .values((
             orders::id.eq(2),
-            orders::owner_id.eq(ALICE),
+            orders::owner_id.eq(connetto_test_harness::ids::user(ALICE)),
             orders::quantity.eq(7),
         ))
         .execute(conn.conn())
@@ -631,7 +639,7 @@ async fn a_local_write_travels_up_under_its_logical_name() {
     diesel::insert_into(orders::table)
         .values((
             orders::id.eq(9),
-            orders::owner_id.eq(ALICE),
+            orders::owner_id.eq(connetto_test_harness::ids::user(ALICE)),
             orders::quantity.eq(3),
         ))
         .execute(conn.conn())

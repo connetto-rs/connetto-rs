@@ -365,7 +365,12 @@ async fn the_writer_frontier_survives_a_reconnect_reusing_the_session() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("worker-boot-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "worker-boot-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let writer = ack
         .writer
         .expect("the number handshake is granted a number writer");
@@ -399,7 +404,10 @@ async fn the_writer_frontier_survives_a_reconnect_reusing_the_session() {
     let ack = client
         .handshake_writing(
             "worker-boot-2",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             number_writer(writer.number),
             None,
@@ -464,7 +472,12 @@ async fn the_writer_frontier_survives_a_reconnect_reusing_the_session() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("worker-boot-3", "user:bob").await;
+    let ack = client
+        .handshake_with(
+            "worker-boot-3",
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+        )
+        .await;
     let bob_writer = ack
         .writer
         .expect("the number handshake is granted a number writer");
@@ -684,7 +697,12 @@ async fn a_write_the_settled_record_covers_is_acknowledged_unapplied() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("writer", "user:writer").await;
+    let ack = client
+        .handshake_with(
+            "writer",
+            &format!("user:{}", connetto_test_harness::ids::user("writer")),
+        )
+        .await;
     let writer = ack
         .writer
         .expect("the number handshake is granted a number writer");

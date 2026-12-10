@@ -28,10 +28,7 @@ async fn a_tab_queries_the_count_then_logs_out_keeping_and_then_deleting() {
         .expect("clear an earlier account index");
 
     let logins_served = play_the_tab();
-    worker_builder()
-        .boot::<String>()
-        .await
-        .expect("boot with logins on");
+    worker_builder().boot().await.expect("boot with logins on");
     assert_eq!(logins_served.get(), 1, "the boot logged in through the tab");
 
     // The count comes back from the connection the hub's pump owns, which is the

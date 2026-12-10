@@ -33,21 +33,21 @@ pub enum HookError {
 
 /// What a sign-in wrote, handed to [`AuthHooks::signed_in`] before it commits.
 #[derive(Debug)]
-pub struct SignedIn<'a, Id, Desc> {
+pub struct SignedIn<'a, Desc> {
     /// The user id [`AuthHooks::user_for`] answered.
-    pub user_id: &'a Id,
+    pub user_id: &'a rosetta_uuid::Uuid,
     /// The claims the provider verified.
     pub claims: &'a VerifiedClaims,
     /// The session row the sign-in inserted.
-    pub session: &'a SessionRecord<Id, Desc>,
+    pub session: &'a SessionRecord<Desc>,
 }
 
 /// A device key the account never had, enrolled during a session, handed to
 /// [`AuthHooks::device_enrolled`] before it commits.
 #[derive(Debug)]
-pub struct DeviceEnrolled<'a, Id, Desc> {
+pub struct DeviceEnrolled<'a, Desc> {
     /// The session the key enrolled during.
-    pub session: &'a SessionRecord<Id, Desc>,
+    pub session: &'a SessionRecord<Desc>,
     /// The enrolled key.
     pub key: KeyId,
     /// The device's descriptor, the `MessagePack` the device sent.
@@ -57,9 +57,9 @@ pub struct DeviceEnrolled<'a, Id, Desc> {
 /// An enrolled device key revoked, handed to [`AuthHooks::device_revoked`]
 /// before it commits.
 #[derive(Debug)]
-pub struct DeviceRevoked<'a, Id> {
+pub struct DeviceRevoked<'a> {
     /// The account the key was enrolled under.
-    pub user_id: &'a Id,
+    pub user_id: &'a rosetta_uuid::Uuid,
     /// The revoked key.
     pub key: KeyId,
 }
@@ -67,9 +67,9 @@ pub struct DeviceRevoked<'a, Id> {
 /// Live sessions of one account ended together, handed to
 /// [`AuthHooks::sessions_ended`] before it commits.
 #[derive(Debug)]
-pub struct SessionsEnded<'a, Id> {
+pub struct SessionsEnded<'a> {
     /// The account the sessions belong to.
-    pub user_id: &'a Id,
+    pub user_id: &'a rosetta_uuid::Uuid,
     /// The sessions that were live and are now ended.
     pub sessions: &'a [SessionId],
     /// Why they ended.
@@ -102,21 +102,21 @@ pub enum EndCause {
 
 /// An event whose transaction committed, handed to [`AuthHooks::committed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommittedNotice<Id, Desc> {
+pub enum CommittedNotice<Desc> {
     /// A sign-in created a session.
     SignedIn {
         /// The user id [`AuthHooks::user_for`] answered.
-        user_id: Id,
+        user_id: rosetta_uuid::Uuid,
         /// The claims the provider verified.
         claims: VerifiedClaims,
         /// The session the sign-in created.
-        session: SessionRecord<Id, Desc>,
+        session: SessionRecord<Desc>,
     },
     /// A device key the account never had enrolled was enrolled during a
     /// session. A renewal of a known key tells nothing.
     DeviceEnrolled {
         /// The session the key enrolled during.
-        session: SessionRecord<Id, Desc>,
+        session: SessionRecord<Desc>,
         /// The enrolled key.
         key: KeyId,
         /// The device's descriptor, the `MessagePack` the device sent.
@@ -127,14 +127,14 @@ pub enum CommittedNotice<Id, Desc> {
     /// An enrolled device key was revoked.
     DeviceRevoked {
         /// The account the key was enrolled under.
-        user_id: Id,
+        user_id: rosetta_uuid::Uuid,
         /// The revoked key.
         key: KeyId,
     },
     /// Live sessions of one account ended.
     SessionsEnded {
         /// The account the sessions belong to.
-        user_id: Id,
+        user_id: rosetta_uuid::Uuid,
         /// The sessions that ended.
         sessions: Vec<SessionId>,
         /// Why they ended.
@@ -143,7 +143,7 @@ pub enum CommittedNotice<Id, Desc> {
     /// A person was erased, every session and device key of theirs revoked.
     PersonErased {
         /// The erased person.
-        person: Id,
+        person: rosetta_uuid::Uuid,
     },
 }
 
@@ -156,14 +156,14 @@ pub trait AuthHooks<D: ConnettoSchema>: Send + Sync + 'static {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, D::Id>;
+    ) -> HookFuture<'a, rosetta_uuid::Uuid>;
 
     /// The sign-in's session row and retained provider token are written and
     /// not yet committed.
     fn signed_in<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _signed_in: &'a SignedIn<'a, D::Id, Desc<D>>,
+        _signed_in: &'a SignedIn<'a, Desc<D>>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -173,7 +173,7 @@ pub trait AuthHooks<D: ConnettoSchema>: Send + Sync + 'static {
     fn device_enrolled<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _enrolled: &'a DeviceEnrolled<'a, D::Id, Desc<D>>,
+        _enrolled: &'a DeviceEnrolled<'a, Desc<D>>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -182,7 +182,7 @@ pub trait AuthHooks<D: ConnettoSchema>: Send + Sync + 'static {
     fn device_revoked<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _revoked: &'a DeviceRevoked<'a, D::Id>,
+        _revoked: &'a DeviceRevoked<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -191,7 +191,7 @@ pub trait AuthHooks<D: ConnettoSchema>: Send + Sync + 'static {
     fn sessions_ended<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _ended: &'a SessionsEnded<'a, D::Id>,
+        _ended: &'a SessionsEnded<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -201,28 +201,27 @@ pub trait AuthHooks<D: ConnettoSchema>: Send + Sync + 'static {
     fn person_erased<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _person: &'a D::Id,
+        _person: &'a rosetta_uuid::Uuid,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
     /// An event's transaction committed. Runs synchronously and cannot fail
     /// the event, so mail or a call to a service belongs on a spawned task.
-    fn committed(&self, _notice: CommittedNotice<D::Id, Desc<D>>) {}
+    fn committed(&self, _notice: CommittedNotice<Desc<D>>) {}
 }
 
-/// The hooks a deployment that registers nothing runs: each login's user id
-/// is the deterministic v5 UUID over `(issuer, subject)`, rendered as text.
+/// Maps each login to a deterministic v5 UUID over `(issuer, subject)`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultAuthHooks;
 
-impl<D: ConnettoSchema<Id = String>> AuthHooks<D> for DefaultAuthHooks {
+impl<D: ConnettoSchema> AuthHooks<D> for DefaultAuthHooks {
     fn user_for<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
-        let user_id = deterministic_uuid(&claims.issuer, &claims.subject).to_string();
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
+        let user_id = deterministic_uuid(&claims.issuer, &claims.subject);
         Box::pin(async move { Ok(user_id) })
     }
 }

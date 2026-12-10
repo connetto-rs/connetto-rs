@@ -78,6 +78,7 @@ test-support = ["peer"]
 # tier shape is what the R31 tier migration checks a migrated tier against,
 # and every replica connection registers the `jsonb` set.
 connetto-core = { workspace = true, features = ["sqlite-shape", "sqlite-functions"] }
+rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite", "serde"] }
 # The `uuidv4()` installer the builder registers: the translated DDL may call
 # it, and the v5 id the native-auth tests mint stays covered here. `js`
 # supplies the v4 randomness on wasm32-unknown-unknown (Web Crypto); on
@@ -315,7 +316,7 @@ connetto-core = { workspace = true, features = ["logging", "test-support"] }
 # Postgres path now (pg-async), so the harness supplies the fixture. The CDC
 # source stays the SQLite emulator, so reads are Docker-free and only the
 # write-path assertions need Postgres.
-connetto-server = { path = "../connetto-server", features = ["test-seams", "rosetta-uuid"] }
+connetto-server = { path = "../connetto-server", features = ["test-seams"] }
 connetto-test-harness = { path = "../connetto-test-harness" }
 # The loop and handshake tests derive the schema version the server compares
 # against, through the same translated-bundle step the server itself runs.
@@ -344,13 +345,7 @@ serde_json = "1"
 pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", default-features = false, features = [
   "std",
 ] }
-# The watch_fn boxed-row test drives a live query whose row type carries a
-# strongly typed `rosetta_uuid::Uuid` primary key (stored as a SQLite BLOB) and
-# a `bool` column, the same key strategy the demos use, rather than raw bytes.
-# The native-auth test additionally serves it as the project's typed user id,
-# stored as a Postgres `uuid` on the server and carried across the token
-# endpoint, which needs serde both ways.
-rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite", "postgres", "serde"] }
+rosetta-uuid = { version = "0.2.0", features = ["postgres"] }
 # The typed aggregate proof watches the maximum of a `timestamptz` column
 # decoded into `rosetta_utc::TimestampUTC`.
 rosetta-utc = { version = "0.2.0", features = ["diesel", "sqlite"] }

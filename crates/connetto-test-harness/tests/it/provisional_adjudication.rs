@@ -694,7 +694,7 @@ async fn assert_postgres_final(
     let mut conn = pool.get().await.expect("admin connection");
     let mut remaining = remaining;
     remaining.sort();
-    let rows: Vec<(String, String)> = diesel_async::RunQueryDsl::load(
+    let rows: Vec<(String, Vec<u8>)> = diesel_async::RunQueryDsl::load(
         team_members::table
             .select((team_members::team_id, team_members::member_id))
             .order((team_members::team_id.asc(), team_members::member_id.asc())),
@@ -702,6 +702,10 @@ async fn assert_postgres_final(
     )
     .await
     .expect("read the roster");
+    let rows: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|(team, member)| (team, uuid_text(&member)))
+        .collect();
     assert_eq!(
         rows, remaining,
         "the server holds the roster the operator left"
@@ -714,7 +718,7 @@ async fn assert_postgres_final(
         notes.is_empty(),
         "the server holds no note, the refused one refused and the abandoned one never pushed"
     );
-    let owners: Vec<String> = diesel_async::RunQueryDsl::load(
+    let owners: Vec<Vec<u8>> = diesel_async::RunQueryDsl::load(
         orders::table
             .select(orders::owner_id)
             .order(orders::owner_id.asc()),
@@ -722,6 +726,7 @@ async fn assert_postgres_final(
     )
     .await
     .expect("read the orders");
+    let owners: Vec<String> = owners.iter().map(|owner| uuid_text(owner)).collect();
     assert_eq!(
         owners,
         vec![alice.to_owned()],

@@ -63,7 +63,7 @@ diesel::table! {
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -246,10 +246,7 @@ async fn local_tier_notes_fan_out_across_tabs() {
                 .values((notes::id.eq(mixed_note_id), notes::body.eq("mixed")))
                 .execute(conn)?;
             diesel::insert_into(orders::table)
-                .values((
-                    orders::owner_id.eq(user_id.as_str()),
-                    orders::quantity.eq(1_i64),
-                ))
+                .values((orders::owner_id.eq(user_id), orders::quantity.eq(1_i64)))
                 .execute(conn)?;
             Ok(())
         })

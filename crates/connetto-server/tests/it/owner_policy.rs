@@ -69,7 +69,7 @@ impl VisibilityPolicy for OwnerPolicy {
                 let admitted = watcher
                     .principal
                     .identity()
-                    .is_some_and(|identity| identity.user_id == owner);
+                    .is_some_and(|identity| owner.parse().ok() == Some(identity.user_id));
                 if admitted {
                     *verdict = Verdict::Allow;
                 }

@@ -51,8 +51,9 @@ async fn connect<T: Transport + Send + 'static>(
 ) -> JoinHandle<Result<(), SessionError>> {
     let serving = Arc::clone(manager);
     let task = tokio::spawn(serving.serve(server));
-    let mut handshake =
-        Handshake::new(PROTOCOL_VERSION, "client-a").with_grant(Grant::new("user:client-a"));
+    let mut handshake = Handshake::new(PROTOCOL_VERSION, "client-a").with_grant(Grant::new(
+        format!("user:{}", connetto_test_harness::ids::user("client-a")),
+    ));
     if let Some(cursor) = resume {
         handshake = handshake
             .with_cursor(cursor)

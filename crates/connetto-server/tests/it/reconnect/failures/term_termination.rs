@@ -57,7 +57,7 @@ impl SnapshotSource for MembershipSeed {
                                 .identity()
                                 .expect("identified caller")
                                 .user_id
-                                .clone(),
+                                .to_string(),
                         ),
                         vec![PgValue::Int(id)],
                     )
@@ -144,7 +144,10 @@ async fn term_client(
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, "gone")
-                .with_grant(connetto_core::messages::Grant::new("user:gone"))
+                .with_grant(connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("gone")
+                )))
                 .with_cursor(resume)
                 .with_cursor_subjects(core::iter::empty::<&str>()),
         ))
@@ -172,7 +175,10 @@ async fn revoke(manager: &TermManager, client: &mut LoopbackTransport) {
     assert!(
         manager
             .close_session(
-                connetto_core::SessionId::from_token_hash("user:gone"),
+                connetto_core::SessionId::from_token_hash(&format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("gone")
+                )),
                 FatalErrorReason::SessionRevoked,
             )
             .await,
@@ -224,7 +230,12 @@ async fn a_silent_close_during_term_catchup_opens_no_memberships() {
         let (arrived, _release) = hold_page(&script);
         let (mut client, task) = term_client(&manager, cursor_of(&events[0])).await;
         page_arrived(&arrived).await;
-        assert_eq!(manager.close_person("gone").await, 1);
+        assert_eq!(
+            manager
+                .close_person(&connetto_test_harness::ids::user("gone"))
+                .await,
+            1
+        );
         expect_closed(&mut client, task).await;
     })
     .await

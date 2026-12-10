@@ -110,7 +110,7 @@ async fn held(not_before: SystemTime, lifetime: Duration) -> Held {
     let certificate = issuer
         .issue(
             &request,
-            "alice",
+            connetto_test_harness::ids::user("alice"),
             not_before,
             lifetime,
             CertificateSerial::new([3; 16]).expect("the serial is positive"),
@@ -591,7 +591,7 @@ impl Link for FakeLink {
                             let leaf = issuer
                                 .issue(
                                     &request,
-                                    "alice",
+                                    connetto_test_harness::ids::user("alice"),
                                     self.grant_from.unwrap_or_else(SystemTime::now),
                                     12 * HOUR,
                                     serial,
@@ -807,7 +807,7 @@ fn issue_for(
         .issuer
         .issue(
             &request,
-            "alice",
+            connetto_test_harness::ids::user("alice"),
             not_before,
             lifetime,
             serial,
@@ -2060,10 +2060,9 @@ async fn far_closes_drains_for_the_whole_bound() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let peer = DeviceIdentity::new(
         DeploymentId::from_uuid(uuid::Uuid::from_u128(1)),
-        "peer",
+        connetto_test_harness::ids::user("peer"),
         KeyId::from_bytes([1; 32]),
-    )
-    .expect("an identity holds");
+    );
     let late = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let _ = tx.send(connetto_peer::PeerEvent::Unlinked {
@@ -4297,10 +4296,9 @@ async fn an_enable_call_answers_from_the_machine_and_fails_when_the_machine_is_g
 fn nearby_host_identity() -> connetto_core::device_cert::DeviceIdentity {
     connetto_core::device_cert::DeviceIdentity::new(
         DeploymentId::from_uuid(uuid::Uuid::from_u128(7)),
-        "host",
+        connetto_test_harness::ids::user("host"),
         connetto_core::device_cert::KeyId::from_bytes([7; 32]),
     )
-    .expect("an identity holds")
 }
 
 /// The nearby join's call answers from the machine's gateway, and a machine

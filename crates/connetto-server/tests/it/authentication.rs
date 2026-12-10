@@ -250,7 +250,10 @@ async fn refused_grant_yields_an_unidentified_run() {
     // AlwaysReject refuses the grant; the connection stays open.
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "any-client").with_grant(Grant::new("user:forger")),
+            Handshake::new(PROTOCOL_VERSION, "any-client").with_grant(Grant::new(format!(
+                "user:{}",
+                connetto_test_harness::ids::user("forger")
+            ))),
         ))
         .await
         .expect("send handshake");
@@ -297,7 +300,7 @@ async fn refused_grant_yields_an_unidentified_run() {
 async fn verified_identity_ignores_a_spoofed_client_id() {
     let fixture = Fixture::acquire().await;
     // The authority resolves the identity, and the client claims a different id.
-    let resolved = AuthContext::new("resolved-user");
+    let resolved = AuthContext::new(connetto_test_harness::ids::user("resolved-user"));
     let capture = CapturingSnapshot::default();
     let seen = Arc::clone(&capture.seen);
     let manager = ManagerBuilder::new(
@@ -318,7 +321,10 @@ async fn verified_identity_ignores_a_spoofed_client_id() {
     // The client claims to be "spoofer", but identity comes from the authority.
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "spoofer").with_grant(Grant::new("user:spoofer")),
+            Handshake::new(PROTOCOL_VERSION, "spoofer").with_grant(Grant::new(format!(
+                "user:{}",
+                connetto_test_harness::ids::user("spoofer")
+            ))),
         ))
         .await
         .expect("send handshake");

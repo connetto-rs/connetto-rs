@@ -167,7 +167,7 @@ where
         };
         let requester = PeerAuthor {
             key_id: peer.key().as_bytes().to_vec(),
-            account: peer.account().to_owned(),
+            account: peer.account(),
             bot_list: linked.bot_list,
         };
         let declared = &self.peer_content;

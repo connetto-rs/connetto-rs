@@ -29,7 +29,7 @@ const ISSUER: &str = "https://issuer.example";
 type Descriptor<D> = <<D as ConnettoSchema>::Auth as ConnettoStoreSchema>::Descriptor;
 
 /// A committed notice of the deployment `D`.
-pub(super) type Notice<D> = CommittedNotice<String, Descriptor<D>>;
+pub(super) type Notice<D> = CommittedNotice<Descriptor<D>>;
 
 /// Hooks answering the default user id that send every committed notice to
 /// the test.
@@ -43,12 +43,12 @@ impl<D: ConnettoSchema> Told<D> {
     }
 }
 
-impl<D: ConnettoSchema<Id = String>> AuthHooks<D> for Told<D> {
+impl<D: ConnettoSchema> AuthHooks<D> for Told<D> {
     fn user_for<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         AuthHooks::<D>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
@@ -73,21 +73,21 @@ impl AuthHooks<ConnettoDefaults> for RegisterThenRefuse {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         Box::pin(async move {
             diesel::insert_into(hook_users::table)
                 .values(hook_users::subject.eq(&claims.subject))
                 .execute(transaction)
                 .await
                 .map_err(|error| HookError::Backend(error.to_string()))?;
-            Ok(claims.subject.clone())
+            Ok(connetto_test_harness::ids::user(&claims.subject))
         })
     }
 
     fn signed_in<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _signed_in: &'a SignedIn<'a, String, ()>,
+        _signed_in: &'a SignedIn<'a, ()>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Err(HookError::Refused("registrations are closed".to_owned())) })
     }
@@ -95,7 +95,7 @@ impl AuthHooks<ConnettoDefaults> for RegisterThenRefuse {
 
 /// What `signed_in` saw: the claims, the user id, the session, and how many
 /// session rows with that id its transaction reads.
-type Seen = (VerifiedClaims, String, SessionId, i64);
+type Seen = (VerifiedClaims, rosetta_uuid::Uuid, SessionId, i64);
 
 /// Hooks that record what `signed_in` sees inside its transaction.
 #[derive(Default)]
@@ -106,14 +106,14 @@ impl AuthHooks<ConnettoDefaults> for Witness {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         AuthHooks::<ConnettoDefaults>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
     fn signed_in<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        signed_in: &'a SignedIn<'a, String, ()>,
+        signed_in: &'a SignedIn<'a, ()>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             let rows: i64 = connetto_sessions::table
@@ -124,7 +124,7 @@ impl AuthHooks<ConnettoDefaults> for Witness {
                 .map_err(|error| HookError::Backend(error.to_string()))?;
             self.0.lock().expect("seen").push((
                 signed_in.claims.clone(),
-                signed_in.user_id.clone(),
+                *signed_in.user_id,
                 signed_in.session.session_id,
                 rows,
             ));
@@ -145,14 +145,14 @@ impl AuthHooks<ConnettoDefaults> for Gate {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         AuthHooks::<ConnettoDefaults>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
     fn signed_in<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _signed_in: &'a SignedIn<'a, String, ()>,
+        _signed_in: &'a SignedIn<'a, ()>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             let entered = self.entered.lock().expect("entered").take();
@@ -194,7 +194,7 @@ pub(super) async fn service(
         .setup(&[
             "DROP TABLE IF EXISTS connetto_bans",
             "CREATE TABLE connetto_bans (\
-             user_id TEXT PRIMARY KEY, session UUID NOT NULL, reason TEXT NOT NULL, \
+             user_id UUID PRIMARY KEY, session UUID NOT NULL, reason TEXT NOT NULL, \
              banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
             "DROP TABLE IF EXISTS hook_users",
             "CREATE TABLE hook_users (subject TEXT PRIMARY KEY)",
@@ -297,7 +297,7 @@ async fn the_hooks_see_the_claims_and_the_uncommitted_session() {
     assert_eq!(claims.amr, ["pwd"]);
     assert_eq!(
         user_id,
-        &deterministic_uuid(ISSUER, "carol").to_string(),
+        &deterministic_uuid(ISSUER, "carol"),
         "the user id user_for answered"
     );
     assert_eq!(user_id, &pair.user_id);
@@ -327,10 +327,10 @@ async fn a_ban_waits_for_a_sign_in_in_flight_and_refuses_the_next() {
         }),
     )
     .await;
-    let user = deterministic_uuid(ISSUER, "dave").to_string();
+    let user = deterministic_uuid(ISSUER, "dave");
     let ban = || {
         NewBan::starting_now(
-            user.clone(),
+            user,
             SessionId::from_uuid(uuid::Uuid::new_v4()),
             "the operator's call",
             None,

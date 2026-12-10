@@ -17,10 +17,10 @@ use crate::auth_hooks::Told;
 
 /// Collects what connetto emitted, in order.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<AuthEvent<String>>>>);
+struct Captured(Arc<Mutex<Vec<AuthEvent>>>);
 
 impl Captured {
-    fn hook(&self) -> AuditHook<String> {
+    fn hook(&self) -> AuditHook {
         let sink = Arc::clone(&self.0);
         Arc::new(move |event| sink.lock().expect("sink").push(event))
     }
@@ -30,7 +30,7 @@ impl Captured {
     }
 
     /// The one event after the login row the fixture's sign-in recorded.
-    fn only(&self) -> AuthEvent<String> {
+    fn only(&self) -> AuthEvent {
         let events = self.0.lock().expect("sink");
         assert_eq!(
             events.first().map(|e| e.op),
@@ -83,7 +83,7 @@ async fn service_with(
 /// The session a minted access token names.
 fn session_of(authority: &TokenAuthority, access_token: &str) -> connetto_core::SessionId {
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(access_token))
+        .check_grant::<String>(&Grant::new(access_token))
         .expect("verify")
         .subject
     else {
@@ -104,7 +104,7 @@ fn identity(subject: &str) -> ResolvedIdentity {
 }
 
 /// Sign `subject` in through the provider configured as `google`.
-async fn login(service: &AuthService<ConnettoDefaults>, subject: &str) -> TokenPair<String> {
+async fn login(service: &AuthService<ConnettoDefaults>, subject: &str) -> TokenPair {
     service
         .login(
             &identity(subject),

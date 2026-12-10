@@ -52,7 +52,7 @@ const QUIET: Duration = Duration::from_secs(5);
 /// `INTEGER PRIMARY KEY` rather than `INT`, because SQLite only treats the
 /// former as the rowid alias a patchset delete matches on.
 const REPLICA_DDL: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, \
-    owner TEXT NOT NULL, team_id INTEGER NOT NULL, label TEXT)";
+    owner BLOB NOT NULL, team_id INTEGER NOT NULL, label TEXT)";
 
 diesel::table! {
     /// The replica's copy of the fixture's subscribed table.
@@ -60,7 +60,7 @@ diesel::table! {
         /// Row key.
         id -> Integer,
         /// Whose row it is, which is what the owner policy reads.
-        owner -> Text,
+        owner -> Binary,
         /// The team the row belongs to, which is what the term compares.
         team_id -> Integer,
         /// Payload, unread here.
@@ -73,7 +73,7 @@ diesel::table! {
 #[diesel(table_name = items)]
 struct ReplicaRow {
     id: i32,
-    owner: String,
+    owner: Vec<u8>,
     team_id: i32,
     label: Option<String>,
 }
@@ -88,10 +88,10 @@ fn int_of(value: &Wire) -> i32 {
     }
 }
 
-fn text_of(value: &Wire) -> String {
+fn blob_of(value: &Wire) -> Vec<u8> {
     match value {
-        Wire::Text(t) => t.clone(),
-        other => panic!("expected a text cell, got {other:?}"),
+        Wire::Blob(bytes) => bytes.clone(),
+        other => panic!("expected a blob cell, got {other:?}"),
     }
 }
 
@@ -131,7 +131,7 @@ impl Replica {
                 PatchsetOp::Insert { values, .. } => {
                     let row = ReplicaRow {
                         id: int_of(&values[0]),
-                        owner: text_of(&values[1]),
+                        owner: blob_of(&values[1]),
                         team_id: int_of(&values[2]),
                         label: values.get(3).and_then(label_of),
                     };
@@ -144,7 +144,7 @@ impl Replica {
                     let id = int_of(&pk[0]);
                     if let Some(owner) = entries.get(1).and_then(|((), new)| new.as_ref()) {
                         diesel::update(items::table.filter(items::id.eq(id)))
-                            .set(items::owner.eq(text_of(owner)))
+                            .set(items::owner.eq(blob_of(owner)))
                             .execute(&mut self.conn)
                             .expect("apply owner update");
                     }
@@ -414,7 +414,7 @@ fn items_patch(id: i64, label: &str) -> Vec<u8> {
     let mut insert = Insert::<_, String, Vec<u8>>::from(table);
     for (index, value) in [
         WireValue::Integer(id),
-        WireValue::Text("bob".to_owned()),
+        WireValue::Blob(connetto_test_harness::ids::user("bob").as_bytes().to_vec()),
         WireValue::Integer(1),
         WireValue::Text(label.to_owned()),
     ]
@@ -561,18 +561,20 @@ async fn a_membership_change_moves_rows_without_a_resync() {
     // only, and rows that never change again for the rest of the test.
     fixture.exec("INSERT INTO teams (id) VALUES (2), (3)").await;
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
     fixture
         .exec(
             "INSERT INTO items (id, owner, team_id, label) VALUES \
-             (11, 'alice', 1, 'one'), (21, 'bob', 2, 'two'), \
-             (22, 'bob', 2, 'more'), (31, 'bob', 3, 'three')",
+             (11, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'one'), (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'two'), \
+             (22, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'more'), (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', 3, 'three')",
         )
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r27-alice", "user:alice").await;
+    alice
+        .handshake_with("r27-alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice.subscribe("docs", TERM_QUERY).await;
     let mut replica = Replica::new();
     let mut accounted = Accounted::default();
@@ -598,7 +600,7 @@ async fn a_membership_change_moves_rows_without_a_resync() {
 
     // Move-in: the membership row and only the membership row changes.
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (2, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
     live_until(
         &mut alice,
@@ -623,7 +625,7 @@ async fn a_membership_change_moves_rows_without_a_resync() {
 
     // Move-out: leaving team 2 withdraws its rows, again with no resync.
     fixture
-        .exec("DELETE FROM team_members WHERE team_id = 2 AND member = 'alice'")
+        .exec("DELETE FROM team_members WHERE team_id = 2 AND member = 'f7d8be13-2a72-5104-bd02-7a5964737a91'")
         .await;
     live_until(
         &mut alice,
@@ -651,7 +653,7 @@ async fn a_membership_change_moves_rows_without_a_resync() {
     let pong = alice.barrier(7).await;
     assert!(matches!(pong, ControlMessage::Pong(_)));
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (3, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
     assert!(
         alice.try_live(QUIET).await.is_none(),
@@ -681,11 +683,13 @@ async fn the_first_row_of_a_team_already_joined_arrives_live() {
     // Team 3 she never joins.
     fixture.exec("INSERT INTO teams (id) VALUES (2), (3)").await;
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'alice'), (2, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r27-alice", "user:alice").await;
+    alice
+        .handshake_with("r27-alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice.subscribe("docs", TERM_QUERY).await;
     let mut replica = Replica::new();
     let mut accounted = Accounted::default();
@@ -707,7 +711,7 @@ async fn the_first_row_of_a_team_already_joined_arrives_live() {
 
     // No membership row moves from here on, so only the seed can admit team 2.
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (21, 'bob', 2, 'first')")
+        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'first')")
         .await;
     // Content-targeted: a team admitted only by the seed still admits its
     // first row, however many settling frames interleave before it.
@@ -725,7 +729,7 @@ async fn the_first_row_of_a_team_already_joined_arrives_live() {
     // than everything.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (31, 'bob', 3, 'nope')")
+        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', 3, 'nope')")
         .await;
     no_live_past(&mut alice, "docs", &mut replica, &accounted, QUIET).await;
 }
@@ -748,11 +752,13 @@ async fn a_membership_move_may_deliver_a_row_ahead_of_its_own_event() {
 
     fixture.exec("INSERT INTO teams (id) VALUES (2), (3)").await;
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r27-alice", "user:alice").await;
+    alice
+        .handshake_with("r27-alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice.subscribe("docs", TERM_QUERY).await;
     let mut replica = Replica::new();
     let mut accounted = Accounted::default();
@@ -773,8 +779,8 @@ async fn a_membership_move_may_deliver_a_row_ahead_of_its_own_event() {
     fixture
         .exec(
             "BEGIN; \
-             INSERT INTO team_members (team_id, member) VALUES (2, 'alice'); \
-             INSERT INTO items (id, owner, team_id, label) VALUES (21, 'bob', 2, 'first'); \
+             INSERT INTO team_members (team_id, member) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91'); \
+             INSERT INTO items (id, owner, team_id, label) VALUES (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'first'); \
              COMMIT",
         )
         .await;
@@ -792,7 +798,7 @@ async fn a_membership_move_may_deliver_a_row_ahead_of_its_own_event() {
     // row of a team she never joined must not arrive at all.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (31, 'bob', 3, 'nope')")
+        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', 3, 'nope')")
         .await;
     no_live_past(&mut alice, "docs", &mut replica, &accounted, QUIET).await;
 }
@@ -812,20 +818,22 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
 
     fixture.exec("INSERT INTO teams (id) VALUES (2), (9)").await;
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
     // Team 2 holds one of alice's rows and one of bob's. Team 9 holds one of
     // alice's rows, but alice is never a member of team 9.
     fixture
         .exec(
             "INSERT INTO items (id, owner, team_id, label) VALUES \
-             (11, 'alice', 1, 'one'), (21, 'alice', 2, 'two'), \
-             (22, 'bob', 2, 'not-hers'), (91, 'alice', 9, 'excluded')",
+             (11, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'one'), (21, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 2, 'two'), \
+             (22, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'not-hers'), (91, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 9, 'excluded')",
         )
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r27-owner", "user:alice").await;
+    alice
+        .handshake_with("r27-owner", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice.subscribe("docs", TERM_QUERY).await;
     let mut replica = Replica::new();
     let mut accounted = Accounted::default();
@@ -852,7 +860,7 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
     // Term admits, policy forbids: joining team 2 moves in only what the
     // policy grants. Bob's row 22 is admitted by the term and must not arrive.
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (2, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
     live_until(
         &mut alice,
@@ -882,7 +890,7 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
     // what stops the local query matching, which R27 step 5 serves.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("DELETE FROM team_members WHERE team_id = 2 AND member = 'alice'")
+        .exec("DELETE FROM team_members WHERE team_id = 2 AND member = 'f7d8be13-2a72-5104-bd02-7a5964737a91'")
         .await;
     no_live_past(&mut alice, "docs", &mut replica, &accounted, QUIET).await;
     assert!(
@@ -911,12 +919,14 @@ async fn a_direct_caller_comparison_registers_and_self_seeds() {
     fixture
         .exec(
             "INSERT INTO items (id, owner, team_id, label) VALUES \
-             (51, 'alice', 1, 'hers'), (52, 'bob', 1, 'his')",
+             (51, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'hers'), (52, '515e93c6-3782-59db-96be-ad5b8cf872a5', 1, 'his')",
         )
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r63-direct", "user:alice").await;
+    alice
+        .handshake_with("r63-direct", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice
         .subscribe(
             "mine",
@@ -940,7 +950,7 @@ async fn a_direct_caller_comparison_registers_and_self_seeds() {
 
     // A live row owned by the caller arrives.
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (53, 'alice', 1, 'new')")
+        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (53, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'new')")
         .await;
     live_until(
         &mut alice,
@@ -955,7 +965,7 @@ async fn a_direct_caller_comparison_registers_and_self_seeds() {
     // One owned by somebody else stays silent.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (54, 'bob', 1, 'not-hers')")
+        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (54, '515e93c6-3782-59db-96be-ad5b8cf872a5', 1, 'not-hers')")
         .await;
     no_live_past(&mut alice, "mine", &mut replica, &accounted, QUIET).await;
 }
@@ -980,14 +990,21 @@ async fn a_share_key_admits_the_rows_its_membership_grants() {
     let fixture = Fixture::acquire().await;
     let server = subject_set_term_fixture(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (11, 'nobody', 1, 'one')")
+        .exec(&format!(
+            "INSERT INTO items (id, owner, team_id, label) VALUES (11, '{}', 1, 'one')",
+            connetto_test_harness::ids::user("nobody")
+        ))
         .await;
 
     // Owns nothing, is a member of nothing, holds the key the team is
     // granted to.
     let mut holder = server.connect();
     holder
-        .handshake_presenting("r27-holder", &["user:stranger", SHARE_KEY], None)
+        .handshake_presenting(
+            "r27-holder",
+            &["user:d474a88b-8c15-50a3-8ac7-87d5d487ce0e", SHARE_KEY],
+            None,
+        )
         .await;
     holder.subscribe("docs", SET_QUERY).await;
     let mut replica = Replica::new();
@@ -1017,7 +1034,7 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
     let fixture = Fixture::acquire().await;
     let server = membership_term_fixture(&fixture).await;
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'alice')")
+        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
         .await;
     fixture
         .exec(
@@ -1035,7 +1052,9 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
         .await;
 
     let mut alice = server.connect();
-    alice.handshake_with("r27-alice", "user:alice").await;
+    alice
+        .handshake_with("r27-alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
     alice.subscribe("docs", TERM_QUERY).await;
     alice.expect_snapshot("docs").await;
     let announce = alice.next_control().await;
@@ -1058,7 +1077,7 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
 
     // Refused as a unit, so neither label is live any more.
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (12, 'alice', 1, 'late')")
+        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (12, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'late')")
         .await;
     assert!(
         alice.try_live(QUIET).await.is_none(),
@@ -1086,7 +1105,10 @@ async fn a_paged_term_serves_its_membership_under_its_own_reader_slot() {
     .with_reader_gate(ReaderReserve::new().with_total(2).with_reserved(1).gate());
     let server = subject_set_term_fixture_guarded(&fixture, Arc::new(guard)).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (11, 'nobody', 1, 'one')")
+        .exec(&format!(
+            "INSERT INTO items (id, owner, team_id, label) VALUES (11, '{}', 1, 'one')",
+            connetto_test_harness::ids::user("nobody")
+        ))
         .await;
 
     // A key and no identity, so every read takes from the unreserved share.

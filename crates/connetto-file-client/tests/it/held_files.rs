@@ -47,7 +47,7 @@ use connetto_file_client::{Content, ContentClient, ContentHandle, FsStore, Reqwe
 use connetto_file_core::FileId;
 use connetto_file_server::{TicketSigner, ticket::TicketError};
 use connetto_server::{
-    ConnettoSchema, InMemoryOplog, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource,
+    InMemoryOplog, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource,
     RuntimeWritableCatalog, SessionConfig, SessionManager, WebSocketTransport, pg_write_target,
 };
 use connetto_test_harness::events::await_event;
@@ -189,7 +189,10 @@ fn manager(
     ManagerBuilder::new(
         materializer,
         PgSnapshotSource::from_ddl(pool.clone(), ddl).expect("snapshot source"),
-        RosterAuth::granting("token", tables),
+        RosterAuth::granting(
+            connetto_test_harness::ids::user("token").to_string(),
+            tables,
+        ),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
         pg_write_target::<ConnettoDefaults>(pool, ddl).expect("build write target"),
@@ -211,7 +214,6 @@ type Manager = SessionManager<
     ConnettoDefaults,
     PgReadConnector,
     InMemoryOplog,
-    <ConnettoDefaults as ConnettoSchema>::Id,
     String,
     Signer,
 >;
@@ -226,8 +228,13 @@ fn dial_dead()
 /// The held credential for a device, the grant the roster resolves.
 #[must_use]
 fn credential(device: &str) -> HeldCredential {
-    HeldCredential::new(Grant::new(format!("user:token#{device}")), "token")
-        .expect("a string identity serializes")
+    HeldCredential::new(
+        Grant::new(format!(
+            "user:938198f9-8fc3-50d8-9bc2-35a4df153963#{device}"
+        )),
+        &connetto_test_harness::ids::user("token"),
+    )
+    .expect("the identity serializes")
 }
 
 /// The reconnect policy the test pumps drive, with a short backoff so a

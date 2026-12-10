@@ -87,7 +87,7 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
             "GRANT SELECT ON note_shares TO app_writer",
             // Note 1 exists before the slot, so it can only reach the client
             // through the snapshot. Note 2 is alice's and is never shared.
-            "INSERT INTO notes VALUES (1, 'alice', 'shared'), (2, 'alice', 'private')",
+            "INSERT INTO notes VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'shared'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'private')",
             &format!("INSERT INTO note_shares VALUES (1, '{KEY}'), (3, '{KEY}')"),
         ])
         .await;
@@ -137,10 +137,12 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
     // Now the live half. The uncovered row is written first, so replication
     // order alone would deliver it first if the filter were not applied.
     fixture
-        .exec("INSERT INTO notes VALUES (4, 'alice', 'still private')")
+        .exec(
+            "INSERT INTO notes VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'still private')",
+        )
         .await;
     fixture
-        .exec("INSERT INTO notes VALUES (3, 'alice', 'also shared')")
+        .exec("INSERT INTO notes VALUES (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'also shared')")
         .await;
 
     let live = bearer.wait_for_live(Duration::from_secs(20)).await;

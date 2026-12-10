@@ -275,7 +275,7 @@ async fn a_lost_connection_resends_the_unsettled_set() {
         .expect("the redial handshakes");
     let handshake = second.handshakes().last().cloned().expect("handshake sent");
     let mut expected = first.keys;
-    expected.insert(0, Grant::new("user:tester"));
+    expected.insert(0, Grant::new("user:a86364c9-602b-594c-ab4e-7def2fb4ccb0"));
     assert_eq!(handshake.grants, expected);
     assert_eq!(coverage(&mut conn), None);
     second.say(snapshot_end("s1"));
@@ -764,7 +764,13 @@ async fn offline_changes_present_only_the_accepted_set_on_the_next_handshake() {
         .expect("bounded handshake")
         .expect("attach");
     let handshake = next.handshakes().last().cloned().expect("handshake sent");
-    assert_eq!(handshake.grants, vec![Grant::new("user:tester"), retained]);
+    assert_eq!(
+        handshake.grants,
+        vec![
+            Grant::new("user:a86364c9-602b-594c-ab4e-7def2fb4ccb0"),
+            retained
+        ]
+    );
     assert_eq!(handshake.last_cursor, Some(Cursor::from(CURSOR.to_vec())));
     assert_eq!(handshake.cursor_subjects, None);
     assert_eq!(coverage(&mut conn), None);

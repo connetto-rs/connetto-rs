@@ -3,7 +3,9 @@
 //! served with `trunk serve standalone.html` from `examples/leptos-demo`.
 
 use connetto_demo_support as support;
-use connetto_demo_support::standalone::{LEADER_LOCK, TEAM, TEAMMATE, VISITOR};
+use connetto_demo_support::standalone::{
+    LEADER_LOCK, TEAM, TEAMMATE, VISITOR, author_name, visitor_id,
+};
 use connetto_leptos::use_live;
 use connetto_web::builder::{AttachedTab, TabTopology, WebClientBuilder};
 use connetto_web::workers::WorkerBootstrap;
@@ -79,7 +81,7 @@ fn StandalonePage(tab: AttachedTab) -> impl IntoView {
         };
         let client = tab.with_value(|tab| tab.client.clone());
         spawn_local(async move {
-            match support::add_order(&client, VISITOR, amount).await {
+            match support::add_order(&client, &visitor_id(), amount).await {
                 Ok(_) => status.set(format!(
                     "Added an order of {amount}. The teammate answers in about a second."
                 )),
@@ -139,7 +141,7 @@ fn StandalonePage(tab: AttachedTab) -> impl IntoView {
                         ordered_notes
                             .get()
                             .into_iter()
-                            .map(|note| view! { <li><strong>{note.author_id}</strong>": "{note.body}</li> })
+                            .map(|note| view! { <li><strong>{author_name(&note.author_id)}</strong>": "{note.body}</li> })
                             .collect_view()
                     }}
                 </ul>

@@ -279,7 +279,7 @@ async fn every_upload_stage_ends_with_its_login_session() {
 
     // The same upload goes through under the next login's ticket.
     let next_login = ContentCaller::new(
-        Some("cat".to_owned()),
+        Some(crate::fixture::user("cat")),
         Some(connetto_core::SessionId::from_token_hash(
             "cat's next login",
         )),

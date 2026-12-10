@@ -76,9 +76,6 @@ use crate::{
     pg_write_target, preflight,
 };
 
-/// The id-type marker a deployment's bot registry tables are declared with.
-type RegistryIds<D> = <<D as ConnettoSchema>::Bots as ConnettoBotSchema>::IdSql;
-
 /// The path the sync route answers on.
 pub const SYNC_PATH: &str = ws::SYNC_PATH;
 
@@ -98,17 +95,16 @@ type RowKey<D> = <<D as ConnettoSchema>::Audit as ConnettoAuditSchema>::RowKey;
 type PgPool = Pool<AsyncPgConnection>;
 
 /// The change-path executor the assembled server serves through.
-type ServerAuth<Id> = Authorization<Id>;
+type ServerAuth = Authorization;
 
 /// The concrete session manager the assembled server runs over the
 /// deployment's schema `D`.
 pub type ServerManager<D = ConnettoDefaults> = SessionManager<
     PgSnapshotSource,
-    ServerAuth<<D as ConnettoSchema>::Id>,
+    ServerAuth,
     D,
     PgReadConnector,
     PgOplog,
-    <D as ConnettoSchema>::Id,
     String,
     ContentSigner,
 >;
@@ -841,9 +837,9 @@ where
 /// One place a person is signed in: a live session, with the device that
 /// enrolled its key during it when one did.
 #[derive(Debug, Clone)]
-pub struct SignedInPlace<Id, Desc> {
+pub struct SignedInPlace<Desc> {
     /// How the session began and when it last refreshed.
-    pub session: SessionRecord<Id, Desc>,
+    pub session: SessionRecord<Desc>,
     /// The device whose key last enrolled or renewed during the session,
     /// absent for a browser and for a device that never enrolled.
     pub device: Option<Device>,
@@ -852,7 +848,7 @@ pub struct SignedInPlace<Id, Desc> {
 /// What ending sessions answers: the sessions it ended and what they left
 /// behind, for the person to withdraw (R105 decision 5).
 #[derive(Debug, Clone)]
-pub struct Ended<Id, RowKey> {
+pub struct Ended<RowKey> {
     /// The sessions it ended, none when nothing ended.
     pub sessions: Vec<SessionId>,
     /// The share keys those sessions minted. The application withdraws one
@@ -861,10 +857,10 @@ pub struct Ended<Id, RowKey> {
     /// Every installation the person owns, since an installation records no
     /// session. The person removes one they did not make by deleting its
     /// row.
-    pub installations: Vec<InstalledApp<Id>>,
+    pub installations: Vec<InstalledApp>,
 }
 
-impl<Id, RowKey> Ended<Id, RowKey> {
+impl<RowKey> Ended<RowKey> {
     /// The answer when no session ended.
     const fn nothing() -> Self {
         Self {
@@ -986,10 +982,7 @@ where
     /// [`LivenessError::Banned`] when its identity is banned, and
     /// [`LivenessError::Store`] or [`LivenessError::BanList`] when the store
     /// or the ban list cannot answer.
-    pub async fn verify_live(
-        &self,
-        access_token: &str,
-    ) -> Result<VerifiedSession<D::Id>, LivenessError> {
+    pub async fn verify_live(&self, access_token: &str) -> Result<VerifiedSession, LivenessError> {
         self.service.verify_live(access_token).await
     }
 
@@ -1001,8 +994,8 @@ where
     /// [`SessionsError`] when the auth store or the enrolment table fails.
     pub async fn signed_in_places(
         &self,
-        user: &D::Id,
-    ) -> Result<Vec<SignedInPlace<D::Id, Desc<D>>>, SessionsError> {
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<SignedInPlace<Desc<D>>>, SessionsError> {
         let devices = self.live_devices_of(user).await?;
         Ok(self
             .service
@@ -1031,9 +1024,9 @@ where
     /// enrolment table, the issuer or the audit and registry tables fail.
     pub async fn end_session(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         session: SessionId,
-    ) -> Result<Ended<D::Id, RowKey<D>>, SessionsError> {
+    ) -> Result<Ended<RowKey<D>>, SessionsError> {
         let Some(enrolment) = self.manager.device_enrolment() else {
             let ended = if self.service.end_session(user, session).await? {
                 vec![session]
@@ -1083,8 +1076,8 @@ where
     /// tables fail.
     pub async fn end_all_sessions(
         &self,
-        user: &D::Id,
-    ) -> Result<Ended<D::Id, RowKey<D>>, SessionsError> {
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Ended<RowKey<D>>, SessionsError> {
         let ended = self.service.end_sessions(user, None).await?;
         self.left_behind(user, ended).await
     }
@@ -1098,9 +1091,9 @@ where
     /// tables fail.
     pub async fn end_other_sessions(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         current: SessionId,
-    ) -> Result<Ended<D::Id, RowKey<D>>, SessionsError> {
+    ) -> Result<Ended<RowKey<D>>, SessionsError> {
         let ended = self.service.end_sessions(user, Some(current)).await?;
         self.left_behind(user, ended).await
     }
@@ -1160,9 +1153,9 @@ where
     /// nothing when no session ended.
     async fn left_behind(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         sessions: Vec<SessionId>,
-    ) -> Result<Ended<D::Id, RowKey<D>>, SessionsError> {
+    ) -> Result<Ended<RowKey<D>>, SessionsError> {
         if sessions.is_empty() {
             return Ok(Ended::nothing());
         }
@@ -1171,10 +1164,9 @@ where
         let share_keys = <D::Audit as ConnettoAuditSchema>::minted_by(&mut conn, sessions.clone())
             .await
             .map_err(|err| failed(&err))?;
-        let installations =
-            <D::Bots as ConnettoBotSchema>::installations_of(&mut conn, user.clone())
-                .await
-                .map_err(|err| failed(&err))?;
+        let installations = <D::Bots as ConnettoBotSchema>::installations_of(&mut conn, *user)
+            .await
+            .map_err(|err| failed(&err))?;
         Ok(Ended {
             sessions,
             share_keys,
@@ -1184,7 +1176,10 @@ where
 
     /// `user`'s devices whose keys are not revoked, none when no enrolment is
     /// installed.
-    async fn live_devices_of(&self, user: &D::Id) -> Result<Vec<Device>, SessionsError> {
+    async fn live_devices_of(
+        &self,
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<Device>, SessionsError> {
         let Some(enrolment) = self.manager.device_enrolment() else {
             return Ok(Vec::new());
         };
@@ -1199,7 +1194,7 @@ where
     async fn announce_keys(
         &self,
         enrolment: &DeviceEnrolment<D>,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         keys: &[(KeyId, SessionId)],
     ) -> Result<(), SessionsError> {
         if keys.is_empty() {
@@ -1224,7 +1219,7 @@ where
     /// [`DataRequestError::Audit`] when the row cannot be written.
     pub async fn record_erasure(
         &self,
-        person: D::Id,
+        person: rosetta_uuid::Uuid,
         requester: &DataRequester,
     ) -> Result<(), DataRequestError> {
         record_awaited::<D>(&self.pool, requester.event(person, AuthOp::DataErased)).await?;
@@ -1248,7 +1243,7 @@ where
     /// cannot be written, and the read, archive or sink failure otherwise.
     pub async fn download_data<W>(
         &self,
-        person: D::Id,
+        person: rosetta_uuid::Uuid,
         requester: &DataRequester,
         mut sink: W,
     ) -> Result<DownloadReceipt, DataRequestError>
@@ -1274,9 +1269,7 @@ where
             .as_ref()
             .filter(|state| !state.is_empty())
             .ok_or(DataRequestError::NoQueries)?;
-        let archive_bytes = state
-            .download(&person.to_string(), session, &mut sink)
-            .await?;
+        let archive_bytes = state.download(&person, session, &mut sink).await?;
         let query_list_hash = state.query_list_hash().to_owned();
         let event = requester
             .event(person, AuthOp::DataDownloaded)
@@ -1306,7 +1299,10 @@ where
     /// [`SessionsError`] when the auth store, the application's hooks, the
     /// enrolment table or the issuer fails. A hook's error leaves every
     /// session and key standing.
-    pub async fn end_person(&self, person: &D::Id) -> Result<PersonEnded, SessionsError> {
+    pub async fn end_person(
+        &self,
+        person: &rosetta_uuid::Uuid,
+    ) -> Result<PersonEnded, SessionsError> {
         let store = self.service.store();
         let enrolment = self.manager.device_enrolment();
         let mut conn = store.pool().get().await.map_err(EnrolmentError::Pool)?;
@@ -1334,9 +1330,9 @@ where
             Some(enrolment) => self.announce_keys(enrolment, person, &keys).await,
             None => Ok(()),
         };
-        store.hooks().committed(CommittedNotice::PersonErased {
-            person: person.clone(),
-        });
+        store
+            .hooks()
+            .committed(CommittedNotice::PersonErased { person: *person });
         announced?;
         Ok(PersonEnded {
             sessions: u64::try_from(sessions.len()).unwrap_or(u64::MAX),
@@ -1524,7 +1520,7 @@ struct SignInWiring<D: ConnettoSchema> {
     describer: Option<Describer<Desc<D>>>,
     /// The server's one audit sink, so every recorder's rows land in the
     /// order the server emitted them.
-    audit: crate::audit::AuditHook<D::Id>,
+    audit: crate::audit::AuditHook,
 }
 
 impl ServerBuilder {
@@ -1986,7 +1982,7 @@ where
         let portability = portability
             .map(|list| {
                 let documents = schema.documents();
-                let replica = connetto_translate::translate::<String, RegistryIds<D>>(
+                let replica = connetto_translate::translate::<String>(
                     connetto_translate::Documents::new(
                         documents.schema(),
                         "",
@@ -2012,7 +2008,7 @@ where
 
         let pool = build_pool(&database.owner_url, owner_pool_size).await?;
         require_schema_tables::<D>(&pool, bans, device_identity.is_some(), push.is_some()).await?;
-        let synced = synced_tables::<D>(&schema.pg_ddl)?;
+        let synced = synced_tables(&schema.pg_ddl)?;
         require_cap_policies(&pool, &synced).await?;
         let (oplog, lag_watch) = prepare_change_log::<D>(
             &pool,
@@ -2074,7 +2070,7 @@ where
             },
         )
         .await?;
-        let authority: Arc<dyn HandshakeAuthority<D::Id>> = Arc::new(service.handshake_authority());
+        let authority: Arc<dyn HandshakeAuthority> = Arc::new(service.handshake_authority());
         let mut reader = build_reader_side::<D>(
             &database,
             reader_pool,
@@ -2304,9 +2300,8 @@ async fn require_schema_tables<D: ConnettoSchema>(
 ///
 /// The same table list the generator walks, [`connetto_translate::schema_tables`]
 /// over the schema document with the registry tables connetto appends to it.
-fn synced_tables<D: ConnettoSchema>(pg_ddl: &str) -> Result<Vec<String>, BuildError> {
-    let combined =
-        connetto_translate::with_registry::<<D::Bots as ConnettoBotSchema>::IdSql>(pg_ddl);
+fn synced_tables(pg_ddl: &str) -> Result<Vec<String>, BuildError> {
+    let combined = connetto_translate::with_registry(pg_ddl);
     Ok(connetto_translate::schema_tables(&combined)?)
 }
 
@@ -2450,7 +2445,7 @@ fn build_guard<D: ConnettoSchema>(
     throttle: &ThrottleConfig,
     abuse: AbuseConfig,
     bans: bool,
-) -> Arc<RequestGuard<D::Id>> {
+) -> Arc<RequestGuard> {
     // Bans read and write on the owner pool, because on the reader pool RLS turns an invisible row into zero rows and the fail-closed check never fires.
     let guard = RequestGuard::new(*throttle, abuse).with_reader_gate(reader_gate);
     let guard = if bans {
@@ -2466,7 +2461,7 @@ fn build_guard<D: ConnettoSchema>(
 /// persisted keypair.
 async fn build_auth<D: ConnettoSchema>(
     pool: &PgPool,
-    guard: Arc<RequestGuard<D::Id>>,
+    guard: Arc<RequestGuard>,
     providers: Providers,
     keys: &TokenKeys,
     config: &AuthConfig,
@@ -2501,11 +2496,11 @@ async fn build_auth<D: ConnettoSchema>(
 /// since the service holds the guard that holds this.
 struct ServiceBans<D: ConnettoSchema>(Weak<AuthService<D>>);
 
-impl<D: ConnettoSchema> BannedSessions<D::Id> for ServiceBans<D> {
+impl<D: ConnettoSchema> BannedSessions for ServiceBans<D> {
     fn end<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        user_id: &'a D::Id,
+        user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Vec<SessionId>> {
         Box::pin(async move {
             let Some(service) = self.0.upgrade() else {
@@ -2519,7 +2514,7 @@ impl<D: ConnettoSchema> BannedSessions<D::Id> for ServiceBans<D> {
         })
     }
 
-    fn ended(&self, user_id: &D::Id, sessions: &[SessionId]) {
+    fn ended(&self, user_id: &rosetta_uuid::Uuid, sessions: &[SessionId]) {
         if let Some(service) = self.0.upgrade() {
             service.ended_elsewhere(
                 user_id,
@@ -2541,7 +2536,7 @@ async fn build_reader_side<D: ConnettoSchema>(
     schema: &ServerSchema,
     publication: &str,
     content: Option<ContentSettings>,
-    hooks: content::FileHooks<D::Id>,
+    hooks: content::FileHooks,
 ) -> Result<ReaderSide, BuildError> {
     let content::FileHalf {
         signer,
@@ -2623,7 +2618,7 @@ fn require_one_numbering(model: &ParserDB, engine_ddl: &str) -> Result<(), Build
 async fn require_policy_tables<D: ConnettoSchema>(
     owner_pool: &PgPool,
     publication: &str,
-    authorization: &Authorization<D::Id>,
+    authorization: &Authorization,
     catalog: &ParserDB,
     engine_ddl: &str,
 ) -> Result<(), BuildError> {
@@ -2675,7 +2670,7 @@ async fn build_write_side<D: ConnettoSchema>(
         crate::drift::read_rules(&feed.pg_ddl, &feed.database_url, &feed.publication).await?;
     let (rules, boot_rules) =
         crate::rules::BootRules::read(documents, Arc::clone(read.database()))?;
-    let auth = Authorization::<D::Id>::new(&rules, pools.reader.clone())?;
+    let auth = Authorization::new(&rules, pools.reader.clone())?;
     require_policy_tables::<D>(
         &pools.owner,
         &feed.publication,
@@ -2708,9 +2703,7 @@ async fn build_write_side<D: ConnettoSchema>(
     let withdrawals = PgSnapshotSource::from_ddl(pools.owner, &schema.engine_ddl::<D>())?
         .with_unset_settings(schema.unset);
     let connetto_translate::TranslationReport { bundle, warnings } =
-        connetto_translate::translate_with_report::<String, <D::Bots as ConnettoBotSchema>::IdSql>(
-            schema.documents(),
-        )?;
+        connetto_translate::translate_with_report::<String>(schema.documents())?;
     for warning in warnings {
         tracing::warn!(%warning, "the replica translation raised a warning");
     }
@@ -2810,7 +2803,7 @@ async fn settle_epoch<D: ConnettoSchema>(
 async fn wire_manager<D: ConnettoSchema>(
     manager: &Arc<ServerManager<D>>,
     service: &AuthService<D>,
-    guard: &Arc<RequestGuard<D::Id>>,
+    guard: &Arc<RequestGuard>,
     pool: &PgPool,
     feed: &Feed,
     boot_rules: crate::rules::BootRules,
@@ -2877,7 +2870,7 @@ struct Routes {
 
 /// The manager's policy, readers, writer and advertised schema.
 struct WriteSide<D: ConnettoSchema> {
-    auth: ServerAuth<D::Id>,
+    auth: ServerAuth,
     materializer: Materializer<ParserDB, RuntimeWritableCatalog, PgReadConnector>,
     watchers: WatcherContext,
     rules: Arc<dyn crate::rules::RulesFollower>,
@@ -2930,9 +2923,10 @@ fn change_stream<D: ConnettoSchema>(
                 Ok::<_, StreamConnectError>(source)
             }
         };
-        match manager
-            .ingest_with_reconnect(connect, &policy, |event| log_reconnect(&event))
-            .await
+        match Box::pin(
+            manager.ingest_with_reconnect(connect, &policy, |event| log_reconnect(&event)),
+        )
+        .await
         {
             Ok(()) => {
                 // The source ended cleanly, which for a change stream is an
@@ -3067,7 +3061,7 @@ mod tests {
     /// A caller carrying only an identity, which is what these mints exercise.
     fn identified(user_id: &str) -> connetto_core::auth::ContentCaller {
         connetto_core::auth::ContentCaller::new(
-            Some(user_id.to_owned()),
+            Some(connetto_test_harness::ids::user(user_id)),
             Some(connetto_core::SessionId::from_token_hash(user_id)),
             None,
             connetto_core::BOT_LIST_WILDCARD.to_owned(),

@@ -102,7 +102,7 @@ impl Group {
         let author_peer = devices.device("anna", 1);
         let author_key = PeerAuthor {
             key_id: author_peer.identity.key().as_bytes().to_vec(),
-            account: "anna".to_owned(),
+            account: connetto_test_harness::ids::user("anna"),
             bot_list: Some("*".to_owned()),
         };
         let mut bodies = Vec::new();
@@ -539,7 +539,7 @@ async fn a_pull_a_busy_author_turned_away_is_placed_again() {
     let _author = bare_holder(author_node, author_events, bytes, Fault::BusyFirst);
     let author = PeerAuthor {
         key_id: author_device.identity.key().as_bytes().to_vec(),
-        account: "anna".to_owned(),
+        account: connetto_test_harness::ids::user("anna"),
         bot_list: Some("*".to_owned()),
     };
     let (client, content) = replica(dirs[0].path(), None).await;
@@ -587,7 +587,7 @@ async fn a_row_applied_after_the_last_pass_is_placed() {
     let (_asked, mut inbox) = bare_holder_of(author_node, author_events, vec![bytes], Fault::None);
     let author = PeerAuthor {
         key_id: author_device.identity.key().as_bytes().to_vec(),
-        account: "anna".to_owned(),
+        account: connetto_test_harness::ids::user("anna"),
         bot_list: Some("*".to_owned()),
     };
     let (client, content) = replica(dirs[0].path(), None).await;

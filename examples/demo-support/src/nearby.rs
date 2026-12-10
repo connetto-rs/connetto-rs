@@ -28,7 +28,7 @@ pub const JOINING_HOTSPOT: &str = "joining the hotspot";
 pub fn peer_id(identity: &DeviceIdentity) -> PeerId {
     let key = identity.key().to_string();
     PeerId {
-        account: identity.account().to_owned(),
+        account: identity.account().to_string(),
         key_prefix: key.get(..8).unwrap_or_default().to_owned(),
     }
 }

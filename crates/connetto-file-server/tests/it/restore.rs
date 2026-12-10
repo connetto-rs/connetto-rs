@@ -293,12 +293,16 @@ async fn a_file_whose_bytes_are_gone_turns_lost_and_stops_serving() {
     let mut conn = connect_admin(&setup.pg.url_admin).await;
     assert_eq!(
         manifest_rows(&mut conn, &setup.file_id).await,
-        vec![("user:alice".to_owned(), false, true)],
+        vec![(
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91".to_owned(),
+            false,
+            true
+        )],
         "the manifest is kept, uncommitted and marked lost"
     );
     assert_eq!(
         states(&mut conn).await,
-        vec![("lost".to_owned(), "alice".to_owned())],
+        vec![("lost".to_owned(), crate::fixture::user("alice").to_string())],
         "the application is told, on the uploader's behalf"
     );
     assert_eq!(
@@ -386,11 +390,18 @@ async fn the_uploader_heals_by_sending_only_the_missing_bytes() {
     let mut conn = connect_admin(&setup.pg.url_admin).await;
     assert_eq!(
         manifest_rows(&mut conn, &setup.file_id).await,
-        vec![("user:alice".to_owned(), true, false)]
+        vec![(
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91".to_owned(),
+            true,
+            false
+        )]
     );
     assert_eq!(
         states(&mut conn).await.last(),
-        Some(&("available".to_owned(), "alice".to_owned()))
+        Some(&(
+            "available".to_owned(),
+            crate::fixture::user("alice").to_string()
+        ))
     );
 }
 
@@ -408,16 +419,26 @@ async fn a_viewer_heals_and_the_uploader_keeps_the_file() {
     let mut conn = connect_admin(&setup.pg.url_admin).await;
     assert_eq!(
         manifest_rows(&mut conn, &setup.file_id).await,
-        vec![("user:alice".to_owned(), true, false)],
+        vec![(
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91".to_owned(),
+            true,
+            false
+        )],
         "the healer's own manifest is gone, so quota and ownership stay with alice"
     );
     assert!(
-        !states(&mut conn).await.iter().any(|(_, who)| who == "bob"),
+        !states(&mut conn)
+            .await
+            .iter()
+            .any(|(_, who)| *who == crate::fixture::user("bob").to_string()),
         "the setter never hears the healer's name"
     );
     assert_eq!(
         states(&mut conn).await.last(),
-        Some(&("available".to_owned(), "alice".to_owned()))
+        Some(&(
+            "available".to_owned(),
+            crate::fixture::user("alice").to_string()
+        ))
     );
 }
 
@@ -436,9 +457,18 @@ async fn a_viewer_retrying_its_heal_commit_is_answered_ok_and_still_owns_nothing
     let mut conn = connect_admin(&setup.pg.url_admin).await;
     assert_eq!(
         manifest_rows(&mut conn, &setup.file_id).await,
-        vec![("user:alice".to_owned(), true, false)]
+        vec![(
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91".to_owned(),
+            true,
+            false
+        )]
     );
-    assert!(!states(&mut conn).await.iter().any(|(_, who)| who == "bob"));
+    assert!(
+        !states(&mut conn)
+            .await
+            .iter()
+            .any(|(_, who)| *who == crate::fixture::user("bob").to_string())
+    );
 }
 
 #[tokio::test]
@@ -476,7 +506,11 @@ async fn a_healer_chunking_the_file_differently_restores_every_manifest_whole() 
     let mut conn = connect_admin(&setup.pg.url_admin).await;
     assert_eq!(
         manifest_rows(&mut conn, &setup.file_id).await,
-        vec![("user:alice".to_owned(), true, false)]
+        vec![(
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91".to_owned(),
+            true,
+            false
+        )]
     );
 }
 
@@ -508,7 +542,11 @@ async fn a_setter_refusing_lost_stops_the_pass_and_names_the_file() {
     );
     assert_eq!(
         manifest_rows(&mut conn, &setup.file_id).await,
-        vec![("user:alice".to_owned(), true, false)],
+        vec![(
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91".to_owned(),
+            true,
+            false
+        )],
         "the refused file's marking rolled back whole"
     );
     assert_eq!(

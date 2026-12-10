@@ -51,7 +51,7 @@ fn relay_worker_breadcrumbs() {
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -62,7 +62,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     quantity: i64,
     created_at: String,
 }
@@ -89,7 +89,10 @@ fn glue_url() -> String {
     format!("{base}.js")
 }
 
-async fn connect_server(token: String, identity: &str) -> ConnettoConnection<BrowserSocket> {
+async fn connect_server(
+    token: String,
+    identity: &rosetta_uuid::Uuid,
+) -> ConnettoConnection<BrowserSocket> {
     let transport = BrowserSocket::connect(DEMO_WS_URL)
         .await
         .expect("connect to connetto-server");
@@ -124,7 +127,7 @@ where
 async fn write_row(
     writer: &mut ConnettoConnection<BrowserSocket>,
     nonce: u64,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
 ) -> rosetta_uuid::Uuid {
     let before: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
         .select(orders::id)

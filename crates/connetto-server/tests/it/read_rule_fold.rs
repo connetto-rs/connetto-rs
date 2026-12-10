@@ -261,7 +261,14 @@ async fn drain_live(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folded_rule_routes_only_to_the_callers_the_row_admits() {
     let fixture = Fixture::acquire_exclusive().await;
-    let (manager, mut clients) = connected_clients(&fixture, ["user:alice", "user:bob"]).await;
+    let (manager, mut clients) = connected_clients(
+        &fixture,
+        [
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+        ],
+    )
+    .await;
     let applier = Materializer::builder(PG_DDL)
         .build()
         .expect("build applier");
@@ -272,7 +279,7 @@ async fn a_folded_rule_routes_only_to_the_callers_the_row_admits() {
 
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     source
-        .execute_sql("INSERT INTO items (id, owner, label) VALUES (1, 'alice', 'x')")
+        .execute_sql("INSERT INTO items (id, owner, label) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'x')")
         .expect("execute dml");
     while let Some(item) = source.next_item().await.expect("poll source") {
         let SourceItem::Event(event) = item else {
@@ -297,7 +304,11 @@ async fn a_folded_rule_routes_only_to_the_callers_the_row_admits() {
     assert_eq!(alice_live, 1, "the admitted watcher receives the row");
     assert_eq!(
         items(&mut alice_replica),
-        vec![item(1, "alice", "x")],
+        vec![item(
+            1,
+            &connetto_test_harness::ids::user("alice").to_string(),
+            "x"
+        )],
         "the replica holds the row"
     );
 

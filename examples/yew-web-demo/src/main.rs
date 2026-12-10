@@ -110,10 +110,10 @@ async fn run_db_worker() -> Result<(), JsValue> {
         .with_redirect_uri(format!("{origin}/"))
         .with_auth_db_name(glue::AUTH_DB)
         .durable(glue::DB_NAME)
-        .boot::<String>()
+        .boot()
         .await?;
     glue::broadcast_boot_session(
-        session.identity.as_deref(),
+        session.identity,
         session.account.as_deref(),
         session.session_expires_at,
     );
@@ -221,8 +221,9 @@ fn preferred_name<'name>(
     rows: &'name [support::User],
     stored: &'name support::view::StoredNames,
 ) -> Option<&'name str> {
+    let identifier = account.parse::<rosetta_uuid::Uuid>().ok();
     rows.iter()
-        .find(|row| row.id == account)
+        .find(|row| Some(row.id) == identifier)
         .map(|row| row.login_name.as_str())
         .or_else(|| stored.name(account))
 }
@@ -287,9 +288,10 @@ fn named_screen(props: &NamedScreenProps) -> Html {
     let names = use_live(&*props.client.0, support::UserNames).value();
     let stored =
         use_context::<UseStateHandle<support::view::StoredNames>>().expect("stored account names");
+    let identifier = props.identity.parse::<rosetta_uuid::Uuid>().ok();
     let own_name = names
         .iter()
-        .find(|row| row.id == props.identity)
+        .find(|row| Some(row.id) == identifier)
         .map(|row| row.login_name.clone());
     use_effect_with(
         (props.identity.clone(), own_name),
@@ -1209,7 +1211,12 @@ fn dashboard(props: &DashboardProps) -> Html {
             let identity = identity.clone();
             spawn_local(async move {
                 let quantity = support::fresh_quantity();
-                let _ = support::add_order(&client, &identity, quantity).await;
+                let _ = support::add_order(
+                    &client,
+                    &identity.parse().expect("signed-in UUID"),
+                    quantity,
+                )
+                .await;
             });
         })
     };
@@ -1280,9 +1287,15 @@ fn dashboard(props: &DashboardProps) -> Html {
                         return;
                     };
                     let blob: web_sys::Blob = file.into();
-                    let result =
-                        support::web::stage_photo(&content, &client, &blob, mime, &identity, None)
-                            .await;
+                    let result = support::web::stage_photo(
+                        &content,
+                        &client,
+                        &blob,
+                        mime,
+                        &identity.parse().expect("signed-in UUID"),
+                        None,
+                    )
+                    .await;
                     match result {
                         Ok(_) => {
                             client.replay_pending().await.ok();
@@ -1520,17 +1533,25 @@ fn dashboard(props: &DashboardProps) -> Html {
 mod badge_tests {
     use super::*;
 
+    fn user(name: &str) -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+    }
+
     #[test]
     fn synced_name_precedes_stored_name() {
+        let alice = user("alice").to_string();
         let mut stored = support::view::StoredNames::default();
-        stored.remember("alice", "stored");
+        stored.remember(&alice, "stored");
         let rows = vec![support::User {
-            id: "alice".to_owned(),
+            id: user("alice"),
             login_name: "synced".to_owned(),
         }];
-        assert_eq!(preferred_name("alice", &rows, &stored), Some("synced"));
-        assert_eq!(preferred_name("alice", &[], &stored), Some("stored"));
-        assert_eq!(preferred_name("bob", &rows, &stored), None);
+        assert_eq!(preferred_name(&alice, &rows, &stored), Some("synced"));
+        assert_eq!(preferred_name(&alice, &[], &stored), Some("stored"));
+        assert_eq!(
+            preferred_name(&user("bob").to_string(), &rows, &stored),
+            None
+        );
     }
 
     #[test]

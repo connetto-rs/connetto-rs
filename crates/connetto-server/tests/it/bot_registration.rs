@@ -80,7 +80,7 @@ async fn code(pool: &Pool<AsyncPgConnection>, code: &str, future: bool) {
         &format!(
             "INSERT INTO connetto_registration_codes \
              (code_hash, creator, bot, expires_at) \
-             VALUES (decode('{hex}', 'hex'), 'alice', NULL, now() {sign} interval '1 hour')",
+             VALUES (decode('{hex}', 'hex'), 'f7d8be13-2a72-5104-bd02-7a5964737a91', NULL, now() {sign} interval '1 hour')",
             hex = hex_of(&sha256_of(code)),
         ),
     )
@@ -114,7 +114,7 @@ fn mint_key() -> Ed25519KeyPair {
 /// The manager the tests serve, with the bot registry wired over `registry`.
 fn manager(
     pool: Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     registry: Pool<AsyncPgConnection>,
     session: SessionConfig,
 ) -> Arc<Manager> {
@@ -150,7 +150,7 @@ async fn dead_pool() -> Pool<AsyncPgConnection> {
         .expect("the pool builds even though it connects nowhere")
 }
 
-fn guard_with_connection_refusals(limit: u32) -> Arc<RequestGuard<String>> {
+fn guard_with_connection_refusals(limit: u32) -> Arc<RequestGuard> {
     Arc::new(RequestGuard::new(
         ThrottleConfig::default()
             .with_identified(TierLimits::identified().with_read_timeout(Duration::from_secs(30))),

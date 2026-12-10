@@ -21,6 +21,10 @@ use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
+pub fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+}
+
 /// The owner function every fixture installs: the account of the metadata
 /// row naming the file, as the caller's own rights read it, `NULL` when
 /// those rows name none or more than one (R79 decision 17).
@@ -969,6 +973,11 @@ pub fn split_simple(ddl: &str) -> Vec<&str> {
 /// Registers `file_id` as owned by `caller` in the test fixture metadata table,
 /// making it visible to that caller through the RLS-gated function.
 pub async fn register_file_ownership(conn: &mut AsyncPgConnection, file_id: &FileId, caller: &str) {
+    let caller = if caller.starts_with("key:") {
+        caller.to_owned()
+    } else {
+        crate::fixture::user(caller).to_string()
+    };
     diesel::sql_query(
         "INSERT INTO test_file_metadata (file_id, uploaded_by)
          VALUES ($1, $2)
@@ -1012,7 +1021,7 @@ pub fn session_of(user_id: &str) -> SessionId {
 /// no share key and the person's wildcard for the bot list.
 pub fn identified(user_id: &str) -> ContentCaller {
     ContentCaller::new(
-        Some(user_id.to_owned()),
+        Some(crate::fixture::user(user_id)),
         Some(session_of(user_id)),
         None,
         connetto_core::BOT_LIST_WILDCARD.to_owned(),
@@ -1023,7 +1032,7 @@ pub fn identified(user_id: &str) -> ContentCaller {
 /// resolved, the bot the deployment registered it with (R91).
 pub fn listed(user_id: &str, bot_list: &str) -> ContentCaller {
     ContentCaller::new(
-        Some(user_id.to_owned()),
+        Some(crate::fixture::user(user_id)),
         Some(session_of(user_id)),
         None,
         bot_list.to_owned(),

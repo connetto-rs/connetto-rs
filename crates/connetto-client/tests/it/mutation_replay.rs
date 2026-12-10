@@ -107,7 +107,7 @@ async fn reset_orders(fixture: &Fixture) {
 
 /// A manager whose `orders` table accepts client writes into the real Postgres
 /// target the test reads back through the admin pool, guarded by `guard`.
-fn writable_manager(fixture: &Fixture, guard: Arc<RequestGuard<String>>) -> Arc<Manager> {
+fn writable_manager(fixture: &Fixture, guard: Arc<RequestGuard>) -> Arc<Manager> {
     let materializer = Materializer::builder(PG_DDL)
         .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
         .build()
@@ -562,14 +562,14 @@ where
 async fn a_restored_write_its_device_uploads_again_applies_once_and_is_audited() {
     let fixture = Fixture::acquire().await;
     reset_orders(&fixture).await;
-    let events: Arc<Mutex<Vec<AuthEvent<String>>>> = Arc::default();
+    let events: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
     let guard = Arc::new(RequestGuard::default());
     guard.set_audit_hook({
         let events = Arc::clone(&events);
         Arc::new(move |event| events.lock().push(event))
     });
     let manager = writable_manager(&fixture, guard);
-    let write_events = || -> Vec<AuthEvent<String>> {
+    let write_events = || -> Vec<AuthEvent> {
         events
             .lock()
             .iter()
@@ -662,7 +662,10 @@ async fn a_restored_write_its_device_uploads_again_applies_once_and_is_audited()
     assert_eq!(audited.len(), 1, "the cross-path re-upload audits once");
     let event = &audited[0];
     assert_eq!(event.op, AuthOp::WriteRedelivered);
-    assert_eq!(event.user_id.as_deref(), Some("token"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("token"))
+    );
     assert_eq!(event.seq, Some(1));
     assert_eq!(event.path, Some(SettlePath::Restore));
     assert_eq!(event.other_path, Some(SettlePath::Direct));

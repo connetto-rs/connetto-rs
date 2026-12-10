@@ -63,7 +63,7 @@ async fn restart_the_server(down_ms: u32) {
 /// Inserts one order through `conn` and returns the id the table's default minted.
 fn insert_order<T: Transport>(
     conn: &mut ConnettoConnection<T>,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
 ) -> rosetta_uuid::Uuid {
     let before: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
         .select(orders::id)

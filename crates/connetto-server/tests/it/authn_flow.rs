@@ -188,7 +188,7 @@ async fn login_token_opens_a_handshake_then_revocation_refuses_it() {
     };
     let captured = seen.lock().expect("capture lock").clone();
     let Subject::Identity(minted) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -205,7 +205,7 @@ async fn login_token_opens_a_handshake_then_revocation_refuses_it() {
     // Revoke the session. Its access token is still time-valid, but the grant
     // is now refused: the run continues unidentified rather than being rejected.
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -412,14 +412,14 @@ async fn refresh_rotates_and_reusing_the_old_token_revokes_the_session() {
     assert_ne!(rotated.refresh_token, pair.refresh_token, "token rotates");
     // The rotated access token still verifies to the same session.
     let Subject::Identity(first) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify first")
         .subject
     else {
         panic!("expected identity subject");
     };
     let Subject::Identity(second) = authority
-        .check_grant::<String, String>(&Grant::new(&rotated.access_token))
+        .check_grant::<String>(&Grant::new(&rotated.access_token))
         .expect("verify rotated")
         .subject
     else {
@@ -504,7 +504,7 @@ async fn expired_access_token_is_refused() {
         .await
         .expect("login");
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -540,7 +540,7 @@ async fn an_access_token_within_server_skew_of_expiry_verifies() {
     );
     let pair = svc.login(&identity("dora"), origin()).await.expect("login");
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -573,7 +573,7 @@ async fn an_access_token_beyond_server_skew_of_expiry_is_refused() {
     );
     let pair = svc.login(&identity("dora"), origin()).await.expect("login");
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -609,7 +609,7 @@ async fn a_token_from_another_key_is_refused() {
     let other = TokenAuthority::generate(&config).expect("keypair b");
     let pair = svc.login(&identity("dave"), origin()).await.expect("login");
     let Subject::Identity(verified) = authority
-        .check_grant::<String, String>(&Grant::new(&pair.access_token))
+        .check_grant::<String>(&Grant::new(&pair.access_token))
         .expect("verify")
         .subject
     else {
@@ -1185,7 +1185,7 @@ async fn marked_requests_without_the_cookie_are_401() {
     let response = post_marked(
         router,
         "/auth/refresh",
-        json!({ "user_id": "gina" }),
+        json!({ "user_id": connetto_test_harness::ids::user("gina").to_string() }),
         &MARKED,
     )
     .await;

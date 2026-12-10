@@ -7,7 +7,7 @@ use crate::ClientError;
 /// The values the policy functions answer with before the bind, restored on
 /// the guard's drop.
 struct RestoreValues {
-    caller: Option<(String, String)>,
+    caller: Option<(String, Option<rosetta_uuid::Uuid>)>,
     subjects: Option<(String, Option<String>)>,
 }
 
@@ -27,9 +27,9 @@ impl<'s> AuthorBinding<'s> {
     /// `caller` and `subjects` values restored when the guard drops.
     pub(crate) fn new(
         db: &'s mut SqliteConnection,
-        account: &str,
+        account: &rosetta_uuid::Uuid,
         bot_list: Option<&str>,
-        caller: Option<&(String, String)>,
+        caller: Option<&(String, Option<rosetta_uuid::Uuid>)>,
         subjects: Option<&(String, Option<String>)>,
     ) -> Result<Self, ClientError> {
         let restore = RestoreValues {
@@ -37,7 +37,7 @@ impl<'s> AuthorBinding<'s> {
             subjects: subjects.cloned(),
         };
         if let Some((function, _)) = caller {
-            crate::register_caller(db, function, account.to_owned())?;
+            crate::register_caller(db, function, Some(*account))?;
         }
         if let Some((function, _)) = subjects {
             crate::register_subjects(db, function, None)?;
@@ -52,7 +52,7 @@ impl Drop for AuthorBinding<'_> {
         let RestoreValues { caller, subjects } = &self.restore;
         let restored: Result<(), ClientError> = (|| {
             if let Some((function, identity)) = caller {
-                crate::register_caller(self.db, function, identity.clone())?;
+                crate::register_caller(self.db, function, *identity)?;
             }
             if let Some((function, rendered)) = subjects {
                 crate::register_subjects(self.db, function, rendered.clone())?;

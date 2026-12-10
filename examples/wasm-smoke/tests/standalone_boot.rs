@@ -14,7 +14,7 @@ use core::task::Poll;
 use core::time::Duration;
 
 use connetto_client::LiveValue;
-use connetto_wasm_smoke::workers::{DEMO_WS_URL, STANDALONE_USER, demo_schema, sleep};
+use connetto_wasm_smoke::workers::{DEMO_WS_URL, demo_schema, sleep, standalone_user};
 use connetto_web::builder::{AttachedTab, TabTopology, WebClientBuilder};
 use connetto_web::workers::WorkerBootstrap;
 use diesel::prelude::*;
@@ -32,7 +32,7 @@ wasm_bindgen_test_configure!(run_in_dedicated_worker);
 diesel::table! {
     orders (id) {
         id -> Binary,
-        owner_id -> Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> BigInt,
     }
 }
@@ -40,7 +40,7 @@ diesel::table! {
 /// A `created_at` in the replica's storage form, which its `CHECK` requires.
 const CREATED_AT: &str = "2026-01-01 00:00:00.000000+00:00";
 
-/// One order of [`STANDALONE_USER`], compressed as a snapshot seed.
+/// One order of [`standalone_user`], compressed as a snapshot seed.
 fn seed() -> Vec<u8> {
     let table = SimpleTable::new(
         "orders",
@@ -55,7 +55,7 @@ fn seed() -> Vec<u8> {
     let insert = Insert::<_, String, Vec<u8>>::from(table)
         .set(0, Value::Blob(new_id()))
         .expect("set the id")
-        .set(1, Value::Text(STANDALONE_USER.to_owned()))
+        .set(1, Value::Blob(<[u8; 16]>::from(standalone_user()).to_vec()))
         .expect("set the owner")
         .set(2, Value::Integer(5))
         .expect("set the quantity")
@@ -182,7 +182,7 @@ async fn insert_order(tab: &AttachedTab) {
             diesel::insert_into(orders::table)
                 .values((
                     orders::id.eq(new_id()),
-                    orders::owner_id.eq(STANDALONE_USER),
+                    orders::owner_id.eq(standalone_user()),
                     orders::quantity.eq(3_i64),
                 ))
                 .execute(connection)

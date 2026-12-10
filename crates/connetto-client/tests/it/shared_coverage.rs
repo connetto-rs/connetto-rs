@@ -21,7 +21,7 @@ CREATE TABLE marks (name TEXT, code BYTEA, weight DOUBLE PRECISION, PRIMARY KEY 
 
 pub(super) fn schema() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::translate_shared::<String>(
             connetto_translate::Documents::new(
                 SCHEMA,
                 "",

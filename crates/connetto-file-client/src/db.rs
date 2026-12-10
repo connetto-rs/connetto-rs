@@ -41,6 +41,9 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::{Binary, Nullable, Text, Bool};
+    use rosetta_uuid::diesel_impls::Uuid;
+
     /// One row per file this device must upload, authored here, healing a file the server lost, or carried for another account's settled row, and `outbox` and `outbox_count` read only the authored rows.
     _connetto_content_outbox (file_id) {
         /// BLAKE3 identity of the file awaiting upload.
@@ -50,7 +53,7 @@ diesel::table! {
         /// Whether the entry heals a file the server lost rather than sending one this device authored.
         heal -> Bool,
         /// The account a carried upload credits, set for a custody copy whose row settled while the server lacked it (R79 decision 17).
-        carried_for -> Nullable<Text>,
+        carried_for -> Nullable<Uuid>,
     }
 }
 
@@ -116,6 +119,9 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::{Binary, Nullable, Text, BigInt, Bool};
+    use rosetta_uuid::diesel_impls::Uuid;
+
     /// One row per file this device holds in custody for another device's
     /// row, kept until the server acknowledges it (R79 decision 15).
     _connetto_content_custody (file_id) {
@@ -128,7 +134,7 @@ diesel::table! {
         /// The account a carried upload of the copy credits, from the
         /// author's cursor or the holder it was taken over from (R79
         /// decision 17).
-        owner -> Nullable<Text>,
+        owner -> Nullable<Uuid>,
         /// Where the copy stands, `held` until placement marks one leaving.
         state -> Text,
         /// When this device learned the row settled, in Unix seconds.
@@ -150,7 +156,7 @@ pub(crate) const CONTENT_DDL: &str = "\
      len BIGINT NOT NULL, PRIMARY KEY (file_id, ordinal)); \
     CREATE TABLE IF NOT EXISTS _connetto_content_outbox \
     (file_id BLOB NOT NULL PRIMARY KEY, refused TEXT, heal BOOLEAN NOT NULL DEFAULT FALSE, \
-     carried_for TEXT); \
+     carried_for BLOB); \
     CREATE TABLE IF NOT EXISTS _connetto_content_retired \
     (file_id BLOB NOT NULL PRIMARY KEY); \
     CREATE TABLE IF NOT EXISTS _connetto_content_pins \
@@ -158,7 +164,7 @@ pub(crate) const CONTENT_DDL: &str = "\
     CREATE TABLE IF NOT EXISTS _connetto_content_outboard \
     (file_id BLOB NOT NULL PRIMARY KEY, hash BLOB NOT NULL); \
     CREATE TABLE IF NOT EXISTS _connetto_content_custody \
-    (file_id BLOB NOT NULL PRIMARY KEY, author_key BLOB, owner TEXT, state TEXT NOT NULL, \
+    (file_id BLOB NOT NULL PRIMARY KEY, author_key BLOB, owner BLOB, state TEXT NOT NULL, \
      settled_seen_at INTEGER, uploaded BOOLEAN NOT NULL DEFAULT FALSE)";
 
 /// The held-content half of the schema (R31), created by a rebuild inside
@@ -190,7 +196,7 @@ pub(crate) fn add_outbox_columns(conn: &mut SqliteConnection) -> Result<(), dies
     )?;
     add_column(
         conn,
-        "ALTER TABLE _connetto_content_outbox ADD COLUMN carried_for TEXT",
+        "ALTER TABLE _connetto_content_outbox ADD COLUMN carried_for BLOB",
     )
 }
 
@@ -577,7 +583,7 @@ pub(crate) fn enter_custody(
     conn: &mut SqliteConnection,
     file_id: FileId,
     author: Option<&[u8]>,
-    owner: Option<&str>,
+    owner: Option<rosetta_uuid::Uuid>,
 ) -> Result<(), diesel::result::Error> {
     diesel::insert_or_ignore_into(_connetto_content_custody::table)
         .values((
@@ -596,11 +602,11 @@ pub(crate) fn enter_custody(
 pub(crate) fn custody_owner(
     conn: &mut SqliteConnection,
     file_id: FileId,
-) -> Result<Option<String>, diesel::result::Error> {
+) -> Result<Option<rosetta_uuid::Uuid>, diesel::result::Error> {
     Ok(_connetto_content_custody::table
         .filter(_connetto_content_custody::file_id.eq(file_id.as_bytes().to_vec()))
         .select(_connetto_content_custody::owner)
-        .first::<Option<String>>(conn)
+        .first::<Option<rosetta_uuid::Uuid>>(conn)
         .optional()?
         .flatten())
 }
@@ -689,7 +695,7 @@ pub(crate) struct CustodyRow {
     /// `lost` state returned or one taken over after its row settled.
     pub(crate) author: Option<Vec<u8>>,
     /// The account a carried upload credits, `None` when not yet known.
-    pub(crate) owner: Option<String>,
+    pub(crate) owner: Option<rosetta_uuid::Uuid>,
     /// When this device learned the row settled, in Unix seconds.
     pub(crate) settled_seen_at: Option<i64>,
     /// Where the copy's upload stands.
@@ -712,7 +718,7 @@ pub(crate) fn custody_states(conn: &mut SqliteConnection) -> Result<Vec<CustodyR
         Vec<u8>,
         String,
         Option<Vec<u8>>,
-        Option<String>,
+        Option<rosetta_uuid::Uuid>,
         Option<i64>,
         bool,
     );
@@ -759,7 +765,7 @@ pub(crate) fn custody_states(conn: &mut SqliteConnection) -> Result<Vec<CustodyR
 pub(crate) fn enqueue_carried(
     conn: &mut SqliteConnection,
     file_id: FileId,
-    owner: &str,
+    owner: rosetta_uuid::Uuid,
 ) -> Result<(), diesel::result::Error> {
     diesel::insert_or_ignore_into(_connetto_content_outbox::table)
         .values((
@@ -825,7 +831,12 @@ pub(crate) struct ArchivedCustody {
 pub(crate) fn custody_records(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<ArchivedCustody>, ContentError> {
-    type Stored = (Vec<u8>, Option<Vec<u8>>, Option<String>, Option<i64>);
+    type Stored = (
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Option<rosetta_uuid::Uuid>,
+        Option<i64>,
+    );
     let rows: Vec<Stored> = _connetto_content_custody::table
         .order(_connetto_content_custody::file_id.asc())
         .select((
@@ -855,7 +866,7 @@ pub(crate) fn restore_custody(
     conn: &mut SqliteConnection,
     file_id: FileId,
     author: Option<&[u8]>,
-    owner: Option<&str>,
+    owner: Option<rosetta_uuid::Uuid>,
     settled_seen_at: Option<i64>,
 ) -> Result<(), diesel::result::Error> {
     diesel::insert_or_ignore_into(_connetto_content_custody::table)
@@ -960,11 +971,11 @@ pub(crate) fn is_authored(
 pub(crate) fn carried_for(
     conn: &mut SqliteConnection,
     file_id: FileId,
-) -> Result<Option<String>, diesel::result::Error> {
+) -> Result<Option<rosetta_uuid::Uuid>, diesel::result::Error> {
     Ok(_connetto_content_outbox::table
         .filter(_connetto_content_outbox::file_id.eq(file_id.as_bytes().to_vec()))
         .select(_connetto_content_outbox::carried_for)
-        .first::<Option<String>>(conn)
+        .first::<Option<rosetta_uuid::Uuid>>(conn)
         .optional()?
         .flatten())
 }
@@ -972,7 +983,7 @@ pub(crate) fn carried_for(
 /// A file still waiting for upload and not refused.
 pub(crate) struct Sendable {
     /// The account its upload credits, `None` for this device's own.
-    pub(crate) carried_for: Option<String>,
+    pub(crate) carried_for: Option<rosetta_uuid::Uuid>,
 }
 
 /// The file's entry when it is still sendable, `None` when it is no longer
@@ -985,7 +996,7 @@ pub(crate) fn sendable_entry(
         .filter(_connetto_content_outbox::file_id.eq(file_id.as_bytes().to_vec()))
         .filter(_connetto_content_outbox::refused.is_null())
         .select(_connetto_content_outbox::carried_for)
-        .first::<Option<String>>(conn)
+        .first::<Option<rosetta_uuid::Uuid>>(conn)
         .optional()?
         .map(|carried_for| Sendable { carried_for }))
 }
@@ -1001,7 +1012,7 @@ pub(crate) fn enqueue(
         .do_update()
         .set((
             _connetto_content_outbox::heal.eq(false),
-            _connetto_content_outbox::carried_for.eq::<Option<String>>(None),
+            _connetto_content_outbox::carried_for.eq::<Option<rosetta_uuid::Uuid>>(None),
         ))
         .execute(conn)
         .map(|_| ())

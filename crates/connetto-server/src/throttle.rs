@@ -87,7 +87,7 @@ impl Tier {
     /// deployment is trying to cut it off. The reserve is for callers the
     /// deployment can actually remove.
     #[must_use]
-    pub fn of<Id, Key>(principal: &connetto_core::auth::Principal<Id, Key>) -> Self {
+    pub fn of<Key>(principal: &connetto_core::auth::Principal<Key>) -> Self {
         if principal.identity().is_some() {
             Self::Identified
         } else {
@@ -898,18 +898,12 @@ impl HandleThrottle {
 /// one person is opposed by the per-account key, which the caller supplies from
 /// the sessions this process has seen succeed rather than by asking the store,
 /// since a store lookup per guess is the cost the limit exists to avoid.
-///
-/// The account arrives as its [`Display`](core::fmt::Display) rendering rather
-/// than typed, because an `Id` guarantees no `Eq + Hash` and widening that
-/// public bound would impose on every application that owns the type. Remembering
-/// which account a session belongs to is [`RequestGuard`](crate::guard::RequestGuard)'s
-/// job, since the enforcement callback beside this needs the typed id too.
 #[derive(Debug)]
 pub(crate) struct AuthThrottle {
     config: ThrottleConfig,
     retain: Duration,
     per_session: Counters<SessionId>,
-    per_account: Counters<String>,
+    per_account: Counters<rosetta_uuid::Uuid>,
 }
 
 impl AuthThrottle {
@@ -935,18 +929,15 @@ impl AuthThrottle {
     pub(crate) fn refresh_blocked(
         &self,
         session: SessionId,
-        account: Option<&str>,
+        account: Option<&rosetta_uuid::Uuid>,
     ) -> Option<Duration> {
         let now = Instant::now();
         let by_session =
             self.per_session
                 .peek(&session, self.config.refresh_failures_per_session, now);
         let by_account = account.and_then(|account| {
-            self.per_account.peek(
-                &account.to_owned(),
-                self.config.refresh_failures_per_account,
-                now,
-            )
+            self.per_account
+                .peek(account, self.config.refresh_failures_per_account, now)
         });
         match (by_session, by_account) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -959,7 +950,7 @@ impl AuthThrottle {
     pub(crate) fn refresh_failed(
         &self,
         session: SessionId,
-        account: Option<&str>,
+        account: Option<&rosetta_uuid::Uuid>,
     ) -> Option<Duration> {
         let now = Instant::now();
         let by_session = self.per_session.take(
@@ -971,7 +962,7 @@ impl AuthThrottle {
         );
         let by_account = account.and_then(|account| {
             self.per_account.take(
-                &account.to_owned(),
+                account,
                 self.config.refresh_failures_per_account,
                 self.retain,
                 self.config.max_tracked,
@@ -1119,7 +1110,7 @@ mod tests {
         let session = handle();
         signed_in
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new("alice"),
+                context: AuthContext::new(connetto_test_harness::ids::user("alice")),
                 session_id: session,
                 bot_list: None,
             }))
@@ -1284,10 +1275,20 @@ mod tests {
         let throttle = AuthThrottle::new(&config);
         let (first, second) = (handle(), handle());
 
-        assert!(throttle.refresh_failed(first, Some("alice")).is_none());
-        assert!(throttle.refresh_failed(second, Some("alice")).is_none());
         assert!(
-            throttle.refresh_failed(first, Some("alice")).is_some(),
+            throttle
+                .refresh_failed(first, Some(&connetto_test_harness::ids::user("alice")))
+                .is_none()
+        );
+        assert!(
+            throttle
+                .refresh_failed(second, Some(&connetto_test_harness::ids::user("alice")))
+                .is_none()
+        );
+        assert!(
+            throttle
+                .refresh_failed(first, Some(&connetto_test_harness::ids::user("alice")))
+                .is_some(),
             "two of alice's sessions share her account allowance"
         );
     }

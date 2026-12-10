@@ -40,7 +40,7 @@ use web_sys::BroadcastChannel;
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -52,7 +52,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct Order {
     pub id: rosetta_uuid::Uuid,
-    pub owner_id: String,
+    pub owner_id: rosetta_uuid::Uuid,
     pub quantity: i64,
     pub created_at: String,
 }
@@ -126,7 +126,10 @@ pub async fn connect_tab(
 }
 
 /// Connect a client directly to `connetto-server` over a `BrowserSocket`.
-pub async fn connect_server(token: String, identity: &str) -> ConnettoConnection<BrowserSocket> {
+pub async fn connect_server(
+    token: String,
+    identity: &rosetta_uuid::Uuid,
+) -> ConnettoConnection<BrowserSocket> {
     let transport = BrowserSocket::connect(DEMO_WS_URL)
         .await
         .expect("connect to connetto-server");
@@ -189,7 +192,7 @@ where
 pub async fn write_row(
     writer: &mut ConnettoConnection<BrowserSocket>,
     nonce: u64,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
 ) -> rosetta_uuid::Uuid {
     let before: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
         .select(orders::id)
@@ -247,7 +250,12 @@ impl ParityFixture {
     /// `token` and `user_id` come from one `common::mint_session` call:
     /// both clients share the session so the same `owner_id` is visible
     /// through each connection's policy view.
-    pub async fn setup(base: i64, sub_id: &str, token: String, user_id: &str) -> ParityFixture {
+    pub async fn setup(
+        base: i64,
+        sub_id: &str,
+        token: String,
+        user_id: &rosetta_uuid::Uuid,
+    ) -> ParityFixture {
         relay_worker_breadcrumbs();
 
         // The worker logs in for itself, and only a tab can answer that

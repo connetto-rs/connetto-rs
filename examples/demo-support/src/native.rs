@@ -398,7 +398,7 @@ pub async fn stage_photo(
     content: &ContentClient<NativeTransport, FsStore, ReqwestHttp>,
     bytes: &[u8],
     mime: connetto_file_core::MimeClass,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
     team: Option<&str>,
 ) -> Result<(connetto_file_core::FileId, rosetta_uuid::Uuid), connetto_file_client::ContentError> {
     let thumb_id = if let Some(thumbnail) = crate::make_photo_thumbnail(bytes) {

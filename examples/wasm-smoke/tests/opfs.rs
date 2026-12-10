@@ -38,7 +38,7 @@ fn replica_key() -> ReplicaKey {
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> diesel::sql_types::BigInt,
         created_at -> diesel::sql_types::Timestamp,
     }
@@ -49,7 +49,7 @@ diesel::table! {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
     id: rosetta_uuid::Uuid,
-    owner_id: String,
+    owner_id: rosetta_uuid::Uuid,
     quantity: i64,
     created_at: String,
 }
@@ -115,10 +115,7 @@ async fn opfs_encrypted_boot_live_query_and_persistence() {
                 .into_iter()
                 .collect();
             diesel::insert_into(orders::table)
-                .values((
-                    orders::owner_id.eq(user_id.as_str()),
-                    orders::quantity.eq(3_i64),
-                ))
+                .values((orders::owner_id.eq(user_id), orders::quantity.eq(3_i64)))
                 .execute(conn.conn())?;
             Ok::<rosetta_uuid::Uuid, diesel::result::Error>(
                 orders::table

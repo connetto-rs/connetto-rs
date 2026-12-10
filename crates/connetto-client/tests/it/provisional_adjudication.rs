@@ -22,16 +22,18 @@ use diesel::prelude::*;
 use super::peer_support::{
     captured, cursor_byte, drain_quiet, manifest, orders_payload, pump_to, receiver,
 };
+use connetto_test_harness::ids::user;
+
 use super::support::{self, Script};
 
 /// The author replica's schema, the receiver's `orders` table with no
 /// policies, so its own writes capture whatever it chooses.
-const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner BLOB NOT NULL, \
                           status TEXT NOT NULL);";
 
 /// The receiver replica's source, the same table behind translated policies.
 const DDL: &str = "-- connetto:major 1\n \
-                   CREATE TABLE orders (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+                   CREATE TABLE orders (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
                    status TEXT NOT NULL); \
                    ALTER TABLE orders ENABLE ROW LEVEL SECURITY;";
 
@@ -39,12 +41,12 @@ const DDL: &str = "-- connetto:major 1\n \
 /// receiver sees an author's rows as that author.
 const POLICIES: &str = "CREATE POLICY orders_read ON orders FOR SELECT USING (true); \
                         CREATE POLICY orders_insert ON orders FOR INSERT \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_update ON orders FOR UPDATE \
-                        USING (owner = current_setting('app.user_id', true)) \
-                        WITH CHECK (owner = current_setting('app.user_id', true)); \
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid) \
+                        WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                         CREATE POLICY orders_delete ON orders FOR DELETE \
-                        USING (owner = current_setting('app.user_id', true));";
+                        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 const AUTHOR_A: [u8; 32] = [7; 32];
 const AUTHOR_B: [u8; 32] = [8; 32];
@@ -59,7 +61,7 @@ diesel::table! {
         /// Primary key.
         id -> BigInt,
         /// The row's owner.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// Free-text payload.
         status -> Text,
     }
@@ -80,7 +82,7 @@ diesel::table! {
         /// The entry's body, absent for a digest-only entry.
         changeset -> Nullable<Binary>,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The author's bot list, when the author carries one.
         bot_list -> Nullable<Text>,
         /// The wall clock the entry was received at.
@@ -96,7 +98,7 @@ diesel::table! {
         /// The author's key id.
         author -> Binary,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The last verified sequence.
         seq -> BigInt,
         /// The chain head at it.
@@ -120,7 +122,7 @@ diesel::table! {
         /// The author's queue sequence the row came from.
         seq -> BigInt,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The wall clock the row was received at.
         received_at -> BigInt,
         /// Whether the row still awaits a verdict.
@@ -136,7 +138,7 @@ diesel::table! {
 fn author_of(key: [u8; 32]) -> PeerAuthor {
     PeerAuthor {
         key_id: key.to_vec(),
-        account: "peer-anna".to_owned(),
+        account: connetto_test_harness::ids::user("peer-anna"),
         bot_list: Some("*".to_owned()),
     }
 }
@@ -146,7 +148,7 @@ fn insert_order(conn: &mut ConnettoConnection<Script>, id: i64) {
     diesel::insert_into(orders::table)
         .values((
             orders::id.eq(id),
-            orders::owner.eq("peer-anna"),
+            orders::owner.eq(user("peer-anna")),
             orders::status.eq("open"),
         ))
         .execute(conn.conn())
@@ -181,7 +183,7 @@ where
     diesel::insert_into(_connetto_peer_cursor::table)
         .values((
             _connetto_peer_cursor::author.eq(author.to_vec()),
-            _connetto_peer_cursor::account.eq("peer-anna"),
+            _connetto_peer_cursor::account.eq(user("peer-anna")),
             _connetto_peer_cursor::seq.eq(seq),
             _connetto_peer_cursor::head.eq(vec![0u8; 32]),
             _connetto_peer_cursor::offer.eq(signed_offer(tag, seq)),
@@ -206,7 +208,7 @@ where
                 _connetto_provisional::pk.eq(encode_key(&[KeyValue::Int(seq + key_offset)])),
                 _connetto_provisional::author.eq(author.to_vec()),
                 _connetto_provisional::seq.eq(seq),
-                _connetto_provisional::account.eq("peer-anna"),
+                _connetto_provisional::account.eq(user("peer-anna")),
                 _connetto_provisional::received_at.eq(1_700_000_000),
                 _connetto_provisional::state.eq(ProvisionalState::Provisional.db()),
             ))
@@ -430,7 +432,7 @@ fn insert_foreign(conn: &mut ConnettoConnection<Script>, id: i64) {
     diesel::insert_into(orders::table)
         .values((
             orders::id.eq(id),
-            orders::owner.eq("mallory"),
+            orders::owner.eq(user("mallory")),
             orders::status.eq("open"),
         ))
         .execute(conn.conn())

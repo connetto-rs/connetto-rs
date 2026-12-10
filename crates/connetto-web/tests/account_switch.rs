@@ -156,8 +156,11 @@ async fn open_at(
 ) -> Result<ConnettoConnection<FakeTransport>, ClientError> {
     ClientBuilder::new(schema(), once(FakeTransport::accepting()))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:tester"), "tester")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("tester"))),
+                &user("tester"),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(
             At {
@@ -220,15 +223,15 @@ async fn an_account_switch_opens_a_distinct_opaque_replica_and_deletes_nothing()
 
     // The pool is shared with the other suites in this origin, so start from a
     // known state rather than from whatever an earlier run left.
-    let alice = replica_db_name(PREFIX, "alice").expect("derive alice");
-    let bob = replica_db_name(PREFIX, "bob").expect("derive bob");
+    let alice = replica_db_name(PREFIX, &user("alice")).expect("derive alice");
+    let bob = replica_db_name(PREFIX, &user("bob")).expect("derive bob");
     storage.delete_db(&alice).expect("clear alice");
     storage.delete_db(&bob).expect("clear bob");
 
     assert_ne!(alice, bob, "distinct identities select distinct replicas");
     assert_eq!(
         alice,
-        replica_db_name(PREFIX, "alice").expect("derive alice again"),
+        replica_db_name(PREFIX, &user("alice")).expect("derive alice again"),
         "one identity always returns to the same replica",
     );
 
@@ -303,8 +306,8 @@ async fn a_second_identity_gets_its_own_openable_local_tier() {
 
     // Named from the replica, which is itself named from the identity, so the
     // convention under test is the worker's own rather than a copy of it.
-    let alice_tier = tier_db_name(&replica_db_name(PREFIX, "alice").expect("derive alice"));
-    let bob_tier = tier_db_name(&replica_db_name(PREFIX, "bob").expect("derive bob"));
+    let alice_tier = tier_db_name(&replica_db_name(PREFIX, &user("alice")).expect("derive alice"));
+    let bob_tier = tier_db_name(&replica_db_name(PREFIX, &user("bob")).expect("derive bob"));
     storage.delete_db(&alice_tier).expect("clear alice");
     storage.delete_db(&bob_tier).expect("clear bob");
     assert_ne!(
@@ -349,4 +352,8 @@ async fn a_second_identity_gets_its_own_openable_local_tier() {
             .expect("read the tier");
         assert_eq!(seen, vec![Some(draft.to_owned())]);
     }
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

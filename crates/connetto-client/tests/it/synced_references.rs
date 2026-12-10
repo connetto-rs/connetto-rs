@@ -22,15 +22,15 @@ use diesel::prelude::*;
 /// folder. Alice owns notes in Bob's folder, so she sees the children and
 /// never the parent.
 const PG_DDL: &str = "-- connetto:major 1
-CREATE TABLE folders (id INT PRIMARY KEY, owner TEXT NOT NULL);
-CREATE TABLE notes (id INT PRIMARY KEY, folder_id INT NOT NULL REFERENCES folders(id), owner TEXT NOT NULL, body TEXT);";
+CREATE TABLE folders (id INT PRIMARY KEY, owner UUID NOT NULL);
+CREATE TABLE notes (id INT PRIMARY KEY, folder_id INT NOT NULL REFERENCES folders(id), owner UUID NOT NULL, body TEXT);";
 
 const POLICIES: &str = "ALTER TABLE folders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY folders_p ON folders USING (owner = current_setting('app.user_id', true));
+CREATE POLICY folders_p ON folders USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);
 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY notes_p ON notes
-    USING (owner = current_setting('app.user_id', true))
-    WITH CHECK (owner = current_setting('app.user_id', true));";
+    USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid)
+    WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 /// How long a frame that should arrive is given.
 const DELIVERY: Duration = Duration::from_secs(30);
@@ -43,7 +43,7 @@ diesel::table! {
         /// The folder the note sits in, owned by whoever owns the folder.
         folder_id -> Integer,
         /// Whose note it is.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// Payload.
         body -> Nullable<Text>,
     }
@@ -55,20 +55,18 @@ diesel::table! {
         /// Row key.
         id -> Integer,
         /// Whose folder it is.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
 /// The client's schema, translated from the server's as a build bakes it.
 fn schema() -> connetto_core::schema::SchemaBundle {
-    connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(
-            PG_DDL,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        PG_DDL,
+        POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("translate the sources")
 }
 
@@ -98,8 +96,8 @@ async fn server(fixture: &Fixture) -> Server {
         .await;
     fixture
         .exec(
-            "INSERT INTO folders (id, owner) VALUES (1, 'bob'); \
-             INSERT INTO notes (id, folder_id, owner, body) VALUES (10, 1, 'alice', 'in Bob''s folder')",
+            "INSERT INTO folders (id, owner) VALUES (1, '515e93c6-3782-59db-96be-ad5b8cf872a5'); \
+             INSERT INTO notes (id, folder_id, owner, body) VALUES (10, 1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'in Bob''s folder')",
         )
         .await;
     let writer = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
@@ -202,7 +200,7 @@ async fn a_child_whose_parent_is_invisible_lands_and_uploads() {
     );
 
     fixture
-        .exec("INSERT INTO notes (id, folder_id, owner, body) VALUES (12, 1, 'alice', 'live')")
+        .exec("INSERT INTO notes (id, folder_id, owner, body) VALUES (12, 1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'live')")
         .await;
     pump_until(&mut alice, |event| {
         matches!(event, ClientEvent::LivePatch { .. })
@@ -218,7 +216,7 @@ async fn a_child_whose_parent_is_invisible_lands_and_uploads() {
         .values((
             notes::id.eq(11),
             notes::folder_id.eq(1),
-            notes::owner.eq("alice"),
+            notes::owner.eq(connetto_test_harness::ids::user("alice")),
             notes::body.eq("written here"),
         ))
         .execute(alice.conn())

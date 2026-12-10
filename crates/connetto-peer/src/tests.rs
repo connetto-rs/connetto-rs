@@ -29,6 +29,11 @@ use socket2::SockRef;
 use tokio::sync::mpsc;
 use tokio::time;
 
+/// The fixture account named `name`, the same UUID the test harness derives.
+pub(crate) fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+}
+
 /// Every attestation level, the deployment default.
 fn all_levels() -> Vec<AttestationLevel> {
     AttestationLevel::ALL.into_iter().collect()
@@ -215,7 +220,7 @@ async fn two_nodes_link_and_a_kept_list_reaches_the_other() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -223,7 +228,7 @@ async fn two_nodes_link_and_a_kept_list_reaches_the_other() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -268,7 +273,7 @@ async fn a_foreign_root_is_refused_both_directions() {
 
     let host = home.device(
         &home_issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -276,7 +281,7 @@ async fn a_foreign_root_is_refused_both_directions() {
     );
     let stranger = foreign.device(
         &foreign_issuer,
-        "stranger",
+        crate::tests::user("stranger"),
         now,
         DAY,
         [1; 16],
@@ -333,7 +338,7 @@ async fn a_root_list_revoking_an_issuer_closes_and_refuses() {
     // One device under each issuer.
     let under_one = deployment.device(
         &issuer_one,
-        "under-one",
+        crate::tests::user("under-one"),
         now,
         DAY,
         [1; 16],
@@ -341,7 +346,7 @@ async fn a_root_list_revoking_an_issuer_closes_and_refuses() {
     );
     let under_two = deployment.device(
         &issuer_two,
-        "under-two",
+        crate::tests::user("under-two"),
         now,
         DAY,
         [2; 16],
@@ -437,7 +442,7 @@ async fn a_leaf_list_closes_its_link_and_forwards_to_a_third() {
 
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -445,7 +450,7 @@ async fn a_leaf_list_closes_its_link_and_forwards_to_a_third() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -453,7 +458,7 @@ async fn a_leaf_list_closes_its_link_and_forwards_to_a_third() {
     );
     let gamma = deployment.device(
         &issuer,
-        "gamma",
+        crate::tests::user("gamma"),
         now,
         DAY,
         [3; 16],
@@ -542,7 +547,7 @@ async fn a_clock_outside_the_window_refuses_and_a_small_skew_links() {
 
     let honest = deployment.device(
         &issuer,
-        "honest",
+        crate::tests::user("honest"),
         now,
         DAY,
         [1; 16],
@@ -550,7 +555,7 @@ async fn a_clock_outside_the_window_refuses_and_a_small_skew_links() {
     );
     let skewed = deployment.device(
         &issuer,
-        "skewed",
+        crate::tests::user("skewed"),
         now,
         DAY,
         [2; 16],
@@ -558,7 +563,7 @@ async fn a_clock_outside_the_window_refuses_and_a_small_skew_links() {
     );
     let tolerant = deployment.device(
         &issuer,
-        "tolerant",
+        crate::tests::user("tolerant"),
         now,
         DAY,
         [3; 16],
@@ -635,7 +640,7 @@ async fn a_clock_at_the_epoch_refuses_without_a_panic() {
 
     let honest = deployment.device(
         &issuer,
-        "honest",
+        crate::tests::user("honest"),
         now,
         DAY,
         [1; 16],
@@ -643,7 +648,7 @@ async fn a_clock_at_the_epoch_refuses_without_a_panic() {
     );
     let early = deployment.device(
         &issuer,
-        "early",
+        crate::tests::user("early"),
         now,
         DAY,
         [2; 16],
@@ -651,7 +656,7 @@ async fn a_clock_at_the_epoch_refuses_without_a_panic() {
     );
     let pre = deployment.device(
         &issuer,
-        "pre",
+        crate::tests::user("pre"),
         now,
         DAY,
         [3; 16],
@@ -725,7 +730,7 @@ async fn an_unaccepted_attestation_level_is_refused() {
 
     let unproven = deployment.device(
         &issuer,
-        "unproven",
+        crate::tests::user("unproven"),
         now,
         DAY,
         [1; 16],
@@ -733,7 +738,7 @@ async fn an_unaccepted_attestation_level_is_refused() {
     );
     let proven_a = deployment.device(
         &issuer,
-        "proven-a",
+        crate::tests::user("proven-a"),
         now,
         DAY,
         [2; 16],
@@ -741,7 +746,7 @@ async fn an_unaccepted_attestation_level_is_refused() {
     );
     let proven_b = deployment.device(
         &issuer,
-        "proven-b",
+        crate::tests::user("proven-b"),
         now,
         DAY,
         [3; 16],
@@ -814,7 +819,7 @@ async fn a_silent_peer_closes_with_peer_lost_and_pings_keep_a_link() {
 
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -822,7 +827,7 @@ async fn a_silent_peer_closes_with_peer_lost_and_pings_keep_a_link() {
     );
     let silent = deployment.device(
         &issuer,
-        "silent",
+        crate::tests::user("silent"),
         now,
         DAY,
         [2; 16],
@@ -830,7 +835,7 @@ async fn a_silent_peer_closes_with_peer_lost_and_pings_keep_a_link() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [3; 16],
@@ -928,7 +933,7 @@ async fn two_devices_dialing_each_other_keep_one_link_each() {
 
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -936,7 +941,7 @@ async fn two_devices_dialing_each_other_keep_one_link_each() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -1006,7 +1011,7 @@ async fn serving_again_with_a_new_certificate_keeps_port_and_link() {
 
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -1014,7 +1019,7 @@ async fn serving_again_with_a_new_certificate_keeps_port_and_link() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -1062,7 +1067,7 @@ async fn a_second_dial_from_the_same_node_keeps_the_same_link() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -1070,7 +1075,7 @@ async fn a_second_dial_from_the_same_node_keeps_the_same_link() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -1129,7 +1134,7 @@ async fn dropping_the_last_node_closes_the_listener_and_links() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -1137,7 +1142,7 @@ async fn dropping_the_last_node_closes_the_listener_and_links() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -1217,7 +1222,7 @@ async fn an_oversized_or_misplaced_frame_closes_with_protocol() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -1225,7 +1230,7 @@ async fn an_oversized_or_misplaced_frame_closes_with_protocol() {
     );
     let large = deployment.device(
         &issuer,
-        "large",
+        crate::tests::user("large"),
         now,
         DAY,
         [2; 16],
@@ -1233,7 +1238,7 @@ async fn an_oversized_or_misplaced_frame_closes_with_protocol() {
     );
     let again = deployment.device(
         &issuer,
-        "again",
+        crate::tests::user("again"),
         now,
         DAY,
         [3; 16],
@@ -1291,7 +1296,7 @@ async fn a_duplicate_close_holds_the_peer_until_the_bound_or_a_stop() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -1299,7 +1304,7 @@ async fn a_duplicate_close_holds_the_peer_until_the_bound_or_a_stop() {
     );
     let gone = deployment.device(
         &issuer,
-        "gone",
+        crate::tests::user("gone"),
         now,
         DAY,
         [2; 16],
@@ -1307,7 +1312,7 @@ async fn a_duplicate_close_holds_the_peer_until_the_bound_or_a_stop() {
     );
     let held = deployment.device(
         &issuer,
-        "held",
+        crate::tests::user("held"),
         now,
         DAY,
         [3; 16],
@@ -1395,7 +1400,7 @@ async fn a_duplicate_close_behind_a_ping_survives_a_reset() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -1403,7 +1408,7 @@ async fn a_duplicate_close_behind_a_ping_survives_a_reset() {
     );
     let reset = deployment.device(
         &issuer,
-        "reset",
+        crate::tests::user("reset"),
         now,
         DAY,
         [2; 16],
@@ -1411,7 +1416,7 @@ async fn a_duplicate_close_behind_a_ping_survives_a_reset() {
     );
     let hung_up = deployment.device(
         &issuer,
-        "hung-up",
+        crate::tests::user("hung-up"),
         now,
         DAY,
         [3; 16],
@@ -1492,7 +1497,7 @@ async fn a_stale_or_unverified_list_is_neither_kept_nor_forwarded() {
     let foreign_issuer = foreign.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -1500,7 +1505,7 @@ async fn a_stale_or_unverified_list_is_neither_kept_nor_forwarded() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -1508,7 +1513,7 @@ async fn a_stale_or_unverified_list_is_neither_kept_nor_forwarded() {
     );
     let gamma = deployment.device(
         &issuer,
-        "gamma",
+        crate::tests::user("gamma"),
         now,
         DAY,
         [3; 16],
@@ -1572,7 +1577,7 @@ async fn a_dial_nobody_answers_or_without_an_identity_fails_typed() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -1602,7 +1607,7 @@ async fn a_peer_that_closes_before_its_hello_is_unreachable() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let peer = deployment.device(
         &issuer,
-        "peer",
+        crate::tests::user("peer"),
         now,
         DAY,
         [1; 16],
@@ -1610,7 +1615,7 @@ async fn a_peer_that_closes_before_its_hello_is_unreachable() {
     );
     let dialer = deployment.device(
         &issuer,
-        "dialer",
+        crate::tests::user("dialer"),
         now,
         DAY,
         [2; 16],
@@ -1663,7 +1668,7 @@ async fn a_seventeenth_inbound_connection_is_closed_at_accept() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -1671,7 +1676,7 @@ async fn a_seventeenth_inbound_connection_is_closed_at_accept() {
     );
     let peer = deployment.device(
         &issuer,
-        "peer",
+        crate::tests::user("peer"),
         now,
         DAY,
         [2; 16],
@@ -1724,7 +1729,7 @@ async fn a_peer_speaking_another_version_is_refused_both_ways() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -1732,7 +1737,7 @@ async fn a_peer_speaking_another_version_is_refused_both_ways() {
     );
     let future = deployment.device(
         &issuer,
-        "future",
+        crate::tests::user("future"),
         now,
         DAY,
         [2; 16],
@@ -1810,7 +1815,7 @@ async fn a_large_frame_arriving_between_pings_reaches_the_node_whole() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -1818,7 +1823,7 @@ async fn a_large_frame_arriving_between_pings_reaches_the_node_whole() {
     );
     let sender = deployment.device(
         &issuer,
-        "sender",
+        crate::tests::user("sender"),
         now,
         DAY,
         [2; 16],
@@ -1881,7 +1886,7 @@ async fn a_link_closes_when_its_peer_certificate_passes_its_deadline() {
     // link lands four seconds out.
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now - Duration::from_secs(400),
         Duration::from_secs(104),
         [1; 16],
@@ -1889,7 +1894,7 @@ async fn a_link_closes_when_its_peer_certificate_passes_its_deadline() {
     );
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [2; 16],
@@ -1944,7 +1949,7 @@ async fn a_renewal_certificate_keeps_the_link_past_the_old_deadline() {
     // link lands four seconds out.
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now - Duration::from_secs(400),
         Duration::from_secs(104),
         [1; 16],
@@ -1952,7 +1957,7 @@ async fn a_renewal_certificate_keeps_the_link_past_the_old_deadline() {
     );
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [2; 16],
@@ -2009,7 +2014,7 @@ async fn a_certificate_for_another_key_closes_with_protocol() {
 
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [1; 16],
@@ -2017,7 +2022,7 @@ async fn a_certificate_for_another_key_closes_with_protocol() {
     );
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [2; 16],
@@ -2025,7 +2030,7 @@ async fn a_certificate_for_another_key_closes_with_protocol() {
     );
     let carol = deployment.device(
         &issuer,
-        "carol",
+        crate::tests::user("carol"),
         now,
         DAY,
         [3; 16],
@@ -2100,7 +2105,7 @@ async fn a_revoked_renewed_chain_closes_with_peer_revoked() {
 
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [1; 16],
@@ -2108,7 +2113,7 @@ async fn a_revoked_renewed_chain_closes_with_peer_revoked() {
     );
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [2; 16],
@@ -2212,7 +2217,7 @@ async fn a_stopped_node_dials_nobody() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -2220,7 +2225,7 @@ async fn a_stopped_node_dials_nobody() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -2247,7 +2252,7 @@ async fn a_node_with_its_links_off_dials_nobody() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -2255,7 +2260,7 @@ async fn a_node_with_its_links_off_dials_nobody() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -2296,7 +2301,7 @@ async fn a_node_with_its_links_off_refuses_incoming_links() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -2304,7 +2309,7 @@ async fn a_node_with_its_links_off_refuses_incoming_links() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -2364,7 +2369,7 @@ async fn closing_a_node_s_links_keeps_its_listener_serving() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -2372,7 +2377,7 @@ async fn closing_a_node_s_links_keeps_its_listener_serving() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -2482,7 +2487,7 @@ async fn a_dial_socket_passes_through_its_prep_before_its_connect() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -2490,7 +2495,7 @@ async fn a_dial_socket_passes_through_its_prep_before_its_connect() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -2522,7 +2527,7 @@ async fn a_refusing_prep_refuses_the_dial_as_unreachable() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -2530,7 +2535,7 @@ async fn a_refusing_prep_refuses_the_dial_as_unreachable() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -2570,7 +2575,7 @@ async fn a_kept_list_from_a_dn_sibling_issuer_does_not_refuse_the_link() {
     let issuer_b = deployment.add_issuer(now, [2; 16]);
     let alice = deployment.device(
         &issuer_a,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -2578,7 +2583,7 @@ async fn a_kept_list_from_a_dn_sibling_issuer_does_not_refuse_the_link() {
     );
     let bob = deployment.device(
         &issuer_b,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -2777,7 +2782,7 @@ async fn linked_stands_its_live_peers_and_a_close_drops_one() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -2785,7 +2790,7 @@ async fn linked_stands_its_live_peers_and_a_close_drops_one() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -2855,7 +2860,7 @@ async fn a_duplicate_close_holds_the_peer_in_the_link_read() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -2863,7 +2868,7 @@ async fn a_duplicate_close_holds_the_peer_in_the_link_read() {
     );
     let gone = deployment.device(
         &issuer,
-        "gone",
+        crate::tests::user("gone"),
         now,
         DAY,
         [2; 16],
@@ -2947,7 +2952,7 @@ async fn a_duplicate_close_then_a_redial_reports_link_replaced_on_both_sides() {
 
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -2955,7 +2960,7 @@ async fn a_duplicate_close_then_a_redial_reports_link_replaced_on_both_sides() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -3029,7 +3034,7 @@ async fn the_hello_bound_drops_a_held_peer_in_the_link_read() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -3037,7 +3042,7 @@ async fn the_hello_bound_drops_a_held_peer_in_the_link_read() {
     );
     let gone = deployment.device(
         &issuer,
-        "gone",
+        crate::tests::user("gone"),
         now,
         DAY,
         [2; 16],
@@ -3221,7 +3226,7 @@ async fn a_manifest_over_the_row_bound_is_refused_both_ways() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -3229,7 +3234,7 @@ async fn a_manifest_over_the_row_bound_is_refused_both_ways() {
     );
     let over = deployment.device(
         &issuer,
-        "over",
+        crate::tests::user("over"),
         now,
         DAY,
         [2; 16],
@@ -3323,7 +3328,7 @@ async fn linked_nodes_deliver_each_exchange_message_in_order_naming_the_sender()
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -3331,7 +3336,7 @@ async fn linked_nodes_deliver_each_exchange_message_in_order_naming_the_sender()
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -3378,7 +3383,7 @@ async fn a_send_to_an_unlinked_peer_is_refused() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alice = deployment.device(
         &issuer,
-        "alice",
+        crate::tests::user("alice"),
         now,
         DAY,
         [1; 16],
@@ -3386,7 +3391,7 @@ async fn a_send_to_an_unlinked_peer_is_refused() {
     );
     let bob = deployment.device(
         &issuer,
-        "bob",
+        crate::tests::user("bob"),
         now,
         DAY,
         [2; 16],
@@ -3449,7 +3454,7 @@ async fn a_sender_blocked_on_a_full_exchange_queue_is_released_when_the_link_clo
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -3457,7 +3462,7 @@ async fn a_sender_blocked_on_a_full_exchange_queue_is_released_when_the_link_clo
     );
     let raw_dev = deployment.device(
         &issuer,
-        "raw",
+        crate::tests::user("raw"),
         now,
         DAY,
         [2; 16],
@@ -3595,7 +3600,7 @@ async fn an_exchange_message_before_the_hello_refuses_the_link() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let host = deployment.device(
         &issuer,
-        "host",
+        crate::tests::user("host"),
         now,
         DAY,
         [1; 16],
@@ -3603,7 +3608,7 @@ async fn an_exchange_message_before_the_hello_refuses_the_link() {
     );
     let raw_dev = deployment.device(
         &issuer,
-        "raw",
+        crate::tests::user("raw"),
         now,
         DAY,
         [2; 16],
@@ -3611,7 +3616,7 @@ async fn an_exchange_message_before_the_hello_refuses_the_link() {
     );
     let late = deployment.device(
         &issuer,
-        "late",
+        crate::tests::user("late"),
         now,
         DAY,
         [3; 16],
@@ -3696,7 +3701,7 @@ async fn a_linked_peer_reports_the_bot_list_its_leaf_carries() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -3704,7 +3709,7 @@ async fn a_linked_peer_reports_the_bot_list_its_leaf_carries() {
     );
     let beta = deployment.device_with_bot_list(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -3753,7 +3758,7 @@ async fn a_link_up_reports_the_peer_key_its_certificate_proved() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -3761,7 +3766,7 @@ async fn a_link_up_reports_the_peer_key_its_certificate_proved() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],
@@ -3810,7 +3815,7 @@ async fn closing_one_peer_ends_its_link_on_both_sides() {
     let issuer = deployment.add_issuer(now, [1; 16]);
     let alpha = deployment.device(
         &issuer,
-        "alpha",
+        crate::tests::user("alpha"),
         now,
         DAY,
         [1; 16],
@@ -3818,7 +3823,7 @@ async fn closing_one_peer_ends_its_link_on_both_sides() {
     );
     let beta = deployment.device(
         &issuer,
-        "beta",
+        crate::tests::user("beta"),
         now,
         DAY,
         [2; 16],

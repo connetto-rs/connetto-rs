@@ -1,18 +1,13 @@
 //! One contract for every deployment-owned table connetto reads through a
 //! trait (R98).
 //!
-//! [`ConnettoSchema`] names one member per table set, each tied to the same
-//! `Id`, so a deployment that omits one does not compile and no two disagree
-//! on the identity type. [`connetto_schema!`](crate::connetto_schema) emits
-//! the default tables and the impl. A deployment with its own tables
-//! implements the member traits by hand and names them here.
+//! [`ConnettoSchema`] names every table set with `rosetta_uuid::Uuid` user identities. [`connetto_schema!`](crate::connetto_schema) emits the default tables and implementation.
 //!
 //! ```
 //! connetto_server::connetto_schema! {
 //!     pub struct AppSchema;
-//!     id: String => diesel::sql_types::Text,
 //!     audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-//!     audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+//!     audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
 //! }
 //! ```
 //!
@@ -29,9 +24,8 @@
 //!
 //! connetto_server::connetto_schema! {
 //!     pub struct AppSchema;
-//!     id: String => diesel::sql_types::Text,
 //!     audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-//!     audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+//!     audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
 //!     device_descriptor: AppDevice {
 //!         name: diesel::sql_types::Text,
 //!         model: diesel::sql_types::Nullable<diesel::sql_types::Text>,
@@ -51,9 +45,8 @@
 //!
 //! connetto_server::connetto_schema! {
 //!     pub struct AppSchema;
-//!     id: String => diesel::sql_types::Text,
 //!     audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-//!     audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+//!     audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
 //!     session_descriptor: AppSession { place: diesel::sql_types::Text },
 //! }
 //! ```
@@ -68,9 +61,8 @@
 //!
 //! connetto_server::connetto_schema! {
 //!     pub struct AppSchema;
-//!     id: String => diesel::sql_types::Text,
 //!     audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-//!     audit_ddl: connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+//!     audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
 //!     device_descriptor: AppDevice { nickname: diesel::sql_types::Text },
 //! }
 //! ```
@@ -85,7 +77,6 @@
 //! struct NoBans;
 //!
 //! impl connetto_server::schema::ConnettoSchema for NoBans {
-//!     type Id = String;
 //!     type Auth = ConnettoAuthSchema;
 //!     type Writers = ConnettoWriters;
 //!     type Audit = ConnettoAudit;
@@ -108,7 +99,6 @@
 //! struct Complete;
 //!
 //! impl connetto_server::schema::ConnettoSchema for Complete {
-//!     type Id = String;
 //!     type Auth = ConnettoAuthSchema;
 //!     type Writers = ConnettoWriters;
 //!     type Audit = ConnettoAudit;
@@ -128,36 +118,24 @@ use crate::bots::ConnettoBotSchema;
 use crate::device_cert::ConnettoEnrolmentSchema;
 use crate::writer_schema::ConnettoWriterSchema;
 
-/// Every deployment-owned table set connetto reads through a trait, under one
-/// identity type.
+/// Every deployment-owned table set.
 pub trait ConnettoSchema: Send + Sync + 'static {
-    /// The deployment's typed user id, the one every member carries. It
-    /// parses from the text a deployment's SQL functions answer with, such as
-    /// a file's owner (R79 decision 17).
-    type Id: serde::Serialize
-        + serde::de::DeserializeOwned
-        + Clone
-        + core::fmt::Display
-        + core::str::FromStr
-        + Send
-        + Sync
-        + 'static;
     /// The login sessions and provider tokens.
-    type Auth: ConnettoStoreSchema<Id = Self::Id>;
+    type Auth: ConnettoStoreSchema;
     /// The writer's applied frontier and its settled entries (R75).
-    type Writers: ConnettoWriterSchema<Id = Self::Id>;
+    type Writers: ConnettoWriterSchema;
     /// The audit log of access changes.
-    type Audit: ConnettoAuditSchema<Id = Self::Id>;
+    type Audit: ConnettoAuditSchema;
     /// The ban list.
-    type Bans: ConnettoBanSchema<Id = Self::Id>;
+    type Bans: ConnettoBanSchema;
     /// The push bindings and foreground leases.
-    type Push: crate::push::ConnettoPushSchema<Id = Self::Id>;
+    type Push: crate::push::ConnettoPushSchema;
     /// The device enrolments, their certificates and the revocation-list
     /// numbers (R74).
-    type Enrolments: ConnettoEnrolmentSchema<Id = Self::Id>;
+    type Enrolments: ConnettoEnrolmentSchema;
     /// The bot registry: the registration codes, the bots, their list
     /// versions and the installations (R91).
-    type Bots: ConnettoBotSchema<Id = Self::Id>;
+    type Bots: ConnettoBotSchema;
     /// The file server's manifests and chunk registry.
     #[cfg(feature = "content")]
     type Files: connetto_file_server::ConnettoFileSchema;
@@ -166,10 +144,8 @@ pub trait ConnettoSchema: Send + Sync + 'static {
 /// Composes the application, registry, bookkeeping and private audit catalog.
 #[must_use]
 pub fn engine_ddl<D: ConnettoSchema>(pg_ddl: &str, devices: bool) -> String {
-    let mut ddl = connetto_translate::with_bookkeeping::<<D::Bots as ConnettoBotSchema>::IdSql>(
-        &connetto_translate::with_registry::<<D::Bots as ConnettoBotSchema>::IdSql>(pg_ddl),
-        devices,
-    );
+    let mut ddl =
+        connetto_translate::with_bookkeeping(&connetto_translate::with_registry(pg_ddl), devices);
     ddl.push('\n');
     ddl.push_str(D::Audit::CATALOG_DDL);
     if !ddl.trim_end().ends_with(';') {
@@ -192,10 +168,7 @@ pub fn catalog<D: ConnettoSchema>(
     documents: connetto_translate::Documents<'_>,
     devices: bool,
 ) -> Result<String, connetto_translate::SchemaError> {
-    let cap = connetto_translate::cap_policies::<<D::Bots as ConnettoBotSchema>::IdSql>(
-        documents.schema(),
-        documents.policies(),
-    )?;
+    let cap = connetto_translate::cap_policies(documents.schema(), documents.policies())?;
     let mut sql = engine_ddl::<D>(documents.schema(), devices);
     for document in [documents.roles(), documents.policies(), cap.as_str()] {
         if document.trim().is_empty() {
@@ -222,27 +195,25 @@ pub fn catalog<D: ConnettoSchema>(
 macro_rules! connetto_schema {
     (
         $vis:vis struct $name:ident;
-        id: $id:ty => $id_sql:ty,
         audit_row_key: $pk:ty => $pk_sql:ty,
         audit_ddl: $ddl:expr
         $(, device_descriptor: $($desc:ident)::+ { $($field:ident : $field_sql:ty),* $(,)? })?
         $(, session_descriptor: $($sdesc:ident)::+ { $($sfield:ident : $sfield_sql:ty),* $(,)? })?
         $(,)?
     ) => {
-        $crate::connetto_auth_tables!($id, $id_sql; $($($sdesc)::+ { $($sfield : $sfield_sql),* })?);
-        $crate::connetto_writers_table!($id, $id_sql);
-        $crate::connetto_audit_table!($id, $id_sql, $pk, $pk_sql, $ddl);
-        $crate::connetto_ban_table!($id, $id_sql);
-        $crate::connetto_push_table!($id, $id_sql);
-        $crate::connetto_enrolment_tables!($id, $id_sql; $($($desc)::+ { $($field : $field_sql),* })?);
-        $crate::connetto_bots_tables!($id, $id_sql);
+        $crate::connetto_auth_tables!($($($sdesc)::+ { $($sfield : $sfield_sql),* })?);
+        $crate::connetto_writers_table!();
+        $crate::connetto_audit_table!($pk, $pk_sql, $ddl);
+        $crate::connetto_ban_table!();
+        $crate::connetto_push_table!();
+        $crate::connetto_enrolment_tables!($($($desc)::+ { $($field : $field_sql),* })?);
+        $crate::connetto_bots_tables!();
 
         /// The deployment's tables, every member named.
         #[derive(Debug, Clone, Copy, Default)]
         $vis struct $name;
 
         impl $crate::schema::ConnettoSchema for $name {
-            type Id = $id;
             type Auth = ConnettoAuthSchema;
             type Writers = ConnettoWriters;
             type Audit = ConnettoAudit;

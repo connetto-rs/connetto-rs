@@ -11,6 +11,7 @@ use connetto_server::{
     HookFuture, NewBan, SessionsEnded, VerifiedClaims, pg_ban_store,
 };
 use connetto_test_harness::Fixture;
+use connetto_test_harness::ids;
 use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _};
 use tokio::sync::mpsc;
@@ -22,7 +23,7 @@ const BOUND: Duration = Duration::from_secs(30);
 diesel::table! {
     hook_ends (session) {
         session -> Uuid,
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
@@ -31,7 +32,7 @@ struct EndingHooks {
     told: Arc<Told<ConnettoDefaults>>,
     refuse: AtomicBool,
     refuse_erasure: AtomicBool,
-    seen: Mutex<Vec<(String, Vec<SessionId>, EndCause)>>,
+    seen: Mutex<Vec<(rosetta_uuid::Uuid, Vec<SessionId>, EndCause)>>,
     attempted: tokio::sync::Notify,
 }
 
@@ -57,24 +58,24 @@ impl AuthHooks<ConnettoDefaults> for EndingHooks {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         self.told.user_for(transaction, claims)
     }
 
     fn sessions_ended<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        ended: &'a SessionsEnded<'a, String>,
+        ended: &'a SessionsEnded<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             self.seen.lock().expect("hook observations").push((
-                ended.user_id.clone(),
+                *ended.user_id,
                 ended.sessions.to_vec(),
                 ended.cause,
             ));
             assert_ne!(ended.sessions.len(), 0, "an end names its sessions");
             for session in ended.sessions {
-                let (owner, revoked): (String, bool) = connetto_sessions::table
+                let (owner, revoked): (rosetta_uuid::Uuid, bool) = connetto_sessions::table
                     .find(session.as_uuid())
                     .select((connetto_sessions::user_id, connetto_sessions::revoked))
                     .first(transaction)
@@ -102,7 +103,7 @@ impl AuthHooks<ConnettoDefaults> for EndingHooks {
     fn person_erased<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        person: &'a String,
+        person: &'a rosetta_uuid::Uuid,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             use connetto_server::defaults::connetto_device_enrolments;
@@ -137,7 +138,7 @@ impl AuthHooks<ConnettoDefaults> for EndingHooks {
 /// Provision the application's transactional writes.
 async fn provision(fixture: &Fixture) {
     fixture
-        .setup(&["CREATE TABLE hook_ends (session UUID PRIMARY KEY, owner TEXT NOT NULL)"])
+        .setup(&["CREATE TABLE hook_ends (session UUID PRIMARY KEY, owner UUID NOT NULL)"])
         .await;
 }
 
@@ -162,7 +163,7 @@ async fn signed_in(notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults
 /// Assert one account's ended-session notice without depending on row order.
 async fn ended_notice(
     notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults>>,
-    owner: &str,
+    owner: &rosetta_uuid::Uuid,
     expected: &[SessionId],
     expected_cause: EndCause,
 ) {
@@ -174,7 +175,7 @@ async fn ended_notice(
     else {
         panic!("expected session end");
     };
-    assert_eq!(user_id, owner);
+    assert_eq!(&user_id, owner);
     assert_eq!(cause, expected_cause);
     assert_eq!(sessions.len(), expected.len());
     assert!(expected.iter().all(|session| sessions.contains(session)));
@@ -203,7 +204,7 @@ async fn service_path(path: ServicePath, cause: EndCause) {
         pg_ban_store::<ConnettoDefaults>()
             .impose(
                 &mut fixture.admin().get().await.expect("owner connection"),
-                NewBan::starting_now(login.user_id.clone(), session, "test ban".to_owned(), None),
+                NewBan::starting_now(login.user_id, session, "test ban".to_owned(), None),
             )
             .await
             .expect("ban");
@@ -239,7 +240,7 @@ async fn service_path(path: ServicePath, cause: EndCause) {
         }
         assert_eq!(
             hooks.seen.lock().expect("observations").last(),
-            Some(&(login.user_id.clone(), vec![session], cause))
+            Some(&(login.user_id, vec![session], cause))
         );
     }
 }
@@ -278,7 +279,7 @@ async fn database_restore_ends_once_per_account_in_one_transaction() {
     let mut accounts = Vec::new();
     for subject in ["alice", "bob"] {
         let mut sessions = Vec::new();
-        let mut owner = String::new();
+        let mut owner = rosetta_uuid::Uuid::from(uuid::Uuid::nil());
         for _ in 0..2 {
             owner = service
                 .login(&identity(subject), origin())
@@ -300,7 +301,7 @@ async fn database_restore_ends_once_per_account_in_one_transaction() {
     hooks.seen.lock().expect("observations").clear();
     hooks.refuse.store(false, Ordering::Release);
     assert_eq!(store.revoke_every_session().await.expect("restore"), 4);
-    accounts.sort_by(|left, right| left.0.cmp(&right.0));
+    accounts.sort_by_key(|left| left.0);
     for (owner, sessions) in &accounts {
         ended_notice(&mut notices, owner, sessions, EndCause::DatabaseRestored).await;
         for session in sessions {
@@ -316,7 +317,7 @@ async fn database_restore_ends_once_per_account_in_one_transaction() {
 /// the enrolment table.
 async fn seed_devices(
     pool: &diesel_async::pooled_connection::bb8::Pool<AsyncPgConnection>,
-    owner: &str,
+    owner: &rosetta_uuid::Uuid,
     sessions: [SessionId; 2],
 ) {
     use connetto_server::defaults::connetto_device_enrolments;
@@ -375,12 +376,12 @@ async fn handle_path(path: HandlePath, cause: EndCause) {
     )
     .await
     .expect("build");
-    let owner = "alice".to_owned();
+    let owner = ids::user("alice");
     let [first, second, bystander] =
         std::array::from_fn(|_| SessionId::from_uuid(uuid::Uuid::new_v4()));
     fixture.live_session(&owner, first).await;
     fixture.live_session(&owner, second).await;
-    fixture.live_session("bob", bystander).await;
+    fixture.live_session(&ids::user("bob"), bystander).await;
     let store = DbAuthStore::<ConnettoDefaults>::new(
         pool.clone(),
         AuthConfig::default().refresh_lifetimes(),
@@ -458,7 +459,7 @@ async fn assert_accepted(
     fixture: &Fixture,
     store: &DbAuthStore<ConnettoDefaults>,
     notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults>>,
-    owner: &str,
+    owner: &rosetta_uuid::Uuid,
     sessions: [SessionId; 2],
     expected: &[SessionId],
     cause: EndCause,
@@ -476,7 +477,7 @@ async fn assert_accepted(
             let CommittedNotice::DeviceRevoked { user_id, key } = notice(notices).await else {
                 panic!("expected device revocation");
             };
-            assert_eq!(user_id, owner);
+            assert_eq!(&user_id, owner);
             revoked.push(key);
         }
         assert_ne!(revoked[0], revoked[1]);
@@ -528,7 +529,7 @@ async fn guard_ban_and_session_ends_share_the_transaction() {
     fixture.provision_auth_tables().await;
     fixture.setup(&[
         "DROP TABLE IF EXISTS connetto_bans",
-        "CREATE TABLE connetto_bans (user_id TEXT PRIMARY KEY, session UUID NOT NULL, reason TEXT NOT NULL, banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
+        "CREATE TABLE connetto_bans (user_id UUID PRIMARY KEY, session UUID NOT NULL, reason TEXT NOT NULL, banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
     ]).await;
     provision(&fixture).await;
     let (hooks, mut notices) = EndingHooks::channel();

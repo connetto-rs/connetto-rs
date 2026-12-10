@@ -49,10 +49,7 @@ const QUERY: &str = "SELECT * FROM orders WHERE quantity > 0";
 /// decision 11). A publication row for a table outside the catalog wedges the
 /// change stream.
 fn catalog_ddl() -> String {
-    connetto_translate::with_bookkeeping::<connetto_core::bots::TextIds>(
-        &connetto_translate::with_registry::<connetto_core::bots::TextIds>(PG_DDL),
-        true,
-    )
+    connetto_translate::with_bookkeeping(&connetto_translate::with_registry(PG_DDL), true)
 }
 
 async fn exec(pool: &Pool<AsyncPgConnection>, sql: &str) {
@@ -221,8 +218,12 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "reader")
-                .with_grant(connetto_core::messages::Grant::new("user:reader")),
+            Handshake::new(PROTOCOL_VERSION, "reader").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("reader")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");

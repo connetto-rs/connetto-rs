@@ -35,18 +35,25 @@ async fn a_catchup_compresses_nothing_for_the_changes_it_walks() {
     // other connection is away have all been logged.
     let mut stayed = server.connect();
     stayed
-        .handshake_with("catchup-stayed", "user:alice#stayed")
+        .handshake_with(
+            "catchup-stayed",
+            "user:f7d8be13-2a72-5104-bd02-7a5964737a91#stayed",
+        )
         .await;
     stayed.subscribe("items", QUERY).await;
     stayed.expect_snapshot("items").await;
 
     let mut away = server.connect();
-    away.handshake_with("catchup-away", "user:alice#away").await;
+    away.handshake_with(
+        "catchup-away",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#away",
+    )
+    .await;
     away.subscribe("items", QUERY).await;
     away.expect_snapshot("items").await;
 
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (1, 'alice', 'before')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'before')")
         .await;
     stayed.wait_for_live(DELIVERY).await;
     let resume_from = away.wait_for_live(DELIVERY).await.cursor;
@@ -56,8 +63,13 @@ async fn a_catchup_compresses_nothing_for_the_changes_it_walks() {
     // log entry, which rides the change stream since the bookkeeping tables
     // joined the publication (R77 decision 11), is logged before `before`.
     let mut back = server.connect();
-    back.handshake_resuming("catchup-away", "user:alice#away", resume_from, Some(&[]))
-        .await;
+    back.handshake_resuming(
+        "catchup-away",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#away",
+        resume_from,
+        Some(&[]),
+    )
+    .await;
 
     fixture
         .exec(&format!(
@@ -68,7 +80,7 @@ async fn a_catchup_compresses_nothing_for_the_changes_it_walks() {
         .await;
     fixture
         .exec(&format!(
-            "INSERT INTO items (id, owner, label) VALUES ({}, 'alice', 'away')",
+            "INSERT INTO items (id, owner, label) VALUES ({}, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'away')",
             OTHERS + 2
         ))
         .await;

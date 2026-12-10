@@ -213,7 +213,7 @@ async fn connect_over<T: Transport + 'static>(
     let schema = SyncSchema::new(bundle()).with_shared_store(shared);
     ClientBuilder::new(schema, once(upstream))
         .signed_in(
-            HeldCredential::new(Grant::new(format!("user:{id}")), id)
+            HeldCredential::new(Grant::new(format!("user:{}", user(id))), &user(id))
                 .expect("a string identity serializes"),
         )
         .durable(
@@ -294,9 +294,10 @@ async fn seed_alice(storage: &ReplicaStorage) {
 #[wasm_bindgen_test]
 async fn a_second_identitys_late_tab_reads_the_first_identitys_shared_rows() {
     let storage = ReplicaStorage::install().await;
-    let alice_name = connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, "alice")
-        .expect("a replica name");
-    let bob_name = connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, "bob")
+    let alice_name =
+        connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, &user("alice"))
+            .expect("a replica name");
+    let bob_name = connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, &user("bob"))
         .expect("a replica name");
     for name in [
         alice_name.as_str(),
@@ -409,8 +410,9 @@ async fn a_second_identitys_late_tab_reads_the_first_identitys_shared_rows() {
 #[wasm_bindgen_test]
 async fn a_disabled_shared_store_never_serves_store_rows() {
     let storage = ReplicaStorage::install().await;
-    let carol_name = connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, "carol")
-        .expect("a replica name");
+    let carol_name =
+        connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, &user("carol"))
+            .expect("a replica name");
     storage.delete_db(&carol_name).expect("clear the entry");
     storage.reserve(2).await.expect("room in the pool");
 
@@ -499,8 +501,9 @@ impl Transport for Recording {
 #[wasm_bindgen_test]
 async fn a_tabs_write_to_a_shared_table_goes_upstream_in_first_write_order() {
     let storage = ReplicaStorage::install().await;
-    let dave_name = connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, "dave")
-        .expect("a replica name");
+    let dave_name =
+        connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, &user("dave"))
+            .expect("a replica name");
     for name in [dave_name.as_str(), shared_record().as_str()] {
         storage.delete_db(name).expect("clear the entry");
     }
@@ -554,4 +557,8 @@ async fn a_tabs_write_to_a_shared_table_goes_upstream_in_first_write_order() {
         ["entries", "orders"],
         "the shared table's capture reaches the upload ahead of the private one"
     );
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

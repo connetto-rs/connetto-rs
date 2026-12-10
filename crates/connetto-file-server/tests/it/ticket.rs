@@ -25,7 +25,10 @@ async fn valid_read_ticket_verifies() {
     let token = signer.mint(&payload).unwrap();
     let decoded = verifier.verify_verb(&token, Verb::Read).unwrap();
     assert_eq!(decoded.file_id, payload.file_id);
-    assert_eq!(decoded.caller.identity(), Some("alice"));
+    assert_eq!(
+        decoded.caller.identity(),
+        Some(&crate::fixture::user("alice"))
+    );
 }
 
 #[tokio::test]
@@ -193,7 +196,10 @@ async fn content_signer_read_ticket_verifies() {
         .verify_verb(token, Verb::Read)
         .expect("read ticket must verify");
     assert_eq!(payload.file_id, file_id);
-    assert_eq!(payload.caller.identity(), Some("bob"));
+    assert_eq!(
+        payload.caller.identity(),
+        Some(&crate::fixture::user("bob"))
+    );
     assert_eq!(payload.verb, Verb::Read);
     assert_eq!(
         payload.ceiling,
@@ -265,7 +271,10 @@ async fn content_signer_write_ticket_verifies() {
         .verify_verb(token, Verb::Write)
         .expect("write ticket must verify");
     assert_eq!(payload.file_id, file_id);
-    assert_eq!(payload.caller.identity(), Some("carol"));
+    assert_eq!(
+        payload.caller.identity(),
+        Some(&crate::fixture::user("carol"))
+    );
     assert_eq!(payload.ceiling, declared_len);
 }
 

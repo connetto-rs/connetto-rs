@@ -27,7 +27,7 @@ async fn the_content_outbox_delete_never_rides_an_application_write() {
     let replica_dir = tempdir().expect("temp dir");
     let a = device(
         &replica_dir.path().join("a.sqlite"),
-        "user:alice#writer",
+        "user:f7d8be13-2a72-5104-bd02-7a5964737a91#writer",
         move || {
             let server = Arc::clone(&server);
             async move { Ok(server.attach()) }
@@ -67,7 +67,7 @@ async fn the_content_outbox_delete_never_rides_an_application_write() {
         diesel::insert_into(photos::table)
             .values((
                 photos::id.eq(2),
-                photos::owner.eq("bob"),
+                photos::owner.eq(connetto_test_harness::ids::user("bob").to_string()),
                 photos::content_id.eq::<Option<Vec<u8>>>(None),
                 photos::edited_at.eq("t1"),
             ))
@@ -110,10 +110,9 @@ async fn wait_for_app_row(fixture: &Fixture) {
         )
         .await
         .expect("read the application's own row");
-        if rows
-            .iter()
-            .any(|(_, owner)| owner.as_deref() == Some("bob"))
-        {
+        if rows.iter().any(|(_, owner)| {
+            owner.as_deref() == Some(connetto_test_harness::ids::user("bob").to_string().as_str())
+        }) {
             return;
         }
         assert!(

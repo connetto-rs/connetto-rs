@@ -23,7 +23,7 @@ mod durable;
 const DOCUMENT: &str = "-- connetto:major 1
 CREATE TABLE orders (
     id BIGINT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
+    owner_id UUID NOT NULL,
     quantity BIGINT NOT NULL
 );
 
@@ -35,11 +35,11 @@ CREATE POLICY orders_select ON orders
 
 CREATE POLICY orders_insert ON orders
     FOR INSERT
-    WITH CHECK (owner_id = current_setting('app.user_id', true));
+    WITH CHECK (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
 
 CREATE POLICY orders_delete ON orders
     FOR DELETE
-    USING (owner_id = current_setting('app.user_id', true));
+    USING (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
 
 CREATE TABLE order_log (
     order_id BIGINT PRIMARY KEY
@@ -58,7 +58,7 @@ CREATE TRIGGER orders_log AFTER INSERT ON orders
 CREATE TABLE fields (
     id BIGINT PRIMARY KEY,
     body TEXT NOT NULL,
-    editor_id TEXT
+    editor_id UUID
 );
 
 ALTER TABLE fields ENABLE ROW LEVEL SECURITY;
@@ -75,7 +75,7 @@ CREATE POLICY fields_update ON fields
 CREATE FUNCTION refuse_held_field() RETURNS TRIGGER AS $$
 BEGIN
     IF OLD.editor_id IS NOT NULL
-        AND OLD.editor_id <> current_setting('app.user_id', true) THEN
+        AND OLD.editor_id <> NULLIF(current_setting('app.user_id', true), '')::uuid THEN
         RAISE EXCEPTION 'field % is held by %', OLD.id, OLD.editor_id;
     END IF;
     RETURN NEW;
@@ -87,7 +87,7 @@ CREATE TRIGGER fields_held BEFORE UPDATE ON fields
 
 CREATE FUNCTION stamp_field_editor() RETURNS TRIGGER AS $$
 BEGIN
-    NEW.editor_id := current_setting('app.user_id', true);
+    NEW.editor_id := NULLIF(current_setting('app.user_id', true), '')::uuid;
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -105,7 +105,7 @@ const SEEDED: [(i64, &str, i64); 2] = [(1, "alice", 5), (2, "bob", 7)];
 diesel::table! {
     orders (id) {
         id -> BigInt,
-        owner_id -> Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         quantity -> BigInt,
     }
 }
@@ -120,7 +120,7 @@ diesel::table! {
     fields (id) {
         id -> BigInt,
         body -> Text,
-        editor_id -> Nullable<Text>,
+        editor_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -140,7 +140,13 @@ fn order_inserts(rows: &[(i64, &str, i64)]) -> Vec<Insert<SimpleTable, String, V
             Insert::from(table.clone())
                 .set(0, Value::Integer(id))
                 .expect("set id")
-                .set(1, Value::Text(owner.to_owned()))
+                .set(
+                    1,
+                    Value::Blob(
+                        AsRef::<[u8; 16]>::as_ref(&connetto_test_harness::ids::user(owner))
+                            .to_vec(),
+                    ),
+                )
                 .expect("set owner_id")
                 .set(2, Value::Integer(quantity))
                 .expect("set quantity")
@@ -163,7 +169,12 @@ fn builder() -> ClientBuilder<Script> {
 }
 
 fn snapshot() -> Snapshot {
-    Snapshot::new(ALICE, schema().version(), seed(&SEEDED)).expect("the identity serializes")
+    Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        schema().version(),
+        seed(&SEEDED),
+    )
+    .expect("the identity serializes")
 }
 
 fn open() -> ConnettoConnection<Script> {
@@ -173,7 +184,7 @@ fn open() -> ConnettoConnection<Script> {
         .expect("the standalone replica opens")
 }
 
-fn order_rows(connection: &mut SqliteConnection) -> Vec<(i64, String, i64)> {
+fn order_rows(connection: &mut SqliteConnection) -> Vec<(i64, rosetta_uuid::Uuid, i64)> {
     orders::table
         .order(orders::id)
         .load(connection)
@@ -188,9 +199,9 @@ fn logged(connection: &mut SqliteConnection) -> Vec<i64> {
         .expect("read the order log")
 }
 
-fn owned(rows: &[(i64, &str, i64)]) -> Vec<(i64, String, i64)> {
+fn owned(rows: &[(i64, &str, i64)]) -> Vec<(i64, rosetta_uuid::Uuid, i64)> {
     rows.iter()
-        .map(|&(id, owner, quantity)| (id, owner.to_owned(), quantity))
+        .map(|&(id, owner, quantity)| (id, connetto_test_harness::ids::user(owner), quantity))
         .collect()
 }
 
@@ -202,7 +213,7 @@ fn insert_order(
     diesel::insert_into(orders::table)
         .values((
             orders::id.eq(id),
-            orders::owner_id.eq(owner),
+            orders::owner_id.eq(connetto_test_harness::ids::user(owner)),
             orders::quantity.eq(1),
         ))
         .execute(connection)
@@ -275,7 +286,12 @@ async fn an_accepted_write_is_final_with_its_derived_row() {
 #[test]
 fn a_snapshot_of_another_bundle_is_refused() {
     let other = support::bundle("CREATE TABLE elsewhere (id INTEGER PRIMARY KEY);").version();
-    let snapshot = Snapshot::new(ALICE, other.clone(), seed(&SEEDED)).expect("serializes");
+    let snapshot = Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        other.clone(),
+        seed(&SEEDED),
+    )
+    .expect("serializes");
     let Err(refused) = builder().standalone(snapshot).open_driven() else {
         panic!("a snapshot of another bundle must be refused");
     };
@@ -311,7 +327,7 @@ fn ownerless_seed() -> Vec<u8> {
 /// renames a seed before it lands.
 fn unsplit() -> SyncSchema {
     support::bundle(
-        "CREATE TABLE orders (id BIGINT PRIMARY KEY, owner_id TEXT NOT NULL, \
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, owner_id BLOB NOT NULL, \
          quantity BIGINT NOT NULL);",
     )
 }
@@ -319,8 +335,12 @@ fn unsplit() -> SyncSchema {
 #[test]
 fn a_seed_row_the_replica_refuses_refuses_the_boot() {
     for schema in [schema(), unsplit()] {
-        let snapshot =
-            Snapshot::new(ALICE, schema.version(), ownerless_seed()).expect("serializes");
+        let snapshot = Snapshot::new(
+            &connetto_test_harness::ids::user(ALICE),
+            schema.version(),
+            ownerless_seed(),
+        )
+        .expect("serializes");
         let Err(refused) = ClientBuilder::new(schema, NeverDial::<Script>::default())
             .standalone(snapshot)
             .open_driven()
@@ -337,7 +357,12 @@ fn a_seed_row_the_replica_refuses_refuses_the_boot() {
 #[test]
 fn a_seed_that_is_no_diffset_is_refused_where_it_lands() {
     let garbage = zstd::encode_all(&b"not a diffset"[..], 3).expect("compress the seed");
-    let snapshot = Snapshot::new(ALICE, unsplit().version(), garbage).expect("serializes");
+    let snapshot = Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        unsplit().version(),
+        garbage,
+    )
+    .expect("serializes");
     assert!(matches!(
         ClientBuilder::new(unsplit(), NeverDial::<Script>::default())
             .standalone(snapshot)
@@ -376,7 +401,7 @@ async fn a_running_client_reads_the_seed_and_follows_a_write() {
         .expect("the standalone client opens");
     let pump = tokio::spawn(pump);
     let client: &ConnettoClient<Script> = client.client();
-    let mut live: LiveQuery<(i64, String, i64)> = client
+    let mut live: LiveQuery<(i64, rosetta_uuid::Uuid, i64)> = client
         .watch(orders::table.order(orders::id))
         .await
         .expect("watch orders");
@@ -431,7 +456,7 @@ async fn a_count_follows_a_write() {
 async fn grouped_and_row_answers_follow_a_write() {
     let (client, pump) = running();
     let client = client.client();
-    let mut groups: LiveGroups<String, i64> = client
+    let mut groups: LiveGroups<rosetta_uuid::Uuid, i64> = client
         .watch_groups(
             orders::table
                 .group_by(orders::owner_id)
@@ -449,7 +474,10 @@ async fn grouped_and_row_answers_follow_a_write() {
         .expect("watch the doubled quantities");
     assert_eq!(
         groups.map(),
-        HashMap::from([("alice".to_owned(), 1), ("bob".to_owned(), 1)])
+        HashMap::from([
+            (connetto_test_harness::ids::user(ALICE), 1),
+            (connetto_test_harness::ids::user(BOB), 1)
+        ])
     );
     assert_eq!(doubled.rows(), vec![(1, 10), (2, 14)]);
     client
@@ -460,7 +488,10 @@ async fn grouped_and_row_answers_follow_a_write() {
     within(doubled.changed()).await;
     assert_eq!(
         groups.map(),
-        HashMap::from([("alice".to_owned(), 2), ("bob".to_owned(), 1)])
+        HashMap::from([
+            (connetto_test_harness::ids::user(ALICE), 2),
+            (connetto_test_harness::ids::user(BOB), 1)
+        ])
     );
     assert_eq!(doubled.rows(), vec![(1, 10), (2, 14), (3, 2)]);
     pump.abort();
@@ -470,7 +501,7 @@ async fn grouped_and_row_answers_follow_a_write() {
 async fn a_reset_restores_the_seed_while_live_queries_follow() {
     let (client, pump) = running();
     let client = client.client();
-    let mut live: LiveQuery<(i64, String, i64)> = client
+    let mut live: LiveQuery<(i64, rosetta_uuid::Uuid, i64)> = client
         .watch(orders::table.order(orders::id))
         .await
         .expect("watch orders");
@@ -505,9 +536,10 @@ fn a_reset_and_a_colleague_call_on_a_replica_with_a_server_are_refused() {
         Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
     ));
     assert!(matches!(
-        connection.write_as(&Colleague::person(BOB), |connection| insert_order(
-            connection, 3, BOB
-        )),
+        connection.write_as(
+            &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+            |connection| insert_order(connection, 3, BOB)
+        ),
         Err(ClientError::Standalone(StandaloneRefusal::NotStandalone))
     ));
 }
@@ -528,7 +560,7 @@ fn edit_field(
         .execute(connection)
 }
 
-fn field(connection: &mut SqliteConnection, id: i64) -> (String, Option<String>) {
+fn field(connection: &mut SqliteConnection, id: i64) -> (String, Option<rosetta_uuid::Uuid>) {
     fields::table
         .find(id)
         .select((fields::body, fields::editor_id))
@@ -540,11 +572,14 @@ fn field(connection: &mut SqliteConnection, id: i64) -> (String, Option<String>)
 fn a_colleague_write_skips_the_visitors_policy_and_fires_the_triggers() {
     let mut connection = open();
     connection
-        .write_as(&Colleague::person(BOB), |connection| {
-            insert_order(connection, 3, BOB)?;
-            insert_field(connection, 1)?;
-            edit_field(connection, 1, "bob's text")
-        })
+        .write_as(
+            &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+            |connection| {
+                insert_order(connection, 3, BOB)?;
+                insert_field(connection, 1)?;
+                edit_field(connection, 1, "bob's text")
+            },
+        )
         .expect("bob's write lands although the visitor's policy refuses it");
     assert_eq!(
         order_rows(connection.conn()),
@@ -553,7 +588,10 @@ fn a_colleague_write_skips_the_visitors_policy_and_fires_the_triggers() {
     assert_eq!(logged(connection.conn()), vec![3], "the log trigger fired");
     assert_eq!(
         field(connection.conn(), 1),
-        ("bob's text".to_owned(), Some(BOB.to_owned())),
+        (
+            "bob's text".to_owned(),
+            Some(connetto_test_harness::ids::user(BOB))
+        ),
         "the claim trigger stamped the colleague as the editor"
     );
     assert!(
@@ -565,10 +603,13 @@ fn a_colleague_write_skips_the_visitors_policy_and_fires_the_triggers() {
 #[test]
 fn the_visitors_caller_is_restored_after_a_failing_colleague_call() {
     let mut connection = open();
-    let failed = connection.write_as(&Colleague::person(BOB), |connection| {
-        insert_order(connection, 3, BOB)?;
-        insert_order(connection, 3, BOB)
-    });
+    let failed = connection.write_as(
+        &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+        |connection| {
+            insert_order(connection, 3, BOB)?;
+            insert_order(connection, 3, BOB)
+        },
+    );
     assert!(matches!(failed, Err(ClientError::Db(_))));
     assert_eq!(
         order_rows(connection.conn()),
@@ -586,9 +627,10 @@ fn the_visitors_caller_is_restored_after_a_failing_colleague_call() {
 fn a_recorded_colleague_write_names_what_it_changed_under_logical_names() {
     let mut connection = open();
     let (written, changeset) = connection
-        .write_as_recorded(&Colleague::person(BOB), |connection| {
-            insert_order(connection, 3, BOB).map(|_| "bob's order")
-        })
+        .write_as_recorded(
+            &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+            |connection| insert_order(connection, 3, BOB).map(|_| "bob's order"),
+        )
         .expect("bob's write lands");
     assert_eq!(written, "bob's order");
     let parsed = sqlite_diff_rs::ParsedDiffSet::parse(&changeset).expect("a changeset");
@@ -603,9 +645,10 @@ fn a_recorded_colleague_write_names_what_it_changed_under_logical_names() {
         ["order_log", "orders"],
         "the row and the row its trigger derived, under logical names"
     );
-    let refused = connection.write_as_recorded(&Colleague::person(BOB), |connection| {
-        insert_order(connection, 3, BOB)
-    });
+    let refused = connection.write_as_recorded(
+        &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+        |connection| insert_order(connection, 3, BOB),
+    );
     assert!(matches!(refused, Err(ClientError::Db(_))));
 }
 
@@ -613,11 +656,14 @@ fn a_recorded_colleague_write_names_what_it_changed_under_logical_names() {
 fn a_recorded_colleague_write_that_changes_no_row_names_nothing() {
     let mut connection = open();
     let (updated, changeset) = connection
-        .write_as_recorded(&Colleague::person(BOB), |connection| {
-            diesel::update(orders::table.filter(orders::id.eq(999)))
-                .set(orders::quantity.eq(5))
-                .execute(connection)
-        })
+        .write_as_recorded(
+            &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+            |connection| {
+                diesel::update(orders::table.filter(orders::id.eq(999)))
+                    .set(orders::quantity.eq(5))
+                    .execute(connection)
+            },
+        )
         .expect("a write matching no row lands");
     assert_eq!(updated, 0);
     assert_eq!(changeset, Vec::<u8>::new());
@@ -627,23 +673,28 @@ fn a_recorded_colleague_write_that_changes_no_row_names_nothing() {
 fn a_trigger_refuses_the_colleagues_write_to_a_field_the_visitor_holds() {
     let mut connection = open();
     connection
-        .write_as(&Colleague::person(BOB), |connection| {
-            insert_field(connection, 1)
-        })
+        .write_as(
+            &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+            |connection| insert_field(connection, 1),
+        )
         .expect("bob adds the field");
     connection
         .write(|connection| edit_field(connection, 1, "alice's text"))
         .expect("alice claims the field");
-    let refused = connection.write_as(&Colleague::person(BOB), |connection| {
-        edit_field(connection, 1, "bob's text")
-    });
+    let refused = connection.write_as(
+        &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+        |connection| edit_field(connection, 1, "bob's text"),
+    );
     assert!(
         matches!(refused, Err(ClientError::Db(_))),
         "got {refused:?}"
     );
     assert_eq!(
         field(connection.conn(), 1),
-        ("alice's text".to_owned(), Some(ALICE.to_owned()))
+        (
+            "alice's text".to_owned(),
+            Some(connetto_test_harness::ids::user(ALICE))
+        )
     );
 }
 
@@ -651,14 +702,15 @@ fn a_trigger_refuses_the_colleagues_write_to_a_field_the_visitor_holds() {
 async fn a_colleague_write_reaches_a_live_query() {
     let (client, pump) = running();
     let client = client.client();
-    let mut live: LiveQuery<(i64, String, i64)> = client
+    let mut live: LiveQuery<(i64, rosetta_uuid::Uuid, i64)> = client
         .watch(orders::table.order(orders::id))
         .await
         .expect("watch orders");
     client
-        .write_as(&Colleague::person(BOB), |connection| {
-            insert_order(connection, 3, BOB)
-        })
+        .write_as(
+            &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+            |connection| insert_order(connection, 3, BOB),
+        )
         .await
         .expect("bob's order");
     within(live.changed()).await;
@@ -671,13 +723,16 @@ async fn a_failing_colleague_write_through_a_running_client_lands_nothing() {
     let (client, pump) = running();
     let client = client.client();
     let failed = client
-        .write_as(&Colleague::person(BOB), |connection| {
-            insert_order(connection, 3, BOB)?;
-            insert_order(connection, 1, BOB)
-        })
+        .write_as(
+            &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+            |connection| {
+                insert_order(connection, 3, BOB)?;
+                insert_order(connection, 1, BOB)
+            },
+        )
         .await;
     assert!(matches!(failed, Err(ClientError::Db(_))), "got {failed:?}");
-    let rows: Vec<(i64, String, i64)> = client
+    let rows: Vec<(i64, rosetta_uuid::Uuid, i64)> = client
         .watch(orders::table.order(orders::id))
         .await
         .expect("watch orders")
@@ -690,7 +745,7 @@ async fn a_failing_colleague_write_through_a_running_client_lands_nothing() {
 fn an_app_colleague_writes_as_its_installation() {
     let mut connection = open();
     let app = Colleague::app(
-        "app-7",
+        &connetto_test_harness::ids::user("app-7"),
         &BotList::new([("fields".to_owned(), Verb::Update)]),
     );
     connection
@@ -701,7 +756,10 @@ fn an_app_colleague_writes_as_its_installation() {
         .expect("the app's write lands");
     assert_eq!(
         field(connection.conn(), 1),
-        ("the app's text".to_owned(), Some("app-7".to_owned())),
+        (
+            "the app's text".to_owned(),
+            Some(connetto_test_harness::ids::user("app-7"))
+        ),
         "the claim trigger stamped the installation as the editor"
     );
 }
@@ -709,15 +767,19 @@ fn an_app_colleague_writes_as_its_installation() {
 #[test]
 fn a_built_snapshot_boots_with_every_row_the_seed_wrote() {
     let snapshot = builder()
-        .build_snapshot(ALICE, |connection| {
-            connection.write_as(&Colleague::person(BOB), |connection| {
-                insert_order(connection, 2, BOB)?;
-                insert_field(connection, 1)?;
-                edit_field(connection, 1, "bob's text")
-            })?;
-            connection.write_as(&Colleague::person(ALICE), |connection| {
-                insert_order(connection, 1, ALICE)
-            })?;
+        .build_snapshot(&connetto_test_harness::ids::user(ALICE), |connection| {
+            connection.write_as(
+                &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+                |connection| {
+                    insert_order(connection, 2, BOB)?;
+                    insert_field(connection, 1)?;
+                    edit_field(connection, 1, "bob's text")
+                },
+            )?;
+            connection.write_as(
+                &Colleague::person(&connetto_test_harness::ids::user(ALICE)),
+                |connection| insert_order(connection, 1, ALICE),
+            )?;
             Ok(())
         })
         .expect("the snapshot builds");
@@ -736,13 +798,16 @@ fn a_built_snapshot_boots_with_every_row_the_seed_wrote() {
     );
     assert_eq!(
         field(connection.conn(), 1),
-        ("bob's text".to_owned(), Some(BOB.to_owned()))
+        (
+            "bob's text".to_owned(),
+            Some(connetto_test_harness::ids::user(BOB))
+        )
     );
 }
 
 #[test]
 fn a_seed_that_fails_builds_no_snapshot() {
-    let built = builder().build_snapshot(ALICE, |_| {
+    let built = builder().build_snapshot(&connetto_test_harness::ids::user(ALICE), |_| {
         Err(ClientError::Session("the seed refused".to_owned()))
     });
     assert!(
@@ -754,8 +819,12 @@ fn a_seed_that_fails_builds_no_snapshot() {
 
 #[test]
 fn a_snapshot_with_no_row_boots_empty_and_resets_empty() {
-    let empty =
-        Snapshot::new(ALICE, schema().version(), seed(&[])).expect("the identity serializes");
+    let empty = Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        schema().version(),
+        seed(&[]),
+    )
+    .expect("the identity serializes");
     let mut connection = builder()
         .standalone(empty)
         .open_driven()
@@ -773,8 +842,12 @@ fn a_snapshot_with_no_row_boots_empty_and_resets_empty() {
 #[test]
 fn a_seed_the_replica_cannot_apply_is_refused_at_open() {
     let unreadable = zstd::encode_all(&b"not a patchset"[..], 3).expect("compress the bytes");
-    let snapshot =
-        Snapshot::new(ALICE, schema().version(), unreadable).expect("the identity serializes");
+    let snapshot = Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        schema().version(),
+        unreadable,
+    )
+    .expect("the identity serializes");
     assert!(matches!(
         builder().standalone(snapshot).open_driven(),
         Err(ClientError::Apply(_))
@@ -783,8 +856,12 @@ fn a_seed_the_replica_cannot_apply_is_refused_at_open() {
 
 #[test]
 fn a_seed_that_does_not_decompress_is_refused_at_open() {
-    let snapshot = Snapshot::new(ALICE, schema().version(), b"not zstd".to_vec())
-        .expect("the identity serializes");
+    let snapshot = Snapshot::new(
+        &connetto_test_harness::ids::user(ALICE),
+        schema().version(),
+        b"not zstd".to_vec(),
+    )
+    .expect("the identity serializes");
     assert!(matches!(
         builder().standalone(snapshot).open_driven(),
         Err(ClientError::Compression(_))

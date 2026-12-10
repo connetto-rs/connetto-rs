@@ -274,7 +274,8 @@ async fn run_restore() {
         "alice's entries are offered from her first, the candidate is {candidate:?}"
     );
     assert_eq!(
-        candidate.account, alice_id,
+        candidate.account.to_string(),
+        alice_id,
         "the candidate names alice's account"
     );
     assert!(
@@ -308,17 +309,24 @@ async fn run_restore() {
         .get()
         .await
         .expect("admin connection");
-    let couriered: Vec<(Option<String>, Option<String>)> = diesel_async::RunQueryDsl::load(
-        auth_events::table
-            .filter(auth_events::op.eq(AuthOp::WriteCouriered))
-            .select((auth_events::user_id, auth_events::courier_user_id)),
-        &mut *conn,
-    )
-    .await
-    .expect("read the couriered audit rows");
+    let couriered: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
+        diesel_async::RunQueryDsl::load(
+            auth_events::table
+                .filter(auth_events::op.eq(AuthOp::WriteCouriered))
+                .select((auth_events::user_id, auth_events::courier_user_id)),
+            &mut *conn,
+        )
+        .await
+        .expect("read the couriered audit rows");
     assert_eq!(
         couriered,
-        vec![(Some(alice_id.clone()), Some(bob_id.clone())); candidate.seqs.len()],
+        vec![
+            (
+                Some(alice_id.parse().expect("a user UUID")),
+                Some(bob_id.parse().expect("a user UUID"))
+            );
+            candidate.seqs.len()
+        ],
         "one write_couriered row per entry, naming alice as author and bob as courier"
     );
     drop(conn);
@@ -473,7 +481,7 @@ async fn wait_pending_candidate(
 /// The server's notes are alice's two, each once.
 async fn assert_server_notes(fixture: &connetto_test_harness::Fixture, alice: &str) {
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let rows: Vec<(String, String, String)> = diesel_async::RunQueryDsl::load(
+    let rows: Vec<(String, Vec<u8>, String)> = diesel_async::RunQueryDsl::load(
         team_notes::table
             .select((team_notes::team_id, team_notes::author_id, team_notes::body))
             .order(team_notes::body.asc()),
@@ -481,6 +489,10 @@ async fn assert_server_notes(fixture: &connetto_test_harness::Fixture, alice: &s
     )
     .await
     .expect("read the notes");
+    let rows: Vec<(String, String, String)> = rows
+        .into_iter()
+        .map(|(team, author, body)| (team, uuid_text(&author), body))
+        .collect();
     let expected: Vec<(String, String, String)> = NOTES
         .iter()
         .map(|body| ("T2".to_owned(), alice.to_owned(), (*body).to_owned()))
@@ -872,14 +884,15 @@ async fn run_retired() {
         .get()
         .await
         .expect("admin connection");
-    let couriered: Vec<(Option<String>, Option<String>)> = diesel_async::RunQueryDsl::load(
-        auth_events::table
-            .filter(auth_events::op.eq(AuthOp::WriteCouriered))
-            .select((auth_events::user_id, auth_events::courier_user_id)),
-        &mut *conn,
-    )
-    .await
-    .expect("read the couriered audit rows");
+    let couriered: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
+        diesel_async::RunQueryDsl::load(
+            auth_events::table
+                .filter(auth_events::op.eq(AuthOp::WriteCouriered))
+                .select((auth_events::user_id, auth_events::courier_user_id)),
+            &mut *conn,
+        )
+        .await
+        .expect("read the couriered audit rows");
     assert!(
         couriered.is_empty(),
         "no write stands couriered, the audit holds {couriered:?}"
@@ -1107,7 +1120,7 @@ async fn assert_retired_notes(
     let until = Instant::now() + BOUND;
     loop {
         let mut conn = fixture.admin().get().await.expect("admin connection");
-        let rows: Vec<(String, String, String)> = diesel_async::RunQueryDsl::load(
+        let rows: Vec<(String, Vec<u8>, String)> = diesel_async::RunQueryDsl::load(
             team_notes::table
                 .select((team_notes::team_id, team_notes::author_id, team_notes::body))
                 .order(team_notes::body.asc()),
@@ -1115,6 +1128,10 @@ async fn assert_retired_notes(
         )
         .await
         .expect("read the notes");
+        let rows: Vec<(String, String, String)> = rows
+            .into_iter()
+            .map(|(team, author, body)| (team, uuid_text(&author), body))
+            .collect();
         let mut expected: Vec<(String, String, String)> = notes
             .iter()
             .map(|index| {

@@ -33,13 +33,13 @@ use connetto_test_harness::server_fixture::{PG_SERIAL, audit_ops, mint_tokens, r
 async fn minted(
     pool: &Pool<AsyncPgConnection>,
     session: connetto_server::SessionId,
-    user: &str,
+    user: &rosetta_uuid::Uuid,
     subject: &str,
     row: uuid::Uuid,
 ) {
     diesel_async::RunQueryDsl::execute(
         ConnettoAudit::audit_insert(
-            AuthEvent::new(session, Some(user.to_owned()), AuthOp::CapabilityMinted)
+            AuthEvent::new(session, Some(*user), AuthOp::CapabilityMinted)
                 .about_row("orders", vec![Value::Uuid(row)])
                 .about_key(subject),
         ),
@@ -397,11 +397,15 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
     for statement in [
         format!(
             "INSERT INTO connetto_bots (id, owner, name, public_key, list_version) \
-             VALUES ('{bot}', 'someone', 'Reminders', decode(repeat('00', 32), 'hex'), 1)"
+             VALUES ('{bot}', '{someone}', 'Reminders', decode(repeat('00', 32), 'hex'), 1)",
+            someone = connetto_test_harness::ids::user("someone"),
         ),
         format!(
             "INSERT INTO connetto_installations (id, bot, owner, accepted_version) \
-             VALUES ('mine', '{bot}', '{user}', 1), ('theirs', '{bot}', 'someone', 1)"
+             VALUES ('{mine}', '{bot}', '{user}', 1), ('{theirs}', '{bot}', '{someone}', 1)",
+            mine = connetto_test_harness::ids::user("mine"),
+            theirs = connetto_test_harness::ids::user("theirs"),
+            someone = connetto_test_harness::ids::user("someone"),
         ),
     ] {
         connetto_test_harness::server_fixture::exec(&served.pool, &statement).await;
@@ -423,7 +427,7 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
     assert_eq!(
         ended.installations,
         vec![InstalledApp {
-            installation: "mine".to_owned(),
+            installation: connetto_test_harness::ids::user("mine"),
             app: bot,
             app_name: "Reminders".to_owned(),
         }],

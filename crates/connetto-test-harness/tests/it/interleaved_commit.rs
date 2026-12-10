@@ -81,7 +81,7 @@ async fn an_older_transaction_committing_last_reaches_every_subscriber(older_row
         client
             .handshake_with(
                 &format!("interleaved-{device}"),
-                &format!("user:alice#{device}"),
+                &format!("user:f7d8be13-2a72-5104-bd02-7a5964737a91#{device}"),
             )
             .await;
         client.subscribe("items", QUERY).await;
@@ -94,14 +94,14 @@ async fn an_older_transaction_committing_last_reaches_every_subscriber(older_row
     for offset in 0..older_rows {
         older
             .batch_execute(&format!(
-                "INSERT INTO items (id, owner, label) VALUES ({}, 'alice', 'older')",
+                "INSERT INTO items (id, owner, label) VALUES ({}, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'older')",
                 100 + offset
             ))
             .await
             .expect("the older transaction's write");
     }
     fixture
-        .exec("INSERT INTO items (id, owner, label) VALUES (1, 'alice', 'newer')")
+        .exec("INSERT INTO items (id, owner, label) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'newer')")
         .await;
     older
         .batch_execute("COMMIT")

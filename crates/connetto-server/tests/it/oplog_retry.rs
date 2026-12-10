@@ -23,6 +23,7 @@ use connetto_server::{
     RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, Unseen, UnseenIds,
     pg_write_target,
 };
+use connetto_test_harness::ids;
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, RosterAuth, committed_at};
 use diesel::prelude::*;
 use diesel::sql_query;
@@ -48,7 +49,7 @@ fn connect_to(manager: &Arc<Manager>) -> Client {
     super::loopback_session::connect(|end| Arc::clone(manager).serve(end))
 }
 
-fn guard(seed: Duration, triggered: Duration) -> Arc<RequestGuard<String>> {
+fn guard(seed: Duration, triggered: Duration) -> Arc<RequestGuard> {
     Arc::new(RequestGuard::new(
         ThrottleConfig::default()
             .with_identified(TierLimits::identified().with_read_timeout(seed))
@@ -60,7 +61,7 @@ fn guard(seed: Duration, triggered: Duration) -> Arc<RequestGuard<String>> {
 fn manager_with_log(
     log: FlakyAppend,
     connector_pool: Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     snapshot_pool: Pool<AsyncPgConnection>,
     write_pool: Pool<AsyncPgConnection>,
 ) -> Arc<Manager> {
@@ -322,7 +323,7 @@ async fn a_refused_append_is_retried_with_the_held_record() {
             );
 
             let mut computed = connect_to(&manager);
-            computed.handshake_with("computed", "user:reader").await;
+            computed.handshake_with("computed", &format!("user:{}", ids::user("reader"))).await;
             computed
                 .subscribe("total", "SELECT COUNT(*) FROM counts")
                 .await;
@@ -333,7 +334,7 @@ async fn a_refused_append_is_retried_with_the_held_record() {
             assert_eq!(super::reexec::integer(&seed), 0);
 
             let mut rows = connect_to(&manager);
-            rows.handshake_with("rows", "user:watcher").await;
+            rows.handshake_with("rows", &format!("user:{}", ids::user("watcher"))).await;
             rows.subscribe("live", "SELECT * FROM counts").await;
             rows.expect_snapshot("live").await;
 
@@ -422,8 +423,9 @@ async fn a_stream_that_resumes_past_a_held_event_drops_what_it_owed() {
         pool.clone(),
     );
 
+    let reader = format!("user:{}", ids::user("reader"));
     let mut computed = connect_to(&manager);
-    computed.handshake_with("computed", "user:reader").await;
+    computed.handshake_with("computed", &reader).await;
     computed
         .subscribe("total", "SELECT COUNT(*) FROM counts")
         .await;
@@ -434,7 +436,8 @@ async fn a_stream_that_resumes_past_a_held_event_drops_what_it_owed() {
     assert_eq!(super::reexec::integer(&seed), 0);
 
     let mut rows = connect_to(&manager);
-    rows.handshake_with("rows", "user:watcher").await;
+    rows.handshake_with("rows", &format!("user:{}", ids::user("watcher")))
+        .await;
     rows.subscribe("live", "SELECT * FROM counts").await;
     rows.expect_snapshot("live").await;
 

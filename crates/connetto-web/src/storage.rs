@@ -400,9 +400,9 @@ pub fn replica_entry(prefix: &str, credential_name: &str) -> String {
 ///
 /// [`connetto_client::ClientError::Session`] when the identity cannot be
 /// serialized.
-pub fn replica_name<Id: serde::Serialize + ?Sized>(
+pub fn replica_name(
     prefix: &str,
-    user_id: &Id,
+    user_id: &rosetta_uuid::Uuid,
 ) -> Result<String, connetto_client::ClientError> {
     Ok(replica_entry(
         prefix,

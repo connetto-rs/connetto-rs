@@ -39,7 +39,7 @@ const PG_DDL: &str = "CREATE TABLE things (id INT PRIMARY KEY, body TEXT); \
 type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults>;
 
 /// The read limits one tier gets, as this test wants them.
-fn limits(page_bytes: u64, row_ceiling: u64, timeout: Duration) -> Arc<RequestGuard<String>> {
+fn limits(page_bytes: u64, row_ceiling: u64, timeout: Duration) -> Arc<RequestGuard> {
     let tier = TierLimits::identified()
         .with_page_bytes(page_bytes)
         .with_row_ceiling(row_ceiling)
@@ -54,7 +54,7 @@ fn limits(page_bytes: u64, row_ceiling: u64, timeout: Duration) -> Arc<RequestGu
 ///
 /// No CDC ingest and no replication slot: every assertion here is about the
 /// initial read, which the live path never touches.
-fn manager(fixture: &Fixture, guard: Arc<RequestGuard<String>>) -> Arc<Manager> {
+fn manager(fixture: &Fixture, guard: Arc<RequestGuard>) -> Arc<Manager> {
     let snapshot =
         PgSnapshotSource::from_ddl(fixture.admin().clone(), PG_DDL).expect("snapshot source");
     ManagerBuilder::new(
@@ -156,7 +156,12 @@ async fn a_read_over_the_budget_arrives_completely_in_pages() {
     let manager = manager(&fixture, limits(512, 32 * 1024, Duration::from_secs(30)));
 
     let mut client = connect(&manager);
-    client.handshake_with("pager", "user:pager").await;
+    client
+        .handshake_with(
+            "pager",
+            &format!("user:{}", connetto_test_harness::ids::user("pager")),
+        )
+        .await;
     client.subscribe("all", "SELECT * FROM things").await;
     let pages = drain_pages(&mut client, "all").await;
 
@@ -214,7 +219,12 @@ async fn a_read_keyed_by_a_date_or_time_arrives_completely_in_pages() {
 
     for (table, _, _) in tables {
         let mut client = connect(&manager);
-        client.handshake_with("pager", "user:pager").await;
+        client
+            .handshake_with(
+                "pager",
+                &format!("user:{}", connetto_test_harness::ids::user("pager")),
+            )
+            .await;
         client
             .subscribe(table, &format!("SELECT * FROM {table}"))
             .await;
@@ -254,7 +264,12 @@ async fn wide_rows_page_smaller_under_the_same_budget() {
     );
 
     let mut client = connect(&manager);
-    client.handshake_with("shapes", "user:shapes").await;
+    client
+        .handshake_with(
+            "shapes",
+            &format!("user:{}", connetto_test_harness::ids::user("shapes")),
+        )
+        .await;
     client.subscribe("n", "SELECT * FROM narrow").await;
     let narrow = drain_pages(&mut client, "n").await;
     client.subscribe("w", "SELECT * FROM things").await;
@@ -298,7 +313,12 @@ async fn a_row_above_the_ceiling_is_refused_and_the_log_names_three_numbers() {
             let manager = manager(&fixture, limits(8 * 1024, 4096, Duration::from_secs(30)));
 
             let mut client = connect(&manager);
-            client.handshake_with("wide", "user:wide").await;
+            client
+                .handshake_with(
+                    "wide",
+                    &format!("user:{}", connetto_test_harness::ids::user("wide")),
+                )
+                .await;
             client.subscribe("all", "SELECT * FROM things").await;
 
             let ControlMessage::NonFatalError(refusal) = client.next_control().await else {
@@ -354,7 +374,12 @@ async fn a_table_wider_than_the_ceiling_is_refused_before_the_read() {
             let manager = manager(&fixture, limits(8 * 1024, 64, Duration::from_secs(30)));
 
             let mut client = connect(&manager);
-            client.handshake_with("tooWide", "user:too-wide").await;
+            client
+                .handshake_with(
+                    "tooWide",
+                    &format!("user:{}", connetto_test_harness::ids::user("too-wide")),
+                )
+                .await;
             client.subscribe("all", "SELECT * FROM things").await;
 
             let ControlMessage::NonFatalError(refusal) = client.next_control().await else {
@@ -394,7 +419,12 @@ async fn a_sort_shaped_read_is_stopped_by_the_time_limit() {
             );
 
             let mut client = connect(&manager);
-            client.handshake_with("sorter", "user:sorter").await;
+            client
+                .handshake_with(
+                    "sorter",
+                    &format!("user:{}", connetto_test_harness::ids::user("sorter")),
+                )
+                .await;
             // `body` carries no index, so the plan sorts the whole table to return one
             // page of it.
             client
@@ -432,7 +462,12 @@ async fn read_refusals_are_byte_identical_across_causes() {
     let manager = manager(&fixture, limits(8 * 1024, 1, Duration::from_millis(1)));
 
     let mut client = connect(&manager);
-    client.handshake_with("causes", "user:causes").await;
+    client
+        .handshake_with(
+            "causes",
+            &format!("user:{}", connetto_test_harness::ids::user("causes")),
+        )
+        .await;
     client.subscribe("probe", "SELECT * FROM things").await;
     let ceiling = client.next_control().await;
     client
@@ -474,7 +509,12 @@ async fn a_refused_replacement_ends_the_subscription_instead_of_retrying() {
             );
 
             let mut client = connect(&serving);
-            client.handshake_with("replaced", "user:replaced").await;
+            client
+                .handshake_with(
+                    "replaced",
+                    &format!("user:{}", connetto_test_harness::ids::user("replaced")),
+                )
+                .await;
             client.subscribe("all", "SELECT * FROM things").await;
             let pages = drain_pages(&mut client, "all").await;
             assert!(!pages.is_empty(), "the first read is served");
@@ -544,7 +584,7 @@ mod aggregates {
     }
     /// A guard whose tier reads may take `seed` and whose triggered
     /// re-executions may take `triggered`.
-    fn guard(seed: Duration, triggered: Duration) -> Arc<RequestGuard<String>> {
+    fn guard(seed: Duration, triggered: Duration) -> Arc<RequestGuard> {
         Arc::new(RequestGuard::new(
             ThrottleConfig::default()
                 .with_identified(TierLimits::identified().with_read_timeout(seed))
@@ -553,7 +593,7 @@ mod aggregates {
         ))
     }
 
-    fn manager(fixture: &Fixture, guard: Arc<RequestGuard<String>>) -> Arc<Manager> {
+    fn manager(fixture: &Fixture, guard: Arc<RequestGuard>) -> Arc<Manager> {
         let pool = fixture.admin().clone();
         ManagerBuilder::new(
             Materializer::builder(PG_DDL)
@@ -624,7 +664,12 @@ mod aggregates {
         );
 
         let mut client = connect_to(&manager);
-        client.handshake_with("seeder", "user:seeder").await;
+        client
+            .handshake_with(
+                "seeder",
+                &format!("user:{}", connetto_test_harness::ids::user("seeder")),
+            )
+            .await;
         client
             .subscribe("cheapest", "SELECT MIN(n) FROM counts")
             .await;
@@ -656,7 +701,12 @@ mod aggregates {
                 );
 
                 let mut client = connect_to(&manager);
-                client.handshake_with("watcher", "user:watcher").await;
+                client
+                    .handshake_with(
+                        "watcher",
+                        &format!("user:{}", connetto_test_harness::ids::user("watcher")),
+                    )
+                    .await;
                 client
                     .subscribe("cheapest", "SELECT MIN(n) FROM counts")
                     .await;
@@ -706,7 +756,12 @@ mod aggregates {
         );
 
         let mut client = connect_to(&manager);
-        client.handshake_with("patient", "user:patient").await;
+        client
+            .handshake_with(
+                "patient",
+                &format!("user:{}", connetto_test_harness::ids::user("patient")),
+            )
+            .await;
         client
             .subscribe("cheapest", "SELECT MIN(n) FROM counts")
             .await;

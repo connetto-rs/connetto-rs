@@ -121,9 +121,12 @@ fn upstream_bundle() -> connetto_core::schema::SchemaBundle {
         ),
     );
     let demo = connetto_test_harness::stack::DEMO_DEPLOYMENT;
-    connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(&ddl, &policies, demo.roles, demo.reader_role),
-    )
+    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        &ddl,
+        &policies,
+        demo.roles,
+        demo.reader_role,
+    ))
     .unwrap_or_else(|err| panic!("translating the upstream schema: {err}"))
 }
 
@@ -255,8 +258,11 @@ async fn handshake_with(token: &str) -> Result<String, ClientError> {
     let data_dir = tempfile::tempdir().expect("a temp data dir");
     // No subscription, so nothing past the handshake is under test, and the
     // replica takes the upstream bundle the server answers with.
-    let credential = HeldCredential::new(Grant::new(token.to_owned()), token)
-        .expect("a held credential serializes its id");
+    let credential = HeldCredential::new(
+        Grant::new(token.to_owned()),
+        &connetto_test_harness::ids::user(token),
+    )
+    .expect("a held credential serializes its id");
     let key_store = super::support::key_store(&credential).await;
     let mut conn = ClientBuilder::new(
         SyncSchema::new(upstream_bundle()),

@@ -146,15 +146,15 @@ struct AcceptedRules {
     database: Option<Arc<LiveDatabase>>,
 }
 
-pub(crate) struct Coordinator<Id> {
-    auth: Authorization<Id>,
+pub(crate) struct Coordinator {
+    auth: Authorization,
     current: Mutex<AcceptedRules>,
     pool: Pool<AsyncPgConnection>,
 }
 
-impl<Id> Coordinator<Id> {
+impl Coordinator {
     pub(crate) fn new(
-        auth: Authorization<Id>,
+        auth: Authorization,
         rules: Rules,
         database: Option<Arc<LiveDatabase>>,
         pool: Pool<AsyncPgConnection>,
@@ -221,18 +221,18 @@ fn changed_since(
     }
 }
 
-struct Swap<Id> {
-    current: Authorization<Id>,
-    replacement: Authorization<Id>,
+struct Swap {
+    current: Authorization,
+    replacement: Authorization,
 }
 
-impl<Id: Send + Sync + 'static> RulesSwap for Swap<Id> {
+impl RulesSwap for Swap {
     fn install(self: Box<Self>) {
         self.current.replace_from(&self.replacement);
     }
 }
 
-impl<Id: Send + Sync + 'static> RulesFollower for Coordinator<Id> {
+impl RulesFollower for Coordinator {
     fn changed(&self, database: &LiveDatabase) -> Vec<String> {
         let current = self
             .current

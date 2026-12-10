@@ -1416,8 +1416,12 @@ async fn connect_client(
     // between "user:" and "#" as the identity, so these stay the same caller
     // while holding distinct durable handles, which is what two devices of
     // one person look like. Sharing a handle would supersede the older.
-    let credential =
-        super::support::held_grant(Grant::new(format!("user:token#{client_id}")), "token");
+    let credential = super::support::held_grant(
+        Grant::new(format!(
+            "user:938198f9-8fc3-50d8-9bc2-35a4df153963#{client_id}"
+        )),
+        "token",
+    );
     let store = super::support::key_store(&credential).await;
     let mut client = ClientBuilder::new(
         super::support::bundle(SQLITE_DDL),
@@ -4388,7 +4392,10 @@ async fn a_restart_reads_the_last_synced_value_from_the_resting_table() {
     server.abort();
 
     // Restart offline against the same file, before any server is reachable.
-    let credential = super::support::held_grant(Grant::new("user:token#resting"), "token");
+    let credential = super::support::held_grant(
+        Grant::new("user:938198f9-8fc3-50d8-9bc2-35a4df153963#resting"),
+        "token",
+    );
     let store = super::support::key_store(&credential).await;
     let conn = ClientBuilder::new(
         super::support::bundle(SQLITE_DDL),

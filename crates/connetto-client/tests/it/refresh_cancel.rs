@@ -75,7 +75,7 @@ async fn cancel_before_persistence(entry: RefreshEntry) {
                     axum::Json(serde_json::json!({
                         "access_token": "access",
                         "refresh_token": "rotated",
-                        "user_id": "account",
+                        "user_id": connetto_test_harness::ids::user("account"),
                         "session_expires_at": 1000
                     }))
                 },
@@ -93,11 +93,11 @@ async fn cancel_before_persistence(entry: RefreshEntry) {
         let mut refresh = Box::pin(async {
             match entry {
                 RefreshEntry::Access => authenticator
-                    .refresh_access::<String>()
+                    .refresh_access()
                     .await
                     .map(|session| session.access_token),
                 RefreshEntry::Acquire => authenticator
-                    .acquire::<String>()
+                    .acquire()
                     .await
                     .map(|session| session.access_token),
                 RefreshEntry::TokenSource => authenticator.token_source().token().await,
@@ -204,7 +204,7 @@ async fn a_second_refresh_waits_for_the_detached_exchange() {
                 axum::Json(serde_json::json!({
                     "access_token": "access",
                     "refresh_token": if token == "original" { "rotated" } else { "rotated-again" },
-                    "user_id": "account",
+                    "user_id": connetto_test_harness::ids::user("account"),
                     "session_expires_at": 1000
                 }))
             }),
@@ -225,14 +225,14 @@ async fn a_second_refresh_waits_for_the_detached_exchange() {
         };
         let first = authenticator();
         let second = authenticator();
-        let mut refresh = Box::pin(first.refresh_access::<String>());
+        let mut refresh = Box::pin(first.refresh_access());
         tokio::select! {
             biased;
             token = received.recv() => assert_eq!(token.as_deref(), Some("original")),
             result = &mut refresh => panic!("refresh completed before response {result:?}"),
         }
         drop(refresh);
-        let mut next = Box::pin(second.refresh_access::<String>());
+        let mut next = Box::pin(second.refresh_access());
         assert!(futures_util::poll!(&mut next).is_pending());
         response_release.notify_one();
         tokio::select! {

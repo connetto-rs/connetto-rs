@@ -222,11 +222,8 @@ impl WebClientBuilder {
     /// # Errors
     ///
     /// A [`BootError`] from the storage, replica, connect, or service setup.
-    pub async fn boot<Id>(self) -> Result<BootedSession<Id>, BootError>
-    where
-        Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
-    {
-        crate::workers::boot_db_worker::<Id>(self.build).await
+    pub async fn boot(self) -> Result<BootedSession, BootError> {
+        crate::workers::boot_db_worker(self.build).await
     }
 }
 
@@ -283,11 +280,8 @@ impl WebDurable {
     ///
     /// A [`BootError`] from the storage, unlock, sign-in, replica, connect,
     /// or service setup.
-    pub async fn boot<Id>(self) -> Result<BootedSession<Id>, BootError>
-    where
-        Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
-    {
-        crate::workers::boot_db_worker::<Id>(self.build).await
+    pub async fn boot(self) -> Result<BootedSession, BootError> {
+        crate::workers::boot_db_worker(self.build).await
     }
 }
 
@@ -306,11 +300,8 @@ impl WebStandalone {
     /// # Errors
     ///
     /// A [`BootError`] from the storage, key, replica, or service setup.
-    pub async fn boot<Id>(self) -> Result<crate::StandaloneSession<Id>, BootError>
-    where
-        Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
-    {
-        let (booted, hub) = crate::workers::boot_db_worker_with_hub::<Id>(self.build).await?;
+    pub async fn boot(self) -> Result<crate::StandaloneSession, BootError> {
+        let (booted, hub) = crate::workers::boot_db_worker_with_hub(self.build).await?;
         Ok(crate::StandaloneSession {
             booted,
             worker: crate::StandaloneWorker::new(hub),

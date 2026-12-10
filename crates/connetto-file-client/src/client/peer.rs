@@ -200,7 +200,7 @@ enum Job {
         manifest: Manifest,
         budget: u64,
         takes_over: bool,
-        owner: Option<String>,
+        owner: Option<rosetta_uuid::Uuid>,
     },
 }
 

@@ -18,11 +18,11 @@ use connetto_test_harness::server_fixture::{
 };
 
 mod unterminated {
-    const AUDIT_DDL: &str = connetto_server::connetto_audit_ddl!("TEXT", "UUID");
+    const AUDIT_DDL: &str = connetto_server::connetto_audit_ddl!("UUID");
 
     connetto_server::connetto_schema! {
         pub struct Deployment;
-        id: String => diesel::sql_types::Text,
+
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
         audit_ddl: AUDIT_DDL.split_at(AUDIT_DDL.len() - 1).0,
     }
@@ -31,7 +31,7 @@ mod unterminated {
 mod malformed {
     connetto_server::connetto_schema! {
         pub struct Deployment;
-        id: String => diesel::sql_types::Text,
+
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
         audit_ddl: "CREATE TABLE auth_events (",
     }

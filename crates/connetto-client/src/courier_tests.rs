@@ -41,9 +41,9 @@ fn version() -> SchemaVersion {
     main_version()
 }
 
-/// A major 2 replica with no wire and nothing queued.
+/// A major 2 replica signed in, with no wire and nothing queued.
 fn replica() -> Conn {
-    crate::drain::tests::replica_named("courier", crate::SyncTuning::default())
+    crate::drain::tests::replica_signed_in("courier", "courier-receiver")
 }
 
 /// Hold one entry of `author` at `seq` as `state`, its body the test's own
@@ -62,7 +62,7 @@ fn hold(
 fn author_of(author: [u8; 32]) -> PeerAuthor {
     PeerAuthor {
         key_id: author.to_vec(),
-        account: "courier-author".to_owned(),
+        account: connetto_test_harness::ids::user("courier-author"),
         bot_list: None,
     }
 }
@@ -725,7 +725,7 @@ async fn a_store_refused_undo_fails_provisional_and_courier_rulings() {
                 .batch_execute("DROP TRIGGER keep_items")
                 .expect("release the row guard");
             conn.retract_peer_entry(
-                &author_of(AUTHOR),
+                &author_of(AUTHOR).key_id,
                 &connetto_core::exchange::Retraction {
                     seq: 1,
                     cause: connetto_core::exchange::RetractCause::Abandoned,
@@ -1856,7 +1856,10 @@ async fn candidates_read_reports_bytes_and_last() {
     assert_eq!(candidates.len(), 1);
     let candidate = &candidates[0];
     assert_eq!(candidate.author, AUTHOR.to_vec());
-    assert_eq!(candidate.account, "courier-author");
+    assert_eq!(
+        candidate.account,
+        connetto_test_harness::ids::user("courier-author")
+    );
     assert_eq!(candidate.seqs, [1]);
     assert_eq!(candidate.bytes, 5);
     assert_eq!(candidate.last, Some(Verdict::Pending));
@@ -2223,7 +2226,7 @@ async fn a_cursor_of_another_length_is_skipped_in_the_candidates() {
         .batch_execute(&format!(
             "INSERT INTO _connetto_peer_cursor \
              (author, account, seq, head, offer, expires_at) \
-             VALUES (x'{short}', 'short', 0, zeroblob(32), x'', {CERT_END})",
+             VALUES (x'{short}', x'040ad190ddb652e0ad177b8894cf45e4', 0, zeroblob(32), x'', {CERT_END})",
             short = "42".repeat(5)
         ))
         .expect("store the short cursor");
@@ -2595,14 +2598,14 @@ async fn a_short_author_key_stands_its_offer_without_a_candidate() {
     };
     let author = PeerAuthor {
         key_id: vec![0x42; 10],
-        account: "short".to_owned(),
+        account: connetto_test_harness::ids::user("short"),
         bot_list: None,
     };
     let encoded = rmp_serde::to_vec_named(&offer(Some(1))).expect("the offer encodes");
     crate::exchange::upsert_cursor(
         &mut conn.db,
         &author.key_id,
-        "short",
+        connetto_test_harness::ids::user("short"),
         &Frontier {
             seq: 0,
             head: GENESIS,

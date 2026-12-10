@@ -214,7 +214,7 @@ pub(crate) async fn post_commit<S: ConnettoFileSchema>(
     let key = upload_key(&state.caller_settings, &ticket)?;
     let attributions: Vec<String> = upload_attributions(&ticket)?
         .into_iter()
-        .map(ToOwned::to_owned)
+        .map(std::borrow::Cow::into_owned)
         .collect();
     let (carried, carried_by) = carried_commit(&state.caller_settings, &ticket, &file_id)?;
     let store = &state.store;
@@ -355,8 +355,8 @@ fn carried_commit(
     let session = ticket.caller.session().ok_or(ServerError::NotFound)?;
     let commit = crate::router::CarriedCommit {
         file_id: *file_id.as_bytes(),
-        owner: carry.owner.clone(),
-        carrier: carrier.to_owned(),
+        owner: carry.owner,
+        carrier: *carrier,
         session,
     };
     Ok((Some(commit), Some(manifest_key(settings, &ticket.caller)?)))

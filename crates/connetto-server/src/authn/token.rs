@@ -234,10 +234,10 @@ pub enum TokenError {
 /// `decode` handles both kinds with no order of attempts.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "knd")]
-enum GrantClaims<Id, Key> {
+enum GrantClaims<Key> {
     /// A login grant.
     #[serde(rename = "user")]
-    User(AccessClaims<Id>),
+    User(AccessClaims),
     /// A capability grant.
     #[serde(rename = "key")]
     Key(CapabilityClaims<Key>),
@@ -247,10 +247,10 @@ enum GrantClaims<Id, Key> {
 /// names the run for the liveness check, and the pair rebuilds the
 /// [`AuthContext`] at the handshake with no store round-trip.
 #[derive(Debug, Serialize, Deserialize)]
-struct AccessClaims<Id> {
+struct AccessClaims {
     iss: String,
     aud: String,
-    sub: Id,
+    sub: rosetta_uuid::Uuid,
     iat: u64,
     exp: u64,
     sid: SessionId,
@@ -369,18 +369,18 @@ impl TokenAuthority {
     ///
     /// [`TokenError::Clock`] if `issued_at` precedes the unix epoch, or
     /// [`TokenError::Mint`] if signing fails.
-    pub fn mint_access<Id: Serialize + Clone>(
+    pub fn mint_access(
         &self,
-        context: &AuthContext<Id>,
+        context: &AuthContext,
         session_id: SessionId,
         issued_at: SystemTime,
     ) -> Result<String, TokenError> {
         let iat = unix_secs(issued_at)?;
         let exp = iat.saturating_add(self.access_ttl.as_secs());
-        let claims = GrantClaims::<Id, ()>::User(AccessClaims {
+        let claims = GrantClaims::<()>::User(AccessClaims {
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
-            sub: context.user_id.clone(),
+            sub: context.user_id,
             iat,
             exp,
             sid: session_id,
@@ -410,7 +410,7 @@ impl TokenAuthority {
         ttl: Duration,
     ) -> Result<String, TokenError> {
         let iat = unix_secs(issued_at)?;
-        let claims = GrantClaims::<(), Key>::Key(CapabilityClaims {
+        let claims = GrantClaims::<Key>::Key(CapabilityClaims {
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
             sub: subject.key().clone(),
@@ -431,13 +431,12 @@ impl TokenAuthority {
     /// # Errors
     ///
     /// [`TokenError::Verify`] if any check fails.
-    pub fn check_grant<Id: DeserializeOwned, Key: DeserializeOwned>(
+    pub fn check_grant<Key: DeserializeOwned>(
         &self,
         grant: &Grant,
-    ) -> Result<CheckedGrant<Id, Key>, TokenError> {
-        let data =
-            decode::<GrantClaims<Id, Key>>(grant.as_str(), &self.decoding, &self.validation())
-                .map_err(|err| TokenError::Verify(err.to_string()))?;
+    ) -> Result<CheckedGrant<Key>, TokenError> {
+        let data = decode::<GrantClaims<Key>>(grant.as_str(), &self.decoding, &self.validation())
+            .map_err(|err| TokenError::Verify(err.to_string()))?;
         Ok(match data.claims {
             GrantClaims::User(claims) => CheckedGrant {
                 subject: Subject::Identity(VerifiedSession {

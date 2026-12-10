@@ -109,11 +109,11 @@ impl AuthHooks<ConnettoDefaults> for RevokedSessions {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         AuthHooks::<ConnettoDefaults>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
-    fn committed(&self, notice: CommittedNotice<String, ()>) {
+    fn committed(&self, notice: CommittedNotice<()>) {
         if let CommittedNotice::SessionsEnded {
             sessions,
             cause: EndCause::Revoked,
@@ -603,14 +603,14 @@ impl AuthHooks<ConnettoDefaults> for BlockedRevocation {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         AuthHooks::<ConnettoDefaults>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
     fn sessions_ended<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        ended: &'a SessionsEnded<'a, String>,
+        ended: &'a SessionsEnded<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             let [session] = ended.sessions else {
@@ -632,7 +632,7 @@ impl AuthHooks<ConnettoDefaults> for BlockedRevocation {
         })
     }
 
-    fn committed(&self, notice: CommittedNotice<String, ()>) {
+    fn committed(&self, notice: CommittedNotice<()>) {
         if let CommittedNotice::SessionsEnded { sessions, .. } = notice {
             assert_eq!(sessions.len(), 1);
             *self.committed.lock() = Some(sessions[0]);
@@ -706,14 +706,14 @@ impl AuthHooks<ConnettoDefaults> for RefusedHook {
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         AuthHooks::<ConnettoDefaults>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
     fn device_revoked<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _revoked: &'a DeviceRevoked<'a, String>,
+        _revoked: &'a DeviceRevoked<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             if matches!(self, Self::Device) {
@@ -727,7 +727,7 @@ impl AuthHooks<ConnettoDefaults> for RefusedHook {
     fn sessions_ended<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        ended: &'a SessionsEnded<'a, String>,
+        ended: &'a SessionsEnded<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             assert_eq!(ended.cause, EndCause::Revoked);
@@ -760,7 +760,7 @@ async fn refused_self_revocation(hook: RefusedHook, reason: &str) {
     let session = {
         let mut connection = fixture.admin().get().await.expect("admin connection");
         let devices = store
-            .devices(&mut connection, &"alice".to_owned())
+            .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
             .await
             .expect("devices");
         assert_eq!(devices.len(), 1);
@@ -791,7 +791,7 @@ async fn refused_self_revocation(hook: RefusedHook, reason: &str) {
     {
         let mut connection = fixture.admin().get().await.expect("admin connection");
         let devices = store
-            .devices(&mut connection, &"alice".to_owned())
+            .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
             .await
             .expect("devices");
         assert_eq!(devices.len(), 1);
@@ -849,7 +849,7 @@ async fn revocation_commits_the_device_then_its_last_enrolling_session() {
     let last_session = {
         let mut connection = fixture.admin().get().await.expect("admin connection");
         EnrolmentStore::<ConnettoDefaults>::default()
-            .devices(&mut connection, &"alice".to_owned())
+            .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
             .await
             .expect("devices")[0]
             .session
@@ -865,7 +865,7 @@ async fn revocation_commits_the_device_then_its_last_enrolling_session() {
             user_id,
             key: revoked_key,
         } => {
-            assert_eq!(user_id, "alice");
+            assert_eq!(user_id, connetto_test_harness::ids::user("alice"));
             assert_eq!(revoked_key, key_id(&key));
         }
         notice => panic!("unexpected notice {notice:?}"),
@@ -880,7 +880,7 @@ async fn revocation_commits_the_device_then_its_last_enrolling_session() {
             sessions,
             cause,
         } => {
-            assert_eq!(user_id, "alice");
+            assert_eq!(user_id, connetto_test_harness::ids::user("alice"));
             assert_eq!(sessions, vec![last_session]);
             assert_eq!(cause, EndCause::Revoked);
         }

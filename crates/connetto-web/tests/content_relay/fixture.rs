@@ -194,8 +194,11 @@ pub(super) async fn relay_tab(
     let answers = upstream.answers.clone();
     let worker = ClientBuilder::new(schema(), once(upstream))
         .signed_in(
-            HeldCredential::new(Grant::new("user:content-lane"), "content-lane")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                Grant::new(format!("user:{}", user("content-lane"))),
+                &user("content-lane"),
+            )
+            .expect("a string identity serializes"),
         )
         .connect_driven()
         .await
@@ -324,4 +327,8 @@ pub(super) fn uploads_of(uploaded: &RefCell<Vec<Vec<u8>>>, photo: &[u8]) -> usiz
         .iter()
         .filter(|body| body.as_slice() == photo)
         .count()
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

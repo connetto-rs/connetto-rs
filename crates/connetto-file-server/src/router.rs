@@ -105,9 +105,9 @@ pub struct CarriedCommit {
     /// The committed file.
     pub file_id: [u8; 32],
     /// The account the file was uploaded for, which the manifest records.
-    pub owner: String,
+    pub owner: rosetta_uuid::Uuid,
     /// The carrier's account.
-    pub carrier: String,
+    pub carrier: rosetta_uuid::Uuid,
     /// The carrier's login session, the one its ticket names.
     pub session: connetto_core::SessionId,
 }

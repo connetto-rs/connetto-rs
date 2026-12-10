@@ -11,6 +11,7 @@ use connetto_core::device_cert::{
     Revoked, RootCa, key_id, public_key_info,
 };
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, SigningKey as RcgenSigningKey};
+use rosetta_uuid::Uuid;
 use tokio::sync::mpsc;
 
 use crate::{Identity, Node, PeerEvent, SystemClock, Trust};
@@ -154,7 +155,7 @@ impl Deployment {
     pub fn device_with_bot_list(
         &self,
         issuer: &Issuer,
-        account: &str,
+        account: Uuid,
         not_before: SystemTime,
         lifetime: Duration,
         serial: [u8; 16],
@@ -192,7 +193,7 @@ impl Deployment {
     pub fn device(
         &self,
         issuer: &Issuer,
-        account: &str,
+        account: Uuid,
         not_before: SystemTime,
         lifetime: Duration,
         serial: [u8; 16],

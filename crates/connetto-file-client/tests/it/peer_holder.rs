@@ -431,7 +431,7 @@ async fn a_fragmented_manifest_names_its_owner_only_on_the_last_run() {
             /// The file identity.
             file_id -> Binary,
             /// The credited account.
-            owner -> Nullable<Text>,
+            owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
             /// The custody state.
             state -> Text,
         }
@@ -464,7 +464,8 @@ async fn a_fragmented_manifest_names_its_owner_only_on_the_last_run() {
                     diesel::insert_into(_connetto_content_custody::table)
                         .values((
                             _connetto_content_custody::file_id.eq(file_id.as_bytes().as_slice()),
-                            _connetto_content_custody::owner.eq("anna"),
+                            _connetto_content_custody::owner
+                                .eq(connetto_test_harness::ids::user("anna")),
                             _connetto_content_custody::state.eq("held"),
                         ))
                         .execute(db)
@@ -500,7 +501,7 @@ async fn a_fragmented_manifest_names_its_owner_only_on_the_last_run() {
         );
         assert!(
             matches!(&runs[1], Media::Manifest { last: true, owner: Some(owner), chunks, .. }
-            if owner == "anna" && chunks.len() == 1)
+            if *owner == connetto_test_harness::ids::user("anna") && chunks.len() == 1)
         );
         assert_eq!(
             manifest_rows(&runs),

@@ -21,7 +21,7 @@ CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL);";
 
 fn schema() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::translate_shared::<String>(
             connetto_translate::Documents::new(
                 SCHEMA,
                 "",

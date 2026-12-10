@@ -443,8 +443,11 @@ where
     ClientBuilder::new(schema, || async { Err::<T, _>("no server") })
         .with_content_hooks(connetto_file_client::content_hooks())
         .signed_in(
-            HeldCredential::new(Grant::new("user:tester"), "tester")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                Grant::new("user:a86364c9-602b-594c-ab4e-7def2fb4ccb0"),
+                &connetto_test_harness::ids::user("tester"),
+            )
+            .expect("the identity serializes"),
         )
         .durable(
             At(path.to_path_buf()),

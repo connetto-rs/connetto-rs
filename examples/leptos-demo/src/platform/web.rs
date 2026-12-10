@@ -51,11 +51,11 @@ async fn run_db_worker() -> Result<(), JsValue> {
         .with_redirect_uri(format!("{origin}/"))
         .with_auth_db_name(glue::AUTH_DB)
         .durable(glue::DB_NAME)
-        .boot::<String>()
+        .boot()
         .await
         .map_err(JsValue::from)?;
     glue::broadcast_boot_session(
-        session.identity.as_deref(),
+        session.identity,
         session.account.as_deref(),
         session.session_expires_at,
     );
@@ -433,6 +433,9 @@ fn refresh_storage(view: &RwSignal<View>, client: &Client) {
 /// not live. The feed ends at an account switch, and the next account's
 /// session starts its own.
 fn follow_own_name(view: RwSignal<View>, client: Client, account: String) {
+    let Ok(identifier) = account.parse::<rosetta_uuid::Uuid>() else {
+        return;
+    };
     let fresh = NAMED.with(|named| {
         let mut named = named.borrow_mut();
         let fresh = named.as_deref() != Some(account.as_str());
@@ -447,7 +450,7 @@ fn follow_own_name(view: RwSignal<View>, client: Client, account: String) {
     spawn_local(async move {
         support::follow_own_name(
             client,
-            account.clone(),
+            identifier,
             |name| {
                 let mut names = glue::read_stored_names();
                 if names.remember(&account, name) {
@@ -875,7 +878,13 @@ impl Platform {
         };
         spawn_local(async move {
             let quantity = support::fresh_quantity();
-            if let Err(err) = support::add_order(&client, &identity, quantity).await {
+            if let Err(err) = support::add_order(
+                &client,
+                &identity.parse().expect("signed-in UUID"),
+                quantity,
+            )
+            .await
+            {
                 tracing::error!(error = %err, "order insert failed");
             }
         });
@@ -940,7 +949,14 @@ impl Platform {
                 });
                 return;
             }
-            match support::add_team_note(&client, &team, &author, body).await {
+            match support::add_team_note(
+                &client,
+                &team,
+                &author.parse().expect("signed-in UUID"),
+                body,
+            )
+            .await
+            {
                 Ok(_) => view.update(|v| {
                     if let Some(panel) = v.team.as_mut() {
                         panel.outcome = "note added".to_owned();
@@ -1196,7 +1212,16 @@ async fn stage_picked(
     mime: MimeClass,
     identity: &str,
 ) -> String {
-    match support::web::stage_photo(content, client, blob, mime, identity, None).await {
+    match support::web::stage_photo(
+        content,
+        client,
+        blob,
+        mime,
+        &identity.parse().expect("signed-in UUID"),
+        None,
+    )
+    .await
+    {
         Ok(_) => {
             // Push the staged mutation up now, as the browser builds always have.
             client.replay_pending().await.ok();

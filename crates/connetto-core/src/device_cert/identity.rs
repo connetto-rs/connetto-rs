@@ -101,16 +101,13 @@ impl fmt::Debug for KeyId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeviceIdentity {
     deployment: DeploymentId,
-    account: String,
+    account: rosetta_uuid::Uuid,
     key: KeyId,
 }
 
 /// Why a device identity or its URI was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdentityError {
-    /// The account is empty, `.` or `..`, or holds a character outside SPIFFE's path set.
-    #[error("the account {0:?} cannot be a URI path segment")]
-    Account(String),
     /// The text is not `connetto://<deployment>/account/<account>/device/<key>`.
     #[error("{0:?} is not a device identity URI")]
     Uri(String),
@@ -118,26 +115,12 @@ pub enum IdentityError {
 
 impl DeviceIdentity {
     /// Name the device holding `key` for `account` in `deployment`.
-    ///
-    /// # Errors
-    ///
-    /// [`IdentityError::Account`] when the account is empty, `.` or `..`, or
-    /// holds a character outside SPIFFE's letters, digits, dots, dashes and
-    /// underscores.
-    pub fn new(
-        deployment: DeploymentId,
-        account: impl Into<String>,
-        key: KeyId,
-    ) -> Result<Self, IdentityError> {
-        let account = account.into();
-        if !is_path_segment(&account) {
-            return Err(IdentityError::Account(account));
-        }
-        Ok(Self {
+    pub fn new(deployment: DeploymentId, account: rosetta_uuid::Uuid, key: KeyId) -> Self {
+        Self {
             deployment,
             account,
             key,
-        })
+        }
     }
 
     /// Parse the URI a certificate carries.
@@ -161,7 +144,12 @@ impl DeviceIdentity {
         };
         let deployment = DeploymentId::from_canonical(deployment).ok_or_else(refused)?;
         let key = KeyId::from_hex(key).ok_or_else(refused)?;
-        Self::new(deployment, account, key).map_err(|_| refused())
+        let account_uuid = uuid::Uuid::try_parse(account).map_err(|_| refused())?;
+        let mut canonical = uuid::Uuid::encode_buffer();
+        if account_uuid.hyphenated().encode_lower(&mut canonical) != account {
+            return Err(refused());
+        }
+        Ok(Self::new(deployment, account_uuid.into(), key))
     }
 
     /// The URI form, which round-trips through [`Self::from_uri`].
@@ -181,8 +169,8 @@ impl DeviceIdentity {
 
     /// The account.
     #[must_use]
-    pub fn account(&self) -> &str {
-        &self.account
+    pub fn account(&self) -> rosetta_uuid::Uuid {
+        self.account
     }
 
     /// The device key's id.
@@ -190,13 +178,4 @@ impl DeviceIdentity {
     pub const fn key(&self) -> KeyId {
         self.key
     }
-}
-
-fn is_path_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }

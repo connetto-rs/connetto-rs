@@ -110,7 +110,7 @@ fn encode_manifest(archive: &Archive<'_>) -> Result<Vec<u8>, ClientError> {
         scope: archive.scope.as_str().to_owned(),
         schema_fingerprint: archive.fingerprint.clone(),
         major: archive.major,
-        account: archive.account.clone(),
+        account: archive.account,
         derived_marks: std::borrow::Cow::Borrowed(&archive.derived_marks),
         compression: "per-entry".to_owned(),
         note: NOTE.to_owned(),

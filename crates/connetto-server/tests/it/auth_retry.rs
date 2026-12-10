@@ -203,8 +203,12 @@ async fn dispatch_event_returns_auth_unavailable_and_holds_cursor() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-a")
-                .with_grant(connetto_core::messages::Grant::new("user:client-a")),
+            Handshake::new(PROTOCOL_VERSION, "client-a").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-a")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -283,8 +287,12 @@ async fn ingest_emits_auth_retry_events_and_broadcasts_pause_resume() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-b")
-                .with_grant(connetto_core::messages::Grant::new("user:client-b")),
+            Handshake::new(PROTOCOL_VERSION, "client-b").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-b")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -510,8 +518,12 @@ async fn a_refusal_the_model_fixes_ends_ingest_instead_of_retrying() {
     let _server = tokio::spawn(manager.clone().serve(server_transport));
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-c")
-                .with_grant(connetto_core::messages::Grant::new("user:client-c")),
+            Handshake::new(PROTOCOL_VERSION, "client-c").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-c")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -588,8 +600,12 @@ async fn a_row_level_security_outage_holds_the_event() {
     let _server = tokio::spawn(manager.clone().serve(server_transport));
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-d")
-                .with_grant(connetto_core::messages::Grant::new("user:client-d")),
+            Handshake::new(PROTOCOL_VERSION, "client-d").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-d")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -657,8 +673,12 @@ async fn a_row_level_security_refusal_ends_ingest_instead_of_retrying() {
     let _server = tokio::spawn(manager.clone().serve(server_transport));
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-e")
-                .with_grant(connetto_core::messages::Grant::new("user:client-e")),
+            Handshake::new(PROTOCOL_VERSION, "client-e").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-e")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");
@@ -739,10 +759,9 @@ impl VisibilityPolicy for FailsFirstSee {
     {
         let named = self.naming.is_none_or(|user| {
             watchers.iter().any(|watcher| {
-                watcher
-                    .principal
-                    .identity()
-                    .is_some_and(|identity| identity.user_id == user)
+                watcher.principal.identity().is_some_and(|identity| {
+                    identity.user_id == connetto_test_harness::ids::user(user)
+                })
             })
         });
         if named && !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -797,11 +816,20 @@ async fn an_auth_outage_retry_folds_the_held_event_once() {
         Client::new(client)
     };
     let mut rows = connect();
-    rows.handshake_with("rows", "user:rows").await;
+    rows.handshake_with(
+        "rows",
+        &format!("user:{}", connetto_test_harness::ids::user("rows")),
+    )
+    .await;
     rows.subscribe("items", "SELECT * FROM items").await;
     rows.expect_snapshot("items").await;
     let mut counter = connect();
-    counter.handshake_with("counter", "user:counter").await;
+    counter
+        .handshake_with(
+            "counter",
+            &format!("user:{}", connetto_test_harness::ids::user("counter")),
+        )
+        .await;
     counter
         .subscribe("count", "SELECT COUNT(*) FROM items")
         .await;
@@ -873,11 +901,20 @@ async fn an_auth_outage_during_the_refusal_verdict_refuses_once_and_folds_once()
         Client::new(client)
     };
     let mut rows = connect();
-    rows.handshake_with("rows", "user:rows").await;
+    rows.handshake_with(
+        "rows",
+        &format!("user:{}", connetto_test_harness::ids::user("rows")),
+    )
+    .await;
     rows.subscribe("stamps", "SELECT * FROM stamps").await;
     rows.expect_snapshot("stamps").await;
     let mut counter = connect();
-    counter.handshake_with("counter", "user:counter").await;
+    counter
+        .handshake_with(
+            "counter",
+            &format!("user:{}", connetto_test_harness::ids::user("counter")),
+        )
+        .await;
     counter
         .subscribe("count", "SELECT COUNT(*) FROM stamps")
         .await;

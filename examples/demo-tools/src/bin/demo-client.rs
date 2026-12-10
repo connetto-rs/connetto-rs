@@ -109,7 +109,9 @@ async fn connect(
         None => builder.connect_driven().await,
         Some(token) => {
             let user = std::env::var("CONNETTO_USER")
-                .context("set CONNETTO_USER to the user id CONNETTO_TOKEN stands for")?;
+                .context("set CONNETTO_USER to the user id CONNETTO_TOKEN stands for")?
+                .parse::<rosetta_uuid::Uuid>()
+                .context("CONNETTO_USER must be a UUID")?;
             let db_path = std::env::var("CONNETTO_DB")
                 .context("set CONNETTO_DB to the replica file of a signed-in client")?;
             let (keys, shares) = secret_stores()?;
@@ -208,9 +210,12 @@ async fn run() -> Result<()> {
     let policies_sql = read_ddl("CONNETTO_POLICIES_SQL").unwrap_or_default();
     let roles_sql = read_ddl("CONNETTO_ROLES_SQL").context("set CONNETTO_ROLES_SQL")?;
     let reader_role = std::env::var("CONNETTO_READER_ROLE").context("set CONNETTO_READER_ROLE")?;
-    let bundle = connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-        connetto_translate::Documents::new(&schema_sql, &policies_sql, &roles_sql, &reader_role),
-    )
+    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        &schema_sql,
+        &policies_sql,
+        &roles_sql,
+        &reader_role,
+    ))
     .map_err(|err| anyhow!("translating CONNETTO_SCHEMA_SQL: {err}"))?;
 
     let mut client = connect(SyncSchema::new(bundle), server).await?;

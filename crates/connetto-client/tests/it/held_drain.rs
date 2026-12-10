@@ -1487,7 +1487,7 @@ mod major_rebuild_fixture {
     }
     fn translate(source: &str) -> SyncSchema {
         SyncSchema::new(
-            connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+            connetto_translate::translate_shared::<String>(
                 connetto_translate::Documents::new(
                     source,
                     "",

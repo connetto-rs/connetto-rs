@@ -13,7 +13,7 @@ use core::task::Poll;
 use core::time::Duration;
 
 use connetto_client::LiveValue;
-use connetto_demo_support::standalone::{LEADER_LOCK, VISITOR};
+use connetto_demo_support::standalone::{LEADER_LOCK, visitor_id};
 use connetto_demo_support::web::served_glue_url;
 use connetto_demo_support::{orders, team_notes};
 use connetto_web::builder::{AttachedTab, TabTopology, WebClientBuilder};
@@ -79,7 +79,7 @@ async fn the_teammate_answers_each_new_order_and_a_reset_puts_the_snapshot_back(
     settle(&mut orders, 2, "the seeded orders").await;
     settle(&mut notes, 1, "the teammate's welcome").await;
 
-    connetto_demo_support::add_order(&tab.client, VISITOR, 4)
+    connetto_demo_support::add_order(&tab.client, &visitor_id(), 4)
         .await
         .expect("the visitor adds an order");
     settle(&mut orders, 3, "the visitor's order").await;

@@ -113,6 +113,7 @@ pub enum PolicyShape {
 impl PolicyShape {
     /// The statements that create this shape's tables and policy.
     fn setup(self) -> Vec<String> {
+        let owner = crate::ids::user(OWNER);
         match self {
             Self::Row => vec![
                 "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, label TEXT)".into(),
@@ -128,18 +129,18 @@ impl PolicyShape {
                 // `member` is declared first on purpose: the seed projects `team_id`,
                 // so a reader that took the first decoded cell instead of the
                 // projected one would pass on any table whose key came first.
-                "CREATE TABLE team_members (member TEXT NOT NULL, \
+                "CREATE TABLE team_members (member UUID NOT NULL, \
                    team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member))"
                     .into(),
-                format!("INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{OWNER}')"),
-                "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, \
+                format!("INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{owner}')"),
+                "CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, \
                    team_id INT NOT NULL REFERENCES teams(id), label TEXT)"
                     .into(),
                 "ALTER TABLE items ENABLE ROW LEVEL SECURITY".into(),
                 "CREATE POLICY items_p ON items FOR SELECT USING (\
                    EXISTS (SELECT 1 FROM team_members \
                            WHERE team_members.team_id = items.team_id \
-                             AND team_members.member = current_setting('app.user_id', true)))"
+                             AND team_members.member = current_setting('app.user_id', true)::uuid))"
                     .into(),
             ],
             Self::OwnerOverTeams => vec![
@@ -148,16 +149,16 @@ impl PolicyShape {
                 // `member` is declared first on purpose: the seed projects `team_id`,
                 // so a reader that took the first decoded cell instead of the
                 // projected one would pass on any table whose key came first.
-                "CREATE TABLE team_members (member TEXT NOT NULL, \
+                "CREATE TABLE team_members (member UUID NOT NULL, \
                    team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member))"
                     .into(),
-                format!("INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{OWNER}')"),
-                "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, \
+                format!("INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{owner}')"),
+                "CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, \
                    team_id INT NOT NULL REFERENCES teams(id), label TEXT)"
                     .into(),
                 "ALTER TABLE items ENABLE ROW LEVEL SECURITY".into(),
                 "CREATE POLICY items_p ON items FOR SELECT USING (\
-                   owner = current_setting('app.user_id', true))"
+                   owner = NULLIF(current_setting('app.user_id', true), '')::uuid)"
                     .into(),
             ],
             Self::KeyedShare => vec![
@@ -173,9 +174,9 @@ impl PolicyShape {
                 // The papers and the shares that grant two of them, written
                 // before the slot exists so no test reads its own seed off the
                 // change stream and mistakes it for the grant under test.
-                format!("INSERT INTO papers (id, owner) VALUES (1, '{OWNER}')"),
-                format!("INSERT INTO papers (id, owner) VALUES (2, '{OWNER}')"),
-                format!("INSERT INTO papers (id, owner) VALUES (3, '{OWNER}')"),
+                format!("INSERT INTO papers (id, owner) VALUES (1, '{owner}')"),
+                format!("INSERT INTO papers (id, owner) VALUES (2, '{owner}')"),
+                format!("INSERT INTO papers (id, owner) VALUES (3, '{owner}')"),
                 format!("INSERT INTO paper_shares (paper_id, viewer) VALUES (1, '{SHARE_KEY_A}')"),
                 format!("INSERT INTO paper_shares (paper_id, viewer) VALUES (2, '{SHARE_KEY_B}')"),
             ],
@@ -191,7 +192,7 @@ impl PolicyShape {
                 format!(
                     "INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{SHARE_KEY}')"
                 ),
-                "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, \
+                "CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, \
                    team_id INT NOT NULL REFERENCES teams(id), label TEXT)"
                     .into(),
                 "ALTER TABLE items ENABLE ROW LEVEL SECURITY".into(),
@@ -209,7 +210,8 @@ impl PolicyShape {
     fn ddl(self) -> &'static str {
         match self {
             Self::Row => FANOUT_PG_DDL,
-            Self::CrossTable | Self::OwnerOverTeams | Self::SubjectSet => CROSS_TABLE_PG_DDL,
+            Self::CrossTable | Self::OwnerOverTeams => CROSS_TABLE_PG_DDL,
+            Self::SubjectSet => SUBJECT_SET_PG_DDL,
             Self::KeyedShare => KEYED_SHARE_PG_DDL,
         }
     }
@@ -228,16 +230,17 @@ impl PolicyShape {
     /// One row, written so this shape's policy grants every subscriber, with
     /// `filler` appended to the label so a run chooses how wide the row is.
     fn insert(self, n: u64, filler: &str) -> String {
+        let owner = crate::ids::user(OWNER);
         match self {
             Self::Row => format!(
-                "INSERT INTO items (id, owner, label) VALUES ({n}, '{OWNER}', 'row-{n}{filler}')"
+                "INSERT INTO items (id, owner, label) VALUES ({n}, '{owner}', 'row-{n}{filler}')"
             ),
             Self::CrossTable | Self::OwnerOverTeams | Self::SubjectSet => format!(
                 "INSERT INTO items (id, owner, team_id, label) \
-                 VALUES ({n}, '{OWNER}', {TEAM}, 'row-{n}{filler}')"
+                 VALUES ({n}, '{owner}', {TEAM}, 'row-{n}{filler}')"
             ),
             Self::KeyedShare => {
-                format!("INSERT INTO papers (id, owner) VALUES ({n}, '{OWNER}{filler}')")
+                format!("INSERT INTO papers (id, owner) VALUES ({n}, '{owner}{filler}')")
             }
         }
     }
@@ -306,8 +309,14 @@ pub const WIDE_FILL: usize = 8192;
 
 /// The catalog the cross-table shape serves.
 pub const CROSS_TABLE_PG_DDL: &str = "CREATE TABLE teams (id INT PRIMARY KEY);
+CREATE TABLE team_members (member UUID NOT NULL, team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member));
+CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, team_id INT NOT NULL REFERENCES teams(id), label TEXT);";
+
+/// The cross-table catalog with members named by subject, which a share key
+/// is as well as an account.
+pub const SUBJECT_SET_PG_DDL: &str = "CREATE TABLE teams (id INT PRIMARY KEY);
 CREATE TABLE team_members (member TEXT NOT NULL, team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member));
-CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, team_id INT NOT NULL REFERENCES teams(id), label TEXT);";
+CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, team_id INT NOT NULL REFERENCES teams(id), label TEXT);";
 
 /// The cross-table policy: membership of the row's team, which is not in the
 /// row.
@@ -315,13 +324,13 @@ pub const CROSS_TABLE_PG_POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SE
 CREATE POLICY items_p ON items FOR SELECT USING (
   EXISTS (SELECT 1 FROM team_members
           WHERE team_members.team_id = items.team_id
-            AND team_members.member = current_setting('app.user_id', true))
+            AND team_members.member = current_setting('app.user_id', true)::uuid)
 );";
 
 /// An owner-only policy over the cross-table catalog, for the intersection
 /// half of R27's proof.
 pub const OWNER_OVER_TEAMS_PG_POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
-CREATE POLICY items_p ON items FOR SELECT USING (owner = current_setting('app.user_id', true));";
+CREATE POLICY items_p ON items FOR SELECT USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 /// The catalog the keyed-share shape serves: the rows a subscriber reads, and
 /// the join table whose rows grant them.
@@ -704,7 +713,7 @@ pub async fn membership_term_fixture(fixture: &Fixture) -> Server {
 /// [`subject_set_term_fixture`] metered by `guard`, for a test of the tier limits a term's reads run under.
 pub async fn subject_set_term_fixture_guarded(
     fixture: &Fixture,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
 ) -> Server {
     provision_with(
         fixture,
@@ -774,7 +783,7 @@ async fn provision_with(
     shape: PolicyShape,
     executor: Executor,
     caller: Option<CallerMappings>,
-    guard: Option<Arc<RequestGuard<String>>>,
+    guard: Option<Arc<RequestGuard>>,
 ) -> Server {
     let mut statements: Vec<String> = shape
         .drop_order()
@@ -864,7 +873,10 @@ async fn connect_subscribers(server: &Server, subscribers: u64) -> Vec<Client> {
         // handle is hashed from the whole grant, so without it every connection
         // would supersede the last and only one subscriber would survive.
         client
-            .handshake_with(&format!("sub-{i}"), &format!("user:{OWNER}#{i}"))
+            .handshake_with(
+                &format!("sub-{i}"),
+                &format!("user:{}#{i}", crate::ids::user(OWNER)),
+            )
             .await;
         client.subscribe("fanout", QUERY).await;
         client.expect_snapshot("fanout").await;

@@ -119,7 +119,12 @@ async fn a_grouped_subscription_delivers_per_group_deltas_with_the_key_populated
     let manager = manager(&fixture);
 
     let mut client = connect(&manager);
-    client.handshake_with("counter", "user:counter").await;
+    client
+        .handshake_with(
+            "counter",
+            &format!("user:{}", connetto_test_harness::ids::user("counter")),
+        )
+        .await;
     client
         .subscribe(
             "by-status",
@@ -214,7 +219,7 @@ async fn a_demoted_subscription_answers_whole_and_logs_the_transition() {
             let manager = manager(&fixture);
 
             let mut client = connect(&manager);
-            client.handshake_with("wide", "user:wide").await;
+            client.handshake_with("wide", &format!("user:{}", connetto_test_harness::ids::user("wide"))).await;
             client
                 .subscribe(
                     "by-status",
@@ -301,7 +306,12 @@ async fn a_blocked_reader_of_aggregates_is_closed_at_its_send_budget() {
             .await
     });
     let mut client = Client::new(client_end);
-    client.handshake_with("stalled", "user:stalled").await;
+    client
+        .handshake_with(
+            "stalled",
+            &format!("user:{}", connetto_test_harness::ids::user("stalled")),
+        )
+        .await;
     client
         .subscribe(
             "by-status",
@@ -366,7 +376,12 @@ async fn binary_groups_keep_their_cells_and_distinct_keys_on_the_wire() {
             .await;
         let manager = manager_with_ddl(&fixture, SessionConfig::default(), &ddl);
         let mut client = connect(&manager);
-        client.handshake_with("binary", "user:binary").await;
+        client
+            .handshake_with(
+                "binary",
+                &format!("user:{}", connetto_test_harness::ids::user("binary")),
+            )
+            .await;
         client
             .subscribe(
                 "groups",
@@ -405,7 +420,12 @@ async fn empty_grouped_answer_declares_columns_before_a_group_is_born() {
     fixture.exec(PG_DDL).await;
     let manager = manager(&fixture);
     let mut client = connect(&manager);
-    client.handshake_with("empty", "user:empty").await;
+    client
+        .handshake_with(
+            "empty",
+            &format!("user:{}", connetto_test_harness::ids::user("empty")),
+        )
+        .await;
     client
         .subscribe(
             "groups",

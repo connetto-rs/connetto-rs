@@ -60,6 +60,7 @@ async fn as_person(
     user: &str,
     sql: &str,
 ) -> diesel::QueryResult<i64> {
+    let user = connetto_test_harness::ids::user(user);
     let mut conn = pool.get().await.unwrap();
     let set = format!(
         "SELECT set_config('app.bot_list', '{list}', false), \
@@ -232,8 +233,16 @@ async fn a_schema_enabled_table_keeps_its_real_policy_under_the_cap() {
     exec(&pool, "GRANT SELECT ON owned TO app_reader").await;
 
     // Two people's rows.
-    exec(&pool, "INSERT INTO owned VALUES (1, 'alice', 'a')").await;
-    exec(&pool, "INSERT INTO owned VALUES (2, 'bob', 'b')").await;
+    exec(
+        &pool,
+        "INSERT INTO owned VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'a')",
+    )
+    .await;
+    exec(
+        &pool,
+        "INSERT INTO owned VALUES (2, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'b')",
+    )
+    .await;
 
     // Alice carries the wildcard and her caller id, and the real policy admits
     // only her row. An open policy would have let bob's row through too, so

@@ -46,6 +46,7 @@ tower-http = { version = "0.6", default-features = false, features = ["cors"] }
 ring = "0.17"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
+rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "serde"] }
 parking_lot = "0.12"
 
 [dev-dependencies]

@@ -251,10 +251,10 @@ impl FileHalf {
     not(feature = "content"),
     expect(dead_code, reason = "only the file routes read the hooks")
 )]
-pub(crate) struct FileHooks<Id> {
+pub(crate) struct FileHooks {
     /// The server's one audit hook, so a carried commit's row lands in
     /// emission order beside every other access change.
-    pub(crate) audit: crate::audit::AuditHook<Id>,
+    pub(crate) audit: crate::audit::AuditHook,
     /// The handshake's own authority, which answers whether a ticket's login
     /// session is still live, so a logout or a revocation ends the session's
     /// tickets at their next request.
@@ -281,7 +281,7 @@ pub(crate) async fn build<D: crate::schema::ConnettoSchema>(
     reader_pool_size: u32,
     unset: connetto_core::auth::UnsetSettings,
     kind_roles: connetto_core::auth::KindRoles,
-    hooks: FileHooks<D::Id>,
+    hooks: FileHooks,
 ) -> Result<FileHalf, ContentBuildError> {
     let Some(settings) = settings else {
         return Ok(FileHalf::none());
@@ -317,7 +317,7 @@ pub(crate) async fn build<D: crate::schema::ConnettoSchema>(
             refresh: settings.ceiling_refresh,
         },
         ceilings: files::CeilingCache::default(),
-        on_carried: Some(carried_audit::<D>(hooks.audit)),
+        on_carried: Some(carried_audit(hooks.audit)),
         sessions: hooks.sessions,
         _schema: std::marker::PhantomData,
     })
@@ -363,34 +363,17 @@ pub(crate) async fn build<D: crate::schema::ConnettoSchema>(
     })
 }
 
-/// The observer that records each durable carried commit as one
-/// `content_carried` audit row (R79 decision 17), the owner as the row's
-/// account, the carrier as its courier and the file as its subject.
-///
-/// The accounts arrive as the text the deployment's owner function and the
-/// carrier's ticket spelled them. A spelling the typed id does not parse
-/// leaves that column empty and says so in the log.
+/// Records each carried commit under its owner and courier.
 #[cfg(feature = "content")]
-fn carried_audit<D: crate::schema::ConnettoSchema>(
-    audit: crate::audit::AuditHook<D::Id>,
-) -> files::CarriedObserver {
+fn carried_audit(audit: crate::audit::AuditHook) -> files::CarriedObserver {
     std::sync::Arc::new(move |commit: files::CarriedCommit| {
-        let owner = commit.owner.parse::<D::Id>().ok();
-        if owner.is_none() {
-            tracing::warn!(owner = %commit.owner, "a carried file's owner is not a user id");
-        }
-        let mut event = crate::audit::AuthEvent::new(
+        let event = crate::audit::AuthEvent::new(
             commit.session,
-            owner,
+            Some(commit.owner),
             crate::audit::AuthOp::ContentCarried,
         )
-        .about_file(&commit.file_id);
-        match commit.carrier.parse::<D::Id>() {
-            Ok(carrier) => event = event.about_courier(carrier),
-            Err(_) => {
-                tracing::warn!(carrier = %commit.carrier, "a file's carrier is not a user id");
-            }
-        }
+        .about_file(&commit.file_id)
+        .about_courier(commit.carrier);
         audit(event);
     })
 }
@@ -409,7 +392,7 @@ pub(crate) async fn build<D: crate::schema::ConnettoSchema>(
     _reader_pool_size: u32,
     _unset: connetto_core::auth::UnsetSettings,
     _kind_roles: connetto_core::auth::KindRoles,
-    _hooks: FileHooks<D::Id>,
+    _hooks: FileHooks,
 ) -> Result<FileHalf, ContentBuildError> {
     if settings.is_some() {
         tracing::warn!(
@@ -429,7 +412,7 @@ mod tests {
     /// A caller carrying only an identity, which is what these mints exercise.
     fn identified(user_id: &str) -> connetto_core::auth::ContentCaller {
         connetto_core::auth::ContentCaller::new(
-            Some(user_id.to_owned()),
+            Some(connetto_test_harness::ids::user(user_id)),
             Some(connetto_core::SessionId::from_token_hash(user_id)),
             None,
             connetto_core::BOT_LIST_WILDCARD.to_owned(),
@@ -483,7 +466,10 @@ mod tests {
             .verify(token)
             .expect("the minted token verifies");
         assert_eq!(payload.file_id, [7u8; 32]);
-        assert_eq!(payload.caller.identity(), Some("caller-1"));
+        assert_eq!(
+            payload.caller.identity(),
+            Some(&connetto_test_harness::ids::user("caller-1"))
+        );
     }
 
     #[tokio::test]
@@ -531,7 +517,7 @@ mod tests {
 
     /// Hooks that record nothing and find every session live, for builds whose
     /// carried commits and session checks no test reads.
-    fn no_hooks() -> FileHooks<String> {
+    fn no_hooks() -> FileHooks {
         FileHooks {
             audit: std::sync::Arc::new(|_| {}),
             sessions: std::sync::Arc::new(connetto_core::test_support::TestGrantChecker),
@@ -545,15 +531,14 @@ mod tests {
     fn a_carried_commit_is_audited_for_its_owner_and_carrier() {
         let rows = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&rows);
-        let observe =
-            carried_audit::<crate::defaults::ConnettoDefaults>(std::sync::Arc::new(move |event| {
-                sink.lock().push(event);
-            }));
+        let observe = carried_audit(std::sync::Arc::new(move |event| {
+            sink.lock().push(event);
+        }));
         let session = connetto_core::SessionId::from_token_hash("bob's session");
         observe(files::CarriedCommit {
             file_id: [0xab; 32],
-            owner: "alice".to_owned(),
-            carrier: "bob".to_owned(),
+            owner: connetto_test_harness::ids::user("alice"),
+            carrier: connetto_test_harness::ids::user("bob"),
             session,
         });
         let rows = rows.lock();
@@ -562,8 +547,11 @@ mod tests {
         };
         assert_eq!(row.op, crate::audit::AuthOp::ContentCarried);
         assert_eq!(row.session, Some(session));
-        assert_eq!(row.user_id.as_deref(), Some("alice"));
-        assert_eq!(row.courier_user_id.as_deref(), Some("bob"));
+        assert_eq!(row.user_id, Some(connetto_test_harness::ids::user("alice")));
+        assert_eq!(
+            row.courier_user_id,
+            Some(connetto_test_harness::ids::user("bob"))
+        );
         assert_eq!(row.subject.as_deref(), Some("ab".repeat(32).as_str()));
     }
 

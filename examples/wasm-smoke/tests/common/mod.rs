@@ -223,28 +223,24 @@ pub async fn mint_token() -> String {
 /// (`crates/connetto-server/src/authn/token.rs`). A test that owns a row has
 /// to name that identity: writing one the policy would then hide from its own
 /// author is indistinguishable from a rename that did not happen.
-pub async fn mint_session() -> (String, String) {
+pub async fn mint_session() -> (String, rosetta_uuid::Uuid) {
     mint_session_as("startup").await
 }
 
-pub async fn mint_session_as(username: &str) -> (String, String) {
+pub async fn mint_session_as(username: &str) -> (String, rosetta_uuid::Uuid) {
     let storage = connetto_web::storage::ReplicaStorage::in_memory();
     static NEXT_MINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = NEXT_MINT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let db_name = format!("common-mint-{unique}.sqlite");
     let store = AccountStore::open(&storage.db_url(&db_name)).expect("open account index");
     let authenticator = authenticator(None);
-    let pending = match authenticator
-        .acquire::<String>(&store)
-        .await
-        .expect("acquire")
-    {
+    let pending = match authenticator.acquire(&store).await.expect("acquire") {
         Acquired::NeedLogin(pending) => pending,
         Acquired::Access(_) => panic!("a fresh index cannot refresh silently"),
     };
     let (code, state) = walk_the_login_as(&pending.login_url, username).await;
     let session = authenticator
-        .complete::<String>(&pending, &code, &state, &store)
+        .complete(&pending, &code, &state, &store)
         .await
         .expect("complete login");
     drop(store);

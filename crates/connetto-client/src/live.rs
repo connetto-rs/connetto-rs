@@ -3177,7 +3177,7 @@ where
         request_id: String,
         file_id: [u8; 32],
         verb: connetto_core::messages::ContentVerb,
-        for_owner: Option<String>,
+        for_owner: Option<rosetta_uuid::Uuid>,
     ) -> Result<(), ClientError> {
         let mut state = self.shared.lock_interrupting().await;
         state

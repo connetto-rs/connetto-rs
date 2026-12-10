@@ -411,9 +411,9 @@ fn current_location_href() -> Result<String, BootError> {
 
 /// What the boot resolved about the session it opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BootedSession<Id> {
+pub struct BootedSession {
     /// The identity the session was acquired for.
-    pub identity: Option<Id>,
+    pub identity: Option<rosetta_uuid::Uuid>,
     /// Unix seconds when the local session lapses if it is never refreshed again.
     pub session_expires_at: Option<u64>,
     /// Credential-store key this identity's account is addressed by.
@@ -432,12 +432,9 @@ pub struct BootedSession<Id> {
 /// # Errors
 ///
 /// [`BootError`] describing the VFS, acquisition, upstream connect, or subscribe failure.
-pub(crate) async fn boot_db_worker<Id>(
+pub(crate) async fn boot_db_worker(
     build: crate::builder::WebBuild,
-) -> Result<BootedSession<Id>, BootError>
-where
-    Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
-{
+) -> Result<BootedSession, BootError> {
     boot_db_worker_with_hub(build)
         .await
         .map(|(booted, _)| booted)
@@ -449,12 +446,9 @@ where
 /// # Errors
 ///
 /// [`BootError`] describing the VFS, acquisition, upstream connect, or subscribe failure.
-pub(crate) async fn boot_db_worker_with_hub<Id>(
+pub(crate) async fn boot_db_worker_with_hub(
     build: crate::builder::WebBuild,
-) -> Result<(BootedSession<Id>, RelayHub), BootError>
-where
-    Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
-{
+) -> Result<(BootedSession, RelayHub), BootError> {
     let booted = boot_session(build).await;
     if let Err(error) = &booted {
         report_boot_failure(&error.to_string());
@@ -506,12 +500,9 @@ pub(super) fn boot_identity_from_location() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-async fn boot_session<Id>(
+async fn boot_session(
     build: crate::builder::WebBuild,
-) -> Result<(BootedSession<Id>, RelayHub), BootError>
-where
-    Id: serde::Serialize + serde::de::DeserializeOwned + core::fmt::Display,
-{
+) -> Result<(BootedSession, RelayHub), BootError> {
     let crate::builder::WebBuild {
         core,
         web: mut config,
@@ -524,8 +515,7 @@ where
             replica::open_standalone(core, snapshot, prefix, &storage, &key_store).await?
         } else {
             let resolved =
-                replica::resolve_boot_sign_in::<Id>(&config, &storage, &key_store, was_enrolled)
-                    .await?;
+                replica::resolve_boot_sign_in(&config, &storage, &key_store, was_enrolled).await?;
             report_boot_progress("signed-in");
             replica::open_worker(core, &config, resolved, &storage, &key_store).await?
         };

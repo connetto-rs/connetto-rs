@@ -155,7 +155,7 @@ async fn custody_state(client: &NativeClient<NativeTransport>, file_id: FileId) 
 /// Stages `bytes` as alice's photo on her order, posted to the team, and
 /// answers its file id.
 async fn take_photo(content: &Content, order_id: Vec<u8>, owner: &str, bytes: &[u8]) -> FileId {
-    let owner = owner.to_owned();
+    let owner = uuid_bytes(owner);
     let (file_id, ()) = content
         .stage(bytes, MimeClass::Jpeg, move |conn, file_id| {
             diesel::insert_into(photos::table)
@@ -546,17 +546,21 @@ async fn run_loss() {
         (format!("user:{alice_id}"), Some(format!("user:{bob_id}"))),
         "the upload is credited to alice and carried by bob"
     );
-    let carried: Vec<(Option<String>, Option<String>)> = diesel_async::RunQueryDsl::load(
-        auth_events::table
-            .filter(auth_events::op.eq(AuthOp::ContentCarried))
-            .select((auth_events::user_id, auth_events::courier_user_id)),
-        &mut *conn,
-    )
-    .await
-    .expect("read the carried audit rows");
+    let carried: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
+        diesel_async::RunQueryDsl::load(
+            auth_events::table
+                .filter(auth_events::op.eq(AuthOp::ContentCarried))
+                .select((auth_events::user_id, auth_events::courier_user_id)),
+            &mut *conn,
+        )
+        .await
+        .expect("read the carried audit rows");
     assert_eq!(
         carried,
-        vec![(Some(alice_id.clone()), Some(bob_id.clone()))],
+        vec![(
+            Some(alice_id.parse().expect("a user UUID")),
+            Some(bob_id.parse().expect("a user UUID"))
+        )],
         "one content_carried row naming alice as owner and bob as carrier"
     );
     drop(conn);

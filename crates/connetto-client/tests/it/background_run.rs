@@ -27,14 +27,12 @@ const BOUND: Duration = Duration::from_secs(10);
 /// The schema every build in these tests syncs.
 fn schema() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                DDL,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            DDL,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the sources"),
     )
 }
@@ -142,7 +140,11 @@ impl ReplicaKeyStore for SharedKeyStore {
 
 /// The held credential every build in these tests signs in with.
 fn credential() -> HeldCredential {
-    HeldCredential::new(Grant::new("user:bob"), "bob").expect("the credential holds")
+    HeldCredential::new(
+        Grant::new("user:515e93c6-3782-59db-96be-ad5b8cf872a5"),
+        &connetto_test_harness::ids::user("bob"),
+    )
+    .expect("the credential holds")
 }
 
 // The clock is paused so the deadline only passes once the run has nothing left to do, however slow the host.

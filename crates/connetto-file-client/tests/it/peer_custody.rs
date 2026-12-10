@@ -35,7 +35,7 @@ const BOUND: Duration = Duration::from_secs(10);
 fn anna() -> PeerAuthor {
     PeerAuthor {
         key_id: vec![7; 32],
-        account: "anna".to_owned(),
+        account: connetto_test_harness::ids::user("anna"),
         bot_list: Some("*".to_owned()),
     }
 }
@@ -61,7 +61,7 @@ async fn retract(client: &ConnettoClient<Scripted>) {
     client
         .with_conn(|conn| {
             conn.retract_peer_entry(
-                &anna(),
+                &anna().key_id,
                 &Retraction {
                     seq: 1,
                     cause: RetractCause::Abandoned,

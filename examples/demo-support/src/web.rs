@@ -184,13 +184,14 @@ pub const SESSION_ASK: &str = "session?";
 
 /// The booted session's uid, account key and deadline as one JS object.
 fn session_object(
-    identity: Option<&str>,
+    identity: Option<rosetta_uuid::Uuid>,
     account: Option<&str>,
     session_expires_at: Option<u64>,
 ) -> js_sys::Object {
     let obj = js_sys::Object::new();
     if let Some(uid) = identity {
-        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("uid"), &JsValue::from_str(uid));
+        let uid = JsValue::from_str(&uid.to_string());
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("uid"), &uid);
     }
     if let Some(acc) = account {
         let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("account"), &JsValue::from_str(acc));
@@ -223,7 +224,7 @@ thread_local! {
 /// and answers every later [`SESSION_ASK`] with the same object for the rest
 /// of the worker's life.
 pub fn broadcast_boot_session(
-    identity: Option<&str>,
+    identity: Option<rosetta_uuid::Uuid>,
     account: Option<&str>,
     session_expires_at: Option<u64>,
 ) {
@@ -688,7 +689,7 @@ pub async fn boot_with(db_prefix: &'static str, auth_db: &'static str) -> Result
         .with_auth_db_name(auth_db)
         .durable(db_prefix)
         .with_gate(connetto_client::Gate::off())
-        .boot::<String>()
+        .boot()
         .await
         .map(drop)
         .map_err(JsValue::from)
@@ -704,7 +705,7 @@ pub async fn stage_photo(
     client: &connetto_client::ConnettoClient<connetto_web::MessageTransport<BroadcastChannel>>,
     blob: &web_sys::Blob,
     mime: connetto_file_core::MimeClass,
-    identity: &str,
+    identity: &rosetta_uuid::Uuid,
     team: Option<&str>,
 ) -> Result<
     (connetto_file_core::FileId, rosetta_uuid::Uuid),

@@ -89,8 +89,12 @@ async fn connect(
     client_id: &str,
     dir: &std::path::Path,
 ) -> ConnettoConnection<WebSocketTransport<TcpStream>> {
-    let credential =
-        super::support::held_grant(Grant::new(format!("user:token#{client_id}")), "token");
+    let credential = super::support::held_grant(
+        Grant::new(format!(
+            "user:938198f9-8fc3-50d8-9bc2-35a4df153963#{client_id}"
+        )),
+        "token",
+    );
     let store = super::support::key_store(&credential).await;
     let mut conn = ClientBuilder::new(
         super::support::bundle(SQLITE_DDL),
@@ -287,7 +291,10 @@ async fn a_restart_reads_the_last_synced_map_from_the_resting_table() {
     server.abort();
 
     // Restart offline against the same file, before any server is reachable.
-    let credential = super::support::held_grant(Grant::new("user:token#resting"), "token");
+    let credential = super::support::held_grant(
+        Grant::new("user:938198f9-8fc3-50d8-9bc2-35a4df153963#resting"),
+        "token",
+    );
     let store = super::support::key_store(&credential).await;
     let conn = ClientBuilder::new(
         super::support::bundle(SQLITE_DDL),
@@ -407,7 +414,10 @@ async fn a_row_shaped_watch_replaces_the_answer_whole() {
     server.abort();
 
     // Restart offline against the same file: the last synced answer rests.
-    let credential = super::support::held_grant(Grant::new("user:token#rows"), "token");
+    let credential = super::support::held_grant(
+        Grant::new("user:938198f9-8fc3-50d8-9bc2-35a4df153963#rows"),
+        "token",
+    );
     let store = super::support::key_store(&credential).await;
     let conn = ClientBuilder::new(
         super::support::bundle(SQLITE_DDL),

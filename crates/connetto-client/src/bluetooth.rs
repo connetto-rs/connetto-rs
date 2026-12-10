@@ -2195,7 +2195,7 @@ mod tests {
             let leaf = signer
                 .issue(
                     &request,
-                    account,
+                    connetto_test_harness::ids::user(account),
                     now,
                     DAY,
                     CertificateSerial::new(serial).expect("the test serial is positive"),

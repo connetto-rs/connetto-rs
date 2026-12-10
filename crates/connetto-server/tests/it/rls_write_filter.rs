@@ -140,6 +140,16 @@ impl SnapshotSource for NoSnapshot {
     }
 }
 
+/// The `notes.owner` text for `owner`, a `key:` subject kept as written and a
+/// fixture user name as its UUID's text.
+fn owner_text(owner: &str) -> String {
+    if owner.starts_with("key:") {
+        owner.to_owned()
+    } else {
+        connetto_test_harness::ids::user(owner).to_string()
+    }
+}
+
 /// A changeset inserting one fully-specified `notes` row.
 pub(crate) fn insert_changeset(id: i64, owner: &str, body: &str, edited_at: &str) -> Vec<u8> {
     let table = SimpleTable::new(
@@ -150,7 +160,7 @@ pub(crate) fn insert_changeset(id: i64, owner: &str, body: &str, edited_at: &str
     let insert = Insert::<_, String, Vec<u8>>::from(table)
         .set(0, Value::Integer(id))
         .expect("set id")
-        .set(1, Value::Text(owner.to_owned()))
+        .set(1, Value::Text(owner_text(owner)))
         .expect("set owner")
         .set(2, Value::Text(body.to_owned()))
         .expect("set body")
@@ -174,8 +184,8 @@ fn reassign_changeset(id: i64, old_owner: &str, new_owner: &str, edited_at: &str
         .expect("set id")
         .set(
             1,
-            Value::Text(old_owner.to_owned()),
-            Value::Text(new_owner.to_owned()),
+            Value::Text(owner_text(old_owner)),
+            Value::Text(owner_text(new_owner)),
         )
         .expect("set owner")
         .set(
@@ -205,7 +215,7 @@ fn delete_changeset(id: i64, owner: &str, body: &str, edited_at: &str) -> Vec<u8
     let delete = ChangeDelete::<_, String, Vec<u8>>::from(table)
         .set(0, Value::Integer(id))
         .expect("set id")
-        .set(1, Value::Text(owner.to_owned()))
+        .set(1, Value::Text(owner_text(owner)))
         .expect("set owner")
         .set(2, Value::Text(body.to_owned()))
         .expect("set body")
@@ -225,7 +235,15 @@ pub(crate) async fn next_control<T: Transport>(transport: &mut T) -> ControlMess
 
 pub(crate) async fn handshake<T: Transport>(transport: &mut T, client_id: &str) {
     // The verified grant's user_id becomes app.user_id under RLS.
-    handshake_with(transport, client_id, &[&format!("user:{client_id}")]).await;
+    handshake_with(
+        transport,
+        client_id,
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user(client_id)
+        )],
+    )
+    .await;
 }
 
 async fn handshake_with<T: Transport>(transport: &mut T, client_id: &str, grants: &[&str]) {
@@ -347,7 +365,10 @@ async fn rls_write_filter_applies_owned_and_refuses_foreign() {
     }
 
     // Postgres holds only the owned row.
-    assert_eq!(notes(&admin).await, vec![(1, "alice".to_owned())]);
+    assert_eq!(
+        notes(&admin).await,
+        vec![(1, connetto_test_harness::ids::user("alice").to_string())]
+    );
 
     client.close().await.expect("close client");
     server.await.expect("join server").expect("session ok");
@@ -413,7 +434,10 @@ async fn a_re_delivered_refused_write_re_answers_the_refusal_from_the_record() {
     }
 
     // Postgres holds only the owned row, twice over.
-    assert_eq!(notes(&admin).await, vec![(1, "alice".to_owned())]);
+    assert_eq!(
+        notes(&admin).await,
+        vec![(1, connetto_test_harness::ids::user("alice").to_string())]
+    );
 
     client.close().await.expect("close client");
     server.await.expect("join server").expect("session ok");
@@ -492,7 +516,10 @@ async fn rls_write_filter_refuses_handing_a_row_to_another_owner() {
     }
 
     // The row is untouched, so nothing was left half-applied.
-    assert_eq!(notes(&admin).await, vec![(1, "alice".to_owned())]);
+    assert_eq!(
+        notes(&admin).await,
+        vec![(1, connetto_test_harness::ids::user("alice").to_string())]
+    );
 
     client.close().await.expect("close client");
     server.await.expect("join server").expect("session ok");
@@ -506,8 +533,8 @@ async fn a_delete_is_judged_on_the_row_it_removes() {
     let admin = fixture.admin().clone();
     let writer_pool = setup(&fixture).await;
     sql_query(format!(
-        "INSERT INTO notes VALUES (1, 'alice', 'mine', 't1'), \
-         ({WITHHELD_ID}, 'alice', 'withheld', 't1')"
+        "INSERT INTO notes VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'mine', 't1'), \
+         ({WITHHELD_ID}, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'withheld', 't1')"
     ))
     .execute(&mut *admin.get().await.expect("admin connection"))
     .await
@@ -559,7 +586,7 @@ async fn a_delete_is_judged_on_the_row_it_removes() {
         notes(&admin).await,
         vec![(
             i32::try_from(WITHHELD_ID).expect("a small id"),
-            "alice".to_owned()
+            connetto_test_harness::ids::user("alice").to_string()
         )]
     );
 

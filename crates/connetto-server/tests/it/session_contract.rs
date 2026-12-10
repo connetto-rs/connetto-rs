@@ -10,7 +10,10 @@ fn sorted(ids: impl IntoIterator<Item = SessionId>) -> Vec<SessionId> {
 }
 
 /// The ids of `user`'s live sessions, sorted.
-async fn listed<D: ConnettoSchema>(store: &DbAuthStore<D>, user: &D::Id) -> Vec<SessionId> {
+async fn listed<D: ConnettoSchema>(
+    store: &DbAuthStore<D>,
+    user: &rosetta_uuid::Uuid,
+) -> Vec<SessionId> {
     sorted(
         store
             .sessions_of(user)
@@ -26,7 +29,7 @@ async fn listed<D: ConnettoSchema>(store: &DbAuthStore<D>, user: &D::Id) -> Vec<
 /// person's session.
 pub(super) async fn ends_only_the_persons_sessions<D: ConnettoSchema>(
     store: &DbAuthStore<D>,
-    user: &D::Id,
+    user: &rosetta_uuid::Uuid,
     own: [SessionId; 3],
     other: SessionId,
 ) {

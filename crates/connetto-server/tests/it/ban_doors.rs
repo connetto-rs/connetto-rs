@@ -65,7 +65,7 @@ async fn served(fixture: &Fixture) -> Served {
     exec(&pool, "DROP TABLE IF EXISTS connetto_bans").await;
     exec(
         &pool,
-        "CREATE TABLE connetto_bans (user_id TEXT PRIMARY KEY, session UUID NOT NULL, \
+        "CREATE TABLE connetto_bans (user_id UUID PRIMARY KEY, session UUID NOT NULL, \
          reason TEXT NOT NULL, banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
     )
     .await;

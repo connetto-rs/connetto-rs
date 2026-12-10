@@ -217,8 +217,14 @@ async fn connected_client() -> (ConnettoClient<LoopbackTransport>, Server) {
         )
         .expect("the source declares major 1"),
     );
-    let credential = HeldCredential::new(Grant::new("user:browser"), "browser")
-        .expect("a string identity serializes");
+    let credential = HeldCredential::new(
+        Grant::new("user:b1edcda5-bb64-5cc4-baf5-289f2b005e40"),
+        // The harness's `ids::user("browser")`.
+        &"b1edcda5-bb64-5cc4-baf5-289f2b005e40"
+            .parse()
+            .expect("browser identity"),
+    )
+    .expect("a UUID identity serializes");
     let (wire, client_end) = loopback();
     let (subscribed_sender, subscribed) = mpsc::unbounded();
     let (say, said) = mpsc::unbounded();

@@ -83,7 +83,7 @@ async fn a_carried_upload_is_recorded_for_its_owner_and_heard_once() {
     // The carry is audited under the session bob's ticket names.
     let session = session_of("bob");
     let carry = ContentCarry {
-        owner: "alice".to_owned(),
+        owner: crate::fixture::user("alice"),
     };
     let ticket = signer
         .mint(&TicketPayload {
@@ -166,8 +166,8 @@ async fn a_carried_upload_is_recorded_for_its_owner_and_heard_once() {
         *heard.lock(),
         [CarriedCommit {
             file_id: *file_id.as_bytes(),
-            owner: "alice".to_owned(),
-            carrier: "bob".to_owned(),
+            owner: crate::fixture::user("alice"),
+            carrier: crate::fixture::user("bob"),
             session,
         }],
         "the durable commit is heard once, the retry not at all"

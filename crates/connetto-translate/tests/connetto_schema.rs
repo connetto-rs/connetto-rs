@@ -1,6 +1,6 @@
 //! The replica translation of connetto-schema, its core and the connetto layer.
 
-use connetto_core::{CallerKind, auth::UnsetSettings, bots::UuidIds};
+use connetto_core::{CallerKind, auth::UnsetSettings};
 use connetto_translate::{Documents, translate};
 
 /// The login the server reads as, holding every caller kind's role.
@@ -19,8 +19,8 @@ fn the_core_and_the_layer_translate_without_their_seed_rows() {
         + &connetto_schema_source::layer_bootstrap().expect("layer roles")
         + READER;
     let documents = Documents::new(&schema, "", &roles, "connetto_reader")
-        .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_uuid_user());
-    let bundle = translate::<String, UuidIds>(documents).expect("connetto-schema translates");
+        .with_unset_settings(UnsetSettings::ALWAYS_BOUND);
+    let bundle = translate::<String>(documents).expect("connetto-schema translates");
     for kind in CallerKind::ALL {
         let ddl = bundle.copy(kind).replica_ddl();
         let seeds: Vec<&str> = ddl

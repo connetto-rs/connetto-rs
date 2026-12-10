@@ -25,6 +25,7 @@ axum = { workspace = true }
 # `postgres_backend` for the `users` row the sign-in hooks write.
 diesel = { workspace = true, features = ["sqlite", "postgres_backend"] }
 diesel-async = { version = "0.10", default-features = false, features = ["postgres"] }
+rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "serde"] }
 tokio = { workspace = true, features = ["fs", "signal"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 # `CONNETTO_SUNSET` is an RFC 3339 instant the server validates at boot (R107).

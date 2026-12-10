@@ -200,8 +200,8 @@ struct Recording {
     asked: watch::Sender<usize>,
 }
 
-impl EnforcementPolicy<String> for Recording {
-    fn on_threshold<'a>(&'a self, _crossing: &'a Crossing<String>) -> EnforcementFuture<'a> {
+impl EnforcementPolicy for Recording {
+    fn on_threshold<'a>(&'a self, _crossing: &'a Crossing) -> EnforcementFuture<'a> {
         Box::pin(async move {
             self.asked.send_modify(|count| *count += 1);
             self.verdict
@@ -239,7 +239,7 @@ async fn reset_tables(fixture: &Fixture) {
         "DROP TABLE IF EXISTS auth_events".to_owned(),
         format!("DROP TYPE IF EXISTS {AUTH_OP_TYPE}"),
         "CREATE TABLE connetto_bans (\
-            user_id TEXT PRIMARY KEY, \
+            user_id UUID PRIMARY KEY, \
             session UUID NOT NULL, \
             reason TEXT NOT NULL, \
             banned_at TIMESTAMPTZ NOT NULL, \
@@ -255,8 +255,8 @@ async fn reset_tables(fixture: &Fixture) {
 fn guard(
     fixture: &Fixture,
     abuse: AbuseConfig,
-    policy: Option<Arc<dyn EnforcementPolicy<String>>>,
-) -> Arc<RequestGuard<String>> {
+    policy: Option<Arc<dyn EnforcementPolicy>>,
+) -> Arc<RequestGuard> {
     throttled_guard(fixture, &ThrottleConfig::default(), abuse, policy)
 }
 
@@ -266,8 +266,8 @@ fn throttled_guard(
     fixture: &Fixture,
     throttle: &ThrottleConfig,
     abuse: AbuseConfig,
-    policy: Option<Arc<dyn EnforcementPolicy<String>>>,
-) -> Arc<RequestGuard<String>> {
+    policy: Option<Arc<dyn EnforcementPolicy>>,
+) -> Arc<RequestGuard> {
     let mut built = RequestGuard::new(*throttle, abuse)
         .with_bans(fixture.admin().clone(), pg_ban_store::<ConnettoDefaults>());
     if let Some(policy) = policy {
@@ -283,7 +283,7 @@ fn throttled_guard(
 fn manager<A>(
     fixture: &Fixture,
     auth: A,
-    guard: &Arc<RequestGuard<String>>,
+    guard: &Arc<RequestGuard>,
 ) -> Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>
 where
     A: subql::visibility::PolicyReach<
@@ -460,6 +460,7 @@ fn silent_policy() -> RosterAuth {
 
 /// The ban on `user`, read with the owner's connection.
 async fn ban_row(pool: &Pool<AsyncPgConnection>, user: &str) -> Option<(String, Option<Instant>)> {
+    let user = connetto_test_harness::ids::user(user);
     let mut conn = pool.get().await.expect("owner connection");
     connetto_bans::table
         .filter(connetto_bans::user_id.eq(user))
@@ -535,7 +536,15 @@ async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
-    let mut live = connect(&manager, "prober", &["user:alice#one"]).await;
+    let mut live = connect(
+        &manager,
+        "prober",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("alice")
+        )],
+    )
+    .await;
     probe(&mut live.client, "ghost-0").await;
     probe(&mut live.client, "ghost-1").await;
 
@@ -555,32 +564,46 @@ async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
     expect_dropped(live).await;
 
     assert!(
-        !handshake_accepted(&manager, "prober", &["user:alice#one"]).await,
+        !handshake_accepted(
+            &manager,
+            "prober",
+            &[&format!(
+                "user:{}#one",
+                connetto_test_harness::ids::user("alice")
+            )]
+        )
+        .await,
         "the next handshake is refused at the door"
     );
     assert!(
-        handshake_accepted(&manager, "other", &["user:bob#one"]).await,
+        handshake_accepted(
+            &manager,
+            "other",
+            &[&format!(
+                "user:{}#one",
+                connetto_test_harness::ids::user("bob")
+            )]
+        )
+        .await,
         "a ban names one identity and no one else"
     );
 }
 
 /// Banned sessions that end none and send each banned identity to the test
 /// once the ban commits.
-struct TellingBans(tokio::sync::mpsc::UnboundedSender<String>);
+struct TellingBans(tokio::sync::mpsc::UnboundedSender<rosetta_uuid::Uuid>);
 
-impl BannedSessions<String> for TellingBans {
+impl BannedSessions for TellingBans {
     fn end<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _user_id: &'a String,
+        _user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Vec<SessionId>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn ended(&self, user_id: &String, _sessions: &[SessionId]) {
-        self.0
-            .send(user_id.clone())
-            .expect("the test keeps the receiver");
+    fn ended(&self, user_id: &rosetta_uuid::Uuid, _sessions: &[SessionId]) {
+        self.0.send(*user_id).expect("the test keeps the receiver");
     }
 }
 
@@ -596,14 +619,22 @@ async fn a_ban_tells_its_banned_sessions_the_banned_identity() {
     guard.set_banned_sessions(Arc::new(TellingBans(sender)));
     let manager = manager(&fixture, silent_policy(), &guard);
 
-    let mut live = connect(&manager, "prober", &["user:alice#one"]).await;
+    let mut live = connect(
+        &manager,
+        "prober",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("alice")
+        )],
+    )
+    .await;
     probe(&mut live.client, "ghost-0").await;
     probe(&mut live.client, "ghost-1").await;
     let banned = tokio::time::timeout(SETTLE, told.recv())
         .await
         .expect("the banned sessions are told within the bound")
         .expect("the guard keeps the sender");
-    assert_eq!(banned, "alice");
+    assert_eq!(banned, connetto_test_harness::ids::user("alice"));
     assert!(told.try_recv().is_err(), "one ban tells once");
 }
 
@@ -623,7 +654,15 @@ async fn the_application_decides_the_outcome_and_silence_takes_the_proposal() {
         })),
     );
     let bounded_manager = manager(&fixture, silent_policy(), &bounded);
-    let mut live = connect(&bounded_manager, "bounded", &["user:carol#one"]).await;
+    let mut live = connect(
+        &bounded_manager,
+        "bounded",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("carol")
+        )],
+    )
+    .await;
     probe(&mut live.client, "ghost-0").await;
     probe(&mut live.client, "ghost-1").await;
     let (_, expires_at) = await_ban(fixture.admin(), "carol").await;
@@ -645,7 +684,15 @@ async fn the_application_decides_the_outcome_and_silence_takes_the_proposal() {
         })),
     );
     let lenient_manager = manager(&fixture, silent_policy(), &lenient);
-    let mut tolerated = connect(&lenient_manager, "lenient", &["user:dave#one"]).await;
+    let mut tolerated = connect(
+        &lenient_manager,
+        "lenient",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("dave")
+        )],
+    )
+    .await;
     probe(&mut tolerated.client, "ghost-0").await;
     probe(&mut tolerated.client, "ghost-1").await;
     tokio::time::timeout(SETTLE, declined_calls.wait_for(|count| *count >= 1))
@@ -677,7 +724,7 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     bans.impose(
         &mut owner,
         NewBan::starting_now(
-            "erin".to_owned(),
+            connetto_test_harness::ids::user("erin"),
             session,
             "unresolvable_subscription 2 per 300s",
             Some(Duration::from_secs(3600)),
@@ -690,7 +737,7 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     let mut conn = fixture.admin().get().await.expect("owner connection");
     sql_query(
         "INSERT INTO connetto_bans (user_id, session, reason, banned_at, expires_at) \
-         VALUES ('frank', $1, 'unresolvable_subscription 2 per 300s', \
+         VALUES ('45102624-386b-5704-b18d-c5a8bd5eff88', $1, 'unresolvable_subscription 2 per 300s', \
                  now() - interval '2 hours', now() - interval '1 hour')",
     )
     .bind::<diesel::sql_types::Uuid, _>(session.as_uuid())
@@ -699,11 +746,27 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     .expect("impose the lapsed ban");
 
     assert!(
-        !handshake_accepted(&manager, "erin", &["user:erin#one"]).await,
+        !handshake_accepted(
+            &manager,
+            "erin",
+            &[&format!(
+                "user:{}#one",
+                connetto_test_harness::ids::user("erin")
+            )]
+        )
+        .await,
         "a ban whose expiry has not passed still refuses"
     );
     assert!(
-        handshake_accepted(&manager, "frank", &["user:frank#one"]).await,
+        handshake_accepted(
+            &manager,
+            "frank",
+            &[&format!(
+                "user:{}#one",
+                connetto_test_harness::ids::user("frank")
+            )]
+        )
+        .await,
         "an expiry that passed stops applying, with nothing having run to lift it"
     );
     assert!(
@@ -717,7 +780,10 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     );
 
     assert!(
-        guard.lift_ban(&"frank".to_owned()).await.expect("lift"),
+        guard
+            .lift_ban(&connetto_test_harness::ids::user("frank"))
+            .await
+            .expect("lift"),
         "the lift clears the lapsed row"
     );
     assert!(
@@ -726,7 +792,10 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     );
     await_recorded(fixture.admin(), AuthOp::BanLifted).await;
     assert!(
-        !guard.lift_ban(&"frank".to_owned()).await.expect("lift"),
+        !guard
+            .lift_ban(&connetto_test_harness::ids::user("frank"))
+            .await
+            .expect("lift"),
         "a second lift finds nothing and records nothing"
     );
     assert_eq!(
@@ -750,7 +819,15 @@ async fn filtered_reads_drive_no_counter() {
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, DenyAll, &guard);
 
-    let mut live = connect(&manager, "reader", &["user:grace#one"]).await;
+    let mut live = connect(
+        &manager,
+        "reader",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("grace")
+        )],
+    )
+    .await;
     for nth in 0..5 {
         let settled = subscribe(&mut live.client, &format!("sub-{nth}"), QUERY).await;
         assert!(
@@ -865,7 +942,7 @@ async fn a_ban_applies_under_row_level_security_with_no_policy_admitting_anyone(
     bans.impose(
         &mut owner,
         NewBan::starting_now(
-            "heidi".to_owned(),
+            connetto_test_harness::ids::user("heidi"),
             connetto_core::SessionId::from_uuid(uuid::Uuid::new_v4()),
             "unresolvable_subscription 2 per 300s",
             None,
@@ -892,7 +969,15 @@ async fn a_ban_applies_under_row_level_security_with_no_policy_admitting_anyone(
     );
 
     assert!(
-        !handshake_accepted(&manager, "heidi", &["user:heidi#one"]).await,
+        !handshake_accepted(
+            &manager,
+            "heidi",
+            &[&format!(
+                "user:{}#one",
+                connetto_test_harness::ids::user("heidi")
+            )]
+        )
+        .await,
         "the check reads on the owner pool, so the ban applies regardless"
     );
 
@@ -916,7 +1001,15 @@ async fn an_offline_queue_of_rejected_writes_does_not_reach_the_threshold() {
     // limit sits above.
     let guard = guard(&fixture, limits(1000, 200), None);
     let manager = manager(&fixture, DenyAll, &guard);
-    let mut live = connect(&manager, "queued", &["user:ivan#one"]).await;
+    let mut live = connect(
+        &manager,
+        "queued",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("ivan")
+        )],
+    )
+    .await;
 
     for seq in 1..=FLUSHED {
         let changeset = insert_changeset(
@@ -973,7 +1066,15 @@ async fn a_persons_tally_survives_signing_out_and_back_in() {
     let guard = guard(&fixture, limits(3, 2), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
-    let mut first = connect(&manager, "judy", &["user:judy#one"]).await;
+    let mut first = connect(
+        &manager,
+        "judy",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("judy")
+        )],
+    )
+    .await;
     probe(&mut first.client, "ghost-0").await;
     probe(&mut first.client, "ghost-1").await;
     assert!(
@@ -984,7 +1085,15 @@ async fn a_persons_tally_survives_signing_out_and_back_in() {
     first.server.await.expect("join server");
 
     // A new login: same person, a handle they have never held before.
-    let mut second = connect(&manager, "judy", &["user:judy#two"]).await;
+    let mut second = connect(
+        &manager,
+        "judy",
+        &[&format!(
+            "user:{}#two",
+            connetto_test_harness::ids::user("judy")
+        )],
+    )
+    .await;
     probe(&mut second.client, "ghost-2").await;
     let (_, expires_at) = await_ban(fixture.admin(), "judy").await;
     assert!(expires_at.is_none());
@@ -1000,8 +1109,24 @@ async fn one_person_on_two_connections_accumulates_once_and_both_close() {
     let guard = guard(&fixture, limits(3, 2), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
-    let mut laptop = connect(&manager, "ken-laptop", &["user:ken#laptop"]).await;
-    let mut phone = connect(&manager, "ken-phone", &["user:ken#phone"]).await;
+    let mut laptop = connect(
+        &manager,
+        "ken-laptop",
+        &[&format!(
+            "user:{}#laptop",
+            connetto_test_harness::ids::user("ken")
+        )],
+    )
+    .await;
+    let mut phone = connect(
+        &manager,
+        "ken-phone",
+        &[&format!(
+            "user:{}#phone",
+            connetto_test_harness::ids::user("ken")
+        )],
+    )
+    .await;
     probe(&mut laptop.client, "ghost-0").await;
     probe(&mut laptop.client, "ghost-1").await;
     probe(&mut phone.client, "ghost-2").await;
@@ -1090,8 +1215,9 @@ async fn a_tripped_credential_limit_still_counts_its_refusals() {
         let server = tokio::spawn(async move {
             let _ = serving.serve(server_end).await;
         });
-        let mut handshake =
-            Handshake::new(PROTOCOL_VERSION, "mallory").with_grant(Grant::new("user:mallory#one"));
+        let mut handshake = Handshake::new(PROTOCOL_VERSION, "mallory").with_grant(Grant::new(
+            format!("user:{}#one", connetto_test_harness::ids::user("mallory")),
+        ));
         for nth in 0..5 {
             handshake = handshake.with_grant(Grant::new(format!("forged-{attempt}-{nth}")));
         }

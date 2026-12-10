@@ -163,8 +163,12 @@ async fn snapshot_order_holds_when_the_credit_window_is_closed() {
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "order-client")
-                .with_grant(connetto_core::messages::Grant::new("user:order-client")),
+            Handshake::new(PROTOCOL_VERSION, "order-client").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("order-client")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");

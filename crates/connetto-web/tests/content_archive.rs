@@ -219,8 +219,11 @@ fn build<F: connetto_client::TransportFactory<Transport = TicketTransport> + 'st
     dialer: F,
 ) -> connetto_client::CoreSignedIn<TicketTransport> {
     ClientBuilder::new(schema(), dialer).signed_in(
-        HeldCredential::new(Grant::new("user:browser"), "browser")
-            .expect("a string identity serializes"),
+        HeldCredential::new(
+            Grant::new(format!("user:{}", user("browser"))),
+            &user("browser"),
+        )
+        .expect("a string identity serializes"),
     )
 }
 
@@ -496,4 +499,8 @@ async fn restore_target(archive: &[u8]) -> Rc<BrowserContentClient<TicketTranspo
         .await
         .expect("apply content archive");
     replacement
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

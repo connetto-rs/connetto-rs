@@ -68,8 +68,11 @@ struct Subjects {
 
 /// A hub over a silent upstream, its worker signed in and holding no key.
 async fn hub() -> RelayHub {
-    let credential = HeldCredential::new(Grant::new("user:token"), "token")
-        .expect("a string identity serializes");
+    let credential = HeldCredential::new(
+        Grant::new(format!("user:{}", user("token"))),
+        &user("token"),
+    )
+    .expect("a string identity serializes");
     let worker = ClientBuilder::new(schema(), once(FakeTransport::accepting_but_silent()))
         .signed_in(credential)
         .connect_driven()
@@ -176,4 +179,8 @@ async fn an_expired_key_leaves_every_tab_of_the_relay() {
 
     await_subjects(&first, None, Duration::from_secs(10)).await;
     await_subjects(&second, None, Duration::from_secs(5)).await;
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

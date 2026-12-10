@@ -6,6 +6,8 @@
 //! caller whose rights come from a share key is answered on its keys and a
 //! bot is held to its declared tables rather than refused.
 
+use std::borrow::Cow;
+
 use connetto_core::auth::{
     ContentCaller, DEFAULT_SUBJECTS_SETTING, DEFAULT_USER_SETTING, KindRoles, UnsetSettings,
 };
@@ -68,7 +70,7 @@ pub(crate) async fn bind_caller(
         .unwrap_or_else(|| settings.unset.absent_subjects().to_owned());
     let user = caller
         .identity()
-        .unwrap_or_else(|| settings.unset.absent_user());
+        .map_or_else(String::new, ToString::to_string);
     diesel::select((
         functions::set_config(&settings.user, user, true),
         functions::set_config(&settings.subjects, subjects.as_str(), true),
@@ -155,9 +157,11 @@ pub(crate) fn upload_key(
 /// # Errors
 ///
 /// As [`attributions`] for an upload the caller makes for itself.
-pub(crate) fn upload_attributions(ticket: &TicketPayload) -> Result<Vec<&str>, ServerError> {
+pub(crate) fn upload_attributions(
+    ticket: &TicketPayload,
+) -> Result<Vec<Cow<'_, str>>, ServerError> {
     match &ticket.carry {
-        Some(carry) => Ok(vec![carry.owner.as_str()]),
+        Some(carry) => Ok(vec![Cow::Owned(carry.owner.to_string())]),
         None => attributions(&ticket.caller),
     }
 }
@@ -172,7 +176,7 @@ pub(crate) fn upload_attributions(ticket: &TicketPayload) -> Result<Vec<&str>, S
 /// # Errors
 ///
 /// [`ServerError::NotFound`] when the ticket's caller holds neither half.
-pub(crate) fn attributions(caller: &ContentCaller) -> Result<Vec<&str>, ServerError> {
+pub(crate) fn attributions(caller: &ContentCaller) -> Result<Vec<Cow<'_, str>>, ServerError> {
     let attributions = caller.attributions();
     if attributions.is_empty() {
         return Err(ServerError::NotFound);
@@ -194,6 +198,10 @@ pub(crate) fn attributions_of_key<'k>(settings: &CallerSettings, key: &'k str) -
 mod tests {
     use super::*;
 
+    fn user(name: &str) -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+    }
+
     fn round_trip(caller: &ContentCaller) -> Vec<String> {
         let settings = CallerSettings::default();
         let key = manifest_key(&settings, caller).expect("a caller with a half owns a key");
@@ -207,7 +215,7 @@ mod tests {
         attributions(caller)
             .expect("a caller with a half is attributed")
             .into_iter()
-            .map(ToOwned::to_owned)
+            .map(std::borrow::Cow::into_owned)
             .collect()
     }
 
@@ -215,14 +223,8 @@ mod tests {
     fn every_caller_shape_round_trips_to_its_attributions() {
         for caller in [
             ContentCaller::new(
-                Some("alice".to_owned()),
+                Some(user("alice")),
                 Some(connetto_core::SessionId::from_token_hash("alice")),
-                None,
-                connetto_core::BOT_LIST_WILDCARD.to_owned(),
-            ),
-            ContentCaller::new(
-                Some("keys:user:a,b".to_owned()),
-                None,
                 None,
                 connetto_core::BOT_LIST_WILDCARD.to_owned(),
             ),

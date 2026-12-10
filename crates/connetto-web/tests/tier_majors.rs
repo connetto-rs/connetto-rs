@@ -234,8 +234,11 @@ async fn open_at(
     ));
     ClientBuilder::new(schema, once(FakeTransport::accepting()))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:tester"), "tester")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("tester"))),
+                &user("tester"),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(
             At {
@@ -585,4 +588,8 @@ async fn a_lost_tier_still_fails_loudly() {
     storage
         .delete_db(replica_name)
         .expect("the replica's handle was released");
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

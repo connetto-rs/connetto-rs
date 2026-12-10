@@ -126,7 +126,7 @@ impl Judge {
     async fn visible(&self, user: &str, table: &str, cells: &[Value<Postgres>]) -> bool {
         let mut principal: Principal = Principal::unidentified(SessionId::from_token_hash(user));
         let _ = principal.accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(user),
+            context: AuthContext::new(connetto_test_harness::ids::user(user)),
             session_id: SessionId::from_token_hash(user),
             bot_list: None,
         }));
@@ -149,6 +149,16 @@ fn text(value: &str) -> Value<Postgres> {
     Value::String(value.to_owned())
 }
 
+/// The text the fixture user `name`'s rows carry in a user column.
+fn user_text(name: &str) -> String {
+    connetto_test_harness::ids::user(name).to_string()
+}
+
+/// [`user_text`] as a row cell.
+fn user_cell(name: &str) -> Value<Postgres> {
+    Value::String(user_text(name))
+}
+
 #[tokio::test]
 async fn rls_read_filter_enforces_visibility_per_user() {
     let alice_asset = uuid::Uuid::from_u128(0x0A11_CE00);
@@ -165,11 +175,11 @@ async fn rls_read_filter_enforces_visibility_per_user() {
         .values(&vec![
             (
                 asset_viewers::asset_id.eq(alice_asset),
-                asset_viewers::viewer.eq("alice"),
+                asset_viewers::viewer.eq(user_text("alice")),
             ),
             (
                 asset_viewers::asset_id.eq(bob_asset),
-                asset_viewers::viewer.eq("bob"),
+                asset_viewers::viewer.eq(user_text("bob")),
             ),
         ])
         .execute(&mut *connection)
@@ -178,22 +188,22 @@ async fn rls_read_filter_enforces_visibility_per_user() {
     diesel::insert_into(event_viewers::table)
         .values((
             event_viewers::occurred_at.eq(occurred_at),
-            event_viewers::viewer.eq("alice"),
+            event_viewers::viewer.eq(user_text("alice")),
         ))
         .execute(&mut *connection)
         .await
         .expect("seed the event viewers");
     drop(connection);
 
-    let alice_doc = [Value::Int(1), text("alice"), text("a")];
-    let bob_doc = [Value::Int(2), text("bob"), text("b")];
+    let alice_doc = [Value::Int(1), user_cell("alice"), text("a")];
+    let bob_doc = [Value::Int(2), user_cell("bob"), text("b")];
     assert!(judge.visible("alice", "docs", &alice_doc).await);
     assert!(!judge.visible("alice", "docs", &bob_doc).await);
     assert!(judge.visible("bob", "docs", &bob_doc).await);
     assert!(!judge.visible("bob", "docs", &alice_doc).await);
 
-    let alice_share = [Value::Int(1), text("alice")];
-    let bob_share = [Value::Int(1), text("bob")];
+    let alice_share = [Value::Int(1), user_cell("alice")];
+    let bob_share = [Value::Int(1), user_cell("bob")];
     assert!(judge.visible("alice", "shares", &alice_share).await);
     assert!(!judge.visible("bob", "shares", &alice_share).await);
     assert!(judge.visible("bob", "shares", &bob_share).await);
@@ -222,18 +232,24 @@ async fn a_date_or_time_key_binds_as_its_own_type() {
     diesel::insert_into(instant_viewers::table)
         .values((
             instant_viewers::at.eq(instant),
-            instant_viewers::viewer.eq("alice"),
+            instant_viewers::viewer.eq(user_text("alice")),
         ))
         .execute(&mut *connection)
         .await
         .expect("seed the instant viewers");
     diesel::insert_into(day_viewers::table)
-        .values((day_viewers::day.eq(day), day_viewers::viewer.eq("alice")))
+        .values((
+            day_viewers::day.eq(day),
+            day_viewers::viewer.eq(user_text("alice")),
+        ))
         .execute(&mut *connection)
         .await
         .expect("seed the day viewers");
     diesel::insert_into(slot_viewers::table)
-        .values((slot_viewers::at.eq(noon), slot_viewers::viewer.eq("alice")))
+        .values((
+            slot_viewers::at.eq(noon),
+            slot_viewers::viewer.eq(user_text("alice")),
+        ))
         .execute(&mut *connection)
         .await
         .expect("seed the slot viewers");

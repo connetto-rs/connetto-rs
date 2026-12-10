@@ -130,7 +130,7 @@ diesel::table! {
 diesel::table! {
     connetto_sessions (session_id) {
         session_id -> diesel::sql_types::Uuid,
-        user_id -> Text,
+        user_id -> rosetta_uuid::sql_types::Uuid,
         current_refresh_hash -> Binary,
         idle_deadline -> Timestamptz,
         absolute_deadline -> Timestamptz,
@@ -144,7 +144,7 @@ diesel::table! {
 diesel::table! {
     connetto_device_enrolments (key_id) {
         key_id -> Binary,
-        user_id -> Text,
+        user_id -> rosetta_uuid::sql_types::Uuid,
         session_id -> Uuid,
         enrolled_at -> Timestamptz,
         last_seen -> Timestamptz,
@@ -214,17 +214,19 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
     let mut conn = pool.get().await.expect("a connection");
+    let alice = connetto_test_harness::ids::user("alice").to_string();
+    let bob = connetto_test_harness::ids::user("bob").to_string();
     diesel::insert_into(records::table)
         .values(vec![
             (
                 records::id.eq(1),
-                records::owner.eq("alice"),
+                records::owner.eq(alice.as_str()),
                 records::body.eq("alice visible"),
                 records::secret.eq("alice secret"),
             ),
             (
                 records::id.eq(2),
-                records::owner.eq("bob"),
+                records::owner.eq(bob.as_str()),
                 records::body.eq("bob visible"),
                 records::secret.eq("bob secret"),
             ),
@@ -242,19 +244,19 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
         .values(vec![
             (
                 mod_notes::id.eq(1),
-                mod_notes::about.eq("alice"),
+                mod_notes::about.eq(alice.as_str()),
                 mod_notes::kind.eq("visible"),
                 mod_notes::body.eq("a visible note"),
             ),
             (
                 mod_notes::id.eq(2),
-                mod_notes::about.eq("alice"),
+                mod_notes::about.eq(alice.as_str()),
                 mod_notes::kind.eq("moderation"),
                 mod_notes::body.eq("a moderation note"),
             ),
             (
                 mod_notes::id.eq(3),
-                mod_notes::about.eq("bob"),
+                mod_notes::about.eq(bob.as_str()),
                 mod_notes::kind.eq("visible"),
                 mod_notes::body.eq("b visible note"),
             ),
@@ -327,6 +329,7 @@ async fn portability_builder_base(
 
 /// One live session for `user_id` on a fresh id.
 async fn live_session(pool: &Pool<AsyncPgConnection>, user_id: &str) -> SessionId {
+    let user_id = connetto_test_harness::ids::user(user_id);
     let session_id = SessionId::from_uuid(Uuid::new_v4());
     let now = chrono::Utc::now();
     let mut conn = pool.get().await.expect("a connection");
@@ -433,8 +436,8 @@ struct NoteRow {
 struct AuditRow {
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
     session: Option<uuid::Uuid>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    user_id: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<rosetta_uuid::sql_types::Uuid>)]
+    user_id: Option<rosetta_uuid::Uuid>,
     #[diesel(sql_type = diesel::sql_types::Text)]
     op: String,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
@@ -496,7 +499,7 @@ fn assert_alice_archive(data: &[u8]) {
         records,
         vec![RecordRow {
             id: 1,
-            owner: "alice".to_owned(),
+            owner: connetto_test_harness::ids::user("alice").to_string(),
             body: "alice visible".to_owned(),
         }],
         "bob's row is not alice's, and the share key's row is a subject the \
@@ -512,13 +515,13 @@ fn assert_alice_archive(data: &[u8]) {
         vec![
             NoteRow {
                 id: 1,
-                about: "alice".to_owned(),
+                about: connetto_test_harness::ids::user("alice").to_string(),
                 kind: "visible".to_owned(),
                 body: "a visible note".to_owned(),
             },
             NoteRow {
                 id: 2,
-                about: "alice".to_owned(),
+                about: connetto_test_harness::ids::user("alice").to_string(),
                 kind: "moderation".to_owned(),
                 body: "a moderation note".to_owned(),
             },
@@ -530,7 +533,10 @@ fn assert_alice_archive(data: &[u8]) {
 
 /// The manifest the archive carries.
 fn assert_manifest(manifest: &serde_json::Value, query_list_hash: &str) {
-    assert_eq!(manifest["person"], "alice");
+    assert_eq!(
+        manifest["person"],
+        connetto_test_harness::ids::user("alice").to_string()
+    );
     assert_eq!(manifest["deployment"], "r61-fixture");
     let system = manifest["postgres_system_identifier"]
         .as_str()
@@ -622,7 +628,7 @@ async fn device_revoked(pool: &Pool<AsyncPgConnection>, key: KeyId) -> bool {
 
 /// Enrol a fresh device key under `subject`'s login, answering the login's
 /// user id and the enrolled key.
-async fn enrol_device(port: u16, subject: &str) -> (String, KeyId) {
+async fn enrol_device(port: u16, subject: &str) -> (rosetta_uuid::Uuid, KeyId) {
     let base = format!("http://127.0.0.1:{port}");
     let (access, user_id, _refresh) = mint_tokens(&base, subject).await;
     let mut client = super::lifecycle::live_session(&format!("127.0.0.1:{port}"), &access).await;
@@ -654,7 +660,7 @@ async fn a_download_carries_only_the_rows_the_queries_reach() {
     let receipt = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -673,7 +679,7 @@ async fn a_download_carries_only_the_rows_the_queries_reach() {
         audit_rows(&pool).await,
         vec![AuditRow {
             session: Some(*alice_session.as_uuid()),
-            user_id: Some("alice".to_owned()),
+            user_id: Some(connetto_test_harness::ids::user("alice")),
             op: "data_downloaded".to_owned(),
             query_list_hash: Some(receipt.query_list_hash.clone()),
             archive_bytes: Some(i64::try_from(sink.bytes.len()).expect("the size fits")),
@@ -710,7 +716,11 @@ async fn a_download_refuses_a_session_the_store_no_longer_holds() {
     ] {
         let refused = parts
             .handle
-            .download_data("alice".to_owned(), &requester, &mut sink)
+            .download_data(
+                connetto_test_harness::ids::user("alice"),
+                &requester,
+                &mut sink,
+            )
             .await;
         assert!(
             matches!(refused, Err(DataRequestError::SessionNotLive)),
@@ -735,7 +745,7 @@ async fn an_operator_download_leaves_the_same_archive_and_names_who_acted() {
     let receipt = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Operator("staff:marco".to_owned()),
             &mut sink,
         )
@@ -749,7 +759,7 @@ async fn an_operator_download_leaves_the_same_archive_and_names_who_acted() {
         audit_rows(&pool).await,
         vec![AuditRow {
             session: None,
-            user_id: Some("alice".to_owned()),
+            user_id: Some(connetto_test_harness::ids::user("alice")),
             op: "data_downloaded".to_owned(),
             query_list_hash: Some(receipt.query_list_hash.clone()),
             archive_bytes: Some(i64::try_from(sink.bytes.len()).expect("the size fits")),
@@ -776,7 +786,7 @@ async fn a_download_fails_when_the_audit_table_is_gone() {
     let err = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -807,7 +817,7 @@ async fn a_download_fails_when_the_session_store_cannot_answer() {
     let err = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -839,7 +849,7 @@ async fn a_download_fails_when_the_cluster_record_cannot_be_read() {
     let err = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Operator("staff:marco".to_owned()),
             &mut sink,
         )
@@ -884,7 +894,7 @@ async fn an_owner_query_failing_at_read_time_fails_the_download() {
     let err = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -915,7 +925,11 @@ async fn a_download_refuses_when_no_query_is_registered() {
     let parts = builder.build().await.expect("the deployment assembles");
     let refused = parts
         .handle
-        .download_data("alice".to_owned(), &session_requester, &mut sink)
+        .download_data(
+            connetto_test_harness::ids::user("alice"),
+            &session_requester,
+            &mut sink,
+        )
         .await;
     assert!(
         matches!(refused, Err(DataRequestError::NoQueries)),
@@ -1057,7 +1071,7 @@ async fn seed_many_records(pool: &Pool<AsyncPgConnection>) {
     exec(
         pool,
         "INSERT INTO records (id, owner, body) \
-         SELECT n, CASE WHEN n % 3 = 0 THEN 'bob' ELSE 'alice' END, \
+         SELECT n, CASE WHEN n % 3 = 0 THEN '515e93c6-3782-59db-96be-ad5b8cf872a5' ELSE 'f7d8be13-2a72-5104-bd02-7a5964737a91' END, \
                 'row ' || n || ' ' || repeat('x', 64) \
          FROM generate_series(10, 3209) AS n",
     )
@@ -1083,7 +1097,7 @@ async fn a_download_pages_through_more_rows_than_one_read_holds() {
     parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -1099,12 +1113,12 @@ async fn a_download_pages_through_more_rows_than_one_read_holds() {
     .expect("read the records");
     let expected: Vec<RecordRow> = std::iter::once(RecordRow {
         id: 1,
-        owner: "alice".to_owned(),
+        owner: connetto_test_harness::ids::user("alice").to_string(),
         body: "alice visible".to_owned(),
     })
     .chain(many_alice_ids().map(|n| RecordRow {
         id: n,
-        owner: "alice".to_owned(),
+        owner: connetto_test_harness::ids::user("alice").to_string(),
         body: many_body(n),
     }))
     .collect();
@@ -1163,7 +1177,7 @@ async fn a_download_whose_sink_breaks_fails_unrecorded() {
     let err = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut BrokenSink,
         )
@@ -1201,7 +1215,7 @@ async fn a_download_pages_through_a_table_keyed_by_a_timestamp() {
         &pool,
         "INSERT INTO stamps (at, owner, body) \
          SELECT timestamptz '2026-01-01 00:00:00+00' + n * interval '1 minute', \
-                CASE WHEN n % 3 = 0 THEN 'bob' ELSE 'alice' END, 'stamp ' || n \
+                CASE WHEN n % 3 = 0 THEN '515e93c6-3782-59db-96be-ad5b8cf872a5' ELSE 'f7d8be13-2a72-5104-bd02-7a5964737a91' END, 'stamp ' || n \
          FROM generate_series(1, 3200) AS n",
     )
     .await;
@@ -1216,7 +1230,7 @@ async fn a_download_pages_through_a_table_keyed_by_a_timestamp() {
     parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Operator("staff:marco".to_owned()),
             &mut sink,
         )
@@ -1270,7 +1284,7 @@ async fn a_download_pages_through_a_table_keyed_by_a_scaled_decimal() {
     exec(
         &pool,
         "INSERT INTO amounts (k, owner, price) \
-         SELECT n * 0.25, CASE WHEN n % 3 = 0 THEN 'bob' ELSE 'alice' END, n * 0.50 \
+         SELECT n * 0.25, CASE WHEN n % 3 = 0 THEN '515e93c6-3782-59db-96be-ad5b8cf872a5' ELSE 'f7d8be13-2a72-5104-bd02-7a5964737a91' END, n * 0.50 \
          FROM generate_series(1, 3200) AS n",
     )
     .await;
@@ -1285,7 +1299,7 @@ async fn a_download_pages_through_a_table_keyed_by_a_scaled_decimal() {
     parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Operator("staff:marco".to_owned()),
             &mut sink,
         )
@@ -1346,9 +1360,9 @@ async fn a_download_binds_fixed_values_and_keeps_each_value_typed() {
     exec(
         &pool,
         "INSERT INTO records (id, owner, body, score, avatar) VALUES \
-         (10, 'alice', NULL, 2.5, '\\x00ff10'::bytea), \
-         (11, 'alice', 'low', 0.5, '\\x01'::bytea), \
-         (12, 'bob', 'bob scored', 9.5, '\\x02'::bytea)",
+         (10, 'f7d8be13-2a72-5104-bd02-7a5964737a91', NULL, 2.5, '\\x00ff10'::bytea), \
+         (11, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'low', 0.5, '\\x01'::bytea), \
+         (12, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'bob scored', 9.5, '\\x02'::bytea)",
     )
     .await;
     let alice_session = live_session(&pool, "alice").await;
@@ -1366,7 +1380,7 @@ async fn a_download_binds_fixed_values_and_keeps_each_value_typed() {
     parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -1422,7 +1436,7 @@ async fn a_row_over_the_ceiling_fails_the_download() {
     let err = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -1595,6 +1609,7 @@ async fn seed_media(
     file: &[u8],
     title: Option<&str>,
 ) {
+    let owner = connetto_test_harness::ids::user(owner).to_string();
     let mut conn = pool.get().await.expect("a connection");
     diesel::insert_into(media::table)
         .values((
@@ -1659,7 +1674,7 @@ async fn a_download_carries_each_file_its_rows_name_once() {
     let receipt = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -1765,7 +1780,7 @@ async fn a_download_lists_what_it_cannot_produce_and_carries_an_empty_file() {
     seed_media(&pool, 3, "alice", &short, Some("short.txt")).await;
     exec(
         &pool,
-        "INSERT INTO media (id, owner, content_id, title) VALUES (4, 'alice', NULL, 'none')",
+        "INSERT INTO media (id, owner, content_id, title) VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91', NULL, 'none')",
     )
     .await;
     let alice_session = live_session(&pool, "alice").await;
@@ -1786,7 +1801,7 @@ async fn a_download_lists_what_it_cannot_produce_and_carries_an_empty_file() {
     parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Session(alice_session),
             &mut sink,
         )
@@ -1881,7 +1896,7 @@ async fn a_chunk_lost_inside_a_file_fails_the_download() {
     let refused = parts
         .handle
         .download_data(
-            "alice".to_owned(),
+            connetto_test_harness::ids::user("alice"),
             &DataRequester::Operator("staff:marco".to_owned()),
             &mut sink,
         )
@@ -1916,7 +1931,7 @@ async fn end_person_revokes_the_persons_sessions_and_not_the_others() {
     let parts = builder.build().await.expect("the deployment assembles");
     let ended = parts
         .handle
-        .end_person(&"alice".to_owned())
+        .end_person(&connetto_test_harness::ids::user("alice"))
         .await
         .expect("the sign-out finishes");
     assert_eq!(
@@ -1958,7 +1973,7 @@ async fn end_person_revokes_the_persons_sessions_and_not_the_others() {
 
     let again = parts
         .handle
-        .end_person(&"alice".to_owned())
+        .end_person(&connetto_test_harness::ids::user("alice"))
         .await
         .expect("the second sign-out finishes");
     assert_eq!(
@@ -2090,7 +2105,7 @@ async fn end_person_fails_when_the_session_store_cannot_answer() {
     exec(&pool, "DROP TABLE connetto_sessions CASCADE").await;
     let err = parts
         .handle
-        .end_person(&"alice".to_owned())
+        .end_person(&connetto_test_harness::ids::user("alice"))
         .await
         .expect_err("without the session store nothing can be revoked");
     assert!(
@@ -2123,7 +2138,7 @@ async fn end_person_fails_when_the_enrolments_cannot_be_read() {
     exec(&pool, "DROP TABLE connetto_device_enrolments CASCADE").await;
     let err = parts
         .handle
-        .end_person(&"alice".to_owned())
+        .end_person(&connetto_test_harness::ids::user("alice"))
         .await
         .expect_err("without the enrolments the devices cannot be listed");
     assert!(

@@ -146,8 +146,11 @@ async fn connect_at(
 ) -> Result<ConnettoConnection<FakeTransport>, ClientError> {
     ClientBuilder::new(schema, once(transport))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:tester"), "tester")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("tester"))),
+                &user("tester"),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(
             At {
@@ -338,4 +341,8 @@ async fn blob_sink_to_blob_source_round_trip() {
         vec![Some("round-tripped".to_owned())],
         "the row written to the BlobSink survives a BlobSource read"
     );
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

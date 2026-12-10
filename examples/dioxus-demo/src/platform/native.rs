@@ -420,7 +420,7 @@ pub fn Shell() -> Element {
                     cs.set(Some(client));
                     cslot.set(Some(DemoContent::new(Arc::clone(&sp.0.content))));
                     let session = sp.0.native.session();
-                    uid.set(session.map(|s| s.user_id().to_owned()));
+                    uid.set(session.map(|s| s.user_id().to_string()));
                     ak.set(session.map(|s| s.account().to_owned()));
                     st.set("connected".to_owned());
                     sl.set(support::storage_line(&sp.0.client).await);
@@ -533,7 +533,7 @@ fn Session(parts: SessionParts) -> Element {
     // account bar and status lines stand on.
     {
         let session = parts.0.native.session();
-        user_id.set(session.map(|s| s.user_id().to_owned()));
+        user_id.set(session.map(|s| s.user_id().to_string()));
         account_key.set(session.map(|s| s.account().to_owned()));
         if let Some(session) = session {
             let current = session.account().to_owned();

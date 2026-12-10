@@ -31,7 +31,7 @@ struct GatedAuthorization {
 }
 
 impl VisibilityPolicy for GatedAuthorization {
-    type Watcher = Watcher<String, String>;
+    type Watcher = Watcher<String>;
     type Error = io::Error;
     type Backend = Postgres;
 
@@ -177,7 +177,10 @@ async fn handshake(client: &mut LoopbackTransport, cursor: Cursor) {
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, "cursor-lock")
-                .with_grant(connetto_core::messages::Grant::new("user:gone"))
+                .with_grant(connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("gone")
+                )))
                 .with_cursor(cursor)
                 .with_cursor_subjects(core::iter::empty::<&str>()),
         ))
@@ -263,7 +266,10 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
         assert!(
             manager
                 .close_session(
-                    SessionId::from_token_hash("user:gone"),
+                    SessionId::from_token_hash(&format!(
+                        "user:{}",
+                        connetto_test_harness::ids::user("gone")
+                    )),
                     FatalErrorReason::SessionRevoked
                 )
                 .await

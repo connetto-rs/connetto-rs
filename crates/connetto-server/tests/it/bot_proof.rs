@@ -16,6 +16,7 @@ use connetto_core::messages::{
     CONTENT_TICKET_REFUSED, ContentVerb, ControlMessage, MutationRejectReason,
 };
 use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
+use connetto_test_harness::ids;
 use connetto_test_harness::{
     Fixture, HarnessAuth, PUBLICATION, RowValue, Server, ServerConfig, drop_slot, insert_changeset,
     pool_for, provision_cap_policies, snapshot_rows, spawn_server, with_user,
@@ -162,6 +163,10 @@ async fn stack(fixture: &Fixture) -> (Server, Pool<AsyncPgConnection>) {
 /// live change is not delivered, and `connetto_visible_files` hides a file
 /// referenced only from the unlisted table. A person's session on the same
 /// tables is unaffected.
+#[expect(
+    clippy::too_many_lines,
+    reason = "The bot's refused read, write, live change and file ticket and the person's passes form one scenario."
+)]
 #[tokio::test]
 async fn the_bot_is_held_to_its_list_and_the_person_passes() {
     let fixture = Fixture::acquire().await;
@@ -169,14 +174,16 @@ async fn the_bot_is_held_to_its_list_and_the_person_passes() {
 
     let mut bot_unlisted = server.connect();
     bot_unlisted
-        .handshake_with("bot-a", "bot:bot-a#u:read")
+        .handshake_with("bot-a", &format!("bot:{}#u:read", ids::user("bot-a")))
         .await;
     let mut bot_write_only = server.connect();
     bot_write_only
-        .handshake_with("bot-b", "bot:bot-b#t:insert")
+        .handshake_with("bot-b", &format!("bot:{}#t:insert", ids::user("bot-b")))
         .await;
     let mut person = server.connect();
-    person.handshake_with("alice", "user:alice").await;
+    person
+        .handshake_with("alice", &format!("user:{}", ids::user("alice")))
+        .await;
 
     // The snapshot: empty for both bots' read of `t`, full for the person,
     // and the table the list does name reaches bot-a.
@@ -256,7 +263,12 @@ async fn the_bot_is_held_to_its_list_and_the_person_passes() {
 
     // The file: hidden from the bot, minted for the person.
     let mut bot_conn = server.attach();
-    do_handshake_with(&mut bot_conn, "bot-a", &["bot:bot-a#u:read"]).await;
+    do_handshake_with(
+        &mut bot_conn,
+        "bot-a",
+        &[&format!("bot:{}#u:read", ids::user("bot-a"))],
+    )
+    .await;
     let msg = request_ticket(&mut bot_conn, "hidden", FILE_ID, ContentVerb::Read).await;
     let ControlMessage::NonFatalError(err) = msg else {
         panic!("a file referenced only from the unlisted table is hidden, got {msg:?}");
@@ -264,7 +276,12 @@ async fn the_bot_is_held_to_its_list_and_the_person_passes() {
     assert_eq!(err.detail, CONTENT_TICKET_REFUSED);
 
     let mut person_conn = server.attach();
-    do_handshake_with(&mut person_conn, "alice", &["user:alice"]).await;
+    do_handshake_with(
+        &mut person_conn,
+        "alice",
+        &[&format!("user:{}", ids::user("alice"))],
+    )
+    .await;
     let msg = request_ticket(&mut person_conn, "visible", FILE_ID, ContentVerb::Read).await;
     let ControlMessage::ContentTicketGrant(grant) = msg else {
         panic!("the person sees the file, got {msg:?}");

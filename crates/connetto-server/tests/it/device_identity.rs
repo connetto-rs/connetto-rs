@@ -34,7 +34,7 @@ struct Count {
 diesel::table! {
     connetto_device_enrolments (key_id) {
         key_id -> Binary,
-        user_id -> Text,
+        user_id -> rosetta_uuid::sql_types::Uuid,
         session_id -> Uuid,
         enrolled_at -> Timestamptz,
         last_seen -> Timestamptz,
@@ -153,7 +153,7 @@ async fn a_built_server_enrols_a_device_into_the_deployment_tables() {
     let enrolled: Count = diesel::sql_query(
         "SELECT count(*) AS n FROM connetto_device_enrolments WHERE user_id = $1 AND key_id = $2",
     )
-    .bind::<diesel::sql_types::Text, _>(&user_id)
+    .bind::<rosetta_uuid::sql_types::Uuid, _>(&user_id)
     .bind::<diesel::sql_types::Bytea, _>(
         KeyId::of_public_key(&key.subject_public_key_info())
             .as_bytes()

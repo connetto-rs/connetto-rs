@@ -531,7 +531,7 @@ async fn move_order_first(pg_url: &str, identifier: &str) -> Result<()> {
 async fn insert_proof_order(pg_url: &str) -> Result<()> {
     let pool = pool_for(pg_url).await;
     let mut connection = pool.get().await.context("a Postgres connection")?;
-    let owner: String = orders::table
+    let owner: rosetta_uuid::Uuid = orders::table
         .select(orders::owner_id)
         .first(&mut connection)
         .await?;

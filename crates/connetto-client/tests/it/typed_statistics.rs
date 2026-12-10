@@ -475,7 +475,10 @@ async fn typed_statistics_decode_on_subscribe_reconnect_and_restart() {
 
 /// The credential every open of the test's replica presents.
 fn credential() -> connetto_client::HeldCredential {
-    super::support::held_grant(Grant::new("user:token#typed"), "token")
+    super::support::held_grant(
+        Grant::new("user:938198f9-8fc3-50d8-9bc2-35a4df153963#typed"),
+        "token",
+    )
 }
 
 /// End the live server session, so the client sees its transport close.

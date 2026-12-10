@@ -28,9 +28,9 @@ const DESCRIPTOR_LIMIT: usize = 4096;
 
 /// One certificate the server issued, recorded before it is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Enrolment<Id> {
+pub struct Enrolment {
     /// The account the certificate names.
-    pub user: Id,
+    pub user: rosetta_uuid::Uuid,
     /// The enrolled device key.
     pub key: KeyId,
     /// The certificate's serial.
@@ -58,9 +58,9 @@ pub struct Enrolment<Id> {
 /// that holds it, whether the enrolment stands, and whether the key's
 /// certificate can still prove a write.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyRecord<Id> {
+pub struct KeyRecord {
     /// The account the key is enrolled under.
-    pub user: Id,
+    pub user: rosetta_uuid::Uuid,
     /// Whether the enrolment is revoked.
     pub revoked: bool,
     /// Whether the key holds a certificate not expired at the read.
@@ -119,12 +119,12 @@ pub struct Device {
 
 /// What revoking a key found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Revocation<Id> {
+pub enum Revocation {
     /// Revoked now, naming the account it was enrolled under and the session
     /// that last enrolled or renewed it.
     Revoked {
         /// The account the key was enrolled under.
-        user: Id,
+        user: rosetta_uuid::Uuid,
         /// The auth-store session the enrolment records.
         session: SessionId,
     },
@@ -178,7 +178,6 @@ impl EnrolmentError {
 /// certificate, logging the failures that are the server's.
 fn issue_refusal(err: &IssueError) -> EnrolRefusal {
     match err {
-        IssueError::Identity(_) => EnrolRefusal::Unidentified,
         IssueError::OutlivesIssuer | IssueError::Validity | IssueError::Sign(_) => {
             tracing::warn!(error = %err, "device certificate not issued");
             EnrolRefusal::IssuerUnavailable
@@ -223,13 +222,13 @@ impl RevokeError {
 
 /// A key revoked and committed, with what the caller closes and pushes.
 #[derive(Debug)]
-pub(crate) struct KeyRevoked<Id> {
+pub(crate) struct KeyRevoked {
     /// Whether the revocation is new.
     pub(crate) fresh: bool,
     /// The session the key last enrolled with.
     pub(crate) session: SessionId,
     /// The session's account, when the revocation ended the session.
-    pub(crate) ended: Option<Id>,
+    pub(crate) ended: Option<rosetta_uuid::Uuid>,
     /// The lists published after the commit.
     pub(crate) lists: Vec<SignedList>,
 }
@@ -329,9 +328,9 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
     /// The enrolled key's record, for a bind signature check, delegating to the store.
     pub(crate) async fn key_record(
         &self,
-        user: Option<&D::Id>,
+        user: Option<&rosetta_uuid::Uuid>,
         key: KeyId,
-    ) -> Result<Option<KeyRecord<D::Id>>, EnrolRefusal> {
+    ) -> Result<Option<KeyRecord>, EnrolRefusal> {
         let mut connection = self
             .connection()
             .await
@@ -364,7 +363,7 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
     /// connection binds (R77 decision 12).
     pub(crate) async fn enrol(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         session: SessionId,
         pending: &mut Option<PendingChallenge>,
         request: EnrolRequest,
@@ -426,19 +425,11 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
         let not_before = (self.clock)();
         let issuer = self.config.issuer();
         let leaf = issuer
-            .issue(
-                &csr,
-                &user.to_string(),
-                not_before,
-                lifetime,
-                serial,
-                level,
-                bot_list,
-            )
+            .issue(&csr, *user, not_before, lifetime, serial, level, bot_list)
             .map_err(|err| issue_refusal(&err))?;
         let descriptor = request.descriptor;
         let enrolment = Enrolment {
-            user: user.clone(),
+            user: *user,
             key,
             serial: serial.as_bytes(),
             issuer: issuer.key_id(),
@@ -473,7 +464,7 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
     /// enrolled during `session` at `at`, once its transaction committed.
     fn tell_enrolled(
         &self,
-        session: SessionRecord<D::Id, Desc<D>>,
+        session: SessionRecord<Desc<D>>,
         key: KeyId,
         device: Vec<u8>,
         at: SystemTime,
@@ -495,8 +486,8 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
     /// the committed notice.
     async fn record(
         &self,
-        enrolment: Enrolment<D::Id>,
-    ) -> Result<(Recorded, Option<SessionRecord<D::Id, Desc<D>>>), EnrolmentError> {
+        enrolment: Enrolment,
+    ) -> Result<(Recorded, Option<SessionRecord<Desc<D>>>), EnrolmentError> {
         let session = enrolment.session;
         let key = enrolment.key;
         let descriptor = enrolment.descriptor.clone();
@@ -530,13 +521,19 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
 
     /// `user`'s enrolments, revoked ones included, each with the session it
     /// last enrolled under.
-    pub(crate) async fn enrolled(&self, user: &D::Id) -> Result<Vec<Device>, EnrolmentError> {
+    pub(crate) async fn enrolled(
+        &self,
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<Device>, EnrolmentError> {
         let mut connection = self.connection().await?;
         self.store.devices(&mut connection, user).await
     }
 
     /// `user`'s devices, as the device list shows them.
-    pub(crate) async fn devices(&self, user: &D::Id) -> Result<Vec<DeviceSummary>, EnrolmentError> {
+    pub(crate) async fn devices(
+        &self,
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<DeviceSummary>, EnrolmentError> {
         Ok(self
             .enrolled(user)
             .await?
@@ -627,9 +624,9 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
     /// or the issuer fails.
     pub(crate) async fn revoke(
         &self,
-        user: Option<&D::Id>,
+        user: Option<&rosetta_uuid::Uuid>,
         key: KeyId,
-    ) -> Result<KeyRevoked<D::Id>, RevokeError> {
+    ) -> Result<KeyRevoked, RevokeError> {
         let store = &self.store;
         let auth = self.auth.store();
         let hooks = auth.hooks();
@@ -685,7 +682,7 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
 
     /// Close and record `session` of `user`, ended by a device revocation
     /// after the device's own connection closed.
-    pub(crate) fn session_ended(&self, user: &D::Id, session: SessionId) {
+    pub(crate) fn session_ended(&self, user: &rosetta_uuid::Uuid, session: SessionId) {
         self.auth.ended_with_device(user, session);
     }
 
@@ -698,7 +695,7 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
     pub(crate) async fn revoke_keys_in(
         &self,
         transaction: &mut AsyncPgConnection,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         session: Option<SessionId>,
     ) -> Result<Vec<(KeyId, SessionId)>, EnrolmentError> {
         let hooks = self.auth.store().hooks();
@@ -737,13 +734,13 @@ impl<D: ConnettoSchema> DeviceEnrolment<D> {
     /// [`EnrolmentError`] when the table or the issuer fails.
     pub(crate) async fn after_keys_revoked(
         &self,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         keys: &[(KeyId, SessionId)],
     ) -> Result<Vec<SignedList>, EnrolmentError> {
         let hooks = self.auth.store().hooks();
         for (key, _) in keys {
             hooks.committed(CommittedNotice::DeviceRevoked {
-                user_id: user.clone(),
+                user_id: *user,
                 key: *key,
             });
         }

@@ -45,14 +45,14 @@ diesel::table! {
 
 /// The `owned` table, whose rows belong to the user in their `owner` column.
 pub const OWNED_PG_DDL: &str =
-    "-- connetto:major 1\nCREATE TABLE owned (id INT PRIMARY KEY, owner TEXT, body TEXT);";
+    "-- connetto:major 1\nCREATE TABLE owned (id INT PRIMARY KEY, owner UUID, body TEXT);";
 /// The policy document the `owned` fixture's server derives its model from.
 ///
 /// The schema and the policies reach the server as two documents, so the
 /// statement enabling row-level security belongs here beside the policy rather
 /// than in [`OWNED_PG_DDL`], which is what clients sync.
 pub const OWNED_POLICIES: &str = "ALTER TABLE owned ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY owned_p ON owned USING (owner = current_setting('app.user_id', true));";
+     CREATE POLICY owned_p ON owned USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 /// `orders` carries no policy at all, so its document is empty.
 ///
@@ -255,7 +255,7 @@ pub async fn token_body(auth_base: &str, subject: &str) -> serde_json::Value {
 /// # Panics
 ///
 /// As [`token_body`], and when the callback body lacks a token.
-pub async fn mint_tokens(auth_base: &str, subject: &str) -> (String, String, String) {
+pub async fn mint_tokens(auth_base: &str, subject: &str) -> (String, rosetta_uuid::Uuid, String) {
     let body = token_body(auth_base, subject).await;
     let access_token = body["access_token"]
         .as_str()
@@ -264,7 +264,8 @@ pub async fn mint_tokens(auth_base: &str, subject: &str) -> (String, String, Str
     let user_id = body["user_id"]
         .as_str()
         .expect("user_id in callback JSON")
-        .to_owned();
+        .parse()
+        .expect("UUID user_id in callback JSON");
     let refresh_token = body["refresh_token"]
         .as_str()
         .expect("refresh_token in callback JSON")
@@ -274,7 +275,7 @@ pub async fn mint_tokens(auth_base: &str, subject: &str) -> (String, String, Str
 
 /// Drive the login dance through the server's auth endpoints and return the
 /// minted `(access_token, user_id)` pair.
-pub async fn mint_token(auth_base: &str) -> (String, String) {
+pub async fn mint_token(auth_base: &str) -> (String, rosetta_uuid::Uuid) {
     let (access_token, user_id, _refresh) = mint_tokens(auth_base, "e2e-user").await;
     (access_token, user_id)
 }

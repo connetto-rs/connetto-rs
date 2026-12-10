@@ -655,7 +655,7 @@ pub struct CourierCandidate {
     /// The author's device key.
     pub author: Vec<u8>,
     /// The account the author's stored offer names.
-    pub account: String,
+    pub account: rosetta_uuid::Uuid,
     /// The sequences the run covers, lowest first.
     pub seqs: Vec<u64>,
     /// The bytes the run's bodies stand.
@@ -1175,7 +1175,7 @@ pub(crate) struct ClientConfig {
     /// `None` when no policy names the caller, which is every schema until one
     /// does. Fixed for the life of the connection, because a replica belongs
     /// to the identity it was named from.
-    caller: Option<(String, String)>,
+    caller: Option<(String, Option<rosetta_uuid::Uuid>)>,
     /// What a translated policy means by the caller's subject set: the SQLite
     /// function name the deployment mapped its subjects setting onto, the
     /// separator it joins the set with, and each key the caller holds as the
@@ -1323,19 +1323,13 @@ impl ClientConfig {
     /// generated view and its three `INSTEAD OF` triggers call it and would
     /// otherwise fail to resolve on the first read.
     ///
-    /// An unheld identity renders as the server binds it, read from the
-    /// storage schema folded in before this: `""` where the deployment
-    /// declared the identity may be unset, and the absent marker otherwise.
-    /// Where the deployment declared nothing, an empty string is a real
-    /// identity that a row can carry, so a replica answering `""` would show
-    /// its holder rows the server hides.
+    /// An absent identity answers SQL `NULL`.
     #[must_use]
     pub fn with_caller(
         mut self,
         function: impl Into<String>,
-        identity: Option<impl Into<String>>,
+        identity: Option<rosetta_uuid::Uuid>,
     ) -> Self {
-        let identity = identity.map_or_else(|| self.unset.absent_user().to_owned(), Into::into);
         self.caller = Some((function.into(), identity));
         self
     }
@@ -2767,6 +2761,9 @@ fn check_policy_tables(
 /// Register the SQLite function a translated policy calls for the caller's
 /// identity, returning `identity` for the life of the connection.
 ///
+/// It answers the id's hyphenated text the way `current_setting` does, NULL
+/// for an anonymous caller.
+///
 /// The name is the deployment's, chosen when it told pg2sqlite what
 /// `current_setting('app.user_id')` means locally, so it cannot be a function
 /// declared here: it is registered under whatever the build mapped. Marked
@@ -2777,9 +2774,10 @@ fn check_policy_tables(
 pub(crate) fn register_caller(
     db: &mut SqliteConnection,
     function: &str,
-    identity: String,
+    identity: Option<rosetta_uuid::Uuid>,
 ) -> Result<(), ClientError> {
-    db.register_noarg_sql_function::<diesel::sql_types::Text, _, _>(
+    let identity = identity.map(|id| id.to_string());
+    db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _, _>(
         function,
         SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
         move || identity.clone(),
@@ -3271,7 +3269,7 @@ fn validate_archive_compat(
     archive: &archive::Incoming,
     major: Option<Major>,
     fingerprint: &str,
-    account: Option<&str>,
+    account: Option<rosetta_uuid::Uuid>,
 ) -> Result<(), ClientError> {
     // Ahead of the fingerprint, since only the majors say which side to update.
     if archive.major != major {
@@ -3286,7 +3284,7 @@ fn validate_archive_compat(
                 .to_owned(),
         ));
     }
-    if archive.account.as_deref() != account {
+    if archive.account != account {
         return Err(ClientError::Import(
             "the archive belongs to another account, and an import only ever restores into the account that made it"
                 .to_owned(),
@@ -3304,7 +3302,7 @@ struct PeerApplyFrame {
     /// The wall clock the entries are received at, in seconds.
     now: i64,
     /// The receiver's own account, which a held key's record names.
-    receiver: String,
+    receiver: rosetta_uuid::Uuid,
     /// The receiver's subject values, restored when the author's bind ends.
     subjects: Option<(String, Option<String>)>,
     write_flags: Arc<WriteFlags>,
@@ -3515,7 +3513,7 @@ fn reapply_imported_peer_state(
             exchange::upsert_cursor(
                 db,
                 author,
-                &cursor.account,
+                cursor.account,
                 &connetto_core::exchange::Frontier {
                     seq,
                     head: cursor.head,
@@ -3598,7 +3596,7 @@ fn reapply_archived_entry(
     };
     let author = peer::PeerAuthor {
         key_id: entry.author.clone(),
-        account: entry.account.clone(),
+        account: entry.account,
         bot_list: entry.bot_list.clone(),
     };
     let hold_as = match (held, body) {
@@ -3609,7 +3607,7 @@ fn reapply_archived_entry(
                 held: &frame.held,
                 author: &author,
                 seq: entry.seq,
-                receiver: &frame.receiver,
+                receiver: frame.receiver,
                 now: entry.received_at,
             };
             let store = EntryToStore {
@@ -5274,7 +5272,7 @@ struct PlannedRange {
 #[cfg(feature = "peer")]
 struct CourierPlan {
     /// The account the author's stored offer names.
-    account: String,
+    account: rosetta_uuid::Uuid,
     /// The bytes the ranges' offer stands.
     offer: Vec<u8>,
     /// The ranges, the older majors first, each contiguous from its first
@@ -6054,7 +6052,7 @@ where
             .install(&mut db)
             .map_err(|e| ClientError::Session(e.to_string()))?;
         if let Some((function, identity)) = &config.caller {
-            register_caller(&mut db, function, identity.clone())?;
+            register_caller(&mut db, function, *identity)?;
         }
         if let Some(subjects) = &config.subjects {
             // Rendered against the replica's own clock, the one this crate
@@ -7528,11 +7526,7 @@ where
                     _ => connetto_core::exchange::RetractCause::Abandoned,
                 };
                 self.retract_peer_entry(
-                    &peer::PeerAuthor {
-                        key_id: author.to_vec(),
-                        account: String::new(),
-                        bot_list: None,
-                    },
+                    author,
                     &connetto_core::exchange::Retraction { seq, cause },
                 )?;
             }
@@ -7593,7 +7587,7 @@ where
     #[cfg(feature = "peer")]
     fn plan_ranges(
         offer: Vec<u8>,
-        account: String,
+        account: rosetta_uuid::Uuid,
         builds: &[(Major, SchemaVersion)],
         held: Vec<peer::HeldRow>,
         build: Major,
@@ -8967,7 +8961,7 @@ where
             (None, Some(raised)) => {
                 let empty = CourierCandidate {
                     author: author.to_vec(),
-                    account: raised.account.clone(),
+                    account: raised.account,
                     seqs: Vec::new(),
                     bytes: 0,
                     last: None,
@@ -10781,7 +10775,7 @@ where
             .config
             .caller
             .as_ref()
-            .map(|(_, identity)| identity.clone());
+            .and_then(|(_, identity)| *identity);
         let subjects = match &self.config.subjects {
             Some(subjects) => subjects.rendered(crate::clock::now_secs(&mut self.db)?),
             None => None,
@@ -11092,7 +11086,10 @@ where
     ///
     /// [`ClientError`] when the cursor cannot be read.
     #[cfg(feature = "peer")]
-    pub fn author_account(&mut self, author: &[u8]) -> Result<Option<String>, ClientError> {
+    pub fn author_account(
+        &mut self,
+        author: &[u8],
+    ) -> Result<Option<rosetta_uuid::Uuid>, ClientError> {
         Ok(exchange::offer_and_account(&mut self.db, author)?.map(|(_, account)| account))
     }
 
@@ -11225,7 +11222,7 @@ where
             held: &frame.held,
             author,
             seq,
-            receiver: &frame.receiver,
+            receiver: frame.receiver,
             now: frame.now,
         };
         let store = EntryToStore {
@@ -11341,7 +11338,9 @@ where
         Ok(PeerApplyFrame {
             held,
             now,
-            receiver: self.account().unwrap_or_default(),
+            receiver: self
+                .account()
+                .ok_or_else(|| ClientError::Session("peer apply requires an account".to_owned()))?,
             subjects,
             write_flags: Arc::clone(&self.write_flags),
         })
@@ -11361,22 +11360,22 @@ where
     #[cfg(feature = "peer")]
     pub fn retract_peer_entry(
         &mut self,
-        author: &peer::PeerAuthor,
+        author: &[u8],
         retraction: &connetto_core::exchange::Retraction,
     ) -> Result<(), ClientError> {
         let seq = i64::try_from(retraction.seq).unwrap_or(i64::MAX);
-        match peer::state_of(&mut self.db, &author.key_id, seq)? {
+        match peer::state_of(&mut self.db, author, seq)? {
             // Nothing of the entry applied, so it goes with nothing to invert
             // (R78 held-row table).
             Some(peer::HeldState::CourierOnly | peer::HeldState::DigestOnly) => {
                 let _exempt = ExemptWrites::raise(&self.write_flags);
-                return peer::delete_entry(&mut self.db, &author.key_id, seq);
+                return peer::delete_entry(&mut self.db, author, seq);
             }
             // An adjudicated entry settled for good, so no retraction reaches it.
             None | Some(peer::HeldState::Retained) => return Ok(()),
             Some(peer::HeldState::Provisional) => {}
         }
-        let Some(entry) = peer::entry_of(&mut self.db, &author.key_id, seq)? else {
+        let Some(entry) = peer::entry_of(&mut self.db, author, seq)? else {
             return Ok(());
         };
         let diff = peer_changeset(
@@ -11395,7 +11394,7 @@ where
             let blob = provisional::encode_key(&peer::key_of(op));
             op_of.insert((physical, blob), (index, table_logical));
         }
-        let records = provisional::records_of_entry(&mut self.db, &author.key_id, seq)?
+        let records = provisional::records_of_entry(&mut self.db, author, seq)?
             .into_iter()
             .filter(|record| record.state == provisional::ProvisionalState::Provisional)
             .collect::<Vec<_>>();
@@ -11459,7 +11458,7 @@ where
                 }
             }
             holdings::hold_provisional(db, config, &still)?;
-            peer::delete_entry(db, &author.key_id, seq)
+            peer::delete_entry(db, author, seq)
         })?;
         let inverted_rows: Vec<_> = inverted_rows
             .into_iter()
@@ -11467,7 +11466,7 @@ where
             .collect();
         if !inverted_rows.is_empty() {
             self.notices.push_back(ClientEvent::ProvisionalRetracted {
-                author: author.key_id.clone(),
+                author: author.to_vec(),
                 seq,
                 cause: retraction.cause.clone(),
                 rows: inverted_rows,
@@ -11530,7 +11529,7 @@ where
         for entry in entries {
             let author = peer::PeerAuthor {
                 key_id: entry.author.clone(),
-                account: entry.account.clone(),
+                account: entry.account,
                 bot_list: entry.bot_list.clone(),
             };
             let major = u32::try_from(entry.major)
@@ -11730,19 +11729,12 @@ where
         archive::fingerprint(&mut self.db, &schemas, &self.hidden_tables)
     }
 
-    /// The account this replica is signed in as, as the deployment's own policy
-    /// names it, or [`None`] when the deployment names no caller.
-    ///
-    /// The caller value is the one thing on the device that says whose rows
-    /// these are: it is what the server binds as the row-level-security
-    /// identity, so an archive and the replica it is imported into agree on it
-    /// or the import refuses. A deployment with no policy has no such value and
-    /// also nothing owning its rows, so the check has nothing to protect there.
-    fn account(&self) -> Option<String> {
+    /// The account this replica is signed in as.
+    fn account(&self) -> Option<rosetta_uuid::Uuid> {
         self.config
             .caller
             .as_ref()
-            .map(|(_, identity)| identity.clone())
+            .and_then(|(_, identity)| *identity)
     }
 
     /// Read an archive from a seekable `source`, check it against this replica,
@@ -11781,7 +11773,7 @@ where
             &archive,
             self.config.schema_major,
             &self.schema_fingerprint()?,
-            self.account().as_deref(),
+            self.account(),
         )?;
         let (local_columns, replica_columns) = resolve_import_columns(
             &mut self.db,
@@ -12836,7 +12828,7 @@ where
         request_id: String,
         file_id: [u8; 32],
         verb: ContentVerb,
-        for_owner: Option<String>,
+        for_owner: Option<rosetta_uuid::Uuid>,
     ) -> Result<(), ClientError> {
         self.wire()?
             .transport
@@ -13206,9 +13198,7 @@ where
         register_caller(
             &mut self.db,
             connetto_core::CALLER_FUNCTION,
-            identity
-                .caller
-                .unwrap_or_else(|| self.config.unset.absent_user().to_owned()),
+            identity.caller,
         )?;
         register_subjects(&mut self.db, SUBJECTS_FUNCTION, identity.subjects)?;
         let tables: Vec<String> = sqlite_catalog::table

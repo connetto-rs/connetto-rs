@@ -208,11 +208,20 @@ async fn presenting_nothing_arrives_with_neither_identity_nor_capability() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presenting_a_login_arrives_with_an_identity_and_no_capability() {
     let fixture = Fixture::acquire().await;
-    let arrival = arrive(&fixture, "alice-client", &["user:alice"], None).await;
+    let arrival = arrive(
+        &fixture,
+        "alice-client",
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
+        None,
+    )
+    .await;
 
     assert_eq!(
         arrival.caller.identity().expect("signed in").user_id,
-        "alice"
+        connetto_test_harness::ids::user("alice")
     );
     assert!(
         arrival.caller.capabilities().is_empty(),
@@ -244,14 +253,17 @@ async fn presenting_both_arrives_with_both() {
     let arrival = arrive(
         &fixture,
         "alice-client",
-        &["user:alice", "key:abc123"],
+        &[
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            "key:abc123",
+        ],
         None,
     )
     .await;
 
     assert_eq!(
         arrival.caller.identity().expect("signed in").user_id,
-        "alice"
+        connetto_test_harness::ids::user("alice")
     );
     assert_eq!(arrival.caller.capabilities().len(), 1);
 }
@@ -264,14 +276,17 @@ async fn one_good_grant_beside_one_bad_one_signs_in_and_sees_less() {
     let both = arrive(
         &fixture,
         "alice-client",
-        &["user:alice", "not-a-grant-at-all"],
+        &[
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            "not-a-grant-at-all",
+        ],
         None,
     )
     .await;
 
     assert_eq!(
         both.caller.identity().expect("signed in").user_id,
-        "alice",
+        connetto_test_harness::ids::user("alice"),
         "the refusal beside it changed nothing about what did resolve"
     );
     assert!(
@@ -282,7 +297,16 @@ async fn one_good_grant_beside_one_bad_one_signs_in_and_sees_less() {
     // And the reply says nothing about it. Compared against the same handshake
     // without the bad grant, every field that could carry a hint is identical,
     // so not allowed, no longer allowed and never existed are one thing here.
-    let clean = arrive(&fixture, "alice-client", &["user:alice"], None).await;
+    let clean = arrive(
+        &fixture,
+        "alice-client",
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
+        None,
+    )
+    .await;
     assert_eq!(
         both.session_token, clean.session_token,
         "the same login is the same run whether or not a bad grant rode along"
@@ -292,8 +316,26 @@ async fn one_good_grant_beside_one_bad_one_signs_in_and_sees_less() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_logins_leave_the_caller_unidentified_whichever_arrived_first() {
     let fixture = Fixture::acquire().await;
-    let alice_first = arrive(&fixture, "confused", &["user:alice", "user:bob"], None).await;
-    let bob_first = arrive(&fixture, "confused", &["user:bob", "user:alice"], None).await;
+    let alice_first = arrive(
+        &fixture,
+        "confused",
+        &[
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+        ],
+        None,
+    )
+    .await;
+    let bob_first = arrive(
+        &fixture,
+        "confused",
+        &[
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        ],
+        None,
+    )
+    .await;
 
     assert!(
         alice_first.caller.identity().is_none() && bob_first.caller.identity().is_none(),
@@ -346,13 +388,16 @@ async fn a_refused_grant_names_the_caller_and_which_grant_in_the_log() {
             let arrival = arrive(
                 &fixture,
                 client_id,
-                &["user:alice", "not-a-grant-at-all"],
+                &[
+                    &format!("user:{}", connetto_test_harness::ids::user("alice")),
+                    "not-a-grant-at-all",
+                ],
                 None,
             )
             .await;
             assert_eq!(
                 arrival.caller.identity().expect("signed in").user_id,
-                "alice",
+                connetto_test_harness::ids::user("alice"),
                 "the refusal did not end anything"
             );
 

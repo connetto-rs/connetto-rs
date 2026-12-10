@@ -26,7 +26,7 @@
 //!
 //! ```sql
 //! CREATE TABLE connetto_bans (
-//!     user_id    <IdSqlType> PRIMARY KEY,
+//!     user_id    UUID PRIMARY KEY,
 //!     session    UUID NOT NULL,
 //!     reason     TEXT NOT NULL,
 //!     banned_at  TIMESTAMPTZ NOT NULL,
@@ -69,9 +69,9 @@ pub struct Ban {
 /// A ban about to be written. The store stamps `banned_at` and `expires_at`
 /// from the database's clock, so this carries only the span.
 #[derive(Debug, Clone)]
-pub struct NewBan<Id> {
+pub struct NewBan {
     /// Who is banned.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// The run the crossing happened on.
     pub session: SessionId,
     /// Which threshold they crossed.
@@ -80,13 +80,13 @@ pub struct NewBan<Id> {
     pub ttl: Option<Duration>,
 }
 
-impl<Id> NewBan<Id> {
+impl NewBan {
     /// A ban stamped at insert, lasting `ttl` or forever when absent.
     ///
     /// A `ttl` too large for a `BIGINT` of seconds is stored as permanent.
     #[must_use]
     pub fn starting_now(
-        user_id: Id,
+        user_id: rosetta_uuid::Uuid,
         session: SessionId,
         reason: impl Into<String>,
         ttl: Option<Duration>,
@@ -143,13 +143,13 @@ pub type BanFuture<'a, T> =
 /// already carries seven. The schema trait behind it carries associated
 /// statement types and so cannot be one, which is why [`pg_ban_store`] confines
 /// that generic to a factory.
-pub trait BanStore<Id>: Send + Sync + 'static {
+pub trait BanStore: Send + Sync + 'static {
     /// The ban on `user_id`, as stored, with the read's verdict on whether it
     /// still applies.
     fn check<'a>(
         &'a self,
         connection: &'a mut AsyncPgConnection,
-        user_id: &'a Id,
+        user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Option<Ban>>;
 
     /// Write `ban`, replacing whatever ban that identity already had.
@@ -162,7 +162,7 @@ pub trait BanStore<Id>: Send + Sync + 'static {
     fn impose<'a>(
         &'a self,
         connection: &'a mut AsyncPgConnection,
-        ban: NewBan<Id>,
+        ban: NewBan,
     ) -> BanFuture<'a, ()>;
 
     /// Remove the ban on `user_id`, returning whether there was one.
@@ -172,7 +172,7 @@ pub trait BanStore<Id>: Send + Sync + 'static {
     fn lift<'a>(
         &'a self,
         connection: &'a mut AsyncPgConnection,
-        user_id: &'a Id,
+        user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, bool>;
 }
 
@@ -186,9 +186,9 @@ const ACCOUNT_LOCK_SEED: i64 = 0x636f_6e6e_6574_746f;
 /// # Errors
 ///
 /// The statement's error when the lock cannot be taken.
-pub(crate) async fn lock_account<Id: core::fmt::Display>(
+pub(crate) async fn lock_account(
     connection: &mut AsyncPgConnection,
-    user_id: &Id,
+    user_id: &rosetta_uuid::Uuid,
 ) -> QueryResult<()> {
     use diesel_async::RunQueryDsl as _;
     diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
@@ -205,10 +205,6 @@ pub(crate) async fn lock_account<Id: core::fmt::Display>(
 /// `now()` in the statement that reads it, never against the process's clock
 /// (chapter 21).
 pub trait ConnettoBanSchema: Send + Sync + 'static {
-    /// The deployment's typed distributed user id, the same one
-    /// [`ConnettoAuditSchema`](crate::audit::ConnettoAuditSchema) carries.
-    type Id: Clone + core::fmt::Display + Send + Sync + 'static;
-
     /// The tables this member reads and writes, by name, which startup
     /// requires to exist (R98 decision 5).
     const TABLES: &'static [&'static str];
@@ -217,17 +213,17 @@ pub trait ConnettoBanSchema: Send + Sync + 'static {
     /// applies, absent when no such row exists.
     fn ban_row<'c>(
         conn: &'c mut AsyncPgConnection,
-        user_id: &'c Self::Id,
+        user_id: &'c rosetta_uuid::Uuid,
     ) -> Statement<'c, Option<Ban>>;
 
     /// The `INSERT ... ON CONFLICT (user_id) DO UPDATE` that stamps one ban
     /// from the database's clock, replacing whatever ban that identity held.
-    fn ban_upsert(conn: &mut AsyncPgConnection, ban: NewBan<Self::Id>) -> Statement<'_, ()>;
+    fn ban_upsert(conn: &mut AsyncPgConnection, ban: NewBan) -> Statement<'_, ()>;
 
     /// The `DELETE` for one identity, returning how many rows it removed.
     fn ban_delete<'c>(
         conn: &'c mut AsyncPgConnection,
-        user_id: &'c Self::Id,
+        user_id: &'c rosetta_uuid::Uuid,
     ) -> Statement<'c, usize>;
 }
 
@@ -243,7 +239,7 @@ pub trait ConnettoBanSchema: Send + Sync + 'static {
 ///
 /// [`Bans`]: crate::schema::ConnettoSchema::Bans
 #[must_use]
-pub fn pg_ban_store<D>() -> Arc<dyn BanStore<D::Id>>
+pub fn pg_ban_store<D>() -> Arc<dyn BanStore>
 where
     D: crate::schema::ConnettoSchema,
 {
@@ -257,11 +253,11 @@ struct PgBanStore<B> {
     schema: PhantomData<fn() -> B>,
 }
 
-impl<B: ConnettoBanSchema> BanStore<B::Id> for PgBanStore<B> {
+impl<B: ConnettoBanSchema> BanStore for PgBanStore<B> {
     fn check<'a>(
         &'a self,
         connection: &'a mut AsyncPgConnection,
-        user_id: &'a B::Id,
+        user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Option<Ban>> {
         Box::pin(async move { B::ban_row(connection, user_id).await.map_err(BanError::new) })
     }
@@ -269,7 +265,7 @@ impl<B: ConnettoBanSchema> BanStore<B::Id> for PgBanStore<B> {
     fn impose<'a>(
         &'a self,
         connection: &'a mut AsyncPgConnection,
-        ban: NewBan<B::Id>,
+        ban: NewBan,
     ) -> BanFuture<'a, ()> {
         Box::pin(async move {
             connection
@@ -284,7 +280,7 @@ impl<B: ConnettoBanSchema> BanStore<B::Id> for PgBanStore<B> {
     fn lift<'a>(
         &'a self,
         connection: &'a mut AsyncPgConnection,
-        user_id: &'a B::Id,
+        user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, bool> {
         Box::pin(async move {
             let removed = B::ban_delete(connection, user_id)
@@ -295,9 +291,7 @@ impl<B: ConnettoBanSchema> BanStore<B::Id> for PgBanStore<B> {
     }
 }
 
-/// Generate the default `connetto_bans` table and its [`ConnettoBanSchema`]
-/// impl, parameterized by the deployment's `Id` type and the diesel SQL type it
-/// maps to.
+/// Generate the ban table and its [`ConnettoBanSchema`] implementation.
 ///
 /// A convenience default only: the table is the deployment's to define however
 /// it likes, and [`ConnettoBanSchema`] is the real contract, implementable by
@@ -308,19 +302,19 @@ impl<B: ConnettoBanSchema> BanStore<B::Id> for PgBanStore<B> {
 /// needs `diesel` in scope.
 ///
 /// ```ignore
-/// connetto_server::connetto_ban_table!(String, diesel::sql_types::Text);
+/// connetto_server::connetto_ban_table!();
 /// // now `ConnettoBans` implements `ConnettoBanSchema`.
 /// ```
 #[doc(hidden)]
 #[macro_export]
 macro_rules! connetto_ban_table {
-    ($id:ty, $id_sql:ty $(,)?) => {
+    ( $(,)?) => {
         diesel::table! {
             /// The identities currently refused, one row each, a null
             /// `expires_at` meaning permanent.
             connetto_bans (user_id) {
-                /// Who is banned, in the deployment's own id type.
-                user_id -> $id_sql,
+                /// The banned user.
+                user_id -> $crate::rosetta_uuid::sql_types::Uuid,
                 /// The run the crossing happened on, so a lift months later has
                 /// a real session to record against.
                 session -> diesel::sql_types::Uuid,
@@ -334,17 +328,16 @@ macro_rules! connetto_ban_table {
             }
         }
 
-        /// The default connetto ban list over the deployment's `Id` type.
+        /// The default ban schema.
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoBans;
 
         impl $crate::ban::ConnettoBanSchema for ConnettoBans {
-            type Id = $id;
             const TABLES: &'static [&'static str] = &["connetto_bans"];
 
             fn ban_row<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                user_id: &'c Self::Id,
+                user_id: &'c $crate::rosetta_uuid::Uuid,
             ) -> $crate::ban::Statement<'c, Option<$crate::ban::Ban>> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
@@ -399,7 +392,7 @@ macro_rules! connetto_ban_table {
                     session,
                     reason,
                     ttl,
-                }: $crate::ban::NewBan<Self::Id>,
+                }: $crate::ban::NewBan,
             ) -> $crate::ban::Statement<'_, ()> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
@@ -443,7 +436,7 @@ macro_rules! connetto_ban_table {
 
             fn ban_delete<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                user_id: &'c Self::Id,
+                user_id: &'c $crate::rosetta_uuid::Uuid,
             ) -> $crate::ban::Statement<'c, usize> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;

@@ -33,9 +33,9 @@ use crate::provisional::AskFacts;
 /// and the in-process [`SessionManager::courier_deliver`](crate::session::SessionManager::courier_deliver)
 /// takes them from its caller.
 #[derive(Clone)]
-pub struct CourierIdentity<Id> {
+pub struct CourierIdentity {
     /// The courier's account.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// The courier's session.
     pub session: SessionId,
 }
@@ -78,9 +78,9 @@ pub enum CourierViolation {
 }
 
 /// What a courier range's checks established about its author.
-pub(crate) struct CourierAuthor<Id> {
+pub(crate) struct CourierAuthor {
     /// The account the author's key is enrolled under.
-    pub user: Id,
+    pub user: rosetta_uuid::Uuid,
     /// The bot list the author's last certificate carries, as stored.
     pub bot_list: Option<String>,
     /// The author's device key id, the writer row's key.
@@ -94,7 +94,7 @@ pub(crate) struct CourierAuthor<Id> {
     pub head: [u8; 32],
 }
 
-impl<Id> CourierAuthor<Id> {
+impl CourierAuthor {
     /// The facts a ruling of the author's records consults, for a writer the
     /// checks found live and unretired.
     pub(crate) fn facts(&self) -> AskFacts {
@@ -133,22 +133,22 @@ pub(crate) fn well_formed(offer: &[u8], rows: &[ManifestRow], bodies: u32) -> Op
 
 /// The identity a range's entries apply under and the writer they settle
 /// on, made when the first body applies.
-pub(crate) struct Applier<Id, Key> {
+pub(crate) struct Applier<Key> {
     /// The author's writer row.
     pub writer: i64,
     /// The author's identity, its bot list and no subjects.
-    pub principal: Arc<Principal<Id, Key>>,
+    pub principal: Arc<Principal<Key>>,
     /// The session the identity carries.
     pub session: uuid::Uuid,
 }
 
 /// A range whose checks passed, settling its rows above the frontier as
 /// their bodies land.
-pub(crate) struct Settling<Id, Key> {
+pub(crate) struct Settling<Key> {
     /// What the checks established about the author.
-    pub author: CourierAuthor<Id>,
+    pub author: CourierAuthor,
     /// The account and session the range settles under.
-    pub courier: CourierIdentity<Id>,
+    pub courier: CourierIdentity,
     /// The major the connection declared, every body's capture major.
     pub major: Option<Major>,
     /// The index of the next row to settle, the first above the frontier
@@ -157,17 +157,17 @@ pub(crate) struct Settling<Id, Key> {
     /// The chain's hash before the next row.
     pub previous: [u8; 32],
     /// The identity and writer, once a body applied.
-    pub applier: Option<Applier<Id, Key>>,
+    pub applier: Option<Applier<Key>>,
     /// Whether the range stopped at a row, its remaining bodies draining.
     stopped: bool,
 }
 
-impl<Id, Key> Settling<Id, Key> {
+impl<Key> Settling<Key> {
     /// The settling state of a range whose next row to settle is `next`,
     /// chained from `previous`, settling under `courier`.
     pub(crate) fn new(
-        author: CourierAuthor<Id>,
-        courier: CourierIdentity<Id>,
+        author: CourierAuthor,
+        courier: CourierIdentity,
         major: Option<Major>,
         next: usize,
         previous: [u8; 32],
@@ -185,35 +185,35 @@ impl<Id, Key> Settling<Id, Key> {
 }
 
 /// Where a range stands.
-enum Stage<Id, Key> {
+enum Stage<Key> {
     /// Refused before anything settled, its bodies draining.
     Refused(CourierRefusal),
     /// Settling its rows above the frontier, or stopped at one.
-    Settling(Settling<Id, Key>),
+    Settling(Box<Settling<Key>>),
 }
 
 /// What a body that passed the range and order checks asks of the caller.
-pub(crate) enum Admitted<'a, Id, Key> {
+pub(crate) enum Admitted<'a, Key> {
     /// The range is refused or stopped, so the body is dropped unread.
     Dropped,
     /// The body belongs to a row of a settling range and must decompress
     /// and match the row's digest before it settles.
-    Row(Slot<'a, Id, Key>),
+    Row(Slot<'a, Key>),
 }
 
 /// A settling range's state beside the row an admitted body belongs to.
-pub(crate) struct Slot<'a, Id, Key> {
+pub(crate) struct Slot<'a, Key> {
     /// The index of the body's row.
     pub index: usize,
     /// The range's rows.
     pub rows: &'a [ManifestRow],
     /// The range's settling state.
-    pub settling: &'a mut Settling<Id, Key>,
+    pub settling: &'a mut Settling<Key>,
     /// The rows answered so far.
     answers: &'a mut Vec<(u64, CourierEntryOutcome)>,
 }
 
-impl<Id, Key> Slot<'_, Id, Key> {
+impl<Key> Slot<'_, Key> {
     /// Check the body's changeset against its row's digest.
     pub(crate) fn check_digest(&self, changeset: &[u8]) -> Result<(), CourierViolation> {
         let row = &self.rows[self.index];
@@ -241,7 +241,7 @@ impl<Id, Key> Slot<'_, Id, Key> {
 }
 
 /// One courier range open on a connection (R78 decisions 28 to 32).
-pub(crate) struct CourierRun<Id, Key> {
+pub(crate) struct CourierRun<Key> {
     /// The id the bodies and the answer quote.
     request_id: String,
     /// The range's rows, in sequence order.
@@ -253,10 +253,10 @@ pub(crate) struct CourierRun<Id, Key> {
     /// The rows answered so far, in sequence order.
     answers: Vec<(u64, CourierEntryOutcome)>,
     /// Where the range stands.
-    stage: Stage<Id, Key>,
+    stage: Stage<Key>,
 }
 
-impl<Id, Key> CourierRun<Id, Key> {
+impl<Key> CourierRun<Key> {
     /// A range refused before anything settled, draining its `bodies`.
     pub(crate) fn refused(
         request_id: String,
@@ -281,7 +281,7 @@ impl<Id, Key> CourierRun<Id, Key> {
         rows: Vec<ManifestRow>,
         bodies: u32,
         answers: Vec<(u64, CourierEntryOutcome)>,
-        settling: Settling<Id, Key>,
+        settling: Settling<Key>,
     ) -> Self {
         Self {
             request_id,
@@ -289,7 +289,7 @@ impl<Id, Key> CourierRun<Id, Key> {
             bodies_left: bodies,
             last_body: None,
             answers,
-            stage: Stage::Settling(settling),
+            stage: Stage::Settling(Box::new(settling)),
         }
     }
 
@@ -312,7 +312,7 @@ impl<Id, Key> CourierRun<Id, Key> {
         &mut self,
         request_id: &str,
         seq: u64,
-    ) -> Result<Admitted<'_, Id, Key>, CourierViolation> {
+    ) -> Result<Admitted<'_, Key>, CourierViolation> {
         if request_id != self.request_id {
             return Err(CourierViolation::OtherRange);
         }
@@ -346,7 +346,8 @@ impl<Id, Key> CourierRun<Id, Key> {
     pub(crate) fn finish(mut self) -> (String, CourierOutcome) {
         let outcome = match self.stage {
             Stage::Refused(refusal) => CourierOutcome::Refused(refusal),
-            Stage::Settling(Settling { next, stopped, .. }) => {
+            Stage::Settling(settling) => {
+                let Settling { next, stopped, .. } = *settling;
                 if let Some(row) = self.rows.get(next).filter(|_| !stopped) {
                     self.answers
                         .push((row.seq, CourierEntryOutcome::NotCouriered));
@@ -477,7 +478,7 @@ mod tests {
         assert!(well_formed(&offer(None, newest), &rows[1..], 0).is_some());
     }
 
-    fn refused(bodies: u32) -> CourierRun<String, String> {
+    fn refused(bodies: u32) -> CourierRun<String> {
         CourierRun::refused(
             "c1".to_owned(),
             vec![row(4, b"four"), row(5, b"five"), row(6, b"six")],
@@ -527,13 +528,13 @@ mod tests {
         assert!(refused(0).done());
     }
 
-    fn settling(bodies: u32) -> CourierRun<String, String> {
+    fn settling(bodies: u32) -> CourierRun<String> {
         settling_from(bodies, 0)
     }
 
     /// A settling range over rows 4 to 6 whose next row to settle is the one
     /// at `next`.
-    fn settling_from(bodies: u32, next: usize) -> CourierRun<String, String> {
+    fn settling_from(bodies: u32, next: usize) -> CourierRun<String> {
         CourierRun::settling(
             "c1".to_owned(),
             vec![row(4, b"four"), row(5, b"five"), row(6, b"six")],
@@ -541,7 +542,7 @@ mod tests {
             Vec::new(),
             Settling::new(
                 CourierAuthor {
-                    user: "alice".to_owned(),
+                    user: connetto_test_harness::ids::user("alice"),
                     bot_list: None,
                     key: Vec::new(),
                     writer: None,
@@ -549,7 +550,7 @@ mod tests {
                     head: [0; 32],
                 },
                 CourierIdentity {
-                    user_id: "bob".to_owned(),
+                    user_id: connetto_test_harness::ids::user("bob"),
                     session: SessionId::from_uuid(uuid::Uuid::new_v4()),
                 },
                 None,

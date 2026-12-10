@@ -45,10 +45,10 @@ impl<'a> PendingRegistration<'a> {
         }
     }
 
-    async fn register<Id>(
+    async fn register(
         &mut self,
         connection: &mut AsyncPgConnection,
-        settle: &SettleSpec<Id>,
+        settle: &SettleSpec,
     ) -> Result<(), diesel::result::Error> {
         // Diesel has no `xid8` cast, so this projection uses PostgreSQL's text conversion.
         let identifier = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
@@ -213,7 +213,7 @@ type StoredOriginal = (i64, i64, [u8; 32], [u8; 32]);
 
 /// A settle's provenance original, or `None` when the entry is its own
 /// original or its sequence overflows storage.
-fn original_of<Id>(settle: &SettleSpec<Id>) -> Result<Option<StoredOriginal>, WriteError> {
+fn original_of(settle: &SettleSpec) -> Result<Option<StoredOriginal>, WriteError> {
     settle
         .original
         .filter(|(writer, seq, _, _)| *writer != settle.writer || *seq != settle.seq)
@@ -244,19 +244,19 @@ fn conflict_outcome(conflict: &PlannedConflict, row: Option<ServerRow>) -> Write
 /// The accounts a couriered entry settles between, what the settle
 /// transaction's notice row names and the `write_couriered` audit row reads
 /// (R78 decisions 10 and 37).
-pub(crate) struct CourierSettle<Id> {
+pub(crate) struct CourierSettle {
     /// The courier's account.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// The courier's session, the audit row's `session` column.
     pub session: connetto_core::SessionId,
     /// The author's account.
-    pub author: Id,
+    pub author: rosetta_uuid::Uuid,
     /// The author's device key, the writer the entry settles under.
     pub device_key: Vec<u8>,
 }
 
 /// One entry's settle instruction, what `commit` records once it applies.
-pub(crate) struct SettleSpec<Id> {
+pub(crate) struct SettleSpec {
     /// The writer the entry settles under.
     pub writer: i64,
     /// The entry's sequence for that writer.
@@ -271,7 +271,7 @@ pub(crate) struct SettleSpec<Id> {
     pub original: Option<(i64, u64, [u8; 32], [u8; 32])>,
     /// The courier range that settles the entry, absent for the direct and
     /// restore paths.
-    pub courier: Option<CourierSettle<Id>>,
+    pub courier: Option<CourierSettle>,
 }
 
 /// A Postgres write target that applies under the caller's RLS context.
@@ -482,7 +482,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// hash.
     pub(crate) async fn issue_writer(
         &self,
-        user_id: Option<D::Id>,
+        user_id: Option<rosetta_uuid::Uuid>,
         session_id: Option<uuid::Uuid>,
         secret: &WriterSecret,
     ) -> Result<(i64, i64), WriteError> {
@@ -501,10 +501,10 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     pub(crate) async fn writer_by_number(
         &self,
         writer: i64,
-        user_id: Option<&D::Id>,
+        user_id: Option<&rosetta_uuid::Uuid>,
         session_id: Option<&uuid::Uuid>,
         secret: &WriterSecret,
-    ) -> Result<Option<WriterRow<D::Id>>, WriteError> {
+    ) -> Result<Option<WriterRow>, WriteError> {
         let hash = writer_secret_hash(secret);
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
         D::Writers::by_number(&mut conn, writer, user_id, session_id, &hash)
@@ -516,7 +516,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     pub(crate) async fn writer_by_key(
         &self,
         device_key: &[u8],
-    ) -> Result<Option<WriterRow<D::Id>>, WriteError> {
+    ) -> Result<Option<WriterRow>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
         D::Writers::by_key(&mut conn, device_key)
             .await
@@ -526,7 +526,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// Read committed courier receipts visible to the authenticated viewer.
     pub(crate) async fn courier_audit_receipts(
         &self,
-        viewer: &D::Id,
+        viewer: &rosetta_uuid::Uuid,
         writer: i64,
         sequences: &[i64],
     ) -> Result<Vec<i64>, WriteError> {
@@ -540,7 +540,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// row stood already.
     pub(crate) async fn insert_device_writer(
         &self,
-        user_id: Option<D::Id>,
+        user_id: Option<rosetta_uuid::Uuid>,
         device_key: &[u8],
     ) -> Result<Option<(i64, i64)>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
@@ -553,7 +553,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// that never bound, absent when the row stood already.
     pub(crate) async fn insert_retired_device_writer(
         &self,
-        user_id: Option<D::Id>,
+        user_id: Option<rosetta_uuid::Uuid>,
         device_key: &[u8],
     ) -> Result<Option<i64>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
@@ -606,7 +606,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// caller's RLS context on the reader pool, projecting `select_list`.
     pub(crate) async fn settled_conflict_row<Key: CapabilityKey>(
         &self,
-        caller: &Principal<D::Id, Key>,
+        caller: &Principal<Key>,
         select_list: &str,
         table: &str,
         version_column: &str,
@@ -687,10 +687,10 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// `docs/architecture/08-authorization.md`.
     pub(crate) async fn commit<Key: CapabilityKey>(
         &self,
-        caller: &Principal<D::Id, Key>,
+        caller: &Principal<Key>,
         plan: &WritePlan,
         payload_zstd: &[u8],
-        settle: &SettleSpec<D::Id>,
+        settle: &SettleSpec,
         pending_writes: &PendingWrites,
     ) -> Result<WriteOutcome, WriteError> {
         let seq = seq_storage(settle.seq)?;
@@ -839,7 +839,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// paths.
     async fn courier_notice(
         conn: &mut AsyncPgConnection,
-        settle: &SettleSpec<D::Id>,
+        settle: &SettleSpec,
         seq: i64,
         outcome: &str,
     ) -> Result<(), CommitError> {
@@ -861,7 +861,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// Settles a terminal outcome and returns the first-seen record.
     pub(crate) async fn settle_refusal(
         &self,
-        settle: &SettleSpec<D::Id>,
+        settle: &SettleSpec,
         outcome: &SettledOutcome,
     ) -> Result<Settlement, WriteError> {
         let seq = seq_storage(settle.seq)?;
@@ -933,8 +933,8 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// database's text.
     pub(crate) async fn courier_notices(
         &self,
-        user_id: &D::Id,
-    ) -> Result<Vec<(i64, D::Id, Vec<u8>, i64, String)>, WriteError> {
+        user_id: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<(i64, rosetta_uuid::Uuid, Vec<u8>, i64, String)>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
         D::Writers::courier_notices(&mut conn, user_id)
             .await
@@ -962,7 +962,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     pub(crate) async fn file_visible_to_caller<Key: CapabilityKey>(
         &self,
         file_id: [u8; 32],
-        caller: &Principal<D::Id, Key>,
+        caller: &Principal<Key>,
     ) -> Result<bool, WriteError> {
         use visibility::connetto_visible_files;
         let binding = CallerBinding::of(caller, &self.binding);
@@ -984,7 +984,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
 
     /// The account the deployment's `connetto_file_owner` answers for
     /// `file_id` as `caller`'s own rights read it, `None` when it answers
-    /// nobody (R79 decision 17).
+    /// nobody or a share-key subject, which no account is (R79 decision 17).
     ///
     /// Bound and pooled as [`Self::file_visible_to_caller`] is, so the
     /// function, `SECURITY INVOKER`, never names the owner of a row the
@@ -992,19 +992,21 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     pub(crate) async fn file_owner_for_caller<Key: CapabilityKey>(
         &self,
         file_id: [u8; 32],
-        caller: &Principal<D::Id, Key>,
-    ) -> Result<Option<String>, WriteError> {
+        caller: &Principal<Key>,
+    ) -> Result<Option<rosetta_uuid::Uuid>, WriteError> {
         use visibility::connetto_file_owner;
         let binding = CallerBinding::of(caller, &self.binding);
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        conn.transaction::<Option<String>, diesel::result::Error, _>(async move |c| {
-            binding.apply(c).await?;
-            diesel::select(connetto_file_owner(file_id.to_vec()))
-                .get_result(c)
-                .await
-        })
-        .await
-        .map_err(WriteError::from)
+        let owner = conn
+            .transaction::<Option<String>, diesel::result::Error, _>(async move |c| {
+                binding.apply(c).await?;
+                diesel::select(connetto_file_owner(file_id.to_vec()))
+                    .get_result(c)
+                    .await
+            })
+            .await
+            .map_err(WriteError::from)?;
+        Ok(owner.and_then(|owner| owner.parse().ok()))
     }
 }
 

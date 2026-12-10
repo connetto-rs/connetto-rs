@@ -173,8 +173,11 @@ async fn connect_at(
 ) -> Result<ConnettoConnection<FakeTransport>, ClientError> {
     ClientBuilder::new(schema, once(transport))
         .signed_in(
-            HeldCredential::new(connetto_client::Grant::new("user:importer"), "importer")
-                .expect("a string identity serializes"),
+            HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("importer"))),
+                &user("importer"),
+            )
+            .expect("a string identity serializes"),
         )
         .durable(
             At {
@@ -398,4 +401,8 @@ async fn export_reply_blob_round_trips_into_import() {
         .expect("import of export blob succeeds");
     assert_eq!(collisions, 0, "fresh destination has no collisions");
     assert!(outcome.rows_restored >= 1, "at least one row was restored");
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

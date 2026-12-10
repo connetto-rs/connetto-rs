@@ -30,11 +30,7 @@ pub const WITHHELD_ID: i64 = 4242;
 
 /// A policy told which callers it grants and which rows it withholds.
 ///
-/// A caller is granted when the roster names it. A login grant `user:alice`
-/// resolves to the identity `alice`, so `alice` is what the roster holds, while
-/// a share-key grant `key:abc123` resolves to the subject `key:abc123`, prefix
-/// included, so the whole string is what the roster holds. That asymmetry is
-/// `TestGrantChecker`'s, not this type's.
+/// Named fixture identities resolve through [`crate::ids::user`].
 ///
 /// A withheld key is refused to every caller, granted or not, on both the read
 /// and the write question. That is what a fixture asserts on: the row exists,
@@ -49,6 +45,7 @@ pub const WITHHELD_ID: i64 = 4242;
 pub struct RosterAuth {
     /// Identities and share-key subjects this grants.
     names: Vec<String>,
+    identities: Vec<rosetta_uuid::Uuid>,
     /// Whether the caller carrying neither an identity nor a share key is
     /// granted.
     unnamed: bool,
@@ -62,13 +59,7 @@ pub struct RosterAuth {
 impl RosterAuth {
     /// Grant one caller on the served tables.
     pub fn granting(name: impl Into<String>, tables: impl Into<Arc<[TableId]>>) -> Self {
-        Self {
-            names: vec![name.into()],
-            unnamed: false,
-            withheld: Vec::new(),
-            ceiling: None,
-            tables: tables.into(),
-        }
+        Self::granting_nobody(tables).and(name)
     }
 
     /// Grant nobody on the served tables.
@@ -76,6 +67,7 @@ impl RosterAuth {
     pub fn granting_nobody(tables: impl Into<Arc<[TableId]>>) -> Self {
         Self {
             names: Vec::new(),
+            identities: Vec::new(),
             unnamed: false,
             withheld: Vec::new(),
             ceiling: None,
@@ -86,7 +78,12 @@ impl RosterAuth {
     /// Grant one more caller.
     #[must_use]
     pub fn and(mut self, name: impl Into<String>) -> Self {
-        self.names.push(name.into());
+        let name = name.into();
+        if !name.starts_with("key:") {
+            self.identities
+                .push(name.parse().unwrap_or_else(|_| crate::ids::user(&name)));
+        }
+        self.names.push(name);
         self
     }
 
@@ -121,7 +118,7 @@ impl RosterAuth {
     /// Whether the roster names this caller.
     fn grants(&self, caller: &Principal) -> bool {
         if let Some(identity) = caller.identity()
-            && self.names.contains(&identity.user_id)
+            && self.identities.contains(&identity.user_id)
         {
             return true;
         }
@@ -246,7 +243,7 @@ impl PolicyReach for RosterAuth {
             && !watcher
                 .principal
                 .identity()
-                .is_some_and(|identity| self.names.contains(&identity.user_id));
+                .is_some_and(|identity| self.identities.contains(&identity.user_id));
         if setting.eq_ignore_ascii_case(DEFAULT_USER_SETTING) || subjects_reach {
             Arc::clone(&self.tables)
         } else {
@@ -298,7 +295,7 @@ mod tests {
         let mut principal = Principal::unidentified(SessionId::from_token_hash(user));
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(user),
+                context: AuthContext::new(crate::ids::user(user)),
                 session_id: SessionId::from_token_hash(user),
                 bot_list: None,
             }))
@@ -330,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_caller_the_roster_does_not_name_is_refused() {
-        let auth = RosterAuth::granting("alice", [0]);
+        let auth = RosterAuth::granting(crate::ids::user("alice").to_string(), [0]);
         let watchers = vec![signed_in("alice"), signed_in("mallory")];
         assert_eq!(
             verdicts(&auth, 1, &watchers).await,
@@ -366,13 +363,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_unnamed_caller_is_refused_unless_the_roster_admits_it() {
-        let refusing = RosterAuth::granting("alice", [0]);
+        let refusing = RosterAuth::granting(crate::ids::user("alice").to_string(), [0]);
         assert_eq!(
             verdicts(&refusing, 1, &[nobody()]).await,
             vec![Verdict::Deny]
         );
 
-        let admitting = RosterAuth::granting("alice", [0]).and_the_unnamed_caller();
+        let admitting = RosterAuth::granting(crate::ids::user("alice").to_string(), [0])
+            .and_the_unnamed_caller();
         assert_eq!(
             verdicts(&admitting, 1, &[nobody()]).await,
             vec![Verdict::Allow]
@@ -386,7 +384,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_withheld_row_is_refused_to_a_granted_caller() {
-        let auth = RosterAuth::granting("alice", [0]).withholding(WITHHELD_ID);
+        let auth = RosterAuth::granting(crate::ids::user("alice").to_string(), [0])
+            .withholding(WITHHELD_ID);
         let watchers = vec![signed_in("alice")];
         assert_eq!(verdicts(&auth, 1, &watchers).await, vec![Verdict::Allow]);
         assert_eq!(
@@ -398,7 +397,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_write_question_follows_the_same_two_rules() {
-        let auth = RosterAuth::granting("alice", [0]).withholding(WITHHELD_ID);
+        let auth = RosterAuth::granting(crate::ids::user("alice").to_string(), [0])
+            .withholding(WITHHELD_ID);
         let alice = signed_in("alice");
         let mallory = signed_in("mallory");
 

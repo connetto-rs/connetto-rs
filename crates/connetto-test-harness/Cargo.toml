@@ -91,7 +91,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 ring = "0.17"
 # Ids for the fixture rows the browser stack seeds.
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+rosetta-uuid = { version = "0.2.0", default-features = false, features = ["serde", "postgres"] }
 # The Android proof drives the demo's WebView over the DevTools protocol.
 tokio-tungstenite = "0.24"
 # A stack on the tailnet terminates TLS for the auth listener with the Mac's

@@ -209,7 +209,7 @@ fn shared_record() -> String {
 
 /// The pool entry of identity `id`'s replica.
 fn replica_name(id: &str) -> String {
-    connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, id)
+    connetto_client::replica_db_name(connetto_client::REPLICA_PREFIX, &user(id))
         .expect("a string identity serializes")
 }
 
@@ -314,7 +314,7 @@ async fn open(
         once(FakeTransport::accepting()),
     )
     .signed_in(
-        HeldCredential::new(Grant::new(format!("user:{id}")), id)
+        HeldCredential::new(Grant::new(format!("user:{}", user(id))), &user(id))
             .expect("a string identity serializes"),
     )
     .durable(
@@ -961,4 +961,8 @@ async fn a_same_generation_reopen_keeps_the_accounts_resume_state() {
 
     drop(conn);
     clear(&storage, &[alice.as_str(), shared_record().as_str()]).await;
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

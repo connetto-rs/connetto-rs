@@ -103,8 +103,6 @@ mod authn_db;
 
 mod authn_flow;
 
-mod authn_generic_id;
-
 mod capabilities;
 
 mod cdc_reconnect;

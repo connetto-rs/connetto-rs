@@ -179,13 +179,13 @@ impl FromSql<AuthOpSql, Pg> for AuthOp {
 /// `at` is not carried: the column defaults to `now()`, so the database clock
 /// decides rather than whichever process happened to emit.
 #[derive(Debug, Clone)]
-pub struct AuthEvent<Id> {
+pub struct AuthEvent {
     /// The session the change concerns. Absent only on a data request staff
     /// made with no session behind it, where [`acted_by`](Self::acted_by)
     /// names who acted instead.
     pub session: Option<SessionId>,
     /// Who it concerns, absent when the caller has no identity.
-    pub user_id: Option<Id>,
+    pub user_id: Option<rosetta_uuid::Uuid>,
     /// What changed.
     pub op: AuthOp,
     /// The table a share key names, absent for everything else.
@@ -209,7 +209,7 @@ pub struct AuthEvent<Id> {
     pub other_path: Option<SettlePath>,
     /// The courier's account, on a couriered write the author's identity came
     /// through, absent for every other event (R78 decision 10).
-    pub courier_user_id: Option<Id>,
+    pub courier_user_id: Option<rosetta_uuid::Uuid>,
     /// The configured provider a sign-in came through, absent for everything
     /// else.
     pub provider: Option<String>,
@@ -230,10 +230,10 @@ pub struct AuthEvent<Id> {
     pub acted_by: Option<String>,
 }
 
-impl<Id> AuthEvent<Id> {
+impl AuthEvent {
     /// An event naming no row, which is every kind except a share mint.
     #[must_use]
-    pub const fn new(session: SessionId, user_id: Option<Id>, op: AuthOp) -> Self {
+    pub const fn new(session: SessionId, user_id: Option<rosetta_uuid::Uuid>, op: AuthOp) -> Self {
         Self {
             session: Some(session),
             user_id,
@@ -257,7 +257,11 @@ impl<Id> AuthEvent<Id> {
     /// An event staff caused through a data request with no session behind
     /// it, naming who acted as the application names them.
     #[must_use]
-    pub fn by_operator(user_id: Option<Id>, op: AuthOp, acted_by: impl Into<String>) -> Self {
+    pub fn by_operator(
+        user_id: Option<rosetta_uuid::Uuid>,
+        op: AuthOp,
+        acted_by: impl Into<String>,
+    ) -> Self {
         Self {
             session: None,
             user_id,
@@ -328,7 +332,7 @@ impl<Id> AuthEvent<Id> {
     /// `write_couriered` row carries, or the carrier's account a
     /// `content_carried` row names.
     #[must_use]
-    pub fn about_courier(mut self, courier_user_id: Id) -> Self {
+    pub fn about_courier(mut self, courier_user_id: rosetta_uuid::Uuid) -> Self {
         self.courier_user_id = Some(courier_user_id);
         self
     }
@@ -372,11 +376,6 @@ pub struct MintedKey<RowKey> {
 
 /// The deployment's audit catalog, insertion and authorized reads.
 pub trait ConnettoAuditSchema: Send + Sync + 'static {
-    /// The deployment's typed distributed user id, the same one
-    /// [`ConnettoStoreSchema`](crate::authn::schema::ConnettoStoreSchema)
-    /// carries.
-    type Id: Clone + core::fmt::Display + Send + Sync + 'static;
-
     /// The tables this member reads and writes, by name, which startup
     /// requires to exist (R98 decision 5).
     const TABLES: &'static [&'static str];
@@ -388,13 +387,6 @@ pub trait ConnettoAuditSchema: Send + Sync + 'static {
     const COURIER_RECEIPT_FILTER_SQL: &'static str;
 
     /// The type this table stores a shared row's key as.
-    ///
-    /// The application's choice, like `Id` beside it, because connetto has no
-    /// business deciding it: in practice it is a distributed id such as a UUID.
-    /// An earlier version of this contract stored the key as `BYTEA` holding a
-    /// `MessagePack` encoding of the values, which no policy could join against
-    /// and no person could read, in a table whose neighbouring column is text
-    /// precisely so a person can read it.
     type RowKey: core::fmt::Debug + Clone + Send + Sync + 'static;
 
     /// The whole `INSERT INTO auth_events ...` statement, laundered as one
@@ -411,7 +403,7 @@ pub trait ConnettoAuditSchema: Send + Sync + 'static {
     fn row_key(values: &[Value<Postgres>]) -> Option<Self::RowKey>;
 
     /// Build the insert for one event.
-    fn audit_insert(event: AuthEvent<Self::Id>) -> Self::Insert;
+    fn audit_insert(event: AuthEvent) -> Self::Insert;
 
     /// The keys `sessions` minted, from their `capability_minted` rows.
     fn minted_by(
@@ -422,7 +414,7 @@ pub trait ConnettoAuditSchema: Send + Sync + 'static {
     /// Distinct requested sequences couriered by or authored by `viewer`.
     fn courier_receipts<'c>(
         conn: &'c mut AsyncPgConnection,
-        viewer: &'c Self::Id,
+        viewer: &'c rosetta_uuid::Uuid,
         writer: i64,
         sequences: &'c [i64],
     ) -> crate::authn::schema::Statement<'c, Vec<i64>>;
@@ -438,7 +430,7 @@ pub trait ConnettoAuditSchema: Send + Sync + 'static {
 /// [`SessionRevocationHook`](crate::authn::service::SessionRevocationHook),
 /// which is why it is a callback rather than the schema trait itself: the trait
 /// carries an associated statement type and so cannot be a trait object.
-pub type AuditHook<Id> = std::sync::Arc<dyn Fn(AuthEvent<Id>) + Send + Sync>;
+pub type AuditHook = std::sync::Arc<dyn Fn(AuthEvent) + Send + Sync>;
 
 /// An [`AuditHook`] that appends through the deployment's audit table, `D`'s
 /// [`Audit`] member, on the given pool.
@@ -457,7 +449,7 @@ pub type AuditHook<Id> = std::sync::Arc<dyn Fn(AuthEvent<Id>) + Send + Sync>;
 /// When called outside a Tokio runtime, which the writer task runs on.
 ///
 /// [`Audit`]: crate::schema::ConnettoSchema::Audit
-pub fn pg_audit_hook<D>(pool: Pool<AsyncPgConnection>) -> AuditHook<D::Id>
+pub fn pg_audit_hook<D>(pool: Pool<AsyncPgConnection>) -> AuditHook
 where
     D: crate::schema::ConnettoSchema,
 {
@@ -468,7 +460,7 @@ where
         write_in_order::<D>(pool, events),
         tracing::Span::current(),
     ));
-    std::sync::Arc::new(move |event: AuthEvent<D::Id>| {
+    std::sync::Arc::new(move |event: AuthEvent| {
         let op = event.op;
         if queue.send(event).is_err() {
             tracing::warn!(op = op.label(), "audit row dropped, the writer has stopped");
@@ -484,7 +476,7 @@ const CONNECTION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// until every hook feeding the queue is gone.
 async fn write_in_order<D>(
     pool: Pool<AsyncPgConnection>,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<AuthEvent<D::Id>>,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<AuthEvent>,
 ) where
     D: crate::schema::ConnettoSchema,
 {
@@ -516,7 +508,7 @@ async fn write_in_order<D>(
 /// [`AuditWriteError`] when no connection can be had or the insert fails.
 pub async fn record_awaited<D>(
     pool: &Pool<AsyncPgConnection>,
-    event: AuthEvent<D::Id>,
+    event: AuthEvent,
 ) -> Result<(), AuditWriteError>
 where
     D: crate::schema::ConnettoSchema,
@@ -542,12 +534,12 @@ pub enum AuditWriteError {
 /// Returns reference audit declarations or idempotent provisioning SQL.
 #[macro_export]
 macro_rules! connetto_audit_ddl {
-    ($id:literal, $pk:literal) => {
-        $crate::connetto_audit_ddl!(@ddl $id, $pk, "", "", "", "")
+    ($pk:literal) => {
+        $crate::connetto_audit_ddl!(@ddl $pk, "", "", "", "")
     };
-    (provision, $id:literal, $pk:literal) => {
+    (provision, $pk:literal) => {
         $crate::connetto_audit_ddl!(
-            @ddl $id, $pk,
+            @ddl $pk,
             "DO $$ BEGIN ",
             " EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
             "IF NOT EXISTS ",
@@ -555,7 +547,7 @@ macro_rules! connetto_audit_ddl {
             " ALTER TYPE connetto_auth_op ADD VALUE IF NOT EXISTS 'content_carried';"
         )
     };
-    (@ddl $id:literal, $pk:literal, $before:literal, $after:literal, $guard:literal, $upgrade:literal) => {
+    (@ddl $pk:literal, $before:literal, $after:literal, $guard:literal, $upgrade:literal) => {
         concat!(
             $before,
             "CREATE TYPE connetto_auth_op AS ENUM (",
@@ -569,7 +561,7 @@ macro_rules! connetto_audit_ddl {
             " CREATE TABLE ", $guard, "auth_events (",
             "at TIMESTAMPTZ NOT NULL DEFAULT now(), ",
             "session UUID, ",
-            "user_id ", $id, ", ",
+            "user_id UUID, ",
             "op connetto_auth_op NOT NULL, ",
             "table_name TEXT, ",
             "pk ", $pk, ", ",
@@ -578,7 +570,7 @@ macro_rules! connetto_audit_ddl {
             "seq BIGINT, ",
             "path connetto_settle_path, ",
             "other_path connetto_settle_path, ",
-            "courier_user_id ", $id, ", ",
+            "courier_user_id UUID, ",
             "provider TEXT, ",
             "issuer TEXT, ",
             "query_list_hash TEXT, ",
@@ -588,9 +580,7 @@ macro_rules! connetto_audit_ddl {
     };
 }
 
-/// Generate the default `auth_events` table and its [`ConnettoAuditSchema`]
-/// impl, parameterized by the deployment's `Id` type and the type it stores a
-/// shared row's key as, each with the diesel SQL type it maps to.
+/// Generate the audit table with the application's shared row key type.
 ///
 /// A convenience default only: the table is the deployment's to define however
 /// it likes, and [`ConnettoAuditSchema`] is the real contract, implementable by
@@ -608,15 +598,14 @@ macro_rules! connetto_audit_ddl {
 ///
 /// ```
 /// connetto_server::connetto_audit_table!(
-///     String, diesel::sql_types::Text,
 ///     uuid::Uuid, diesel::sql_types::Uuid,
-///     connetto_server::connetto_audit_ddl!("TEXT", "UUID"),
+///     connetto_server::connetto_audit_ddl!("UUID"),
 /// );
 /// ```
 #[doc(hidden)]
 #[macro_export]
 macro_rules! connetto_audit_table {
-    ($id:ty, $id_sql:ty, $pk:ty, $pk_sql:ty, $ddl:expr $(,)?) => {
+    ($pk:ty, $pk_sql:ty, $ddl:expr $(,)?) => {
         diesel::table! {
             /// The durable record of changes to who can reach what. Holds state
             /// changes only: denials go to structured logging.
@@ -628,7 +617,7 @@ macro_rules! connetto_audit_table {
                 /// request staff made with no session behind it.
                 session -> diesel::sql_types::Nullable<diesel::sql_types::Uuid>,
                 /// Who it concerns, absent when the caller has no identity.
-                user_id -> diesel::sql_types::Nullable<$id_sql>,
+                user_id -> diesel::sql_types::Nullable<$crate::rosetta_uuid::sql_types::Uuid>,
                 /// What changed, as a closed set both ends agree on.
                 op -> $crate::audit::AuthOpSql,
                 /// The table a share key names, absent for everything else.
@@ -647,7 +636,7 @@ macro_rules! connetto_audit_table {
                 other_path -> diesel::sql_types::Nullable<$crate::writer_schema::SettlePathSql>,
                 /// The courier's account, on a couriered write the author's
                 /// identity came through, absent for every other event.
-                courier_user_id -> diesel::sql_types::Nullable<$id_sql>,
+                courier_user_id -> diesel::sql_types::Nullable<$crate::rosetta_uuid::sql_types::Uuid>,
                 /// The configured provider a sign-in came through.
                 provider -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
                 /// The issuer a sign-in's identity was verified from.
@@ -667,7 +656,7 @@ macro_rules! connetto_audit_table {
         #[diesel(table_name = auth_events)]
         pub struct ConnettoNewAuthEvent {
             session: Option<$crate::SessionId>,
-            user_id: Option<$id>,
+            user_id: Option<$crate::rosetta_uuid::Uuid>,
             op: $crate::audit::AuthOp,
             table_name: Option<String>,
             pk: Option<$pk>,
@@ -675,7 +664,7 @@ macro_rules! connetto_audit_table {
             seq: Option<i64>,
             path: Option<$crate::writer_schema::SettlePath>,
             other_path: Option<$crate::writer_schema::SettlePath>,
-            courier_user_id: Option<$id>,
+            courier_user_id: Option<$crate::rosetta_uuid::Uuid>,
             provider: Option<String>,
             issuer: Option<String>,
             subject: Option<String>,
@@ -684,12 +673,11 @@ macro_rules! connetto_audit_table {
             acted_by: Option<String>,
         }
 
-        /// The default connetto audit schema over the deployment's `Id` type.
+        /// The default audit schema.
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoAudit;
 
         impl $crate::audit::ConnettoAuditSchema for ConnettoAudit {
-            type Id = $id;
             const TABLES: &'static [&'static str] = &["auth_events"];
             const CATALOG_DDL: &'static str = $ddl;
             const COURIER_RECEIPT_FILTER_SQL: &'static str = "SELECT writer, seq FROM auth_events \
@@ -709,7 +697,7 @@ macro_rules! connetto_audit_table {
                 }
             }
 
-            fn audit_insert(event: $crate::audit::AuthEvent<Self::Id>) -> Self::Insert {
+            fn audit_insert(event: $crate::audit::AuthEvent) -> Self::Insert {
                 let pk = event.pk.as_deref().and_then(Self::row_key);
                 diesel::insert_into(auth_events::table).values(ConnettoNewAuthEvent {
                     session: event.session,
@@ -778,7 +766,7 @@ macro_rules! connetto_audit_table {
 
             fn courier_receipts<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                viewer: &'c Self::Id,
+                viewer: &'c $crate::rosetta_uuid::Uuid,
                 writer: i64,
                 sequences: &'c [i64],
             ) -> $crate::authn::schema::Statement<'c, Vec<i64>> {

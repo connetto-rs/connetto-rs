@@ -27,7 +27,7 @@ diesel::table! {
         /// Primary key.
         id -> BigInt,
         /// The row's owner.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// Free-text payload.
         status -> Text,
     }
@@ -60,7 +60,7 @@ diesel::table! {
         /// The entry's body, absent for a digest-only entry.
         changeset -> Nullable<Binary>,
         /// The author's certificate account.
-        account -> Text,
+        account -> rosetta_uuid::sql_types::Uuid,
         /// The wall clock the entry was received at.
         received_at -> BigInt,
         /// The replica-wide append position.
@@ -73,7 +73,7 @@ diesel::table! {
 pub fn author(key: &str, account: &str, bot_list: Option<&str>) -> PeerAuthor {
     PeerAuthor {
         key_id: key.as_bytes().to_vec(),
-        account: account.to_owned(),
+        account: connetto_test_harness::ids::user(account),
         bot_list: bot_list.map(str::to_owned),
     }
 }
@@ -118,14 +118,12 @@ pub async fn receiver_holding(
     let script = Script::default();
     script.say(support::handshake_ack());
     let schema = SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                schema,
-                policies,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            schema,
+            policies,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the policy schema"),
     );
     let mut builder = ClientBuilder::new(schema, support::Once::new(script.clone()));
@@ -141,7 +139,8 @@ pub async fn receiver_holding(
     (conn, script)
 }
 
-/// Insert one order through the connection's capture.
+/// Insert one order through the connection's capture, owned by the fixture
+/// user `owner`.
 pub fn insert_order<T>(conn: &mut ConnettoConnection<T>, id: i64, owner: &str, status: &str)
 where
     T: connetto_core::traits::Transport,
@@ -150,7 +149,7 @@ where
     diesel::insert_into(orders::table)
         .values((
             orders::id.eq(id),
-            orders::owner.eq(owner),
+            orders::owner.eq(connetto_test_harness::ids::user(owner)),
             orders::status.eq(status),
         ))
         .execute(conn.conn())
@@ -158,7 +157,7 @@ where
 }
 
 /// The replica's orders, id order.
-pub fn order_rows<T>(conn: &mut ConnettoConnection<T>) -> Vec<(i64, String, String)>
+pub fn order_rows<T>(conn: &mut ConnettoConnection<T>) -> Vec<(i64, rosetta_uuid::Uuid, String)>
 where
     T: connetto_core::traits::Transport,
     T::Error: core::fmt::Display,
@@ -266,9 +265,10 @@ where
 {
     diesel::sql_query(
         "INSERT INTO _connetto_peer_cursor (author, account, seq, head, offer, expires_at) \
-         VALUES (?, 'peer-anna', 0, zeroblob(32), x'', 4102444800)",
+         VALUES (?, ?, 0, zeroblob(32), x'', 4102444800)",
     )
     .bind::<diesel::sql_types::Binary, _>(key)
+    .bind::<rosetta_uuid::sql_types::Uuid, _>(connetto_test_harness::ids::user("peer-anna"))
     .execute(conn.conn())
     .expect("store the cursor");
 }
@@ -320,7 +320,8 @@ pub fn cursor_byte(byte: u8) -> Cursor {
     Cursor::new(vec![0, 0, 0, 0, 0, 0, 0, byte])
 }
 
-/// An uncompressed insert patchset over `orders`.
+/// An uncompressed insert patchset over `orders`, each owner the fixture user
+/// of that name.
 pub fn orders_patch(rows: &[(i64, &str, &str)]) -> Vec<u8> {
     let mut patch = PatchSet::<SimpleTable, String, Vec<u8>>::new();
     for (id, owner, status) in rows {
@@ -331,7 +332,12 @@ pub fn orders_patch(rows: &[(i64, &str, &str)]) -> Vec<u8> {
         ))
         .set(0, Value::<String, Vec<u8>>::Integer(*id))
         .expect("set the key")
-        .set(1, Value::<String, Vec<u8>>::Text(owner.to_string()))
+        .set(
+            1,
+            Value::<String, Vec<u8>>::Blob(
+                AsRef::<[u8; 16]>::as_ref(&connetto_test_harness::ids::user(owner)).to_vec(),
+            ),
+        )
         .expect("set the owner")
         .set(2, Value::<String, Vec<u8>>::Text(status.to_string()))
         .expect("set the status");

@@ -40,10 +40,10 @@ pub async fn run_db_worker() -> Result<(), JsValue> {
         .with_redirect_uri(format!("{origin}{AUTH_CALLBACK_PATH}"))
         .with_auth_db_name(glue::AUTH_DB)
         .durable(glue::DB_NAME)
-        .boot::<String>()
+        .boot()
         .await?;
     glue::broadcast_boot_session(
-        booted.identity.as_deref(),
+        booted.identity,
         booted.account.as_deref(),
         booted.session_expires_at,
     );

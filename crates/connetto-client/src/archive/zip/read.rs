@@ -468,7 +468,7 @@ pub(super) fn decode_peer_entries(
         let digest = read_array(bytes, &mut at, &malformed)?;
         let origin = read_optional_bytes(bytes, &mut at, &malformed)?;
         let changeset = read_optional_bytes(bytes, &mut at, &malformed)?;
-        let account = read_text_field(bytes, &mut at, &malformed)?;
+        let account = read_account(bytes, &mut at, &malformed)?;
         let bot_list = match read_array::<1>(bytes, &mut at, &malformed)? {
             [0] => None,
             [1] => Some(read_text_field(bytes, &mut at, &malformed)?),
@@ -508,7 +508,7 @@ pub(super) fn decode_peer_cursors(
     let mut cursors = Vec::new();
     for _ in 0..count {
         let author = read_bytes_field(bytes, &mut at, &malformed)?;
-        let account = read_text_field(bytes, &mut at, &malformed)?;
+        let account = read_account(bytes, &mut at, &malformed)?;
         let seq = i64::from_be_bytes(read_array(bytes, &mut at, &malformed)?);
         let head = read_array(bytes, &mut at, &malformed)?;
         let offer = read_bytes_field(bytes, &mut at, &malformed)?;
@@ -537,6 +537,18 @@ fn read_array<const N: usize>(
         .ok_or_else(malformed)?;
     *at += N;
     Ok(field)
+}
+
+/// Read a length-prefixed UUID.
+fn read_account(
+    bytes: &[u8],
+    at: &mut usize,
+    malformed: &impl Fn() -> ClientError,
+) -> Result<rosetta_uuid::Uuid, ClientError> {
+    if u64::from_be_bytes(read_array(bytes, at, malformed)?) != 16 {
+        return Err(malformed());
+    }
+    Ok(uuid::Uuid::from_bytes(read_array(bytes, at, malformed)?).into())
 }
 
 /// A big-endian length-prefixed byte string at `at`, advancing past it.
@@ -712,7 +724,7 @@ mod tests {
             scope: ExportScope::Unsynced,
             fingerprint: "abc123".to_owned(),
             major: Major::new(2),
-            account: Some("\"alice\"".to_owned()),
+            account: Some(connetto_test_harness::ids::user("alice")),
             synced_rows: None,
             local_rows: Some(vec![7u8; 64]),
             pending: pending.clone(),
@@ -727,7 +739,10 @@ mod tests {
         assert_eq!(read_back.scope, ExportScope::Unsynced);
         assert_eq!(read_back.fingerprint, "abc123");
         assert_eq!(read_back.major, Major::new(2));
-        assert_eq!(read_back.account.as_deref(), Some("\"alice\""));
+        assert_eq!(
+            read_back.account,
+            Some(connetto_test_harness::ids::user("alice"))
+        );
         assert!(!read_back.synced_present);
         assert_eq!(read_back.local_rows, Some(vec![7u8; 64]));
         assert_eq!(read_back.pending, pending);
@@ -788,7 +803,7 @@ mod tests {
                 origin: Some(vec![8u8]),
                 digest: [5u8; 32],
                 changeset: Some(vec![4u8, 5, 6]),
-                account: "peer-anna".to_owned(),
+                account: connetto_test_harness::ids::user("peer-anna"),
                 bot_list: Some("*".to_owned()),
                 received_at: 1_700_000_000,
             },
@@ -800,7 +815,7 @@ mod tests {
                 origin: None,
                 digest: [6u8; 32],
                 changeset: None,
-                account: "peer-ben".to_owned(),
+                account: connetto_test_harness::ids::user("peer-ben"),
                 bot_list: None,
                 received_at: 1_700_000_001,
             },
@@ -808,7 +823,7 @@ mod tests {
         let cursors = vec![
             ArchivedPeerCursor {
                 author: vec![1u8, 2],
-                account: "peer-anna".to_owned(),
+                account: connetto_test_harness::ids::user("peer-anna"),
                 seq: 7,
                 head: [3u8; 32],
                 offer: vec![77u8, 88],
@@ -816,7 +831,7 @@ mod tests {
             },
             ArchivedPeerCursor {
                 author: vec![9u8],
-                account: "peer-ben".to_owned(),
+                account: connetto_test_harness::ids::user("peer-ben"),
                 seq: 1,
                 head: [4u8; 32],
                 offer: vec![],
@@ -1105,7 +1120,7 @@ mod tests {
     }
 
     /// A peer entry record cut short at any byte, counting more entries than
-    /// it holds, carrying an account that is not text or a presence byte the
+    /// it holds, carrying an account that is not a UUID or a presence byte the
     /// framing does not name, is refused rather than read as the fields
     /// after it.
     #[test]
@@ -1120,7 +1135,7 @@ mod tests {
             origin: Some(vec![8u8]),
             digest: [5u8; 32],
             changeset: Some(vec![4u8, 5, 6]),
-            account: "peer-anna".to_owned(),
+            account: connetto_test_harness::ids::user("peer-anna"),
             bot_list: Some("*".to_owned()),
             received_at: 1_700_000_000,
         };
@@ -1138,17 +1153,17 @@ mod tests {
         let mut unknown_body = bytes.clone();
         unknown_body[origin_at + 1 + 8 + 1] = 2;
         // The bot-list presence byte, after the body and the account.
-        let presence_at = origin_at + 1 + 8 + 1 + 1 + 8 + 3 + 8 + 9;
+        let presence_at = origin_at + 1 + 8 + 1 + 1 + 8 + 3 + 8 + 16;
         let mut unknown = bytes.clone();
         unknown[presence_at] = 2;
-        // The account's first byte, made invalid UTF-8.
-        let mut not_text = bytes.clone();
-        not_text[presence_at - 9] = 0xFF;
+        // The account's length, one byte short of a UUID.
+        let mut not_uuid = bytes.clone();
+        not_uuid[presence_at - 17] = 15;
         // A count above what the record can hold.
         let mut overcount = bytes.clone();
         overcount[..8].copy_from_slice(&2u64.to_be_bytes());
         let cuts = (0..bytes.len()).map(|len| bytes[..len].to_vec());
-        for malformed in [unknown_origin, unknown_body, unknown, not_text, overcount]
+        for malformed in [unknown_origin, unknown_body, unknown, not_uuid, overcount]
             .into_iter()
             .chain(cuts)
         {
@@ -1161,14 +1176,14 @@ mod tests {
 
     /// A peer cursor record cut short at any byte, its head included,
     /// counting more cursors than it holds or carrying an account that is not
-    /// text, is refused rather than read shorter.
+    /// a UUID, is refused rather than read shorter.
     #[test]
     fn a_malformed_peer_cursor_record_is_refused() {
         use super::super::super::ArchivedPeerCursor;
 
         let cursor = ArchivedPeerCursor {
             author: vec![1u8, 2],
-            account: "peer-anna".to_owned(),
+            account: connetto_test_harness::ids::user("peer-anna"),
             seq: 7,
             head: [3u8; 32],
             offer: vec![77u8],
@@ -1179,14 +1194,14 @@ mod tests {
             decode_peer_cursors(&bytes).expect("a valid peer cursor"),
             std::slice::from_ref(&cursor).to_vec()
         );
-        // The account's first byte, made invalid UTF-8.
-        let mut not_text = bytes.clone();
-        not_text[8 + 8 + 2 + 8] = 0xFF;
+        // The account's length, one byte short of a UUID.
+        let mut not_uuid = bytes.clone();
+        not_uuid[8 + 8 + 2 + 7] = 15;
         // A count above what the record can hold.
         let mut overcount = bytes.clone();
         overcount[..8].copy_from_slice(&2u64.to_be_bytes());
         let cuts = (0..bytes.len()).map(|len| bytes[..len].to_vec());
-        for malformed in [not_text, overcount].into_iter().chain(cuts) {
+        for malformed in [not_uuid, overcount].into_iter().chain(cuts) {
             assert!(matches!(
                 decode_peer_cursors(&malformed),
                 Err(crate::ClientError::Import(_))

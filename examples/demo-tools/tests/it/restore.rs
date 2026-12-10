@@ -71,7 +71,7 @@ fn launch(ws: &str, db: &Path, token: &str) -> ChildGuard {
     spawn_client_env(
         ws,
         db,
-        "restore-client",
+        &connetto_test_harness::ids::user("restore-client"),
         PG_DDL,
         NO_POLICIES,
         "orders",
@@ -404,7 +404,7 @@ fn launch_writing(ws: &str, db: &Path, token: &str, write: &str) -> ChildGuard {
     spawn_client_env(
         ws,
         db,
-        "restore-client",
+        &connetto_test_harness::ids::user("restore-client"),
         PG_DDL,
         NO_POLICIES,
         "orders",

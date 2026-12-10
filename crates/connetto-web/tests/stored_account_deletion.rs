@@ -87,7 +87,7 @@ async fn open(
     owner: &str,
 ) -> ConnettoConnection<FakeTransport> {
     for name in [
-        connetto_client::replica_db_name("connetto", owner).unwrap(),
+        connetto_client::replica_db_name("connetto", &user(owner)).unwrap(),
         connetto_client::shared_store_name("connetto"),
     ] {
         connetto_web::auth::provision_replica_key(keys.as_ref(), &name)
@@ -101,7 +101,7 @@ async fn open(
             core::future::ready(Err::<FakeTransport, _>("offline"))
         }),
     )
-    .signed_in(HeldCredential::new(Grant::new("test"), owner).unwrap())
+    .signed_in(HeldCredential::new(Grant::new("test"), &user(owner)).unwrap())
     .durable(
         Place(storage),
         BuilderKeyStore::new(Rc::clone(keys)),
@@ -118,10 +118,12 @@ async fn deleting_a_closed_account_refuses_pending_work_and_force_preserves_the_
     let storage = ReplicaStorage::install().await;
     storage.reserve(12).await.unwrap();
     let keys = unlocked_keys().await;
-    let alice = connetto_client::encode_identity(&"stored-delete-alice").unwrap();
-    let bob = connetto_client::encode_identity(&"stored-delete-bob").unwrap();
-    let alice_name = connetto_client::replica_db_name("connetto", &"stored-delete-alice").unwrap();
-    let bob_name = connetto_client::replica_db_name("connetto", &"stored-delete-bob").unwrap();
+    let alice = connetto_client::encode_identity(&user("stored-delete-alice")).unwrap();
+    let bob = connetto_client::encode_identity(&user("stored-delete-bob")).unwrap();
+    let alice_name =
+        connetto_client::replica_db_name("connetto", &user("stored-delete-alice")).unwrap();
+    let bob_name =
+        connetto_client::replica_db_name("connetto", &user("stored-delete-bob")).unwrap();
     for name in [
         &alice_name,
         &bob_name,
@@ -354,4 +356,8 @@ fn start_hub(
     )
     .unwrap();
     hub
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

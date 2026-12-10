@@ -35,12 +35,12 @@ async fn split_uploads_credit_the_owner_and_persist_outbox_removal() {
     diesel::table! {
         _connetto_content_outbox (file_id) {
             file_id -> Binary,
-            carried_for -> Nullable<Text>,
+            carried_for -> Nullable<rosetta_uuid::sql_types::Uuid>,
         }
     }
 
     const INTENT: &str = "https://files.test/files/ab/intent?t=TOKEN";
-    for owner in [None, Some("anna")] {
+    for owner in [None, Some(connetto_test_harness::ids::user("anna"))] {
         let dir = tempdir().expect("temp dir");
         let path = dir.path().join("replica.sqlite");
         let transport = Scripted::granting(INTENT);
@@ -101,7 +101,7 @@ async fn split_uploads_credit_the_owner_and_persist_outbox_removal() {
                 declared_len: u64::try_from(PHOTO.len()).expect("photo length"),
             }
         );
-        assert_eq!(requests[0].for_owner.as_deref(), owner);
+        assert_eq!(requests[0].for_owner, owner);
 
         upload.transfer(&http).await.expect("upload the bytes");
         assert_eq!(archive.sendable_files(&mut conn).expect("queued upload"), 1);
@@ -590,7 +590,7 @@ async fn duplicate_files_and_invalid_custody_authors_are_refused_before_storage(
     let mut bad_author = file.clone();
     bad_author["custody"] = serde_json::json!({
         "author_key": "not-a-device-key",
-        "owner": "anna",
+        "owner": connetto_test_harness::ids::user("anna"),
         "settled_seen_at": null,
     });
     for (files, expected) in [

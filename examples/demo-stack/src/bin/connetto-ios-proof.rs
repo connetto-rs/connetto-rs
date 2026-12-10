@@ -3107,7 +3107,7 @@ async fn android_hosts_round(
     evidence: &Path,
     sync_url: &str,
     relay: &mut Relay,
-    r77: Option<[String; 3]>,
+    r77: Option<[rosetta_uuid::Uuid; 3]>,
 ) -> star::RoundReport {
     let round = plan.round;
     let names: [&str; 3] = [
@@ -3471,7 +3471,7 @@ async fn r77_phase(
     stack: &Stack,
     evidence: &Path,
     accounts: [&str; 3],
-    member_ids: [&str; 3],
+    member_ids: [&rosetta_uuid::Uuid; 3],
     gateway: Option<std::net::Ipv4Addr>,
     android: &StarAndroid,
 ) -> Result<()> {
@@ -3855,7 +3855,7 @@ async fn run_star_rounds(
     android_unlock_pin: Option<&str>,
     join: star::Join,
     relay: &mut Relay,
-    r77: Option<[String; 3]>,
+    r77: Option<[rosetta_uuid::Uuid; 3]>,
     unattended: bool,
 ) -> (Vec<star::RoundReport>, Result<(), String>) {
     let prep = async {
@@ -3983,11 +3983,10 @@ async fn star_walk(
                     &stack.issuer,
                     device.account(),
                 )
-                .to_string()
             })
             .collect::<Vec<_>>();
-        seed_team_members(&stack.pg_url, R77_TEAM, &[&ids[0], &ids[1], &ids[2]]).await?;
-        Some([ids[0].clone(), ids[1].clone(), ids[2].clone()])
+        seed_team_members(&stack.pg_url, R77_TEAM, &ids).await?;
+        Some([ids[0], ids[1], ids[2]])
     } else {
         None
     };

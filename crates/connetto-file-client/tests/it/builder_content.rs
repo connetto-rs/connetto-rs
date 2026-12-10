@@ -129,7 +129,11 @@ async fn builder_content_stages_a_file_durable() {
             })
             .with_content(Content::default())
             .signed_in(
-                HeldCredential::new(Grant::new("user:bob"), "bob").expect("the credential holds"),
+                HeldCredential::new(
+                    Grant::new("user:515e93c6-3782-59db-96be-ad5b8cf872a5"),
+                    &connetto_test_harness::ids::user("bob"),
+                )
+                .expect("the credential holds"),
             )
             .durable(
                 dir.path(),
@@ -221,8 +225,11 @@ async fn a_closed_client_with_unsent_content_reopens_at_once() {
                 .with_dialer(OneShot { transport: None })
                 .with_content(Content::default())
                 .signed_in(
-                    HeldCredential::new(Grant::new("user:bob"), "bob")
-                        .expect("the credential holds"),
+                    HeldCredential::new(
+                        Grant::new("user:515e93c6-3782-59db-96be-ad5b8cf872a5"),
+                        &connetto_test_harness::ids::user("bob"),
+                    )
+                    .expect("the credential holds"),
                 )
                 .durable(
                     dir.path(),

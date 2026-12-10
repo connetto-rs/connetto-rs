@@ -71,7 +71,14 @@ fn refused_with(answer: &ControlMessage, expected: &str, why: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_login_mints_a_ticket_naming_its_session() {
-    let (answer, minted, asked) = ask(&["user:alice"], Ok(true)).await;
+    let (answer, minted, asked) = ask(
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
+        Ok(true),
+    )
+    .await;
     assert!(
         matches!(answer, ControlMessage::ContentTicketGrant(_)),
         "the live login is granted, not {answer:?}"
@@ -88,7 +95,14 @@ async fn a_live_login_mints_a_ticket_naming_its_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_whose_session_ended_is_refused_a_ticket() {
-    let (answer, minted, _) = ask(&["user:alice"], Ok(false)).await;
+    let (answer, minted, _) = ask(
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
+        Ok(false),
+    )
+    .await;
     refused_with(
         &answer,
         CONTENT_TICKET_REFUSED,
@@ -100,7 +114,10 @@ async fn a_connection_whose_session_ended_is_refused_a_ticket() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_login_the_store_cannot_answer_for_is_refused_retryably() {
     let (answer, minted, _) = ask(
-        &["user:alice"],
+        &[&format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )],
         Err(LivenessUnknown("the store is down".to_owned())),
     )
     .await;

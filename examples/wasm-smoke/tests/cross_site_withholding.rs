@@ -96,17 +96,13 @@ async fn a_cross_site_page_never_carries_the_refresh_cookie() {
     let store = AccountStore::open(&storage.db_url(CROSS_DB)).expect("open the account index");
 
     let authenticator = cross_authenticator(None);
-    let pending = match authenticator
-        .acquire::<String>(&store)
-        .await
-        .expect("acquire")
-    {
+    let pending = match authenticator.acquire(&store).await.expect("acquire") {
         Acquired::NeedLogin(pending) => pending,
         Acquired::Access(_) => panic!("an empty index cannot refresh"),
     };
     let (code, state) = walk_cross_login(&pending.login_url, "cross-site-user").await;
     let session = authenticator
-        .complete::<String>(&pending, &code, &state, &store)
+        .complete(&pending, &code, &state, &store)
         .await
         .expect("the login itself completes cross-site");
     let account = connetto_client::encode_identity(&session.user_id).expect("encode the account");
@@ -114,7 +110,7 @@ async fn a_cross_site_page_never_carries_the_refresh_cookie() {
     // Same account, same marked contract, same browser: the only difference is
     // that the request is cross-site to its cookies, and that is enough.
     match cross_authenticator(Some(account))
-        .acquire::<String>(&store)
+        .acquire(&store)
         .await
         .expect("a withheld cookie is a fall-through, not an error")
     {

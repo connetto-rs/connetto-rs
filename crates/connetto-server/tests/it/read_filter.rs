@@ -216,8 +216,12 @@ async fn connected_session(
 
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-a")
-                .with_grant(connetto_core::messages::Grant::new("user:client-a")),
+            Handshake::new(PROTOCOL_VERSION, "client-a").with_grant(
+                connetto_core::messages::Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("client-a")
+                )),
+            ),
         ))
         .await
         .expect("send handshake");

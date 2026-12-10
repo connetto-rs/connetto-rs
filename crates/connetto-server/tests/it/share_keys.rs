@@ -266,7 +266,15 @@ async fn a_swap_resends_the_subscription_under_the_new_keys_before_answering() {
     let fixture = Fixture::acquire().await;
     let snapshot = KeyedSnapshot::default();
     let manager = manager(&fixture, &snapshot, Settings::default());
-    let mut client = connect(&manager, &["user:alice", "key:a"], None).await;
+    let mut client = connect(
+        &manager,
+        &[
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            "key:a",
+        ],
+        None,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     controls_until(&mut client, is_end).await;
 
@@ -278,8 +286,8 @@ async fn a_swap_resends_the_subscription_under_the_new_keys_before_answering() {
     let caller = snapshot.last();
     assert_eq!(keys_of(&caller), ["key:b"]);
     assert_eq!(
-        caller.identity().map(|identity| identity.user_id.as_str()),
-        Some("alice"),
+        caller.identity().map(|identity| identity.user_id),
+        Some(connetto_test_harness::ids::user("alice")),
         "a swap keeps the identity the handshake resolved"
     );
 }
@@ -308,14 +316,26 @@ async fn a_refused_grant_in_a_swap_is_dropped_without_a_word() {
     let fixture = Fixture::acquire().await;
     let snapshot = KeyedSnapshot::default();
     let manager = manager(&fixture, &snapshot, Settings::default());
-    let mut client = connect(&manager, &["user:alice", "key:a"], None).await;
+    let mut client = connect(
+        &manager,
+        &[
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            "key:a",
+        ],
+        None,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     controls_until(&mut client, is_end).await;
 
     swap(
         &mut client,
         "mixed",
-        &["not-a-grant", "user:mallory", "key:b"],
+        &[
+            "not-a-grant",
+            &format!("user:{}", connetto_test_harness::ids::user("mallory")),
+            "key:b",
+        ],
     )
     .await;
     let frames = controls_until(&mut client, is_answer("mixed")).await;
@@ -324,8 +344,8 @@ async fn a_refused_grant_in_a_swap_is_dropped_without_a_word() {
     let caller = snapshot.last();
     assert_eq!(keys_of(&caller), ["key:b"]);
     assert_eq!(
-        caller.identity().map(|identity| identity.user_id.as_str()),
-        Some("alice"),
+        caller.identity().map(|identity| identity.user_id),
+        Some(connetto_test_harness::ids::user("alice")),
         "a person named in a swap does not replace the one signed in"
     );
 }
@@ -628,7 +648,7 @@ async fn identity_and_refused_grants_never_touch_the_key_lifetimes() {
         &manager,
         &[
             "junk",
-            "user:alice",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
             finite.as_str(),
             "key:a",
             other.as_str(),
@@ -645,8 +665,8 @@ async fn identity_and_refused_grants_never_touch_the_key_lifetimes() {
     assert_eq!(frames[0], resync_of("items"));
     let caller = snapshot.last();
     assert_eq!(
-        caller.identity().map(|context| context.user_id.as_str()),
-        Some("alice"),
+        caller.identity().map(|context| context.user_id),
+        Some(connetto_test_harness::ids::user("alice")),
         "the identity grant resolved into the caller"
     );
     assert_eq!(

@@ -227,11 +227,11 @@ async fn settled_rows(pool: &Pool<AsyncPgConnection>, writer: i64) -> Vec<Settle
 
 /// Collects the audit events the guard emits, in order.
 #[derive(Default)]
-struct Captured(Arc<Mutex<Vec<AuthEvent<String>>>>);
+struct Captured(Arc<Mutex<Vec<AuthEvent>>>);
 
 impl Captured {
     /// A fresh sink with its audit hook.
-    fn new() -> (Self, AuditHook<String>) {
+    fn new() -> (Self, AuditHook) {
         let captured = Self::default();
         let sink = Arc::clone(&captured.0);
         let hook = Arc::new(move |event| sink.lock().push(event));
@@ -239,7 +239,7 @@ impl Captured {
     }
 
     /// The writer-state events, `write_forked` and `write_redelivered`.
-    fn write_events(&self) -> Vec<AuthEvent<String>> {
+    fn write_events(&self) -> Vec<AuthEvent> {
         self.0
             .lock()
             .iter()
@@ -269,7 +269,7 @@ impl Enrolments {
     ) -> KeyId {
         let key = KeyId::from_bytes(key_id);
         let record = Enrolment {
-            user: user.to_owned(),
+            user: connetto_test_harness::ids::user(user),
             key,
             serial: *uuid::Uuid::new_v4().as_bytes(),
             issuer: KeyId::from_bytes([9; 32]),
@@ -308,7 +308,7 @@ use super::enrolment::device_key;
 
 fn writing_manager(
     pool: &Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
     session: SessionConfig,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
@@ -327,7 +327,7 @@ fn writing_manager(
 
 fn writing_manager_with_catalog<Policy>(
     pool: &Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
     session: SessionConfig,
     catalog: &str,
@@ -467,7 +467,7 @@ async fn an_unknown_number_at_the_handshake_closes_writer_unknown() {
     let fatal = refused_handshake(
         &manager,
         "probe",
-        "user:alice",
+        &format!("user:{}", connetto_test_harness::ids::user("alice")),
         number_writer(987_654_321),
         None,
     )
@@ -506,7 +506,12 @@ async fn a_retired_number_at_the_handshake_closes_writer_retired() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("retired-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "retired-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -517,7 +522,12 @@ async fn a_retired_number_at_the_handshake_closes_writer_retired() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("retired-2", "user:alice").await;
+    client
+        .handshake_with(
+            "retired-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client.retire_writer("r1", WriterRef::Number(number)).await;
     assert_eq!(answer.outcome, WriterOutcome::Retired);
     let again = client.retire_writer("r2", WriterRef::Number(number)).await;
@@ -536,7 +546,7 @@ async fn a_retired_number_at_the_handshake_closes_writer_retired() {
     let fatal = refused_handshake(
         &manager,
         "retired-3",
-        "user:alice",
+        &format!("user:{}", connetto_test_harness::ids::user("alice")),
         number_writer(number),
         None,
     )
@@ -568,7 +578,12 @@ async fn a_foreign_accounts_number_at_the_handshake_closes_writer_unknown() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("foreign-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "foreign-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let alice_number = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -579,7 +594,7 @@ async fn a_foreign_accounts_number_at_the_handshake_closes_writer_unknown() {
     let fatal = refused_handshake(
         &manager,
         "foreign-2",
-        "user:bob",
+        &format!("user:{}", connetto_test_harness::ids::user("bob")),
         number_writer(alice_number),
         None,
     )
@@ -621,7 +636,12 @@ async fn a_number_named_without_its_secret_closes_writer_unknown() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("owner-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "owner-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -631,7 +651,7 @@ async fn a_number_named_without_its_secret_closes_writer_unknown() {
     let fatal = refused_handshake(
         &manager,
         "other-replica",
-        "user:alice",
+        &format!("user:{}", connetto_test_harness::ids::user("alice")),
         WriterRequest::Number {
             number,
             secret: WriterSecret::from_bytes([0x11; WriterSecret::LEN]),
@@ -651,7 +671,10 @@ async fn a_number_named_without_its_secret_closes_writer_unknown() {
     let ack = client
         .handshake_writing(
             "owner-2",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             number_writer(number),
             None,
@@ -688,7 +711,16 @@ async fn a_number_issued_again_never_binds_the_replica_that_held_it_before() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let ack = client
-        .handshake_writing("held-before", &["user:alice"], None, issue(before), None)
+        .handshake_writing(
+            "held-before",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            issue(before),
+            None,
+        )
         .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     client.close().await;
@@ -710,7 +742,16 @@ async fn a_number_issued_again_never_binds_the_replica_that_held_it_before() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let ack = client
-        .handshake_writing("issued-after", &["user:alice"], None, issue(after), None)
+        .handshake_writing(
+            "issued-after",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            issue(after),
+            None,
+        )
         .await;
     assert_eq!(
         ack.writer.map(|grant| grant.number),
@@ -723,7 +764,7 @@ async fn a_number_issued_again_never_binds_the_replica_that_held_it_before() {
     let fatal = refused_handshake(
         &manager,
         "held-before-returns",
-        "user:alice",
+        &format!("user:{}", connetto_test_harness::ids::user("alice")),
         WriterRequest::Number {
             number,
             secret: before,
@@ -743,7 +784,10 @@ async fn a_number_issued_again_never_binds_the_replica_that_held_it_before() {
     let ack = client
         .handshake_writing(
             "issued-after-returns",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             WriterRequest::Number {
                 number,
@@ -773,7 +817,12 @@ async fn a_retirement_without_the_numbers_secret_retires_nothing() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("owner", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "owner",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     client.close().await;
     server.await.expect("join 1").expect("session ok");
@@ -781,7 +830,12 @@ async fn a_retirement_without_the_numbers_secret_retires_nothing() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("other-replica", "user:alice").await;
+    client
+        .handshake_with(
+            "other-replica",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     for (request_id, secret) in [
         (
             "wrong",
@@ -818,7 +872,12 @@ async fn a_provenance_without_the_numbers_secret_names_no_writer() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("original", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "original",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let original = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -831,7 +890,12 @@ async fn a_provenance_without_the_numbers_secret_names_no_writer() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("carrier", "user:alice").await;
+    client
+        .handshake_with(
+            "carrier",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let original_sql = i64::try_from(original).expect("number fits");
     for (seq, id, edited_at, secret) in [
         (
@@ -923,7 +987,16 @@ async fn a_good_bind_binds_a_live_enrolment_and_rebinds_at_its_frontier() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, ack) = client
-        .handshake_challenge_writing("bind-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "bind-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     assert!(
         ack.writer.is_none(),
@@ -945,7 +1018,16 @@ async fn a_good_bind_binds_a_live_enrolment_and_rebinds_at_its_frontier() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, ack) = client
-        .handshake_challenge_writing("bind-2", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "bind-2",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     assert!(ack.writer.is_none(), "the rebind takes no number grant");
     let answer = client
@@ -1062,7 +1144,10 @@ async fn a_device_bind_records_its_session_once_and_an_anonymous_run_records_non
         let (challenge, _) = client
             .handshake_challenge_writing(
                 run,
-                &["user:alice#one"],
+                &[&format!(
+                    "user:{}#one",
+                    connetto_test_harness::ids::user("alice")
+                )],
                 None,
                 WriterRequest::Device,
                 None,
@@ -1087,7 +1172,10 @@ async fn a_device_bind_records_its_session_once_and_an_anonymous_run_records_non
     let (challenge, _) = client
         .handshake_challenge_writing(
             "two",
-            &["user:alice#two"],
+            &[&format!(
+                "user:{}#two",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             WriterRequest::Device,
             None,
@@ -1117,7 +1205,22 @@ async fn a_device_bind_records_its_session_once_and_an_anonymous_run_records_non
             writer_for_key(fixture.admin(), device.1).await
         )
         .await,
-        vec![(run("user:alice#one"), 1), (run("user:alice#two"), 3)],
+        vec![
+            (
+                run(&format!(
+                    "user:{}#one",
+                    connetto_test_harness::ids::user("alice")
+                )),
+                1
+            ),
+            (
+                run(&format!(
+                    "user:{}#two",
+                    connetto_test_harness::ids::user("alice")
+                )),
+                3
+            )
+        ],
         "each login records its first bind, at the frontier plus one"
     );
     assert_eq!(
@@ -1160,7 +1263,16 @@ async fn a_bind_with_a_bad_signature_is_not_enrolled() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("bad-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "bad-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let wrong_nonce = [0xAB; 32];
     let answer = client
@@ -1214,7 +1326,16 @@ async fn a_bind_without_a_live_enrolment_is_not_enrolled() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("none-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "none-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
 
     // A key the store never recorded.
@@ -1265,7 +1386,16 @@ async fn a_bind_of_a_retired_writer_is_retired() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("retb-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "retb-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let answer = client
         .bind_device("b1", device.1, device.0.signature(&challenge.nonce))
@@ -1277,7 +1407,12 @@ async fn a_bind_of_a_retired_writer_is_retired() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("retb-2", "user:alice").await;
+    client
+        .handshake_with(
+            "retb-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client
         .retire_writer("r1", WriterRef::Device(device.1))
         .await;
@@ -1291,7 +1426,16 @@ async fn a_bind_of_a_retired_writer_is_retired() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("retb-3", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "retb-3",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let answer = client
         .bind_device("b2", device.1, device.0.signature(&challenge.nonce))
@@ -1347,7 +1491,10 @@ async fn a_bind_of_a_revoked_key_closes_device_revoked() {
     client
         .send_control(ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, "rev-1")
-                .with_grant(Grant::new("user:alice"))
+                .with_grant(Grant::new(format!(
+                    "user:{}",
+                    connetto_test_harness::ids::user("alice")
+                )))
                 .with_writer(WriterRequest::Device),
         ))
         .await
@@ -1423,7 +1570,12 @@ async fn settled_through_prunes_the_rows_and_the_pruned_record_answers_by_sequen
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("prune-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "prune-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -1441,7 +1593,10 @@ async fn settled_through_prunes_the_rows_and_the_pruned_record_answers_by_sequen
     let ack = client
         .handshake_writing(
             "prune-2",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             number_writer(number),
             Some(3),
@@ -1504,7 +1659,12 @@ async fn an_indeterminate_answer_settles_nothing_and_the_retry_settles_once() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("indet-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "indet-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
 
     let outage = pool.get_owned().await.expect("hold the only connection");
@@ -1562,7 +1722,12 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked_and_audited(
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("fork-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "fork-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let cs1 = insert_changeset(2, "two", "t1");
     client.upload(1, cs1.clone()).await;
@@ -1575,7 +1740,16 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked_and_audited(
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     client
-        .handshake_writing("fork-2", &["user:alice"], None, number_writer(number), None)
+        .handshake_writing(
+            "fork-2",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            number_writer(number),
+            None,
+        )
         .await;
     client.upload(1, insert_changeset(5, "forged", "t9")).await;
     let ControlMessage::MutationReject(reject) = client.next_control().await else {
@@ -1589,7 +1763,10 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked_and_audited(
     assert_eq!(events.len(), 1, "the fork audits once");
     let event = &events[0];
     assert_eq!(event.op, AuthOp::WriteForked);
-    assert_eq!(event.user_id.as_deref(), Some("alice"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("alice"))
+    );
     assert_eq!(
         event.writer,
         Some(i64::try_from(number).expect("number fits"))
@@ -1636,7 +1813,12 @@ async fn a_provenance_write_of_a_settled_original_settles_the_new_sequence_with_
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("prov-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "prov-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -1655,7 +1837,12 @@ async fn a_provenance_write_of_a_settled_original_settles_the_new_sequence_with_
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("prov-2", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "prov-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let b = ack.writer.expect("the handshake issues a number").number;
     assert_ne!(b, a, "B is a fresh number");
     client
@@ -1738,7 +1925,12 @@ async fn a_provenance_write_at_the_originals_frontier_plus_one_applies_and_settl
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("plus-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "plus-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = ack.writer.expect("the handshake issues a number").number;
     client.close().await;
     server.await.expect("join 1").expect("session ok");
@@ -1746,7 +1938,12 @@ async fn a_provenance_write_at_the_originals_frontier_plus_one_applies_and_settl
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("plus-2", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "plus-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let b = ack.writer.expect("the handshake issues a number").number;
     assert_ne!(b, a);
 
@@ -1821,7 +2018,12 @@ async fn a_provenance_write_past_the_originals_frontier_closes_with_sequence_gap
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("gap-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "gap-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -1832,7 +2034,12 @@ async fn a_provenance_write_past_the_originals_frontier_closes_with_sequence_gap
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("gap-2", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "gap-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let b = ack.writer.expect("the handshake issues a number").number;
     client
         .upload_with_provenance(
@@ -1906,7 +2113,12 @@ async fn a_provenance_write_naming_an_enrolled_key_that_never_bound_stands_its_r
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("never-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "never-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = ack.writer.expect("the handshake issues a number").number;
     let cs1 = insert_changeset(2, "two", "t1");
     client
@@ -1975,7 +2187,12 @@ async fn a_provenance_write_naming_a_foreign_writer_applies_plainly() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("foreign-1", "user:bob").await;
+    let ack = client
+        .handshake_with(
+            "foreign-1",
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+        )
+        .await;
     let bob_number = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "bob-two", "b1")).await;
     expect_applied(&mut client, 1).await;
@@ -1989,7 +2206,7 @@ async fn a_provenance_write_naming_a_foreign_writer_applies_plainly() {
     let (challenge, _) = client
         .handshake_challenge_writing(
             "foreign-2",
-            &["user:bob"],
+            &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
             None,
             WriterRequest::Device,
             None,
@@ -2010,7 +2227,12 @@ async fn a_provenance_write_naming_a_foreign_writer_applies_plainly() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("foreign-3", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "foreign-3",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let alice_number = ack.writer.expect("the handshake issues a number").number;
     client
         .upload_with_provenance(
@@ -2108,7 +2330,10 @@ async fn retiring_a_bound_writer_closes_its_live_connection() {
     let (challenge, _) = client_a
         .handshake_challenge_writing(
             "retire-a",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             WriterRequest::Device,
             None,
@@ -2126,7 +2351,10 @@ async fn retiring_a_bound_writer_closes_its_live_connection() {
     // The same account on a second run, so its session handle does not
     // supersede the bound connection's.
     client_b
-        .handshake_with("retire-b", "user:alice#retire")
+        .handshake_with(
+            "retire-b",
+            &format!("user:{}#retire", connetto_test_harness::ids::user("alice")),
+        )
         .await;
     let answer = client_b
         .retire_writer("r1", WriterRef::Device(device.1))
@@ -2178,7 +2406,12 @@ async fn retiring_a_writer_the_account_does_not_hold_is_unknown() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("unk-1", "user:bob").await;
+    let ack = client
+        .handshake_with(
+            "unk-1",
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+        )
+        .await;
     let bob_number = ack.writer.expect("the handshake issues a number").number;
     client.close().await;
     server.await.expect("join 1").expect("session ok");
@@ -2189,7 +2422,12 @@ async fn retiring_a_writer_the_account_does_not_hold_is_unknown() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("unk-2", "user:alice").await;
+    client
+        .handshake_with(
+            "unk-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client
         .retire_writer("r1", WriterRef::Number(bob_number))
         .await;
@@ -2256,7 +2494,12 @@ async fn retiring_an_enrolled_device_key_that_never_bound_creates_its_row_retire
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("never-2", "user:alice").await;
+    client
+        .handshake_with(
+            "never-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client
         .retire_writer("r1", WriterRef::Device(device.1))
         .await;
@@ -2283,7 +2526,10 @@ async fn retiring_an_enrolled_device_key_that_never_bound_creates_its_row_retire
     let (challenge, _) = client
         .handshake_challenge_writing(
             "never-3",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             WriterRequest::Device,
             None,
@@ -2326,7 +2572,16 @@ async fn a_forged_changeset_at_a_device_sequence_is_refused_forked_and_audited()
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("devf-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "devf-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let answer = client
         .bind_device("b1", device.1, device.0.signature(&challenge.nonce))
@@ -2343,7 +2598,16 @@ async fn a_forged_changeset_at_a_device_sequence_is_refused_forked_and_audited()
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("devf-2", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "devf-2",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let answer = client
         .bind_device("b2", device.1, device.0.signature(&challenge.nonce))
@@ -2361,7 +2625,10 @@ async fn a_forged_changeset_at_a_device_sequence_is_refused_forked_and_audited()
     assert_eq!(events.len(), 1, "the fork audits once");
     let event = &events[0];
     assert_eq!(event.op, AuthOp::WriteForked);
-    assert_eq!(event.user_id.as_deref(), Some("alice"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("alice"))
+    );
     let writer = writer_for_key(fixture.admin(), device.1).await;
     assert_eq!(event.writer, Some(writer));
     assert_eq!(event.seq, Some(1));
@@ -2401,7 +2668,12 @@ async fn a_restore_then_reupload_is_answered_from_the_record_and_audited() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("rest-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "rest-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = ack.writer.expect("the handshake issues a number").number;
     client.close().await;
     server.await.expect("join 1").expect("session ok");
@@ -2410,7 +2682,12 @@ async fn a_restore_then_reupload_is_answered_from_the_record_and_audited() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("rest-2", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "rest-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let b = ack.writer.expect("the handshake issues a number").number;
     let cs1 = insert_changeset(2, "two", "t1");
     client
@@ -2459,7 +2736,10 @@ async fn a_restore_then_reupload_is_answered_from_the_record_and_audited() {
     assert_eq!(events.len(), 1, "the cross-path redelivery audits once");
     let event = &events[0];
     assert_eq!(event.op, AuthOp::WriteRedelivered);
-    assert_eq!(event.user_id.as_deref(), Some("alice"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("alice"))
+    );
     assert_eq!(event.writer, Some(writer_b));
     assert_eq!(event.seq, Some(2));
     assert_eq!(event.path, Some(SettlePath::Restore));
@@ -2513,7 +2793,10 @@ async fn a_device_restore_then_reupload_is_answered_from_the_record_and_audited(
     let (challenge, _) = client
         .handshake_challenge_writing(
             "drest-1",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             WriterRequest::Device,
             None,
@@ -2572,7 +2855,10 @@ async fn a_device_restore_then_reupload_is_answered_from_the_record_and_audited(
     assert_eq!(events.len(), 1, "the cross-path redelivery audits once");
     let event = &events[0];
     assert_eq!(event.op, AuthOp::WriteRedelivered);
-    assert_eq!(event.user_id.as_deref(), Some("alice"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("alice"))
+    );
     assert_eq!(event.writer, Some(writer_k2));
     assert_eq!(event.seq, Some(2));
     assert_eq!(event.path, Some(SettlePath::Restore));
@@ -2698,14 +2984,22 @@ async fn two_connections_racing_one_sequence_are_answered_from_the_record() {
     let (server_transport, client_a) = loopback();
     let server_a = tokio::spawn(manager.clone().serve(server_transport));
     let mut a = Client::new(client_a);
-    let ack = a.handshake_with("race-a", "user:alice").await;
+    let ack = a
+        .handshake_with(
+            "race-a",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let (server_transport, client_b) = loopback();
     let server_b = tokio::spawn(manager.clone().serve(server_transport));
     let mut b = Client::new(client_b);
     b.handshake_writing(
         "race-b",
-        &["user:alice#race-b"],
+        &[&format!(
+            "user:{}#race-b",
+            connetto_test_harness::ids::user("alice")
+        )],
         None,
         number_writer(number),
         None,
@@ -2800,7 +3094,12 @@ async fn a_conflict_re_answer_reads_the_current_row_fresh() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("conf-1", "user:alice").await;
+    client
+        .handshake_with(
+            "conf-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
 
     // The stale write conflicts, the reply carrying the row as it stands.
     let cs = multi_update_changeset("two", "t1");
@@ -2860,7 +3159,12 @@ async fn a_write_past_a_deferred_gap_is_answered_indeterminate() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("gap-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "gap-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
 
     let outage = pool.get_owned().await.expect("hold the only connection");
@@ -2900,7 +3204,12 @@ async fn a_patch_that_does_not_decompress_closes_the_session_and_resends_applied
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("mal-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "mal-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
 
     client.upload_raw(1, b"not a zstd frame".to_vec()).await;
@@ -2922,7 +3231,16 @@ async fn a_patch_that_does_not_decompress_closes_the_session_and_resends_applied
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     client
-        .handshake_writing("mal-2", &["user:alice"], None, number_writer(number), None)
+        .handshake_writing(
+            "mal-2",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            number_writer(number),
+            None,
+        )
         .await;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -2959,7 +3277,12 @@ async fn a_patch_over_the_byte_window_is_refused_and_settled() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("win-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "win-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let writer = i64::try_from(number).expect("number fits");
 
@@ -3021,7 +3344,12 @@ async fn a_declared_refusal_settles_without_applying_and_redelivers_from_the_rec
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("declared-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "declared-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let writer = i64::try_from(number).expect("number fits");
 
@@ -3106,7 +3434,16 @@ async fn a_write_before_a_device_writer_binds_closes_the_session() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let ack = client
-        .handshake_writing("dev-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_writing(
+            "dev-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     assert_eq!(ack.writer, None, "a device request carries no number grant");
 
@@ -3147,7 +3484,12 @@ async fn a_redelivery_behind_a_pruned_chain_reanswers_the_retained_record() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("chain-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "chain-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let writer = i64::try_from(number).expect("number fits");
     let cs2 = insert_changeset(3, "three", "t2");
@@ -3165,7 +3507,10 @@ async fn a_redelivery_behind_a_pruned_chain_reanswers_the_retained_record() {
     client
         .handshake_writing(
             "chain-2",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             number_writer(number),
             Some(1),
@@ -3214,7 +3559,12 @@ async fn a_redelivery_behind_a_pruned_chain_reanswers_the_stored_refusal() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("win-2", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "win-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let cs2 = insert_changeset(3, "three", "t2");
     client.upload(1, insert_changeset(2, "two", "t1")).await;
@@ -3237,7 +3587,10 @@ async fn a_redelivery_behind_a_pruned_chain_reanswers_the_stored_refusal() {
     client
         .handshake_writing(
             "win-3",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             number_writer(number),
             Some(1),
@@ -3282,7 +3635,12 @@ async fn a_redelivery_with_forged_bytes_behind_a_pruned_chain_is_refused_forked(
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("fork-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "fork-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     client.upload(1, insert_changeset(2, "two", "t1")).await;
     expect_applied(&mut client, 1).await;
@@ -3298,7 +3656,10 @@ async fn a_redelivery_with_forged_bytes_behind_a_pruned_chain_is_refused_forked(
     client
         .handshake_writing(
             "fork-2",
-            &["user:alice"],
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
             None,
             number_writer(number),
             Some(1),
@@ -3348,7 +3709,12 @@ async fn a_settled_entry_hash_of_the_wrong_length_closes_the_session() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("hash-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "hash-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let cs1 = insert_changeset(2, "two", "t1");
     client.upload(1, cs1.clone()).await;
@@ -3374,7 +3740,16 @@ async fn a_settled_entry_hash_of_the_wrong_length_closes_the_session() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     client
-        .handshake_writing("hash-2", &["user:alice"], None, number_writer(number), None)
+        .handshake_writing(
+            "hash-2",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            number_writer(number),
+            None,
+        )
         .await;
     client.upload(1, cs1).await;
     assert!(
@@ -3404,7 +3779,12 @@ async fn a_retained_predecessor_hash_of_the_wrong_length_closes_the_session() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("prev-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "prev-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let number = ack.writer.expect("the handshake issues a number").number;
     let cs1 = insert_changeset(2, "two", "t1");
     client.upload(1, cs1.clone()).await;
@@ -3429,7 +3809,16 @@ async fn a_retained_predecessor_hash_of_the_wrong_length_closes_the_session() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     client
-        .handshake_writing("prev-2", &["user:alice"], None, number_writer(number), None)
+        .handshake_writing(
+            "prev-2",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            number_writer(number),
+            None,
+        )
         .await;
     client.upload(1, cs1).await;
     assert!(
@@ -3518,7 +3907,12 @@ async fn a_restore_path_entry_reuploaded_at_its_sequence_audits_redelivered() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("rp-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "rp-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = ack.writer.expect("the handshake issues a number").number;
     client.close().await;
     server.await.expect("join 1").expect("session ok");
@@ -3528,7 +3922,12 @@ async fn a_restore_path_entry_reuploaded_at_its_sequence_audits_redelivered() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("rp-2", "user:alice").await;
+    client
+        .handshake_with(
+            "rp-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let cs1 = insert_changeset(2, "two", "t1");
     client
         .upload_with_provenance(
@@ -3555,7 +3954,16 @@ async fn a_restore_path_entry_reuploaded_at_its_sequence_audits_redelivered() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let ack = client
-        .handshake_writing("rp-3", &["user:alice"], None, number_writer(a), None)
+        .handshake_writing(
+            "rp-3",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            number_writer(a),
+            None,
+        )
         .await;
     assert_eq!(
         ack.writer.expect("the number confirms").frontier,
@@ -3570,7 +3978,10 @@ async fn a_restore_path_entry_reuploaded_at_its_sequence_audits_redelivered() {
     assert_eq!(events.len(), 1, "the cross-path redelivery audits once");
     let event = &events[0];
     assert_eq!(event.op, AuthOp::WriteRedelivered);
-    assert_eq!(event.user_id.as_deref(), Some("alice"));
+    assert_eq!(
+        event.user_id,
+        Some(connetto_test_harness::ids::user("alice"))
+    );
     assert_eq!(event.writer, Some(writer_a));
     assert_eq!(event.seq, Some(1));
     assert_eq!(event.path, Some(SettlePath::Restore));
@@ -3608,7 +4019,12 @@ async fn a_retired_number_with_settled_through_prunes_and_a_provenance_of_it_app
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    let ack = client.handshake_with("pt-1", "user:alice").await;
+    let ack = client
+        .handshake_with(
+            "pt-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = ack.writer.expect("the handshake issues a number").number;
     let cs1 = insert_changeset(2, "two", "t1");
     client.upload(1, cs1.clone()).await;
@@ -3621,13 +4037,25 @@ async fn a_retired_number_with_settled_through_prunes_and_a_provenance_of_it_app
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("pt-2", "user:alice").await;
+    client
+        .handshake_with(
+            "pt-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client.retire_writer("r1", WriterRef::Number(a)).await;
     assert_eq!(answer.outcome, WriterOutcome::Retired);
     client.close().await;
     server.await.expect("join 2").expect("session ok");
 
-    let fatal = refused_handshake(&manager, "pt-3", "user:alice", number_writer(a), Some(1)).await;
+    let fatal = refused_handshake(
+        &manager,
+        "pt-3",
+        &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        number_writer(a),
+        Some(1),
+    )
+    .await;
     assert!(
         matches!(fatal.reason, FatalErrorReason::WriterRetired),
         "the retired number must close as WriterRetired, got {:?}",
@@ -3642,7 +4070,12 @@ async fn a_retired_number_with_settled_through_prunes_and_a_provenance_of_it_app
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("pt-4", "user:alice").await;
+    client
+        .handshake_with(
+            "pt-4",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     client
         .upload_with_provenance(
             1,
@@ -3739,7 +4172,16 @@ async fn a_bind_of_a_key_with_an_unreadable_public_key_is_not_enrolled() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("unr-1", &["user:alice"], None, issue_writer(), None)
+        .handshake_challenge_writing(
+            "unr-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            issue_writer(),
+            None,
+        )
         .await;
     let key = device_key();
     let signature = key
@@ -3783,7 +4225,16 @@ async fn retiring_a_device_key_another_account_holds_is_unknown() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("fk-1", &["user:alice"], None, issue_writer(), None)
+        .handshake_challenge_writing(
+            "fk-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            issue_writer(),
+            None,
+        )
         .await;
     let answer = client
         .bind_device("b1", key_id, signer.signature(&challenge.nonce))
@@ -3796,7 +4247,12 @@ async fn retiring_a_device_key_another_account_holds_is_unknown() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("fk-2", "user:bob").await;
+    client
+        .handshake_with(
+            "fk-2",
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+        )
+        .await;
     let answer = client.retire_writer("r1", WriterRef::Device(key_id)).await;
     assert_eq!(
         answer.outcome,
@@ -3837,7 +4293,16 @@ async fn an_anonymous_retire_of_a_device_key_is_unknown() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("anr-1", &["user:alice"], None, issue_writer(), None)
+        .handshake_challenge_writing(
+            "anr-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            issue_writer(),
+            None,
+        )
         .await;
     let answer = client
         .bind_device("b1", key_id, signer.signature(&challenge.nonce))
@@ -3882,7 +4347,12 @@ async fn a_server_without_enrolment_refuses_device_retire_and_applies_provenance
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("ne-1", "user:alice").await;
+    client
+        .handshake_with(
+            "ne-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client.retire_writer("r1", WriterRef::Device([7; 32])).await;
     assert_eq!(
         answer.outcome,
@@ -3896,7 +4366,12 @@ async fn a_server_without_enrolment_refuses_device_retire_and_applies_provenance
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("ne-2", "user:alice").await;
+    client
+        .handshake_with(
+            "ne-2",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     client
         .upload_with_provenance(
             1,
@@ -3938,7 +4413,12 @@ async fn retiring_a_revoked_enrolled_key_that_never_bound_is_unknown() {
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
-    client.handshake_with("rv-1", "user:alice").await;
+    client
+        .handshake_with(
+            "rv-1",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let answer = client.retire_writer("r1", WriterRef::Device(key_id)).await;
     assert_eq!(
         answer.outcome,
@@ -3990,7 +4470,10 @@ async fn a_provenance_write_of_a_device_key_that_cannot_stand_applies_plain() {
         let server = tokio::spawn(manager.clone().serve(server_transport));
         let mut client = Client::new(client);
         client
-            .handshake_with(&format!("pp-{id}"), "user:alice")
+            .handshake_with(
+                &format!("pp-{id}"),
+                &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            )
             .await;
         client
             .upload_with_provenance(
@@ -4051,7 +4534,16 @@ async fn an_anonymous_provenance_copy_of_a_device_key_settles_nothing() {
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
     let (challenge, _) = client
-        .handshake_challenge_writing("ap-1", &["user:alice"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "ap-1",
+            &[&format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     let answer = client
         .bind_device("b1", held, signer.signature(&challenge.nonce))
@@ -4125,7 +4617,10 @@ async fn a_refused_provenance_write_settles_its_unbound_original() {
     let server = tokio::spawn(manager.serve(transport));
     let mut client = Client::new(client);
     let ack = client
-        .handshake_with("refused-original", "user:alice")
+        .handshake_with(
+            "refused-original",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+        )
         .await;
     let copy = i64::try_from(ack.writer.expect("number writer").number).expect("stored number");
     client
@@ -4190,7 +4685,7 @@ fn accept_bundle() -> SyncSchema {
 /// major 1, the bundle's version advertised the way the deployment does.
 pub(super) fn accept_manager(
     pool: &Pool<AsyncPgConnection>,
-    guard: Arc<RequestGuard<String>>,
+    guard: Arc<RequestGuard>,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     let version = accept_bundle().version();
     ManagerBuilder::new(
@@ -4247,8 +4742,14 @@ pub(super) async fn signed_in_alice(
                 .ok_or_else(|| String::from("the dialer handed out its last transport")),
         )
     };
-    let credential =
-        HeldCredential::new(Grant::new("user:alice"), "alice").expect("the credential holds");
+    let credential = HeldCredential::new(
+        Grant::new(format!(
+            "user:{}",
+            connetto_test_harness::ids::user("alice")
+        )),
+        &connetto_test_harness::ids::user("alice"),
+    )
+    .expect("the credential holds");
     ClientBuilder::new(accept_bundle(), dial)
         .signed_in(credential)
         .connect_driven()
@@ -4388,7 +4889,10 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
         let author_task = tokio::spawn(manager.clone().serve(transport));
         let mut author = Client::new(client);
         let number = author
-            .handshake_with("marker-author", "user:alice")
+            .handshake_with(
+                "marker-author",
+                &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            )
             .await
             .writer
             .expect("writer grant")
@@ -4399,7 +4903,10 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
         other
             .handshake_writing(
                 "marker-other",
-                &["user:alice#marker-other"],
+                &[&format!(
+                    "user:{}#marker-other",
+                    connetto_test_harness::ids::user("alice")
+                )],
                 None,
                 number_writer(number),
                 None,
@@ -4540,7 +5047,10 @@ async fn patchless_commit(published: &[&str]) {
         let serving = tokio::spawn(manager.clone().serve(transport));
         let mut author = Client::new(client);
         author
-            .handshake_with("patchless-author", "user:alice")
+            .handshake_with(
+                "patchless-author",
+                &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            )
             .await;
         author.upload(1, insert_changeset(2, "two", "t1")).await;
         expect_applied(&mut author, 1).await;
@@ -4619,7 +5129,10 @@ async fn snapshot_frontier(device_writer: bool) {
             let (challenge, _) = author
                 .handshake_challenge_writing(
                     "snapshot-device",
-                    &["user:alice"],
+                    &[&format!(
+                        "user:{}",
+                        connetto_test_harness::ids::user("alice")
+                    )],
                     None,
                     WriterRequest::Device,
                     None,
@@ -4636,7 +5149,10 @@ async fn snapshot_frontier(device_writer: bool) {
             WriterRef::Device(device.1)
         } else {
             let number = author
-                .handshake_with("snapshot-author", "user:alice")
+                .handshake_with(
+                    "snapshot-author",
+                    &format!("user:{}", connetto_test_harness::ids::user("alice")),
+                )
                 .await
                 .writer
                 .expect("writer grant")
@@ -4755,7 +5271,10 @@ async fn catchup_marks_the_writer_frontier_before_replayed_rows() {
         let (transport, mut client) = loopback();
         let serving = tokio::spawn(manager.clone().serve(transport));
         let mut handshake = Handshake::new(PROTOCOL_VERSION, "catchup-writer")
-            .with_grant(Grant::new("user:alice"))
+            .with_grant(Grant::new(format!(
+                "user:{}",
+                connetto_test_harness::ids::user("alice")
+            )))
             .with_writer(issue_writer())
             .with_cursor(resume.expect("resume cursor"))
             .with_cursor_subjects(core::iter::empty::<&str>());
@@ -4824,7 +5343,13 @@ async fn an_offline_provenance_writer_does_not_interrupt_another_sessions_live_p
         let observer_task = tokio::spawn(manager.clone().serve(transport));
         let mut observer = Client::new(client);
         observer
-            .handshake_with("offline-observer", "user:alice#offline-observer")
+            .handshake_with(
+                "offline-observer",
+                &format!(
+                    "user:{}#offline-observer",
+                    connetto_test_harness::ids::user("alice")
+                ),
+            )
             .await;
         observer.subscribe("notes", "SELECT * FROM notes").await;
         observer.expect_snapshot("notes").await;
@@ -4832,7 +5357,13 @@ async fn an_offline_provenance_writer_does_not_interrupt_another_sessions_live_p
         let carrier_task = tokio::spawn(manager.clone().serve(transport));
         let mut carrier = Client::new(client);
         carrier
-            .handshake_with("offline-carrier", "user:alice#offline-carrier")
+            .handshake_with(
+                "offline-carrier",
+                &format!(
+                    "user:{}#offline-carrier",
+                    connetto_test_harness::ids::user("alice")
+                ),
+            )
             .await;
         for sequence in [1, 2] {
             carrier

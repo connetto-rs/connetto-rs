@@ -303,10 +303,10 @@ pub fn system_browser_opener() -> BrowserOpener {
 
 /// The token pair connetto-server returns from its token and refresh endpoints.
 #[derive(Debug, Deserialize)]
-struct TokenResponse<Id> {
+struct TokenResponse {
     access_token: String,
     refresh_token: String,
-    user_id: Id,
+    user_id: rosetta_uuid::Uuid,
     session_expires_at: u64,
 }
 
@@ -319,7 +319,7 @@ struct TokenResponse<Id> {
 /// [`user_id`](Self::user_id) and pass it to [`provision_replica_key`](crate::replica::provision_replica_key) for a
 /// fresh replica, or to [`ReplicaKeyStore::load`] for one already on disk.
 #[derive(Debug, Clone)]
-pub struct AcquiredSession<Id> {
+pub struct AcquiredSession {
     /// connetto's short-lived access token, presented as one grant on the handshake.
     pub access_token: String,
     /// The typed `user_id` this session belongs to. It selects the replica
@@ -327,13 +327,13 @@ pub struct AcquiredSession<Id> {
     /// [`replica_db_name`](crate::replica::replica_db_name), so a
     /// re-authentication that resolves to a different identity opens a
     /// different file instead of resuming onto this one's data.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// When the local session lapses if never refreshed again.
     pub session_expires_at: SystemTime,
 }
 
-impl<Id> From<TokenResponse<Id>> for AcquiredSession<Id> {
-    fn from(response: TokenResponse<Id>) -> Self {
+impl From<TokenResponse> for AcquiredSession {
+    fn from(response: TokenResponse) -> Self {
         Self {
             access_token: response.access_token,
             user_id: response.user_id,
@@ -531,15 +531,10 @@ impl NativeAuthenticator {
     /// Obtain an access token: silently refresh when a refresh token is stored,
     /// otherwise run the interactive loopback login.
     ///
-    /// `Id` is the deployment's typed user id, deserialized straight from the
-    /// token response. It never round-trips through text.
-    ///
     /// # Errors
     ///
     /// [`ClientError::Auth`] if both refresh and login fail.
-    pub async fn acquire<Id: DeserializeOwned + serde::Serialize>(
-        &self,
-    ) -> Result<AcquiredSession<Id>, ClientError> {
+    pub async fn acquire(&self) -> Result<AcquiredSession, ClientError> {
         if let Some(account) = self.account()
             && self.store.load(&account).await?.is_some()
             && let Ok(session) = self.refresh_access().await
@@ -556,16 +551,14 @@ impl NativeAuthenticator {
     /// # Errors
     ///
     /// [`ClientError::Auth`] if no refresh token is stored or the refresh fails.
-    pub async fn refresh_access<Id: DeserializeOwned + serde::Serialize>(
-        &self,
-    ) -> Result<AcquiredSession<Id>, ClientError> {
-        let response = self.refresh_tokens::<Id>().await?;
+    pub async fn refresh_access(&self) -> Result<AcquiredSession, ClientError> {
+        let response = self.refresh_tokens().await?;
         self.remember(encode_identity(&response.user_id)?).await?;
         Ok(response.into())
     }
 
     /// Persist each rotation before another refresh can load it, even when its caller is dropped.
-    async fn refresh_tokens<Id: DeserializeOwned>(&self) -> Result<TokenResponse<Id>, ClientError> {
+    async fn refresh_tokens(&self) -> Result<TokenResponse, ClientError> {
         let account = self
             .account()
             .ok_or_else(|| ClientError::Auth("no account to refresh".to_owned()))?;
@@ -590,13 +583,13 @@ impl NativeAuthenticator {
                 .bytes()
                 .await
                 .map_err(|error| ClientError::Protocol(format!("decoding {url}: {error}")))?;
-            let response: TokenResponse<serde::de::IgnoredAny> = serde_json::from_slice(&body)
+            let response: TokenResponse = serde_json::from_slice(&body)
                 .map_err(|error| ClientError::Protocol(format!("decoding {url}: {error}")))?;
             store.store(&account, &response.refresh_token).await?;
-            Ok::<_, ClientError>((body, url))
+            Ok::<_, ClientError>(response)
         };
         // Native authentication requires Tokio's TCP runtime.
-        let (body, url) = tokio::spawn(async move {
+        tokio::spawn(async move {
             if headless {
                 crate::headless::scope(exchange).await
             } else {
@@ -604,10 +597,7 @@ impl NativeAuthenticator {
             }
         })
         .await
-        .map_err(|error| ClientError::Auth(format!("refresh task failed {error}")))??;
-        // Decode the caller's identity outside the task so it need not implement `Send`.
-        serde_json::from_slice(&body)
-            .map_err(|error| ClientError::Protocol(format!("decoding {url}: {error}")))
+        .map_err(|error| ClientError::Auth(format!("refresh task failed {error}")))?
     }
 
     /// Run the interactive login: open connetto-server's login endpoint, catch
@@ -623,9 +613,7 @@ impl NativeAuthenticator {
     ///
     /// [`ClientError::Auth`] on any redirect, browser, or exchange failure, and
     /// when the returned `state` is not the one this login sent.
-    pub async fn login<Id: DeserializeOwned + serde::Serialize>(
-        &self,
-    ) -> Result<AcquiredSession<Id>, ClientError> {
+    pub async fn login(&self) -> Result<AcquiredSession, ClientError> {
         if let Some(claimed) = &self.claimed
             && let Some(session) = self.resume(claimed).await?
         {
@@ -678,10 +666,10 @@ impl NativeAuthenticator {
     /// Finish the login an earlier process persisted, when the redirect that
     /// carries its `state` was delivered to this one. `None` means a new login
     /// has to start, and the persisted record is gone either way.
-    async fn resume<Id: DeserializeOwned + serde::Serialize>(
+    async fn resume(
         &self,
         claimed: &ClaimedRedirect,
-    ) -> Result<Option<AcquiredSession<Id>>, ClientError> {
+    ) -> Result<Option<AcquiredSession>, ClientError> {
         let Some(pending) = self.store.load(PENDING_LOGIN_RECORD).await? else {
             return Ok(None);
         };
@@ -708,12 +696,8 @@ impl NativeAuthenticator {
 
     /// Exchange `code` with its PKCE `verifier` and store the credential it
     /// yields under the account it reveals.
-    async fn redeem<Id: DeserializeOwned + serde::Serialize>(
-        &self,
-        code: &str,
-        verifier: &str,
-    ) -> Result<AcquiredSession<Id>, ClientError> {
-        let response: TokenResponse<Id> = self
+    async fn redeem(&self, code: &str, verifier: &str) -> Result<AcquiredSession, ClientError> {
+        let response: TokenResponse = self
             .post_json(
                 &format!("{}/auth/token", self.server_base),
                 &serde_json::json!({ "code": code, "code_verifier": verifier }),
@@ -799,7 +783,7 @@ impl NativeAuthenticator {
             let authenticator = Arc::clone(&authenticator);
             async move {
                 authenticator
-                    .refresh_tokens::<serde::de::IgnoredAny>()
+                    .refresh_tokens()
                     .await
                     .map(|session| session.access_token)
             }

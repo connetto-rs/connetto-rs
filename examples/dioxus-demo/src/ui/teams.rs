@@ -188,11 +188,7 @@ pub(crate) fn TeamNotesPanel(parts: SessionParts) -> Element {
 #[component]
 fn TeamNotes(parts: SessionParts, team: String) -> Element {
     let client = parts.0.client.clone();
-    let author = parts
-        .0
-        .native
-        .session()
-        .map(|session| session.user_id().to_owned());
+    let author = parts.0.native.session().map(|session| *session.user_id());
     let notes_live = use_live(&client, support::TeamNotesFor { team: team.clone() });
     // The team's roster rows, which the replica settles a peer's note against.
     let members_live = use_live(&client, support::TeamMembersOf { team: team.clone() });
@@ -234,18 +230,18 @@ fn TeamNotes(parts: SessionParts, team: String) -> Element {
     let outcome: Signal<String> = use_signal(|| "idle".to_owned());
     let write_client = client.clone();
     let write_team = team.clone();
-    let write_author = author.clone();
+    let write_author = author;
     let write_outcome = outcome;
 
     let notes_error = notes_live.error().read().clone();
-    let members: Vec<String> = members_live.value().read().iter().cloned().collect();
+    let members: Vec<rosetta_uuid::Uuid> = members_live.value().read().iter().copied().collect();
     let lines = note_lines.read().clone();
     let outcome = outcome.read().clone();
     rsx! {
         p { {support::view::members_line(&members)} }
         div { class: "members",
             for member in members {
-                super::Badge { account: member }
+                super::Badge { account: member.to_string() }
             }
         }
         div { class: "lines",
@@ -255,7 +251,7 @@ fn TeamNotes(parts: SessionParts, team: String) -> Element {
             for (note, provisional) in lines {
                 p {
                     "note: {note.body} by "
-                    super::Badge { account: note.author_id }
+                    super::Badge { account: note.author_id.to_string() }
                     if let Some(account) = provisional {
                         " (provisional from {account})"
                     }
@@ -278,10 +274,13 @@ fn TeamNotes(parts: SessionParts, team: String) -> Element {
                 onclick: move |_| {
                     let client = write_client.clone();
                     let team = write_team.clone();
-                    let author = write_author.clone();
+                    let author = write_author;
                     let mut note = note;
                     let mut outcome = write_outcome;
                     spawn(async move {
+                        let Some(author) = author else {
+                            return;
+                        };
                         let body = note.peek().trim().to_owned();
                         if body.is_empty() {
                             outcome.set("the note needs some text".to_owned());
@@ -290,7 +289,7 @@ fn TeamNotes(parts: SessionParts, team: String) -> Element {
                         match support::add_team_note(
                             &client,
                             &team,
-                            author.as_deref().unwrap_or_default(),
+                            &author,
                             &body,
                         )
                         .await

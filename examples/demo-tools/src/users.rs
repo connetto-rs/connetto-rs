@@ -12,7 +12,7 @@ diesel::table! {
     users (id) {
         /// The account's id, the v5 UUID over the provider's issuer and the
         /// login subject.
-        id -> Text,
+        id -> rosetta_uuid::sql_types::Uuid,
         /// The subject the account signed in as.
         login_name -> Text,
     }
@@ -25,14 +25,14 @@ diesel::table! {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DemoHooks;
 
-impl<D: ConnettoSchema<Id = String>> AuthHooks<D> for DemoHooks {
+impl<D: ConnettoSchema> AuthHooks<D> for DemoHooks {
     fn user_for<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
-    ) -> HookFuture<'a, String> {
+    ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         Box::pin(async move {
-            let user_id = deterministic_uuid(&claims.issuer, &claims.subject).to_string();
+            let user_id = deterministic_uuid(&claims.issuer, &claims.subject);
             diesel::insert_into(users::table)
                 .values((
                     users::id.eq(&user_id),

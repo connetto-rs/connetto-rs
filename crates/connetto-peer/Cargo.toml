@@ -31,6 +31,7 @@ bluetooth = ["discovery"]
 [dependencies]
 connetto-core = { workspace = true, features = ["device-cert"] }
 connetto-exchange.workspace = true
+rosetta-uuid = { version = "0.2.0", features = ["serde"] }
 # The test-support fixture mints its certificates through the same machinery
 # the enrolment path uses.
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "x509-parser"], optional = true }
@@ -85,4 +86,4 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "x5
 # `BlueZ` probe waits its re-executed child through `process`.
 tokio = { version = "1", default-features = false, features = ["test-util", "process"] }
 
-uuid = { version = "1", default-features = false }
+uuid = { version = "1", default-features = false, features = ["v5"] }

@@ -8,11 +8,11 @@ use diesel::prelude::*;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 
 const SCHEMA: &str = "CREATE TABLE vocabulary (id INT PRIMARY KEY, label TEXT NOT NULL);
-CREATE TABLE notes (id INT PRIMARY KEY, vocabulary_id INT NOT NULL, owner TEXT NOT NULL);
+CREATE TABLE notes (id INT PRIMARY KEY, vocabulary_id INT NOT NULL, owner UUID NOT NULL);
 ALTER TABLE vocabulary ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;";
 const POLICIES: &str = "CREATE POLICY vocabulary_read ON vocabulary FOR SELECT USING (id > 0);
-CREATE POLICY notes_read ON notes FOR SELECT USING (owner = current_setting('app.user_id', true));";
+CREATE POLICY notes_read ON notes FOR SELECT USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
 diesel::table! {
     /// The public vocabulary reader.
@@ -32,7 +32,7 @@ diesel::table! {
         /// Vocabulary key.
         vocabulary_id -> BigInt,
         /// Note owner.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
@@ -44,7 +44,7 @@ fn schema() -> SyncSchema {
 
 fn schema_at(major: u32) -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate_shared::<String, connetto_core::bots::TextIds>(
+        connetto_translate::translate_shared::<String>(
             connetto_translate::Documents::new(
                 &format!("{} {major}\n{SCHEMA}", connetto_core::MAJOR_DIRECTIVE),
                 POLICIES,
@@ -76,7 +76,10 @@ fn payload(owner: &str, vocabulary_id: i64) -> Vec<u8> {
     .unwrap()
     .set(1, Value::Integer(vocabulary_id))
     .unwrap()
-    .set(2, Value::Text(owner.to_owned()))
+    .set(
+        2,
+        Value::Blob(AsRef::<[u8; 16]>::as_ref(&connetto_test_harness::ids::user(owner)).to_vec()),
+    )
     .unwrap();
     let bytes = PatchSet::<SimpleTable, String, Vec<u8>>::new()
         .insert(word)
@@ -147,12 +150,15 @@ async fn two_accounts_read_one_public_store_and_join_their_private_rows() {
         words(&mut bob),
         [(1, "word-1".to_owned()), (2, "word-2".to_owned())]
     );
-    let joined: Vec<(String, String)> = notes::table
+    let joined: Vec<(rosetta_uuid::Uuid, String)> = notes::table
         .inner_join(vocabulary::table.on(notes::vocabulary_id.eq(vocabulary::id)))
         .select((notes::owner, vocabulary::label))
         .load(bob.conn())
         .unwrap();
-    assert_eq!(joined, [("bob".to_owned(), "word-2".to_owned())]);
+    assert_eq!(
+        joined,
+        [(connetto_test_harness::ids::user("bob"), "word-2".to_owned())]
+    );
     assert_eq!(
         words(&mut alice),
         [(1, "word-1".to_owned()), (2, "word-2".to_owned())]

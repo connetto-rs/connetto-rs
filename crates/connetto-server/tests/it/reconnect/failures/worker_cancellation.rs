@@ -25,10 +25,9 @@ impl VisibilityPolicy for PendingAuth {
         R: RowView<Backend = Postgres> + Sync + ?Sized,
     {
         if watchers.iter().any(|watcher| {
-            watcher
-                .principal
-                .identity()
-                .is_some_and(|identity| identity.user_id == "gone")
+            watcher.principal.identity().is_some_and(|identity| {
+                identity.user_id == connetto_test_harness::ids::user("gone")
+            })
         }) {
             self.asked.notify_one();
             tokio::time::timeout(WAIT * 2, self.release.notified())

@@ -446,9 +446,9 @@ pub enum LogoutMessage {
 /// token and refresh endpoints. The refresh token is absent by contract: it
 /// travels as the `HttpOnly` cookie the same response set, never in the body.
 #[derive(Debug, Deserialize)]
-struct TokenResponse<Id> {
+struct TokenResponse {
     access_token: String,
-    user_id: Id,
+    user_id: rosetta_uuid::Uuid,
     session_expires_at: u64,
 }
 
@@ -462,19 +462,19 @@ struct TokenResponse<Id> {
 /// to [`provision_replica_key`] for a fresh replica, or to
 /// [`IdbKeyStore::load`] for one already in storage.
 #[derive(Debug, Clone)]
-pub struct BrowserSession<Id> {
+pub struct BrowserSession {
     /// connetto's short-lived access token, held only in the worker.
     pub access_token: String,
     /// The typed `user_id` this session belongs to. The worker names its
     /// replica file from it before opening any transport, so an account switch
     /// opens a different file rather than resuming the previous identity's.
-    pub user_id: Id,
+    pub user_id: rosetta_uuid::Uuid,
     /// Unix seconds when the local session lapses if never refreshed again.
     pub session_expires_at: u64,
 }
 
-impl<Id> From<TokenResponse<Id>> for BrowserSession<Id> {
-    fn from(response: TokenResponse<Id>) -> Self {
+impl From<TokenResponse> for BrowserSession {
+    fn from(response: TokenResponse) -> Self {
         Self {
             access_token: response.access_token,
             user_id: response.user_id,
@@ -1321,10 +1321,7 @@ pub async fn provision_replica_key<S: ReplicaKeyStore<Error = AuthError>>(
 ///
 /// [`AuthError::Store`] if the account cannot be encoded or either record
 /// written.
-fn persist_session<Id: serde::Serialize>(
-    store: &AccountStore,
-    user_id: &Id,
-) -> Result<(), AuthError> {
+fn persist_session(store: &AccountStore, user_id: &rosetta_uuid::Uuid) -> Result<(), AuthError> {
     let account = connetto_client::encode_identity(user_id)
         .map_err(|err| AuthError::Store(err.to_string()))?;
     store.remember(&account)
@@ -1338,12 +1335,8 @@ fn persist_session<Id: serde::Serialize>(
 ///
 /// # Errors
 ///
-/// [`AuthError::Store`] if the record cannot be read, or if it does not decode
-/// as this build's id type, which means a build whose id type differed wrote
-/// it. The recovery is a fresh login, which rewrites it.
-pub fn remembered_identity<Id: serde::de::DeserializeOwned>(
-    store: &AccountStore,
-) -> Result<Option<Id>, AuthError> {
+/// [`AuthError::Store`] if the record cannot be read or decoded as a UUID.
+pub fn remembered_identity(store: &AccountStore) -> Result<Option<rosetta_uuid::Uuid>, AuthError> {
     let Some(record) = store.last_account()? else {
         return Ok(None);
     };
@@ -1390,9 +1383,9 @@ pub(crate) fn mint_content_root_key() -> Result<[u8; 32], AuthError> {
 }
 
 /// The outcome of an acquisition attempt.
-pub enum Acquired<Id> {
+pub enum Acquired {
     /// A ready session (silent refresh succeeded).
-    Access(BrowserSession<Id>),
+    Access(BrowserSession),
     /// Interactive login is required. Drive it with
     /// [`await_login_code`] then [`BrowserAuthenticator::complete`].
     NeedLogin(PendingLogin),
@@ -1461,16 +1454,10 @@ impl BrowserAuthenticator {
     /// # Errors
     ///
     /// [`AuthError::Store`] if the account index cannot be read.
-    pub async fn acquire<Id: serde::de::DeserializeOwned + serde::Serialize>(
-        &self,
-        store: &AccountStore,
-    ) -> Result<Acquired<Id>, AuthError> {
-        // An account another build's id type wrote cannot resume here, so it
-        // takes the login that rewrites the marker, as `remembered_identity`
-        // promises, rather than failing every boot the index row outlives.
+    pub async fn acquire(&self, store: &AccountStore) -> Result<Acquired, AuthError> {
         if let Some(account) = self.account.as_deref()
             && store.accounts()?.iter().any(|name| name == account)
-            && let Ok(user_id) = connetto_client::decode_identity::<Id>(account)
+            && let Ok(user_id) = connetto_client::decode_identity(account)
         {
             match self.refresh_tokens(&user_id).await {
                 Ok(tokens) => {
@@ -1514,13 +1501,13 @@ impl BrowserAuthenticator {
     /// # Errors
     ///
     /// [`AuthError`] on a state mismatch, a failed exchange, or a store write.
-    pub async fn complete<Id: serde::de::DeserializeOwned + serde::Serialize>(
+    pub async fn complete(
         &self,
         pending: &PendingLogin,
         code: &str,
         state: &str,
         store: &AccountStore,
-    ) -> Result<BrowserSession<Id>, AuthError> {
+    ) -> Result<BrowserSession, AuthError> {
         if state != pending.state {
             return Err(AuthError::StateMismatch);
         }
@@ -1571,7 +1558,7 @@ impl BrowserAuthenticator {
         // empty while a live cookie remains, by recovery or eviction. The server
         // answers a marked logout with `204` whether or not a cookie rode, so
         // posting whenever the account is known is what actually revokes.
-        let user_id: serde_json::Value = serde_json::from_str(account)
+        let user_id = connetto_client::decode_identity(account)
             .map_err(|err| AuthError::Store(format!("account key: {err}")))?;
         let body = serde_json::json!({ "user_id": user_id }).to_string();
         let revoked = post_json(&format!("{}/auth/logout", self.auth_base_url), &body).await;
@@ -1579,20 +1566,16 @@ impl BrowserAuthenticator {
         revoked.map(drop)
     }
 
-    async fn refresh_tokens<Id: serde::Serialize + serde::de::DeserializeOwned>(
+    async fn refresh_tokens(
         &self,
-        user_id: &Id,
-    ) -> Result<TokenResponse<Id>, AuthError> {
+        user_id: &rosetta_uuid::Uuid,
+    ) -> Result<TokenResponse, AuthError> {
         let body = serde_json::json!({ "user_id": user_id }).to_string();
         let text = post_json(&format!("{}/auth/refresh", self.auth_base_url), &body).await?;
         serde_json::from_str(&text).map_err(|_| AuthError::Decode)
     }
 
-    async fn exchange_code<Id: serde::de::DeserializeOwned>(
-        &self,
-        code: &str,
-        verifier: &str,
-    ) -> Result<TokenResponse<Id>, AuthError> {
+    async fn exchange_code(&self, code: &str, verifier: &str) -> Result<TokenResponse, AuthError> {
         let body = serde_json::json!({ "code": code, "code_verifier": verifier }).to_string();
         let text = post_json(&format!("{}/auth/token", self.auth_base_url), &body).await?;
         serde_json::from_str(&text).map_err(|_| AuthError::Decode)

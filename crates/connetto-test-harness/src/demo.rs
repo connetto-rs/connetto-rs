@@ -17,7 +17,7 @@ diesel::table! {
         /// Ordered amount.
         quantity -> diesel::sql_types::BigInt,
         /// Account owning the row.
-        owner_id -> diesel::sql_types::Text,
+        owner_id -> rosetta_uuid::sql_types::Uuid,
         /// Creation time.
         created_at -> diesel::sql_types::Timestamptz,
     }
@@ -37,7 +37,7 @@ diesel::table! {
         /// The team the account belongs to.
         team_id -> diesel::sql_types::Text,
         /// The account id, the deterministic UUID the `team_notes` policy compares.
-        member_id -> diesel::sql_types::Text,
+        member_id -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
@@ -82,7 +82,11 @@ pub async fn wait_for_count(pg_url: &str, expected: i64) -> Result<()> {
 /// # Errors
 ///
 /// When Postgres cannot be reached or the row cannot be removed.
-pub async fn remove_team_member(pg_url: &str, team: &str, member: &str) -> Result<()> {
+pub async fn remove_team_member(
+    pg_url: &str,
+    team: &str,
+    member: &rosetta_uuid::Uuid,
+) -> Result<()> {
     let pool = pool_for(pg_url).await;
     let mut conn = pool.get().await.context("a Postgres connection")?;
     diesel::delete(team_members::table)
@@ -103,7 +107,11 @@ pub async fn remove_team_member(pg_url: &str, team: &str, member: &str) -> Resul
 ///
 /// When Postgres cannot be reached or the team or membership rows cannot be
 /// inserted.
-pub async fn seed_team_members(pg_url: &str, team: &str, members: &[&str]) -> Result<()> {
+pub async fn seed_team_members(
+    pg_url: &str,
+    team: &str,
+    members: &[rosetta_uuid::Uuid],
+) -> Result<()> {
     let pool = pool_for(pg_url).await;
     let mut conn = pool.get().await.context("a Postgres connection")?;
     diesel::insert_into(teams::table)
@@ -133,10 +141,11 @@ mod tests {
 
     use super::{remove_team_member, seed_team_members, team_members};
     use crate::Fixture;
+    use crate::ids::user;
     use crate::stack::DEMO_DEPLOYMENT;
 
     /// The members the demo's Postgres holds for `team`, sorted.
-    async fn members_of(fixture: &Fixture, team: &str) -> Vec<String> {
+    async fn members_of(fixture: &Fixture, team: &str) -> Vec<rosetta_uuid::Uuid> {
         let mut conn = fixture.admin().get().await.expect("an admin connection");
         team_members::table
             .filter(team_members::team_id.eq(team))
@@ -147,6 +156,13 @@ mod tests {
             .expect("the team's membership rows")
     }
 
+    /// The users named by `names`, in the order [`members_of`] reads them.
+    fn sorted(names: &[&str]) -> Vec<rosetta_uuid::Uuid> {
+        let mut users: Vec<_> = names.iter().map(|name| user(name)).collect();
+        users.sort_unstable();
+        users
+    }
+
     /// A rerun seeds no duplicate, and a removal takes only the named
     /// account off only the named team.
     #[tokio::test]
@@ -155,24 +171,31 @@ mod tests {
         fixture.setup(&[DEMO_DEPLOYMENT.schema]).await;
         let url = fixture.admin_url();
 
-        seed_team_members(url, "r77", &["alice", "bob", "carol"])
+        let everyone = [user("alice"), user("bob"), user("carol")];
+        seed_team_members(url, "r77", &everyone)
             .await
             .expect("the first seed");
-        seed_team_members(url, "r77", &["alice", "bob", "carol"])
+        seed_team_members(url, "r77", &everyone)
             .await
             .expect("a rerun over the same rows");
-        seed_team_members(url, "other", &["bob"])
+        seed_team_members(url, "other", &[user("bob")])
             .await
             .expect("another team");
-        assert_eq!(members_of(&fixture, "r77").await, ["alice", "bob", "carol"]);
+        assert_eq!(
+            members_of(&fixture, "r77").await,
+            sorted(&["alice", "bob", "carol"])
+        );
 
-        remove_team_member(url, "r77", "bob")
+        remove_team_member(url, "r77", &user("bob"))
             .await
             .expect("the removal");
-        assert_eq!(members_of(&fixture, "r77").await, ["alice", "carol"]);
+        assert_eq!(
+            members_of(&fixture, "r77").await,
+            sorted(&["alice", "carol"])
+        );
         assert_eq!(
             members_of(&fixture, "other").await,
-            ["bob"],
+            [user("bob")],
             "bob stays a member of every team the removal does not name"
         );
     }

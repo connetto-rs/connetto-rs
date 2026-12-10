@@ -2,8 +2,6 @@
 
 use connetto_core::messages::Grant;
 use connetto_core::traits::RefreshTokenStore;
-use core::fmt::Display;
-use serde::Serialize;
 #[cfg(feature = "native-auth")]
 use std::pin::Pin;
 use std::sync::Arc;
@@ -42,8 +40,8 @@ pub enum AccountChoice {
 #[derive(Clone, Debug)]
 pub struct HeldCredential {
     grant: Grant,
-    /// The caller value the server binds, the id's `Display` rendering.
-    caller: String,
+    /// The caller's UUID.
+    caller: rosetta_uuid::Uuid,
     /// The name the replica file and the key record take, hashed over the
     /// id's own serde encoding.
     replica_name: String,
@@ -53,22 +51,13 @@ pub struct HeldCredential {
 impl HeldCredential {
     /// Hold `grant` for the identity `user_id`.
     ///
-    /// The replica file and the key record take
-    /// [`replica_db_name`] over the core
-    /// prefix and the id's own serde encoding, and the caller function the
-    /// replica registers answers the id's `Display` rendering, the same
-    /// value the server binds the caller as.
-    ///
     /// # Errors
     ///
     /// [`ClientError::Session`] when the id cannot be serialized.
-    pub fn new<Id: Serialize + Display + ?Sized>(
-        grant: Grant,
-        user_id: &Id,
-    ) -> Result<Self, ClientError> {
+    pub fn new(grant: Grant, user_id: &rosetta_uuid::Uuid) -> Result<Self, ClientError> {
         Ok(Self {
             grant,
-            caller: user_id.to_string(),
+            caller: *user_id,
             replica_name: replica_db_name(REPLICA_PREFIX, user_id)?,
             token_source: None,
         })
@@ -91,7 +80,9 @@ impl HeldCredential {
 
     /// The parts the core builder consumes, in order the replica name, the
     /// caller value, the login grant and the token source.
-    pub(crate) fn into_parts(self) -> (String, String, Grant, Option<AccessTokenSource>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (String, rosetta_uuid::Uuid, Grant, Option<AccessTokenSource>) {
         (
             self.replica_name,
             self.caller,
@@ -607,23 +598,19 @@ mod tests {
     use crate::replica::replica_db_name;
     use connetto_core::messages::Grant;
 
-    /// The replica name hashes the id's own serde encoding under the core
-    /// prefix, and never an encoding of the id.
+    /// The replica name hashes the identity under the core prefix.
     #[test]
     fn a_held_credential_derives_the_replica_name_from_the_identity_itself() {
-        let user_id = "alice".to_owned();
-        let credential =
-            HeldCredential::new(Grant::new("user:unit"), &user_id).expect("a held credential");
+        let user_id = connetto_test_harness::ids::user("alice");
+        let credential = HeldCredential::new(
+            Grant::new("user:36a77e3d-6935-5251-9b24-9f599f9fff37"),
+            &user_id,
+        )
+        .expect("a held credential");
         assert_eq!(
             credential.replica_name(),
             replica_db_name(REPLICA_PREFIX, &user_id).expect("derive"),
             "the name hashes the id's own serde encoding under the core prefix"
-        );
-        let encoded = format!("{user_id:?}");
-        assert_ne!(
-            credential.replica_name(),
-            replica_db_name(REPLICA_PREFIX, &encoded).expect("derive"),
-            "an encoding of the id is not the id"
         );
     }
 }

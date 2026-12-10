@@ -91,7 +91,7 @@ where
             let couriered = author.is_some_and(|author| self.couriered.contains(author));
             let at = upload_due(settled, rank, couriered);
             if at <= now {
-                due.push((copy.file_id, copy.owner.clone(), copy.author.clone()));
+                due.push((copy.file_id, copy.owner, copy.author.clone()));
             } else {
                 next = Some(next.map_or(at, |next: i64| next.min(at)));
             }
@@ -114,7 +114,7 @@ where
                         },
                         (None, None) => continue,
                     };
-                    db::enqueue_carried(conn.conn(), file_id, &owner)?;
+                    db::enqueue_carried(conn.conn(), file_id, owner)?;
                     queued.push(file_id);
                 }
                 Ok::<_, ContentError>(queued)
@@ -141,14 +141,10 @@ mod tests {
 
     use super::*;
 
-    fn candidate<'a>(
-        key: u8,
-        account: &'a str,
-        rates: &'a BTreeMap<[u8; 32], u64>,
-    ) -> Candidate<'a> {
+    fn candidate<'a>(key: u8, account: &str, rates: &'a BTreeMap<[u8; 32], u64>) -> Candidate<'a> {
         Candidate {
             key: [key; 32],
-            account,
+            account: connetto_test_harness::ids::user(account),
             room: 1 << 30,
             rates,
         }

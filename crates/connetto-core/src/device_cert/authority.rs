@@ -194,9 +194,6 @@ pub enum IssuerError {
 /// Why a device certificate was not issued.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IssueError {
-    /// The account cannot appear in the identity URI.
-    #[error(transparent)]
-    Identity(#[from] super::identity::IdentityError),
     /// The certificate would expire after the issuer, so its chain would stop verifying first.
     #[error("the certificate would outlive its issuer")]
     OutlivesIssuer,
@@ -297,8 +294,7 @@ impl DeviceIssuer {
     ///
     /// # Errors
     ///
-    /// [`IssueError`] when the account cannot be named, the certificate would
-    /// outlive the issuer, or signing fails.
+    /// [`IssueError`] when the certificate would outlive the issuer or signing fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "the serial and window join the identity and attestation the one issue carries, and a request struct would move the validation into a second type"
@@ -306,7 +302,7 @@ impl DeviceIssuer {
     pub fn issue(
         &self,
         request: &CertificateRequest,
-        account: &str,
+        account: rosetta_uuid::Uuid,
         not_before: SystemTime,
         lifetime: Duration,
         serial: CertificateSerial,
@@ -317,7 +313,7 @@ impl DeviceIssuer {
             self.deployment,
             account,
             KeyId::of_public_key(request.public_key()),
-        )?;
+        );
         let not_after = not_before + lifetime;
         if not_after > self.not_after {
             return Err(IssueError::OutlivesIssuer);

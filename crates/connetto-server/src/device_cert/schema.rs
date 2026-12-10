@@ -10,7 +10,7 @@
 //! ```sql
 //! CREATE TABLE connetto_device_enrolments (
 //!     key_id BYTEA PRIMARY KEY,
-//!     user_id TEXT NOT NULL,
+//!     user_id UUID NOT NULL,
 //!     session_id UUID NOT NULL,
 //!     enrolled_at TIMESTAMPTZ NOT NULL,
 //!     last_seen TIMESTAMPTZ NOT NULL,
@@ -64,11 +64,11 @@ pub struct KeyFacts {
 
 /// A key's first enrolment.
 #[derive(Debug)]
-pub struct NewEnrolment<'a, Id, D> {
+pub struct NewEnrolment<'a, D> {
     /// The device key.
     pub key: KeyId,
     /// The account it enrols under.
-    pub user: &'a Id,
+    pub user: &'a rosetta_uuid::Uuid,
     /// The session that asked.
     pub session: SessionId,
     /// When, which is both its enrolment and its last sighting.
@@ -134,8 +134,6 @@ pub struct DeviceRow<D> {
 /// Every function runs exactly one statement on the connection it is handed,
 /// inside the transaction the store opened, and decides nothing.
 pub trait ConnettoEnrolmentSchema: Send + Sync + 'static {
-    /// The deployment's typed distributed user id.
-    type Id: Clone + core::fmt::Display + Send + Sync + 'static;
     /// The application's device descriptor, one column per field.
     type Descriptor: DeviceDescriptor + Clone;
 
@@ -147,14 +145,14 @@ pub trait ConnettoEnrolmentSchema: Send + Sync + 'static {
     fn key_facts<'c>(
         conn: &'c mut AsyncPgConnection,
         key: KeyId,
-        user: Option<&'c Self::Id>,
+        user: Option<&'c rosetta_uuid::Uuid>,
     ) -> Statement<'c, Option<KeyFacts>>;
 
     /// Insert a first enrolment unless the key already has one, answering
     /// whether a row was inserted.
     fn insert_enrolment<'c>(
         conn: &'c mut AsyncPgConnection,
-        enrolment: NewEnrolment<'c, Self::Id, Self::Descriptor>,
+        enrolment: NewEnrolment<'c, Self::Descriptor>,
     ) -> Statement<'c, bool>;
 
     /// Record a renewal's session, sighting, descriptor and bot list.
@@ -175,12 +173,12 @@ pub trait ConnettoEnrolmentSchema: Send + Sync + 'static {
         conn: &mut AsyncPgConnection,
         key: KeyId,
         at: SystemTime,
-    ) -> Statement<'_, (Self::Id, SessionId)>;
+    ) -> Statement<'_, (rosetta_uuid::Uuid, SessionId)>;
 
     /// Every enrolment of `user`, revoked ones included.
     fn devices<'c>(
         conn: &'c mut AsyncPgConnection,
-        user: &'c Self::Id,
+        user: &'c rosetta_uuid::Uuid,
     ) -> Statement<'c, Vec<DeviceRow<Self::Descriptor>>>;
 
     /// Every serial `issuer` signed for a revoked key that has not lapsed
@@ -197,7 +195,7 @@ pub trait ConnettoEnrolmentSchema: Send + Sync + 'static {
     fn stored_attestation<'c>(
         conn: &'c mut AsyncPgConnection,
         key: KeyId,
-        user: &'c Self::Id,
+        user: &'c rosetta_uuid::Uuid,
     ) -> Statement<'c, Option<String>>;
 
     /// The enrolment of `key`, with its account, whether it is revoked,
@@ -207,8 +205,8 @@ pub trait ConnettoEnrolmentSchema: Send + Sync + 'static {
     fn key_record<'c>(
         conn: &'c mut AsyncPgConnection,
         key: KeyId,
-        user: Option<&'c Self::Id>,
-    ) -> Statement<'c, Option<super::enrolment::KeyRecord<Self::Id>>>;
+        user: Option<&'c rosetta_uuid::Uuid>,
+    ) -> Statement<'c, Option<super::enrolment::KeyRecord>>;
 }
 
 /// The deployment's enrolment tables, `D`'s [`Enrolments`] member, read and
@@ -247,7 +245,7 @@ impl<D: ConnettoSchema> EnrolmentStore<D> {
     pub async fn record(
         &self,
         connection: &mut AsyncPgConnection,
-        enrolment: Enrolment<D::Id>,
+        enrolment: Enrolment,
     ) -> Result<Recorded, EnrolmentError> {
         let Ok(descriptor) = rmp_serde::from_slice::<
             <D::Enrolments as ConnettoEnrolmentSchema>::Descriptor,
@@ -331,7 +329,7 @@ impl<D: ConnettoSchema> EnrolmentStore<D> {
     pub async fn devices(
         &self,
         connection: &mut AsyncPgConnection,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
     ) -> Result<Vec<Device>, EnrolmentError> {
         let rows = D::Enrolments::devices(connection, user)
             .await
@@ -359,10 +357,10 @@ impl<D: ConnettoSchema> EnrolmentStore<D> {
     pub async fn revoke(
         &self,
         connection: &mut AsyncPgConnection,
-        user: Option<&D::Id>,
+        user: Option<&rosetta_uuid::Uuid>,
         key: KeyId,
         at: SystemTime,
-    ) -> Result<Revocation<D::Id>, EnrolmentError> {
+    ) -> Result<Revocation, EnrolmentError> {
         connection
             .transaction::<_, diesel::result::Error, _>(async move |c| {
                 match D::Enrolments::key_facts(c, key, user).await? {
@@ -427,7 +425,7 @@ impl<D: ConnettoSchema> EnrolmentStore<D> {
     pub async fn stored_attestation(
         &self,
         connection: &mut AsyncPgConnection,
-        user: &D::Id,
+        user: &rosetta_uuid::Uuid,
         key: KeyId,
     ) -> Result<Option<AttestationLevel>, EnrolmentError> {
         match D::Enrolments::stored_attestation(connection, key, user)
@@ -451,9 +449,9 @@ impl<D: ConnettoSchema> EnrolmentStore<D> {
     pub async fn key_record(
         &self,
         connection: &mut AsyncPgConnection,
-        user: Option<&D::Id>,
+        user: Option<&rosetta_uuid::Uuid>,
         key: KeyId,
-    ) -> Result<Option<KeyRecord<D::Id>>, EnrolmentError> {
+    ) -> Result<Option<KeyRecord>, EnrolmentError> {
         D::Enrolments::key_record(connection, key, user)
             .await
             .map_err(EnrolmentError::Query)
@@ -482,9 +480,7 @@ macro_rules! __connetto_type_hole {
     };
 }
 
-/// Generate the default enrolment tables and their
-/// [`ConnettoEnrolmentSchema`] impl, over the deployment's `Id` and its SQL
-/// type and the descriptor type with its fields' SQL types.
+/// Generate the enrolment tables with an optional application descriptor.
 ///
 /// Invoked at module scope with `diesel` in scope, it emits the three
 /// `diesel::table!` modules and a unit struct `ConnettoEnrolments`. The
@@ -493,22 +489,22 @@ macro_rules! __connetto_type_hole {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! connetto_enrolment_tables {
-    ($id:ty, $id_sql:ty; $($desc:ident)::+ { $($field:ident : $field_sql:ty),* $(,)? }) => {
+    ( $($desc:ident)::+ { $($field:ident : $field_sql:ty),* $(,)? }) => {
         $crate::connetto_enrolment_tables!(
-            @emit $id, $id_sql; {$($desc)::+}; ($($desc)::+ { $($field),* }); $($field : $field_sql),*
+            @emit {$($desc)::+}; ($($desc)::+ { $($field),* }); $($field : $field_sql),*
         );
     };
-    ($id:ty, $id_sql:ty;) => {
-        $crate::connetto_enrolment_tables!(@emit $id, $id_sql; {()}; (()););
+    () => {
+        $crate::connetto_enrolment_tables!(@emit {()}; (()););
     };
-    (@emit $id:ty, $id_sql:ty; {$($desc:tt)*}; ($($shape:tt)*); $($field:ident : $field_sql:ty),*) => {
+    (@emit  {$($desc:tt)*}; ($($shape:tt)*); $($field:ident : $field_sql:ty),*) => {
         diesel::table! {
             /// One row per enrolled device key.
             connetto_device_enrolments (key_id) {
                 /// The SHA-256 of the key's `SubjectPublicKeyInfo`.
                 key_id -> diesel::sql_types::Bytea,
                 /// The account the key is enrolled under.
-                user_id -> $id_sql,
+                user_id -> $crate::rosetta_uuid::sql_types::Uuid,
                 /// The session that last enrolled or renewed it.
                 session_id -> diesel::sql_types::Uuid,
                 /// When it first enrolled.
@@ -556,12 +552,11 @@ macro_rules! connetto_enrolment_tables {
             connetto_device_certificates,
         );
 
-        /// The default enrolment tables over the deployment's `Id`.
+        /// The default enrolment schema.
         #[derive(Debug, Clone, Copy, Default)]
         pub struct ConnettoEnrolments;
 
         impl $crate::device_cert::ConnettoEnrolmentSchema for ConnettoEnrolments {
-            type Id = $id;
             type Descriptor = $($desc)*;
             const TABLES: &'static [&'static str] = &[
                 "connetto_device_enrolments",
@@ -572,7 +567,7 @@ macro_rules! connetto_enrolment_tables {
             fn key_facts<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
                 key: $crate::device_cert::KeyId,
-                user: Option<&'c Self::Id>,
+                user: Option<&'c $crate::rosetta_uuid::Uuid>,
             ) -> $crate::device_cert::Statement<'c, Option<$crate::device_cert::KeyFacts>> {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, OptionalExtension as _, QueryDsl};
@@ -621,7 +616,7 @@ macro_rules! connetto_enrolment_tables {
 
             fn insert_enrolment<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                enrolment: $crate::device_cert::NewEnrolment<'c, Self::Id, Self::Descriptor>,
+                enrolment: $crate::device_cert::NewEnrolment<'c, Self::Descriptor>,
             ) -> $crate::device_cert::Statement<'c, bool> {
                 Box::pin(async move {
                     use diesel::ExpressionMethods as _;
@@ -715,7 +710,7 @@ macro_rules! connetto_enrolment_tables {
                 conn: &mut diesel_async::AsyncPgConnection,
                 key: $crate::device_cert::KeyId,
                 at: std::time::SystemTime,
-            ) -> $crate::device_cert::Statement<'_, (Self::Id, $crate::SessionId)> {
+            ) -> $crate::device_cert::Statement<'_, ($crate::rosetta_uuid::Uuid, $crate::SessionId)> {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, QueryDsl};
                     use diesel_async::RunQueryDsl as _;
@@ -735,7 +730,7 @@ macro_rules! connetto_enrolment_tables {
 
             fn devices<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
-                user: &'c Self::Id,
+                user: &'c $crate::rosetta_uuid::Uuid,
             ) -> $crate::device_cert::Statement<'c, Vec<$crate::device_cert::DeviceRow<Self::Descriptor>>> {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, QueryDsl};
@@ -855,7 +850,7 @@ macro_rules! connetto_enrolment_tables {
             fn stored_attestation<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
                 key: $crate::device_cert::KeyId,
-                user: &'c Self::Id,
+                user: &'c $crate::rosetta_uuid::Uuid,
             ) -> $crate::device_cert::Statement<'c, Option<String>> {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, OptionalExtension as _, QueryDsl};
@@ -883,8 +878,8 @@ macro_rules! connetto_enrolment_tables {
             fn key_record<'c>(
                 conn: &'c mut diesel_async::AsyncPgConnection,
                 key: $crate::device_cert::KeyId,
-                user: Option<&'c Self::Id>,
-            ) -> $crate::device_cert::Statement<'c, Option<$crate::device_cert::KeyRecord<Self::Id>>> {
+                user: Option<&'c $crate::rosetta_uuid::Uuid>,
+            ) -> $crate::device_cert::Statement<'c, Option<$crate::device_cert::KeyRecord>> {
                 Box::pin(async move {
                     use diesel::{ExpressionMethods as _, OptionalExtension as _, QueryDsl};
                     use diesel_async::RunQueryDsl;
@@ -935,7 +930,7 @@ macro_rules! connetto_enrolment_tables {
                     )))
                     .get_result(conn)
                     .await?;
-                    let found: Option<($id, bool, Vec<u8>, Option<String>)> = match user {
+                    let found: Option<($crate::rosetta_uuid::Uuid, bool, Vec<u8>, Option<String>)> = match user {
                         Some(user) => RunQueryDsl::first(
                             QueryDsl::filter(
                                 QueryDsl::filter(

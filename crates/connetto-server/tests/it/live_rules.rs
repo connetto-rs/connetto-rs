@@ -52,7 +52,7 @@ pub(super) type Client = WebSocketTransport<TcpStream>;
 pub(super) struct Running {
     address: String,
     token: String,
-    user: String,
+    user: rosetta_uuid::Uuid,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), connetto_server::builder::ServeError>>,
     _identity_provider: MockOauth,
@@ -690,7 +690,7 @@ async fn live_only_non_key_column_moves_database_queried_facts_and_subscriber_ro
     setup(&fixture, false).await;
     let server = Running::start(&fixture, NEVER, false).await;
     let (mut client, _) = initial(&fixture, &server, "live-column").await;
-    let user = server.user.replace('\'', "''");
+    let user = server.user;
     fixture.exec("ALTER TABLE keep ADD COLUMN note TEXT").await;
     fixture
         .exec(&format!(

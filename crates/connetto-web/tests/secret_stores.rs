@@ -36,8 +36,8 @@ async fn the_account_index_lists_every_account_it_holds() {
         .expect("clear any earlier file");
     let store = AccountStore::open(&storage.db_url(ACCOUNTS_DB)).expect("open the account index");
 
-    let alice = connetto_client::encode_identity(&"r42-alice").expect("encode");
-    let bob = connetto_client::encode_identity(&"r42-bob").expect("encode");
+    let alice = connetto_client::encode_identity(&user("r42-alice")).expect("encode");
+    let bob = connetto_client::encode_identity(&user("r42-bob")).expect("encode");
     store.remember(&alice).expect("list alice");
     store.remember(&bob).expect("list bob");
 
@@ -89,4 +89,8 @@ async fn a_stale_encrypted_file_fails_where_the_recovery_lives() {
         Err(other) => panic!("the boot recovery matches on Undecryptable, got {other:?}"),
         Ok(_) => panic!("a keyed file opened as the plain account index"),
     }
+}
+
+fn user(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
 }

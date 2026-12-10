@@ -512,7 +512,10 @@ async fn an_expired_share_key_is_not_presented_and_a_live_one_is() {
 
     assert_eq!(
         *transport.grants.lock().expect("grants lock"),
-        vec!["user:token".to_owned(), alive],
+        vec![
+            "user:938198f9-8fc3-50d8-9bc2-35a4df153963".to_owned(),
+            alive
+        ],
         "the dead share key stayed home and the live one travelled"
     );
 }

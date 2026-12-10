@@ -35,7 +35,7 @@ pub struct ContentTicketRequest {
     /// deployment's `connetto_file_owner` answers this account for the file.
     /// Absent from older clients, which upload under their own account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub for_owner: Option<String>,
+    pub for_owner: Option<rosetta_uuid::Uuid>,
 }
 
 /// Server hands back an address the caller may fetch or upload to.

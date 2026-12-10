@@ -2246,7 +2246,7 @@ pub(crate) fn mint_device_certificate(account: &str) -> (Vec<u8>, Vec<u8>, [u8; 
     let leaf = issuer
         .issue(
             &request,
-            account,
+            connetto_test_harness::ids::user(account),
             now,
             Duration::from_hours(720),
             CertificateSerial::new([2; 16]).expect("serial"),

@@ -379,13 +379,11 @@ const DIGEST_HEX_LEN: usize = 32;
 ///
 /// # Errors
 ///
-/// [`ClientError::Session`] when the id's
-/// `Serialize` impl fails, which for an id type is a programming error rather
-/// than a runtime condition.
-pub fn replica_db_name<Id>(prefix: &str, user_id: &Id) -> Result<String, crate::ClientError>
-where
-    Id: serde::Serialize + ?Sized,
-{
+/// [`ClientError::Session`] when serializing the identity fails.
+pub fn replica_db_name(
+    prefix: &str,
+    user_id: &rosetta_uuid::Uuid,
+) -> Result<String, crate::ClientError> {
     let canonical = serde_json::to_vec(user_id).map_err(|err| {
         crate::ClientError::Session(format!(
             "serializing the user id for the replica name: {err}"
@@ -486,22 +484,10 @@ pub fn shared_store_name(prefix: &str) -> String {
 
 /// Encode `user_id` for [`IDENTITY_RECORD`], and for the credential row itself.
 ///
-/// One value serves both jobs, which is what makes an account list possible: the
-/// encoding is the id's own serde form, the same byte source [`replica_db_name`]
-/// hashes, so an account read back names the replica it named when it was
-/// written, and unlike the hash it reads back as the deployment's own id type.
-/// That is the property a start with no network depends on, since nothing else
-/// on the device says who a stored credential belongs to.
-///
 /// # Errors
 ///
-/// [`ClientError::Session`] when the id's
-/// `Serialize` impl fails, which for an id type is a programming error rather
-/// than a runtime condition.
-pub fn encode_identity<Id>(user_id: &Id) -> Result<String, crate::ClientError>
-where
-    Id: serde::Serialize + ?Sized,
-{
+/// [`ClientError::Session`] when serializing the identity fails.
+pub fn encode_identity(user_id: &rosetta_uuid::Uuid) -> Result<String, crate::ClientError> {
     serde_json::to_string(user_id).map_err(|err| {
         crate::ClientError::Session(format!(
             "serializing the user id for the identity record: {err}"
@@ -513,13 +499,8 @@ where
 ///
 /// # Errors
 ///
-/// [`ClientError::Session`] when the record does not decode as this
-/// deployment's id type, which means the record was written by a build whose
-/// id type differed. The recovery is a fresh login, which rewrites it.
-pub fn decode_identity<Id>(record: &str) -> Result<Id, crate::ClientError>
-where
-    Id: serde::de::DeserializeOwned,
-{
+/// [`ClientError::Session`] when the record does not contain a UUID.
+pub fn decode_identity(record: &str) -> Result<rosetta_uuid::Uuid, crate::ClientError> {
     serde_json::from_str(record).map_err(|err| {
         crate::ClientError::Session(format!("reading the remembered user id: {err}"))
     })
@@ -535,8 +516,8 @@ mod tests {
 
     #[test]
     fn a_device_key_record_is_reserved_and_names_its_account() {
-        let alice = encode_identity(&"alice").expect("encode");
-        let bob = encode_identity(&"bob").expect("encode");
+        let alice = encode_identity(&connetto_test_harness::ids::user("alice")).expect("encode");
+        let bob = encode_identity(&connetto_test_harness::ids::user("bob")).expect("encode");
         assert!(is_reserved_record(&device_key_record(&alice)));
         assert_ne!(device_key_record(&alice), device_key_record(&bob));
         assert!(!is_reserved_record(&alice));
@@ -544,7 +525,8 @@ mod tests {
 
     #[test]
     fn share_key_records_are_reserved_without_reserving_account_ids() {
-        let account = encode_identity(&"alice").expect("encode identity");
+        let account =
+            encode_identity(&connetto_test_harness::ids::user("alice")).expect("encode identity");
         let record = crate::share_keys::share_key_record(&account);
         assert!(is_reserved_record(&record));
         assert!(!is_reserved_record(&account));
@@ -593,25 +575,12 @@ mod tests {
     /// of the record names the replica it named when it was written.
     #[test]
     fn a_remembered_account_names_the_same_replica() {
-        let written = super::encode_identity("alice").expect("encode");
-        let read: String = super::decode_identity(&written).expect("decode");
+        let written =
+            super::encode_identity(&connetto_test_harness::ids::user("alice")).expect("encode");
+        let read: rosetta_uuid::Uuid = super::decode_identity(&written).expect("decode");
         assert_eq!(
             replica_db_name("app.db", &read).expect("derive"),
-            replica_db_name("app.db", "alice").expect("derive"),
-        );
-    }
-
-    /// A typed id survives the record too, since the encoding is the id's own
-    /// serde form rather than a rendering of it.
-    #[test]
-    fn a_typed_account_survives_the_record() {
-        let written = super::encode_identity(&7_u64).expect("encode");
-        let read: u64 = super::decode_identity(&written).expect("decode");
-        assert_eq!(read, 7);
-        assert_ne!(
-            replica_db_name("app.db", &read).expect("derive"),
-            replica_db_name("app.db", "7").expect("derive"),
-            "the record keeps a number a number, so it cannot collide with its text",
+            replica_db_name("app.db", &connetto_test_harness::ids::user("alice")).expect("derive"),
         );
     }
 
@@ -619,8 +588,8 @@ mod tests {
     /// than silently naming the wrong file.
     #[test]
     fn a_record_of_the_wrong_shape_is_refused() {
-        let written = super::encode_identity("alice").expect("encode");
-        let read = super::decode_identity::<u64>(&written);
+        let written = "\"alice\"";
+        let read = super::decode_identity(written);
         assert!(matches!(read, Err(ClientError::Session(_))));
     }
 
@@ -629,7 +598,11 @@ mod tests {
     #[test]
     fn the_record_name_cannot_collide_with_a_derived_one() {
         assert_ne!(
-            replica_db_name(super::IDENTITY_RECORD, "alice").expect("derive"),
+            replica_db_name(
+                super::IDENTITY_RECORD,
+                &connetto_test_harness::ids::user("alice")
+            )
+            .expect("derive"),
             super::IDENTITY_RECORD,
         );
     }
@@ -648,9 +621,12 @@ mod tests {
 
     #[test]
     fn a_name_is_stable_per_identity_and_distinct_across_identities() {
-        let alice = replica_db_name("app.db", "alice").expect("derive");
-        let again = replica_db_name("app.db", "alice").expect("derive");
-        let bob = replica_db_name("app.db", "bob").expect("derive");
+        let alice =
+            replica_db_name("app.db", &connetto_test_harness::ids::user("alice")).expect("derive");
+        let again =
+            replica_db_name("app.db", &connetto_test_harness::ids::user("alice")).expect("derive");
+        let bob =
+            replica_db_name("app.db", &connetto_test_harness::ids::user("bob")).expect("derive");
 
         assert_eq!(alice, again, "the same identity always selects one file");
         assert_ne!(alice, bob, "distinct identities select distinct files");
@@ -665,18 +641,8 @@ mod tests {
     fn a_derived_name_never_collides_with_the_unauthenticated_one() {
         // A consumer with no auth configured keeps the bare prefix as its
         // replica name, which no derived name may take.
-        let derived = replica_db_name("app.db", "alice").expect("derive");
+        let derived =
+            replica_db_name("app.db", &connetto_test_harness::ids::user("alice")).expect("derive");
         assert_ne!(derived, "app.db");
-    }
-
-    #[test]
-    fn distinct_id_types_derive_from_their_own_encoding() {
-        // The id is serialized, not formatted, so a typed id needs no Display.
-        let numeric = replica_db_name("app.db", &7_u64).expect("derive");
-        let text = replica_db_name("app.db", "7").expect("derive");
-        assert_ne!(
-            numeric, text,
-            "the encoding distinguishes a number from its text"
-        );
     }
 }

@@ -725,7 +725,7 @@ where
         &self,
         file_id: FileId,
         held: Option<Major>,
-        for_owner: Option<String>,
+        for_owner: Option<rosetta_uuid::Uuid>,
     ) -> Result<(), ContentError> {
         let (manifest, wire) = match held {
             None => (
@@ -1092,7 +1092,7 @@ where
                                 c,
                                 file_id,
                                 keeper.author.as_deref(),
-                                keeper.owner.as_deref(),
+                                keeper.owner,
                             ),
                             None => Ok(()),
                         }
@@ -1112,7 +1112,7 @@ pub(crate) struct Keeper {
     /// row whose state column does not read `available` yet.
     pub(crate) author: Option<Vec<u8>>,
     /// The account a carried upload credits, `None` when not known.
-    pub(crate) owner: Option<String>,
+    pub(crate) owner: Option<rosetta_uuid::Uuid>,
 }
 
 impl<T, B, H> ContentClient<T, B, H>

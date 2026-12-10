@@ -34,11 +34,11 @@ fn provider_parts(
 }
 
 /// Acquire a session, refreshing silently or driving an interactive login.
-pub(crate) async fn acquire_session<Id: serde::de::DeserializeOwned + serde::Serialize>(
+pub(crate) async fn acquire_session(
     kind: &SignInKind,
     store: &AccountStoreHandle<'_>,
     redirect_uri: Option<&str>,
-) -> Result<crate::auth::BrowserSession<Id>, AuthError> {
+) -> Result<crate::auth::BrowserSession, AuthError> {
     let (origin, login_origin, provider, account_choice) = provider_parts(kind)?;
     let store = open_account_store(store)?;
     let account = choose_account(&store, account_choice).await?;
@@ -54,12 +54,12 @@ pub(crate) async fn acquire_session<Id: serde::de::DeserializeOwned + serde::Ser
 }
 
 /// What a resolved sign-in established for the boot.
-pub(crate) struct ResolvedSignIn<Id> {
+pub(crate) struct ResolvedSignIn {
     /// The credential the boot hands the core builder.
     pub(crate) credential: HeldCredential,
     /// The identity the session was acquired for, when a provider login
     /// established one.
-    pub(crate) identity: Option<Id>,
+    pub(crate) identity: Option<rosetta_uuid::Uuid>,
     /// Unix seconds when the local session lapses, when a provider login
     /// established one.
     pub(crate) session_expires_at: Option<u64>,
@@ -77,14 +77,11 @@ pub(crate) struct ResolvedSignIn<Id> {
 /// # Errors
 ///
 /// [`AuthError`] on a store, account, or provider failure.
-pub(crate) async fn resolve_sign_in<Id>(
+pub(crate) async fn resolve_sign_in(
     kind: SignInKind,
     store: &AccountStoreHandle<'_>,
     redirect_uri: Option<&str>,
-) -> Result<ResolvedSignIn<Id>, AuthError>
-where
-    Id: serde::de::DeserializeOwned + serde::Serialize + core::fmt::Display,
-{
+) -> Result<ResolvedSignIn, AuthError> {
     let provider = match kind {
         SignInKind::Held(credential) => {
             return Ok(ResolvedSignIn {
@@ -98,7 +95,7 @@ where
     };
     let (origin, ..) = provider_parts(&provider)?;
     let origin = origin.to_owned();
-    let session = acquire_session::<Id>(&provider, store, redirect_uri).await?;
+    let session = acquire_session(&provider, store, redirect_uri).await?;
     let account = connetto_client::encode_identity(&session.user_id)
         .map_err(|err| AuthError::Context(err.to_string()))?;
     let body = serde_json::json!({ "user_id": &session.user_id }).to_string();
@@ -222,17 +219,14 @@ pub(crate) fn open_account_store(
 
 /// Silently refresh from the cookie the browser holds, or drive an interactive
 /// login when the account is absent or refused.
-async fn drive_acquisition<Id>(
+async fn drive_acquisition(
     origin: &str,
     login_origin: Option<&str>,
     provider: &str,
     redirect_uri: Option<&str>,
     store: &crate::auth::AccountStore,
     account: Option<String>,
-) -> Result<crate::auth::BrowserSession<Id>, AuthError>
-where
-    Id: serde::de::DeserializeOwned + serde::Serialize,
-{
+) -> Result<crate::auth::BrowserSession, AuthError> {
     let auth = connetto_client::Auth::new(origin, provider)
         .with_login_origin(login_origin.map(str::to_owned));
     let authenticator =

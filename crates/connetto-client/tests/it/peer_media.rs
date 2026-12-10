@@ -6,21 +6,23 @@ use connetto_core::messages::{ContentTicketRequest, ContentVerb, ControlMessage}
 use diesel::prelude::*;
 
 use super::peer_support::{author, captured, manifest, plain_author, receiver};
+use connetto_test_harness::ids::user;
+
 use super::support::{self, Script};
 
 /// A photo table each person reads only their own rows of, writable by
 /// anyone, so a receiver can hold rows its own identity cannot read.
 const PHOTO_SCHEMA: &str = "-- connetto:major 1\n \
-                            CREATE TABLE photos (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+                            CREATE TABLE photos (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
                             content_id BYTEA NOT NULL); \
                             ALTER TABLE photos ENABLE ROW LEVEL SECURITY;";
 
 const PHOTO_POLICIES: &str = "CREATE POLICY photos_read ON photos FOR SELECT \
-                              USING (owner = current_setting('app.user_id', true)); \
+                              USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid); \
                               CREATE POLICY photos_write ON photos FOR INSERT WITH CHECK (true);";
 
 /// The same table on an author's plain replica.
-const PLAIN_PHOTOS: &str = "CREATE TABLE photos (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, \
+const PLAIN_PHOTOS: &str = "CREATE TABLE photos (id INTEGER PRIMARY KEY, owner BLOB NOT NULL, \
                             content_id BLOB NOT NULL);";
 
 diesel::table! {
@@ -29,7 +31,7 @@ diesel::table! {
         /// Primary key.
         id -> BigInt,
         /// The row's owner.
-        owner -> Text,
+        owner -> rosetta_uuid::sql_types::Uuid,
         /// The file the row names.
         content_id -> Binary,
     }
@@ -46,7 +48,7 @@ where
     diesel::insert_into(photos::table)
         .values((
             photos::id.eq(id),
-            photos::owner.eq(owner),
+            photos::owner.eq(user(owner)),
             photos::content_id.eq(file.to_vec()),
         ))
         .execute(conn.conn())
@@ -133,14 +135,12 @@ async fn a_build_with_no_caller_mapping_refuses_every_requester() {
     let script = Script::default();
     script.say(support::handshake_ack());
     let schema = SyncSchema::new(
-        connetto_translate::translate::<String, connetto_core::bots::TextIds>(
-            connetto_translate::Documents::new(
-                PHOTO_SCHEMA,
-                PHOTO_POLICIES,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            PHOTO_SCHEMA,
+            PHOTO_POLICIES,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("translate the policy schema"),
     );
     let mut conn = ClientBuilder::new(schema, support::Once::new(script))
@@ -210,7 +210,7 @@ async fn a_content_ticket_request_reports_a_failed_send() {
         request_id: "carried-upload".to_owned(),
         file_id: ANNAS_FILE,
         verb: ContentVerb::Write { declared_len: 73 },
-        for_owner: Some("anna".to_owned()),
+        for_owner: Some(connetto_test_harness::ids::user("anna")),
     };
 
     let error = conn
@@ -218,7 +218,7 @@ async fn a_content_ticket_request_reports_a_failed_send() {
             request.request_id.clone(),
             request.file_id,
             request.verb,
-            request.for_owner.clone(),
+            request.for_owner,
         )
         .await
         .expect_err("the socket is gone");

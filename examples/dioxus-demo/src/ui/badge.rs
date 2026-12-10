@@ -27,10 +27,12 @@ pub(super) fn NamedScreen(children: Element) -> Element {
     use_effect(move || {
         let identity = identity.read();
         let rows = names.read();
-        if let Some(row) = rows.iter().find(|row| Some(&row.id) == identity.as_ref())
-            && stored.peek().name(&row.id) != Some(row.login_name.as_str())
+        if let Some(account) = identity.as_ref()
+            && let Ok(identifier) = account.parse::<rosetta_uuid::Uuid>()
+            && let Some(row) = rows.iter().find(|row| row.id == identifier)
+            && stored.peek().name(account) != Some(row.login_name.as_str())
         {
-            stored.write().remember(&row.id, &row.login_name);
+            stored.write().remember(account, &row.login_name);
             crate::platform::save_badge_names(&stored.read());
         }
     });
@@ -43,8 +45,9 @@ fn preferred_name<'name>(
     rows: &'name [support::User],
     stored: &'name support::view::StoredNames,
 ) -> Option<&'name str> {
+    let identifier = account.parse::<rosetta_uuid::Uuid>().ok();
     rows.iter()
-        .find(|row| row.id == account)
+        .find(|row| Some(row.id) == identifier)
         .map(|row| row.login_name.as_str())
         .or_else(|| stored.name(account))
 }
@@ -104,17 +107,25 @@ fn animal_icon(animal: support::badge::Animal) -> Element {
 mod tests {
     use super::*;
 
+    fn user(name: &str) -> rosetta_uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+    }
+
     #[test]
     fn synced_name_precedes_stored_name() {
+        let alice = user("alice").to_string();
         let mut stored = support::view::StoredNames::default();
-        stored.remember("alice", "stored");
+        stored.remember(&alice, "stored");
         let rows = vec![support::User {
-            id: "alice".to_owned(),
+            id: user("alice"),
             login_name: "synced".to_owned(),
         }];
-        assert_eq!(preferred_name("alice", &rows, &stored), Some("synced"));
-        assert_eq!(preferred_name("alice", &[], &stored), Some("stored"));
-        assert_eq!(preferred_name("bob", &rows, &stored), None);
+        assert_eq!(preferred_name(&alice, &rows, &stored), Some("synced"));
+        assert_eq!(preferred_name(&alice, &[], &stored), Some("stored"));
+        assert_eq!(
+            preferred_name(&user("bob").to_string(), &rows, &stored),
+            None
+        );
     }
 
     #[test]

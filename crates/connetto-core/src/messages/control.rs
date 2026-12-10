@@ -79,7 +79,7 @@ pub enum GateState {
 pub struct TabIdentity {
     /// The caller value the worker's replica answers, `None` when nobody is
     /// signed in.
-    pub caller: Option<String>,
+    pub caller: Option<rosetta_uuid::Uuid>,
     /// The packed subject set the worker's replica answers, `None` when the
     /// worker holds no live share key.
     pub subjects: Option<String>,

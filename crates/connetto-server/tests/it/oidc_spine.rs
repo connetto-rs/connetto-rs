@@ -301,10 +301,10 @@ async fn the_oauth_spine_completes_against_a_real_identity_provider() {
     // resolver. Deriving the expectation with the very function the resolver
     // calls makes this an assertion about the mapping rather than a restatement
     // of a constant that could drift from it.
-    let expected_user_id = deterministic_uuid(idp_issuer, IDP_SUBJECT).to_string();
+    let expected_user_id = deterministic_uuid(idp_issuer, IDP_SUBJECT);
     assert_eq!(
         tokens["user_id"].as_str(),
-        Some(expected_user_id.as_str()),
+        Some(expected_user_id.to_string().as_str()),
         "the session belongs to the identity the provider asserted"
     );
 

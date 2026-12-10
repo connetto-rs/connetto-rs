@@ -227,7 +227,7 @@ pub async fn provision_auth_tables(fixture: &Fixture) {
     fixture
         .exec(
             "CREATE TABLE connetto_sessions (\
-             session_id UUID PRIMARY KEY, user_id TEXT NOT NULL, \
+             session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
              current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
              absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
              created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \
@@ -250,7 +250,7 @@ pub async fn provision_auth_tables(fixture: &Fixture) {
 /// stack provisions the rest.
 pub const ENROLMENT_DDL: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS connetto_device_enrolments (\
-     key_id BYTEA PRIMARY KEY, user_id TEXT NOT NULL, session_id UUID NOT NULL, \
+     key_id BYTEA PRIMARY KEY, user_id UUID NOT NULL, session_id UUID NOT NULL, \
      enrolled_at TIMESTAMPTZ NOT NULL, last_seen TIMESTAMPTZ NOT NULL, \
      revoked_at TIMESTAMPTZ, public_key BYTEA NOT NULL, attestation TEXT NOT NULL, \
      bot_list TEXT)",

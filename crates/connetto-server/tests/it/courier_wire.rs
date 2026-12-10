@@ -69,7 +69,7 @@ async fn courier_session(
     let (challenge, _) = client
         .handshake_challenge_writing(
             "courier",
-            &[&format!("user:{user}")],
+            &[&format!("user:{}", connetto_test_harness::ids::user(user))],
             None,
             WriterRequest::Device,
             None,
@@ -204,8 +204,9 @@ fn key_hex(key_id: [u8; 32]) -> String {
     hex
 }
 
-/// Seed `count` standing notice rows for `author`, naming `courier` and the
-/// author's device key, the stored outcome applied.
+/// Seed `count` standing notice rows for the fixture user `author`, naming
+/// the fixture user `courier` and the author's device key, the stored
+/// outcome applied.
 async fn seed_notices(
     fixture: &Fixture,
     author: &str,
@@ -217,6 +218,8 @@ async fn seed_notices(
         .setup(&[&format!(
             "INSERT INTO _connetto_courier_notices (user_id, courier_user_id, device_key, seq, outcome) \
              SELECT '{author}', '{courier}', '\\x{hex}', s, '{outcome}' FROM generate_series(1, {count}) s",
+            author = connetto_test_harness::ids::user(author),
+            courier = connetto_test_harness::ids::user(courier),
             hex = key_hex(key_id),
             outcome = connetto_server::writer_schema::SettledOutcome::Applied.json(),
         )])
@@ -562,7 +565,13 @@ async fn a_row_that_settles_nothing_stops_the_range_and_the_rest_drain() {
     );
     let (mut client, server) = super::courier_frontier::loopback_client(&manager);
     let (challenge, _) = client
-        .handshake_challenge_writing("courier", &["user:bob"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "courier",
+            &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     client
         .bind_device(
@@ -602,7 +611,13 @@ async fn a_disabled_server_drains_the_range_and_answers_once() {
     let (_captured, manager) = courier_manager(&fixture, &store);
     let (mut client, server) = super::courier_frontier::loopback_client(&manager);
     let (challenge, ack) = client
-        .handshake_challenge_writing("courier", &["user:bob"], None, WriterRequest::Device, None)
+        .handshake_challenge_writing(
+            "courier",
+            &[&format!("user:{}", connetto_test_harness::ids::user("bob"))],
+            None,
+            WriterRequest::Device,
+            None,
+        )
         .await;
     assert!(!ack.courier, "the ack tells the path is off");
     client
@@ -635,7 +650,12 @@ async fn a_disabled_server_drains_the_range_and_answers_once() {
 async fn an_uncertified_connection_is_refused() {
     let (fixture, _store, (author, author_id), _courier, manager) = camp().await;
     let (mut client, server) = super::courier_frontier::loopback_client(&manager);
-    let ack = client.handshake_with("browser", "user:bob").await;
+    let ack = client
+        .handshake_with(
+            "browser",
+            &format!("user:{}", connetto_test_harness::ids::user("bob")),
+        )
+        .await;
     assert!(ack.courier, "the ack tells the path is on");
     let range = three();
 
@@ -1203,7 +1223,10 @@ async fn an_identified_handshake_carries_the_standing_courier_notices() {
     client.handshake("alice").await;
     let first = notice(&mut client).await;
     assert_eq!(first.notices.len(), cap);
-    assert_eq!(first.notices[0].courier, "bob");
+    assert_eq!(
+        first.notices[0].courier,
+        connetto_test_harness::ids::user("bob").to_string()
+    );
     assert_eq!(
         first.notices[0].writer,
         connetto_core::messages::WriterRef::Device(author_id)
@@ -1241,9 +1264,9 @@ async fn malformed_courier_notices_stand_and_the_rest_go_out() {
     fixture
         .setup(&[&format!(
             "INSERT INTO _connetto_courier_notices (user_id, courier_user_id, device_key, seq, outcome) VALUES \
-             ('alice', 'bob', '\\x010203', 1, '{applied}'), \
-             ('alice', 'bob', '\\x{key}', -1, '{applied}'), \
-             ('alice', 'bob', '\\x{key}', 2, 'not an outcome')"
+             ('f7d8be13-2a72-5104-bd02-7a5964737a91', '515e93c6-3782-59db-96be-ad5b8cf872a5', '\\x010203', 1, '{applied}'), \
+             ('f7d8be13-2a72-5104-bd02-7a5964737a91', '515e93c6-3782-59db-96be-ad5b8cf872a5', '\\x{key}', -1, '{applied}'), \
+             ('f7d8be13-2a72-5104-bd02-7a5964737a91', '515e93c6-3782-59db-96be-ad5b8cf872a5', '\\x{key}', 2, 'not an outcome')"
         )])
         .await;
 
@@ -1408,10 +1431,20 @@ async fn two_sessions_both_receive_a_courier_notice() {
     // Two live logins of one person carry the identity `alice` under two
     // distinct handles, since the `#run` suffix mints a fresh handle per login.
     let (mut first, first_server) = super::courier_frontier::loopback_client(&manager);
-    first.handshake_with("alice-1", "user:alice#r1").await;
+    first
+        .handshake_with(
+            "alice-1",
+            &format!("user:{}#r1", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let a = notice(&mut first).await;
     let (mut second, second_server) = super::courier_frontier::loopback_client(&manager);
-    second.handshake_with("alice-2", "user:alice#r2").await;
+    second
+        .handshake_with(
+            "alice-2",
+            &format!("user:{}#r2", connetto_test_harness::ids::user("alice")),
+        )
+        .await;
     let b = notice(&mut second).await;
     assert_eq!(a.notices.len(), 2);
     assert_eq!(b.notices.len(), 2, "the rows stand until an ack");
@@ -1480,7 +1513,10 @@ async fn a_courier_settle_pushes_no_live_notice_to_the_author() {
     let [row] = frame.notices.as_slice() else {
         panic!("one row stands, got {}", frame.notices.len());
     };
-    assert_eq!(row.courier, "bob");
+    assert_eq!(
+        row.courier,
+        connetto_test_harness::ids::user("bob").to_string()
+    );
     assert_eq!(
         row.writer,
         connetto_core::messages::WriterRef::Device(author_id)
@@ -1518,14 +1554,15 @@ async fn the_real_client_raises_courier_notices_once() {
     let connetto_client::ClientEvent::WritesCouriered { notices, .. } = event else {
         unreachable!("pump_until returns the matching event");
     };
+    let bruno = connetto_test_harness::ids::user("bruno").to_string();
     assert_eq!(
         notices
             .iter()
             .map(|row| (row.courier.as_str(), row.seq, row.verdict.clone()))
             .collect::<Vec<_>>(),
         vec![
-            ("bruno", 1, Verdict::Applied),
-            ("bruno", 2, Verdict::Applied)
+            (bruno.as_str(), 1, Verdict::Applied),
+            (bruno.as_str(), 2, Verdict::Applied)
         ]
     );
     assert!(

@@ -35,7 +35,7 @@ pub(crate) enum TicketWire {
 /// account it credits (R79 decision 17).
 pub(crate) struct TicketAsk {
     pub(crate) verb: ContentVerb,
-    pub(crate) for_owner: Option<String>,
+    pub(crate) for_owner: Option<rosetta_uuid::Uuid>,
 }
 
 impl TicketAsk {
@@ -48,7 +48,7 @@ impl TicketAsk {
     }
 
     /// A write of `declared_len` bytes, credited to `for_owner` when set.
-    pub(crate) const fn write(declared_len: u64, for_owner: Option<String>) -> Self {
+    pub(crate) const fn write(declared_len: u64, for_owner: Option<rosetta_uuid::Uuid>) -> Self {
         Self {
             verb: ContentVerb::Write { declared_len },
             for_owner,
