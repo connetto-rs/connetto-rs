@@ -21,10 +21,10 @@ use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use tokio::net::{TcpListener, TcpStream};
 
-struct Served {
-    pool: Pool<AsyncPgConnection>,
-    handle: ServerHandle,
-    base: String,
+pub(super) struct Served {
+    pub(super) pool: Pool<AsyncPgConnection>,
+    pub(super) handle: ServerHandle,
+    pub(super) base: String,
     address: String,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -38,20 +38,28 @@ impl Drop for Served {
 }
 
 async fn served(fixture: &Fixture, enabled: bool) -> Served {
+    served_with(
+        fixture,
+        enabled.then(|| PushConfig::default().with_presence_lease(Duration::from_secs(2))),
+    )
+    .await
+}
+
+/// A served deployment with push turned on by `config`, or off without it.
+pub(super) async fn served_with(fixture: &Fixture, config: Option<PushConfig>) -> Served {
     let pool = admin_pool(fixture).await;
     reset_fixture(&pool, fixture).await;
     fixture.provision_auth_tables().await;
     exec(&pool, "DROP TABLE IF EXISTS connetto_push_bindings").await;
-    if enabled {
+    if config.is_some() {
         exec(&pool, "CREATE TABLE connetto_push_bindings (session_id UUID PRIMARY KEY, user_id TEXT, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL, alerts BOOLEAN NOT NULL, anonymous_until TIMESTAMPTZ, foreground_until TIMESTAMPTZ, foreground_by UUID, bound_at TIMESTAMPTZ NOT NULL, CHECK ((user_id IS NULL) = (anonymous_until IS NOT NULL)))").await;
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let port = listener.local_addr().expect("address").port();
     let (builder, provider, keys) = builder_over(fixture, port).await;
-    let builder = if enabled {
-        builder.push(PushConfig::default().with_presence_lease(Duration::from_secs(2)))
-    } else {
-        builder
+    let builder = match config {
+        Some(config) => builder.push(config),
+        None => builder,
     };
     let ServerParts {
         router,
@@ -77,7 +85,7 @@ async fn served(fixture: &Fixture, enabled: bool) -> Served {
     }
 }
 
-async fn attach(
+pub(super) async fn attach(
     served: &Served,
     grant: Option<&str>,
     resume: Option<String>,
@@ -113,7 +121,7 @@ fn binding(address: &str, alerts: bool) -> PushBinding {
     }
 }
 
-async fn barrier(client: &mut WebSocketTransport<TcpStream>) {
+pub(super) async fn barrier(client: &mut WebSocketTransport<TcpStream>) {
     client
         .send_control(ControlMessage::Ping(Ping { nonce: 71 }))
         .await
