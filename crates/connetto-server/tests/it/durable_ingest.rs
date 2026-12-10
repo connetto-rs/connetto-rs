@@ -5,13 +5,14 @@
 use std::collections::BTreeMap;
 
 use connetto_server::Oplog;
-use connetto_server::durable::{
-    DurableHost, DurableHostError, Folded, PgDurableStore, Retirement, Settled,
-};
+use connetto_server::durable::{DurableHost, DurableHostError, Folded, PgDurableStore, Settled};
 use connetto_test_harness::Fixture;
-use subql::{PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgXid};
+use subql::{
+    DurableError, DurableFailure, DurableFailureCause, PgChangeEvent, PgCommit, PgCommitPosition,
+    PgLsn, PgXid,
+};
 
-use super::durable_boot::{ITEMS, SYSTEM, compiler, earlier_process, host, live, retired};
+use super::durable_boot::{ITEMS, SYSTEM, compiler, earlier_process, host, live};
 use super::durable_store::{commit, fresh};
 
 /// An insert into `items` of `(id, cost)` at `ordinal` of the transaction `commit` closes.
@@ -131,31 +132,62 @@ async fn held_events_survive_a_reconnect_resuming_after_them() {
     );
 }
 
-/// An instance the engine cannot fold a commit into retires every instance, and a fresh engine at the last boundary folds the commit.
+/// An instance whose operator refuses a commit fails alone in the commit's receipt, keeping its last valid boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_fold_retires_every_instance_into_a_fresh_engine() {
+async fn a_refused_fold_fails_only_its_instance() {
     let fixture = Fixture::acquire().await;
     let start = commit(1_000, 700);
-    let (oplog, store, mut host) = restored(&fixture, "r101_ingest_engine", start).await;
+    let (oplog, store, mut host) = restored(&fixture, "r101_ingest_refused", start).await;
 
     // The instance retains the row with id 1, so a second insert of it conflicts.
     let conflicting = commit(1_100, 701);
     host.hold(insert(conflicting, 1, 1, 9));
     assert!(matches!(
         fold(&mut host, conflicting).await,
-        Folded::Replaced(_)
+        Folded::Receipt
     ));
-    assert_eq!(
-        store.instances().await.expect("instances"),
-        vec![retired(1, Retirement::Engine)]
+    let failures = store.failures().await.expect("failures");
+    assert!(
+        matches!(
+            failures.as_slice(),
+            [DurableFailure { instance: 1, at, last_valid, cause: DurableFailureCause::Replay(_) }]
+                if *at == conflicting.position() && *last_valid == start.position()
+        ),
+        "{failures:?}"
     );
-    let receipt = store.load().await.expect("load").receipt.expect("receipt");
-    assert_eq!((receipt.revision, receipt.at), (1, conflicting.position()));
+    assert_eq!(store.instances().await.expect("instances"), vec![live(1)]);
     assert_eq!(
         oplog.last_commit().await.expect("commit row"),
         Some(conflicting)
     );
-    assert!(host.engine().expect("engine").answer(1).is_none());
+}
+
+/// Events that do not belong to the commit fail the fold without retiring anyone, keeping them for the redelivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inconsistent_commit_fails_the_fold_and_retires_nobody() {
+    let fixture = Fixture::acquire().await;
+    let start = commit(1_000, 700);
+    let (oplog, store, mut host) = restored(&fixture, "r101_ingest_inconsistent", start).await;
+    let revision = store.revision().await.expect("revision");
+
+    let elsewhere = commit(1_100, 701);
+    let closing = commit(1_200, 702);
+    host.hold(insert(elsewhere, 1, 2, 7));
+    assert!(matches!(
+        host.fold(closing, || async { compiler(ITEMS) }).await,
+        Err(DurableHostError::Engine(DurableError::EventBoundary))
+    ));
+    assert_eq!(store.instances().await.expect("instances"), vec![live(1)]);
+    assert_eq!(store.revision().await.expect("revision"), revision);
+    assert_eq!(oplog.last_commit().await.expect("commit row"), Some(start));
+    host.resume_after(Some(PgCommitPosition::new(PgLsn(1_100), PgXid(701), 1)));
+    assert!(
+        matches!(
+            host.fold(closing, || async { compiler(ITEMS) }).await,
+            Err(DurableHostError::Engine(DurableError::EventBoundary))
+        ),
+        "the held events survive the failed fold"
+    );
 }
 
 /// A receipt that fails transiently fails the fold with its held events kept, and the fold after it, finding the receipt already stored, publishes it without writing again.

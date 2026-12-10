@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS connetto_durable_failures (
     at_xid BIGINT NOT NULL,
     last_valid_lsn BIGINT NOT NULL,
     last_valid_xid BIGINT NOT NULL,
-    quota BIGINT NOT NULL,
+    cause JSONB NOT NULL,
     PRIMARY KEY (log, instance),
     FOREIGN KEY (log, instance) REFERENCES connetto_durable_instances (log, instance)
 );";
@@ -127,7 +127,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The capacity failure of each live instance whose wake guarantee ended.
+    /// The failure of each live instance whose wake guarantee ended.
     connetto_durable_failures (log, instance) {
         /// The change log the engine follows.
         log -> Text,
@@ -141,8 +141,8 @@ diesel::table! {
         last_valid_lsn -> BigInt,
         /// The last boundary the instance answered exactly, its transaction.
         last_valid_xid -> BigInt,
-        /// The quota the instance exceeded.
-        quota -> BigInt,
+        /// Why the instance stopped, a [`subql::DurableFailureCause`].
+        cause -> Jsonb,
     }
 }
 
@@ -269,10 +269,10 @@ pub enum DurableStoreError {
     /// Writing the log's commit row failed.
     #[error(transparent)]
     Oplog(#[from] PgOplogError),
-    /// A receipt's operation could not be encoded.
-    #[error("durable operation codec error: {0}")]
+    /// A receipt's operation or a failure's cause could not be encoded or decoded.
+    #[error("durable codec error: {0}")]
     Codec(#[from] serde_json::Error),
-    /// A revision, position, instance or quota does not fit its BIGINT column.
+    /// A revision, position or instance does not fit its BIGINT column.
     #[error("durable value {0} is out of BIGINT range")]
     Range(String),
     /// A stored retirement cause is not one this server knows.
@@ -641,7 +641,7 @@ impl PgDurableStore {
             .collect())
     }
 
-    /// The capacity failure of each instance that has one, by id.
+    /// The failure of each instance that has one, by id.
     ///
     /// # Errors
     ///
@@ -651,7 +651,7 @@ impl PgDurableStore {
     ) -> Result<Vec<DurableFailure<PgCommitPosition>>, DurableStoreError> {
         use connetto_durable_failures::dsl as failures;
         let mut conn = self.connection().await?;
-        Ok(failures::connetto_durable_failures
+        failures::connetto_durable_failures
             .filter(failures::log.eq(&self.log))
             .order(failures::instance)
             .select((
@@ -660,22 +660,22 @@ impl PgDurableStore {
                 failures::at_xid,
                 failures::last_valid_lsn,
                 failures::last_valid_xid,
-                failures::quota,
+                failures::cause,
             ))
-            .load::<(i64, i64, i64, i64, i64, i64)>(&mut conn)
+            .load::<(i64, i64, i64, i64, i64, serde_json::Value)>(&mut conn)
             .await?
             .into_iter()
             .map(
-                |(instance, at_lsn, at_xid, last_valid_lsn, last_valid_xid, quota)| {
-                    DurableFailure {
+                |(instance, at_lsn, at_xid, last_valid_lsn, last_valid_xid, cause)| {
+                    Ok(DurableFailure {
                         instance: unsigned(instance),
                         at: boundary_from(at_lsn, at_xid),
                         last_valid: boundary_from(last_valid_lsn, last_valid_xid),
-                        quota: usize::try_from(quota).unwrap_or(0),
-                    }
+                        cause: serde_json::from_value(cause)?,
+                    })
                 },
             )
-            .collect())
+            .collect()
     }
 }
 
@@ -724,7 +724,7 @@ async fn write_failure(
     use connetto_durable_failures::dsl as failures;
     let (at_lsn, at_xid) = boundary_parts(failure.at)?;
     let (last_valid_lsn, last_valid_xid) = boundary_parts(failure.last_valid)?;
-    let quota = bigint(failure.quota)?;
+    let cause = serde_json::to_value(&failure.cause)?;
     diesel::insert_into(failures::connetto_durable_failures)
         .values((
             failures::log.eq(log),
@@ -733,7 +733,7 @@ async fn write_failure(
             failures::at_xid.eq(at_xid),
             failures::last_valid_lsn.eq(last_valid_lsn),
             failures::last_valid_xid.eq(last_valid_xid),
-            failures::quota.eq(quota),
+            failures::cause.eq(cause),
         ))
         .execute(conn)
         .await?;
@@ -1195,7 +1195,11 @@ impl DurableHost {
             match engine.prepare_transaction(&context.source, &after, commit.position(), events) {
                 Ok(Some(prepared)) => prepared,
                 Ok(None) => return Ok(Fold::Duplicate),
-                Err(error) => return Ok(Fold::Failed(error)),
+                // Only a corrupt engine is cured by a fresh one, which refuses an inconsistent commit the same way.
+                Err(error @ (DurableError::State | DurableError::Codec(_))) => {
+                    return Ok(Fold::Failed(error));
+                }
+                Err(error) => return Err(error.into()),
             };
         let receipt = prepared.commit();
         // A failed write may have landed, which the stored revision tells.

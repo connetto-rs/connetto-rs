@@ -11,8 +11,8 @@ use connetto_test_harness::Fixture;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use subql::{
-    DurableChange, DurableContext, DurableFailure, DurableOperation, PgCommit, PgCommitPosition,
-    PgLsn, PgXid,
+    DurableChange, DurableContext, DurableFailure, DurableFailureCause, DurableOperation, PgCommit,
+    PgCommitPosition, PgLsn, PgXid, ReplayError,
 };
 
 fn context() -> DurableContext {
@@ -194,7 +194,7 @@ async fn a_source_receipt_records_its_commit_evidence_and_failures() {
         instance: 2,
         at: next.position(),
         last_valid: at,
-        quota: 64,
+        cause: DurableFailureCause::Replay(ReplayError::InputConflict("row 1".to_owned())),
     };
     source.failures.push(failure.clone());
     store
@@ -324,7 +324,7 @@ async fn retirements_keep_their_cause_and_drop_evidence() {
         instance: 4,
         at: next.position(),
         last_valid: at,
-        quota: 64,
+        cause: DurableFailureCause::Capacity { quota: 64 },
     });
     store
         .persist(&source, ReceiptEffect::Source(next))
