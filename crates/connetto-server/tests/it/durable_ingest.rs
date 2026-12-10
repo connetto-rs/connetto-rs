@@ -15,7 +15,7 @@ use super::durable_boot::{ITEMS, SYSTEM, compiler, earlier_process, host, live, 
 use super::durable_store::{commit, fresh};
 
 /// An insert into `items` of `(id, cost)` at `ordinal` of the transaction `commit` closes.
-fn insert(commit: PgCommit, ordinal: u64, id: i32, cost: i32) -> PgChangeEvent {
+pub(super) fn insert(commit: PgCommit, ordinal: u64, id: i32, cost: i32) -> PgChangeEvent {
     let mut data = pg_walstream::RowData::with_capacity(2);
     data.push(
         std::sync::Arc::from("id"),

@@ -24,7 +24,7 @@ use subql::{
 use super::durable_store::{commit, fresh, owner};
 
 pub(super) const SYSTEM: u64 = 7_301_234_567_890_123_456;
-const SLOT: &str = "r101_boot_slot";
+pub(super) const SLOT: &str = "r101_boot_slot";
 pub(super) const ITEMS: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT);";
 
 pub(super) fn compiler(ddl: &str) -> DurableCompiler {

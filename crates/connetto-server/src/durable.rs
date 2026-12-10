@@ -604,6 +604,25 @@ impl PgDurableStore {
             .collect()
     }
 
+    /// The owner of `instance` while it is live.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the read fails.
+    pub async fn owner(&self, instance: u64) -> Result<Option<SessionId>, DurableStoreError> {
+        use connetto_durable_instances::dsl as instances;
+        let instance = bigint(instance)?;
+        let mut conn = self.connection().await?;
+        Ok(instances::connetto_durable_instances
+            .filter(instances::log.eq(&self.log))
+            .filter(instances::instance.eq(instance))
+            .filter(instances::retired_at.is_null())
+            .select(instances::owner)
+            .first::<SessionId>(&mut conn)
+            .await
+            .optional()?)
+    }
+
     /// The newest unacknowledged answer change of each instance that has one.
     ///
     /// # Errors
@@ -876,6 +895,36 @@ pub enum DurableHostError {
     Unsettled,
 }
 
+/// Why [`DurableHost::acknowledge`] or [`DurableHost::remove`] did not apply, persisting nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum DurableCallError {
+    /// No live instance has this id.
+    #[error("no live waking query has instance id {0}")]
+    Unknown(u64),
+    /// The caller is not the instance's owner, or the owner's session is no longer live.
+    #[error("the caller may not act on waking query {0}")]
+    Denied(u64),
+    /// The acknowledgement lies past the engine's boundary.
+    #[error("the acknowledgement lies past the durable engine's boundary")]
+    Future,
+    /// The owner's session could not be checked.
+    #[error("the durable owner could not be checked: {0}")]
+    Owners(#[source] AuthError),
+    /// No durable engine is hosted.
+    #[error("this deployment hosts no durable engine")]
+    Unhosted,
+    /// The host failed.
+    #[error(transparent)]
+    Host(#[from] DurableHostError),
+}
+
+/// What a call asks of the engine.
+#[derive(Clone, Copy)]
+enum Call {
+    Acknowledge(PgCommitPosition),
+    Remove,
+}
+
 /// The durable engine of one change log, settled against its store at every connect.
 pub struct DurableHost {
     store: PgDurableStore,
@@ -993,18 +1042,132 @@ impl DurableHost {
                     replaced = Some(error);
                 }
                 Fold::Failed(error) => return Err(error.into()),
-                Fold::Conflict => {
-                    let receipt = self
-                        .store
-                        .load()
-                        .await?
-                        .receipt
-                        .ok_or(DurableHostError::LostReceipt)?;
-                    let rebuilt = compiler().await;
-                    self.restore(move || rebuilt, receipt).await?;
-                }
+                Fold::Conflict => self.recover(compiler().await).await?,
             }
         }
+    }
+
+    /// Acknowledge the evidence of `instance` through `through` for its owner `caller`, persisting the receipt before publishing it.
+    ///
+    /// A revision conflict restores the stored receipt with a compiler from `compiler` and acknowledges again.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError`] when `caller` does not own the live instance or is no longer live, when `through` lies past the engine, or when the store or engine fails.
+    pub async fn acknowledge<F>(
+        &mut self,
+        caller: SessionId,
+        instance: u64,
+        through: PgCommitPosition,
+        compiler: impl FnMut() -> F,
+    ) -> Result<(), DurableCallError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
+        self.authorize(caller, instance).await?;
+        self.call(instance, Call::Acknowledge(through), compiler)
+            .await
+    }
+
+    /// Remove `instance` for its owner `caller`, retiring it with [`Retirement::Released`] in the receipt that drops it, or alone while it is held for re-admission.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError`] when `caller` does not own the live instance or is no longer live, or when the store or engine fails.
+    pub async fn remove<F>(
+        &mut self,
+        caller: SessionId,
+        instance: u64,
+        compiler: impl FnMut() -> F,
+    ) -> Result<(), DurableCallError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
+        self.authorize(caller, instance).await?;
+        if self.readmit.contains_key(&instance) {
+            self.store
+                .retire(&[(instance, Retirement::Released)])
+                .await
+                .map_err(DurableHostError::from)?;
+            self.readmit.remove(&instance);
+            return Ok(());
+        }
+        self.call(instance, Call::Remove, compiler).await
+    }
+
+    async fn authorize(&self, caller: SessionId, instance: u64) -> Result<(), DurableCallError> {
+        let owner = self
+            .store
+            .owner(instance)
+            .await
+            .map_err(DurableHostError::from)?
+            .ok_or(DurableCallError::Unknown(instance))?;
+        if owner != caller
+            || !self
+                .owners
+                .live(owner)
+                .await
+                .map_err(DurableCallError::Owners)?
+        {
+            return Err(DurableCallError::Denied(instance));
+        }
+        Ok(())
+    }
+
+    async fn call<F>(
+        &mut self,
+        instance: u64,
+        call: Call,
+        mut compiler: impl FnMut() -> F,
+    ) -> Result<(), DurableCallError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
+        loop {
+            let engine = self
+                .engine
+                .as_deref_mut()
+                .ok_or(DurableHostError::Unsettled)?;
+            let (prepared, effect) = match call {
+                Call::Acknowledge(through) => (
+                    engine.prepare_acknowledge(instance, &through, |_| Ok(())),
+                    ReceiptEffect::Acknowledge,
+                ),
+                Call::Remove => (
+                    engine.prepare_remove(instance, |_| Ok(())),
+                    ReceiptEffect::Remove(Retirement::Released),
+                ),
+            };
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(DurableError::UnknownInstance(_)) => {
+                    return Err(DurableCallError::Unknown(instance));
+                }
+                Err(DurableError::FutureAcknowledgement) => return Err(DurableCallError::Future),
+                Err(error) => return Err(DurableHostError::Engine(error).into()),
+            };
+            match self.store.persist(prepared.commit(), effect).await {
+                Ok(()) => {
+                    let Ok(()) = prepared.persist(|_| Ok::<_, core::convert::Infallible>(()));
+                    return Ok(());
+                }
+                Err(DurableStoreError::Conflict { .. }) => drop(prepared),
+                Err(error) => return Err(DurableHostError::Store(error).into()),
+            }
+            self.recover(compiler().await).await?;
+        }
+    }
+
+    /// Restore the stored receipt after another engine replaced the one this host published.
+    async fn recover(&mut self, compiler: DurableCompiler) -> Result<(), DurableHostError> {
+        let receipt = self
+            .store
+            .load()
+            .await?
+            .receipt
+            .ok_or(DurableHostError::LostReceipt)?;
+        self.restore(move || compiler, receipt).await?;
+        Ok(())
     }
 
     /// Retire every instance into a fresh engine at the published boundary.

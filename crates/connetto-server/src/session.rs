@@ -3232,6 +3232,53 @@ where
         Ok(())
     }
 
+    /// Acknowledge the unread evidence of the waking query `instance` through `through` for its owner `caller` (R101).
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError`](crate::durable::DurableCallError) when no durable engine is hosted, `caller` may not act on the instance, `through` lies past the engine, or the store fails.
+    pub async fn acknowledge_durable(
+        &self,
+        caller: SessionId,
+        instance: u64,
+        through: PgCommitPosition,
+    ) -> Result<(), crate::durable::DurableCallError> {
+        let durable = self
+            .durable
+            .get()
+            .ok_or(crate::durable::DurableCallError::Unhosted)?;
+        durable
+            .lock()
+            .await
+            .acknowledge(caller, instance, through, || async move {
+                self.materializer.lock().await.durable_compiler()
+            })
+            .await
+    }
+
+    /// Remove the waking query `instance` for its owner `caller` (R101).
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError`](crate::durable::DurableCallError) when no durable engine is hosted, `caller` may not act on the instance, or the store fails.
+    pub async fn remove_durable(
+        &self,
+        caller: SessionId,
+        instance: u64,
+    ) -> Result<(), crate::durable::DurableCallError> {
+        let durable = self
+            .durable
+            .get()
+            .ok_or(crate::durable::DurableCallError::Unhosted)?;
+        durable
+            .lock()
+            .await
+            .remove(caller, instance, || async move {
+                self.materializer.lock().await.durable_compiler()
+            })
+            .await
+    }
+
     /// Which refusal a transition failure is, holding the event only for a failure that can clear (R6 decision 4).
     fn transition_refusal(
         &self,
