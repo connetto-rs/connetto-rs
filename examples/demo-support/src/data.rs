@@ -957,22 +957,6 @@ pub fn key_text(key: &[connetto_client::KeyValue]) -> String {
         .join("/")
 }
 
-/// One team note row as the panel shows it, the peer-applied rows marked
-/// provisional with the provenance's account beside the row's own author.
-#[must_use]
-pub fn team_note_line(note: &TeamNote, provisional_account: Option<&str>) -> String {
-    let body = note.body.replace(['\n', '\r', '\t'], " ");
-    match provisional_account {
-        Some(account) => {
-            format!(
-                "note: {body} by {} (provisional from {account})",
-                note.author_id
-            )
-        }
-        None => format!("note: {body} by {}", note.author_id),
-    }
-}
-
 /// The retraction's cause as the rolled-back line says it, the refused entry
 /// by the server's own reason.
 #[cfg(feature = "peer")]
@@ -1093,38 +1077,6 @@ mod team_lines_tests {
         assert_eq!(
             key_text(&[KeyValue::Text("camp".to_owned()), KeyValue::Int(2)]),
             "camp/2"
-        );
-    }
-
-    /// A settled row names its author alone, a peer-applied row adds the
-    /// provenance's account.
-    #[test]
-    fn the_note_line_marks_the_peer_row_provisional() {
-        let note = TeamNote {
-            id: NOTE_ID.into(),
-            team_id: "camp".to_owned(),
-            author_id: user("bob"),
-            body: "head to the ridge".to_owned(),
-        };
-        assert_eq!(
-            team_note_line(&note, None),
-            format!("note: head to the ridge by {}", user("bob"))
-        );
-        assert_eq!(
-            team_note_line(&note, Some("bob@demo.dev")),
-            format!(
-                "note: head to the ridge by {} (provisional from bob@demo.dev)",
-                user("bob")
-            )
-        );
-        // A wrapped body stays on one line, the page dump's lines holding.
-        let wrapped = TeamNote {
-            body: "head to the\nridge".to_owned(),
-            ..note
-        };
-        assert_eq!(
-            team_note_line(&wrapped, None),
-            format!("note: head to the ridge by {}", user("bob"))
         );
     }
 
