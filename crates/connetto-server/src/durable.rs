@@ -19,7 +19,8 @@ use subql::{
 use crate::SessionId;
 use crate::authn::AuthError;
 use crate::authn::provider::BoxFuture;
-use crate::oplog::{PgOplog, PgOplogError, write_commit};
+use crate::oplog::{Oplog, PgOplog, PgOplogError, write_commit};
+use crate::reexec::{ReadFailure, diesel_failure};
 
 /// Applied by the deployment's migration before the server first boots.
 pub const DURABLE_DDL: &str = "\
@@ -291,6 +292,24 @@ pub enum DurableStoreError {
     /// An engine was installed before the log recorded a commit, which leaves no row to mark.
     #[error("the change log has no commit row to mark the first receipt on")]
     NoCommit,
+}
+
+impl DurableStoreError {
+    /// Whether a retry may succeed, the outcome of the failed write being unknown.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Pool(_) => true,
+            Self::Query(err) => matches!(diesel_failure(err), ReadFailure::Transient),
+            Self::Oplog(err) => PgOplog::is_transient(err),
+            Self::Codec(_)
+            | Self::Range(_)
+            | Self::Cause(_)
+            | Self::Conflict { .. }
+            | Self::Effect
+            | Self::NoCommit => false,
+        }
+    }
 }
 
 fn bigint<T: TryInto<i64> + core::fmt::Display + Copy>(value: T) -> Result<i64, DurableStoreError> {
@@ -808,14 +827,33 @@ pub enum Settled {
     Replaced(Retirement),
 }
 
-/// Why [`DurableHost::settle`] failed, leaving the feed closed.
+/// What [`DurableHost::fold`] did with a commit.
+#[derive(Debug)]
+pub enum Folded {
+    /// The commit's receipt persisted with the commit row and the engine published it.
+    Receipt,
+    /// The engine already holds the commit, so nothing was written.
+    Duplicate,
+    /// The engine could not fold the commit, so every instance was retired and a fresh engine folded it.
+    Replaced(DurableError),
+}
+
+/// How one attempt to fold a commit ended.
+enum Fold {
+    Published,
+    Duplicate,
+    Failed(DurableError),
+    Conflict,
+}
+
+/// Why the durable host failed, leaving the feed closed.
 #[derive(Debug, thiserror::Error)]
-pub enum DurableBootError {
+pub enum DurableHostError {
     /// The store failed.
     #[error(transparent)]
     Store(#[from] DurableStoreError),
-    /// The stored receipt does not restore.
-    #[error("the durable receipt does not restore: {0}")]
+    /// The stored receipt does not restore, or a fresh engine cannot fold a commit.
+    #[error("the durable engine failed: {0}")]
     Engine(#[from] DurableError),
     /// An owner's session could not be checked.
     #[error("the durable owners could not be checked: {0}")]
@@ -833,6 +871,9 @@ pub enum DurableBootError {
         /// The commit row's position.
         commit: PgCommitPosition,
     },
+    /// A commit arrived before the engine was settled.
+    #[error("the durable engine folded a commit before it was settled")]
+    Unsettled,
 }
 
 /// The durable engine of one change log, settled against its store at every connect.
@@ -841,7 +882,15 @@ pub struct DurableHost {
     slot: String,
     owners: Arc<dyn DurableOwners>,
     engine: Option<Box<Engine>>,
+    /// The context of the last settle, which a replacement engine is built for.
+    context: Option<DurableContext>,
     readmit: BTreeMap<u64, SessionId>,
+    /// The row events of the open transaction, in feed order.
+    held: Vec<PgChangeEvent>,
+    /// The last position of the open transaction the feed handled, held or passed.
+    through: Option<PgCommitPosition>,
+    /// Whether the last fold failed transiently, so its receipt may have landed.
+    uncertain: bool,
 }
 
 impl DurableHost {
@@ -857,7 +906,11 @@ impl DurableHost {
             slot: slot.into(),
             owners,
             engine: None,
+            context: None,
             readmit: BTreeMap::new(),
+            held: Vec::new(),
+            through: None,
+            uncertain: false,
         }
     }
 
@@ -873,27 +926,162 @@ impl DurableHost {
         &self.readmit
     }
 
+    /// Hold `event`, a row event the live dispatch handled, for the commit that closes its transaction.
+    pub fn hold(&mut self, event: PgChangeEvent) {
+        self.through = Some(event.position());
+        self.held.push(event);
+    }
+
+    /// Record that the feed handled the row event at `position` without holding it.
+    pub const fn pass(&mut self, position: PgCommitPosition) {
+        self.through = Some(position);
+    }
+
+    /// Keep the held events only when the feed resumes right after the last position handled, since the source redelivers nothing before `resume`.
+    pub fn resume_after(&mut self, resume: Option<PgCommitPosition>) {
+        if self.through != resume {
+            self.held.clear();
+            self.through = None;
+        }
+    }
+
+    /// Fold `commit` with the held events into the engine, persisting its receipt with the commit row before publishing it.
+    ///
+    /// A revision conflict restores the stored receipt and folds again. An engine that cannot fold the commit is replaced by a fresh one built by `compiler` at its boundary, every instance retired with [`Retirement::Engine`]. The held events are kept when this fails, and the fold after a transient failure first settles whether the failed write landed.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableHostError::Store`] when the store fails, transiently when [`DurableStoreError::is_transient`] says so, otherwise when the stored receipt does not restore, a fresh engine cannot fold the commit, or no settle ran.
+    pub async fn fold<F>(
+        &mut self,
+        commit: PgCommit,
+        compiler: impl FnMut() -> F,
+    ) -> Result<Folded, DurableHostError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
+        let events = core::mem::take(&mut self.held);
+        let folded = self.fold_events(commit, &events, compiler).await;
+        self.uncertain =
+            matches!(&folded, Err(DurableHostError::Store(error)) if error.is_transient());
+        if folded.is_ok() {
+            self.through = None;
+        } else {
+            self.held = events;
+        }
+        folded
+    }
+
+    async fn fold_events<F>(
+        &mut self,
+        commit: PgCommit,
+        events: &[PgChangeEvent],
+        mut compiler: impl FnMut() -> F,
+    ) -> Result<Folded, DurableHostError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
+        let mut replaced = None;
+        loop {
+            match self.attempt(commit, events).await? {
+                Fold::Published => {
+                    return Ok(replaced.map_or(Folded::Receipt, Folded::Replaced));
+                }
+                Fold::Duplicate => return Ok(Folded::Duplicate),
+                Fold::Failed(error) if replaced.is_none() => {
+                    self.replace(compiler().await).await?;
+                    replaced = Some(error);
+                }
+                Fold::Failed(error) => return Err(error.into()),
+                Fold::Conflict => {
+                    let receipt = self
+                        .store
+                        .load()
+                        .await?
+                        .receipt
+                        .ok_or(DurableHostError::LostReceipt)?;
+                    let rebuilt = compiler().await;
+                    self.restore(move || rebuilt, receipt).await?;
+                }
+            }
+        }
+    }
+
+    /// Retire every instance into a fresh engine at the published boundary.
+    async fn replace(&mut self, compiler: DurableCompiler) -> Result<(), DurableHostError> {
+        let (Some(engine), Some(context)) = (self.engine.as_ref(), self.context.clone()) else {
+            return Err(DurableHostError::Unsettled);
+        };
+        let at = *engine.checkpoint_position();
+        let fresh = Box::new(Engine::new(compiler, context.clone(), at)?);
+        self.install(fresh, context, at, Retirement::Engine).await
+    }
+
+    /// Prepare `commit` and persist its receipt, publishing it once stored.
+    async fn attempt(
+        &mut self,
+        commit: PgCommit,
+        events: &[PgChangeEvent],
+    ) -> Result<Fold, DurableHostError> {
+        let (Some(engine), Some(context)) = (self.engine.as_deref_mut(), self.context.as_ref())
+        else {
+            return Err(DurableHostError::Unsettled);
+        };
+        let after = *engine.checkpoint_position();
+        let prepared =
+            match engine.prepare_transaction(&context.source, &after, commit.position(), events) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return Ok(Fold::Duplicate),
+                Err(error) => return Ok(Fold::Failed(error)),
+            };
+        let receipt = prepared.commit();
+        // A failed write may have landed, which the stored revision tells.
+        let landed = if self.uncertain {
+            match self.store.revision().await? {
+                Some(stored) if stored == receipt.revision => true,
+                Some(stored) if stored == receipt.expected_revision => false,
+                _ => return Ok(Fold::Conflict),
+            }
+        } else {
+            false
+        };
+        if !landed {
+            match self
+                .store
+                .persist(receipt, ReceiptEffect::Source(commit))
+                .await
+            {
+                Ok(()) => {}
+                Err(DurableStoreError::Conflict { .. }) => return Ok(Fold::Conflict),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let Ok(()) = prepared.persist(|_| Ok::<_, core::convert::Infallible>(()));
+        Ok(Fold::Published)
+    }
+
     /// Settle the engine for the feed of cluster `system`, whose commit row stands at `at`, before the stream opens.
     ///
     /// `compiler` is called at most once, for an engine this settle builds.
     ///
     /// # Errors
     ///
-    /// [`DurableBootError`] when the receipt is lost, past `at` or undecodable, when an owner cannot be checked, or when the store fails.
+    /// [`DurableHostError`] when the receipt is lost, past `at` or undecodable, when an owner cannot be checked, or when the store fails.
     pub async fn settle(
         &mut self,
         system: u64,
         at: PgCommitPosition,
         compiler: impl FnOnce() -> DurableCompiler,
-    ) -> Result<Settled, DurableBootError> {
+    ) -> Result<Settled, DurableHostError> {
         let context = DurableContext {
             source: format!("{system}/{}", self.slot).into_bytes(),
             authority: AUTHORITY.to_vec(),
         };
+        self.context = Some(context.clone());
         let stored = self.store.load().await?;
         let Some(receipt) = stored.receipt else {
             if stored.first_receipt {
-                return Err(DurableBootError::LostReceipt);
+                return Err(DurableHostError::LostReceipt);
             }
             let engine = Box::new(Engine::new(compiler(), context.clone(), at)?);
             self.install(engine, context, at, Retirement::Context)
@@ -904,7 +1092,7 @@ impl DurableHost {
             match receipt.at.cmp(&at) {
                 core::cmp::Ordering::Less => Retirement::FeedGap,
                 core::cmp::Ordering::Greater => {
-                    return Err(DurableBootError::ReceiptAhead {
+                    return Err(DurableHostError::ReceiptAhead {
                         receipt: receipt.at,
                         commit: at,
                     });
@@ -925,7 +1113,7 @@ impl DurableHost {
         context: DurableContext,
         at: PgCommitPosition,
         cause: Retirement,
-    ) -> Result<(), DurableBootError> {
+    ) -> Result<(), DurableHostError> {
         let receipt = StoredReceipt {
             revision: engine.revision(),
             at,
@@ -942,7 +1130,7 @@ impl DurableHost {
         &mut self,
         compiler: impl FnOnce() -> DurableCompiler,
         receipt: StoredReceipt,
-    ) -> Result<Settled, DurableBootError> {
+    ) -> Result<Settled, DurableHostError> {
         if self
             .engine
             .as_ref()
@@ -957,7 +1145,7 @@ impl DurableHost {
                     .owners
                     .live(instance.owner)
                     .await
-                    .map_err(DurableBootError::Owners)?;
+                    .map_err(DurableHostError::Owners)?;
                 owners.insert(instance.instance, (instance.owner, live));
             }
         }

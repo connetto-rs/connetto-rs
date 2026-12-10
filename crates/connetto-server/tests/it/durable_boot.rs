@@ -10,7 +10,7 @@ use connetto_server::SessionId;
 use connetto_server::authn::provider::BoxFuture;
 use connetto_server::authn::{AuthError, AuthStoreError};
 use connetto_server::durable::{
-    AUTHORITY, DurableBootError, DurableCompiler, DurableHost, DurableOwners, PgDurableStore,
+    AUTHORITY, DurableCompiler, DurableHost, DurableHostError, DurableOwners, PgDurableStore,
     ReceiptEffect, Retirement, Settled, StoredInstance, StoredReceipt,
 };
 use connetto_test_harness::Fixture;
@@ -23,18 +23,18 @@ use subql::{
 
 use super::durable_store::{commit, fresh, owner};
 
-const SYSTEM: u64 = 7_301_234_567_890_123_456;
+pub(super) const SYSTEM: u64 = 7_301_234_567_890_123_456;
 const SLOT: &str = "r101_boot_slot";
-const ITEMS: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT);";
+pub(super) const ITEMS: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT);";
 
-fn compiler(ddl: &str) -> DurableCompiler {
+pub(super) fn compiler(ddl: &str) -> DurableCompiler {
     SubscriptionEngine::new(
         ParserDB::parse::<PostgreSqlDialect>(ddl).expect("catalog"),
         PostgreSqlDialect {},
     )
 }
 
-fn context() -> DurableContext {
+pub(super) fn context() -> DurableContext {
     DurableContext {
         source: format!("{SYSTEM}/{SLOT}").into_bytes(),
         authority: AUTHORITY.to_vec(),
@@ -58,13 +58,17 @@ impl DurableOwners for Owners {
     }
 }
 
-fn host(store: PgDurableStore, live: Option<&[u8]>) -> DurableHost {
+pub(super) fn host(store: PgDurableStore, live: Option<&[u8]>) -> DurableHost {
     let owners = live.map(|bytes| bytes.iter().copied().map(owner).collect());
     DurableHost::new(store, SLOT, Arc::new(Owners(owners)))
 }
 
 /// What an earlier process stored: an engine at `at` holding one durable `SELECT id, cost FROM items` per instance, each registered by `owner(instance)`.
-async fn earlier_process(store: &PgDurableStore, at: PgCommitPosition, instances: &[u64]) {
+pub(super) async fn earlier_process(
+    store: &PgDurableStore,
+    at: PgCommitPosition,
+    instances: &[u64],
+) {
     let catalog = ParserDB::parse::<PostgreSqlDialect>(ITEMS).expect("catalog");
     let items = catalog_helpers::table_id::<Postgres, _>(&catalog, "items").expect("items");
     let mut engine: DurableEngine<PgChangeEvent, DefaultIds, ParserDB> =
@@ -110,7 +114,7 @@ async fn earlier_process(store: &PgDurableStore, at: PgCommitPosition, instances
     }
 }
 
-fn live(instance: u64) -> StoredInstance {
+pub(super) fn live(instance: u64) -> StoredInstance {
     StoredInstance {
         instance,
         owner: owner(u8::try_from(instance).expect("small instance")),
@@ -118,7 +122,7 @@ fn live(instance: u64) -> StoredInstance {
     }
 }
 
-fn retired(instance: u64, cause: Retirement) -> StoredInstance {
+pub(super) fn retired(instance: u64, cause: Retirement) -> StoredInstance {
     StoredInstance {
         retired: Some(cause),
         ..live(instance)
@@ -169,7 +173,7 @@ async fn a_lost_receipt_fails_the_settle() {
         .settle(SYSTEM, start.position(), || compiler(ITEMS))
         .await;
     assert!(
-        matches!(refused, Err(DurableBootError::LostReceipt)),
+        matches!(refused, Err(DurableHostError::LostReceipt)),
         "{refused:?}"
     );
 }
@@ -245,7 +249,7 @@ async fn a_receipt_past_the_commit_row_fails_the_settle() {
     .settle(SYSTEM, start.position(), || compiler(ITEMS))
     .await;
     assert!(
-        matches!(refused, Err(DurableBootError::ReceiptAhead { receipt, commit })
+        matches!(refused, Err(DurableHostError::ReceiptAhead { receipt, commit })
             if receipt == ahead && commit == start.position()),
         "{refused:?}"
     );
@@ -322,7 +326,7 @@ async fn an_unanswerable_owner_check_fails_the_settle() {
     .settle(SYSTEM, start.position(), || compiler(ITEMS))
     .await;
     assert!(
-        matches!(refused, Err(DurableBootError::Owners(_))),
+        matches!(refused, Err(DurableHostError::Owners(_))),
         "{refused:?}"
     );
     assert_eq!(store.instances().await.expect("instances"), vec![live(1)]);

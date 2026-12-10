@@ -1071,7 +1071,7 @@ pub enum SessionError {
     Push(#[from] crate::push::PushError),
     /// The durable engine could not be settled before the stream opened (R101).
     #[error("durable engine: {0}")]
-    Durable(#[from] crate::durable::DurableBootError),
+    Durable(#[from] crate::durable::DurableHostError),
     /// The underlying transport failed.
     #[error("transport error: {0}")]
     Transport(String),
@@ -2889,7 +2889,7 @@ pub struct SessionManager<
     /// Issues device certificates (R74). Without one, every enrolment is
     /// refused as [`EnrolRefusal::IssuerUnavailable`].
     device_enrolment: OnceLock<Arc<crate::device_cert::DeviceEnrolment<D>>>,
-    /// The durable engine of the Postgres change log (R101), absent for an in-memory one.
+    /// The durable engine of the Postgres change log (R101), absent for an in-memory one. Locked before the materializer, never while holding it.
     durable: OnceLock<Mutex<crate::durable::DurableHost>>,
     /// The deployment's content ticket signer, called after a successful
     /// visibility check to mint a signed URL the caller may use at the file
@@ -3198,10 +3198,10 @@ where
     pub fn install_durable(
         &self,
         host: crate::durable::DurableHost,
-    ) -> Result<(), crate::durable::DurableHost> {
+    ) -> Result<(), Box<crate::durable::DurableHost>> {
         self.durable
             .set(Mutex::new(host))
-            .map_err(Mutex::into_inner)
+            .map_err(|refused| Box::new(refused.into_inner()))
     }
 
     /// Settle the durable engine against the change log's commit row for the feed of cluster `system`, after the resume settled and the access rules were followed (R101).
@@ -3218,7 +3218,7 @@ where
             .last_commit()
             .await
             .map_err(oplog_err)?
-            .ok_or(crate::durable::DurableBootError::Store(
+            .ok_or(crate::durable::DurableHostError::Store(
                 crate::durable::DurableStoreError::NoCommit,
             ))?
             .position();
@@ -5173,11 +5173,14 @@ where
         Src::Relation: StreamSignal,
         Src::Error: core::fmt::Display,
     {
+        if let Some(durable) = self.durable.get() {
+            durable.lock().await.resume_after(self.resume.get());
+        }
         loop {
             match source.next_item().await {
                 Ok(Some(SourceItem::Commit(commit))) => {
                     // Recorded before the acknowledgement, so the slot never resumes past a commit the log does not hold.
-                    self.oplog.record_commit(commit).await.map_err(oplog_err)?;
+                    self.close_transaction(commit, on_event).await?;
                     self.settle_commit(commit.position().xid()).await;
                     source
                         .ack(commit.position())
@@ -5193,7 +5196,7 @@ where
                 {
                     // A table this process refused stays refused when a later
                     // guard accepts it again, until a restart.
-                    self.resume.set(Some(event.position()));
+                    self.handled(event.position(), None).await;
                 }
                 Ok(Some(SourceItem::Event(event))) => {
                     // One hold loop for both pause causes (R89 decision 2):
@@ -5269,13 +5272,81 @@ where
                         }
                     }
                     // A row is acknowledged with its commit, since acknowledging it alone moves nothing.
-                    self.resume.set(Some(event.position()));
+                    self.handled(event.position(), Some(event)).await;
                 }
                 Ok(Some(SourceItem::Relation(item))) => self.handle_drift(item).await?,
                 Ok(None) => return Ok(()),
                 Err(err) => return Err(SessionError::Transport(err.to_string())),
             }
         }
+    }
+
+    /// Resume after the row event at `position`, holding `dispatched` for the durable engine's next commit.
+    async fn handled(&self, position: PgCommitPosition, dispatched: Option<PgChangeEvent>) {
+        if let Some(durable) = self.durable.get() {
+            let mut host = durable.lock().await;
+            match dispatched {
+                Some(event) => host.hold(event),
+                None => host.pass(position),
+            }
+        }
+        self.resume.set(Some(position));
+    }
+
+    /// Record `commit` as the log's last, through the durable engine's receipt when one is hosted, pausing delivery while the receipt cannot be written.
+    async fn close_transaction(
+        &self,
+        commit: PgCommit,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        let Some(durable) = self.durable.get() else {
+            return self.oplog.record_commit(commit).await.map_err(oplog_err);
+        };
+        let mut backoff = self.read_retry.start();
+        let mut paused = false;
+        // Held across the retries, so no acknowledgement or removal lands between a failed write and its settling.
+        let mut host = durable.lock().await;
+        let folded = loop {
+            // Boxed, so the ingest future stays small when no durable engine is hosted.
+            match Box::pin(host.fold(commit, || async move {
+                self.materializer.lock().await.durable_compiler()
+            }))
+            .await
+            {
+                Err(crate::durable::DurableHostError::Store(error)) if error.is_transient() => {
+                    let wait = backoff
+                        .next_wait()
+                        .unwrap_or_else(|| self.read_retry.max_backoff());
+                    if !paused {
+                        self.broadcast_control(ControlMessage::DeliveryPaused {
+                            cause: PauseCause::DatabaseUnreachable,
+                        })
+                        .await;
+                        paused = true;
+                    }
+                    on_event(ReconnectEvent::ReadRetrying {
+                        attempt: backoff.attempt(),
+                        backoff: wait,
+                        error: &error.to_string(),
+                    });
+                    // The read backoff is the retry schedule itself.
+                    tokio::time::sleep(wait).await;
+                }
+                folded => break folded,
+            }
+        };
+        drop(host);
+        if paused {
+            self.broadcast_control(ControlMessage::DeliveryResumed)
+                .await;
+        }
+        if let crate::durable::Folded::Replaced(error) = folded? {
+            tracing::error!(
+                %error,
+                "the durable engine could not fold a commit, so every waking query was retired"
+            );
+        }
+        Ok(())
     }
 
     /// Ingest CDC events, reconnecting the source with backoff when the stream
