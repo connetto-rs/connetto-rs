@@ -646,6 +646,9 @@ pub enum StreamConnectError {
     /// The refusals an earlier process persisted could not be settled.
     #[error("settling earlier refusals: {0}")]
     Refusals(#[source] SessionError),
+    /// The durable engine could not be settled before streaming (R101).
+    #[error("settling the durable engine: {0}")]
+    Durable(#[source] SessionError),
 }
 
 /// Why [`ServerBuilder::serve`] stopped.
@@ -2157,6 +2160,13 @@ where
             .build();
             (manager, write_side.boot_rules)
         };
+        let owners: Arc<dyn crate::durable::DurableOwners> = service.clone();
+        // The manager was built a moment ago, so nothing installed one before.
+        let _ = manager.install_durable(crate::durable::DurableHost::new(
+            crate::durable::PgDurableStore::new(pool.clone(), oplog_table),
+            feed.slot.clone(),
+            owners,
+        ));
         wire_manager(&manager, &service, &guard, &pool, &feed, boot_rules).await?;
         let status =
             device_identity.map(|config| install_device_identity::<D>(&manager, &service, config));
@@ -2836,6 +2846,7 @@ async fn wire_manager<D: ConnettoSchema>(
         .await?;
     settle_epoch(manager, service, pool, check).await?;
     manager.settle_boot_rules(boot_rules).await?;
+    Box::pin(manager.settle_durable(check.system)).await?;
     Ok(())
 }
 
@@ -2920,6 +2931,9 @@ fn change_stream<D: ConnettoSchema>(
                     .follow_live_rules(Arc::clone(source.rules().database()))
                     .await
                     .map_err(StreamConnectError::Rules)?;
+                Box::pin(manager.settle_durable(check.system))
+                    .await
+                    .map_err(StreamConnectError::Durable)?;
                 let source = source.start().await?;
                 manager
                     .watch_guard(source.refusals())

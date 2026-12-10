@@ -115,6 +115,8 @@ mod device_identity;
 
 mod drift_refusal;
 
+mod durable_boot;
+
 mod durable_store;
 
 mod enrolment;

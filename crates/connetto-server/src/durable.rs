@@ -3,6 +3,7 @@
 //! Each change log keys its own rows, since each serves its own slot.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use diesel::prelude::*;
 use diesel::sql_types::Bool;
@@ -10,11 +11,14 @@ use diesel::{QueryableByName, sql_query};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use subql::{
-    DefaultIds, DurableCommit, DurableContext, DurableFailure, DurableOperation, PgCommit,
-    PgCommitPosition, PgLsn, PgXid,
+    DefaultIds, DurableAuthorizationError, DurableCommit, DurableContext, DurableEngine,
+    DurableError, DurableFailure, DurableOperation, DurableRefusalCause, ParserDB, PgChangeEvent,
+    PgCommit, PgCommitPosition, PgLsn, PgXid, SubscriptionEngine,
 };
 
 use crate::SessionId;
+use crate::authn::AuthError;
+use crate::authn::provider::BoxFuture;
 use crate::oplog::{PgOplog, PgOplogError, write_commit};
 
 /// Applied by the deployment's migration before the server first boots.
@@ -764,4 +768,235 @@ async fn retire_live(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// [`DurableContext::authority`] of every engine, which only a change of authorization mechanism changes.
+pub const AUTHORITY: &[u8] = b"postgresql-row-level-security";
+
+/// The compiler a durable engine verifies and folds instances with.
+pub type DurableCompiler = SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB>;
+
+type Engine = DurableEngine<PgChangeEvent, DefaultIds, ParserDB>;
+
+/// Whether an instance's owner may still hold it.
+pub trait DurableOwners: Send + Sync {
+    /// Whether `owner`'s session is unrevoked and within its idle and absolute deadlines.
+    fn live(&self, owner: SessionId) -> BoxFuture<'_, Result<bool, AuthError>>;
+}
+
+impl<D: crate::schema::ConnettoSchema> DurableOwners for crate::authn::AuthService<D> {
+    fn live(&self, owner: SessionId) -> BoxFuture<'_, Result<bool, AuthError>> {
+        Box::pin(self.session_is_live(owner))
+    }
+}
+
+/// What [`DurableHost::settle`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settled {
+    /// Neither a receipt nor the marker was stored, so an empty engine was installed.
+    FirstBoot,
+    /// The engine in memory is the stored one.
+    Kept,
+    /// The stored engine was restored.
+    Restored {
+        /// The instances retired because their owner is no longer live.
+        denied: Vec<u64>,
+        /// The instances whose operator no longer verifies, held for re-admission.
+        readmit: Vec<u64>,
+    },
+    /// Every instance was retired with this cause and an empty engine installed.
+    Replaced(Retirement),
+}
+
+/// Why [`DurableHost::settle`] failed, leaving the feed closed.
+#[derive(Debug, thiserror::Error)]
+pub enum DurableBootError {
+    /// The store failed.
+    #[error(transparent)]
+    Store(#[from] DurableStoreError),
+    /// The stored receipt does not restore.
+    #[error("the durable receipt does not restore: {0}")]
+    Engine(#[from] DurableError),
+    /// An owner's session could not be checked.
+    #[error("the durable owners could not be checked: {0}")]
+    Owners(#[source] AuthError),
+    /// The commit row is marked as having had a receipt, and none is stored.
+    #[error("the durable receipt is lost, since the commit row is marked as having had one")]
+    LostReceipt,
+    /// The stored receipt lies past the change log's last commit.
+    #[error(
+        "the durable receipt at {receipt:?} lies past the change log's last commit at {commit:?}"
+    )]
+    ReceiptAhead {
+        /// The receipt's boundary.
+        receipt: PgCommitPosition,
+        /// The commit row's position.
+        commit: PgCommitPosition,
+    },
+}
+
+/// The durable engine of one change log, settled against its store at every connect.
+pub struct DurableHost {
+    store: PgDurableStore,
+    slot: String,
+    owners: Arc<dyn DurableOwners>,
+    engine: Option<Box<Engine>>,
+    readmit: BTreeMap<u64, SessionId>,
+}
+
+impl DurableHost {
+    /// The host of the engine `store` keeps for the change feed of `slot`, checking owners through `owners`.
+    #[must_use]
+    pub fn new(
+        store: PgDurableStore,
+        slot: impl Into<String>,
+        owners: Arc<dyn DurableOwners>,
+    ) -> Self {
+        Self {
+            store,
+            slot: slot.into(),
+            owners,
+            engine: None,
+            readmit: BTreeMap::new(),
+        }
+    }
+
+    /// The published engine, absent before the first settle.
+    #[must_use]
+    pub fn engine(&self) -> Option<&Engine> {
+        self.engine.as_deref()
+    }
+
+    /// The instances whose operator no longer verifies, by owner, which stay live in the store until re-admitted or retired.
+    #[must_use]
+    pub const fn readmissions(&self) -> &BTreeMap<u64, SessionId> {
+        &self.readmit
+    }
+
+    /// Settle the engine for the feed of cluster `system`, whose commit row stands at `at`, before the stream opens.
+    ///
+    /// `compiler` is called at most once, for an engine this settle builds.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableBootError`] when the receipt is lost, past `at` or undecodable, when an owner cannot be checked, or when the store fails.
+    pub async fn settle(
+        &mut self,
+        system: u64,
+        at: PgCommitPosition,
+        compiler: impl FnOnce() -> DurableCompiler,
+    ) -> Result<Settled, DurableBootError> {
+        let context = DurableContext {
+            source: format!("{system}/{}", self.slot).into_bytes(),
+            authority: AUTHORITY.to_vec(),
+        };
+        let stored = self.store.load().await?;
+        let Some(receipt) = stored.receipt else {
+            if stored.first_receipt {
+                return Err(DurableBootError::LostReceipt);
+            }
+            let engine = Box::new(Engine::new(compiler(), context.clone(), at)?);
+            self.install(engine, context, at, Retirement::Context)
+                .await?;
+            return Ok(Settled::FirstBoot);
+        };
+        let cause = if receipt.context == context {
+            match receipt.at.cmp(&at) {
+                core::cmp::Ordering::Less => Retirement::FeedGap,
+                core::cmp::Ordering::Greater => {
+                    return Err(DurableBootError::ReceiptAhead {
+                        receipt: receipt.at,
+                        commit: at,
+                    });
+                }
+                core::cmp::Ordering::Equal => return self.restore(compiler, receipt).await,
+            }
+        } else {
+            Retirement::Context
+        };
+        let engine = Box::new(Engine::new(compiler(), context.clone(), at)?);
+        self.install(engine, context, at, cause).await?;
+        Ok(Settled::Replaced(cause))
+    }
+
+    async fn install(
+        &mut self,
+        engine: Box<Engine>,
+        context: DurableContext,
+        at: PgCommitPosition,
+        cause: Retirement,
+    ) -> Result<(), DurableBootError> {
+        let receipt = StoredReceipt {
+            revision: engine.revision(),
+            at,
+            checkpoint: engine.checkpoint()?,
+            context,
+        };
+        self.store.install(&receipt, cause).await?;
+        self.engine = Some(engine);
+        self.readmit.clear();
+        Ok(())
+    }
+
+    async fn restore(
+        &mut self,
+        compiler: impl FnOnce() -> DurableCompiler,
+        receipt: StoredReceipt,
+    ) -> Result<Settled, DurableBootError> {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.revision() == receipt.revision)
+        {
+            return Ok(Settled::Kept);
+        }
+        let mut owners = BTreeMap::new();
+        for instance in self.store.instances().await? {
+            if instance.retired.is_none() {
+                let live = self
+                    .owners
+                    .live(instance.owner)
+                    .await
+                    .map_err(DurableBootError::Owners)?;
+                owners.insert(instance.instance, (instance.owner, live));
+            }
+        }
+        // Every stored instance's admission persisted its owner in the same transaction.
+        let restored = Engine::restore(
+            compiler(),
+            receipt.context,
+            receipt.revision,
+            receipt.at,
+            &receipt.checkpoint,
+            |instance, _| match owners.get(&instance) {
+                Some((_, true)) => Ok(()),
+                _ => Err(DurableAuthorizationError::Denied),
+            },
+        )?;
+        let mut denied = Vec::new();
+        self.readmit.clear();
+        let engine = Box::new(restored.engine);
+        for refusal in restored.refused {
+            // An instance retired earlier stays in the receipt until the next one drops it.
+            let Some(&(owner, _)) = owners.get(&refusal.instance) else {
+                continue;
+            };
+            match refusal.cause {
+                DurableRefusalCause::Denied => denied.push(refusal.instance),
+                DurableRefusalCause::Operator(_) => {
+                    self.readmit.insert(refusal.instance, owner);
+                }
+            }
+        }
+        let retirements: Vec<_> = denied
+            .iter()
+            .map(|&instance| (instance, Retirement::Denied))
+            .collect();
+        self.store.retire(&retirements).await?;
+        self.engine = Some(engine);
+        Ok(Settled::Restored {
+            denied,
+            readmit: self.readmit.keys().copied().collect(),
+        })
+    }
 }

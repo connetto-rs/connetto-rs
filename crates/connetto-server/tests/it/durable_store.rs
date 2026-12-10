@@ -22,19 +22,23 @@ fn context() -> DurableContext {
     }
 }
 
-fn commit(lsn: u64, xid: u32) -> PgCommit {
+pub(super) fn commit(lsn: u64, xid: u32) -> PgCommit {
     PgCommit::new(
         PgCommitPosition::at_commit(PgLsn(lsn), PgXid(xid)),
         PgLsn(lsn + 8),
     )
 }
 
-fn owner(byte: u8) -> SessionId {
+pub(super) fn owner(byte: u8) -> SessionId {
     SessionId::from_uuid(uuid::Uuid::from_bytes([byte; 16]))
 }
 
 /// A fresh change log named `log` with one recorded commit at `start`, and its empty durable store.
-async fn fresh(fixture: &Fixture, log: &str, start: PgCommit) -> (PgOplog, PgDurableStore) {
+pub(super) async fn fresh(
+    fixture: &Fixture,
+    log: &str,
+    start: PgCommit,
+) -> (PgOplog, PgDurableStore) {
     for table in [
         log.to_owned(),
         PgOplog::commit_table(log),

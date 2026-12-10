@@ -1069,6 +1069,9 @@ pub enum SessionError {
     /// A push binding or foreground lease could not be stored.
     #[error("push store error {0}")]
     Push(#[from] crate::push::PushError),
+    /// The durable engine could not be settled before the stream opened (R101).
+    #[error("durable engine: {0}")]
+    Durable(#[from] crate::durable::DurableBootError),
     /// The underlying transport failed.
     #[error("transport error: {0}")]
     Transport(String),
@@ -2886,6 +2889,8 @@ pub struct SessionManager<
     /// Issues device certificates (R74). Without one, every enrolment is
     /// refused as [`EnrolRefusal::IssuerUnavailable`].
     device_enrolment: OnceLock<Arc<crate::device_cert::DeviceEnrolment<D>>>,
+    /// The durable engine of the Postgres change log (R101), absent for an in-memory one.
+    durable: OnceLock<Mutex<crate::durable::DurableHost>>,
     /// The deployment's content ticket signer, called after a successful
     /// visibility check to mint a signed URL the caller may use at the file
     /// server. Generic rather than boxed so a deployment wires it at compile
@@ -3101,6 +3106,7 @@ where
         rules_closing: tokio::sync::Notify::new(),
         withdrawal_source: withdrawal_source.map(OnceLock::from).unwrap_or_default(),
         device_enrolment: OnceLock::new(),
+        durable: OnceLock::new(),
         signer,
         history: parking_lot::RwLock::new(None),
         resume: ResumePoint::default(),
@@ -3182,6 +3188,48 @@ where
         enrolment: Arc<crate::device_cert::DeviceEnrolment<D>>,
     ) -> Result<(), Arc<crate::device_cert::DeviceEnrolment<D>>> {
         self.device_enrolment.set(enrolment)
+    }
+
+    /// Host the durable engine through `host` (R101), set once after construction.
+    ///
+    /// # Errors
+    ///
+    /// The host handed over, when one is already installed.
+    pub fn install_durable(
+        &self,
+        host: crate::durable::DurableHost,
+    ) -> Result<(), crate::durable::DurableHost> {
+        self.durable
+            .set(Mutex::new(host))
+            .map_err(Mutex::into_inner)
+    }
+
+    /// Settle the durable engine against the change log's commit row for the feed of cluster `system`, after the resume settled and the access rules were followed (R101).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Durable`] when the engine cannot be settled, and [`SessionError::Oplog`] when the commit row cannot be read.
+    pub async fn settle_durable(&self, system: u64) -> Result<(), SessionError> {
+        let Some(durable) = self.durable.get() else {
+            return Ok(());
+        };
+        let at = self
+            .oplog
+            .last_commit()
+            .await
+            .map_err(oplog_err)?
+            .ok_or(crate::durable::DurableBootError::Store(
+                crate::durable::DurableStoreError::NoCommit,
+            ))?
+            .position();
+        let compiler = Box::new(self.materializer.lock().await.durable_compiler());
+        let settled = durable
+            .lock()
+            .await
+            .settle(system, at, move || *compiler)
+            .await?;
+        tracing::info!(?settled, "settled the durable engine");
+        Ok(())
     }
 
     /// Which refusal a transition failure is, holding the event only for a failure that can clear (R6 decision 4).
