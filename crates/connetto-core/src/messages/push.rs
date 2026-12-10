@@ -30,3 +30,23 @@ pub struct Presence {
     /// The application is in the foreground.
     pub foreground: bool,
 }
+
+/// What a push carries to a device, sealed for the token's keys and zero
+/// padded to [`PUSH_NOTE_PADDED_LEN`], so every push of a deployment has one
+/// length.
+///
+/// It names what changed and never carries a row. A device catches up over its
+/// own connection either way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushNote {
+    /// The changed instances, by name.
+    pub instances: Vec<String>,
+    /// The text a visible push shows once the device decrypts it.
+    pub alert: Option<String>,
+}
+
+/// The plaintext length every sealed [`PushNote`] is padded to.
+///
+/// It leaves about a thousand bytes of the 4096-byte APNs and FCM payload
+/// limits for the fallback alert beside it.
+pub const PUSH_NOTE_PADDED_LEN: usize = 2048;

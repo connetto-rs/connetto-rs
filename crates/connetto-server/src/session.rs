@@ -677,8 +677,8 @@ pub struct SessionConfig {
     send_queue_bytes: u64,
     /// Whether the deployment accepts courier ranges (R78 decision 1).
     courier: bool,
-    /// The push policy, absent when the deployment accepts no push bindings.
-    push: Option<crate::PushConfig>,
+    /// The foreground lease of push presence, absent when the deployment accepts no push bindings.
+    presence_lease: Option<Duration>,
     #[cfg(feature = "test-seams")]
     key_expiry_clock: Option<tokio::sync::watch::Receiver<SystemTime>>,
 }
@@ -697,7 +697,7 @@ impl Default for SessionConfig {
             idle_limit: Duration::from_secs(60),
             send_queue_bytes: 64 * 1024 * 1024,
             courier: false,
-            push: None,
+            presence_lease: None,
             #[cfg(feature = "test-seams")]
             key_expiry_clock: None,
         }
@@ -749,10 +749,10 @@ impl SessionConfig {
         self
     }
 
-    /// Configures push binding storage and foreground leases.
+    /// Accepts push bindings, renewing a foreground mark within `lease`.
     #[must_use]
-    pub const fn with_push(mut self, config: Option<crate::PushConfig>) -> Self {
-        self.push = config;
+    pub const fn with_presence_lease(mut self, lease: Option<Duration>) -> Self {
+        self.presence_lease = lease;
         self
     }
 
@@ -3081,7 +3081,7 @@ where
 {
     let sunset = config.sunset;
     let has_major = config.schema_major.is_some();
-    let push = push.filter(|_| config.push.is_some());
+    let push = push.filter(|_| config.presence_lease.is_some());
     let manager = Arc::new(SessionManager {
         catalog: Arc::new(materializer.catalog().clone()),
         refused: materializer.refused().clone(),
@@ -6215,7 +6215,7 @@ where
                 // can prompt an update before the server enforces it (R107).
                 sunset_at_secs: self.config.sunset.map(sunset_secs),
                 courier: self.config.courier,
-                push: self.config.push.is_some(),
+                push: self.config.presence_lease.is_some(),
                 initial_credits: self.config.initial_credits,
                 writer: writer_grant,
             }))
@@ -6745,11 +6745,11 @@ where
                         core::future::pending::<()>().await;
                     }
                 } => {
-                    if let (Some(store), Some(config)) = (&self.push, self.config.push) {
-                        if let Err(error) = store.renew(state.session_id, state.foreground_mark, config.presence_lease()).await {
+                    if let (Some(store), Some(lease)) = (&self.push, self.config.presence_lease) {
+                        if let Err(error) = store.renew(state.session_id, state.foreground_mark, lease).await {
                             break (Err(error.into()), "presence_failed");
                         }
-                        state.presence_renewal = Some(tokio::time::Instant::now() + config.presence_lease() / 2);
+                        state.presence_renewal = Some(tokio::time::Instant::now() + lease / 2);
                     }
                 }
                 () = next_key_expiry(&state.key_expiry, &self.config) => self.expire_keys(&mut state).await,
@@ -7789,7 +7789,7 @@ where
         binding: connetto_core::messages::PushBinding,
         state: &SessionState<Id, Key>,
     ) -> Result<(), SessionError> {
-        if let (Some(store), Some(config)) = (&self.push, self.config.push) {
+        if let (Some(store), Some(lease)) = (&self.push, self.config.presence_lease) {
             let binding = crate::push::Binding::new(
                 state.session_id,
                 state
@@ -7798,9 +7798,7 @@ where
                     .map(|identity| identity.user_id.clone()),
                 state.resume_expires_at,
                 binding,
-                state
-                    .foreground
-                    .then_some((state.foreground_mark, config.presence_lease())),
+                state.foreground.then_some((state.foreground_mark, lease)),
             )?;
             store.bind(binding).await?;
         }
@@ -7813,18 +7811,13 @@ where
         foreground: bool,
         state: &mut SessionState<Id, Key>,
     ) -> Result<(), SessionError> {
-        if let (Some(store), Some(config)) = (&self.push, self.config.push) {
+        if let (Some(store), Some(lease)) = (&self.push, self.config.presence_lease) {
             state.foreground = foreground;
             if foreground {
                 store
-                    .foreground(
-                        state.session_id,
-                        state.foreground_mark,
-                        config.presence_lease(),
-                    )
+                    .foreground(state.session_id, state.foreground_mark, lease)
                     .await?;
-                state.presence_renewal =
-                    Some(tokio::time::Instant::now() + config.presence_lease() / 2);
+                state.presence_renewal = Some(tokio::time::Instant::now() + lease / 2);
             } else {
                 state.presence_renewal = None;
                 store.clear(state.session_id, state.foreground_mark).await?;

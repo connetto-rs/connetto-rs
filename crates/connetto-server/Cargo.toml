@@ -138,12 +138,16 @@ time = { version = "0.3.55", default-features = false, features = ["std"] }
 # Device attestation (R74 step 4): x509-parser verifies the Android chain's
 # signatures and Apple's `x5c`, reqwest fetches Google's status list, pem
 # reads the bundled attestation roots, ciborium decodes the App Attest
-# object, and serde_bytes names the attestation chain's byte strings.
+# object, and serde_bytes names the attestation chain's byte strings. The push
+# senders post through the same reqwest, over HTTP/2 to APNs.
 x509-parser = { version = "0.18", default-features = false, features = ["verify"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 pem = "3"
 ciborium = "0.2"
 serde_bytes = { version = "0.11", features = ["std"] }
+# Seals a push for a binding's token, builds each provider's request and reads
+# its answer.
+pushups-sender = "0.2.0"
 
 [features]
 default = ["content"]
@@ -178,8 +182,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 # Driving the axum auth router without a socket in the Docker-free auth test.
 tower = { version = "0.5", features = ["util"] }
-# Serving the built parts on a real listener in the lifecycle test.
-axum = { workspace = true, features = ["ws"] }
+# Serving the built parts on a real listener in the lifecycle test, and a
+# provider double speaking HTTP/2 to the APNs sender.
+axum = { workspace = true, features = ["ws", "http2"] }
 # The content deployment's DDL, applied by the sweep and reconcile tests.
 connetto-file-server = { path = "../connetto-file-server" }
 # The photograph the logout ticket test splits into chunks and uploads.

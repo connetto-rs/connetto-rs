@@ -17,7 +17,7 @@
 
 use crate::{
     error::CodecError,
-    messages::{BulkMessage, ControlMessage},
+    messages::{BulkMessage, ControlMessage, push::PushNote},
 };
 
 /// Sensible ceiling for framed reads: 64 MiB. Individual servers can lower this
@@ -71,6 +71,25 @@ pub fn encode_bulk(message: &BulkMessage) -> Result<Vec<u8>, CodecError> {
 ///
 /// Returns `CodecError::Decode` when `rmp_serde` cannot deserialize `payload` as a `BulkMessage`.
 pub fn decode_bulk(payload: &[u8]) -> Result<BulkMessage, CodecError> {
+    Ok(rmp_serde::from_slice(payload)?)
+}
+
+/// Encode a push note as a raw `MessagePack` payload, the plaintext a push
+/// seals.
+///
+/// # Errors
+///
+/// Returns `CodecError::Encode` when `rmp_serde` cannot serialize `note`.
+pub fn encode_note(note: &PushNote) -> Result<Vec<u8>, CodecError> {
+    Ok(rmp_serde::to_vec_named(note)?)
+}
+
+/// Decode a push's opened plaintext as a push note.
+///
+/// # Errors
+///
+/// Returns `CodecError::Decode` when `payload` is not a `PushNote`.
+pub fn decode_note(payload: &[u8]) -> Result<PushNote, CodecError> {
     Ok(rmp_serde::from_slice(payload)?)
 }
 

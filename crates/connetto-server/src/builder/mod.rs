@@ -520,6 +520,9 @@ pub enum BuildError {
     /// The device certificate settings cannot issue.
     #[error("device identity: {0}")]
     DeviceIdentity(#[source] crate::device_cert::ConfigError),
+    /// The push senders' HTTP clients could not start.
+    #[error("starting the push senders: {0}")]
+    PushClient(#[source] reqwest::Error),
     /// The JWT keypair failed to load.
     #[error("loading the JWT keypair: {0}")]
     TokenKeys(#[source] crate::authn::token::TokenError),
@@ -810,6 +813,8 @@ where
     sweep: Option<BackgroundTask>,
     status: Option<BackgroundTask>,
     writer_sweep: BackgroundTask,
+    /// The push senders, absent when push is off.
+    push: Option<crate::PushWaker>,
     /// The registered download, absent when none is registered.
     portability: Option<Arc<PortabilityState>>,
 }
@@ -827,6 +832,7 @@ where
             sweep: self.sweep.clone(),
             status: self.status.clone(),
             writer_sweep: self.writer_sweep.clone(),
+            push: self.push.clone(),
             portability: self.portability.clone(),
         }
     }
@@ -945,6 +951,9 @@ where
             sweep.stop();
         }
         self.writer_sweep.stop();
+        if let Some(push) = &self.push {
+            push.close();
+        }
         if let Some(status) = &self.status {
             status.stop();
         }
@@ -952,6 +961,12 @@ where
         await_sessions_drained(&self.manager).await;
         self.background_completion().wait().await;
         told
+    }
+
+    /// The push senders, absent unless [`ServerBuilder::push`] turned push on.
+    #[must_use]
+    pub fn push_waker(&self) -> Option<&crate::PushWaker> {
+        self.push.as_ref()
     }
 
     /// How many sessions are live right now.
@@ -1365,7 +1380,8 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     drift_reconciliation: Duration,
     sunset: Option<time::OffsetDateTime>,
     courier: bool,
-    push: Option<crate::PushConfig>,
+    /// Boxed, so its credentials stay out of every `build` future.
+    push: Option<Box<crate::PushConfig>>,
     oplog_config: OplogConfig,
     reader_reserve: ReaderReserve,
     throttle: ThrottleConfig,
@@ -1706,7 +1722,7 @@ where
     /// Accepts push bindings and renews foreground leases under this policy.
     #[must_use]
     pub fn push(mut self, config: crate::PushConfig) -> Self {
-        self.push = Some(config);
+        self.push = Some(Box::new(config));
         self
     }
 
@@ -2096,6 +2112,13 @@ where
         };
         let file_router = reader.file_router;
         let sweep = reader.sweep;
+        let push = push
+            .as_ref()
+            .map(|config| {
+                crate::push::pg_push_waker::<D>(config, pool.clone()).map(|waker| (config, waker))
+            })
+            .transpose()
+            .map_err(BuildError::PushClient)?;
         // Scoped, so the write side's storage ends here rather than staying in
         // the future across the wiring below.
         let (manager, boot_rules) = {
@@ -2127,7 +2150,7 @@ where
                     .with_schema_major(Some(write_side.major))
                     .with_sunset(sunset)
                     .with_courier(courier)
-                    .with_push(push),
+                    .with_presence_lease(push.as_ref().map(|(config, _)| config.presence_lease())),
             )
             .with_watchers(write_side.watchers)
             .with_rules(write_side.rules)
@@ -2160,6 +2183,7 @@ where
                 lag_watch,
                 sweep,
                 status,
+                push: push.map(|(_, waker)| waker),
             },
         ))
     }
@@ -2945,6 +2969,7 @@ struct StreamWiring {
     lag_watch: Option<BackgroundTask>,
     sweep: Option<BackgroundTask>,
     status: Option<BackgroundTask>,
+    push: Option<crate::PushWaker>,
 }
 
 /// The assembled server's parts, the three routers and the change stream.
@@ -2989,6 +3014,7 @@ fn assemble_parts<D: ConnettoSchema>(
             sweep: wiring.sweep,
             status: wiring.status,
             writer_sweep,
+            push: wiring.push,
             portability,
         },
     }

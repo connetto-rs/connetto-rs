@@ -36,6 +36,8 @@ A deployment holds state in three places. Its Postgres cluster, the stores besid
 
 `PushConfig` gives foreground presence a 60-second lease by default, configurable through `with_presence_lease`. The owner pool stores the complete token as `JSON` text, the alerts permission and a unique provider address. Anonymous rows carry the resume credential's expiry, while signed-in rows carry the account. Foreground deadlines use the database clock and a connection-specific mark, so renewal and cleanup cannot change a newer connection's lease.
 
+`with_fcm`, `with_apns`, `with_web_push` and `with_wns` give `PushConfig` each provider's credentials, and a binding on a transport without them gets no wake. `ServerHandle::push_waker` returns the `PushWaker` whose `wake(session)` sends one wake, living `with_ttl` long, a day by default. A provider that refuses the credentials is held and asked again each hour, and the wakes waiting on it are sent once it accepts.
+
 A Postgres backup restores every file manifest and no chunk bytes, as [18-file-handling.md](18-file-handling.md#server-storage) states, so the chunk store is backed up separately, and the next section shows what happens where the two disagree.
 
 ## What a restore does to connected clients
