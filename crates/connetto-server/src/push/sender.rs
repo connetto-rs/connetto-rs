@@ -717,8 +717,8 @@ fn jitter(cap: Duration) -> Duration {
 mod tests {
     use super::*;
     use crate::push::{
-        ApnsAlert, ApnsCredentials, ApnsEnvironment, FcmCredentials, PushFuture, TargetFuture,
-        VapidCredentials, WnsCredentials,
+        ApnsAlert, ApnsCredentials, ApnsEnvironment, CredentialError, FcmCredentials, PushFuture,
+        TargetFuture, VapidCredentials, WnsCredentials,
     };
     use connetto_core::messages::push::EncryptionKeys;
     use http::{HeaderMap, StatusCode};
@@ -1059,23 +1059,38 @@ mod tests {
     async fn a_web_push_wake_signs_vapid_for_the_endpoint_origin() {
         let http = provider(|_| Ok(answer(201, &[], "")));
         let store = FakeStore::with(session(1), live(&web_push_token("a", None), false));
-        let waker = waker(&config(), store, Arc::clone(&http));
+        let vapid =
+            VapidCredentials::new(&p256_pem(), "mailto:push@connetto.test").expect("a P-256 key");
+        let waker = waker(
+            &config().with_web_push(vapid.clone()),
+            store,
+            Arc::clone(&http),
+        );
         wake_once(&waker, session(1)).await;
         let push = &http.pushes()[0];
         assert_eq!(push.uri, format!("{PUSH_SERVICE}/a"));
         assert_eq!(push.header("urgency"), "normal");
         assert_eq!(push.header("content-encoding"), "aes128gcm");
         let authorization = push.header("authorization");
-        let jwt = authorization
+        let (jwt, key) = authorization
             .strip_prefix("vapid t=")
-            .and_then(|rest| rest.split(',').next())
+            .and_then(|rest| rest.split_once(", k="))
             .expect("a VAPID header");
-        let payload = jwt.split('.').nth(1).expect("a JWT payload");
-        let claims: serde_json::Value = serde_json::from_slice(
-            &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
-                .expect("base64url"),
+        assert_eq!(key, vapid.public_key());
+        let (signed, signature) = jwt.rsplit_once('.').expect("a signed JWT");
+        let decode = |text: &str| {
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, text)
+                .expect("base64url")
+        };
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            decode(vapid.public_key()),
         )
-        .expect("JSON claims");
+        .verify(signed.as_bytes(), &decode(signature))
+        .expect("the subscribed key verifies the push");
+        let payload = signed.split('.').nth(1).expect("a JWT payload");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&decode(payload)).expect("JSON claims");
         assert_eq!(claims["aud"], PUSH_SERVICE);
         assert_eq!(claims["sub"], "mailto:push@connetto.test");
     }
@@ -1367,22 +1382,157 @@ mod tests {
         let http = provider(|_| Ok(answer(200, &[], "")));
         let store = FakeStore::with(session(1), WakeTarget::Foreground);
         store.bindings.lock().insert(session(2), WakeTarget::Ended);
-        store
-            .bindings
-            .lock()
-            .insert(session(3), live(&apns_token(), true));
+        let unconfigured = [
+            apns_token(),
+            fcm_token(None),
+            web_push_token("a", None),
+            wns_token(),
+        ];
+        for (index, token) in (3..).zip(&unconfigured) {
+            store
+                .bindings
+                .lock()
+                .insert(session(index), live(token, true));
+        }
         let waker = waker(&PushConfig::default(), store, Arc::clone(&http));
         assert_eq!(
             waker.wake(session(1)).await.expect("read"),
             Wake::Foreground
         );
         assert_eq!(waker.wake(session(2)).await.expect("read"), Wake::Ended);
-        assert_eq!(
-            waker.wake(session(3)).await.expect("read"),
-            Wake::Unconfigured
-        );
-        assert_eq!(waker.wake(session(4)).await.expect("read"), Wake::Unbound);
+        for index in 3..7 {
+            assert_eq!(
+                waker.wake(session(index)).await.expect("read"),
+                Wake::Unconfigured
+            );
+        }
+        assert_eq!(waker.wake(session(7)).await.expect("read"), Wake::Unbound);
         assert!(http.sent.lock().is_empty());
+    }
+
+    /// The base64 body of a PEM document, the secret its header wraps.
+    fn pem_body(document: &str) -> String {
+        document
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect()
+    }
+
+    /// The fixture service account's RSA private key.
+    fn account_key() -> String {
+        let account: serde_json::Value =
+            serde_json::from_str(FCM_ACCOUNT).expect("the fixture account");
+        account["private_key"]
+            .as_str()
+            .expect("a private key")
+            .to_owned()
+    }
+
+    fn apns_credentials(pem: &[u8]) -> Result<ApnsCredentials, CredentialError> {
+        ApnsCredentials::new(
+            pem,
+            "KEYID",
+            "TEAMID",
+            "dev.connetto.test",
+            ApnsEnvironment::Sandbox,
+            ApnsAlert {
+                title: None,
+                body: "Something changed".to_owned(),
+            },
+        )
+    }
+
+    #[test]
+    fn printed_credentials_show_no_secret() {
+        let apns_pem = p256_pem();
+        let vapid_pem = p256_pem();
+        let printed = format!(
+            "{:?} {:?} {:?} {:?}",
+            FcmCredentials::from_service_account(FCM_ACCOUNT).expect("the fixture account"),
+            apns_credentials(&apns_pem).expect("a P-256 key"),
+            VapidCredentials::new(&vapid_pem, "mailto:push@connetto.test").expect("a P-256 key"),
+            WnsCredentials::new("tenant", "wns-client", "wns-client-secret"),
+        );
+        // A P-256 document's first line holds the start of its private scalar
+        // and none of the public key, which a VAPID key prints by design.
+        let private_line =
+            |pem: &[u8]| pem_body(core::str::from_utf8(pem).expect("PEM text"))[..64].to_owned();
+        let secrets = [
+            pem_body(&account_key()),
+            private_line(&apns_pem),
+            private_line(&vapid_pem),
+            "wns-client-secret".to_owned(),
+        ];
+        for secret in secrets {
+            for piece in secret.as_bytes().as_chunks::<16>().0 {
+                let piece = core::str::from_utf8(piece).expect("ASCII");
+                assert!(!printed.contains(piece), "{printed} shows {piece}");
+            }
+        }
+        for named in [
+            "connetto-push-test",
+            "KEYID",
+            "dev.connetto.test",
+            "mailto:push@connetto.test",
+            "wns-client",
+        ] {
+            assert!(printed.contains(named), "{printed} lacks {named}");
+        }
+    }
+
+    #[test]
+    fn unusable_credentials_are_refused_naming_the_cause() {
+        let account = |edit: fn(&mut serde_json::Value)| {
+            let mut account: serde_json::Value =
+                serde_json::from_str(FCM_ACCOUNT).expect("the fixture account");
+            edit(&mut account);
+            FcmCredentials::from_service_account(&account.to_string()).map(drop)
+        };
+        assert!(matches!(
+            FcmCredentials::from_service_account("not JSON").map(drop),
+            Err(CredentialError::ServiceAccount(_))
+        ));
+        assert!(matches!(
+            account(|account| drop(
+                account
+                    .as_object_mut()
+                    .map(|fields| fields.remove("client_email"))
+            )),
+            Err(CredentialError::ServiceAccount(_))
+        ));
+        assert!(matches!(
+            account(|account| account["private_key"] = "not a key".into()),
+            Err(CredentialError::Key(_))
+        ));
+        assert!(matches!(
+            apns_credentials(b"not a key").map(drop),
+            Err(CredentialError::Key(_))
+        ));
+        let rsa = account_key();
+        for pem in [&b"not a key"[..], rsa.as_bytes()] {
+            assert!(matches!(
+                VapidCredentials::new(pem, "mailto:push@connetto.test").map(drop),
+                Err(CredentialError::Key(_))
+            ));
+        }
+        let fcm = FcmCredentials::from_service_account(FCM_ACCOUNT).expect("the fixture account");
+        let apns = apns_credentials(&p256_pem()).expect("a P-256 key");
+        for origin in ["not a URI", "/a/relative/path", ""] {
+            assert!(matches!(
+                fcm.clone().with_endpoint(origin).map(drop),
+                Err(CredentialError::Endpoint(_))
+            ));
+            assert!(matches!(
+                apns.clone().with_endpoint(origin).map(drop),
+                Err(CredentialError::Endpoint(_))
+            ));
+            assert!(matches!(
+                WnsCredentials::new("tenant", "client", "secret")
+                    .with_token_endpoint(origin)
+                    .map(drop),
+                Err(CredentialError::Endpoint(_))
+            ));
+        }
     }
 
     #[tokio::test(start_paused = true)]

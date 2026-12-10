@@ -239,6 +239,17 @@ mod tests {
     }
 
     #[test]
+    fn a_note_round_trips_and_other_bytes_are_refused() {
+        let note = PushNote {
+            instances: vec!["inbox".to_owned()],
+            alert: Some("A new message".to_owned()),
+        };
+        assert_eq!(decode_note(&encode_note(&note).unwrap()).unwrap(), note);
+        assert!(decode_note(&encode_control(&sample_control()).unwrap()).is_err());
+        assert!(decode_note(&[0xc1]).is_err());
+    }
+
+    #[test]
     fn framed_round_trip_matches() {
         let msg = ControlMessage::Handshake(
             Handshake::new(PROTOCOL_VERSION, "client-a")
