@@ -761,16 +761,13 @@ fn kind_copy<K: CapabilityKey>(
         documents.unset_settings,
         kind,
     )?;
-    let report = translator
-        .translate_with_report(&options)
+    let (report, manifest) = translator
+        .translate_with_manifest(&options)
         .map_err(|err| SchemaError::Translate(err.to_string()))?;
     let replica_ddl = statements_to_ddl(report.script.iter());
     let functions = helper_functions(&report.script);
     validate(&replica_ddl, "replica", &functions)?;
     let connection_ddl = connection_program(&report.script)?;
-    let manifest = translator
-        .translation_manifest(&options)
-        .map_err(|err| SchemaError::Translate(err.to_string()))?;
     let pairs = manifest
         .tables
         .iter()
@@ -789,11 +786,8 @@ fn kind_copy<K: CapabilityKey>(
     if !shared.is_empty() {
         let shared_options =
             options.with_attached_tables("connetto_shared", shared.iter().cloned());
-        let shared_report = translator
-            .translate_with_report(&shared_options)
-            .map_err(|err| SchemaError::Translate(err.to_string()))?;
-        let manifest = translator
-            .translation_manifest(&shared_options)
+        let (shared_report, manifest) = translator
+            .translate_with_manifest(&shared_options)
             .map_err(|err| SchemaError::Translate(err.to_string()))?;
         let overlays = manifest.tables.into_iter().filter_map(|entry| {
             entry
@@ -942,15 +936,12 @@ struct TranslatedTier {
 fn translate_tier(tier_sql: &str) -> Result<TranslatedTier, SchemaError> {
     let options = options();
     let tier = parsed_documents(tier_sql, "")?;
-    let report = tier
-        .translate_with_report(&options)
+    let (report, manifest) = tier
+        .translate_with_manifest(&options)
         .map_err(|err| SchemaError::Translate(err.to_string()))?;
     let ddl = statements_to_ddl(report.script.iter());
     let functions = helper_functions(&report.script);
     validate(&ddl, "local tier", &functions)?;
-    let manifest = tier
-        .translation_manifest(&options)
-        .map_err(|error| SchemaError::Translate(error.to_string()))?;
     Ok(TranslatedTier {
         ddl,
         functions,
