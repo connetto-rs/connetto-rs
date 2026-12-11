@@ -2,14 +2,16 @@
 //!
 //! Needs Docker: the fixture starts its own Postgres.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use connetto_core::test_support::TestGrantChecker;
 use connetto_server::durable::{
-    DurableCallError, DurableHost, Folded, PgDurableStore, Settled, StoredInstance,
+    DurableCallError, DurableHost, Folded, PgDurableStore, Retirement, Settled, StoredInstance,
 };
+use connetto_server::session::ReconnectEvent;
 use connetto_server::{
     ManagerBuilder, Materializer, NoConnector, Oplog, OplogConfig, PgOplog, PgSnapshotSource,
     SessionManager, pg_write_target,
@@ -19,11 +21,12 @@ use diesel_async::SimpleAsyncConnection;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
 use subql::{
-    DurableError, ParserDB, PgCommit, PgLsn, PgStreamingCdcSource, PgStreamingConfig, ReplayAnswer,
-    ReplayTable, SubscriptionRequest, catalog_helpers,
+    CdcSource, DurableError, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
+    PgStreamingCdcSource, PgStreamingConfig, ReplayAnswer, ReplayTable, SubscriptionRequest,
+    catalog_helpers,
 };
 
-use super::durable_boot::{ITEMS, SYSTEM, compiler, host, live};
+use super::durable_boot::{ITEMS, SYSTEM, compiler, host, live, retired};
 use super::durable_ingest::insert;
 use super::durable_store::{commit, fresh, owner};
 
@@ -206,12 +209,8 @@ async fn an_admission_behind_another_engine_is_superseded_and_restores_it() {
 type FeedManager =
     SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, NoConnector, PgOplog>;
 
-/// A manager hosting the durable engine of the change log `log` with `owner(1)` live and registrations given `deadline`, ingesting a live feed of `{log}_items` through its own slot, which held one row `(1, 5)` before the slot existed.
-async fn feed(
-    fixture: &Fixture,
-    log: &str,
-    deadline: Duration,
-) -> (Arc<FeedManager>, tokio::task::JoinHandle<()>, PgOplog) {
+/// A manager hosting the settled durable engine of the change log `log` with `owner(1)` live and registrations given `deadline`, over a table `{log}_items` holding one row `(1, 5)` that a slot of its own follows from there.
+async fn hosting(fixture: &Fixture, log: &str, deadline: Duration) -> (Arc<FeedManager>, PgOplog) {
     let table = format!("{log}_items");
     let ddl = format!("CREATE TABLE {table} (id INT PRIMARY KEY, cost INT);");
     fixture
@@ -251,6 +250,22 @@ async fn feed(
             .is_ok()
     );
     manager.settle_durable(SYSTEM).await.expect("settle");
+    (manager, oplog)
+}
+
+/// The manager of [`hosting`] ingesting the live feed of its slot, with the count of read retries the ingest reported.
+async fn feed(
+    fixture: &Fixture,
+    log: &str,
+    deadline: Duration,
+) -> (
+    Arc<FeedManager>,
+    tokio::task::JoinHandle<()>,
+    PgOplog,
+    Arc<AtomicUsize>,
+) {
+    let (manager, oplog) = hosting(fixture, log, deadline).await;
+    let ddl = format!("CREATE TABLE {log}_items (id INT PRIMARY KEY, cost INT);");
     let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("catalog");
     let mut source = PgStreamingCdcSource::connect(
         PgStreamingConfig::new(
@@ -262,14 +277,22 @@ async fn feed(
     )
     .await
     .expect("connect the feed");
+    let retries = Arc::new(AtomicUsize::new(0));
     let ingest = tokio::spawn({
         let manager = Arc::clone(&manager);
+        let retries = Arc::clone(&retries);
         async move {
-            let ended = manager.ingest(&mut source, &mut |_| {}).await;
+            let ended = manager
+                .ingest(&mut source, &mut |event| {
+                    if matches!(event, ReconnectEvent::ReadRetrying { .. }) {
+                        retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+                .await;
             panic!("the feed ended: {ended:?}");
         }
     });
-    (manager, ingest, oplog)
+    (manager, ingest, oplog, retries)
 }
 
 /// Wait, at most 30 seconds, until the durable receipt of `log` stands at or past `position`.
@@ -329,7 +352,7 @@ async fn restored_answer(
 async fn a_registration_through_the_feed_answers_the_whole_table() {
     let fixture = Fixture::acquire().await;
     let log = "r101_register_feed";
-    let (manager, ingest, oplog) = feed(&fixture, log, Duration::from_secs(30)).await;
+    let (manager, ingest, oplog, _) = feed(&fixture, log, Duration::from_secs(30)).await;
     let writer = tokio::spawn({
         let pool = fixture.admin().clone();
         async move {
@@ -372,7 +395,7 @@ async fn a_registration_through_the_feed_answers_the_whole_table() {
 async fn a_registration_past_its_deadline_stores_nothing_and_the_feed_continues() {
     let fixture = Fixture::acquire().await;
     let log = "r101_register_late";
-    let (manager, ingest, oplog) = feed(&fixture, log, Duration::from_secs(2)).await;
+    let (manager, ingest, oplog, _) = feed(&fixture, log, Duration::from_secs(2)).await;
     let mut blocker = fixture.admin().get().await.expect("blocker connection");
     blocker
         .batch_execute(&format!("BEGIN; INSERT INTO {log}_items VALUES (50, 50)"))
@@ -404,6 +427,157 @@ async fn a_registration_past_its_deadline_stores_nothing_and_the_feed_continues(
     assert_eq!(
         restored_answer(&fixture, log, &oplog, instance).await,
         BTreeSet::from([(1, 5), (2, 2), (3, 3), (50, 50)])
+    );
+    ingest.abort();
+}
+
+/// The owner acknowledges and removes its instance through the manager, and another session is denied both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_acknowledges_and_removes_its_instance_through_the_manager() {
+    let fixture = Fixture::acquire().await;
+    let log = "r101_register_calls";
+    let (manager, ingest, oplog, _) = feed(&fixture, log, Duration::from_secs(30)).await;
+    let instance = manager
+        .register_durable(owner(1), costs_of(log))
+        .await
+        .expect("register");
+    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let before = store.wal_insert_position().await.expect("insert position");
+    fixture
+        .exec(&format!("INSERT INTO {log}_items VALUES (2, 2)"))
+        .await;
+    folded_through(&fixture, log, before).await;
+    let changed = oplog
+        .last_commit()
+        .await
+        .expect("last commit")
+        .expect("a commit row")
+        .position();
+    assert_eq!(
+        store.unread().await.expect("unread"),
+        BTreeMap::from([(instance, changed)])
+    );
+
+    assert!(matches!(
+        manager.acknowledge_durable(owner(2), instance, changed).await,
+        Err(DurableCallError::Denied(denied)) if denied == instance
+    ));
+    assert!(matches!(
+        manager.remove_durable(owner(2), instance).await,
+        Err(DurableCallError::Denied(denied)) if denied == instance
+    ));
+    manager
+        .acknowledge_durable(owner(1), instance, changed)
+        .await
+        .expect("acknowledge");
+    assert_eq!(store.unread().await.expect("unread"), BTreeMap::new());
+    manager
+        .remove_durable(owner(1), instance)
+        .await
+        .expect("remove");
+    assert_eq!(
+        store.instances().await.expect("instances"),
+        vec![retired(instance, Retirement::Released)]
+    );
+    ingest.abort();
+}
+
+/// A receipt the store refuses for a while holds the feed, reporting each retry, and the commit folds once the store answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receipt_the_store_refuses_for_a_while_folds_once_it_answers() {
+    let fixture = Fixture::acquire().await;
+    let log = "r101_register_retry";
+    let (manager, ingest, oplog, retries) = feed(&fixture, log, Duration::from_secs(30)).await;
+    let instance = manager
+        .register_durable(owner(1), costs_of(log))
+        .await
+        .expect("register");
+    // The next two receipt writes fail as a serialization failure does.
+    fixture
+        .exec(&format!(
+            "DROP SEQUENCE IF EXISTS {log}_writes; CREATE SEQUENCE {log}_writes; \
+             CREATE OR REPLACE FUNCTION {log}_fail() RETURNS trigger AS $$ BEGIN \
+                 IF nextval('{log}_writes') <= 2 THEN \
+                     RAISE EXCEPTION 'serialization' USING ERRCODE = '40001'; \
+                 END IF; \
+                 RETURN NEW; \
+             END $$ LANGUAGE plpgsql; \
+             DROP TRIGGER IF EXISTS {log}_fail ON connetto_durable_receipts; \
+             CREATE TRIGGER {log}_fail BEFORE UPDATE ON connetto_durable_receipts \
+                 FOR EACH ROW WHEN (NEW.log = '{log}') EXECUTE FUNCTION {log}_fail()"
+        ))
+        .await;
+
+    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let before = store.wal_insert_position().await.expect("insert position");
+    fixture
+        .exec(&format!("INSERT INTO {log}_items VALUES (2, 2)"))
+        .await;
+    folded_through(&fixture, log, before).await;
+    ingest.abort();
+
+    assert_eq!(retries.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        restored_answer(&fixture, log, &oplog, instance).await,
+        BTreeSet::from([(1, 5), (2, 2)])
+    );
+    fixture
+        .exec(&format!(
+            "DROP TRIGGER {log}_fail ON connetto_durable_receipts; DROP FUNCTION {log}_fail(); \
+             DROP SEQUENCE {log}_writes"
+        ))
+        .await;
+}
+
+/// A feed that delivers nothing and cannot capture.
+struct Idle;
+
+scripted_feed!(Idle);
+
+impl CdcSource for Idle {
+    type Commit = PgCommit;
+    type Event = PgChangeEvent;
+    type Relation = core::convert::Infallible;
+    type Error = std::io::Error;
+
+    fn next_item(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<subql::SourceItemOf<Self>>, Self::Error>> + Send {
+        std::future::pending()
+    }
+
+    fn ack(
+        &mut self,
+        _upto: PgCommitPosition,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// A capture the feed cannot take answers the caller with its failure, and nothing is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_capture_is_the_answer_and_stores_nothing() {
+    let fixture = Fixture::acquire().await;
+    let log = "r101_register_uncaptured";
+    let (manager, _oplog) = hosting(&fixture, log, Duration::from_secs(30)).await;
+    let ingest = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        async move {
+            let ended = manager.ingest(&mut Idle, &mut |_| {}).await;
+            panic!("the feed ended: {ended:?}");
+        }
+    });
+
+    assert!(matches!(
+        manager.register_durable(owner(1), costs_of(log)).await,
+        Err(DurableCallError::Capture(_))
+    ));
+    assert_eq!(
+        PgDurableStore::new(fixture.admin().clone(), log)
+            .instances()
+            .await
+            .expect("instances"),
+        []
     );
     ingest.abort();
 }
