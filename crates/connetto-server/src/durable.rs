@@ -90,9 +90,9 @@ diesel::table! {
         checkpoint -> Binary,
         /// The operation the receipt persisted, absent for an installed engine.
         operation -> Nullable<Jsonb>,
-        /// [`DurableContext::source`].
+        /// [`subql::DurableContext::source`].
         source -> Binary,
-        /// [`DurableContext::authority`].
+        /// [`subql::DurableContext::authority`].
         authority -> Binary,
     }
 }
@@ -110,7 +110,7 @@ diesel::table! {
         registered_at -> Timestamptz,
         /// When it was retired, absent while live.
         retired_at -> Nullable<Timestamptz>,
-        /// [`Retirement::label`], absent while live.
+        /// [`crate::durable::Retirement::label`], absent while live.
         retired_cause -> Nullable<Text>,
     }
 }
