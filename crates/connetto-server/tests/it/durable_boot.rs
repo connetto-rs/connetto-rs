@@ -17,8 +17,8 @@ use connetto_test_harness::Fixture;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
 use subql::{
-    DefaultIds, DurableContext, DurableEngine, ParserDB, PgChangeEvent, PgCommitPosition,
-    ReplayTable, SubscriptionEngine, SubscriptionRequest, catalog_helpers,
+    DefaultIds, DurableContext, DurableEngine, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition,
+    PgLsn, ReplayTable, SubscriptionEngine, SubscriptionRequest, catalog_helpers,
 };
 
 use super::durable_store::{commit, fresh, owner};
@@ -152,6 +152,34 @@ async fn a_first_boot_installs_an_empty_engine_at_the_commit_row() {
     assert_eq!(receipt.context, context());
     assert_eq!(
         host.settle(SYSTEM, start.position(), || compiler(ITEMS))
+            .await
+            .expect("settle again"),
+        Settled::Kept
+    );
+}
+
+/// A commit row recorded at a resume boundary, as an empty log's first commit is, settles again to the engine that first booted at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_boot_at_a_resume_boundary_is_kept_by_the_next_settle() {
+    let fixture = Fixture::acquire().await;
+    let boundary = PgCommit::new(PgCommitPosition::before_commit(PgLsn(1_000)), PgLsn(1_000));
+    let (oplog, store) = fresh(&fixture, "r101_boot_boundary", boundary).await;
+    let at = oplog
+        .last_commit()
+        .await
+        .expect("last commit")
+        .expect("commit row")
+        .position();
+    let mut host = host(store, Some(&[]));
+
+    assert_eq!(
+        host.settle(SYSTEM, at, || compiler(ITEMS))
+            .await
+            .expect("settle"),
+        Settled::FirstBoot
+    );
+    assert_eq!(
+        host.settle(SYSTEM, at, || compiler(ITEMS))
             .await
             .expect("settle again"),
         Settled::Kept

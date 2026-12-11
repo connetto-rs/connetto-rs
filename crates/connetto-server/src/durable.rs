@@ -331,12 +331,12 @@ fn boundary_parts(at: PgCommitPosition) -> Result<(i64, i64), DurableStoreError>
     Ok((bigint(at.commit_lsn().0)?, i64::from(at.xid().0)))
 }
 
+/// The position the commit row reads back as, so a receipt and its commit row compare equal.
 fn boundary_from(commit_lsn: i64, xid: i64) -> PgCommitPosition {
-    let lsn = PgLsn(unsigned(commit_lsn));
-    match u32::try_from(xid).unwrap_or(0) {
-        0 => PgCommitPosition::before_commit(lsn),
-        xid => PgCommitPosition::at_commit(lsn, PgXid(xid)),
-    }
+    PgCommitPosition::at_commit(
+        PgLsn(unsigned(commit_lsn)),
+        PgXid(u32::try_from(xid).unwrap_or(0)),
+    )
 }
 
 #[derive(QueryableByName)]
