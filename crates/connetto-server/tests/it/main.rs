@@ -10,6 +10,41 @@
 // the default 128.
 #![recursion_limit = "256"]
 
+/// Lets a scripted feed drive the ingest loop, which no registration in these tests asks to bound or capture.
+macro_rules! scripted_feed {
+    ($feed:ty) => {
+        impl subql::BoundedCdcSource for $feed {
+            type Boundary = subql::PgLsn;
+
+            fn next_item_before(
+                &mut self,
+                _boundary: subql::PgLsn,
+            ) -> impl Future<Output = Result<Option<subql::SourceItemOf<Self>>, Self::Error>> + Send
+            {
+                subql::CdcSource::next_item(self)
+            }
+
+            fn at_or_past<Relation>(
+                item: &subql::SourceItem<subql::PgChangeEvent, subql::PgCommit, Relation>,
+                boundary: subql::PgLsn,
+            ) -> bool {
+                <subql::PgStreamingCdcSource as subql::BoundedCdcSource>::at_or_past(item, boundary)
+            }
+        }
+
+        impl connetto_server::durable::AlignedFeed for $feed {
+            fn capture_aligned(
+                &mut self,
+                _tables: &[(&str, &str)],
+            ) -> impl Future<Output = Result<pg_walstream::AlignedSnapshot, subql::PgStreamingError>>
+            + Send
+            + 'static {
+                std::future::ready(Err(subql::PgStreamingError::SourceClosed))
+            }
+        }
+    };
+}
+
 macro_rules! wide_policy_reach {
     ($policy:ty, $tables:expr) => {
         impl subql::visibility::PolicyReach for $policy {
@@ -118,6 +153,7 @@ mod drift_refusal;
 mod durable_boot;
 mod durable_calls;
 mod durable_ingest;
+mod durable_register;
 
 mod durable_store;
 

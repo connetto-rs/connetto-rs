@@ -1377,6 +1377,8 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     owner_pool_size: u32,
     slot_lag_watch: Duration,
     drift_reconciliation: Duration,
+    durable_quota: usize,
+    durable_capture_deadline: Duration,
     sunset: Option<time::OffsetDateTime>,
     courier: bool,
     /// Boxed, so its credentials stay out of every `build` future.
@@ -1540,6 +1542,8 @@ impl ServerBuilder {
             owner_pool_size: 10,
             slot_lag_watch: Duration::from_secs(60),
             drift_reconciliation: Duration::from_secs(60),
+            durable_quota: crate::durable::DEFAULT_QUOTA,
+            durable_capture_deadline: crate::durable::DEFAULT_CAPTURE_DEADLINE,
             sunset: None,
             courier: false,
             push: None,
@@ -1588,6 +1592,8 @@ where
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
+            durable_quota,
+            durable_capture_deadline,
             sunset,
             courier,
             push,
@@ -1621,6 +1627,8 @@ where
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
+            durable_quota,
+            durable_capture_deadline,
             sunset,
             courier,
             push,
@@ -1696,6 +1704,20 @@ where
     #[must_use]
     pub fn drift_reconciliation(mut self, every: Duration) -> Self {
         self.drift_reconciliation = every;
+        self
+    }
+
+    /// Hold each waking query to `bytes` of retained state (R101).
+    #[must_use]
+    pub fn durable_quota(mut self, bytes: usize) -> Self {
+        self.durable_quota = bytes;
+        self
+    }
+
+    /// Give each waking-query registration `deadline` from its call to its admission (R101).
+    #[must_use]
+    pub fn durable_capture_deadline(mut self, deadline: Duration) -> Self {
+        self.durable_capture_deadline = deadline;
         self
     }
 
@@ -1912,6 +1934,8 @@ where
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
+            durable_quota,
+            durable_capture_deadline,
             sunset,
             courier,
             push,
@@ -2162,11 +2186,15 @@ where
         };
         let owners: Arc<dyn crate::durable::DurableOwners> = service.clone();
         // The manager was built a moment ago, so nothing installed one before.
-        let _ = manager.install_durable(crate::durable::DurableHost::new(
-            crate::durable::PgDurableStore::new(pool.clone(), oplog_table),
-            feed.slot.clone(),
-            owners,
-        ));
+        let _ = manager.install_durable(
+            crate::durable::DurableHost::new(
+                crate::durable::PgDurableStore::new(pool.clone(), oplog_table),
+                feed.slot.clone(),
+                owners,
+            )
+            .with_quota(durable_quota)
+            .with_capture_deadline(durable_capture_deadline),
+        );
         wire_manager(&manager, &service, &guard, &pool, &feed, boot_rules).await?;
         let status =
             device_identity.map(|config| install_device_identity::<D>(&manager, &service, config));

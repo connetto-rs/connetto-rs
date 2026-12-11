@@ -20,7 +20,7 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use subql::{CdcSource, PgChangeEvent, PgCommit, PgSqliteEmuSource, SourceItem};
+use subql::{CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgSqliteEmuSource, SourceItem};
 use tracing::Instrument;
 
 use crate::one_event::OneEvent;
@@ -67,6 +67,31 @@ fn full_manager(
     .build()
 }
 
+/// The emulated source as the ingest loop's feed, which no registration captures through.
+struct Emu(PgSqliteEmuSource);
+
+scripted_feed!(Emu);
+
+impl CdcSource for Emu {
+    type Commit = PgCommit;
+    type Event = PgChangeEvent;
+    type Relation = <PgSqliteEmuSource as CdcSource>::Relation;
+    type Error = <PgSqliteEmuSource as CdcSource>::Error;
+
+    fn next_item(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<subql::SourceItemOf<Self>>, Self::Error>> + Send {
+        self.0.next_item()
+    }
+
+    fn ack(
+        &mut self,
+        upto: PgCommitPosition,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.0.ack(upto)
+    }
+}
+
 /// The ingest loop on its own task, with the reconnect events it reported.
 struct WatchedIngest {
     task: tokio::task::JoinHandle<()>,
@@ -78,7 +103,7 @@ struct WatchedIngest {
 impl WatchedIngest {
     fn spawn<Src>(manager: &Arc<Manager>, mut source: Src) -> Self
     where
-        Src: CdcSource<Event = PgChangeEvent, Commit = PgCommit> + 'static,
+        Src: connetto_server::durable::AlignedFeed + 'static,
         Src::Relation: connetto_server::drift::StreamSignal,
         Src::Error: core::fmt::Display,
     {
@@ -358,7 +383,7 @@ async fn a_transient_read_pause_resumes_delivery_without_ending_anything() {
         .execute_sql("DELETE FROM counts WHERE id = 1")
         .expect("stage delete");
 
-    let ingest = WatchedIngest::spawn(&manager, source);
+    let ingest = WatchedIngest::spawn(&manager, Emu(source));
     ingest
         .assert_paused_in_place(&mut client, Duration::from_secs(3))
         .await;

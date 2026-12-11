@@ -2513,6 +2513,8 @@ async fn a_fenced_replay_out_of_room_resumes_where_it_stopped() {
 /// Items a test drained from the emulator, handed to [`SessionManager::ingest`] as a source.
 struct Replay(std::collections::VecDeque<SourceItem<PgChangeEvent, PgCommit, PgRelation>>);
 
+scripted_feed!(Replay);
+
 impl CdcSource for Replay {
     type Commit = PgCommit;
     type Event = PgChangeEvent;
@@ -2537,6 +2539,8 @@ impl CdcSource for Replay {
 }
 
 struct RefusedAck(Replay);
+
+scripted_feed!(RefusedAck);
 
 impl CdcSource for RefusedAck {
     type Commit = PgCommit;

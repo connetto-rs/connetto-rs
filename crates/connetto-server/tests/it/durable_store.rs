@@ -378,3 +378,30 @@ async fn retirements_keep_their_cause_and_drop_evidence() {
         Some(installed(later.position()))
     );
 }
+
+/// Instance ids are never reused, so the next one follows every id the log ever stored, retired ones included, and another log's ids do not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instance_ids_follow_every_id_the_log_ever_stored() {
+    let fixture = Fixture::acquire().await;
+    let start = commit(1_000, 700);
+    let at = start.position();
+    let (_oplog, store) = fresh(&fixture, "r101_store_ids", start).await;
+    let (_other_oplog, other) = fresh(&fixture, "r101_store_ids_other", start).await;
+    for log in [&store, &other] {
+        log.install(&installed(at), Retirement::Context)
+            .await
+            .expect("install");
+    }
+    assert_eq!(store.next_instance().await.expect("next instance"), 1);
+
+    register(&other, 0, at, 9).await;
+    assert_eq!(store.next_instance().await.expect("next instance"), 1);
+
+    register(&store, 0, at, 1).await;
+    register(&store, 1, at, 2).await;
+    store
+        .install(&installed(at), Retirement::FeedGap)
+        .await
+        .expect("retire every instance");
+    assert_eq!(store.next_instance().await.expect("next instance"), 3);
+}

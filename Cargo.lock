@@ -10561,7 +10561,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#60b855fb3422c28fae89212c41663f6083a98ad9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#226f5e60b9a2cb2f2545c170b4283cc1080fd553"
 dependencies = [
  "log",
  "recursive",
@@ -10619,7 +10619,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#60b855fb3422c28fae89212c41663f6083a98ad9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10782,7 +10782,7 @@ dependencies = [
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#83e421dae02b5c05c54c2c9f92ceb0810550376f"
+source = "git+https://github.com/connetto-rs/subql?branch=main#71cbfa4af8997070c185f3a3d452c41bbb9ad032"
 dependencies = [
  "arc-swap",
  "async-lock",

@@ -10,10 +10,13 @@ use diesel::sql_types::Bool;
 use diesel::{QueryableByName, sql_query};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use subql::backend::{CdcEvent, Postgres, RowKind};
 use subql::{
-    DefaultIds, DurableAuthorizationError, DurableCommit, DurableContext, DurableEngine,
-    DurableError, DurableFailure, DurableOperation, DurableRefusalCause, ParserDB, PgChangeEvent,
-    PgCommit, PgCommitPosition, PgLsn, PgXid, SubscriptionEngine,
+    BoundedCdcSource, DatabaseLike, DefaultIds, DurableAuthorizationError, DurableCommit,
+    DurableContext, DurableEngine, DurableError, DurableFailure, DurableOperation,
+    DurableRefusalCause, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
+    PgStreamingError, PgXid, ReplayTable, SubscriptionEngine, SubscriptionRequest, TableId,
+    TableLike,
 };
 
 use crate::SessionId;
@@ -422,6 +425,27 @@ impl PgDurableStore {
         stored_revision(&mut conn, &self.log).await
     }
 
+    /// The server's current WAL insert position, which every commit landing after this read lies at or past.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the read fails.
+    pub async fn wal_insert_position(&self) -> Result<PgLsn, DurableStoreError> {
+        #[derive(QueryableByName)]
+        struct InsertRow {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            lsn: i64,
+        }
+        let mut conn = self.connection().await?;
+        let row: InsertRow =
+            sql_query("SELECT (pg_current_wal_insert_lsn() - '0/0')::bigint AS lsn")
+                .get_result(&mut conn)
+                .await?;
+        u64::try_from(row.lsn)
+            .map(PgLsn)
+            .map_err(|_| DurableStoreError::Range(row.lsn.to_string()))
+    }
+
     /// Replace the stored engine with `receipt`, retiring every live instance with `cause` and dropping all evidence and failures, and set the first-receipt marker.
     ///
     /// # Errors
@@ -621,6 +645,23 @@ impl PgDurableStore {
             .first::<SessionId>(&mut conn)
             .await
             .optional()?)
+    }
+
+    /// The id the next admitted instance takes, one past every id the log ever stored, retired ones included, so a stale caller never reaches a newer instance through a reused id.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the read fails.
+    pub async fn next_instance(&self) -> Result<u64, DurableStoreError> {
+        use connetto_durable_instances::dsl as instances;
+        let mut conn = self.connection().await?;
+        let highest = instances::connetto_durable_instances
+            .filter(instances::log.eq(&self.log))
+            .select(diesel::dsl::max(instances::instance))
+            .first::<Option<i64>>(&mut conn)
+            .await?;
+        // A stored id fits a BIGINT, so one past it fits a u64.
+        Ok(highest.map_or(1, |highest| unsigned(highest) + 1))
     }
 
     /// The newest unacknowledged answer change of each instance that has one.
@@ -895,7 +936,7 @@ pub enum DurableHostError {
     Unsettled,
 }
 
-/// Why [`DurableHost::acknowledge`] or [`DurableHost::remove`] did not apply, persisting nothing.
+/// Why a call on a [`DurableHost`] did not apply, persisting nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum DurableCallError {
     /// No live instance has this id.
@@ -907,6 +948,24 @@ pub enum DurableCallError {
     /// The acknowledgement lies past the engine's boundary.
     #[error("the acknowledgement lies past the durable engine's boundary")]
     Future,
+    /// The caller's session is no longer live, so it may not register a waking query.
+    #[error("the caller's session is no longer live")]
+    Expired,
+    /// The engine refused the admission, as an unsupported query, inputs that do not match its dependencies or boundary, or state over the quota.
+    #[error("the durable engine refused the waking query: {0}")]
+    Refused(#[source] DurableError),
+    /// Another engine published first or replaced the one the capture was taken for, so the waking query must be captured again.
+    #[error("another durable engine published first, so the waking query must be captured again")]
+    Superseded,
+    /// The capture of the waking query's tables failed.
+    #[error("the waking query's tables could not be captured: {0}")]
+    Capture(#[source] CaptureError),
+    /// The registration did not finish before its deadline, so nothing was admitted.
+    #[error("the waking query was not admitted before its deadline")]
+    TimedOut,
+    /// No answer came before the deadline and its grace, so the registration's outcome is unknown.
+    #[error("the registration of the waking query went unanswered")]
+    Unanswered,
     /// The owner's session could not be checked.
     #[error("the durable owner could not be checked: {0}")]
     Owners(#[source] AuthError),
@@ -925,6 +984,12 @@ enum Call {
     Remove,
 }
 
+/// The bytes of retained state a host holds each admitted instance to unless [`DurableHost::with_quota`] sets otherwise.
+pub const DEFAULT_QUOTA: usize = 1 << 20;
+
+/// How long a registration may take from its call to its admission unless [`DurableHost::with_capture_deadline`] sets otherwise.
+pub const DEFAULT_CAPTURE_DEADLINE: core::time::Duration = core::time::Duration::from_secs(30);
+
 /// The durable engine of one change log, settled against its store at every connect.
 pub struct DurableHost {
     store: PgDurableStore,
@@ -940,6 +1005,12 @@ pub struct DurableHost {
     through: Option<PgCommitPosition>,
     /// Whether the last fold failed transiently, so its receipt may have landed.
     uncertain: bool,
+    /// The bytes of retained state each admitted instance is held to.
+    quota: usize,
+    /// How long a registration may take from its call to its admission.
+    capture_deadline: core::time::Duration,
+    /// Counts the engines this host published from a settle, a restore or a replacement, so an admission prepared for an earlier one is refused.
+    generation: u64,
 }
 
 impl DurableHost {
@@ -960,7 +1031,36 @@ impl DurableHost {
             held: Vec::new(),
             through: None,
             uncertain: false,
+            quota: DEFAULT_QUOTA,
+            capture_deadline: DEFAULT_CAPTURE_DEADLINE,
+            generation: 0,
         }
+    }
+
+    /// Hold each instance this host admits to `bytes` of retained state.
+    #[must_use]
+    pub const fn with_quota(mut self, bytes: usize) -> Self {
+        self.quota = bytes;
+        self
+    }
+
+    /// Give each registration `deadline` from its call to its admission.
+    #[must_use]
+    pub const fn with_capture_deadline(mut self, deadline: core::time::Duration) -> Self {
+        self.capture_deadline = deadline;
+        self
+    }
+
+    /// How long a registration may take from its call to its admission.
+    #[must_use]
+    pub const fn capture_deadline(&self) -> core::time::Duration {
+        self.capture_deadline
+    }
+
+    /// The engine generation an admission is prepared for, which every settle, restore or replacement advances.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The published engine, absent before the first settle.
@@ -984,6 +1084,127 @@ impl DurableHost {
     /// Record that the feed handled the row event at `position` without holding it.
     pub const fn pass(&mut self, position: PgCommitPosition) {
         self.through = Some(position);
+    }
+
+    /// Whether the feed is inside a transaction, having handled a row event its commit has not closed.
+    #[must_use]
+    pub const fn inside_transaction(&self) -> bool {
+        self.through.is_some()
+    }
+
+    /// Take the held events of the transaction a commit just closed, for a fold the registration defers.
+    pub fn defer(&mut self) -> Vec<PgChangeEvent> {
+        self.through = None;
+        core::mem::take(&mut self.held)
+    }
+
+    /// Hold `events` again, a deferred transaction's, for the fold of its commit.
+    pub fn resume_deferred(&mut self, events: Vec<PgChangeEvent>) {
+        self.held = events;
+    }
+
+    /// The server's current WAL insert position, which every commit landing after this read lies at or past.
+    ///
+    /// The future borrows only the store, since the engine is not `Sync`.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableHostError::Store`] when the read fails.
+    pub fn wal_insert_position(
+        &self,
+    ) -> impl Future<Output = Result<PgLsn, DurableHostError>> + Send + '_ {
+        let read = self.store.wal_insert_position();
+        async move { Ok(read.await?) }
+    }
+
+    /// The tables the engine needs captured to admit `spec`.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError::Refused`] when the engine does not support `spec`, and [`DurableHostError::Unsettled`] before the first settle.
+    pub fn dependencies(
+        &self,
+        spec: &SubscriptionRequest<DefaultIds, Postgres>,
+    ) -> Result<Vec<TableId>, DurableCallError> {
+        self.engine
+            .as_deref()
+            .ok_or(DurableHostError::Unsettled)?
+            .dependencies(spec)
+            .map_err(DurableCallError::Refused)
+    }
+
+    /// Whether `owner`'s session is live.
+    ///
+    /// The future borrows only the owners, since the engine is not `Sync`.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError::Owners`] when the session cannot be checked.
+    pub fn live(
+        &self,
+        owner: SessionId,
+    ) -> impl Future<Output = Result<bool, DurableCallError>> + Send + '_ {
+        let live = self.owners.live(owner);
+        async move { live.await.map_err(DurableCallError::Owners) }
+    }
+
+    /// Admit `spec` for `owner` from `tables`, its dependencies' complete rows at the boundary of the engine of `generation`, persisting the `Register` receipt with the owner before publishing it, and answer the instance's id.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError::Expired`] when `owner` is no longer live, [`DurableCallError::Refused`] when the engine refuses the admission, [`DurableCallError::Superseded`] when the engine is no longer of `generation` or another engine published first, whose receipt this host then restores with the compiler `compiler` answers, otherwise when the owners, the store or the engine fail.
+    pub async fn admit<F>(
+        &mut self,
+        owner: SessionId,
+        spec: SubscriptionRequest<DefaultIds, Postgres>,
+        tables: Vec<ReplayTable<Postgres>>,
+        generation: u64,
+        compiler: impl FnOnce() -> F,
+    ) -> Result<u64, DurableCallError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
+        if generation != self.generation {
+            return Err(DurableCallError::Superseded);
+        }
+        if !self.live(owner).await? {
+            return Err(DurableCallError::Expired);
+        }
+        let instance = self
+            .store
+            .next_instance()
+            .await
+            .map_err(DurableHostError::from)?;
+        let engine = self
+            .engine
+            .as_deref_mut()
+            .ok_or(DurableHostError::Unsettled)?;
+        let at = *engine.checkpoint_position();
+        // The owner's liveness is the admission's authorization.
+        let prepared =
+            match engine.prepare_register(instance, spec, at, tables, self.quota, |_| Ok(())) {
+                Ok(prepared) => prepared,
+                Err(error @ (DurableError::State | DurableError::Codec(_))) => {
+                    return Err(DurableHostError::Engine(error).into());
+                }
+                Err(error) => return Err(DurableCallError::Refused(error)),
+            };
+        match self
+            .store
+            .persist(prepared.commit(), ReceiptEffect::Register { owner })
+            .await
+        {
+            Ok(()) => {
+                let Ok(()) = prepared.persist(|_| Ok::<_, core::convert::Infallible>(()));
+                Ok(instance)
+            }
+            Err(DurableStoreError::Conflict { .. }) => {
+                drop(prepared);
+                self.recover(compiler().await).await?;
+                Err(DurableCallError::Superseded)
+            }
+            Err(error) => Err(DurableHostError::Store(error).into()),
+        }
     }
 
     /// Keep the held events only when the feed resumes right after the last position handled, since the source redelivers nothing before `resume`.
@@ -1289,6 +1510,7 @@ impl DurableHost {
         };
         self.store.install(&receipt, cause).await?;
         self.engine = Some(engine);
+        self.generation += 1;
         self.readmit.clear();
         Ok(())
     }
@@ -1349,9 +1571,155 @@ impl DurableHost {
             .collect();
         self.store.retire(&retirements).await?;
         self.engine = Some(engine);
+        self.generation += 1;
         Ok(Settled::Restored {
             denied,
             readmit: self.readmit.keys().copied().collect(),
         })
     }
+}
+
+/// Why the rows of a waking query's tables could not be captured.
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureError {
+    /// The aligned capture failed before its copy.
+    #[error(transparent)]
+    Stream(#[from] PgStreamingError),
+    /// The copy failed after the capture.
+    #[error(transparent)]
+    Copy(#[from] pg_walstream::ReplicationError),
+    /// A table the engine depends on is not in the catalog.
+    #[error(transparent)]
+    Catalog(#[from] subql::CatalogError),
+    /// A copied cell did not decode.
+    #[error(transparent)]
+    Value(#[from] subql::ValueError),
+    /// The copy delivered a row of a table the capture did not ask for.
+    #[error("the capture copied a row of {0}, a table it did not ask for")]
+    Table(String),
+    /// A table has more columns than a column id counts.
+    #[error("table {0} has more columns than a column id counts")]
+    Wide(TableId),
+}
+
+/// The complete rows of a waking query's tables at a capture's consistent point.
+#[derive(Debug)]
+pub struct Captured {
+    /// The consistent point, which every commit of the feed lies before or at or past.
+    pub boundary: PgLsn,
+    /// Each table's rows, in the order the capture asked for them.
+    pub tables: Vec<ReplayTable<Postgres>>,
+}
+
+/// A change feed whose reads stop at a commit position and that captures tables at a consistent point of its own server (R101).
+pub trait AlignedFeed:
+    BoundedCdcSource<Event = PgChangeEvent, Commit = PgCommit, Boundary = PgLsn>
+{
+    /// Capture `tables`, as `(schema, table)` names, at the consistent point of a new slot on the server the feed streams from.
+    fn capture_aligned(
+        &mut self,
+        tables: &[(&str, &str)],
+    ) -> impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>> + Send + 'static;
+}
+
+impl AlignedFeed for subql::PgStreamingCdcSource {
+    fn capture_aligned(
+        &mut self,
+        tables: &[(&str, &str)],
+    ) -> impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>> + Send + 'static
+    {
+        Self::capture_aligned(self, tables)
+    }
+}
+
+impl AlignedFeed for crate::drift::GuardedSource {
+    fn capture_aligned(
+        &mut self,
+        tables: &[(&str, &str)],
+    ) -> impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>> + Send + 'static
+    {
+        self.inner().capture_aligned(tables)
+    }
+}
+
+/// The `(schema, table)` names the server stores `tables` under in `catalog`.
+///
+/// # Errors
+///
+/// [`CaptureError::Catalog`] for a table `catalog` does not know.
+pub fn capture_names(
+    catalog: &ParserDB,
+    tables: &[TableId],
+) -> Result<Vec<(String, String)>, CaptureError> {
+    tables
+        .iter()
+        .map(|&table_id| {
+            let table = usize::try_from(table_id)
+                .ok()
+                .and_then(|index| catalog.table_by_id(index))
+                .ok_or(subql::CatalogError::UnknownTable(table_id))?;
+            Ok((
+                table
+                    .stored_table_schema()
+                    .map_or_else(|| "public".to_owned(), std::borrow::Cow::into_owned),
+                table.stored_table_name().into_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// Copy every row `capture` yields into the replay tables of `tables`, each decoded against `catalog` as the live feed decodes an insert.
+///
+/// # Errors
+///
+/// [`CaptureError`] when the capture or its copy fails, a table is unknown, a cell does not decode, or a row belongs to no table asked for.
+pub async fn read_capture(
+    capture: impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>>,
+    catalog: &ParserDB,
+    tables: &[TableId],
+) -> Result<Captured, CaptureError> {
+    let mut snapshot = capture.await?;
+    let boundary = PgLsn(snapshot.consistent_point().value());
+    let arity = tables
+        .iter()
+        .map(|&table_id| {
+            let arity = subql::catalog_helpers::table_arity(catalog, table_id)?;
+            u16::try_from(arity).map_err(|_| CaptureError::Wide(table_id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut copied: Vec<ReplayTable<Postgres>> = tables
+        .iter()
+        .map(|&table_id| ReplayTable {
+            table_id,
+            rows: Vec::new(),
+        })
+        .collect();
+    while let Some(row) = snapshot.next_row().await? {
+        let relation = &row.relation;
+        let change = pg_walstream::ChangeEvent::insert(
+            Arc::clone(&relation.namespace),
+            Arc::clone(&relation.relation_name),
+            relation.relation_id,
+            row.data,
+            row.lsn,
+        );
+        // Decoding reads only the row image, so the position stands for the consistent point.
+        let event = PgChangeEvent::new(change, PgCommitPosition::at_commit(boundary, PgXid(0)));
+        let table_id = event.table_id(catalog);
+        let index = tables
+            .iter()
+            .position(|&asked| asked == table_id)
+            .ok_or_else(|| {
+                CaptureError::Table(format!("{}.{}", relation.namespace, relation.relation_name))
+            })?;
+        let values = (0..arity[index])
+            .map(|column| event.value_at(catalog, RowKind::New, column))
+            .collect::<Result<Vec<_>, _>>()?;
+        copied[index].rows.push(values);
+    }
+    snapshot.finish()?;
+    Ok(Captured {
+        boundary,
+        tables: copied,
+    })
 }

@@ -65,6 +65,7 @@ pub mod preflight;
 mod provisional;
 pub mod push;
 pub mod reexec;
+mod registration;
 pub mod reserve;
 pub mod row_view;
 pub mod rules;
