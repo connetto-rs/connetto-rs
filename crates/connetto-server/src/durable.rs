@@ -1424,15 +1424,12 @@ impl DurableHost {
             };
         let receipt = prepared.commit();
         // A failed write may have landed, which the stored revision tells.
-        let landed = if self.uncertain {
-            match self.store.revision().await? {
+        let landed = self.uncertain
+            && match self.store.revision().await? {
                 Some(stored) if stored == receipt.revision => true,
                 Some(stored) if stored == receipt.expected_revision => false,
                 _ => return Ok(Fold::Conflict),
-            }
-        } else {
-            false
-        };
+            };
         if !landed {
             match self
                 .store
