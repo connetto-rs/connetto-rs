@@ -33,6 +33,7 @@
 //!
 //! See `docs/architecture/10-subscription-materializer.md` for the normative
 //! boundary and `docs/architecture/subql.md` for the shipped `subql` surface.
+#![recursion_limit = "256"]
 
 pub mod abuse;
 pub mod audit;
@@ -50,6 +51,7 @@ pub mod db_clock;
 pub mod defaults;
 pub mod device_cert;
 pub mod drift;
+pub mod durable;
 pub mod epoch;
 pub mod fence;
 pub mod guard;
@@ -64,6 +66,7 @@ pub mod preflight;
 mod provisional;
 pub mod push;
 pub mod reexec;
+mod registration;
 pub mod reserve;
 pub mod row_view;
 pub mod rules;

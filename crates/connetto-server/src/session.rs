@@ -88,6 +88,7 @@ use subql::{
 };
 
 use crate::drift::{RefusedSet, StreamSignal};
+use crate::registration::Read;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -1069,6 +1070,9 @@ pub enum SessionError {
     /// A push binding or foreground lease could not be stored.
     #[error("push store error {0}")]
     Push(#[from] crate::push::PushError),
+    /// The durable engine could not be settled before the stream opened (R101).
+    #[error("durable engine: {0}")]
+    Durable(#[from] crate::durable::DurableHostError),
     /// The underlying transport failed.
     #[error("transport error: {0}")]
     Transport(String),
@@ -2886,6 +2890,16 @@ pub struct SessionManager<
     /// Issues device certificates (R74). Without one, every enrolment is
     /// refused as [`EnrolRefusal::IssuerUnavailable`].
     device_enrolment: OnceLock<Arc<crate::device_cert::DeviceEnrolment<D>>>,
+    /// The durable engine of the Postgres change log (R101), absent for an in-memory one. Locked before the materializer, never while holding it.
+    durable: OnceLock<Mutex<crate::durable::DurableHost>>,
+    /// The waking-query registration in flight (R101). Locked before the durable host.
+    registration: Mutex<Option<crate::registration::Registration>>,
+    /// Held by the registration in flight until its deferred commits folded, so a second one waits for it.
+    registration_turn: Arc<Mutex<()>>,
+    /// Wakes the ingest loop when a registration arms or its capture ends.
+    registration_wake: Arc<Notify>,
+    /// Numbers registration requests, so each reply names the request it answers.
+    registration_requests: AtomicU64,
     /// The deployment's content ticket signer, called after a successful
     /// visibility check to mint a signed URL the caller may use at the file
     /// server. Generic rather than boxed so a deployment wires it at compile
@@ -3101,6 +3115,11 @@ where
         rules_closing: tokio::sync::Notify::new(),
         withdrawal_source: withdrawal_source.map(OnceLock::from).unwrap_or_default(),
         device_enrolment: OnceLock::new(),
+        durable: OnceLock::new(),
+        registration: Mutex::new(None),
+        registration_turn: Arc::new(Mutex::new(())),
+        registration_wake: Arc::new(Notify::new()),
+        registration_requests: AtomicU64::new(0),
         signer,
         history: parking_lot::RwLock::new(None),
         resume: ResumePoint::default(),
@@ -3182,6 +3201,143 @@ where
         enrolment: Arc<crate::device_cert::DeviceEnrolment<D>>,
     ) -> Result<(), Arc<crate::device_cert::DeviceEnrolment<D>>> {
         self.device_enrolment.set(enrolment)
+    }
+
+    /// Host the durable engine through `host` (R101), set once after construction.
+    ///
+    /// # Errors
+    ///
+    /// The host handed over, when one is already installed.
+    pub fn install_durable(
+        &self,
+        host: crate::durable::DurableHost,
+    ) -> Result<(), Box<crate::durable::DurableHost>> {
+        self.durable
+            .set(Mutex::new(host))
+            .map_err(|refused| Box::new(refused.into_inner()))
+    }
+
+    /// Settle the durable engine against the change log's commit row for the feed of cluster `system`, after the resume settled and the access rules were followed (R101).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Durable`] when the engine cannot be settled, and [`SessionError::Oplog`] when the commit row cannot be read.
+    pub async fn settle_durable(&self, system: u64) -> Result<(), SessionError> {
+        let Some(durable) = self.durable.get() else {
+            return Ok(());
+        };
+        let at = self
+            .oplog
+            .last_commit()
+            .await
+            .map_err(oplog_err)?
+            .ok_or(crate::durable::DurableHostError::Store(
+                crate::durable::DurableStoreError::NoCommit,
+            ))?
+            .position();
+        let compiler = Box::new(self.materializer.lock().await.durable_compiler());
+        let settled = durable
+            .lock()
+            .await
+            .settle(system, at, move || *compiler)
+            .await?;
+        tracing::info!(?settled, "settled the durable engine");
+        Ok(())
+    }
+
+    /// Acknowledge the unread evidence of the waking query `instance` through `through` for its owner `caller` (R101).
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError`](crate::durable::DurableCallError) when no durable engine is hosted, `caller` may not act on the instance, `through` lies past the engine, or the store fails.
+    pub async fn acknowledge_durable(
+        &self,
+        caller: SessionId,
+        instance: u64,
+        through: PgCommitPosition,
+    ) -> Result<(), crate::durable::DurableCallError> {
+        let durable = self
+            .durable
+            .get()
+            .ok_or(crate::durable::DurableCallError::Unhosted)?;
+        durable
+            .lock()
+            .await
+            .acknowledge(caller, instance, through, || async move {
+                self.materializer.lock().await.durable_compiler()
+            })
+            .await
+    }
+
+    /// Register the waking query `spec` for `owner`, admitting it at the durable engine's boundary through a capture aligned with the change feed, and answer its instance id (R101).
+    ///
+    /// A registration waits for the one in flight, and every wait ends at the host's capture deadline, counted from this call.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError`](crate::durable::DurableCallError) when no durable engine is hosted, `owner` is no longer live, the engine refuses `spec`, the capture fails, the deadline passes, another engine published first, or the store fails. [`Unanswered`](crate::durable::DurableCallError::Unanswered) leaves the outcome unknown.
+    pub async fn register_durable(
+        &self,
+        owner: SessionId,
+        spec: subql::SubscriptionRequest<subql::DefaultIds, Postgres>,
+    ) -> Result<u64, crate::durable::DurableCallError> {
+        use crate::durable::DurableCallError;
+        let durable = self.durable.get().ok_or(DurableCallError::Unhosted)?;
+        let deadline = tokio::time::Instant::now() + durable.lock().await.capture_deadline();
+        let turn =
+            tokio::time::timeout_at(deadline, Arc::clone(&self.registration_turn).lock_owned())
+                .await
+                .map_err(|_| DurableCallError::TimedOut)?;
+        let (tables, generation, floor) = {
+            let host = durable.lock().await;
+            if !host.live(owner).await? {
+                return Err(DurableCallError::Expired);
+            }
+            let tables = host.dependencies(&spec)?;
+            (tables, host.generation(), host.wal_insert_position().await?)
+        };
+        let catalog = self.materializer.lock().await.catalog().clone();
+        let names =
+            crate::durable::capture_names(&catalog, &tables).map_err(DurableCallError::Capture)?;
+        let request = self.registration_requests.fetch_add(1, Ordering::Relaxed);
+        let requested = crate::registration::Phase::Requested {
+            spec,
+            catalog: Box::new(catalog),
+            tables,
+            names,
+        };
+        let (registration, answer) = crate::registration::Registration::new(
+            request, owner, requested, generation, floor, deadline, turn,
+        );
+        *self.registration.lock().await = Some(registration);
+        self.registration_wake.notify_one();
+        match tokio::time::timeout_at(deadline + crate::registration::GRACE, answer).await {
+            Ok(Ok(reply)) if reply.request == request => reply.outcome,
+            _ => Err(DurableCallError::Unanswered),
+        }
+    }
+
+    /// Remove the waking query `instance` for its owner `caller` (R101).
+    ///
+    /// # Errors
+    ///
+    /// [`DurableCallError`](crate::durable::DurableCallError) when no durable engine is hosted, `caller` may not act on the instance, or the store fails.
+    pub async fn remove_durable(
+        &self,
+        caller: SessionId,
+        instance: u64,
+    ) -> Result<(), crate::durable::DurableCallError> {
+        let durable = self
+            .durable
+            .get()
+            .ok_or(crate::durable::DurableCallError::Unhosted)?;
+        durable
+            .lock()
+            .await
+            .remove(caller, instance, || async move {
+                self.materializer.lock().await.durable_compiler()
+            })
+            .await
     }
 
     /// Which refusal a transition failure is, holding the event only for a failure that can clear (R6 decision 4).
@@ -5121,113 +5277,415 @@ where
         on_event: &mut impl FnMut(ReconnectEvent<'_>),
     ) -> Result<(), SessionError>
     where
-        Src: CdcSource<Event = PgChangeEvent, Commit = PgCommit>,
+        Src: crate::durable::AlignedFeed,
         Src::Relation: StreamSignal,
         Src::Error: core::fmt::Display,
     {
+        if let Some(durable) = self.durable.get() {
+            durable.lock().await.resume_after(self.resume.get());
+        }
         loop {
-            match source.next_item().await {
-                Ok(Some(SourceItem::Commit(commit))) => {
-                    // Recorded before the acknowledgement, so the slot never resumes past a commit the log does not hold.
-                    self.oplog.record_commit(commit).await.map_err(oplog_err)?;
-                    self.settle_commit(commit.position().xid()).await;
-                    source
-                        .ack(commit.position())
-                        .await
-                        .map_err(|err| SessionError::Transport(err.to_string()))?;
-                    self.resume.set(Some(commit.position()));
-                    if let Some(commits) = self.ingested_commits.get() {
-                        let _ = commits.send(commit);
+            let item = match self.advance_registration(source, on_event).await? {
+                Read::Live(deadline) => {
+                    // Woken when a registration arms or its capture ends, and at its deadline.
+                    let wake = self.registration_wake.notified();
+                    tokio::select! {
+                        item = source.next_item() => item,
+                        () = wake => continue,
+                        () = crate::registration::until(deadline) => continue,
                     }
+                }
+                Read::Before { boundary, deadline } => tokio::select! {
+                    item = source.next_item_before(boundary) => match item {
+                        // Every commit below the consistent point is delivered, so the engine stands at the capture's boundary.
+                        Ok(None) => {
+                            self.admit_registration().await;
+                            continue;
+                        }
+                        item => item,
+                    },
+                    () = tokio::time::sleep_until(deadline) => continue,
+                },
+            };
+            match item {
+                Ok(Some(SourceItem::Commit(commit))) => {
+                    if self.defer_commit::<Src>(commit).await {
+                        continue;
+                    }
+                    self.finish_commit(commit, source, on_event).await?;
+                    self.resume.set(Some(commit.position()));
+                    self.announce(commit);
                 }
                 Ok(Some(SourceItem::Event(event)))
                     if self.refused.holds(&self.event_table(&event)) =>
                 {
                     // A table this process refused stays refused when a later
                     // guard accepts it again, until a restart.
-                    self.resume.set(Some(event.position()));
+                    self.handled(event.position(), None).await;
                 }
                 Ok(Some(SourceItem::Event(event))) => {
-                    // One hold loop for both pause causes (R89 decision 2):
-                    // an unreachable auth service and a transient computed
-                    // read share the arm, each with its own cause and shared
-                    // schedule, and the change stream is never touched.
-                    let mut auth_backoff = self.auth_retry.start();
-                    let mut read_backoff = self.read_retry.start();
-                    let mut paused: Option<PauseCause> = None;
-                    loop {
-                        let attempt = async {
-                            // Kept across pauses and reconnects so no stage of the event runs twice.
-                            let mut held = self.held.lock().await;
-                            if held
-                                .as_ref()
-                                .is_some_and(|progress| progress.position != event.position())
-                            {
-                                *held = None;
-                            }
-                            let progress =
-                                held.get_or_insert_with(|| EventProgress::new(event.position()));
-                            self.dispatch_with_grants(&event, progress).await?;
-                            *held = None;
-                            Ok(())
-                        };
-                        match attempt.await {
-                            Ok(()) => {
-                                if paused.take().is_some() {
-                                    self.broadcast_control(ControlMessage::DeliveryResumed)
-                                        .await;
-                                }
-                                break;
-                            }
-                            Err(SessionError::AuthUnavailable { cause, reason: err }) => {
-                                // The internal schedules carry no attempt cap. A capped one
-                                // would keep the pause held at the ceiling.
-                                let backoff = auth_backoff
-                                    .next_wait()
-                                    .unwrap_or_else(|| self.auth_retry.max_backoff());
-                                if paused != Some(cause) {
-                                    self.broadcast_control(ControlMessage::DeliveryPaused {
-                                        cause,
-                                    })
-                                    .await;
-                                    paused = Some(cause);
-                                }
-                                on_event(ReconnectEvent::AuthRetrying {
-                                    attempt: auth_backoff.attempt(),
-                                    backoff,
-                                    error: &err,
-                                });
-                                tokio::time::sleep(backoff).await;
-                            }
-                            Err(SessionError::ReadUnavailable(err)) => {
-                                let backoff = read_backoff
-                                    .next_wait()
-                                    .unwrap_or_else(|| self.read_retry.max_backoff());
-                                if paused != Some(PauseCause::DatabaseUnreachable) {
-                                    self.broadcast_control(ControlMessage::DeliveryPaused {
-                                        cause: PauseCause::DatabaseUnreachable,
-                                    })
-                                    .await;
-                                    paused = Some(PauseCause::DatabaseUnreachable);
-                                }
-                                on_event(ReconnectEvent::ReadRetrying {
-                                    attempt: read_backoff.attempt(),
-                                    backoff,
-                                    error: &err,
-                                });
-                                tokio::time::sleep(backoff).await;
-                            }
-                            Err(other) => return Err(other),
-                        }
-                    }
+                    self.dispatch_holding(&event, on_event).await?;
                     // A row is acknowledged with its commit, since acknowledging it alone moves nothing.
-                    self.resume.set(Some(event.position()));
+                    self.handled(event.position(), Some(event)).await;
                 }
                 Ok(Some(SourceItem::Relation(item))) => self.handle_drift(item).await?,
                 Ok(None) => return Ok(()),
                 Err(err) => return Err(SessionError::Transport(err.to_string())),
             }
         }
+    }
+
+    /// Dispatch `event`, holding the stream through an unreachable auth service or a transient computed read until it goes through.
+    async fn dispatch_holding(
+        &self,
+        event: &PgChangeEvent,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        // One hold loop for both pause causes (R89 decision 2):
+        // an unreachable auth service and a transient computed
+        // read share the arm, each with its own cause and shared
+        // schedule, and the change stream is never touched.
+        let mut auth_backoff = self.auth_retry.start();
+        let mut read_backoff = self.read_retry.start();
+        let mut paused: Option<PauseCause> = None;
+        loop {
+            let attempt = async {
+                // Kept across pauses and reconnects so no stage of the event runs twice.
+                let mut held = self.held.lock().await;
+                if held
+                    .as_ref()
+                    .is_some_and(|progress| progress.position != event.position())
+                {
+                    *held = None;
+                }
+                let progress = held.get_or_insert_with(|| EventProgress::new(event.position()));
+                self.dispatch_with_grants(event, progress).await?;
+                *held = None;
+                Ok(())
+            };
+            match attempt.await {
+                Ok(()) => {
+                    if paused.take().is_some() {
+                        self.broadcast_control(ControlMessage::DeliveryResumed)
+                            .await;
+                    }
+                    break;
+                }
+                Err(SessionError::AuthUnavailable { cause, reason: err }) => {
+                    // The internal schedules carry no attempt cap. A capped one
+                    // would keep the pause held at the ceiling.
+                    let backoff = auth_backoff
+                        .next_wait()
+                        .unwrap_or_else(|| self.auth_retry.max_backoff());
+                    if paused != Some(cause) {
+                        self.broadcast_control(ControlMessage::DeliveryPaused { cause })
+                            .await;
+                        paused = Some(cause);
+                    }
+                    on_event(ReconnectEvent::AuthRetrying {
+                        attempt: auth_backoff.attempt(),
+                        backoff,
+                        error: &err,
+                    });
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(SessionError::ReadUnavailable(err)) => {
+                    let backoff = read_backoff
+                        .next_wait()
+                        .unwrap_or_else(|| self.read_retry.max_backoff());
+                    if paused != Some(PauseCause::DatabaseUnreachable) {
+                        self.broadcast_control(ControlMessage::DeliveryPaused {
+                            cause: PauseCause::DatabaseUnreachable,
+                        })
+                        .await;
+                        paused = Some(PauseCause::DatabaseUnreachable);
+                    }
+                    on_event(ReconnectEvent::ReadRetrying {
+                        attempt: read_backoff.attempt(),
+                        backoff,
+                        error: &err,
+                    });
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(())
+    }
+
+    /// Resume after the row event at `position`, holding `dispatched` for the durable engine's next commit.
+    async fn handled(&self, position: PgCommitPosition, dispatched: Option<PgChangeEvent>) {
+        if let Some(durable) = self.durable.get() {
+            let mut host = durable.lock().await;
+            match dispatched {
+                Some(event) => host.hold(event),
+                None => host.pass(position),
+            }
+        }
+        self.resume.set(Some(position));
+    }
+
+    /// Close `commit`, recording it before acknowledging it so the slot never resumes past a commit the log does not hold, and settle its writers.
+    async fn finish_commit<Src>(
+        &self,
+        commit: PgCommit,
+        source: &mut Src,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError>
+    where
+        Src: CdcSource<Event = PgChangeEvent, Commit = PgCommit>,
+        Src::Error: core::fmt::Display,
+    {
+        self.close_transaction(commit, on_event).await?;
+        self.settle_commit(commit.position().xid()).await;
+        source
+            .ack(commit.position())
+            .await
+            .map_err(|err| SessionError::Transport(err.to_string()))
+    }
+
+    /// Tell the subscribers of [`ingested_commits`](Self::ingested_commits) that `commit` is recorded and acknowledged.
+    fn announce(&self, commit: PgCommit) {
+        if let Some(commits) = self.ingested_commits.get() {
+            let _ = commits.send(commit);
+        }
+    }
+
+    /// Defer `commit` with its transaction's events when the registration in flight holds it, answering whether it did.
+    async fn defer_commit<Src: crate::durable::AlignedFeed>(&self, commit: PgCommit) -> bool {
+        let Some(durable) = self.durable.get() else {
+            return false;
+        };
+        let mut slot = self.registration.lock().await;
+        let Some(registration) = slot.as_mut().filter(|registration| registration.defers()) else {
+            return false;
+        };
+        let item = SourceItem::<PgChangeEvent, PgCommit, Src::Relation>::Commit(commit);
+        if !Src::at_or_past(&item, registration.floor) {
+            return false;
+        }
+        let events = durable.lock().await.defer();
+        registration
+            .deferred
+            .push_back(crate::registration::Deferred { commit, events });
+        // The registration keeps the commit across a reconnect, so the feed resumes after it.
+        self.resume.set(Some(commit.position()));
+        true
+    }
+
+    /// Fold the deferred commit `deferred`, keeping its events in it when the fold fails so a retry finds them.
+    async fn finish_deferred<Src>(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        deferred: &mut crate::registration::Deferred,
+        source: &mut Src,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError>
+    where
+        Src: CdcSource<Event = PgChangeEvent, Commit = PgCommit>,
+        Src::Error: core::fmt::Display,
+    {
+        durable
+            .lock()
+            .await
+            .resume_deferred(core::mem::take(&mut deferred.events));
+        let finished = self.finish_commit(deferred.commit, source, on_event).await;
+        if finished.is_err() {
+            deferred.events = durable.lock().await.defer();
+        }
+        finished?;
+        self.announce(deferred.commit);
+        Ok(())
+    }
+
+    /// Move the registration in flight on between transactions, starting its capture, folding the deferred commits and admitting it, and answer what the loop reads next.
+    async fn advance_registration<Src>(
+        &self,
+        source: &mut Src,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<crate::registration::Read, SessionError>
+    where
+        Src: crate::durable::AlignedFeed,
+        Src::Error: core::fmt::Display,
+    {
+        use crate::registration::{Phase, Read};
+        let Some(durable) = self.durable.get() else {
+            return Ok(Read::Live(None));
+        };
+        let mut slot = self.registration.lock().await;
+        loop {
+            let Some(registration) = slot.as_mut() else {
+                return Ok(Read::Live(None));
+            };
+            if durable.lock().await.inside_transaction() {
+                return Ok(Read::Live(None));
+            }
+            if registration.lapsed() {
+                registration.answer(Err(crate::durable::DurableCallError::TimedOut));
+            }
+            let deadline = registration.deadline;
+            match core::mem::replace(&mut registration.phase, Phase::Answered) {
+                Phase::Requested {
+                    spec,
+                    catalog,
+                    tables,
+                    names,
+                } => {
+                    let names: Vec<(&str, &str)> = names
+                        .iter()
+                        .map(|(schema, table)| (schema.as_str(), table.as_str()))
+                        .collect();
+                    let capture = source.capture_aligned(&names);
+                    let wake = Arc::clone(&self.registration_wake);
+                    let task = tokio::spawn(async move {
+                        let captured =
+                            crate::durable::read_capture(capture, &catalog, &tables).await;
+                        wake.notify_one();
+                        captured
+                    });
+                    registration.phase = Phase::Capturing { spec, task };
+                    return Ok(Read::Live(Some(deadline)));
+                }
+                Phase::Capturing { spec, task } if !task.is_finished() => {
+                    registration.phase = Phase::Capturing { spec, task };
+                    return Ok(Read::Live(Some(deadline)));
+                }
+                Phase::Capturing { spec, task } => match task.await {
+                    Ok(Ok(captured)) => registration.phase = Phase::Captured { spec, captured },
+                    Ok(Err(error)) => {
+                        registration.answer(Err(crate::durable::DurableCallError::Capture(error)));
+                    }
+                    Err(error) => std::panic::resume_unwind(error.into_panic()),
+                },
+                Phase::Captured { spec, captured } => {
+                    let boundary = captured.boundary;
+                    while let Some(deferred) = registration.deferred.front_mut() {
+                        let item = SourceItem::<PgChangeEvent, PgCommit, Src::Relation>::Commit(
+                            deferred.commit,
+                        );
+                        if Src::at_or_past(&item, boundary) {
+                            break;
+                        }
+                        Box::pin(self.finish_deferred(durable, deferred, source, on_event)).await?;
+                        registration.deferred.pop_front();
+                    }
+                    if registration.deferred.is_empty() {
+                        registration.phase = Phase::Captured { spec, captured };
+                        return Ok(Read::Before { boundary, deadline });
+                    }
+                    // A deferred commit at or past the consistent point proves every commit below it delivered.
+                    Box::pin(self.admit(durable, registration, spec, captured)).await;
+                }
+                Phase::Answered => {
+                    while let Some(deferred) = registration.deferred.front_mut() {
+                        Box::pin(self.finish_deferred(durable, deferred, source, on_event)).await?;
+                        registration.deferred.pop_front();
+                    }
+                    *slot = None;
+                    return Ok(Read::Live(None));
+                }
+            }
+        }
+    }
+
+    /// Admit the captured registration in flight, once the feed delivered every commit below its consistent point.
+    async fn admit_registration(&self) {
+        use crate::registration::Phase;
+        let Some(durable) = self.durable.get() else {
+            return;
+        };
+        let mut slot = self.registration.lock().await;
+        let Some(registration) = slot.as_mut() else {
+            return;
+        };
+        match core::mem::replace(&mut registration.phase, Phase::Answered) {
+            Phase::Captured { spec, captured } => {
+                Box::pin(self.admit(durable, registration, spec, captured)).await;
+            }
+            phase => registration.phase = phase,
+        }
+    }
+
+    /// Admit `spec` from `captured` at the engine's boundary and answer the registration's caller.
+    async fn admit(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        registration: &mut crate::registration::Registration,
+        spec: subql::SubscriptionRequest<subql::DefaultIds, Postgres>,
+        captured: crate::durable::Captured,
+    ) {
+        let outcome = if registration.lapsed() {
+            Err(crate::durable::DurableCallError::TimedOut)
+        } else {
+            durable
+                .lock()
+                .await
+                .admit(
+                    registration.owner,
+                    spec,
+                    captured.tables,
+                    registration.generation,
+                    || async move { self.materializer.lock().await.durable_compiler() },
+                )
+                .await
+        };
+        registration.answer(outcome);
+    }
+
+    /// Record `commit` as the log's last, through the durable engine's receipt when one is hosted, pausing delivery while the receipt cannot be written.
+    async fn close_transaction(
+        &self,
+        commit: PgCommit,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        let Some(durable) = self.durable.get() else {
+            return self.oplog.record_commit(commit).await.map_err(oplog_err);
+        };
+        let mut backoff = self.read_retry.start();
+        let mut paused = false;
+        // Held across the retries, so no acknowledgement or removal lands between a failed write and its settling.
+        let mut host = durable.lock().await;
+        let folded = loop {
+            // Boxed, so the ingest future stays small when no durable engine is hosted.
+            match Box::pin(host.fold(commit, || async move {
+                self.materializer.lock().await.durable_compiler()
+            }))
+            .await
+            {
+                Err(crate::durable::DurableHostError::Store(error)) if error.is_transient() => {
+                    let wait = backoff
+                        .next_wait()
+                        .unwrap_or_else(|| self.read_retry.max_backoff());
+                    if !paused {
+                        self.broadcast_control(ControlMessage::DeliveryPaused {
+                            cause: PauseCause::DatabaseUnreachable,
+                        })
+                        .await;
+                        paused = true;
+                    }
+                    on_event(ReconnectEvent::ReadRetrying {
+                        attempt: backoff.attempt(),
+                        backoff: wait,
+                        error: &error.to_string(),
+                    });
+                    // The read backoff is the retry schedule itself.
+                    tokio::time::sleep(wait).await;
+                }
+                folded => break folded,
+            }
+        };
+        drop(host);
+        if paused {
+            self.broadcast_control(ControlMessage::DeliveryResumed)
+                .await;
+        }
+        if let crate::durable::Folded::Replaced(error) = folded? {
+            tracing::error!(
+                %error,
+                "the durable engine could not fold a commit, so every waking query was retired"
+            );
+        }
+        Ok(())
     }
 
     /// Ingest CDC events, reconnecting the source with backoff when the stream
@@ -5257,7 +5715,7 @@ where
         mut on_event: impl FnMut(ReconnectEvent<'_>),
     ) -> Result<(), SessionError>
     where
-        Src: CdcSource<Event = PgChangeEvent, Commit = PgCommit>,
+        Src: crate::durable::AlignedFeed,
         Src::Relation: StreamSignal,
         Src::Error: core::fmt::Display,
         Connect: FnMut(ResumePoint) -> F,

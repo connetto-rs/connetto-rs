@@ -4,6 +4,8 @@ use subql::{CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, SourceItem};
 /// does with that event is the whole of what a run observes.
 pub(crate) struct OneEvent(pub(crate) Option<PgChangeEvent>);
 
+scripted_feed!(OneEvent);
+
 impl CdcSource for OneEvent {
     type Commit = PgCommit;
     type Event = PgChangeEvent;

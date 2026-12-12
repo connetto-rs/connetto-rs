@@ -24,6 +24,31 @@ use subql::{CdcSource, PgChangeEvent, PgSqliteEmuSource};
 
 use crate::one_event::OneEvent;
 
+/// The emulator as a feed the ingest loop reads.
+struct Emulated<'source>(&'source mut PgSqliteEmuSource);
+
+scripted_feed!(Emulated<'_>);
+
+impl CdcSource for Emulated<'_> {
+    type Commit = <PgSqliteEmuSource as CdcSource>::Commit;
+    type Event = <PgSqliteEmuSource as CdcSource>::Event;
+    type Relation = <PgSqliteEmuSource as CdcSource>::Relation;
+    type Error = <PgSqliteEmuSource as CdcSource>::Error;
+
+    fn next_item(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<subql::SourceItemOf<Self>>, Self::Error>> + Send {
+        self.0.next_item()
+    }
+
+    fn ack(
+        &mut self,
+        upto: subql::PgCommitPosition,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.0.ack(upto)
+    }
+}
+
 const PG_DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, data TEXT);";
 
 #[derive(Debug, thiserror::Error)]
@@ -339,7 +364,7 @@ async fn ingest_emits_auth_retry_events_and_broadcasts_pause_resume() {
         let manager = Arc::clone(&manager);
         async move {
             let _ = manager
-                .ingest(&mut source, &mut |event| {
+                .ingest(&mut Emulated(&mut source), &mut |event| {
                     if matches!(event, ReconnectEvent::AuthRetrying { .. }) {
                         retry_count_clone.fetch_add(1, Ordering::Relaxed);
                     }
@@ -558,7 +583,7 @@ async fn a_refusal_the_model_fixes_ends_ingest_instead_of_retrying() {
     let retries = AtomicU32::new(0);
     let ended = tokio::time::timeout(
         Duration::from_secs(10),
-        manager.ingest(&mut source, &mut |event| {
+        manager.ingest(&mut Emulated(&mut source), &mut |event| {
             if matches!(event, ReconnectEvent::AuthRetrying { .. }) {
                 retries.fetch_add(1, Ordering::Relaxed);
             }
@@ -713,7 +738,7 @@ async fn a_row_level_security_refusal_ends_ingest_instead_of_retrying() {
     let retries = AtomicU32::new(0);
     let ended = tokio::time::timeout(
         Duration::from_secs(10),
-        manager.ingest(&mut source, &mut |event| {
+        manager.ingest(&mut Emulated(&mut source), &mut |event| {
             if matches!(event, ReconnectEvent::AuthRetrying { .. }) {
                 retries.fetch_add(1, Ordering::Relaxed);
             }

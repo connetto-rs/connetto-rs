@@ -653,7 +653,14 @@ where
     /// The row subscriptions whose caller's kind shows some table only in
     /// part, by consumer, each with its subscription and that kind.
     partial_readers: HashMap<u64, (SubscriptionId, CallerKind)>,
+    /// The deployment read rules are judged by, which a durable compiler needs too.
+    deployment: Option<Box<Deployment>>,
+    /// The access rules last followed, applied to each durable compiler.
+    followed_rules: Option<FollowedRules>,
 }
+
+/// Applies the access rules a materializer last followed to a durable compiler.
+type FollowedRules = Arc<dyn Fn(&mut crate::durable::DurableCompiler) + Send + Sync>;
 
 /// The caller a subscription is planned for.
 #[derive(Clone, Copy, Debug)]
@@ -772,8 +779,8 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             private_tables.push((marker, crate::epoch::POLICY_CHANGES_TABLE));
         }
         let mut engine = SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});
-        if let Some(deployment) = deployment {
-            engine = engine.with_deployment(deployment);
+        if let Some(deployment) = &deployment {
+            engine = engine.with_deployment(deployment.clone());
         }
         Ok(Self {
             engine: AutoResolvingEngine::new(engine, AsyncMode::new(connector)),
@@ -792,7 +799,21 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             rules_snapshots: HashMap::new(),
             grants: None,
             partial_readers: HashMap::new(),
+            deployment: deployment.map(Box::new),
+            followed_rules: None,
         })
+    }
+
+    /// A compiler for the durable engine over the same catalog, deployment and followed access rules as this materializer's engine.
+    pub(crate) fn durable_compiler(&self) -> crate::durable::DurableCompiler {
+        let mut compiler = SubscriptionEngine::new(self.catalog.clone(), PostgreSqlDialect {});
+        if let Some(deployment) = &self.deployment {
+            compiler = compiler.with_deployment(Deployment::clone(deployment));
+        }
+        if let Some(follow) = &self.followed_rules {
+            follow(&mut compiler);
+        }
+        compiler
     }
 
     /// Register a subscription from `caller`'s SQLite-dialect `SELECT` and its
@@ -1487,8 +1508,17 @@ where
     }
 
     /// Replace the access rules under the dispatch gate.
-    pub(crate) fn follow_access_rules<R: DatabaseLike + 'static>(&mut self, rules: Arc<R>) {
+    pub(crate) fn follow_access_rules<R: DatabaseLike + Send + Sync + 'static>(
+        &mut self,
+        rules: Arc<R>,
+    ) {
         self.follow_grants(&*rules);
+        self.followed_rules = Some(Arc::new({
+            let rules = Arc::clone(&rules);
+            move |compiler: &mut crate::durable::DurableCompiler| {
+                compiler.follow_access_rules(Arc::clone(&rules));
+            }
+        }));
         self.engine.follow_access_rules(rules);
         self.rules_generation = self.rules_generation.wrapping_add(1);
     }

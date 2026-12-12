@@ -227,6 +227,8 @@ impl Oplog for FlakyAppend {
 /// cleanly, as a slot replaying what it was never acknowledged past would.
 struct Replay(VecDeque<SourceItem<PgChangeEvent, PgCommit, core::convert::Infallible>>);
 
+scripted_feed!(Replay);
+
 impl CdcSource for Replay {
     type Commit = PgCommit;
     type Event = PgChangeEvent;

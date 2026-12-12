@@ -646,6 +646,9 @@ pub enum StreamConnectError {
     /// The refusals an earlier process persisted could not be settled.
     #[error("settling earlier refusals: {0}")]
     Refusals(#[source] SessionError),
+    /// The durable engine could not be settled before streaming (R101).
+    #[error("settling the durable engine: {0}")]
+    Durable(#[source] SessionError),
 }
 
 /// Why [`ServerBuilder::serve`] stopped.
@@ -1374,6 +1377,8 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     owner_pool_size: u32,
     slot_lag_watch: Duration,
     drift_reconciliation: Duration,
+    durable_quota: usize,
+    durable_capture_deadline: Duration,
     sunset: Option<time::OffsetDateTime>,
     courier: bool,
     /// Boxed, so its credentials stay out of every `build` future.
@@ -1537,6 +1542,8 @@ impl ServerBuilder {
             owner_pool_size: 10,
             slot_lag_watch: Duration::from_secs(60),
             drift_reconciliation: Duration::from_secs(60),
+            durable_quota: crate::durable::DEFAULT_QUOTA,
+            durable_capture_deadline: crate::durable::DEFAULT_CAPTURE_DEADLINE,
             sunset: None,
             courier: false,
             push: None,
@@ -1585,6 +1592,8 @@ where
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
+            durable_quota,
+            durable_capture_deadline,
             sunset,
             courier,
             push,
@@ -1618,6 +1627,8 @@ where
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
+            durable_quota,
+            durable_capture_deadline,
             sunset,
             courier,
             push,
@@ -1693,6 +1704,20 @@ where
     #[must_use]
     pub fn drift_reconciliation(mut self, every: Duration) -> Self {
         self.drift_reconciliation = every;
+        self
+    }
+
+    /// Hold each waking query to `bytes` of retained state (R101).
+    #[must_use]
+    pub fn durable_quota(mut self, bytes: usize) -> Self {
+        self.durable_quota = bytes;
+        self
+    }
+
+    /// Give each waking-query registration `deadline` from its call to its admission (R101).
+    #[must_use]
+    pub fn durable_capture_deadline(mut self, deadline: Duration) -> Self {
+        self.durable_capture_deadline = deadline;
         self
     }
 
@@ -1909,6 +1934,8 @@ where
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
+            durable_quota,
+            durable_capture_deadline,
             sunset,
             courier,
             push,
@@ -2157,6 +2184,17 @@ where
             .build();
             (manager, write_side.boot_rules)
         };
+        let owners: Arc<dyn crate::durable::DurableOwners> = service.clone();
+        // The manager was built a moment ago, so nothing installed one before.
+        let _ = manager.install_durable(
+            crate::durable::DurableHost::new(
+                crate::durable::PgDurableStore::new(pool.clone(), oplog_table),
+                feed.slot.clone(),
+                owners,
+            )
+            .with_quota(durable_quota)
+            .with_capture_deadline(durable_capture_deadline),
+        );
         wire_manager(&manager, &service, &guard, &pool, &feed, boot_rules).await?;
         let status =
             device_identity.map(|config| install_device_identity::<D>(&manager, &service, config));
@@ -2403,6 +2441,10 @@ async fn prepare_change_log<D: ConnettoSchema>(
             column: "xid_horizon",
         },
         Artifact::Table(&xid_table),
+        Artifact::TableColumn {
+            table: &commit_table,
+            column: "first_receipt",
+        },
         // Writer frontiers and transaction-completion markers must reach ingestion.
         Artifact::PublishedTable {
             publication,
@@ -2413,6 +2455,7 @@ async fn prepare_change_log<D: ConnettoSchema>(
             table: D::Writers::SETTLED_TABLE,
         },
     ];
+    artifacts.extend(crate::durable::DURABLE_TABLES.map(Artifact::Table));
     // The enrolment table stands only with device identity, so its publication
     // is required only then (R77 decision 11).
     if device_identity {
@@ -2831,6 +2874,7 @@ async fn wire_manager<D: ConnettoSchema>(
         .await?;
     settle_epoch(manager, service, pool, check).await?;
     manager.settle_boot_rules(boot_rules).await?;
+    Box::pin(manager.settle_durable(check.system)).await?;
     Ok(())
 }
 
@@ -2915,6 +2959,9 @@ fn change_stream<D: ConnettoSchema>(
                     .follow_live_rules(Arc::clone(source.rules().database()))
                     .await
                     .map_err(StreamConnectError::Rules)?;
+                Box::pin(manager.settle_durable(check.system))
+                    .await
+                    .map_err(StreamConnectError::Durable)?;
                 let source = source.start().await?;
                 manager
                     .watch_guard(source.refusals())

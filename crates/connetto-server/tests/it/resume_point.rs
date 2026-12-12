@@ -90,6 +90,8 @@ struct Scripted {
     acks: Arc<Mutex<Vec<PgCommitPosition>>>,
 }
 
+scripted_feed!(Scripted);
+
 impl CdcSource for Scripted {
     type Commit = PgCommit;
     type Event = PgChangeEvent;

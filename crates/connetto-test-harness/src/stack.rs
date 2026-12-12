@@ -146,6 +146,7 @@ pub async fn provision(
     fixture
         .setup(&[
             connetto_server::epoch::EPOCH_DDL,
+            connetto_server::durable::DURABLE_DDL,
             connetto_server::epoch::POLICY_CHANGES_DDL,
         ])
         .await;
