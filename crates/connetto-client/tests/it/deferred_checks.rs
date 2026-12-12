@@ -5,6 +5,7 @@
 use connetto_client::{
     ClientBuilder, ClientError, Colleague, ConnettoConnection, Snapshot, SyncSchema,
 };
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use sqlite_diff_rs::{PatchSet, SimpleTable};
 
@@ -98,6 +99,29 @@ fn a_write_the_check_refuses_at_its_commit_rolls_back() {
     assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
 }
 
+/// An embedder committing its own write to the replica, as the relay hub
+/// does, runs the statements the connection hands it last in that
+/// transaction.
+#[test]
+fn an_embedder_commit_runs_the_checks_it_is_handed() {
+    let mut conn = replica();
+    let before_commit = conn
+        .before_commit()
+        .expect("the build declares a deferred check");
+    let refused = conn
+        .conn()
+        .transaction(|db| {
+            lone_parent(db)?;
+            db.batch_execute(&before_commit)
+        })
+        .expect_err("a parent without a child");
+    assert!(
+        refused.to_string().contains("a parent needs a child"),
+        "the check's own message refuses the write: {refused}"
+    );
+    assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
+}
+
 fn standalone() -> ConnettoConnection<Script> {
     let seed = zstd::encode_all(
         PatchSet::<SimpleTable, String, Vec<u8>>::new()
@@ -145,7 +169,9 @@ mod peer {
     use connetto_client::peer::PeerApplyOutcome;
 
     use super::super::peer_support::{author, captured, manifest, receiver};
-    use super::{CHECK, TABLES, parent_ids, parent_with_child};
+    use super::{
+        CHECK, TABLES, assert_refused_by_the_check, lone_parent, parent_ids, parent_with_child,
+    };
 
     const AUTHOR_DDL: &str = "CREATE TABLE parents (id INTEGER PRIMARY KEY); \
          CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL);";
@@ -175,5 +201,29 @@ mod peer {
             "the entry lands: {outcome:?}"
         );
         assert_eq!(parent_ids(receiver.conn()), [1]);
+    }
+
+    /// The author's side declares no check, so only the receiver's commit
+    /// judges the lone parent.
+    #[tokio::test]
+    async fn a_peer_entry_the_check_refuses_at_its_commit_lands_nothing() {
+        let [body] = captured(
+            AUTHOR_DDL,
+            [&|conn| {
+                conn.write(lone_parent)
+                    .expect("the author writes a lone parent");
+            }],
+        )
+        .await;
+        let (mut receiver, _) = receiver(TABLES, CHECK).await;
+        let refused = receiver
+            .apply_peer_entry(
+                &author("author-a", "peer-anna", Some("*")),
+                &manifest(7, &body),
+                &body,
+            )
+            .expect_err("a parent without a child");
+        assert_refused_by_the_check(&refused);
+        assert_eq!(parent_ids(receiver.conn()), [] as [i32; 0]);
     }
 }
