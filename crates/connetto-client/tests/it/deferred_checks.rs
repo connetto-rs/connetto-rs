@@ -175,7 +175,8 @@ fn a_colleague_write_the_check_refuses_at_its_commit_rolls_back() {
 /// The same check declared in the device-private tier, which commits with the
 /// replica's transaction.
 mod tier {
-    use connetto_client::{ClientBuilder, ConnettoConnection, SyncSchema};
+    use connetto_client::{ClientBuilder, ClientError, ConnettoConnection, SyncSchema};
+    use connetto_core::SchemaBundle;
 
     use super::super::support::{NeverDial, Script};
     use super::{CHECK, assert_lone_parent_rolls_back, assert_parent_with_child_commits};
@@ -207,12 +208,26 @@ CREATE TABLE children (id INT PRIMARY KEY, parent_id INT NOT NULL);
 CREATE INDEX children_parent ON children (parent_id);
 ";
 
-    /// The tier DDL as a build translates it, through the export the build
-    /// reads its tier history from, and the statements pg2sqlite has the
-    /// tier run before each commit.
+    /// `replica` with the tier DDL as a build translates it, through the
+    /// export the build reads its tier history from, and the statements
+    /// pg2sqlite has the tier run before each commit.
     fn schema(replica: &str) -> SyncSchema {
         use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
+        let before_commit = Pg2Sqlite::default()
+            .sql(&format!("{TIER}{CHECK}"))
+            .expect("parse the tier")
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect("translate the tier")
+            .before_commit
+            .into_iter()
+            .map(|statement| statement + ";")
+            .collect::<String>();
+        SyncSchema::new(bundle(replica).with_local_tier_before_commit(before_commit))
+    }
+
+    /// `replica` with the tier DDL as a build translates it.
+    fn bundle(replica: &str) -> SchemaBundle {
         let dir = tempfile::tempdir().expect("temp dir");
         let schema = dir.path().join("schema.sql");
         let tier = dir.path().join("tier.sql");
@@ -222,27 +237,14 @@ CREATE INDEX children_parent ON children (parent_id);
         let export = connetto_translate::export_tier(&schema, &tier, dir.path(), false)
             .expect("translate the tier");
         let tier_ddl = std::fs::read_to_string(export.path).expect("read the export");
-        let before_commit = Pg2Sqlite::default()
-            .sql(&tier_sql)
-            .expect("parse the tier")
-            .translate_to_sql(&Pg2SqliteOptions::default())
-            .expect("translate the tier")
-            .before_commit
-            .into_iter()
-            .map(|statement| statement + ";")
-            .collect::<String>();
-        let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
             replica,
             "",
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ))
-        .expect("translate the sources");
-        SyncSchema::new(
-            bundle
-                .with_local_tier(tier_ddl)
-                .with_local_tier_before_commit(before_commit),
-        )
+        .expect("translate the sources")
+        .with_local_tier(tier_ddl)
     }
 
     fn replica() -> ConnettoConnection<Script> {
@@ -259,6 +261,33 @@ CREATE INDEX children_parent ON children (parent_id);
     #[test]
     fn a_tier_write_the_check_refuses_at_its_commit_rolls_back() {
         assert_lone_parent_rolls_back(&mut replica());
+    }
+
+    #[test]
+    fn a_tier_write_the_check_refuses_on_a_replica_without_checks_rolls_back() {
+        let mut conn = ClientBuilder::new(schema(UNCHECKED), NeverDial::<Script>::default())
+            .open_driven()
+            .expect("open the replica and its tier");
+        assert_lone_parent_rolls_back(&mut conn);
+    }
+
+    /// A pre-commit statement the client cannot point at the tier's own queue
+    /// refuses the open, rather than running against the replica's.
+    #[test]
+    fn a_tier_statement_before_commit_outside_the_tier_refuses_the_open() {
+        for statement in ["UPDATE parents SET id = 2;", "DELETE FROM;"] {
+            let schema =
+                SyncSchema::new(bundle(UNCHECKED).with_local_tier_before_commit(statement));
+            let Err(refused) =
+                ClientBuilder::new(schema, NeverDial::<Script>::default()).open_driven()
+            else {
+                panic!("the open runs {statement} before the tier's commits");
+            };
+            assert!(
+                matches!(&refused, ClientError::Session(detail) if detail.contains(statement.trim_end_matches(';'))),
+                "the refusal names {statement}: {refused}"
+            );
+        }
     }
 
     /// A relay tab's mirror, which holds both tiers in main.

@@ -3862,13 +3862,6 @@ fn unquoted_identifier_end(sql: &str, pos: usize) -> Option<usize> {
         .or(Some(sql.len()))
 }
 
-/// One object's `CREATE` statement as SQLite keeps it in `sqlite_master`.
-#[derive(diesel::QueryableByName)]
-struct ObjectSql {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    sql: String,
-}
-
 /// The `CREATE` statement of every object the tier DDL `ddl` builds, in
 /// creation order, as SQLite keeps each one after running `ddl` on a scratch
 /// database with `functions` installed. SQLite splits the document, trigger
@@ -3876,19 +3869,19 @@ struct ObjectSql {
 /// already sets. Its own objects and a virtual table's shadow tables are left
 /// out, since creating the virtual table creates them.
 fn tier_objects(ddl: &str, functions: &SqlFunctions) -> Result<Vec<String>, ClientError> {
-    let mut scratch = SqliteConnection::establish(":memory:")
-        .map_err(|err| ClientError::Connect(err.to_string()))?;
-    functions
-        .install(&mut scratch)
-        .map_err(|err| ClientError::Session(err.to_string()))?;
+    let mut scratch = SqliteConnection::establish(":memory:").expect("an in-memory database opens");
+    functions.install(&mut scratch)?;
     scratch.batch_execute(ddl)?;
-    let objects: Vec<ObjectSql> = diesel::sql_query(
-        "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
-         AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' \
-         AND type = 'shadow') ORDER BY rowid",
+    let objects: Vec<SchemaDdlRow> = diesel::sql_query(
+        "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL \
+         AND name NOT LIKE 'sqlite_%' AND name NOT IN (SELECT name FROM pragma_table_list \
+         WHERE schema = 'main' AND type = 'shadow') ORDER BY rowid",
     )
     .load(&mut scratch)?;
-    Ok(objects.into_iter().map(|object| object.sql).collect())
+    Ok(objects
+        .into_iter()
+        .filter_map(|object| object.sql)
+        .collect())
 }
 
 /// The keywords before the object's name in each `CREATE` statement SQLite
@@ -3915,16 +3908,12 @@ fn in_tier_schema(statement: &str, pos: usize) -> Option<String> {
 /// instead of `main`. A trigger or an index names its table bare, and SQLite
 /// resolves a bare name in a trigger body or a view in the object's own
 /// database.
-fn qualify_tier_statement(statement: &str) -> Result<String, ClientError> {
+fn qualify_tier_statement(statement: &str) -> String {
     TIER_OBJECT_KEYWORDS
         .iter()
         .find_map(|keyword| after_keyword(statement, keyword))
         .and_then(|pos| in_tier_schema(statement, pos))
-        .ok_or_else(|| {
-            ClientError::Session(format!(
-                "the local tier DDL creates an object connetto cannot place in the tier: {statement}"
-            ))
-        })
+        .expect("SQLite keeps an object's CREATE statement as one of these keywords and its name")
 }
 
 /// The tier's pre-commit statements, each a `DELETE` from the queue its
@@ -6438,8 +6427,7 @@ where
         };
         if !ddl.trim().is_empty() {
             for statement in tier_objects(&ddl, &self.config.sql_functions)? {
-                self.db
-                    .batch_execute(&qualify_tier_statement(&statement)?)?;
+                self.db.batch_execute(&qualify_tier_statement(&statement))?;
             }
         }
         if let Some(plan) = plan {
