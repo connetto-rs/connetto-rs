@@ -276,6 +276,7 @@ pub struct SchemaBundle {
     schema_source: String,
     policies_source: String,
     local_tier_ddl: Option<String>,
+    local_tier_before_commit: String,
     copies: [Arc<ReplicaCopy>; 5],
     major: Major,
     tier_history: TierHistory,
@@ -472,6 +473,7 @@ impl SchemaBundle {
                 Vec::new(),
             ),
             local_tier_ddl,
+            local_tier_before_commit: String::new(),
             copies: CallerKind::ALL.map(|_| Arc::clone(&copy)),
             major,
             unset_settings: UnsetSettings::ALWAYS_BOUND,
@@ -561,6 +563,16 @@ impl SchemaBundle {
         &self.schema_source
     }
 
+    /// Return a copy of this bundle whose local tier runs `statements` before
+    /// each commit of a transaction writing it, the checks its deferred
+    /// constraint triggers queued, named as the tier names them when it is
+    /// the only database.
+    #[must_use]
+    pub fn with_local_tier_before_commit(mut self, statements: impl Into<String>) -> Self {
+        self.local_tier_before_commit = statements.into();
+        self
+    }
+
     /// The Postgres policy source document, as this bundle holds it.
     #[must_use]
     pub fn policies_source(&self) -> &str {
@@ -572,6 +584,14 @@ impl SchemaBundle {
     #[must_use]
     pub fn local_tier_ddl(&self) -> Option<&str> {
         self.local_tier_ddl.as_deref()
+    }
+
+    /// What a transaction writing the local tier runs before its commit,
+    /// named as the tier names it when it is the only database, empty when
+    /// the tier declares no deferred constraint trigger.
+    #[must_use]
+    pub fn local_tier_before_commit(&self) -> &str {
+        &self.local_tier_before_commit
     }
 
     /// The schema version this bundle presents at handshake.

@@ -164,6 +164,133 @@ fn a_colleague_write_the_check_refuses_at_its_commit_rolls_back() {
     assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
 }
 
+/// The same check declared in the device-private tier, which commits with the
+/// replica's transaction.
+mod tier {
+    use connetto_client::{ClientBuilder, ConnettoConnection, SyncSchema};
+
+    use super::super::support::{NeverDial, Script};
+    use super::{CHECK, assert_refused_by_the_check, lone_parent, parent_ids, parent_with_child};
+
+    /// A replica declaring a deferred check of its own, so its queue carries
+    /// the same name as the tier's.
+    const CHECKED: &str = "-- connetto:major 1
+CREATE TABLE items (id INT PRIMARY KEY);
+CREATE TABLE tags (id INT PRIMARY KEY, item_id INT NOT NULL);
+CREATE FUNCTION check_tag() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM tags WHERE item_id = NEW.id) THEN
+    RAISE EXCEPTION 'an item needs a tag';
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER items_tag_required AFTER INSERT ON items
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_tag();
+";
+
+    /// A replica declaring no deferred check, so only the tier's statements
+    /// drain the queue.
+    const UNCHECKED: &str = "-- connetto:major 1
+CREATE TABLE items (id INT PRIMARY KEY);
+";
+
+    const TIER: &str = "CREATE TABLE parents (id INT PRIMARY KEY);
+CREATE TABLE children (id INT PRIMARY KEY, parent_id INT NOT NULL);
+CREATE INDEX children_parent ON children (parent_id);
+";
+
+    /// The tier DDL as a build translates it, through the export the build
+    /// reads its tier history from, and the statements pg2sqlite has the
+    /// tier run before each commit.
+    fn schema(replica: &str) -> SyncSchema {
+        use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let schema = dir.path().join("schema.sql");
+        let tier = dir.path().join("tier.sql");
+        let tier_sql = format!("{TIER}{CHECK}");
+        std::fs::write(&schema, replica).expect("write the schema source");
+        std::fs::write(&tier, &tier_sql).expect("write the tier source");
+        let export = connetto_translate::export_tier(&schema, &tier, dir.path(), false)
+            .expect("translate the tier");
+        let tier_ddl = std::fs::read_to_string(export.path).expect("read the export");
+        let before_commit = Pg2Sqlite::default()
+            .sql(&tier_sql)
+            .expect("parse the tier")
+            .translate_to_sql(&Pg2SqliteOptions::default())
+            .expect("translate the tier")
+            .before_commit
+            .into_iter()
+            .map(|statement| statement + ";")
+            .collect::<String>();
+        let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            replica,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
+        .expect("translate the sources");
+        SyncSchema::new(
+            bundle
+                .with_local_tier(tier_ddl)
+                .with_local_tier_before_commit(before_commit),
+        )
+    }
+
+    fn replica() -> ConnettoConnection<Script> {
+        ClientBuilder::new(schema(CHECKED), NeverDial::<Script>::default())
+            .open_driven()
+            .expect("open the replica and its tier")
+    }
+
+    #[test]
+    fn a_tier_write_the_check_admits_at_its_commit_commits() {
+        let mut conn = replica();
+        conn.write(parent_with_child)
+            .expect("the child exists by the commit");
+        assert_eq!(parent_ids(conn.conn()), [1]);
+    }
+
+    #[test]
+    fn a_tier_write_the_check_refuses_at_its_commit_rolls_back() {
+        let mut conn = replica();
+        let refused = conn
+            .write(lone_parent)
+            .expect_err("a parent without a child");
+        assert_refused_by_the_check(&refused);
+        assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
+    }
+
+    /// A relay tab's mirror, which holds both tiers in main.
+    fn mirror() -> ConnettoConnection<Script> {
+        ClientBuilder::new(
+            schema(UNCHECKED).relay_mirror(),
+            NeverDial::<Script>::default(),
+        )
+        .with_client_id("tab")
+        .open_driven()
+        .expect("open the mirror")
+    }
+
+    #[test]
+    fn a_mirror_tier_write_the_check_admits_at_its_commit_commits() {
+        let mut conn = mirror();
+        conn.write(parent_with_child)
+            .expect("the child exists by the commit");
+        assert_eq!(parent_ids(conn.conn()), [1]);
+    }
+
+    #[test]
+    fn a_mirror_tier_write_the_check_refuses_at_its_commit_rolls_back() {
+        let mut conn = mirror();
+        let refused = conn
+            .write(lone_parent)
+            .expect_err("a parent without a child");
+        assert_refused_by_the_check(&refused);
+        assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
+    }
+}
+
 #[cfg(feature = "peer")]
 mod peer {
     use connetto_client::peer::PeerApplyOutcome;

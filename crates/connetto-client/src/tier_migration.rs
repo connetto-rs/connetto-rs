@@ -62,6 +62,9 @@ pub(crate) struct TierPlan {
     pub(crate) build: Major,
     /// The build's translated tier DDL, unqualified.
     pub(crate) ddl: String,
+    /// What a transaction writing the tier runs before its commit,
+    /// unqualified, empty when the tier declares no deferred check.
+    pub(crate) before_commit: String,
     /// The exported history the build carries.
     pub(crate) history: TierHistory,
     /// The application's data steps, keyed by the major each starts at.
@@ -315,6 +318,7 @@ mod tests {
         TierPlan {
             build: to,
             ddl: ddl.to_owned(),
+            before_commit: String::new(),
             history: TierHistory::new(from, Some(from), vec![TierBoundary::new(from, generated)]),
             steps: Arc::new(BTreeMap::new()),
         }
@@ -360,6 +364,7 @@ mod tests {
         let plan = TierPlan {
             build: major(2),
             ddl: TIER_V2.to_owned(),
+            before_commit: String::new(),
             history: TierHistory::new(major(1), Some(major(1)), Vec::new()),
             steps: Arc::new(steps),
         };
@@ -471,6 +476,7 @@ mod tests {
         let plan = TierPlan {
             build: major(2),
             ddl: TIER_V2.to_owned(),
+            before_commit: String::new(),
             history: TierHistory::new(
                 major(u32::MAX),
                 Some(major(u32::MAX)),

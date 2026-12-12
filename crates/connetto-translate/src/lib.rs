@@ -924,6 +924,7 @@ pub fn export_tier(
 
 struct TranslatedTier {
     ddl: String,
+    before_commit: String,
     functions: Vec<HelperFunction<String>>,
     helpers: Vec<(String, String)>,
 }
@@ -946,6 +947,7 @@ fn translate_tier(tier_sql: &str) -> Result<TranslatedTier, SchemaError> {
     validate(&ddl, "local tier", &functions)?;
     Ok(TranslatedTier {
         ddl,
+        before_commit: before_commit(&report.script),
         functions,
         helpers: helper_tables(manifest.helpers, "connetto_local").collect(),
     })
@@ -1115,6 +1117,7 @@ pub(crate) fn emit_to<K: CapabilityKey>(
         let history = boundary::tier_history(tier.history(), bundle.major(), &translated.ddl)?;
         bundle = bundle
             .with_local_tier(translated.ddl)
+            .with_local_tier_before_commit(translated.before_commit)
             .with_tier_history(history)?;
     }
     std::fs::write(out_dir.join("connetto-cap-policies.sql"), &cap)?;
@@ -1475,7 +1478,11 @@ fn render(bundle: &SchemaBundle, cap: &str) -> String {
         None => "pub const LOCAL_TIER_DDL: Option<&str> = None;".to_string(),
     };
     let history = if bundle.local_tier_ddl().is_some() {
-        history_call(bundle.tier_history())
+        format!(
+            ".with_local_tier_before_commit({})\n{}",
+            raw_literal(bundle.local_tier_before_commit()),
+            history_call(bundle.tier_history())
+        )
     } else {
         String::new()
     };

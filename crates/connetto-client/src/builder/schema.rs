@@ -1,5 +1,6 @@
 //! The schema half of a client build.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -167,6 +168,7 @@ impl SyncSchema {
         self.local_tier_ddl().map(|ddl| TierPlan {
             build: self.bundle.major(),
             ddl: ddl.to_owned(),
+            before_commit: self.bundle.local_tier_before_commit().to_owned(),
             history: self.bundle.tier_history().clone(),
             steps: Arc::new(self.tier_steps.clone()),
         })
@@ -214,10 +216,19 @@ impl SyncSchema {
         self.copy().connection_ddl()
     }
 
-    /// What a transaction writing the replica runs before its commit.
+    /// What a transaction writing the replica runs before its commit. A relay
+    /// tab's mirror holds the tier in main, where both documents share one
+    /// queue, so it runs the tier's statements too. The attached tier's own
+    /// statements are added once it is attached.
     #[must_use]
-    pub fn before_commit(&self) -> &str {
-        self.copy().before_commit()
+    pub fn before_commit(&self) -> Cow<'_, str> {
+        let replica = self.copy().before_commit();
+        let tier = self.bundle.local_tier_before_commit();
+        if self.mirror_ddl.is_none() || tier.is_empty() {
+            Cow::Borrowed(replica)
+        } else {
+            Cow::Owned(format!("{replica}\n{tier}"))
+        }
     }
 
     /// Which caller settings the deployment's policies may find unset, which

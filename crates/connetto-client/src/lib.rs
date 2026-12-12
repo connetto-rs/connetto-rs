@@ -1304,8 +1304,8 @@ impl ClientConfig {
         }
         self.connection_ddl =
             (!schema.connection_ddl().is_empty()).then(|| Arc::from(schema.connection_ddl()));
-        self.before_commit =
-            (!schema.before_commit().is_empty()).then(|| Arc::from(schema.before_commit()));
+        let before_commit = schema.before_commit();
+        self.before_commit = (!before_commit.is_empty()).then(|| Arc::from(before_commit));
         self.unset = schema.unset_settings();
         self.kind = schema.kind();
         self.withheld = schema.withheld_tables();
@@ -3862,33 +3862,92 @@ fn unquoted_identifier_end(sql: &str, pos: usize) -> Option<usize> {
         .or(Some(sql.len()))
 }
 
-/// `s` without `prefix`, matched case-insensitively, or `None`. Byte-indexed
-/// through `get` so a multibyte character at the boundary cannot panic.
-fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())
-        .filter(|head| head.eq_ignore_ascii_case(prefix))
-        .map(|_| &s[prefix.len()..])
+/// One object's `CREATE` statement as SQLite keeps it in `sqlite_master`.
+#[derive(diesel::QueryableByName)]
+struct ObjectSql {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    sql: String,
 }
 
-/// Requalify one `CREATE TABLE` statement into the local tier schema, so an
-/// unqualified DDL document lands in the attached database instead of `main`.
-/// A `PRAGMA` names no table and passes through as connection state.
+/// The `CREATE` statement of every object the tier DDL `ddl` builds, in
+/// creation order, as SQLite keeps each one after running `ddl` on a scratch
+/// database with `functions` installed. SQLite splits the document, trigger
+/// bodies included, and drops its `PRAGMA`s, which the replica connection
+/// already sets. Its own objects and a virtual table's shadow tables are left
+/// out, since creating the virtual table creates them.
+fn tier_objects(ddl: &str, functions: &SqlFunctions) -> Result<Vec<String>, ClientError> {
+    let mut scratch = SqliteConnection::establish(":memory:")
+        .map_err(|err| ClientError::Connect(err.to_string()))?;
+    functions
+        .install(&mut scratch)
+        .map_err(|err| ClientError::Session(err.to_string()))?;
+    scratch.batch_execute(ddl)?;
+    let objects: Vec<ObjectSql> = diesel::sql_query(
+        "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+         AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' \
+         AND type = 'shadow') ORDER BY rowid",
+    )
+    .load(&mut scratch)?;
+    Ok(objects.into_iter().map(|object| object.sql).collect())
+}
+
+/// The keywords before the object's name in each `CREATE` statement SQLite
+/// keeps, which normalizes their spacing and drops `IF NOT EXISTS`.
+const TIER_OBJECT_KEYWORDS: [&str; 6] = [
+    "CREATE TABLE",
+    "CREATE VIRTUAL TABLE",
+    "CREATE INDEX",
+    "CREATE UNIQUE INDEX",
+    "CREATE TRIGGER",
+    "CREATE VIEW",
+];
+
+/// `statement` with the object name starting at `pos` placed in the local
+/// tier schema, or `None` when no name starts there.
+fn in_tier_schema(statement: &str, pos: usize) -> Option<String> {
+    let name = object_path_range(statement, skip_ws(statement, pos))?;
+    let qualified = format!("{LOCAL_SCHEMA}.{}", &statement[name.clone()]);
+    Some(replace_range(statement, name, &qualified))
+}
+
+/// Requalify one object's `CREATE` statement, as [`tier_objects`] reads it,
+/// into the local tier schema, so the tier lands in the attached database
+/// instead of `main`. A trigger or an index names its table bare, and SQLite
+/// resolves a bare name in a trigger body or a view in the object's own
+/// database.
 fn qualify_tier_statement(statement: &str) -> Result<String, ClientError> {
-    if strip_ci(statement, "PRAGMA").is_some() {
-        return Ok(statement.to_owned());
-    }
-    let rest = strip_ci(statement, "CREATE TABLE").ok_or_else(|| {
-        ClientError::Session(format!(
-            "local tier DDL supports only CREATE TABLE and PRAGMA statements, got: {statement}"
-        ))
-    })?;
-    let (if_not_exists, name_part) = match strip_ci(rest.trim_start(), "IF NOT EXISTS") {
-        Some(after) => ("IF NOT EXISTS ", after.trim_start()),
-        None => ("", rest.trim_start()),
-    };
-    Ok(format!(
-        "CREATE TABLE {if_not_exists}{LOCAL_SCHEMA}.{name_part}"
-    ))
+    TIER_OBJECT_KEYWORDS
+        .iter()
+        .find_map(|keyword| after_keyword(statement, keyword))
+        .and_then(|pos| in_tier_schema(statement, pos))
+        .ok_or_else(|| {
+            ClientError::Session(format!(
+                "the local tier DDL creates an object connetto cannot place in the tier: {statement}"
+            ))
+        })
+}
+
+/// The tier's pre-commit statements, each a `DELETE` from the queue its
+/// deferred constraint triggers fill, named into the local tier schema, since
+/// the replica may hold a queue of the same name.
+fn qualify_tier_before_commit(statements: &str) -> Result<String, ClientError> {
+    statements
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .map(|statement| {
+            after_keyword(statement, "DELETE FROM")
+                .and_then(|pos| in_tier_schema(statement, pos))
+                .map(|qualified| format!("{qualified};"))
+                .ok_or_else(|| {
+                    ClientError::Session(format!(
+                        "the local tier runs a statement before its commit that connetto cannot \
+                         place in the tier: {statement}"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|statements| statements.join("\n"))
 }
 
 /// A one-column existence probe, for asking whether a row is still covered.
@@ -6330,6 +6389,15 @@ where
             }
             Tier::Create { path, ddl } => self.create_tier(path, Some(ddl), key)?,
         }
+        if let Some(plan) = &self.config.tier_plan
+            && !plan.before_commit.is_empty()
+        {
+            let tier = qualify_tier_before_commit(&plan.before_commit)?;
+            self.config.before_commit = Some(Arc::from(match &self.config.before_commit {
+                Some(replica) => format!("{replica}\n{tier}"),
+                None => tier,
+            }));
+        }
         self.local_tables = local_tier_tables(&mut self.db)?;
         self.internal_tables.insert(
             LOCAL_SCHEMA.to_owned(),
@@ -6368,8 +6436,11 @@ where
             (None, Some(plan)) => plan.ddl.clone(),
             (None, None) => String::new(),
         };
-        for statement in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            self.db.batch_execute(&qualify_tier_statement(statement)?)?;
+        if !ddl.trim().is_empty() {
+            for statement in tier_objects(&ddl, &self.config.sql_functions)? {
+                self.db
+                    .batch_execute(&qualify_tier_statement(&statement)?)?;
+            }
         }
         if let Some(plan) = plan {
             tier_migration::stamp(&mut self.db, LOCAL_SCHEMA, plan.build)?;
