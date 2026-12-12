@@ -574,8 +574,11 @@ async fn an_introduced_tier_whose_ddl_is_not_runnable_is_refused() {
     );
 
     match open(&dir, broken).await {
-        Err(ClientError::Session(message)) => {
-            assert!(message.contains("CREATE TABLE"), "{message}");
+        Err(ClientError::Db(error)) => {
+            assert!(
+                error.to_string().contains("no such table: notes"),
+                "{error}"
+            );
         }
         Err(other) => panic!("expected the DDL refusal, got {other:?}"),
         Ok(_) => panic!("a build whose tier DDL is not runnable opened"),
