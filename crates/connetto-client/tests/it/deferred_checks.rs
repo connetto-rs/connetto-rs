@@ -79,24 +79,32 @@ fn replica() -> ConnettoConnection<Script> {
         .expect("open the replica")
 }
 
-/// The check runs at the commit, once the child inserted after its parent
-/// exists.
-#[test]
-fn a_write_the_check_admits_at_its_commit_commits() {
-    let mut conn = replica();
+/// The check runs at `conn`'s commit, once the child inserted after its
+/// parent exists, so the parent stays.
+fn assert_parent_with_child_commits(conn: &mut ConnettoConnection<Script>) {
     conn.write(parent_with_child)
         .expect("the child exists by the commit");
     assert_eq!(parent_ids(conn.conn()), [1]);
 }
 
-#[test]
-fn a_write_the_check_refuses_at_its_commit_rolls_back() {
-    let mut conn = replica();
+/// The check refuses a lone parent at `conn`'s commit with its own message,
+/// and the write rolls back.
+fn assert_lone_parent_rolls_back(conn: &mut ConnettoConnection<Script>) {
     let refused = conn
         .write(lone_parent)
         .expect_err("a parent without a child");
     assert_refused_by_the_check(&refused);
     assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
+}
+
+#[test]
+fn a_write_the_check_admits_at_its_commit_commits() {
+    assert_parent_with_child_commits(&mut replica());
+}
+
+#[test]
+fn a_write_the_check_refuses_at_its_commit_rolls_back() {
+    assert_lone_parent_rolls_back(&mut replica());
 }
 
 /// An embedder committing its own write to the replica, as the relay hub
@@ -170,7 +178,7 @@ mod tier {
     use connetto_client::{ClientBuilder, ConnettoConnection, SyncSchema};
 
     use super::super::support::{NeverDial, Script};
-    use super::{CHECK, assert_refused_by_the_check, lone_parent, parent_ids, parent_with_child};
+    use super::{CHECK, assert_lone_parent_rolls_back, assert_parent_with_child_commits};
 
     /// A replica declaring a deferred check of its own, so its queue carries
     /// the same name as the tier's.
@@ -245,20 +253,12 @@ CREATE INDEX children_parent ON children (parent_id);
 
     #[test]
     fn a_tier_write_the_check_admits_at_its_commit_commits() {
-        let mut conn = replica();
-        conn.write(parent_with_child)
-            .expect("the child exists by the commit");
-        assert_eq!(parent_ids(conn.conn()), [1]);
+        assert_parent_with_child_commits(&mut replica());
     }
 
     #[test]
     fn a_tier_write_the_check_refuses_at_its_commit_rolls_back() {
-        let mut conn = replica();
-        let refused = conn
-            .write(lone_parent)
-            .expect_err("a parent without a child");
-        assert_refused_by_the_check(&refused);
-        assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
+        assert_lone_parent_rolls_back(&mut replica());
     }
 
     /// A relay tab's mirror, which holds both tiers in main.
@@ -274,20 +274,12 @@ CREATE INDEX children_parent ON children (parent_id);
 
     #[test]
     fn a_mirror_tier_write_the_check_admits_at_its_commit_commits() {
-        let mut conn = mirror();
-        conn.write(parent_with_child)
-            .expect("the child exists by the commit");
-        assert_eq!(parent_ids(conn.conn()), [1]);
+        assert_parent_with_child_commits(&mut mirror());
     }
 
     #[test]
     fn a_mirror_tier_write_the_check_refuses_at_its_commit_rolls_back() {
-        let mut conn = mirror();
-        let refused = conn
-            .write(lone_parent)
-            .expect_err("a parent without a child");
-        assert_refused_by_the_check(&refused);
-        assert_eq!(parent_ids(conn.conn()), [] as [i32; 0]);
+        assert_lone_parent_rolls_back(&mut mirror());
     }
 }
 
