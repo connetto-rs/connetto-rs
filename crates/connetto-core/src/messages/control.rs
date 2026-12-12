@@ -92,6 +92,10 @@ use super::{
         CourierAnswer, CourierAuditAnswer, CourierAuditCancel, CourierAuditRequest, CourierNotice,
         CourierNoticeAck, CourierRange,
     },
+    durable::{
+        DurableAcknowledge, DurableAnswer, DurableDeclare, DurableEnd, DurableList,
+        DurableListAnswer, DurableRetired,
+    },
     enrolment::{
         DeviceRevokedAck, DevicesList, DevicesRequest, EnrolChallenge, EnrolChallengeRequest,
         EnrolGrant, EnrolRefused, EnrolRequest, RevocationUpdate, RevokeDeviceRequest,
@@ -250,6 +254,25 @@ pub enum ControlMessage {
     /// Client reports whether it is in the foreground, only on a server whose
     /// acknowledgement offered push.
     Presence(Presence),
+
+    /// Client declares a waking query, only on a server whose
+    /// acknowledgement offered durable declarations (R101).
+    DurableDeclare(DurableDeclare),
+    /// Client releases a declaration's live instance.
+    DurableRelease(DurableEnd),
+    /// Client moves a declaration's live instance to `Kept`, ending it at the
+    /// server and keeping the declaration on the client.
+    DurableKeep(DurableEnd),
+    /// Server answers a declaration, a release or a move to `Kept`.
+    DurableAnswer(DurableAnswer),
+    /// Client lists its waking declarations at attach.
+    DurableList(DurableList),
+    /// Server answers the list.
+    DurableListAnswer(DurableListAnswer),
+    /// Server tells the session an instance of its retired.
+    DurableRetired(DurableRetired),
+    /// Client acknowledges an instance's changes through a boundary.
+    DurableAcknowledge(DurableAcknowledge),
 
     /// Non-fatal error attached to a specific request.
     NonFatalError(NonFatalError),

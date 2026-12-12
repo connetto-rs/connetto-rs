@@ -174,6 +174,7 @@ fn handshake_and_ack_round_trip() {
             sunset_at_secs: None,
             courier: false,
             push: false,
+            durable: false,
             initial_credits: 128,
             writer,
         }));

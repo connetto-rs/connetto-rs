@@ -28,7 +28,7 @@ use subql::{
 
 use super::durable_boot::{ITEMS, SYSTEM, compiler, host, live, retired};
 use super::durable_ingest::insert;
-use super::durable_store::{commit, fresh, owner};
+use super::durable_store::{commit, declaration, fresh, owner};
 
 /// The rows of `items` at the boundary, one row `(1, 5)`.
 fn items() -> Vec<ReplayTable<Postgres>> {
@@ -81,6 +81,7 @@ async fn admit_for(
 ) -> Result<u64, DurableCallError> {
     host.admit(
         owner(caller),
+        &declaration(),
         costs(u64::from(caller)),
         tables,
         generation,
@@ -368,7 +369,7 @@ async fn a_registration_through_the_feed_answers_the_whole_table() {
     });
 
     let instance = manager
-        .register_durable(owner(1), costs_of(log))
+        .register_durable(owner(1), declaration(), costs_of(log))
         .await
         .expect("register");
     writer.await.expect("writer");
@@ -406,7 +407,9 @@ async fn a_registration_past_its_deadline_stores_nothing_and_the_feed_continues(
         .await;
 
     assert!(matches!(
-        manager.register_durable(owner(1), costs_of(log)).await,
+        manager
+            .register_durable(owner(1), declaration(), costs_of(log))
+            .await,
         Err(DurableCallError::TimedOut)
     ));
     let store = PgDurableStore::new(fixture.admin().clone(), log);
@@ -415,7 +418,7 @@ async fn a_registration_past_its_deadline_stores_nothing_and_the_feed_continues(
     drop(blocker);
 
     let instance = manager
-        .register_durable(owner(1), costs_of(log))
+        .register_durable(owner(1), declaration(), costs_of(log))
         .await
         .expect("register after the blocker ended");
     let before = store.wal_insert_position().await.expect("insert position");
@@ -438,7 +441,7 @@ async fn the_owner_acknowledges_and_removes_its_instance_through_the_manager() {
     let log = "r101_register_calls";
     let (manager, ingest, oplog, _) = feed(&fixture, log, Duration::from_secs(30)).await;
     let instance = manager
-        .register_durable(owner(1), costs_of(log))
+        .register_durable(owner(1), declaration(), costs_of(log))
         .await
         .expect("register");
     let store = PgDurableStore::new(fixture.admin().clone(), log);
@@ -463,7 +466,7 @@ async fn the_owner_acknowledges_and_removes_its_instance_through_the_manager() {
         Err(DurableCallError::Denied(denied)) if denied == instance
     ));
     assert!(matches!(
-        manager.remove_durable(owner(2), instance).await,
+        manager.remove_durable(owner(2), instance, Retirement::Released).await,
         Err(DurableCallError::Denied(denied)) if denied == instance
     ));
     manager
@@ -472,7 +475,7 @@ async fn the_owner_acknowledges_and_removes_its_instance_through_the_manager() {
         .expect("acknowledge");
     assert_eq!(store.unread().await.expect("unread"), BTreeMap::new());
     manager
-        .remove_durable(owner(1), instance)
+        .remove_durable(owner(1), instance, Retirement::Released)
         .await
         .expect("remove");
     assert_eq!(
@@ -489,7 +492,7 @@ async fn a_receipt_the_store_refuses_for_a_while_folds_once_it_answers() {
     let log = "r101_register_retry";
     let (manager, ingest, oplog, retries) = feed(&fixture, log, Duration::from_secs(30)).await;
     let instance = manager
-        .register_durable(owner(1), costs_of(log))
+        .register_durable(owner(1), declaration(), costs_of(log))
         .await
         .expect("register");
     // The next two receipt writes fail as a serialization failure does.
@@ -569,7 +572,9 @@ async fn a_failed_capture_is_the_answer_and_stores_nothing() {
     });
 
     assert!(matches!(
-        manager.register_durable(owner(1), costs_of(log)).await,
+        manager
+            .register_durable(owner(1), declaration(), costs_of(log))
+            .await,
         Err(DurableCallError::Capture(_))
     ));
     assert_eq!(

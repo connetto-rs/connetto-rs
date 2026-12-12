@@ -120,6 +120,7 @@ fn state() -> State {
         enrol_challenge: None,
         courier: None,
         notices: HashMap::new(),
+        durable_calls: None,
     }
 }
 

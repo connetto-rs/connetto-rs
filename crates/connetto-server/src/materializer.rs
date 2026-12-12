@@ -891,6 +891,44 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         Ok(pg.to_string())
     }
 
+    /// The durable request for the translated waking query `pg_sql` with `binds`, read as `caller` and stating `seed`, whose read rule subql folds into its filter (R101).
+    ///
+    /// The query is refused exactly as a live subscription of it by the same caller would be, which a registration tried and withdrawn at once settles.
+    ///
+    /// # Errors
+    ///
+    /// [`MaterializerError`] when the query reads a refused table, reads what the caller's kind may not, or does not register.
+    pub(crate) fn durable_request(
+        &mut self,
+        consumer_id: u64,
+        caller: RequestCaller<'_>,
+        pg_sql: &str,
+        binds: &[SqliteValue],
+        seed: TermSeed,
+    ) -> Result<SubscriptionRequest<DefaultIds, Postgres>, MaterializerError> {
+        let reads = read_tables(&self.catalog, pg_sql);
+        if let Some(name) = reads
+            .iter()
+            .filter_map(|id| catalog_helpers::table_name::<Postgres, _>(&self.catalog, *id))
+            .find(|name| self.refused.refuses(name))
+        {
+            return Err(MaterializerError::RefusedRead(name));
+        }
+        let request = seeded(
+            self.request(consumer_id, Some(caller), pg_sql)
+                .binds(wire_binds(binds)),
+            Some(seed),
+        );
+        let registered = self.register_request(
+            consumer_id,
+            request.clone(),
+            ReadBudget::new(core::time::Duration::from_secs(5)),
+            Some((caller.kind, reads.as_slice())),
+        )?;
+        self.unregister(registered.subscription_id());
+        Ok(request)
+    }
+
     /// The client-dialect name of the deployment's identity function, or
     /// `None` for a deployment serving no membership term.
     #[must_use]
@@ -2934,19 +2972,6 @@ where
         budget: ReadBudget,
         viewer: Option<crate::reexec::ConnettoReadSetup>,
     ) -> Result<Registration, MaterializerError> {
-        let seeded = |mut request: SubscriptionRequest<DefaultIds, Postgres>,
-                      seed: Option<TermSeed>| {
-            if let Some(seed) = seed {
-                if let Some(subscriber) = seed.subscriber {
-                    request = request.subscriber(subscriber);
-                }
-                request = request.subjects(seed.subjects);
-                for (columns, rows) in seed.term_values {
-                    request = request.term_values(columns, rows);
-                }
-            }
-            request
-        };
         let reads = read_tables(&self.catalog, pg_sql);
         if let Some(name) = reads
             .iter()
@@ -3101,6 +3126,23 @@ fn relation_target(name: &sqlparser::ast::ObjectName) -> Option<TargetName<'_>> 
         }
         _ => None,
     }
+}
+
+/// `request` stating the caller and membership values `seed` carries, unchanged without one.
+fn seeded(
+    mut request: SubscriptionRequest<DefaultIds, Postgres>,
+    seed: Option<TermSeed>,
+) -> SubscriptionRequest<DefaultIds, Postgres> {
+    if let Some(seed) = seed {
+        if let Some(subscriber) = seed.subscriber {
+            request = request.subscriber(subscriber);
+        }
+        request = request.subjects(seed.subjects);
+        for (columns, rows) in seed.term_values {
+            request = request.term_values(columns, rows);
+        }
+    }
+    request
 }
 
 /// The catalog tables a Postgres `SELECT` names.

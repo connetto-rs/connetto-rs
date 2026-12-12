@@ -283,6 +283,7 @@ pub(crate) fn handshake_ack(
         writer,
         courier,
         push: false,
+        durable: false,
     })
 }
 

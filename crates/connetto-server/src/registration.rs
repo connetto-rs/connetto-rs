@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::SessionId;
-use crate::durable::{CaptureError, Captured, DurableCallError};
+use crate::durable::{CaptureError, Captured, Declaration, DurableCallError};
 
 /// How long a caller waits past its registration's deadline for an admission already under way to answer.
 pub(crate) const GRACE: Duration = Duration::from_secs(10);
@@ -69,10 +69,16 @@ pub(crate) enum Phase {
     Answered,
 }
 
+/// Who registers, and what they declared.
+pub(crate) struct Registrant {
+    pub(crate) owner: SessionId,
+    pub(crate) declaration: Declaration,
+}
+
 /// The one registration in flight.
 pub(crate) struct Registration {
     request: u64,
-    pub(crate) owner: SessionId,
+    pub(crate) registrant: Registrant,
     /// The engine generation the dependencies were read from.
     pub(crate) generation: u64,
     /// The WAL insert position read before arming, which every commit deferred lies at or past.
@@ -86,10 +92,10 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
-    /// A registration of `owner` armed in `requested`, answering request `request` through the receiver handed back.
+    /// A registration of `registrant` armed in `requested`, answering request `request` through the receiver handed back.
     pub(crate) fn new(
         request: u64,
-        owner: SessionId,
+        registrant: Registrant,
         requested: Phase,
         generation: u64,
         floor: PgLsn,
@@ -99,7 +105,7 @@ impl Registration {
         let (reply, answer) = oneshot::channel();
         let registration = Self {
             request,
-            owner,
+            registrant,
             generation,
             floor,
             deadline,

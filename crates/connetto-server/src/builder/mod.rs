@@ -1379,6 +1379,7 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     drift_reconciliation: Duration,
     durable_quota: usize,
     durable_capture_deadline: Duration,
+    durable_instance_limit: u64,
     sunset: Option<time::OffsetDateTime>,
     courier: bool,
     /// Boxed, so its credentials stay out of every `build` future.
@@ -1544,6 +1545,7 @@ impl ServerBuilder {
             drift_reconciliation: Duration::from_secs(60),
             durable_quota: crate::durable::DEFAULT_QUOTA,
             durable_capture_deadline: crate::durable::DEFAULT_CAPTURE_DEADLINE,
+            durable_instance_limit: crate::durable::DEFAULT_INSTANCE_LIMIT,
             sunset: None,
             courier: false,
             push: None,
@@ -1594,6 +1596,7 @@ where
             drift_reconciliation,
             durable_quota,
             durable_capture_deadline,
+            durable_instance_limit,
             sunset,
             courier,
             push,
@@ -1629,6 +1632,7 @@ where
             drift_reconciliation,
             durable_quota,
             durable_capture_deadline,
+            durable_instance_limit,
             sunset,
             courier,
             push,
@@ -1718,6 +1722,13 @@ where
     #[must_use]
     pub fn durable_capture_deadline(mut self, deadline: Duration) -> Self {
         self.durable_capture_deadline = deadline;
+        self
+    }
+
+    /// Let each session hold at most `limit` live waking queries (R101).
+    #[must_use]
+    pub fn durable_instance_limit(mut self, limit: u64) -> Self {
+        self.durable_instance_limit = limit;
         self
     }
 
@@ -1936,6 +1947,7 @@ where
             drift_reconciliation,
             durable_quota,
             durable_capture_deadline,
+            durable_instance_limit,
             sunset,
             courier,
             push,
@@ -2193,7 +2205,8 @@ where
                 owners,
             )
             .with_quota(durable_quota)
-            .with_capture_deadline(durable_capture_deadline),
+            .with_capture_deadline(durable_capture_deadline)
+            .with_instance_limit(durable_instance_limit),
         );
         wire_manager(&manager, &service, &guard, &pool, &feed, boot_rules).await?;
         let status =

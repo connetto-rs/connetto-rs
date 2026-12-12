@@ -86,8 +86,10 @@ async fn acknowledge(
 }
 
 async fn remove(host: &mut DurableHost, caller: u8, instance: u64) -> Result<(), DurableCallError> {
-    host.remove(owner(caller), instance, || async { compiler(ITEMS) })
-        .await
+    host.remove(owner(caller), instance, Retirement::Released, || async {
+        compiler(ITEMS)
+    })
+    .await
 }
 
 /// The owner's acknowledgement clears evidence it covers and keeps newer evidence and other instances' evidence.

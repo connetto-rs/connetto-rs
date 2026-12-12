@@ -222,6 +222,7 @@ mod tests {
             sunset_at_secs: None,
             courier: false,
             push: false,
+            durable: false,
             initial_credits: 64,
             writer: Some(WriterGrant {
                 number: 3,

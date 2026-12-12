@@ -56,6 +56,7 @@ async fn ack_handshake(server: &mut LoopbackTransport, session: &str) -> bool {
             sunset_at_secs: None,
             courier: false,
             push: false,
+            durable: false,
             initial_credits: 64,
             writer: Some(WriterGrant {
                 number: 1,

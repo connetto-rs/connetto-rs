@@ -3,8 +3,8 @@
 //! Needs Docker: the fixture starts its own Postgres.
 
 use connetto_server::durable::{
-    DurableReceipt, DurableStoreError, PgDurableStore, ReceiptEffect, Retirement, StoredDurable,
-    StoredInstance, StoredReceipt,
+    Declaration, DurableReceipt, DurableStoreError, PgDurableStore, ReceiptEffect, Retirement,
+    StoredDurable, StoredInstance, StoredReceipt,
 };
 use connetto_server::{Oplog, OplogConfig, PgOplog, SessionId};
 use connetto_test_harness::Fixture;
@@ -31,6 +31,16 @@ pub(super) fn commit(lsn: u64, xid: u32) -> PgCommit {
 
 pub(super) fn owner(byte: u8) -> SessionId {
     SessionId::from_uuid(uuid::Uuid::from_bytes([byte; 16]))
+}
+
+/// The declaration every instance here is admitted as.
+pub(super) fn declaration() -> Declaration {
+    Declaration {
+        name: "costs".to_owned(),
+        query: "SELECT id, cost FROM items".to_owned(),
+        binds: serde_json::Value::Array(Vec::new()),
+        alert: connetto_core::messages::DurableAlert::App,
+    }
 }
 
 /// A fresh change log named `log` with one recorded commit at `start`, and its empty durable store.
@@ -98,6 +108,7 @@ async fn register(store: &PgDurableStore, expected: u64, at: PgCommitPosition, i
             &receipt(expected, at, at, DurableOperation::Register { instance }),
             ReceiptEffect::Register {
                 owner: owner(u8::try_from(instance).expect("small instance")),
+                declaration: &declaration(),
             },
         )
         .await

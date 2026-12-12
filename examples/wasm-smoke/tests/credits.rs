@@ -115,6 +115,7 @@ async fn fake_upstream(mut server: LoopbackTransport, trigger: oneshot::Receiver
             sunset_at_secs: None,
             courier: false,
             push: false,
+            durable: false,
             initial_credits: INITIAL_CREDITS,
             writer: Some(WriterGrant {
                 number: 1,
