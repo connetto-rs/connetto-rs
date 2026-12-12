@@ -31,6 +31,14 @@ use crate::quote_ident;
 /// `changeset_apply` savepoint (sqlite3.c `sessionChangesetApply`).
 const REPLAY_SAVEPOINT: &str = "_connetto_replay";
 
+/// Turns `defer_foreign_keys` off and keeps the transaction's count of
+/// broken references, which turning it off zeroes and rolling back to a
+/// savepoint restores.
+const STOP_DEFERRING_KEEPING_VIOLATIONS: &str = "SAVEPOINT _connetto_replay_keep; \
+     PRAGMA defer_foreign_keys = 0; \
+     ROLLBACK TO _connetto_replay_keep; \
+     RELEASE _connetto_replay_keep";
+
 /// One value as a diffset carries it.
 type Cell = Value<String, Vec<u8>>;
 
@@ -49,7 +57,11 @@ pub(crate) enum Policy {
 /// names, leaving a table it names no schema for alone.
 ///
 /// The caller's `defer_foreign_keys` survives, because the local tier defers
-/// its references for the whole transaction.
+/// its references for the whole transaction. Under [`Policy::Abort`] a
+/// reference the transaction leaves broken fails its commit, as the native
+/// apply's foreign key conflict aborts. The other policies omit that
+/// conflict, so their replay forgets the broken references as the native
+/// apply does.
 pub(crate) fn apply(
     conn: &mut SqliteConnection,
     bytes: &[u8],
@@ -77,11 +89,19 @@ pub(crate) fn apply(
     };
     // Neither cleanup may replace the replay's own outcome.
     if !deferring {
-        let _ = conn.batch_execute("PRAGMA defer_foreign_keys = 0");
+        let _ = conn.batch_execute(if policy == Policy::Abort {
+            STOP_DEFERRING_KEEPING_VIOLATIONS
+        } else {
+            "PRAGMA defer_foreign_keys = 0"
+        });
     }
-    if result.is_ok() {
-        conn.batch_execute(&format!("RELEASE {REPLAY_SAVEPOINT}"))?;
-    } else {
+    // Releasing the savepoint commits a replay run outside a transaction,
+    // which a broken reference fails while the savepoint still stands.
+    let result = result.and_then(|()| {
+        conn.batch_execute(&format!("RELEASE {REPLAY_SAVEPOINT}"))
+            .map_err(ClientError::from)
+    });
+    if result.is_err() {
         let _ = conn.batch_execute(&format!("ROLLBACK TO {REPLAY_SAVEPOINT}"));
         let _ = conn.batch_execute(&format!("RELEASE {REPLAY_SAVEPOINT}"));
     }
@@ -97,7 +117,9 @@ pub(crate) fn apply(
 /// [`ClientError::Apply`] when a row is gone or no longer holds what the
 /// writer saw, an insert meets an occupied key, a statement fails, or a table
 /// is missing or shaped differently, and [`ClientError::Db`] when the
-/// replay's savepoint cannot be opened or released.
+/// replay's savepoint cannot be opened or released, or a replay run outside a
+/// transaction leaves a reference broken. Inside a transaction, a reference
+/// still broken fails its commit.
 pub fn replay_aborting(
     conn: &mut SqliteConnection,
     changeset: &[u8],
@@ -1705,6 +1727,108 @@ mod tests {
             "the caller's deferral survives the replay"
         );
         conn.batch_execute("COMMIT").expect("commit");
+    }
+
+    /// A target whose children reference their parent at once, and whose
+    /// queued rows reference it at the commit.
+    const REFERENCES: &str = "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+        CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents (id));
+        CREATE TABLE queued (id INTEGER PRIMARY KEY, parent_id INTEGER
+            REFERENCES parents (id) DEFERRABLE INITIALLY DEFERRED);";
+
+    /// A changeset writing `row` into `table`, captured where no reference
+    /// is declared.
+    fn write_into(table: &str, row: &str) -> Vec<u8> {
+        let mut source = new_conn();
+        source
+            .batch_execute(&format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, parent_id INTEGER)"
+            ))
+            .expect("create the source table");
+        let mut session = source.create_session().expect("a capture session");
+        session.attach_all().expect("capture every table");
+        source
+            .batch_execute(&format!("INSERT INTO {table} VALUES {row}"))
+            .expect("write the row");
+        session.changeset().expect("the captured changeset")
+    }
+
+    fn references_target() -> SqliteConnection {
+        let mut target = new_conn();
+        target
+            .batch_execute(REFERENCES)
+            .expect("create the target tables");
+        target
+    }
+
+    fn children(conn: &mut SqliteConnection) -> i64 {
+        #[derive(diesel::QueryableByName)]
+        struct Count {
+            #[diesel(sql_type = BigInt)]
+            n: i64,
+        }
+        diesel::sql_query("SELECT COUNT(*) AS n FROM children")
+            .get_result::<Count>(conn)
+            .expect("count the children")
+            .n
+    }
+
+    fn assert_commit_refused(conn: &mut SqliteConnection) {
+        let committed = conn.batch_execute("COMMIT");
+        assert!(
+            matches!(
+                committed,
+                Err(diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::ForeignKeyViolation,
+                    _
+                ))
+            ),
+            "the broken reference fails the commit, got {committed:?}"
+        );
+        conn.batch_execute("ROLLBACK").expect("roll back");
+    }
+
+    #[test]
+    fn a_reference_an_aborting_replay_leaves_broken_fails_the_commit() {
+        let mut conn = references_target();
+        conn.batch_execute("BEGIN").expect("begin");
+        replay_aborting(&mut conn, &write_into("children", "(1, 7)"), &|_| "main")
+            .expect("the replay defers the reference to the commit");
+        assert!(
+            !defers_foreign_keys(&mut conn).expect("read the pragma"),
+            "the caller's immediate references survive the replay"
+        );
+        assert_commit_refused(&mut conn);
+        assert_eq!(children(&mut conn), 0);
+    }
+
+    #[test]
+    fn a_reference_broken_before_an_aborting_replay_still_fails_the_commit() {
+        let mut conn = references_target();
+        conn.batch_execute("BEGIN; INSERT INTO queued VALUES (1, 7)")
+            .expect("queue a broken reference");
+        replay_aborting(&mut conn, &write_into("children", "(1, NULL)"), &|_| "main")
+            .expect("the replay");
+        assert_commit_refused(&mut conn);
+    }
+
+    #[test]
+    fn an_aborting_replay_outside_a_transaction_refuses_a_broken_reference() {
+        let mut conn = references_target();
+        let outcome = replay_aborting(&mut conn, &write_into("children", "(1, 7)"), &|_| "main");
+        assert!(
+            matches!(
+                outcome,
+                Err(ClientError::Db(diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::ForeignKeyViolation,
+                    _
+                )))
+            ),
+            "the replay's own commit refuses the reference, got {outcome:?}"
+        );
+        conn.batch_execute("BEGIN; COMMIT")
+            .expect("no transaction is left open");
+        assert_eq!(children(&mut conn), 0);
     }
 
     #[test]
