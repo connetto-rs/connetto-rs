@@ -27,6 +27,7 @@ Planned in [the shared frame design](../../plans/master-implementation-plan.md#s
 
 - Connection. [`connetto_core::messages::Handshake`], [`connetto_core::messages::HandshakeAck`], [`connetto_core::messages::Challenge`], [`connetto_core::messages::Ping`], [`connetto_core::messages::Pong`]
 - Push registration and presence. [`connetto_core::messages::PushBinding`] in `ControlMessage::BindPush`, and [`connetto_core::messages::Presence`], both client to server
+- Waking queries. [`connetto_core::messages::DurableDeclare`], [`connetto_core::messages::DurableEnd`] in `ControlMessage::DurableRelease` and `ControlMessage::DurableKeep`, [`connetto_core::messages::DurableAnswer`], [`connetto_core::messages::DurableList`], [`connetto_core::messages::DurableListAnswer`], [`connetto_core::messages::DurableRetired`], [`connetto_core::messages::DurableAcknowledge`], sent only to a server whose `HandshakeAck` carries `durable`
 - Bot registration. [`connetto_core::messages::RegisterBot`], [`connetto_core::messages::BotRegistered`], [`connetto_core::messages::ControlMessage::RegistrationRefused`]
 - Subscription. [`connetto_core::messages::Subscribe`], [`connetto_core::messages::Unsubscribe`], [`connetto_core::messages::MembershipOpened`], [`connetto_core::messages::SubscriptionNotGranted`]
 - Snapshot and catch-up. [`connetto_core::messages::SnapshotBegin`], [`connetto_core::messages::SnapshotEnd`], [`connetto_core::messages::SnapshotPatch`] on the bulk plane

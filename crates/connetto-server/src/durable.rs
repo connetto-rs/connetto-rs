@@ -113,13 +113,13 @@ diesel::table! {
         instance -> BigInt,
         /// The session that registered it.
         owner -> Uuid,
-        /// [`Declaration::name`].
+        /// [`crate::durable::Declaration::name`].
         name -> Text,
-        /// [`Declaration::query`].
+        /// [`crate::durable::Declaration::query`].
         query -> Text,
-        /// [`Declaration::binds`].
+        /// [`crate::durable::Declaration::binds`].
         binds -> Jsonb,
-        /// [`Declaration::alert`].
+        /// [`crate::durable::Declaration::alert`].
         alert -> Jsonb,
         /// When the engine admitted it.
         registered_at -> Timestamptz,
