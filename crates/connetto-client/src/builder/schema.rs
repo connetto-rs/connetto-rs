@@ -214,6 +214,12 @@ impl SyncSchema {
         self.copy().connection_ddl()
     }
 
+    /// What a transaction writing the replica runs before its commit.
+    #[must_use]
+    pub fn before_commit(&self) -> &str {
+        self.copy().before_commit()
+    }
+
     /// Which caller settings the deployment's policies may find unset, which
     /// decides what an absent caller half renders as on the replica.
     #[must_use]

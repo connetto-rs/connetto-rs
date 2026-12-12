@@ -40,6 +40,8 @@ mod courier_notice;
 
 mod coverage_resync;
 
+mod deferred_checks;
+
 mod derived_writes;
 
 mod encrypted_replica;
