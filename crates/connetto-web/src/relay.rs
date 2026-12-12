@@ -4296,9 +4296,12 @@ where
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
     if staged.is_empty() {
+        let before_commit = worker.before_commit();
         let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
             // One replay keeps the tab's first-write order across both schemas.
             replay_aborting(conn, &changeset, &|table| replica_schema(&shared, table))?;
+            run_before_commit(conn, before_commit.as_deref())
+                .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record_tab_watermark(conn, client_id, seq)?;
             Ok(())
         });
@@ -4374,6 +4377,7 @@ where
     let Ok(seq) = i64::try_from(tab_seq) else {
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
+    let before_commit = worker.before_commit();
     let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
         let effect = {
             let session_err =
@@ -4383,6 +4387,8 @@ where
                 record.attach_by_name(table).map_err(session_err)?;
             }
             replay_aborting(conn, &physical, &|_| MAIN_SCHEMA)?;
+            run_before_commit(conn, before_commit.as_deref())
+                .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record.changeset().map_err(session_err)?
         };
         record_tab_watermark(conn, client_id, seq)?;
@@ -4602,11 +4608,15 @@ where
         }
         manifests.push(manifest);
     }
+    let before_commit = worker.before_commit();
     content
         .commit_staged_batch(worker, &manifests, |conn| {
             replay_aborting(conn, changeset, &|table| replica_schema(shared, table)).map_err(
                 |err| StageCommitError::Row(format!("worker replica apply failed: {err}")),
             )?;
+            run_before_commit(conn, before_commit.as_deref()).map_err(|err| {
+                StageCommitError::Row(format!("worker replica apply failed: {err}"))
+            })?;
             record_tab_watermark(conn, client_id, seq)?;
             Ok(())
         })
@@ -4616,6 +4626,16 @@ where
                 format!("the worker could not record the staged file: {err}")
             }
         })
+}
+
+/// Run the checks the worker replica's deferred constraint triggers queued
+/// during a tab's mutation, failing with a violated check's own message,
+/// which rejects the mutation back to the tab.
+fn run_before_commit(
+    conn: &mut SqliteConnection,
+    before_commit: Option<&str>,
+) -> diesel::QueryResult<()> {
+    before_commit.map_or(Ok(()), |statements| conn.batch_execute(statements))
 }
 
 /// Answer a mutation with a refusal the tab can surface.
@@ -9476,5 +9496,180 @@ mod tests {
             !recovery_interrupts_attach(&ping),
             "other tab frames keep their place"
         );
+    }
+
+    /// A tab's mutation the worker replica's deferred check judges at the
+    /// commit of the worker's apply.
+    mod deferred_checks {
+        use connetto_core::messages::{ControlMessage, MutationReject};
+        use diesel::connection::SimpleConnection;
+        use diesel::{Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
+        use diesel_sqlite_session::SqliteSessionExt;
+        use wasm_bindgen_test::wasm_bindgen_test;
+
+        const TABLES: &str = "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+            CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL);";
+
+        // pg2sqlite's queue of deferred firings in miniature, so the commit
+        // fails while a firing is queued and the drain runs the check.
+        const CHECKS: &str = "CREATE TABLE barriers (id INTEGER PRIMARY KEY);
+            CREATE TABLE checks (parent INTEGER PRIMARY KEY, barrier INTEGER NOT NULL DEFAULT 1
+                REFERENCES barriers (id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER parents_queue AFTER INSERT ON parents
+                BEGIN INSERT INTO checks (parent) VALUES (NEW.id); END;
+            CREATE TRIGGER parents_check AFTER DELETE ON checks
+                WHEN NOT EXISTS (SELECT 1 FROM children WHERE parent_id = OLD.parent)
+                BEGIN SELECT RAISE(ABORT, 'a parent needs a child'); END;";
+
+        diesel::table! {
+            parents (id) {
+                id -> Integer,
+            }
+        }
+
+        diesel::table! {
+            children (id) {
+                id -> Integer,
+                parent_id -> Integer,
+            }
+        }
+
+        fn hub() -> (
+            connetto_client::ConnettoConnection<connetto_core::test_support::FakeTransport>,
+            super::super::HubState,
+            tokio::sync::mpsc::UnboundedReceiver<super::super::TabOut>,
+        ) {
+            let mut worker = connetto_client::ClientBuilder::new(
+                connetto_client::SyncSchema::new(
+                    connetto_core::schema::SchemaBundle::new(
+                        super::SOURCE,
+                        "",
+                        connetto_core::ReplicaCopy::new(
+                            format!("{TABLES}\n{CHECKS}"),
+                            Vec::<(String, String)>::new(),
+                            Vec::<String>::new(),
+                        )
+                        .with_helper_tables(
+                            ["barriers", "checks"]
+                                .map(|table| ("main".to_owned(), table.to_owned())),
+                        )
+                        .with_before_commit("DELETE FROM checks;"),
+                        None::<&str>,
+                    )
+                    .expect("the source declares major 1"),
+                ),
+                || async { Err::<connetto_core::test_support::FakeTransport, _>("offline") },
+            )
+            .open_driven()
+            .expect("the worker opens offline");
+            connetto_client::harden::attach_in_window(
+                worker.conn(),
+                ":memory:",
+                super::super::HUB_SCHEMA,
+                connetto_client::harden::AttachPermits::CreateAndWrite,
+            )
+            .expect("attach the hub metadata");
+            worker
+                .conn()
+                .batch_execute(super::super::HUB_META_DDL)
+                .expect("the tab watermark");
+            let mut state = super::super::HubState::default();
+            let (author, author_rx) = tokio::sync::mpsc::unbounded_channel();
+            super::super::attach_tab(&mut state, 1, author);
+            let tab = state.tabs.get_mut(&1).expect("the tab just attached");
+            tab.handshaken = true;
+            tab.client_id = Some(rosetta_uuid::Uuid::new_v4());
+            (worker, state, author_rx)
+        }
+
+        fn mirror_changeset(with_child: bool) -> Vec<u8> {
+            let mut mirror = SqliteConnection::establish(":memory:").expect("open");
+            mirror.batch_execute(TABLES).expect("the mirror schema");
+            let mut session = mirror.create_session().expect("session");
+            session.attach_all().expect("attach");
+            diesel::insert_into(parents::table)
+                .values(parents::id.eq(1))
+                .execute(&mut mirror)
+                .expect("the tab's parent");
+            if with_child {
+                diesel::insert_into(children::table)
+                    .values((children::id.eq(1), children::parent_id.eq(1)))
+                    .execute(&mut mirror)
+                    .expect("the tab's child");
+            }
+            session.changeset().expect("changeset")
+        }
+
+        async fn tab_writes(
+            worker: &mut connetto_client::ConnettoConnection<
+                connetto_core::test_support::FakeTransport,
+            >,
+            state: &mut super::super::HubState,
+            changeset: &[u8],
+        ) {
+            let served = super::super::handle_synced_mutation(
+                worker,
+                state,
+                1,
+                1,
+                changeset,
+                Vec::new(),
+                None,
+                &mut super::super::WalkState::default(),
+            )
+            .await;
+            match served {
+                Ok(()) => {}
+                Err(super::super::TabFault::Close(reason)) => {
+                    panic!("the hub closed the tab: {reason}")
+                }
+                Err(super::super::TabFault::Refuse(reason)) => {
+                    panic!("the hub refused the tab: {reason:?}")
+                }
+                Err(super::super::TabFault::Hub(error)) => panic!("the hub failed: {error}"),
+            }
+        }
+
+        fn parent_count(
+            worker: &mut connetto_client::ConnettoConnection<
+                connetto_core::test_support::FakeTransport,
+            >,
+        ) -> i64 {
+            parents::table
+                .count()
+                .get_result(worker.conn())
+                .expect("count parents")
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_tab_mutation_the_check_admits_commits_on_the_worker() {
+            let (mut worker, mut state, mut author) = hub();
+            tab_writes(&mut worker, &mut state, &mirror_changeset(true)).await;
+            assert!(
+                !super::rejected(&mut author),
+                "the child exists by the commit"
+            );
+            assert_eq!(parent_count(&mut worker), 1);
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_tab_mutation_the_check_refuses_is_rejected_with_its_message() {
+            let (mut worker, mut state, mut author) = hub();
+            tab_writes(&mut worker, &mut state, &mirror_changeset(false)).await;
+            let refusal =
+                core::iter::from_fn(|| author.try_recv().ok()).find_map(|frame| match frame {
+                    super::super::TabOut::Control(ControlMessage::MutationReject(
+                        MutationReject { reason, .. },
+                    )) => Some(format!("{reason:?}")),
+                    _ => None,
+                });
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("a parent needs a child")),
+                "the check's own message rejects the mutation: {refusal:?}"
+            );
+            assert_eq!(parent_count(&mut worker), 0);
+        }
     }
 }

@@ -1202,6 +1202,9 @@ pub(crate) struct ClientConfig {
     shared_layout: Option<Arc<connetto_core::schema::SharedLayout>>,
     shared_tables: HashSet<String>,
     connection_ddl: Option<Arc<str>>,
+    /// What a transaction writing the replica runs before its commit, absent
+    /// when the build declares no deferred constraint trigger.
+    before_commit: Option<Arc<str>>,
     /// Whether this connection mirrors a relay's worker, which holds the share
     /// keys, so a key change travels to the relay instead of committing here.
     relay_mirror: bool,
@@ -1264,6 +1267,7 @@ impl ClientConfig {
             shared_layout: None,
             shared_tables: HashSet::new(),
             connection_ddl: None,
+            before_commit: None,
             relay_mirror: false,
             standalone: None,
             content_hooks: ContentHooks::NONE,
@@ -1300,6 +1304,8 @@ impl ClientConfig {
         }
         self.connection_ddl =
             (!schema.connection_ddl().is_empty()).then(|| Arc::from(schema.connection_ddl()));
+        self.before_commit =
+            (!schema.before_commit().is_empty()).then(|| Arc::from(schema.before_commit()));
         self.unset = schema.unset_settings();
         self.kind = schema.kind();
         self.withheld = schema.withheld_tables();
@@ -3382,6 +3388,7 @@ fn land_peer_entry(
             let _exempt = ExemptWrites::raise(store.write_flags);
             outbox::discard_peer_derived(db, &cx.config.shared_tables, before)?;
         }
+        run_before_commit(db, cx.config.before_commit.as_deref())?;
         Ok((rows, position))
     });
     drop(bound);
@@ -3972,6 +3979,16 @@ fn merge_clauses(into: &mut HashMap<String, Vec<String>>, from: HashMap<String, 
             }
         }
     }
+}
+
+/// Run the checks the schema's deferred constraint triggers queued in the
+/// open transaction, as PostgreSQL runs them at its commit, failing with the
+/// first violated check's own message.
+fn run_before_commit(
+    db: &mut SqliteConnection,
+    before_commit: Option<&str>,
+) -> diesel::QueryResult<()> {
+    before_commit.map_or(Ok(()), |statements| db.batch_execute(statements))
 }
 
 /// Run `f` as a pass that deletes rows, in a transaction opened
@@ -5999,6 +6016,7 @@ where
         config.shared_layout = None;
         config.shared_tables.clear();
         config.connection_ddl = None;
+        config.before_commit = None;
         Self::open(&Replica::in_memory(), "", &config, None)
     }
 
@@ -10763,6 +10781,15 @@ where
         &self.config.shared_tables
     }
 
+    /// What a transaction writing this replica runs before its commit, absent
+    /// when the build declares no deferred constraint trigger. An embedder
+    /// that commits a write to the replica itself (the relay hub) runs it
+    /// last in that transaction, or the commit fails while a check is queued.
+    #[must_use]
+    pub fn before_commit(&self) -> Option<Arc<str>> {
+        self.config.before_commit.clone()
+    }
+
     /// Who this connection answers its policy views as, which a relay states
     /// to each tab so the tab's mirror answers them the same way.
     ///
@@ -10786,8 +10813,10 @@ where
     /// The application's local connection, for ordinary diesel reads. Writes
     /// here are captured for upload on the next [`push`](Self::push), and
     /// [`write`](Self::write) is the one to make them through, since it names
-    /// what the kind's copy refused. `CREATE`, `ALTER` and `DROP` of a synced
-    /// table are refused here and go through
+    /// what the kind's copy refused and runs the checks of the schema's
+    /// deferred constraint triggers, without which a write firing one fails
+    /// at its commit with `FOREIGN KEY constraint failed`. `CREATE`, `ALTER`
+    /// and `DROP` of a synced table are refused here and go through
     /// [`change_schema`](Self::change_schema).
     /// The replica connection's SQLite trace callback belongs to connetto.
     pub const fn conn(&mut self) -> &mut SqliteConnection {
@@ -10795,30 +10824,38 @@ where
     }
 
     /// Run the application's diesel write `f` as one transaction, captured
-    /// for upload on the next [`push`](Self::push).
+    /// for upload on the next [`push`](Self::push). The checks the schema's
+    /// deferred constraint triggers queued run before the commit.
     ///
     /// # Errors
     ///
     /// [`ClientError::NotGranted`] with this connection's kind when the
     /// kind's copy refused the write for a privilege it lacks on a table (R108),
-    /// and [`ClientError::Db`] for every other failure, a policy refusal
-    /// included. The transaction is rolled back either way.
+    /// and [`ClientError::Db`] for every other failure, a policy refusal or a
+    /// deferred check included. The transaction is rolled back either way.
     pub fn write<O, F>(&mut self, f: F) -> Result<O, ClientError>
     where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
-        self.db.transaction(f).map_err(|err| {
-            if let diesel::result::Error::DatabaseError(_, info) = &err
-                && let Some(pg2sqlite_runtime::write_guard::GuardRefusal::Privilege { table }) =
-                    pg2sqlite_runtime::write_guard::guard_refusal(info.message())
-            {
-                return ClientError::NotGranted {
-                    table: table.to_owned(),
-                    kind: self.config.kind,
-                };
-            }
-            ClientError::Db(err)
-        })
+        let before_commit = self.config.before_commit.as_deref();
+        self.db
+            .transaction(|db| {
+                let written = f(db)?;
+                run_before_commit(db, before_commit)?;
+                Ok(written)
+            })
+            .map_err(|err| {
+                if let diesel::result::Error::DatabaseError(_, info) = &err
+                    && let Some(pg2sqlite_runtime::write_guard::GuardRefusal::Privilege { table }) =
+                        pg2sqlite_runtime::write_guard::guard_refusal(info.message())
+                {
+                    return ClientError::NotGranted {
+                        table: table.to_owned(),
+                        kind: self.config.kind,
+                    };
+                }
+                ClientError::Db(err)
+            })
     }
 
     /// Run `sql`, DDL that creates, alters or drops synced tables, and

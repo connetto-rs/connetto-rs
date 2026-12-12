@@ -781,6 +781,7 @@ fn kind_copy<K: CapabilityKey>(
             helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
         )
         .with_connection_ddl(connection_ddl)
+        .with_before_commit(before_commit(&report.script))
         .with_helper_functions(functions)
         .with_shared_tables(shared.iter().cloned());
     if !shared.is_empty() {
@@ -805,6 +806,7 @@ fn kind_copy<K: CapabilityKey>(
             );
         copy = copy
             .with_shared_layout(layout)
+            .with_before_commit(before_commit(&shared_report.script))
             .with_helper_functions(functions);
     }
     Ok((copy, report.warnings))
@@ -1286,6 +1288,15 @@ fn cap_statement(table: &str, verb: &str) -> String {
     }
 }
 
+/// The statements `script` runs before each `COMMIT` of a writing
+/// transaction, empty when it declares no deferred constraint trigger.
+fn before_commit(script: &Script) -> String {
+    if script.before_commit.is_empty() {
+        return String::new();
+    }
+    statements_to_ddl(script.before_commit.iter())
+}
+
 /// Join the translated statements the way the artifacts do: `;` between and
 /// a `;` after the last.
 fn statements_to_ddl<'a>(statements: impl Iterator<Item = &'a Statement>) -> String {
@@ -1574,6 +1585,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
          .with_shared_tables(SHARED_TABLES.iter().copied())\n\
          .with_helper_tables([{}])\n\
          .with_connection_ddl({})\n\
+         .with_before_commit({})\n\
          .with_helper_functions(HELPER_FUNCTIONS.iter().map(\n\
              |&(name, parameters, columns, body)| connetto_core::HelperFunction {{\n\
                  name: name.to_owned(),\n\
@@ -1590,6 +1602,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
         raw_literal(copy.replica_ddl()),
         helper_table_literals(copy.helper_tables()),
         raw_literal(copy.connection_ddl()),
+        raw_literal(copy.before_commit()),
     )
 }
 

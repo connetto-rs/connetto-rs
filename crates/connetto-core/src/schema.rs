@@ -285,8 +285,9 @@ pub struct SchemaBundle {
 /// What one kind of caller's replica holds: the translated replica DDL, the
 /// tables the kind may read, the policy table pairs the translation split,
 /// the policy views it emitted, the tables a device stores once for every
-/// account with the shared store's layout, the connection program, and the
-/// helpers the DDL calls.
+/// account with the shared store's layout, the connection program, the
+/// statements a writing transaction runs before its commit, and the helpers
+/// the DDL calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaCopy {
     replica_ddl: String,
@@ -296,6 +297,7 @@ pub struct ReplicaCopy {
     shared_tables: Vec<String>,
     shared_layout: Option<SharedLayout>,
     connection_ddl: String,
+    before_commit: String,
     helper_functions: Vec<HelperFunction<String>>,
     helper_tables: Vec<(String, String)>,
 }
@@ -657,6 +659,7 @@ impl ReplicaCopy {
             shared_tables: Vec::new(),
             shared_layout: None,
             connection_ddl: String::new(),
+            before_commit: String::new(),
             helper_functions: Vec::new(),
             helper_tables: Vec::new(),
         }
@@ -700,6 +703,16 @@ impl ReplicaCopy {
     #[must_use]
     pub fn with_connection_ddl(mut self, ddl: impl Into<String>) -> Self {
         self.connection_ddl = ddl.into();
+        self
+    }
+
+    /// The same copy carrying the statements a transaction writing the
+    /// replica runs before its `COMMIT`, which judge the firings its deferred
+    /// constraint triggers queued. The version is unaffected, since the
+    /// replica DDL it hashes declares those triggers.
+    #[must_use]
+    pub fn with_before_commit(mut self, statements: impl Into<String>) -> Self {
+        self.before_commit = statements.into();
         self
     }
 
@@ -788,6 +801,14 @@ impl ReplicaCopy {
     #[must_use]
     pub fn connection_ddl(&self) -> &str {
         &self.connection_ddl
+    }
+
+    /// The statements a transaction writing the replica runs before its
+    /// `COMMIT`. Empty when the build declares no deferred constraint
+    /// trigger.
+    #[must_use]
+    pub fn before_commit(&self) -> &str {
+        &self.before_commit
     }
 
     /// The helpers every replica connection registers before it runs any of

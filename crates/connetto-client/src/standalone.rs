@@ -306,7 +306,15 @@ where
             subjects.as_ref(),
         )?;
         let _lifted = ExemptWrites::lift_row_security(&self.write_flags);
-        bound.db.transaction(write).map_err(ClientError::Db)
+        let before_commit = self.config.before_commit.as_deref();
+        bound
+            .db
+            .transaction(|db| {
+                let written = write(db)?;
+                crate::run_before_commit(db, before_commit)?;
+                Ok(written)
+            })
+            .map_err(ClientError::Db)
     }
 
     /// Run `write` as [`Self::write_as`] runs it, with the changeset of what
