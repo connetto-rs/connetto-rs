@@ -1130,8 +1130,8 @@ pub enum Settled {
     Restored {
         /// The instances retired because their owner is no longer live.
         denied: Vec<u64>,
-        /// The instances whose operator no longer verifies, held for re-admission.
-        readmit: Vec<u64>,
+        /// The instances retired because their operator no longer verifies.
+        operator: Vec<u64>,
     },
     /// Every instance was retired with this cause and an empty engine installed.
     Replaced(Retirement),
@@ -1254,7 +1254,6 @@ pub struct DurableHost {
     engine: Option<Box<Engine>>,
     /// The context of the last settle, which a replacement engine is built for.
     context: Option<DurableContext>,
-    readmit: BTreeMap<u64, SessionId>,
     /// The row events of the open transaction, in feed order.
     held: Vec<PgChangeEvent>,
     /// The last position of the open transaction the feed handled, held or passed.
@@ -1287,7 +1286,6 @@ impl DurableHost {
             owners,
             engine: None,
             context: None,
-            readmit: BTreeMap::new(),
             held: Vec::new(),
             through: None,
             uncertain: false,
@@ -1342,12 +1340,6 @@ impl DurableHost {
     #[must_use]
     pub fn engine(&self) -> Option<&Engine> {
         self.engine.as_deref()
-    }
-
-    /// The instances whose operator no longer verifies, by owner, which stay live in the store until re-admitted or retired.
-    #[must_use]
-    pub const fn readmissions(&self) -> &BTreeMap<u64, SessionId> {
-        &self.readmit
     }
 
     /// The store the engine persists to.
@@ -1576,7 +1568,7 @@ impl DurableHost {
             .await
     }
 
-    /// End `instance` for its owner `caller`, retiring it with `cause` in the receipt that drops it, or alone while it is held for re-admission.
+    /// End `instance` for its owner `caller`, retiring it with `cause` in the receipt that drops it.
     ///
     /// # Errors
     ///
@@ -1592,7 +1584,7 @@ impl DurableHost {
         F: Future<Output = DurableCompiler>,
     {
         authorize(&self.store, &*self.owners, caller, instance).await?;
-        self.retire(instance, cause, compiler).await
+        self.call(instance, Call::Remove(cause), compiler).await
     }
 
     /// Retire with `cause` every live instance whose query reads one of `tables`, queuing each for [`Self::take_retired`].
@@ -1610,7 +1602,10 @@ impl DurableHost {
         F: Future<Output = DurableCompiler>,
     {
         for (instance, owner) in self.store.live_reading(tables).await? {
-            match self.retire(instance, cause, &mut compiler).await {
+            match self
+                .call(instance, Call::Remove(cause), &mut compiler)
+                .await
+            {
                 Ok(()) => self.retired.push((instance, owner, cause)),
                 Err(DurableCallError::Host(error)) => return Err(error),
                 // A removal fails otherwise only for an instance the engine does not hold.
@@ -1618,27 +1613,6 @@ impl DurableHost {
             }
         }
         Ok(())
-    }
-
-    /// Retire `instance` with `cause` in the receipt that drops it, or alone while it is held for re-admission.
-    async fn retire<F>(
-        &mut self,
-        instance: u64,
-        cause: Retirement,
-        compiler: impl FnMut() -> F,
-    ) -> Result<(), DurableCallError>
-    where
-        F: Future<Output = DurableCompiler>,
-    {
-        if self.readmit.contains_key(&instance) {
-            self.store
-                .retire(&[(instance, cause)])
-                .await
-                .map_err(DurableHostError::from)?;
-            self.readmit.remove(&instance);
-            return Ok(());
-        }
-        self.call(instance, Call::Remove(cause), compiler).await
     }
 
     async fn call<F>(
@@ -1819,7 +1793,6 @@ impl DurableHost {
         );
         self.engine = Some(engine);
         self.generation += 1;
-        self.readmit.clear();
         Ok(())
     }
 
@@ -1858,31 +1831,42 @@ impl DurableHost {
                 _ => Err(DurableAuthorizationError::Denied),
             },
         )?;
-        let mut denied = Vec::new();
-        self.readmit.clear();
         let engine = Box::new(restored.engine);
+        let mut denied = Vec::new();
+        let mut operator = Vec::new();
+        let mut retirements = Vec::new();
         for refusal in restored.refused {
             // An instance retired earlier stays in the receipt until the next one drops it.
             let Some(&(owner, _)) = owners.get(&refusal.instance) else {
                 continue;
             };
             match refusal.cause {
-                DurableRefusalCause::Denied => denied.push(refusal.instance),
-                DurableRefusalCause::Operator(_) => {
-                    self.readmit.insert(refusal.instance, owner);
+                DurableRefusalCause::Denied => {
+                    denied.push(refusal.instance);
+                    retirements.push((refusal.instance, Retirement::Denied));
+                }
+                DurableRefusalCause::Operator(error) => {
+                    tracing::warn!(
+                        instance = refusal.instance,
+                        %error,
+                        "a waking query no longer verifies under the current rules, so it retires"
+                    );
+                    operator.push((refusal.instance, owner));
+                    retirements.push((refusal.instance, Retirement::Operator));
                 }
             }
         }
-        let retirements: Vec<_> = denied
-            .iter()
-            .map(|&instance| (instance, Retirement::Denied))
-            .collect();
         self.store.retire(&retirements).await?;
+        self.retired.extend(
+            operator
+                .iter()
+                .map(|&(instance, owner)| (instance, owner, Retirement::Operator)),
+        );
         self.engine = Some(engine);
         self.generation += 1;
         Ok(Settled::Restored {
             denied,
-            readmit: self.readmit.keys().copied().collect(),
+            operator: operator.into_iter().map(|(instance, _)| instance).collect(),
         })
     }
 }

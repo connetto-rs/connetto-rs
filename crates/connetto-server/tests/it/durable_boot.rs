@@ -284,9 +284,9 @@ async fn a_receipt_past_the_commit_row_fails_the_settle() {
     assert_eq!(store.instances().await.expect("instances"), vec![live(1)]);
 }
 
-/// A restore keeps instances whose owners are live, retires those whose owners are not, and holds those whose operator no longer verifies for re-admission without retiring them.
+/// A restore keeps instances whose owners are live, and retires those whose owners are not and those whose operator no longer verifies, queuing the latter for their live owners.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restore_retires_dead_owners_and_holds_unverified_operators() {
+async fn a_restore_retires_dead_owners_and_unverified_operators() {
     let fixture = Fixture::acquire().await;
     let start = commit(1_000, 700);
     let (_oplog, store) = fresh(&fixture, "r101_boot_restore", start).await;
@@ -304,7 +304,7 @@ async fn a_restore_retires_dead_owners_and_holds_unverified_operators() {
         settled,
         Settled::Restored {
             denied: vec![2],
-            readmit: Vec::new()
+            operator: Vec::new()
         }
     );
     assert!(host.engine().expect("engine").answer(1).is_some());
@@ -315,28 +315,51 @@ async fn a_restore_retires_dead_owners_and_holds_unverified_operators() {
     );
 
     // A later process whose catalog no longer has the selected column.
+    let narrow = || compiler("CREATE TABLE items (id INT PRIMARY KEY);");
     let mut later = self::host(
         PgDurableStore::new(fixture.admin().clone(), "r101_boot_restore"),
         Some(&[1]),
     );
     let settled = later
-        .settle(SYSTEM, start.position(), || {
-            compiler("CREATE TABLE items (id INT PRIMARY KEY);")
-        })
+        .settle(SYSTEM, start.position(), narrow)
         .await
         .expect("settle under the changed catalog");
     assert_eq!(
         settled,
         Settled::Restored {
             denied: Vec::new(),
-            readmit: vec![1]
+            operator: vec![1]
         }
     );
-    assert_eq!(later.readmissions().get(&1), Some(&owner(1)));
+    assert!(later.engine().expect("engine").answer(1).is_none());
     assert_eq!(
-        store.instances().await.expect("instances"),
-        vec![live(1), retired(2, Retirement::Denied)]
+        later.take_retired(),
+        vec![(1, owner(1), Retirement::Operator)]
     );
+    let retired_both = vec![
+        retired(1, Retirement::Operator),
+        retired(2, Retirement::Denied),
+    ];
+    assert_eq!(store.instances().await.expect("instances"), retired_both);
+
+    // The process after it finds both retired in the store, so it retires nothing again.
+    let mut next = self::host(
+        PgDurableStore::new(fixture.admin().clone(), "r101_boot_restore"),
+        Some(&[1]),
+    );
+    let settled = next
+        .settle(SYSTEM, start.position(), narrow)
+        .await
+        .expect("settle again");
+    assert_eq!(
+        settled,
+        Settled::Restored {
+            denied: Vec::new(),
+            operator: Vec::new()
+        }
+    );
+    assert_eq!(next.take_retired(), Vec::new());
+    assert_eq!(store.instances().await.expect("instances"), retired_both);
 }
 
 /// An authorization service that cannot answer fails the settle and retires nothing.
