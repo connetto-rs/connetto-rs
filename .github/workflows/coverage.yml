@@ -197,7 +197,13 @@ jobs:
 
       # The demo processes the e2e tests spawn are archived beside them with
       # the same instrumentation, so the report counts what they execute too.
+      # Cargo builds without incremental under CI, which leaves empty coverage
+      # maps in the demo binaries that shadow the server's real ones in the
+      # merged report (llvm/llvm-project#72786). Linking dead code keeps one
+      # real map per function.
       - name: Build and archive the instrumented server suite
+        env:
+          RUSTFLAGS: "-C link-dead-code"
         run: |
           source <(cargo +stable llvm-cov show-env --sh)
           mkdir coverage-server
