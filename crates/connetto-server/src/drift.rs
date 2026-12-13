@@ -99,6 +99,7 @@ impl PendingGuard {
         DriftGuard::new(
             self.inner,
             self.catalog,
+            None,
             self.reader,
             self.interval,
             TokioTimer::new(),

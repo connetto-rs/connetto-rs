@@ -225,6 +225,11 @@ pub struct HandshakeAck {
     /// them. Absent when off, like `courier`.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub push: bool,
+    /// Whether the server takes waking declarations from this session (R101),
+    /// so a client sends none to a server that hosts no durable engine.
+    /// Absent when off, like `courier`.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub durable: bool,
 }
 
 #[cfg(test)]
@@ -271,6 +276,7 @@ mod tests {
             writer: None,
             courier: false,
             push: false,
+            durable: false,
         }
     }
 

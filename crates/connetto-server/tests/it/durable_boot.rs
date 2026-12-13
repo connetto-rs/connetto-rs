@@ -104,6 +104,7 @@ pub(super) async fn earlier_process(
                 prepared.commit(),
                 ReceiptEffect::Register {
                     owner: owner(u8::try_from(instance).expect("small instance")),
+                    declaration: &super::durable_store::declaration(),
                 },
             )
             .await

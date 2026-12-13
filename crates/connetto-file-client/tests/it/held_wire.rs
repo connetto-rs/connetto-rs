@@ -106,6 +106,7 @@ fn drain_server(
                 sunset_at_secs: None,
                 courier: false,
                 push: false,
+                durable: false,
                 initial_credits: 64,
                 writer: None,
             }))
@@ -497,6 +498,7 @@ async fn attach_held(conn: &mut ConnettoConnection<LoopbackTransport>) -> Loopba
                 sunset_at_secs: None,
                 courier: false,
                 push: false,
+                durable: false,
                 initial_credits: 64,
                 writer: None,
             }))
@@ -1136,6 +1138,7 @@ async fn redialled(dir: &TempDir) -> Redialled {
                 sunset_at_secs: None,
                 courier: false,
                 push: false,
+                durable: false,
                 initial_credits: 64,
                 writer: (major == 2).then_some(connetto_core::messages::WriterGrant {
                     number: 1,

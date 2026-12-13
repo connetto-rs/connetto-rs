@@ -3888,6 +3888,7 @@ where
                     sunset_at_secs: state.sunset,
                     courier: false,
                     push: false,
+                    durable: false,
                     initial_credits: INITIAL_CREDITS,
                     writer: Some(WriterGrant {
                         number,
@@ -7643,6 +7644,7 @@ mod tests {
                         sunset_at_secs: None,
                         courier: false,
                         push: false,
+                        durable: false,
                         initial_credits: 64,
                         writer: Some(WriterGrant {
                             number: 7,
@@ -7892,6 +7894,7 @@ mod tests {
                     sunset_at_secs: None,
                     courier: false,
                     push: false,
+                    durable: false,
                     initial_credits: 64,
                     writer: Some(WriterGrant {
                         number: 7,

@@ -26,6 +26,7 @@ mod settle_marker_tests;
 
 mod courier_audit;
 mod input;
+mod waking;
 
 use courier_audit::AuditState;
 use input::HeldInput;
@@ -584,16 +585,16 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
     /// # Errors
     ///
     /// Implementation-defined: a backend read or decode failure.
-    async fn term_seed(
+    fn term_seed(
         &self,
         seed_sql: &str,
         member_table: &str,
         member_subject: &str,
         member_keys: &[String],
         caller: &Principal<Key>,
-    ) -> Result<Option<TermSeedRead>, Self::Error> {
+    ) -> impl Future<Output = Result<Option<TermSeedRead>, Self::Error>> + Send {
         let _ = (seed_sql, member_table, member_subject, member_keys, caller);
-        Ok(None)
+        core::future::ready(Ok(None))
     }
 }
 
@@ -2430,6 +2431,8 @@ struct SessionState<Key> {
     /// holding the notice rows the frame carried, so its ack deletes exactly
     /// those (R78 decision 39).
     notices: HashMap<String, Vec<i64>>,
+    /// The mailbox of the connection's durable worker, started by its first durable call (R101).
+    durable_calls: Option<mpsc::Sender<waking::DurableCall>>,
 }
 
 /// One computed subscription, as a key change has to find it again.
@@ -3236,12 +3239,13 @@ where
             ))?
             .position();
         let compiler = Box::new(self.materializer.lock().await.durable_compiler());
-        let settled = durable
-            .lock()
-            .await
-            .settle(system, at, move || *compiler)
-            .await?;
+        let (settled, retired) = {
+            let mut host = durable.lock().await;
+            let settled = host.settle(system, at, move || *compiler).await?;
+            (settled, host.take_retired())
+        };
         tracing::info!(?settled, "settled the durable engine");
+        waking::tell_retired(&self.sessions, retired).await;
         Ok(())
     }
 
@@ -3269,7 +3273,7 @@ where
             .await
     }
 
-    /// Register the waking query `spec` for `owner`, admitting it at the durable engine's boundary through a capture aligned with the change feed, and answer its instance id (R101).
+    /// Register the waking query `spec` for `owner` as `declaration`, admitting it at the durable engine's boundary through a capture aligned with the change feed, and answer its instance id (R101).
     ///
     /// A registration waits for the one in flight, and every wait ends at the host's capture deadline, counted from this call.
     ///
@@ -3279,6 +3283,7 @@ where
     pub async fn register_durable(
         &self,
         owner: SessionId,
+        declaration: crate::durable::Declaration,
         spec: subql::SubscriptionRequest<subql::DefaultIds, Postgres>,
     ) -> Result<u64, crate::durable::DurableCallError> {
         use crate::durable::DurableCallError;
@@ -3306,8 +3311,9 @@ where
             tables,
             names,
         };
+        let registrant = crate::registration::Registrant { owner, declaration };
         let (registration, answer) = crate::registration::Registration::new(
-            request, owner, requested, generation, floor, deadline, turn,
+            request, registrant, requested, generation, floor, deadline, turn,
         );
         *self.registration.lock().await = Some(registration);
         self.registration_wake.notify_one();
@@ -3317,7 +3323,7 @@ where
         }
     }
 
-    /// Remove the waking query `instance` for its owner `caller` (R101).
+    /// End the waking query `instance` for its owner `caller`, retiring it with `cause` (R101).
     ///
     /// # Errors
     ///
@@ -3326,6 +3332,7 @@ where
         &self,
         caller: SessionId,
         instance: u64,
+        cause: crate::durable::Retirement,
     ) -> Result<(), crate::durable::DurableCallError> {
         let durable = self
             .durable
@@ -3334,7 +3341,7 @@ where
         durable
             .lock()
             .await
-            .remove(caller, instance, || async move {
+            .remove(caller, instance, cause, || async move {
                 self.materializer.lock().await.durable_compiler()
             })
             .await
@@ -5629,7 +5636,8 @@ where
                 .lock()
                 .await
                 .admit(
-                    registration.owner,
+                    registration.registrant.owner,
+                    &registration.registrant.declaration,
                     spec,
                     captured.tables,
                     registration.generation,
@@ -5682,7 +5690,9 @@ where
                 folded => break folded,
             }
         };
+        let retired = host.take_retired();
         drop(host);
+        waking::tell_retired(&self.sessions, retired).await;
         if paused {
             self.broadcast_control(ControlMessage::DeliveryResumed)
                 .await;
@@ -6658,6 +6668,7 @@ where
                 sunset_at_secs: self.config.sunset.map(sunset_secs),
                 courier: self.config.courier,
                 push: self.config.presence_lease.is_some(),
+                durable: self.durable.get().is_some(),
                 initial_credits: self.config.initial_credits,
                 writer: writer_grant,
             }))
@@ -7116,6 +7127,7 @@ where
             enrol_challenge: None,
             courier: None,
             notices: HashMap::new(),
+            durable_calls: None,
         }
     }
 
@@ -8266,6 +8278,10 @@ where
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per control message a session answers, each handing off to its handler"
+    )]
     async fn handle_control<T: Transport>(
         self: &Arc<Self>,
         transport: &mut T,
@@ -8379,6 +8395,32 @@ where
             }
             ControlMessage::CourierAuditCancel(cancel) => {
                 self.cancel_courier_audit(&cancel.request_id, state).await;
+                Ok(())
+            }
+            ControlMessage::DurableDeclare(declare) => {
+                self.handle_durable(waking::DurableCall::Declare(declare), state);
+                Ok(())
+            }
+            ControlMessage::DurableRelease(end) => {
+                self.handle_durable(
+                    waking::DurableCall::End(end, crate::durable::Retirement::Released),
+                    state,
+                );
+                Ok(())
+            }
+            ControlMessage::DurableKeep(end) => {
+                self.handle_durable(
+                    waking::DurableCall::End(end, crate::durable::Retirement::Kept),
+                    state,
+                );
+                Ok(())
+            }
+            ControlMessage::DurableList(list) => {
+                self.handle_durable(waking::DurableCall::List(list), state);
+                Ok(())
+            }
+            ControlMessage::DurableAcknowledge(acknowledge) => {
+                self.handle_durable(waking::DurableCall::Acknowledge(acknowledge), state);
                 Ok(())
             }
             // Server-origin frames received from a client are ignored.
@@ -10702,10 +10744,10 @@ where
     async fn seed_for_terms(
         &self,
         terms: &[TermDescription],
-        state: &SessionState<Key>,
+        principal: &Principal<Key>,
     ) -> Result<TermSeed, SubscribeRefusal> {
         let seed = match terms {
-            [] => Self::caller_seed(&state.principal),
+            [] => Self::caller_seed(principal),
             all => {
                 let reads_identity = all
                     .iter()
@@ -10718,10 +10760,7 @@ where
                 // set per registration, and a filter may legitimately compare
                 // the identity on one column's kind and the set on another.
                 let subscriber = if reads_identity {
-                    let identity = state
-                        .principal
-                        .identity()
-                        .ok_or(SubscribeRefusal::Anonymous)?;
+                    let identity = principal.identity().ok_or(SubscribeRefusal::Anonymous)?;
                     let kind = one_kind(all, TermCaller::Identity)?;
                     Some(
                         typed_subscriber(&identity.user_id.to_string(), kind)
@@ -10732,11 +10771,7 @@ where
                 };
                 let subjects = if reads_subjects {
                     let kind = one_kind(all, TermCaller::Subjects)?;
-                    caller_subjects(
-                        state.principal.identity(),
-                        state.principal.capabilities(),
-                        kind,
-                    )?
+                    caller_subjects(principal.identity(), principal.capabilities(), kind)?
                 } else {
                     Vec::new()
                 };
@@ -10759,7 +10794,7 @@ where
                             &membership.member_table.name,
                             &membership.member_subject,
                             &member_keys,
-                            &state.principal,
+                            principal,
                         )
                         .await
                         .map_err(|err| SubscribeRefusal::Seed(err.to_string()))?
@@ -10869,7 +10904,7 @@ where
             )
             .unwrap_or_default();
         let member_tables = member_tables_of(&terms, materializer.catalog())?;
-        let seed = Some(self.seed_for_terms(&terms, state).await?);
+        let seed = Some(self.seed_for_terms(&terms, &state.principal).await?);
         let reads_subjects = terms
             .iter()
             .any(|term| caller_of(term) == TermCaller::Subjects);

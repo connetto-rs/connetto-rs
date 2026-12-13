@@ -113,6 +113,7 @@ fn courier_ack_device() -> IncomingFrame {
         sunset_at_secs: None,
         courier: true,
         push: false,
+        durable: false,
         initial_credits: 64,
         writer: None,
     }))
@@ -130,6 +131,7 @@ fn courier_ack() -> IncomingFrame {
         sunset_at_secs: None,
         courier: true,
         push: false,
+        durable: false,
         initial_credits: 64,
         writer: Some(WriterGrant {
             number: 1,

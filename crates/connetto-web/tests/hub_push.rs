@@ -47,6 +47,7 @@ async fn page_binding_and_visibility_reach_upstream() {
                     sunset_at_secs: None,
                     courier: false,
                     push: true,
+                    durable: false,
                     initial_credits: 64,
                     writer: Some(WriterGrant {
                         number: 1,

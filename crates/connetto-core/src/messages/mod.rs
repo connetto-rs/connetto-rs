@@ -10,6 +10,7 @@ pub mod bulk;
 pub mod content;
 pub mod control;
 pub mod courier;
+pub mod durable;
 pub mod enrolment;
 pub mod error;
 pub mod flow;
@@ -34,6 +35,11 @@ pub use control::{ControlMessage, GateState, PauseCause, SyncStatus, TabIdentity
 pub use courier::{
     CourierAnswer, CourierAuditAnswer, CourierAuditCancel, CourierAuditOutcome,
     CourierAuditRequest, CourierNotice, CourierNoticeAck, CourierNoticeRow, CourierRange,
+};
+pub use durable::{
+    DurableAcknowledge, DurableAlert, DurableAnswer, DurableBoundary, DurableCause, DurableDeclare,
+    DurableEnd, DurableList, DurableListAnswer, DurableListed, DurableOutcome, DurableRefusal,
+    DurableRetired, DurableState,
 };
 pub use enrolment::{
     DeviceAttestation, DeviceRevokedAck, DeviceSummary, DevicesList, DevicesRequest,

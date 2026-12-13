@@ -76,6 +76,7 @@ fn challenged_server() -> LoopbackTransport {
                 sunset_at_secs: None,
                 courier: false,
                 push: false,
+                durable: false,
                 initial_credits: 64,
                 writer: Some(connetto_core::messages::WriterGrant {
                     number: 1,
@@ -366,6 +367,7 @@ async fn register_with_a_wrong_control_first_frame_is_a_protocol_error() {
                 sunset_at_secs: None,
                 courier: false,
                 push: false,
+                durable: false,
                 initial_credits: 64,
                 writer: Some(connetto_core::messages::WriterGrant {
                     number: 1,

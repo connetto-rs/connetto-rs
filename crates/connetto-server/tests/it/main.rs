@@ -152,10 +152,12 @@ mod drift_refusal;
 
 mod durable_boot;
 mod durable_calls;
+mod durable_declare;
 mod durable_ingest;
 mod durable_register;
 
 mod durable_store;
+mod durable_wire;
 
 mod enrolment;
 
