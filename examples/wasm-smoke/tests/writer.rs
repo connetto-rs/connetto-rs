@@ -222,6 +222,7 @@ async fn the_number_writer_survives_a_reload() {
     // The later tests' DB workers install the pool themselves.
     connetto_web::storage::ReplicaStorage::install()
         .await
+        .expect("install storage")
         .release()
         .expect("leave the pool to the DB workers");
 }

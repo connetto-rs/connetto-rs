@@ -402,7 +402,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn the_last_identity_out_takes_the_shared_store_and_its_key() {
-        let storage = ReplicaStorage::install().await;
+        let storage = ReplicaStorage::install().await.expect("install storage");
         let keys = IdbKeyStore::open().await.expect("open the key store");
         take_pending_wipes().await.expect("drain");
         let prefix = "r11-last-out";
@@ -424,7 +424,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn an_owed_departure_keeps_its_wipe_until_it_is_settled() {
-        let storage = ReplicaStorage::install().await;
+        let storage = ReplicaStorage::install().await.expect("install storage");
         let keys = IdbKeyStore::open().await.expect("open the key store");
         take_pending_wipes().await.expect("drain");
         let prefix = "r11-depart";
@@ -455,7 +455,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn a_pending_account_wipe_clears_its_index_row_before_acknowledgement() {
-        let storage = ReplicaStorage::install().await;
+        let storage = ReplicaStorage::install().await.expect("install storage");
         storage.reserve(4).await.unwrap();
         let keys = IdbKeyStore::open().await.unwrap();
         let account = "\"pending-account\"";

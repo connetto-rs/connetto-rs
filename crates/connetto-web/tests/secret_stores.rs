@@ -30,7 +30,7 @@ async fn the_browser_key_store_keeps_two_accounts_apart() {
 /// the index rows with the reserved marker excluded.
 #[wasm_bindgen_test]
 async fn the_account_index_lists_every_account_it_holds() {
-    let storage = ReplicaStorage::install().await;
+    let storage = ReplicaStorage::install().await.expect("install storage");
     storage
         .delete_db(ACCOUNTS_DB)
         .expect("clear any earlier file");
@@ -70,7 +70,7 @@ const STALE_DB: &str = "r90-stale-encrypted.sqlite";
 /// failure the recovery propagates untouched.
 #[wasm_bindgen_test]
 async fn a_stale_encrypted_file_fails_where_the_recovery_lives() {
-    let storage = ReplicaStorage::install().await;
+    let storage = ReplicaStorage::install().await.expect("install storage");
     storage.delete_db(STALE_DB).expect("clear any earlier file");
     {
         let mut conn = SqliteConnection::establish(&cipher_url(STALE_DB, "opfs-sahpool"))

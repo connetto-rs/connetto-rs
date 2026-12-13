@@ -31,6 +31,7 @@ use indexed_db_futures::object_store::ObjectStore;
 use indexed_db_futures::prelude::*;
 use indexed_db_futures::transaction::TransactionMode;
 use serde::{Deserialize, Serialize};
+use sqlite_wasm_rs::vfs::VfsFilesManager;
 use wasm_bindgen::JsCast;
 
 use crate::auth::{AuthError, PendingWork};
@@ -45,14 +46,19 @@ pub enum ReplicaStorage {
     /// OPFS through the sahpool VFS, the durable default.
     Opfs(sqlite_wasm_vfs::sahpool::OpfsSAHPoolUtil),
     /// The in-memory VFS, used only when OPFS is unavailable.
-    Memory(sqlite_wasm_rs::MemVfsUtil<sqlite_wasm_rs::WasmOsCallback>),
+    Memory(sqlite_wasm_rs::vfs::memvfs::MemVfsUtil),
 }
 
 impl ReplicaStorage {
     /// Install OPFS if the browser allows it, otherwise the in-memory VFS
     /// (already registered as the default VFS at SQLite init, so plain file
     /// names resolve to it once sahpool declines to take over the default).
-    pub async fn install() -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Store`] when OPFS is refused and the in-memory VFS is
+    /// refused too, as [`in_memory`](Self::in_memory) is.
+    pub async fn install() -> Result<Self, AuthError> {
         match sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::WasmOsCallback>(
             &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
             true,
@@ -61,7 +67,7 @@ impl ReplicaStorage {
         {
             Ok(util) => {
                 POOL_INSTALLED_HERE.set(true);
-                Self::Opfs(util)
+                Ok(Self::Opfs(util))
             }
             Err(err) => {
                 tracing::warn!(
@@ -69,7 +75,7 @@ impl ReplicaStorage {
                     "db worker: OPFS unavailable, using an in-memory replica with no persistence \
                      and no cross-window OPFS sharing this session"
                 );
-                Self::Memory(sqlite_wasm_rs::MemVfsUtil::new())
+                Self::in_memory()
             }
         }
     }
@@ -84,8 +90,9 @@ impl ReplicaStorage {
     ///
     /// # Errors
     ///
-    /// [`PoolHeld`] when the pool is still held after 10 s.
-    pub async fn acquire() -> Result<Self, PoolHeld> {
+    /// [`AcquireError::Held`] when the pool is still held after 10 s, and
+    /// [`AcquireError::Store`] when [`install`](Self::install) fails.
+    pub async fn acquire() -> Result<Self, AcquireError> {
         // Below the page's 15 s readiness silence, so a booting page hears this reason.
         const POOL_WAIT_MS: i32 = 10_000;
         const POOL_PROBE_MS: i32 = 50;
@@ -101,11 +108,12 @@ impl ReplicaStorage {
                 () = crate::workers::helpers::sleep_ms(POOL_WAIT_MS) => {
                     return Err(PoolHeld {
                         deadline_ms: f64::from(POOL_WAIT_MS),
-                    });
+                    }
+                    .into());
                 }
             }
         }
-        Ok(Self::install().await)
+        Ok(Self::install().await?)
     }
 
     /// Close this context's handles on the OPFS pool, so a DB worker it spawns
@@ -118,7 +126,7 @@ impl ReplicaStorage {
     /// [`AuthError::Store`] while a database of the pool is still open here.
     pub fn release(self) -> Result<(), AuthError> {
         if let Self::Opfs(util) = self {
-            util.pause_vfs()
+            util.pause()
                 .map_err(|err| AuthError::Store(format!("release the pool: {err:?}")))?;
             POOL_INSTALLED_HERE.set(false);
         }
@@ -128,17 +136,26 @@ impl ReplicaStorage {
     /// The in-memory VFS, for a database that must not outlive this context
     /// and must leave the origin's OPFS pool to the DB worker, such as an
     /// account index a page or a test signs in through.
-    #[must_use]
-    pub fn in_memory() -> Self {
-        Self::Memory(sqlite_wasm_rs::MemVfsUtil::new())
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Store`] when the module's wasm memory is shared, which the
+    /// in-memory VFS handle refuses.
+    pub fn in_memory() -> Result<Self, AuthError> {
+        sqlite_wasm_rs::memvfs_util()
+            .map(Self::Memory)
+            .map_err(|err| AuthError::Store(format!("take the in-memory VFS: {err}")))
     }
 
     /// Whether a database file of this name already exists in the backend.
     #[must_use]
     pub fn exists(&self, name: &str) -> bool {
         match self {
-            Self::Opfs(util) => util.exists(name).unwrap_or(false),
-            Self::Memory(util) => util.exists(name),
+            Self::Opfs(util) => util.contains(name).unwrap_or(false),
+            Self::Memory(util) => {
+                let Ok(found) = util.contains(name);
+                found
+            }
         }
     }
 
@@ -147,11 +164,19 @@ impl ReplicaStorage {
     /// A wipe proves itself with this: the claim is that a name is gone and a
     /// second identity's is not, which is a statement about the pool rather than
     /// about what a delete returned.
-    #[must_use]
-    pub fn list(&self) -> Vec<String> {
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Store`] while the OPFS pool is paused or busy.
+    pub fn list(&self) -> Result<Vec<String>, AuthError> {
         match self {
-            Self::Opfs(util) => util.list(),
-            Self::Memory(util) => util.list(),
+            Self::Opfs(util) => util
+                .names()
+                .map_err(|err| AuthError::Store(format!("list the pool: {err:?}"))),
+            Self::Memory(util) => {
+                let Ok(names) = util.names();
+                Ok(names)
+            }
         }
     }
 
@@ -203,10 +228,12 @@ impl ReplicaStorage {
             let entry = format!("{name}{suffix}");
             match self {
                 Self::Opfs(util) => {
-                    util.delete_db(&entry)
+                    util.remove(&entry)
                         .map_err(|err| AuthError::Store(format!("delete {entry}: {err:?}")))?;
                 }
-                Self::Memory(util) => util.delete_db(&entry),
+                Self::Memory(util) => {
+                    let Ok(_) = util.remove(&entry);
+                }
             }
         }
         Ok(())
@@ -233,13 +260,15 @@ impl ReplicaStorage {
     /// # Errors
     ///
     /// [`AuthError::Store`] if the backend refuses to grow.
-    pub async fn reserve(&self, headroom: u32) -> Result<(), AuthError> {
+    pub async fn reserve(&self, headroom: usize) -> Result<(), AuthError> {
         let Self::Opfs(util) = self else {
             return Ok(());
         };
-        let held = u32::try_from(self.list().len()).unwrap_or(u32::MAX);
+        let held = util
+            .len()
+            .map_err(|err| AuthError::Store(format!("count the pool: {err:?}")))?;
         let want = held.saturating_add(headroom);
-        let have = util.get_capacity();
+        let have = util.capacity();
         if want > have {
             util.add_capacity(want - have)
                 .await
@@ -261,13 +290,25 @@ pub struct PoolHeld {
     pub deadline_ms: f64,
 }
 
-// Must match the directory `OpfsSAHPoolCfg::default()` gives `install` and the
-// subdirectory `sqlite-wasm-vfs` 0.2 keeps the pool's files in.
+/// Failure to take this origin's storage with [`ReplicaStorage::acquire`].
+#[derive(Debug, thiserror::Error)]
+pub enum AcquireError {
+    /// Another context held the OPFS pool for the whole wait.
+    #[error(transparent)]
+    Held(#[from] PoolHeld),
+    /// Neither OPFS nor the in-memory VFS could be installed.
+    #[error(transparent)]
+    Store(#[from] AuthError),
+}
+
+// Must match the directory `OpfsSAHPoolCfg::default()` gives `install`, and the
+// lock file and slot subdirectory `sqlite-wasm-vfs` keeps in it.
 const POOL_DIRECTORY: &str = ".opfs-sahpool";
+const POOL_LOCK: &str = ".lock";
 const POOL_FILES: &str = ".opaque";
 
-/// Whether every file of this origin's OPFS pool opens a sync access handle
-/// now, closing each again at once.
+/// Whether the lock file and every slot file of this origin's OPFS pool open a
+/// sync access handle now, closing each again at once.
 ///
 /// `false` only when a file answers `NoModificationAllowedError`, a handle
 /// another context still holds, which is a terminated worker the browser has
@@ -275,13 +316,22 @@ const POOL_FILES: &str = ".opaque";
 /// [`ReplicaStorage::install`], a browser that refuses OPFS and a pool not yet
 /// created among them.
 ///
-/// It runs before the install because `sqlite-wasm-vfs` 0.2 leaves the
-/// handles a failed install took open, so the install cannot be retried in
-/// the same worker.
+/// It runs before the install because [`ReplicaStorage::install`] falls back
+/// to memory on the first refusal.
 async fn pool_is_free() -> bool {
-    let Some(files) = pool_files().await else {
+    let Some(directory) = pool_directory().await else {
         return true;
     };
+    if let Ok(lock) = wasm_bindgen_futures::JsFuture::from(directory.get_file_handle(POOL_LOCK)).await
+        && !handle_is_free(&lock.unchecked_into()).await
+    {
+        return false;
+    }
+    let Ok(files) = wasm_bindgen_futures::JsFuture::from(directory.get_directory_handle(POOL_FILES)).await
+    else {
+        return true;
+    };
+    let files: web_sys::FileSystemDirectoryHandle = files.unchecked_into();
     let entries = files.entries();
     loop {
         let Ok(next) = entries.next() else {
@@ -301,38 +351,44 @@ async fn pool_is_free() -> bool {
         if kind.as_deref() != Some("file") {
             continue;
         }
-        let file: web_sys::FileSystemFileHandle = entry.unchecked_into();
-        match wasm_bindgen_futures::JsFuture::from(file.create_sync_access_handle()).await {
-            Ok(handle) => handle
-                .unchecked_into::<web_sys::FileSystemSyncAccessHandle>()
-                .close(),
-            Err(error) => {
-                return error
-                    .dyn_ref::<web_sys::DomException>()
-                    .is_none_or(|error| error.name() != "NoModificationAllowedError");
-            }
+        if !handle_is_free(&entry.unchecked_into()).await {
+            return false;
         }
     }
 }
 
-/// The pool's file directory, or `None` where OPFS is refused or the pool was
-/// never created.
-async fn pool_files() -> Option<web_sys::FileSystemDirectoryHandle> {
+/// Whether `file` opens a sync access handle now, closing it again at once.
+///
+/// `false` only on `NoModificationAllowedError`, a handle another context holds.
+async fn handle_is_free(file: &web_sys::FileSystemFileHandle) -> bool {
+    match wasm_bindgen_futures::JsFuture::from(file.create_sync_access_handle()).await {
+        Ok(handle) => {
+            handle
+                .unchecked_into::<web_sys::FileSystemSyncAccessHandle>()
+                .close();
+            true
+        }
+        Err(error) => error
+            .dyn_ref::<web_sys::DomException>()
+            .is_none_or(|error| error.name() != "NoModificationAllowedError"),
+    }
+}
+
+/// The pool's directory, or `None` where OPFS is refused or the pool was never
+/// created.
+async fn pool_directory() -> Option<web_sys::FileSystemDirectoryHandle> {
     let scope = js_sys::global()
         .dyn_into::<web_sys::WorkerGlobalScope>()
         .ok()?;
-    let mut directory: web_sys::FileSystemDirectoryHandle =
+    let root: web_sys::FileSystemDirectoryHandle =
         wasm_bindgen_futures::JsFuture::from(scope.navigator().storage().get_directory())
             .await
             .ok()?
             .unchecked_into();
-    for name in [POOL_DIRECTORY, POOL_FILES] {
-        directory = wasm_bindgen_futures::JsFuture::from(directory.get_directory_handle(name))
-            .await
-            .ok()?
-            .unchecked_into();
-    }
-    Some(directory)
+    wasm_bindgen_futures::JsFuture::from(root.get_directory_handle(POOL_DIRECTORY))
+        .await
+        .ok()
+        .map(JsCast::unchecked_into)
 }
 
 /// Failure to wipe a browser replica.

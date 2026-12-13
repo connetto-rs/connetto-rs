@@ -12,6 +12,8 @@ use connetto_client::cipher::{ReplicaKey, UnlockError, cipher_url, unlock};
 use connetto_client::harden::{AttachPermits, attach_keyed_in_window};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
+use sqlite_wasm_rs::vfs::VfsFilesManager;
+use sqlite_wasm_rs::vfs::transfer::DbTransfer;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
@@ -111,7 +113,7 @@ async fn a_second_identity_reads_and_writes_the_store_the_first_created() {
     let util = pool().await;
     let (alice, bob, store) = ("r11-alice", "r11-bob", "r11-shared");
     for name in [alice, bob, store] {
-        let _ = util.delete_db(name);
+        let _ = util.remove(name);
     }
 
     {
@@ -151,7 +153,7 @@ async fn the_store_opens_under_the_device_key_and_under_no_replica_key() {
     let util = pool().await;
     let (alice, store) = ("r11-solo-alice", "r11-solo-shared");
     for name in [alice, store] {
-        let _ = util.delete_db(name);
+        let _ = util.remove(name);
     }
     {
         let mut conn =

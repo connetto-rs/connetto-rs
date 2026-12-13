@@ -27,8 +27,8 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 indexed_db_futures = "0.6"
 # The tier tests import baked templates directly through the sahpool VFS.
-sqlite-wasm-vfs = "0.2"
-sqlite-wasm-rs = { version = "0.5", default-features = false }
+sqlite-wasm-vfs = { version = "0.3", features = ["sahpool"] }
+sqlite-wasm-rs = { version = "0.7", default-features = false, features = ["wasm-bindgen"] }
 # Client-authored uuid v4 keys for the synced orders table: one strongly typed
 # `rosetta_uuid::Uuid` that maps to SQLite BLOB and Postgres uuid from a single
 # schema, generated with the browser CSPRNG through getrandom's wasm_js backend.
@@ -79,10 +79,12 @@ futures-util = { version = "0.3", default-features = false }
 # cross workspaces, so the spike needs the same routing or the diesel backed
 # graph will not resolve. The sources must match the root ones exactly.
 [patch.crates-io]
-# diesel's `upstream/sqlite-table-function-registration` branch carries the SQLite table
+# diesel's `upstream/sqlite-table-function-0-41` branch carries the SQLite table
 # functions pg2sqlite's helpers register through (#5441, #5445, #5448), until they merge.
-diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
-sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-0-41" }
+sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-0-41" }
+# Spxg/sqlite-wasm-rs #219, until released: `memvfs_util()`, the in-memory VFS handle without `unsafe`.
+sqlite-wasm-rs = { git = "https://github.com/LucaCappelletti94/sqlite-wasm-rs", branch = "upstream/single-thread-safe-memvfs" }
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 # Until a pg_walstream release carries the startup metadata API subql main

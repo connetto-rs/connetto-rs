@@ -115,7 +115,7 @@ async fn open(
 
 #[wasm_bindgen_test]
 async fn deleting_a_closed_account_refuses_pending_work_and_force_preserves_the_live_account() {
-    let storage = ReplicaStorage::install().await;
+    let storage = ReplicaStorage::install().await.expect("install storage");
     storage.reserve(12).await.unwrap();
     let keys = unlocked_keys().await;
     let alice = connetto_client::encode_identity(&user("stored-delete-alice")).unwrap();
@@ -175,7 +175,7 @@ async fn deleting_a_closed_account_refuses_pending_work_and_force_preserves_the_
     };
     assert_eq!(work.unsynced, pending);
     assert_eq!(work.content_files, 1);
-    assert!(storage.list().contains(&bob_name));
+    assert!(storage.list().expect("list the pool").contains(&bob_name));
     assert_eq!(
         keys.load(&bob_name).await.unwrap().unwrap().as_bytes(),
         bob_key.as_bytes()
@@ -184,7 +184,7 @@ async fn deleting_a_closed_account_refuses_pending_work_and_force_preserves_the_
         request_forget_stored(&bob, true).await.unwrap(),
         StoredForgetOutcome::Done { .. }
     ));
-    assert!(!storage.list().contains(&bob_name));
+    assert!(!storage.list().expect("list the pool").contains(&bob_name));
     assert!(keys.load(&bob_name).await.unwrap().is_none());
     assert!(
         keys.load(&connetto_client::share_keys::share_key_record(&bob_name))
@@ -192,7 +192,7 @@ async fn deleting_a_closed_account_refuses_pending_work_and_force_preserves_the_
             .unwrap()
             .is_none()
     );
-    assert!(storage.list().contains(&alice_name));
+    assert!(storage.list().expect("list the pool").contains(&alice_name));
     assert_eq!(
         keys.load(&alice_name).await.unwrap().unwrap().as_bytes(),
         alice_key.as_bytes()

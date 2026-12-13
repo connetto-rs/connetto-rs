@@ -271,7 +271,7 @@ async fn a_declined_unlock_refuses_the_boot_and_destroys_nothing() {
     let storage = connetto_web::storage::ReplicaStorage::acquire()
         .await
         .expect("acquire the pool");
-    let mut pool_before = storage.list();
+    let mut pool_before = storage.list().expect("list the pool");
     pool_before.sort();
     storage.release().expect("leave the pool to the worker");
 
@@ -314,7 +314,7 @@ async fn a_declined_unlock_refuses_the_boot_and_destroys_nothing() {
     let storage = connetto_web::storage::ReplicaStorage::acquire()
         .await
         .expect("acquire the pool after the refused worker");
-    let mut pool_after = storage.list();
+    let mut pool_after = storage.list().expect("list the pool");
     pool_after.sort();
     storage
         .release()

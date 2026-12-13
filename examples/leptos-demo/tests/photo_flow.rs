@@ -104,7 +104,7 @@ fn play_the_tab() {
 }
 
 async fn mint_session() -> (String, rosetta_uuid::Uuid) {
-    let storage = ReplicaStorage::in_memory();
+    let storage = ReplicaStorage::in_memory().expect("take the in-memory VFS");
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let db = format!("leptos-photo-mint-{n}.sqlite");

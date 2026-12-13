@@ -3225,6 +3225,7 @@ pub(crate) fn translate_select(
     let context = TranslationContext::new(options);
     statement
         .reverse_translate(catalog, &context)
+        .map(|reversed| reversed.statement)
         .map_err(|err| MaterializerError::Translate(format!("{err}")))
 }
 

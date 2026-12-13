@@ -15,6 +15,8 @@
 use connetto_client::cipher::{ReplicaKey, UnlockError, cipher_url, unlock};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
+use sqlite_wasm_rs::vfs::VfsFilesManager;
+use sqlite_wasm_rs::vfs::transfer::DbTransfer;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
@@ -91,7 +93,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 async fn an_encrypted_opfs_replica_round_trips_and_is_ciphertext_at_rest() {
     let util = pool().await;
     let name = "e2-encrypted.sqlite";
-    let _ = util.delete_db(name);
+    let _ = util.remove(name);
     let cipher = Some(key());
 
     write_marker(&mut open(name, cipher.as_ref()));
@@ -125,7 +127,7 @@ async fn a_plaintext_opfs_replica_leaves_everything_readable() {
     // through a plaintext database keeps both the magic and the row on disk.
     let util = pool().await;
     let name = "e2-plaintext.sqlite";
-    let _ = util.delete_db(name);
+    let _ = util.remove(name);
 
     write_marker(&mut open(name, None));
 
@@ -139,7 +141,7 @@ async fn a_plaintext_opfs_replica_leaves_everything_readable() {
 async fn a_process_without_the_key_cannot_read_the_opfs_replica() {
     let util = pool().await;
     let name = "e2-wrongkey.sqlite";
-    let _ = util.delete_db(name);
+    let _ = util.remove(name);
 
     write_marker(&mut open(name, Some(&key())));
 
@@ -180,8 +182,8 @@ async fn the_local_tier_is_encrypted_under_the_same_key_as_its_own_connection() 
     let util = pool().await;
     let replica = "e2-tier-replica.sqlite";
     let tier = "e2-tier-frontend.sqlite";
-    let _ = util.delete_db(replica);
-    let _ = util.delete_db(tier);
+    let _ = util.remove(replica);
+    let _ = util.remove(tier);
     let cipher = Some(key());
 
     write_marker(&mut open(replica, cipher.as_ref()));
@@ -215,7 +217,7 @@ async fn the_local_tier_is_encrypted_under_the_same_key_as_its_own_connection() 
 async fn the_sync_access_handle_is_released_when_an_encrypted_connection_drops() {
     let util = pool().await;
     let name = "e2-handle.sqlite";
-    let _ = util.delete_db(name);
+    let _ = util.remove(name);
 
     write_marker(&mut open(name, Some(&key())));
 
@@ -223,10 +225,10 @@ async fn the_sync_access_handle_is_released_when_an_encrypted_connection_drops()
     // released asynchronously, OPFS would still hold it and this would fail. The
     // codec shim sits between SQLite and sahpool, so this re-proves the property
     // through the extra layer: it is what an explicit data wipe rests on.
-    util.delete_db(name)
+    util.remove(name)
         .expect("delete the replica immediately after the connection dropped");
     assert!(
-        !util.exists(name).expect("query the pool for the file"),
+        !util.contains(name).expect("query the pool for the file"),
         "the file is gone once the handle is released"
     );
 }
