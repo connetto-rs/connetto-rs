@@ -470,16 +470,24 @@ enum TabApplyError {
     Session(String),
 }
 
+/// A reference the mutation leaves broken, which fails its replay or its
+/// commit, refuses the mutation, not the hub.
 impl From<diesel::result::Error> for TabApplyError {
     fn from(err: diesel::result::Error) -> Self {
-        Self::Db(err)
+        match err {
+            diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::ForeignKeyViolation,
+                info,
+            ) => Self::Apply(info.message().to_owned()),
+            err => Self::Db(err),
+        }
     }
 }
 
 impl From<ClientError> for TabApplyError {
     fn from(err: ClientError) -> Self {
         match err {
-            ClientError::Db(err) => Self::Db(err),
+            ClientError::Db(err) => Self::from(err),
             refusal => Self::Apply(refusal.to_string()),
         }
     }
@@ -4177,18 +4185,6 @@ where
         Ok(effect) => effect,
         Err(TabApplyError::Apply(detail)) => {
             reject_mutation(&out, tab_seq, format!("local tier apply failed: {detail}"));
-            return Ok(());
-        }
-        // A reference still broken at the commit refuses the write, not the hub.
-        Err(TabApplyError::Db(diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::ForeignKeyViolation,
-            info,
-        ))) => {
-            reject_mutation(
-                &out,
-                tab_seq,
-                format!("local tier apply failed: {}", info.message()),
-            );
             return Ok(());
         }
         Err(TabApplyError::Db(err)) => return Err(RelayError::from(err).into()),
@@ -9508,7 +9504,8 @@ mod tests {
         use wasm_bindgen_test::wasm_bindgen_test;
 
         const TABLES: &str = "CREATE TABLE parents (id INTEGER PRIMARY KEY);
-            CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL);";
+            CREATE TABLE children (id INTEGER PRIMARY KEY,
+                parent_id INTEGER NOT NULL REFERENCES parents (id));";
 
         // pg2sqlite's queue of deferred firings in miniature, so the commit
         // fails while a firing is queued and the drain runs the check.
@@ -9600,6 +9597,34 @@ mod tests {
             session.changeset().expect("changeset")
         }
 
+        /// A tab's child whose parent the worker does not hold.
+        fn orphan_changeset() -> Vec<u8> {
+            let mut mirror = SqliteConnection::establish(":memory:").expect("open");
+            mirror
+                .batch_execute(&format!("PRAGMA foreign_keys = OFF; {TABLES}"))
+                .expect("the mirror schema");
+            let mut session = mirror.create_session().expect("session");
+            session.attach_all().expect("attach");
+            diesel::insert_into(children::table)
+                .values((children::id.eq(1), children::parent_id.eq(7)))
+                .execute(&mut mirror)
+                .expect("the tab's child");
+            session.changeset().expect("changeset")
+        }
+
+        /// The reason the hub rejected the tab's mutation with, if it did.
+        fn refusal(
+            author: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::TabOut>,
+        ) -> Option<String> {
+            core::iter::from_fn(|| author.try_recv().ok()).find_map(|frame| match frame {
+                super::super::TabOut::Control(ControlMessage::MutationReject(MutationReject {
+                    reason,
+                    ..
+                })) => Some(format!("{reason:?}")),
+                _ => None,
+            })
+        }
+
         async fn tab_writes(
             worker: &mut connetto_client::ConnettoConnection<
                 connetto_core::test_support::FakeTransport,
@@ -9656,13 +9681,7 @@ mod tests {
         async fn a_tab_mutation_the_check_refuses_is_rejected_with_its_message() {
             let (mut worker, mut state, mut author) = hub();
             tab_writes(&mut worker, &mut state, &mirror_changeset(false)).await;
-            let refusal =
-                core::iter::from_fn(|| author.try_recv().ok()).find_map(|frame| match frame {
-                    super::super::TabOut::Control(ControlMessage::MutationReject(
-                        MutationReject { reason, .. },
-                    )) => Some(format!("{reason:?}")),
-                    _ => None,
-                });
+            let refusal = refusal(&mut author);
             assert!(
                 refusal
                     .as_deref()
@@ -9670,6 +9689,24 @@ mod tests {
                 "the check's own message rejects the mutation: {refusal:?}"
             );
             assert_eq!(parent_count(&mut worker), 0);
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_tab_mutation_breaking_a_reference_is_rejected() {
+            let (mut worker, mut state, mut author) = hub();
+            tab_writes(&mut worker, &mut state, &orphan_changeset()).await;
+            let refusal = refusal(&mut author);
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("FOREIGN KEY constraint failed")),
+                "the broken reference rejects the mutation: {refusal:?}"
+            );
+            let children: i64 = children::table
+                .count()
+                .get_result(worker.conn())
+                .expect("count children");
+            assert_eq!(children, 0);
         }
     }
 }
