@@ -152,22 +152,18 @@ where
             );
             return;
         }
-        if state
-            .durable_calls
-            .as_ref()
-            .is_none_or(mpsc::Sender::is_closed)
-        {
-            let (calls, mailbox) = mpsc::channel(MAILBOX);
-            let caller = Caller {
-                owner: state.session_id,
-                principal: Arc::clone(&state.principal),
-                outbound: state.outbound.clone(),
-            };
-            tokio::spawn(Arc::clone(self).run_durable(caller, mailbox));
-            state.durable_calls = Some(calls);
-        }
-        let Some(calls) = &state.durable_calls else {
-            return;
+        let calls = match &mut state.durable_calls {
+            Some(calls) if !calls.is_closed() => &*calls,
+            slot => {
+                let (calls, mailbox) = mpsc::channel(MAILBOX);
+                let caller = Caller {
+                    owner: state.session_id,
+                    principal: Arc::clone(&state.principal),
+                    outbound: state.outbound.clone(),
+                };
+                tokio::spawn(Arc::clone(self).run_durable(caller, mailbox));
+                &*slot.insert(calls)
+            }
         };
         let Err(mpsc::error::TrySendError::Full(call) | mpsc::error::TrySendError::Closed(call)) =
             calls.try_send(call)
