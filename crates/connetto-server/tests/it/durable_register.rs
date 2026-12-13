@@ -207,11 +207,14 @@ async fn an_admission_behind_another_engine_is_superseded_and_restores_it() {
     );
 }
 
-type FeedManager =
+pub(super) type FeedManager =
     SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, NoConnector, PgOplog>;
 
-/// A manager hosting the settled durable engine of the change log `log` with `owner(1)` live and registrations given `deadline`, over a table `{log}_items` holding one row `(1, 5)` that a slot of its own follows from there.
-async fn hosting(fixture: &Fixture, log: &str, deadline: Duration) -> (Arc<FeedManager>, PgOplog) {
+/// A manager hosting no durable engine over the change log `log` and its empty durable store, with a table `{log}_items` holding one row `(1, 5)` that a slot of its own follows from there, whose roster grants alice.
+pub(super) async fn unhosted(
+    fixture: &Fixture,
+    log: &str,
+) -> (Arc<FeedManager>, PgOplog, PgDurableStore) {
     let table = format!("{log}_items");
     let ddl = format!("CREATE TABLE {table} (id INT PRIMARY KEY, cost INT);");
     fixture
@@ -245,13 +248,27 @@ async fn hosting(fixture: &Fixture, log: &str, deadline: Duration) -> (Arc<FeedM
         OplogConfig::default(),
     ))
     .build();
-    assert!(
-        manager
-            .install_durable(host(store, Some(&[1])).with_capture_deadline(deadline))
-            .is_ok()
-    );
+    (manager, oplog, store)
+}
+
+/// The manager of [`unhosted`] hosting the settled engine `host` makes of the log's store.
+async fn hosting_with(
+    fixture: &Fixture,
+    log: &str,
+    host: impl FnOnce(PgDurableStore) -> DurableHost,
+) -> (Arc<FeedManager>, PgOplog) {
+    let (manager, oplog, store) = unhosted(fixture, log).await;
+    assert!(manager.install_durable(host(store)).is_ok());
     manager.settle_durable(SYSTEM).await.expect("settle");
     (manager, oplog)
+}
+
+/// The manager of [`hosting_with`] with `owner(1)` live and registrations given `deadline`.
+async fn hosting(fixture: &Fixture, log: &str, deadline: Duration) -> (Arc<FeedManager>, PgOplog) {
+    hosting_with(fixture, log, |store| {
+        host(store, Some(&[1])).with_capture_deadline(deadline)
+    })
+    .await
 }
 
 /// The manager of [`hosting`] ingesting the live feed of its slot, with the count of read retries the ingest reported.
@@ -265,7 +282,24 @@ async fn feed(
     PgOplog,
     Arc<AtomicUsize>,
 ) {
-    let (manager, oplog) = hosting(fixture, log, deadline).await;
+    feed_with(fixture, log, |store| {
+        host(store, Some(&[1])).with_capture_deadline(deadline)
+    })
+    .await
+}
+
+/// The manager of [`hosting_with`] ingesting the live feed of its slot, with the count of read retries the ingest reported.
+async fn feed_with(
+    fixture: &Fixture,
+    log: &str,
+    host: impl FnOnce(PgDurableStore) -> DurableHost,
+) -> (
+    Arc<FeedManager>,
+    tokio::task::JoinHandle<()>,
+    PgOplog,
+    Arc<AtomicUsize>,
+) {
+    let (manager, oplog) = hosting_with(fixture, log, host).await;
     let ddl = format!("CREATE TABLE {log}_items (id INT PRIMARY KEY, cost INT);");
     let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("catalog");
     let mut source = PgStreamingCdcSource::connect(

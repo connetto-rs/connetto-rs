@@ -265,22 +265,40 @@ pub struct Declaration {
 
 impl Declaration {
     /// The declaration `name` of `spec`, showing `alert`.
-    ///
-    /// # Errors
-    ///
-    /// [`serde_json::Error`] when a bind does not encode.
+    #[must_use]
     pub fn new(
         name: impl Into<String>,
         spec: &connetto_core::messages::SubscriptionSpec,
         alert: connetto_core::messages::DurableAlert,
-    ) -> Result<Self, serde_json::Error> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             name: name.into(),
             query: spec.query.clone(),
-            binds: serde_json::to_value(&spec.binds)?,
+            binds: binds_key(&spec.binds),
             alert,
-        })
+        }
     }
+}
+
+/// The key `binds` give a declaration as the store compares it, each bind tagged with its storage class.
+pub(crate) fn binds_key(binds: &[connetto_core::messages::SqliteValue]) -> serde_json::Value {
+    use connetto_core::messages::SqliteValue;
+    use serde_json::Value;
+    let tagged = |tag: &str, value: Value| {
+        Value::Object(serde_json::Map::from_iter([(tag.to_owned(), value)]))
+    };
+    Value::Array(
+        binds
+            .iter()
+            .map(|bind| match bind {
+                SqliteValue::Null => Value::from("Null"),
+                SqliteValue::Integer(value) => tagged("Integer", Value::from(*value)),
+                SqliteValue::Real(value) => tagged("Real", Value::from(*value)),
+                SqliteValue::Text(value) => tagged("Text", Value::from(value.as_str())),
+                SqliteValue::Blob(bytes) => tagged("Blob", Value::from(bytes.as_slice())),
+            })
+            .collect(),
+    )
 }
 
 /// The storage-side effect a receipt's operation carries beyond the engine's own record.

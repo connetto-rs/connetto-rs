@@ -157,6 +157,7 @@ mod durable_ingest;
 mod durable_register;
 
 mod durable_store;
+mod durable_wire;
 
 mod enrolment;
 

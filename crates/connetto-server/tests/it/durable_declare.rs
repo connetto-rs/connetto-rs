@@ -10,15 +10,16 @@ use connetto_core::messages::{
     HandshakeAck, SqliteValue, SubscriptionSpec,
 };
 use connetto_core::traits::Transport;
+use connetto_server::defaults::connetto_sessions;
 use connetto_server::durable::{PgDurableStore, Retirement};
-use connetto_server::{ServerBuilder, ServerParts, WebSocketTransport};
+use connetto_server::{ServerBuilder, ServerParts, ThrottleConfig, TierLimits, WebSocketTransport};
 use connetto_test_harness::server_fixture::{
     OWNED_PG_DDL, OWNED_POLICIES, PG_SERIAL, exec, mint_tokens, reset_fixture, served_major,
 };
 use connetto_test_harness::{Fixture, OPLOG_TABLE, provision_cap_policies};
-use diesel::ExpressionMethods as _;
+use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::pooled_connection::bb8::Pool;
-use diesel_async::{AsyncPgConnection, RunQueryDsl as _};
+use diesel_async::{AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::lifecycle::{admin_pool, builder_over, builder_over_owned, next_control, wait_ready};
@@ -81,21 +82,18 @@ async fn serve(
     }
 }
 
-/// The `orders` fixture served with each session held to `limit` live waking queries.
-async fn served_orders(fixture: &Fixture, limit: u64) -> Served {
+/// The `orders` fixture served by the builder `configure` makes of the plain one.
+async fn served_orders(
+    fixture: &Fixture,
+    configure: impl FnOnce(ServerBuilder) -> ServerBuilder,
+) -> Served {
     let pool = admin_pool(fixture).await;
     reset_fixture(&pool, fixture).await;
     fixture.provision_auth_tables().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let port = listener.local_addr().expect("address").port();
     let (builder, provider, keys) = builder_over(fixture, port).await;
-    serve(
-        pool,
-        listener,
-        builder.durable_instance_limit(limit),
-        (provider, keys),
-    )
-    .await
+    serve(pool, listener, configure(builder), (provider, keys)).await
 }
 
 /// The `owned` fixture, whose rows only their owner reads.
@@ -269,7 +267,7 @@ async fn listed_until(
 async fn declarations_follow_their_revision() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    let served = served_orders(&fixture, 64).await;
+    let served = served_orders(&fixture, |builder| builder).await;
     let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
     let (mut client, acknowledgement) = attach(&served, &grant, None).await;
     assert!(
@@ -365,7 +363,7 @@ async fn declarations_follow_their_revision() {
 async fn the_instance_limit_refuses_only_new_declarations() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    let served = served_orders(&fixture, 1).await;
+    let served = served_orders(&fixture, |builder| builder.durable_instance_limit(1)).await;
     let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
     let (mut client, _) = attach(&served, &grant, None).await;
 
@@ -458,6 +456,30 @@ async fn only_a_readable_change_leaves_unread_evidence() {
         "the fold that left the owner's evidence left none on an instance that cannot read the row"
     );
 
+    bystander
+        .send_control(ControlMessage::DurableAcknowledge(DurableAcknowledge {
+            instance,
+            through,
+        }))
+        .await
+        .expect("foreign acknowledgement");
+    assert_eq!(
+        list(&mut bystander, "l2", &["owned"]).await,
+        vec![DurableState::Live {
+            instance: unrelated,
+            unread: None
+        }],
+        "the bystander's calls run in order, so its acknowledgement was handled first"
+    );
+    assert_eq!(
+        list(&mut reader, "l3", &["owned"]).await,
+        vec![DurableState::Live {
+            instance,
+            unread: Some(through)
+        }],
+        "an acknowledgement from another session clears nothing"
+    );
+
     reader
         .send_control(ControlMessage::DurableAcknowledge(DurableAcknowledge {
             instance,
@@ -475,5 +497,237 @@ async fn only_a_readable_change_leaves_unread_evidence() {
             unread: None
         },
         "the acknowledgement clears the evidence it covers"
+    );
+}
+
+/// The query every `orders` declaration here makes.
+const ORDERS: &str = "SELECT id, quantity FROM orders WHERE quantity > ?";
+
+/// A declaration the feed cannot capture before the deadline is answered unsettled, and nothing is stored for it.
+#[tokio::test]
+async fn a_capture_past_its_deadline_leaves_the_declaration_unsettled() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| {
+        builder.durable_capture_deadline(Duration::ZERO)
+    })
+    .await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+
+    assert_eq!(
+        declare(&mut client, "d1", "orders", ORDERS, None).await,
+        DurableOutcome::Unsettled
+    );
+    assert_eq!(
+        list(&mut client, "l1", &["orders"]).await,
+        vec![DurableState::Unknown]
+    );
+}
+
+/// A session the auth store revoked while it stays attached is refused a waking query as expired, and nothing is stored for it.
+#[tokio::test]
+async fn a_revoked_session_may_not_declare() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (grant, account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+
+    let mut conn = served.pool.get().await.expect("admin connection");
+    diesel::update(connetto_sessions::table.filter(connetto_sessions::user_id.eq(account)))
+        .set(connetto_sessions::revoked.eq(true))
+        .execute(&mut conn)
+        .await
+        .expect("revoke");
+    drop(conn);
+
+    assert_eq!(
+        declare(&mut client, "d1", "orders", ORDERS, None).await,
+        DurableOutcome::Refused(DurableRefusal::Expired)
+    );
+    assert_eq!(
+        list(&mut client, "l1", &["orders"]).await,
+        vec![DurableState::Unknown]
+    );
+}
+
+/// A session past its subscription allowance is told when to declare again, and nothing is stored for the refused declaration.
+#[tokio::test]
+async fn a_declaration_past_the_allowance_is_rate_limited() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| {
+        builder.throttle(ThrottleConfig::new().with_identified(
+            TierLimits::identified().with_subscriptions(1, Duration::from_secs(3_600)),
+        ))
+    })
+    .await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+
+    let instance = admitted(declare(&mut client, "d1", "orders", ORDERS, None).await);
+    let DurableOutcome::RateLimited { retry_after_ms } =
+        declare(&mut client, "d2", "other", ORDERS, None).await
+    else {
+        panic!("the second declaration is past the allowance");
+    };
+    assert!(retry_after_ms > 0, "the wait names when to come back");
+    assert_eq!(
+        list(&mut client, "l1", &["orders", "other"]).await,
+        vec![
+            DurableState::Live {
+                instance,
+                unread: None
+            },
+            DurableState::Unknown
+        ]
+    );
+}
+
+/// While the store cannot answer, a declaration and an end are answered unsettled and a list goes unanswered, so the client asks again, and once the store answers the declaration is still live.
+#[tokio::test]
+async fn calls_the_store_cannot_answer_stay_unsettled() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+    let instance = admitted(declare(&mut client, "d1", "orders", ORDERS, None).await);
+
+    exec(
+        &served.pool,
+        "ALTER TABLE connetto_durable_instances RENAME TO connetto_durable_instances_away",
+    )
+    .await;
+    assert_eq!(
+        declare(
+            &mut client,
+            "d2",
+            "orders",
+            "SELECT id, price FROM orders WHERE quantity > ?",
+            Some(instance)
+        )
+        .await,
+        DurableOutcome::Unsettled
+    );
+    client
+        .send_control(ControlMessage::DurableList(DurableList {
+            request_id: "l1".to_owned(),
+            declarations: vec![DurableListed {
+                name: "orders".to_owned(),
+                binds: binds(),
+            }],
+        }))
+        .await
+        .expect("list");
+    assert_eq!(
+        end(
+            &mut client,
+            "e1",
+            "orders",
+            instance,
+            ControlMessage::DurableRelease
+        )
+        .await,
+        DurableOutcome::Unsettled,
+        "answered after the list, which the connection's calls run before it"
+    );
+    exec(
+        &served.pool,
+        "ALTER TABLE connetto_durable_instances_away RENAME TO connetto_durable_instances",
+    )
+    .await;
+
+    client
+        .send_control(ControlMessage::DurableList(DurableList {
+            request_id: "l2".to_owned(),
+            declarations: vec![DurableListed {
+                name: "orders".to_owned(),
+                binds: binds(),
+            }],
+        }))
+        .await
+        .expect("list");
+    let answer = loop {
+        if let ControlMessage::DurableListAnswer(answer) = next_control(&mut client).await {
+            break answer;
+        }
+    };
+    assert_eq!(
+        answer.request_id, "l2",
+        "the list the store missed is never answered"
+    );
+    assert_eq!(
+        answer.states,
+        vec![DurableState::Live {
+            instance,
+            unread: None
+        }]
+    );
+}
+
+/// While a connection's worker waits on the store, its calls past the mailbox are turned away as rate limited, and every call before them is answered once the worker moves on.
+#[tokio::test]
+async fn calls_past_a_full_mailbox_are_turned_away() {
+    const CALLS: usize = 100;
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+    let instance = admitted(declare(&mut client, "d1", "orders", ORDERS, None).await);
+
+    let mut holder = served.pool.get().await.expect("admin connection");
+    holder
+        .batch_execute("BEGIN; LOCK TABLE connetto_durable_instances IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the instances");
+    for call in 0..CALLS {
+        client
+            .send_control(ControlMessage::DurableRelease(DurableEnd {
+                request_id: format!("e{call}"),
+                name: "orders".to_owned(),
+                binds: binds(),
+                observed: instance,
+            }))
+            .await
+            .expect("release");
+    }
+    let mut outcomes = std::collections::BTreeMap::new();
+    while outcomes.len() < CALLS {
+        if let ControlMessage::DurableAnswer(answer) = next_control(&mut client).await {
+            let refused = matches!(answer.outcome, DurableOutcome::RateLimited { .. });
+            assert!(
+                outcomes.insert(answer.request_id, answer.outcome).is_none(),
+                "every call is answered once"
+            );
+            if refused && outcomes.len() == 1 {
+                holder
+                    .batch_execute("ROLLBACK")
+                    .await
+                    .expect("release the instances");
+            }
+        }
+    }
+
+    let refused = outcomes
+        .values()
+        .filter(|outcome| {
+            matches!(outcome, DurableOutcome::RateLimited { retry_after_ms } if *retry_after_ms > 0)
+        })
+        .count();
+    assert!(refused > 0, "the calls past the mailbox are turned away");
+    assert_eq!(
+        outcomes
+            .values()
+            .filter(|outcome| **outcome == DurableOutcome::Ended)
+            .count(),
+        CALLS - refused,
+        "every call the mailbox held ends the instance or finds it ended"
+    );
+    assert_eq!(
+        list(&mut client, "l1", &["orders"]).await,
+        vec![DurableState::Retired(DurableCause::Released)]
     );
 }

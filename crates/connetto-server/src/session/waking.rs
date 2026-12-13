@@ -22,6 +22,7 @@ use super::{
 };
 use crate::durable::{
     CaptureError, Declaration, DurableCallError, DurableStoreError, PgDurableStore, Retirement,
+    binds_key,
 };
 use crate::materializer::{ReadConnector, RequestCaller};
 use crate::oplog::Oplog;
@@ -95,7 +96,7 @@ async fn listed_state(
     owner: SessionId,
     listed: &DurableListed,
 ) -> Result<DurableState, DurableStoreError> {
-    let binds = serde_json::to_value(&listed.binds)?;
+    let binds = binds_key(&listed.binds);
     if let Some(live) = store
         .declared(owner, &listed.name, &binds)
         .await?
@@ -244,11 +245,8 @@ where
         let Some((store, limit)) = self.durable_store().await else {
             return DurableOutcome::Refused(DurableRefusal::Unhosted);
         };
-        let Ok(declaration) =
-            Declaration::new(declare.name.as_str(), &declare.spec, declare.alert.clone())
-        else {
-            return DurableOutcome::Refused(DurableRefusal::Unsupported);
-        };
+        let declaration =
+            Declaration::new(declare.name.as_str(), &declare.spec, declare.alert.clone());
         let live = match store
             .declared(caller.owner, &declaration.name, &declaration.binds)
             .await
@@ -353,10 +351,7 @@ where
         let Some((store, _)) = self.durable_store().await else {
             return DurableOutcome::Refused(DurableRefusal::Unhosted);
         };
-        // Binds that do not encode key no declaration.
-        let Ok(binds) = serde_json::to_value(&end.binds) else {
-            return DurableOutcome::Ended;
-        };
+        let binds = binds_key(&end.binds);
         let current = match store.declared(owner, &end.name, &binds).await {
             Ok(live) => live.into_iter().next(),
             Err(error) => {
