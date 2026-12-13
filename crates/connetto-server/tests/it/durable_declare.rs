@@ -731,3 +731,105 @@ async fn calls_past_a_full_mailbox_are_turned_away() {
         vec![DurableState::Retired(DurableCause::Released)]
     );
 }
+
+/// A declaration is found only under binds of the storage class it was declared with, so an equal number as real, text or blob, or a null, names another declaration.
+#[tokio::test]
+async fn binds_name_a_declaration_with_their_storage_class() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+    let instance = admitted(declare(&mut client, "d1", "orders", ORDERS, None).await);
+
+    let classes = [
+        SqliteValue::Integer(0),
+        SqliteValue::Real(0.0),
+        SqliteValue::Text("0".to_owned()),
+        SqliteValue::Blob(vec![0]),
+        SqliteValue::Null,
+    ];
+    client
+        .send_control(ControlMessage::DurableList(DurableList {
+            request_id: "l1".to_owned(),
+            declarations: classes
+                .into_iter()
+                .map(|bind| DurableListed {
+                    name: "orders".to_owned(),
+                    binds: vec![bind],
+                })
+                .collect(),
+        }))
+        .await
+        .expect("list");
+    let answer = loop {
+        if let ControlMessage::DurableListAnswer(answer) = next_control(&mut client).await {
+            break answer;
+        }
+    };
+    assert_eq!(
+        answer.states,
+        vec![
+            DurableState::Live {
+                instance,
+                unread: None
+            },
+            DurableState::Unknown,
+            DurableState::Unknown,
+            DurableState::Unknown,
+            DurableState::Unknown,
+        ]
+    );
+}
+
+/// An end the store cannot record is answered unsettled and leaves the instance live, so the client's next end applies.
+#[tokio::test]
+async fn an_end_the_store_cannot_record_stays_unsettled() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+    let instance = admitted(declare(&mut client, "d1", "orders", ORDERS, None).await);
+
+    exec(
+        &served.pool,
+        "ALTER TABLE connetto_durable_receipts RENAME TO connetto_durable_receipts_away",
+    )
+    .await;
+    assert_eq!(
+        end(
+            &mut client,
+            "e1",
+            "orders",
+            instance,
+            ControlMessage::DurableRelease
+        )
+        .await,
+        DurableOutcome::Unsettled
+    );
+    exec(
+        &served.pool,
+        "ALTER TABLE connetto_durable_receipts_away RENAME TO connetto_durable_receipts",
+    )
+    .await;
+
+    assert_eq!(
+        list(&mut client, "l1", &["orders"]).await,
+        vec![DurableState::Live {
+            instance,
+            unread: None
+        }]
+    );
+    assert_eq!(
+        end(
+            &mut client,
+            "e2",
+            "orders",
+            instance,
+            ControlMessage::DurableRelease
+        )
+        .await,
+        DurableOutcome::Ended
+    );
+}
