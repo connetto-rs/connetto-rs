@@ -15,12 +15,13 @@ use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::authn::AuthError;
 use connetto_server::authn::provider::BoxFuture;
 use connetto_server::durable::{DurableHost, DurableOwners};
-use connetto_server::{LoopbackTransport, SessionError, SessionId, loopback};
+use connetto_server::{LoopbackTransport, Oplog as _, SessionError, SessionId, loopback};
 use connetto_test_harness::Fixture;
 use tokio::task::JoinHandle;
 
 use super::durable_boot::{SLOT, SYSTEM};
 use super::durable_register::{FeedManager, feed_with, unhosted};
+use super::durable_store::commit;
 
 /// How long a session waits at most for a frame it was promised.
 const BOUND: Duration = Duration::from_secs(30);
@@ -170,12 +171,10 @@ async fn a_manager_without_an_engine_refuses_waking_calls() {
     server.abort();
 }
 
-/// An engine settled again under another cluster retires the attached owner's instance, and the owner is told so as it happens and finds the cause when it lists the declaration.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retirement_reaches_the_attached_owner() {
+/// Declare a waking query in `log`, then settle the engine again for the cluster `system`, past a commit row it never folded when `gap`, answering the instance, what its attached owner was told and what the owner then lists.
+async fn resettled(log: &str, system: u64, gap: bool) -> (u64, DurableRetired, Vec<DurableState>) {
     let fixture = Fixture::acquire().await;
-    let log = "r101_wire_retired";
-    let (manager, ingest, _oplog, _retries) = feed_with(&fixture, log, |store| {
+    let (manager, ingest, oplog, _retries) = feed_with(&fixture, log, |store| {
         DurableHost::new(store, SLOT, Arc::new(Anyone))
     })
     .await;
@@ -190,12 +189,28 @@ async fn a_retirement_reaches_the_attached_owner() {
         panic!("the declaration is admitted");
     };
 
-    manager.settle_durable(SYSTEM + 1).await.expect("settle");
+    if gap {
+        oplog
+            .record_commit(commit(1 << 40, 1))
+            .await
+            .expect("record a commit the engine never folded");
+    }
+    manager.settle_durable(system).await.expect("settle");
     let told = loop {
         if let ControlMessage::DurableRetired(retired) = next_control(&mut client).await {
             break retired;
         }
     };
+    let listed = list(&mut client, "l1", &["costs"]).await;
+    ingest.abort();
+    server.abort();
+    (instance, told, listed)
+}
+
+/// An engine settled again under another cluster retires the attached owner's instance, and the owner is told so as it happens and finds the cause when it lists the declaration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_reaches_the_attached_owner() {
+    let (instance, told, listed) = resettled("r101_wire_retired", SYSTEM + 1, false).await;
     assert_eq!(
         told,
         DurableRetired {
@@ -203,10 +218,19 @@ async fn a_retirement_reaches_the_attached_owner() {
             cause: DurableCause::Context
         }
     );
+    assert_eq!(listed, vec![DurableState::Retired(DurableCause::Context)]);
+}
+
+/// An engine settled again past commits it never folded retires the attached owner's instance with the feed gap as its cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_gap_reaches_the_attached_owner() {
+    let (instance, told, listed) = resettled("r101_wire_gap", SYSTEM, true).await;
     assert_eq!(
-        list(&mut client, "l1", &["costs"]).await,
-        vec![DurableState::Retired(DurableCause::Context)]
+        told,
+        DurableRetired {
+            instance,
+            cause: DurableCause::FeedGap
+        }
     );
-    ingest.abort();
-    server.abort();
+    assert_eq!(listed, vec![DurableState::Retired(DurableCause::FeedGap)]);
 }

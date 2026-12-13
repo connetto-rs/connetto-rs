@@ -395,7 +395,7 @@ where
     }
 }
 
-/// Tell each attached owner in `sessions` of `retired` that its instance retired, except for the causes its own call answered.
+/// Tell each attached owner in `sessions` of `retired` that its instance retired.
 pub(super) async fn tell_retired(
     sessions: &tokio::sync::Mutex<HashMap<SessionId, LiveSession>>,
     retired: Vec<(u64, SessionId, Retirement)>,
@@ -405,12 +405,6 @@ pub(super) async fn tell_retired(
     }
     let sessions = sessions.lock().await;
     for (instance, owner, cause) in retired {
-        if matches!(
-            cause,
-            Retirement::Released | Retirement::Replaced | Retirement::Kept
-        ) {
-            continue;
-        }
         if let Some(live) = sessions.get(&owner) {
             let _ = live
                 .tx

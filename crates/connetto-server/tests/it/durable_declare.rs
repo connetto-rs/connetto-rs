@@ -833,3 +833,56 @@ async fn an_end_the_store_cannot_record_stays_unsettled() {
         DurableOutcome::Ended
     );
 }
+
+/// Once drift refuses a table, a waking query over it is refused as unsupported, as a live subscription of it would be.
+#[tokio::test]
+async fn a_table_drift_refused_refuses_its_waking_queries() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+    let first = admitted(declare(&mut client, "d0", "orders", ORDERS, None).await);
+    let mut current = admitted(
+        declare(
+            &mut client,
+            "r0",
+            "orders",
+            &format!("{ORDERS} AND id > {first}"),
+            Some(first),
+        )
+        .await,
+    );
+
+    // The `Relation` message ahead of the insert carries the shape drift refuses.
+    exec(&served.pool, "ALTER TABLE orders DROP COLUMN price").await;
+    exec(
+        &served.pool,
+        "INSERT INTO orders (id, quantity) VALUES (9001, 1)",
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + BOUND;
+    let outcome = loop {
+        // Each round replaces the live instance with another query, so only the read rule refuses it.
+        let round = current;
+        let outcome = declare(
+            &mut client,
+            &format!("d{round}"),
+            "orders",
+            &format!("{ORDERS} AND id > {round}"),
+            Some(current),
+        )
+        .await;
+        match outcome {
+            DurableOutcome::Declared { instance } if tokio::time::Instant::now() < deadline => {
+                current = instance;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            outcome => break outcome,
+        }
+    };
+    assert_eq!(
+        outcome,
+        DurableOutcome::Refused(DurableRefusal::Unsupported)
+    );
+}
