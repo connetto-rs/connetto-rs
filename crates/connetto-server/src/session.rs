@@ -5826,8 +5826,10 @@ where
     ///
     /// Each refusal is persisted before any subscription ends, so the process
     /// that next serves the table resyncs every cursor older than its return.
-    /// A table already refused draws nothing, so a reconnect re-reporting it
-    /// sends no frame. Every waking query reading a refused table retires as
+    /// Every call persists every table this process refused and ends every
+    /// subscription still reading one, so a call that failed part way
+    /// completes on the next. A subscription already ended draws no second
+    /// frame. Every waking query reading a refused table retires as
     /// [`Retirement::TableRefused`](crate::durable::Retirement::TableRefused),
     /// on every call, so a retirement an earlier call failed to store completes.
     ///
@@ -5840,25 +5842,25 @@ where
         table: TableId,
         reasons: Vec<Incompatibility>,
     ) -> Result<(), SessionError> {
-        let (refused, subscriptions) = {
+        let (newly_refused, refused, subscriptions) = {
             let materializer = self.materializer.lock().await;
-            let refused = materializer.refuse_table(table, reasons.clone());
+            let newly_refused = materializer.refuse_table(table, reasons.clone());
+            let refused = self.refused.tables();
             let subscriptions = materializer.subscriptions_reading(&refused);
-            (refused, subscriptions)
+            (newly_refused, refused, subscriptions)
         };
         Box::pin(self.retire_refused_readers()).await?;
-        if refused.is_empty() {
-            return Ok(());
-        }
         for name in &refused {
             self.oplog.record_refusal(name).await.map_err(oplog_err)?;
         }
-        tracing::error!(
-            tables = ?refused,
-            reasons = ?reasons,
-            "the live schema no longer matches the catalog, so these tables are refused \
-             until the server restarts on a matching schema"
-        );
+        if !newly_refused.is_empty() {
+            tracing::error!(
+                tables = ?newly_refused,
+                reasons = ?reasons,
+                "the live schema no longer matches the catalog, so these tables are refused \
+                 until the server restarts on a matching schema"
+            );
+        }
         let rows: Vec<(String, RowOwner, OutboundTx)> = self
             .routes
             .lock()

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use connetto_core::messages::{
     AckCredits, BulkMessage, ControlMessage, FullResyncReason, Handshake, Ping,
-    SUBSCRIPTION_REFUSED, Subscribe, SubscriptionSpec,
+    SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{HandshakeAuthority, IncomingFrame, Transport};
@@ -41,11 +41,12 @@ use connetto_server::{
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, SeedSnapshot, WITHHELD_ID};
 use diesel::prelude::*;
 use diesel::sql_query;
+use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, Postgres};
 use subql::visibility::VisibilityPolicy;
 use subql::{
-    CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation, PgSqliteEmuSource,
-    PgXid, SourceItem,
+    CdcSource, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation,
+    PgSqliteEmuSource, PgXid, SourceItem, catalog_helpers,
 };
 
 mod failures;
@@ -1625,12 +1626,8 @@ async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running(
     expect_idle(&mut client).await;
 }
 
-/// A table an earlier process refused serves again once a restarted process's
-/// guard accepts it, and a client resuming from before that return replaces
-/// the table, since changes it never saw were dropped while it was refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
-    let fixture = Fixture::acquire().await;
+/// An empty restart log, with no refusal recorded.
+async fn fresh_restart_log(fixture: &Fixture) -> PgOplog {
     fixture
         .setup(&[
             &format!("DROP TABLE IF EXISTS {RESTART_OPLOG}"),
@@ -1650,9 +1647,11 @@ async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
         OplogConfig::default(),
     );
     log.ensure_schema().await.expect("provision the log");
+    log
+}
 
-    // Two committed inserts reach the log, then the process refuses the table and stops.
-    let before = restarted_manager(&fixture);
+/// Two committed inserts into `orders`, dispatched through `manager` and recorded in `log`.
+async fn two_logged_inserts(manager: &Arc<RestartManager>, log: &PgOplog) -> Vec<PgChangeEvent> {
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
     let mut events = Vec::new();
     for id in 1..=2 {
@@ -1664,7 +1663,10 @@ async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
         while let Some(item) = source.next_item().await.expect("poll source") {
             match item {
                 SourceItem::Event(event) => {
-                    before.dispatch_event(&event).await.expect("dispatch event");
+                    manager
+                        .dispatch_event(&event)
+                        .await
+                        .expect("dispatch event");
                     events.push(event);
                 }
                 SourceItem::Commit(commit) => {
@@ -1674,22 +1676,16 @@ async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
             }
         }
     }
-    log.record_refusal("orders")
-        .await
-        .expect("persist the refusal");
-    drop(before);
+    events
+}
 
-    // The restarted process's guard accepts the table again.
-    let after = restarted_manager(&fixture);
+/// Subscribe a client resuming at the first of `events` to a restarted process serving `orders` again, and assert it replaces the table.
+async fn expect_refusal_resync(fixture: &Fixture, events: &[PgChangeEvent]) {
+    let after = restarted_manager(fixture);
     after
         .watch_guard(subql::RefusedTables::default())
         .await
         .expect("serve the table again");
-    assert!(
-        log.refusals().await.expect("read the refusals").is_empty(),
-        "a table serving again leaves the registry"
-    );
-
     let mut client = open_restarted_session(&after, cursor_of(&events[0])).await;
     subscribe(&mut client).await;
     let resync = loop {
@@ -1714,6 +1710,84 @@ async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
         next_control_bounded(&mut client).await,
         ControlMessage::SnapshotBegin(_)
     ));
+}
+
+/// A table an earlier process refused serves again once a restarted process's
+/// guard accepts it, and a client resuming from before that return replaces
+/// the table, since changes it never saw were dropped while it was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
+    let fixture = Fixture::acquire().await;
+    let log = fresh_restart_log(&fixture).await;
+
+    // Two committed inserts reach the log, then the process refuses the table and stops.
+    let before = restarted_manager(&fixture);
+    let events = two_logged_inserts(&before, &log).await;
+    log.record_refusal("orders")
+        .await
+        .expect("persist the refusal");
+    drop(before);
+
+    expect_refusal_resync(&fixture, &events).await;
+    assert!(
+        log.refusals().await.expect("read the refusals").is_empty(),
+        "a table serving again leaves the registry"
+    );
+}
+
+/// A refusal whose record failed completes on the next call, so its live subscription ends once and a client resuming across it after a restart replaces the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_whose_record_failed_completes_on_the_retry() {
+    let fixture = Fixture::acquire().await;
+    let log = fresh_restart_log(&fixture).await;
+    let refused_table = PgOplog::refused_table(RESTART_OPLOG);
+
+    let before = restarted_manager(&fixture);
+    let events = two_logged_inserts(&before, &log).await;
+    let mut live = open_restarted_session(&before, cursor_of(&events[1])).await;
+    subscribe(&mut live).await;
+    let ControlMessage::SnapshotEnd(_) = next_control_bounded(&mut live).await else {
+        panic!("expected the caught up subscription's completion");
+    };
+
+    let catalog = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).expect("catalog");
+    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
+    fixture
+        .exec(&format!(
+            "ALTER TABLE {refused_table} RENAME TO {refused_table}_away"
+        ))
+        .await;
+    let failed = before.refuse_table(orders, Vec::new()).await;
+    fixture
+        .exec(&format!(
+            "ALTER TABLE {refused_table}_away RENAME TO {refused_table}"
+        ))
+        .await;
+    assert!(
+        failed.is_err(),
+        "the refusal fails while it cannot be recorded"
+    );
+    before
+        .refuse_table(orders, Vec::new())
+        .await
+        .expect("refuse again");
+    assert_eq!(
+        log.refusals().await.expect("read the refusals"),
+        vec!["orders".to_owned()],
+        "the retry records the refusal"
+    );
+
+    let frame = next_frame_bounded(&mut live).await;
+    let IncomingFrame::Control(ControlMessage::NonFatalError(refusal)) = frame else {
+        panic!("the live subscription ends with a refusal, the client met {frame:?}");
+    };
+    assert_eq!(refusal.related_to.as_deref(), Some("orders"));
+    assert_eq!(refusal.detail, SUBSCRIPTION_REFUSED_SCHEMA);
+    expect_idle(&mut live).await;
+    drop(live);
+    drop(before);
+
+    expect_refusal_resync(&fixture, &events).await;
 }
 
 /// A snapshot source serving either the one seed row or no rows, under a cursor the test sets once it knows the positions.
