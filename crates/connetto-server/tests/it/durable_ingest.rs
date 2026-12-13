@@ -67,7 +67,7 @@ async fn restored(
             .expect("settle"),
         Settled::Restored {
             denied: Vec::new(),
-            readmit: Vec::new()
+            operator: Vec::new()
         }
     );
     (oplog, store, host)

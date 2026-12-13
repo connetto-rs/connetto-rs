@@ -185,39 +185,6 @@ async fn a_removal_retires_the_instance_and_its_evidence() {
     ));
 }
 
-/// An instance held for re-admission is retired by its owner's removal without a receipt.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_removal_retires_an_instance_held_for_readmission() {
-    let fixture = Fixture::acquire().await;
-    let start = commit(1_000, 700);
-    let log = "r101_calls_readmit";
-    let (_oplog, store) = fresh(&fixture, log, start).await;
-    earlier_process(&store, start.position(), &[1]).await;
-    let owners = Owners(Arc::new(Mutex::new(None)));
-    owners.set(Some(&[1]));
-    let mut host = DurableHost::new(
-        PgDurableStore::new(fixture.admin().clone(), log),
-        SLOT,
-        Arc::new(owners),
-    );
-    // A catalog without the selected column, so the stored operator no longer verifies.
-    host.settle(SYSTEM, start.position(), || {
-        compiler("CREATE TABLE items (id INT PRIMARY KEY);")
-    })
-    .await
-    .expect("settle");
-    assert!(host.readmissions().contains_key(&1));
-    let revision = store.revision().await.expect("revision");
-
-    remove(&mut host, 1, 1).await.expect("remove");
-    assert!(host.readmissions().is_empty());
-    assert_eq!(
-        store.instances().await.expect("instances"),
-        vec![retired(1, Retirement::Released)]
-    );
-    assert_eq!(store.revision().await.expect("revision"), revision);
-}
-
 /// A call whose receipt another engine replaced restores the stored receipt and applies to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_after_a_revision_conflict_applies_to_the_stored_receipt() {
