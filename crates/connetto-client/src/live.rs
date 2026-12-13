@@ -731,10 +731,11 @@ impl LiveHandleCore {
             return Err(ClientError::Stopped(detail.clone()));
         }
         loop {
+            // Created before the check, since a refusal wakes only the futures that already exist.
+            let refuse_wake = self.reaper.refuse_wake.notified();
             if let Some(refusal) = self.reaper.refusal(&self.sub_id) {
                 return Err(refusal);
             }
-            let refuse_wake = self.reaper.refuse_wake.notified();
             let res = tokio::select! {
                 res = self.changed.changed() => res,
                 () = refuse_wake => {
