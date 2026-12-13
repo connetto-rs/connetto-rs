@@ -52,9 +52,9 @@ use crate::enrolment::{CertificateError, DeviceKeys, EnrolHandle, Enroller, Plat
 use crate::reconnect::ReconnectPolicy;
 #[cfg(feature = "native-auth")]
 use crate::replica::encode_identity;
-#[cfg(feature = "native-auth")]
-use crate::share_keys::share_key_record;
-use crate::share_keys::{ErasedShareKeyStore, RefreshStoreShareKeys, ShareKeyStore};
+use crate::share_keys::{
+    ErasedShareKeyStore, RefreshStoreShareKeys, ShareKeyStore, share_key_record,
+};
 use crate::teardown::content_dir;
 #[cfg(feature = "native-auth")]
 use crate::teardown::{
@@ -2961,6 +2961,13 @@ where
 impl<T: Transport, C> NativeClient<T, C> {
     /// The replica the provider session signed into, absent for a held
     /// credential.
+    #[cfg_attr(
+        not(feature = "native-auth"),
+        expect(
+            clippy::unused_self,
+            reason = "the session it reads exists only with native-auth"
+        )
+    )]
     fn signed_in_replica(&self) -> Option<String> {
         #[cfg(feature = "native-auth")]
         {

@@ -2,12 +2,22 @@
 //!
 //! Logout is two orthogonal choices, and connetto ships mechanisms rather than
 //! policy (see `docs/architecture/11-authentication.md`). Credential teardown is
-//! [`NativeAuthenticator::logout`](crate::auth::NativeAuthenticator::logout):
+#![cfg_attr(
+    feature = "native-auth",
+    doc = "[`NativeAuthenticator::logout`](crate::auth::NativeAuthenticator::logout):"
+)]
+#![cfg_attr(not(feature = "native-auth"), doc = "`NativeAuthenticator::logout`:")]
 //! revoke the session and clear the stored refresh token. Data teardown is
-//! [`wipe_replica`]: delete the replica and destroy its key, which crypto-shreds
+#![cfg_attr(feature = "native-auth", doc = "[`wipe_replica`]:")]
+#![cfg_attr(not(feature = "native-auth"), doc = "`wipe_replica`:")]
+//! delete the replica and destroy its key, which crypto-shreds
 //! it so any ciphertext a forensic recovery turns up is inert. The application
 //! composes the two behind its own prompt, or runs both under one guard with
-//! [`NativeClient::forget_device`](crate::NativeClient::forget_device).
+#![cfg_attr(
+    feature = "native-auth",
+    doc = "[`NativeClient::forget_device`](crate::NativeClient::forget_device)."
+)]
+#![cfg_attr(not(feature = "native-auth"), doc = "`NativeClient::forget_device`.")]
 //!
 //! Keeping both the credential and the data is not a logout at all, it is a lock
 //! or an app close, and connetto does nothing durable there.
@@ -345,7 +355,11 @@ pub enum WipePart {
     /// Deleting the device key.
     DeviceKey,
     /// The application's own wipe, its
-    /// [`with_device_wipe`](crate::NativeDurable::with_device_wipe) callback.
+    #[cfg_attr(
+        feature = "native-auth",
+        doc = "[`with_device_wipe`](crate::NativeDurable::with_device_wipe) callback."
+    )]
+    #[cfg_attr(not(feature = "native-auth"), doc = "`with_device_wipe` callback.")]
     Application,
 }
 

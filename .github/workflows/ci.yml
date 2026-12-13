@@ -47,6 +47,12 @@ jobs:
             cwd: .
             target: ""
             flags: --all-features
+          # Library only, since the test targets' dev-dependencies turn native-auth on.
+          - name: connetto-client default native
+            cwd: .
+            target: ""
+            flags: -p connetto-client
+            lib-only: true
           - name: connetto-web wasm
             cwd: crates/connetto-web
             target: --target wasm32-unknown-unknown
@@ -119,7 +125,7 @@ jobs:
         working-directory: ${{ matrix.cwd }}
         run: |
           cargo +stable clippy \
-            --all-targets \
+            ${{ !matrix.lib-only && '--all-targets' || '' }} \
             ${{ matrix.flags }} \
             ${{ matrix.target }} \
             -- \
