@@ -1846,7 +1846,11 @@ pub enum ClientEvent {
     /// R105 decision 10): the device key and its certificate, the stored
     /// credential, the replica with its key and share keys, and the
     /// application's own content through its
-    /// [`with_device_wipe`](crate::NativeDurable::with_device_wipe) callback.
+    #[cfg_attr(
+        feature = "native-auth",
+        doc = "[`with_device_wipe`](crate::NativeDurable::with_device_wipe) callback."
+    )]
+    #[cfg_attr(not(feature = "native-auth"), doc = "`with_device_wipe` callback.")]
     /// Writes the server had not acknowledged are lost. The client is closed
     /// and holds no identity. `failed` names the parts that did not stand,
     /// which the next start completes before it opens anything.
