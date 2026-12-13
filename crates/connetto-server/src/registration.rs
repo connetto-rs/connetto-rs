@@ -1,6 +1,8 @@
 //! The waking-query registration in flight, which defers the feed's commits from its floor until its capture's consistent point is known (R101).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use subql::backend::Postgres;
@@ -58,6 +60,8 @@ pub(crate) enum Phase {
     Capturing {
         spec: Spec,
         task: JoinHandle<Result<Captured, CaptureError>>,
+        /// Set by the task just before it wakes the loop, so a loop woken before the task returns still finds it done.
+        done: Arc<AtomicBool>,
     },
     /// The rows stand at the consistent point, which the engine reaches once every commit below it folded.
     Captured { spec: Spec, captured: Captured },

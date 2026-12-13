@@ -5537,20 +5537,28 @@ where
                         .collect();
                     let capture = source.capture_aligned(&names);
                     let wake = Arc::clone(&self.registration_wake);
-                    let task = tokio::spawn(async move {
-                        let captured =
-                            crate::durable::read_capture(capture, &catalog, &tables).await;
-                        wake.notify_one();
-                        captured
+                    let done = Arc::new(AtomicBool::new(false));
+                    let task = tokio::spawn({
+                        let done = Arc::clone(&done);
+                        async move {
+                            let captured =
+                                crate::durable::read_capture(capture, &catalog, &tables).await;
+                            // The loop woken here may find the task not yet finished, so it reads this flag instead.
+                            done.store(true, Ordering::Release);
+                            wake.notify_one();
+                            captured
+                        }
                     });
-                    registration.phase = Phase::Capturing { spec, task };
+                    registration.phase = Phase::Capturing { spec, task, done };
                     return Ok(Read::Live(Some(deadline)));
                 }
-                Phase::Capturing { spec, task } if !task.is_finished() => {
-                    registration.phase = Phase::Capturing { spec, task };
+                Phase::Capturing { spec, task, done }
+                    if !done.load(Ordering::Acquire) && !task.is_finished() =>
+                {
+                    registration.phase = Phase::Capturing { spec, task, done };
                     return Ok(Read::Live(Some(deadline)));
                 }
-                Phase::Capturing { spec, task } => match task.await {
+                Phase::Capturing { spec, task, .. } => match task.await {
                     Ok(Ok(captured)) => registration.phase = Phase::Captured { spec, captured },
                     Ok(Err(error)) => {
                         registration.answer(Err(crate::durable::DurableCallError::Capture(error)));
