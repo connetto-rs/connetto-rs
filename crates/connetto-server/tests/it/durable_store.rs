@@ -3,8 +3,8 @@
 //! Needs Docker: the fixture starts its own Postgres.
 
 use connetto_server::durable::{
-    Declaration, DurableReceipt, DurableStoreError, PgDurableStore, ReceiptEffect, Retirement,
-    StoredDurable, StoredInstance, StoredReceipt,
+    Declaration, DurableReceipt, DurableStoreError, PgDurableStore, ReceiptEffect, Registrant,
+    Retirement, StoredDurable, StoredInstance, StoredReceipt,
 };
 use connetto_server::{Oplog, OplogConfig, PgOplog, SessionId};
 use connetto_test_harness::Fixture;
@@ -40,6 +40,15 @@ pub(super) fn declaration() -> Declaration {
         query: "SELECT id, cost FROM items".to_owned(),
         binds: serde_json::Value::Array(Vec::new()),
         alert: connetto_core::messages::DurableAlert::App,
+    }
+}
+
+/// The registrant `owner(byte)` admits every instance here as, reading `items`.
+pub(super) fn registrant(byte: u8) -> Registrant {
+    Registrant {
+        owner: owner(byte),
+        declaration: declaration(),
+        tables: vec!["items".to_owned()],
     }
 }
 
@@ -106,10 +115,7 @@ async fn register(store: &PgDurableStore, expected: u64, at: PgCommitPosition, i
     store
         .persist(
             &receipt(expected, at, at, DurableOperation::Register { instance }),
-            ReceiptEffect::Register {
-                owner: owner(u8::try_from(instance).expect("small instance")),
-                declaration: &declaration(),
-            },
+            ReceiptEffect::Register(&registrant(u8::try_from(instance).expect("small instance"))),
         )
         .await
         .expect("persist register");

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS connetto_durable_instances (
     query TEXT NOT NULL,
     binds JSONB NOT NULL,
     alert JSONB NOT NULL,
+    tables TEXT[] NOT NULL,
     registered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     retired_at TIMESTAMPTZ,
     retired_cause TEXT CHECK (retired_cause IN \
@@ -121,6 +122,8 @@ diesel::table! {
         binds -> Jsonb,
         /// [`crate::durable::Declaration::alert`].
         alert -> Jsonb,
+        /// [`crate::durable::Registrant::tables`].
+        tables -> Array<Text>,
         /// When the engine admitted it.
         registered_at -> Timestamptz,
         /// When it was retired, absent while live.
@@ -301,18 +304,24 @@ pub(crate) fn binds_key(binds: &[connetto_core::messages::SqliteValue]) -> serde
     )
 }
 
+/// Who registers a waking query, what they declared, and the tables it reads.
+#[derive(Debug, Clone)]
+pub struct Registrant {
+    /// The session that registers it.
+    pub owner: SessionId,
+    /// What the owner declared.
+    pub declaration: Declaration,
+    /// The tables the engine reads to answer it under the owner's read rule, by the names the catalog stores.
+    pub tables: Vec<String>,
+}
+
 /// The storage-side effect a receipt's operation carries beyond the engine's own record.
 #[derive(Debug, Clone, Copy)]
 pub enum ReceiptEffect<'a> {
     /// A [`DurableOperation::Source`] receipt records the commit it folded as the log's last.
     Source(PgCommit),
-    /// A [`DurableOperation::Register`] receipt records the instance's owner and declaration.
-    Register {
-        /// The session that registered the instance.
-        owner: SessionId,
-        /// What the owner declared.
-        declaration: &'a Declaration,
-    },
+    /// A [`DurableOperation::Register`] receipt records the instance's registrant.
+    Register(&'a Registrant),
     /// A [`DurableOperation::Acknowledge`] receipt.
     Acknowledge,
     /// A [`DurableOperation::Remove`] receipt retires the instance with this cause.
@@ -648,20 +657,19 @@ impl PgDurableStore {
                 (DurableOperation::Source, ReceiptEffect::Source(commit)) => {
                     write_commit(conn, log, commit).await?;
                 }
-                (
-                    DurableOperation::Register { instance },
-                    ReceiptEffect::Register { owner, declaration },
-                ) => {
+                (DurableOperation::Register { instance }, ReceiptEffect::Register(registrant)) => {
                     use connetto_durable_instances::dsl as instances;
+                    let declaration = &registrant.declaration;
                     diesel::insert_into(instances::connetto_durable_instances)
                         .values((
                             instances::log.eq(log),
                             instances::instance.eq(bigint(*instance)?),
-                            instances::owner.eq(owner),
+                            instances::owner.eq(registrant.owner),
                             instances::name.eq(&declaration.name),
                             instances::query.eq(&declaration.query),
                             instances::binds.eq(&declaration.binds),
                             instances::alert.eq(serde_json::to_value(&declaration.alert)?),
+                            instances::tables.eq(&registrant.tables),
                         ))
                         .execute(conn)
                         .await?;
@@ -756,6 +764,30 @@ impl PgDurableStore {
             .first::<SessionId>(&mut conn)
             .await
             .optional()?)
+    }
+
+    /// The live instances whose query reads one of `tables`, each with its owner.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the read fails.
+    pub async fn live_reading(
+        &self,
+        tables: &[String],
+    ) -> Result<Vec<(u64, SessionId)>, DurableStoreError> {
+        use connetto_durable_instances::dsl as instances;
+        let mut conn = self.connection().await?;
+        Ok(instances::connetto_durable_instances
+            .filter(instances::log.eq(&self.log))
+            .filter(instances::retired_at.is_null())
+            .filter(instances::tables.overlaps_with(tables))
+            .order(instances::instance)
+            .select((instances::instance, instances::owner))
+            .load::<(i64, SessionId)>(&mut conn)
+            .await?
+            .into_iter()
+            .map(|(instance, owner)| (unsigned(instance), owner))
+            .collect())
     }
 
     /// The id the next admitted instance takes, one past every id the log ever stored, retired ones included, so a stale caller never reaches a newer instance through a reused id.
@@ -1172,6 +1204,9 @@ pub enum DurableCallError {
     /// The engine refused the admission, as an unsupported query, inputs that do not match its dependencies or boundary, or state over the quota.
     #[error("the durable engine refused the waking query: {0}")]
     Refused(#[source] DurableError),
+    /// Drift refused this table, which the waking query reads.
+    #[error("the waking query reads the refused table {0}")]
+    RefusedTable(String),
     /// Another engine published first or replaced the one the capture was taken for, so the waking query must be captured again.
     #[error("another durable engine published first, so the waking query must be captured again")]
     Superseded,
@@ -1399,15 +1434,14 @@ impl DurableHost {
         async move { live.await.map_err(DurableCallError::Owners) }
     }
 
-    /// Admit `spec` for `owner` as `declaration` from `tables`, its dependencies' complete rows at the boundary of the engine of `generation`, persisting the `Register` receipt with the owner and declaration before publishing it, and answer the instance's id.
+    /// Admit `spec` for `registrant` from `tables`, its dependencies' complete rows at the boundary of the engine of `generation`, persisting the `Register` receipt with the registrant before publishing it, and answer the instance's id.
     ///
     /// # Errors
     ///
-    /// [`DurableCallError::Expired`] when `owner` is no longer live, [`DurableCallError::Refused`] when the engine refuses the admission, [`DurableCallError::Superseded`] when the engine is no longer of `generation` or another engine published first, whose receipt this host then restores with the compiler `compiler` answers, otherwise when the owners, the store or the engine fail.
+    /// [`DurableCallError::Expired`] when the owner is no longer live, [`DurableCallError::Refused`] when the engine refuses the admission, [`DurableCallError::Superseded`] when the engine is no longer of `generation` or another engine published first, whose receipt this host then restores with the compiler `compiler` answers, otherwise when the owners, the store or the engine fail.
     pub async fn admit<F>(
         &mut self,
-        owner: SessionId,
-        declaration: &Declaration,
+        registrant: &Registrant,
         spec: SubscriptionRequest<DefaultIds, Postgres>,
         tables: Vec<ReplayTable<Postgres>>,
         generation: u64,
@@ -1419,7 +1453,7 @@ impl DurableHost {
         if generation != self.generation {
             return Err(DurableCallError::Superseded);
         }
-        if !self.live(owner).await? {
+        if !self.live(registrant.owner).await? {
             return Err(DurableCallError::Expired);
         }
         let instance = self
@@ -1443,10 +1477,7 @@ impl DurableHost {
             };
         match self
             .store
-            .persist(
-                prepared.commit(),
-                ReceiptEffect::Register { owner, declaration },
-            )
+            .persist(prepared.commit(), ReceiptEffect::Register(registrant))
             .await
         {
             Ok(()) => {
@@ -1561,6 +1592,44 @@ impl DurableHost {
         F: Future<Output = DurableCompiler>,
     {
         authorize(&self.store, &*self.owners, caller, instance).await?;
+        self.retire(instance, cause, compiler).await
+    }
+
+    /// Retire with `cause` every live instance whose query reads one of `tables`, queuing each for [`Self::take_retired`].
+    ///
+    /// # Errors
+    ///
+    /// [`DurableHostError`] when the store or the engine fails, leaving the instances not yet retired live.
+    pub async fn retire_reading<F>(
+        &mut self,
+        tables: &[String],
+        cause: Retirement,
+        mut compiler: impl FnMut() -> F,
+    ) -> Result<(), DurableHostError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
+        for (instance, owner) in self.store.live_reading(tables).await? {
+            match self.retire(instance, cause, &mut compiler).await {
+                Ok(()) => self.retired.push((instance, owner, cause)),
+                Err(DurableCallError::Host(error)) => return Err(error),
+                // A removal fails otherwise only for an instance the engine does not hold.
+                Err(_) => return Err(DurableError::UnknownInstance(instance).into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Retire `instance` with `cause` in the receipt that drops it, or alone while it is held for re-admission.
+    async fn retire<F>(
+        &mut self,
+        instance: u64,
+        cause: Retirement,
+        compiler: impl FnMut() -> F,
+    ) -> Result<(), DurableCallError>
+    where
+        F: Future<Output = DurableCompiler>,
+    {
         if self.readmit.contains_key(&instance) {
             self.store
                 .retire(&[(instance, cause)])

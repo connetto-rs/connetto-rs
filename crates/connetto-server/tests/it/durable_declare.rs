@@ -6,8 +6,8 @@ use core::time::Duration;
 
 use connetto_core::messages::{
     ControlMessage, DurableAcknowledge, DurableAlert, DurableCause, DurableDeclare, DurableEnd,
-    DurableList, DurableListed, DurableOutcome, DurableRefusal, DurableState, Grant, Handshake,
-    HandshakeAck, SqliteValue, SubscriptionSpec,
+    DurableList, DurableListed, DurableOutcome, DurableRefusal, DurableRetired, DurableState,
+    Grant, Handshake, HandshakeAck, SqliteValue, SubscriptionSpec,
 };
 use connetto_core::traits::Transport;
 use connetto_server::defaults::connetto_sessions;
@@ -884,5 +884,49 @@ async fn a_table_drift_refused_refuses_its_waking_queries() {
     assert_eq!(
         outcome,
         DurableOutcome::Refused(DurableRefusal::Unsupported)
+    );
+}
+
+/// Drift refusing `orders` retires every waking query reading it as `table_refused`, telling the attached owner at once and leaving the cause for the detached owner's next list.
+#[tokio::test]
+async fn a_refused_table_retires_the_waking_queries_reading_it() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (attached_grant, _attached, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (detached_grant, _detached, _refresh) = mint_tokens(&served.base, "paris").await;
+    let (mut attached, _) = attach(&served, &attached_grant, None).await;
+    let (mut detached, acknowledgement) = attach(&served, &detached_grant, None).await;
+    let instance = admitted(declare(&mut attached, "d1", "orders", ORDERS, None).await);
+    admitted(declare(&mut detached, "d1", "orders", ORDERS, None).await);
+    drop(detached);
+
+    // The `Relation` message ahead of the insert carries the new shape.
+    fixture.exec("ALTER TABLE orders DROP COLUMN price").await;
+    fixture
+        .exec("INSERT INTO orders (id, quantity, status) VALUES (1000, 5, 'new')")
+        .await;
+
+    let told = loop {
+        if let ControlMessage::DurableRetired(retired) = next_control(&mut attached).await {
+            break retired;
+        }
+    };
+    assert_eq!(
+        told,
+        DurableRetired {
+            instance,
+            cause: DurableCause::TableRefused
+        }
+    );
+    assert_eq!(
+        list(&mut attached, "l1", &["orders"]).await,
+        vec![DurableState::Retired(DurableCause::TableRefused)]
+    );
+    let (mut detached, _) =
+        attach(&served, &detached_grant, Some(acknowledgement.resume_token)).await;
+    assert_eq!(
+        list(&mut detached, "l1", &["orders"]).await,
+        vec![DurableState::Retired(DurableCause::TableRefused)]
     );
 }

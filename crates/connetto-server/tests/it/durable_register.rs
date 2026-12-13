@@ -28,7 +28,7 @@ use subql::{
 
 use super::durable_boot::{ITEMS, SYSTEM, compiler, host, live, retired};
 use super::durable_ingest::insert;
-use super::durable_store::{commit, declaration, fresh, owner};
+use super::durable_store::{commit, declaration, fresh, owner, registrant};
 
 /// The rows of `items` at the boundary, one row `(1, 5)`.
 fn items() -> Vec<ReplayTable<Postgres>> {
@@ -80,8 +80,7 @@ async fn admit_for(
     generation: u64,
 ) -> Result<u64, DurableCallError> {
     host.admit(
-        owner(caller),
-        &declaration(),
+        &registrant(caller),
         costs(u64::from(caller)),
         tables,
         generation,
@@ -623,4 +622,39 @@ async fn a_failed_capture_is_the_answer_and_stores_nothing() {
 
 fn costs_of(log: &str) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
     SubscriptionRequest::new(1, format!("SELECT id, cost FROM {log}_items"))
+}
+
+/// The id the manager's catalog gives `{log}_items`.
+pub(super) fn items_of(log: &str) -> subql::TableId {
+    let ddl = format!("CREATE TABLE {log}_items (id INT PRIMARY KEY, cost INT);");
+    let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("catalog");
+    catalog_helpers::table_id::<Postgres, _>(&catalog, &format!("{log}_items")).expect("items")
+}
+
+/// A registration over a table drift refused before its admission is refused, and nothing is stored for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_over_a_refused_table_is_refused() {
+    let fixture = Fixture::acquire().await;
+    let log = "r101_register_refused";
+    let (manager, ingest, _oplog, _) = feed(&fixture, log, Duration::from_secs(30)).await;
+    manager
+        .refuse_table(items_of(log), Vec::new())
+        .await
+        .expect("refuse");
+
+    let registered = manager
+        .register_durable(owner(1), declaration(), costs_of(log))
+        .await;
+    assert!(
+        matches!(&registered, Err(DurableCallError::RefusedTable(table)) if *table == format!("{log}_items")),
+        "answered {registered:?}"
+    );
+    assert_eq!(
+        PgDurableStore::new(fixture.admin().clone(), log)
+            .instances()
+            .await
+            .expect("instances"),
+        []
+    );
+    ingest.abort();
 }

@@ -3304,6 +3304,10 @@ where
         let catalog = self.materializer.lock().await.catalog().clone();
         let names =
             crate::durable::capture_names(&catalog, &tables).map_err(DurableCallError::Capture)?;
+        let read = tables
+            .iter()
+            .filter_map(|table| subql::catalog_helpers::table_name::<Postgres, _>(&catalog, *table))
+            .collect();
         let request = self.registration_requests.fetch_add(1, Ordering::Relaxed);
         let requested = crate::registration::Phase::Requested {
             spec,
@@ -3311,7 +3315,11 @@ where
             tables,
             names,
         };
-        let registrant = crate::registration::Registrant { owner, declaration };
+        let registrant = crate::durable::Registrant {
+            owner,
+            declaration,
+            tables: read,
+        };
         let (registration, answer) = crate::registration::Registration::new(
             request, registrant, requested, generation, floor, deadline, turn,
         );
@@ -5621,7 +5629,7 @@ where
         }
     }
 
-    /// Admit `spec` from `captured` at the engine's boundary and answer the registration's caller.
+    /// Admit `spec` from `captured` at the engine's boundary and answer the registration's caller, refusing it when drift refused a table it reads.
     async fn admit(
         &self,
         durable: &Mutex<crate::durable::DurableHost>,
@@ -5632,18 +5640,28 @@ where
         let outcome = if registration.lapsed() {
             Err(crate::durable::DurableCallError::TimedOut)
         } else {
-            durable
-                .lock()
-                .await
-                .admit(
-                    registration.registrant.owner,
-                    &registration.registrant.declaration,
-                    spec,
-                    captured.tables,
-                    registration.generation,
-                    || async move { self.materializer.lock().await.durable_compiler() },
-                )
-                .await
+            // Checked under the host's lock, which a refusal's retirement takes after recording the table.
+            let mut host = durable.lock().await;
+            match registration
+                .registrant
+                .tables
+                .iter()
+                .find(|table| self.refused.refuses(table))
+            {
+                Some(table) => Err(crate::durable::DurableCallError::RefusedTable(
+                    table.clone(),
+                )),
+                None => {
+                    host.admit(
+                        &registration.registrant,
+                        spec,
+                        captured.tables,
+                        registration.generation,
+                        || async move { self.materializer.lock().await.durable_compiler() },
+                    )
+                    .await
+                }
+            }
         };
         registration.answer(outcome);
     }
@@ -5809,11 +5827,14 @@ where
     /// Each refusal is persisted before any subscription ends, so the process
     /// that next serves the table resyncs every cursor older than its return.
     /// A table already refused draws nothing, so a reconnect re-reporting it
-    /// sends no frame.
+    /// sends no frame. Every waking query reading a refused table retires as
+    /// [`Retirement::TableRefused`](crate::durable::Retirement::TableRefused),
+    /// on every call, so a retirement an earlier call failed to store completes.
     ///
     /// # Errors
     ///
-    /// [`SessionError::Oplog`] when a refusal could not be persisted.
+    /// [`SessionError::Oplog`] when a refusal could not be persisted, and
+    /// [`SessionError::Durable`] when a waking query could not be retired.
     pub async fn refuse_table(
         &self,
         table: TableId,
@@ -5825,6 +5846,7 @@ where
             let subscriptions = materializer.subscriptions_reading(&refused);
             (refused, subscriptions)
         };
+        Box::pin(self.retire_refused_readers()).await?;
         if refused.is_empty() {
             return Ok(());
         }
@@ -5866,6 +5888,30 @@ where
             });
         }
         Ok(())
+    }
+
+    /// Retire every waking query reading a table this process refused, telling each attached owner.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Durable`] when the store or the engine fails, after telling the owners of the queries already retired.
+    async fn retire_refused_readers(&self) -> Result<(), SessionError> {
+        let Some(durable) = self.durable.get() else {
+            return Ok(());
+        };
+        let tables = self.refused.tables();
+        let mut host = durable.lock().await;
+        let retired = host
+            .retire_reading(
+                &tables,
+                crate::durable::Retirement::TableRefused,
+                || async move { self.materializer.lock().await.durable_compiler() },
+            )
+            .await;
+        let told = host.take_retired();
+        drop(host);
+        waking::tell_retired(&self.sessions, told).await;
+        Ok(retired?)
     }
 
     /// Act on one drift signal the stream carried.
