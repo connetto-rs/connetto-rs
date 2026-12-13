@@ -1,4 +1,4 @@
-//! Waking calls through a session served over loopback by a manager that hosts no durable engine (R101).
+//! Waking calls through a session served over loopback by a manager that hosts the durable engine or none (R101).
 //!
 //! Needs Docker: the fixture starts its own Postgres.
 
@@ -7,18 +7,32 @@ use std::time::Duration;
 
 use connetto_core::PROTOCOL_VERSION;
 use connetto_core::messages::{
-    ControlMessage, DurableAlert, DurableDeclare, DurableEnd, DurableList, DurableListed,
-    DurableOutcome, DurableRefusal, DurableState, Grant, Handshake, HandshakeAck, SubscriptionSpec,
+    ControlMessage, DurableAlert, DurableCause, DurableDeclare, DurableEnd, DurableList,
+    DurableListed, DurableOutcome, DurableRefusal, DurableRetired, DurableState, Grant, Handshake,
+    HandshakeAck, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_server::{LoopbackTransport, SessionError, loopback};
+use connetto_server::authn::AuthError;
+use connetto_server::authn::provider::BoxFuture;
+use connetto_server::durable::{DurableHost, DurableOwners};
+use connetto_server::{LoopbackTransport, SessionError, SessionId, loopback};
 use connetto_test_harness::Fixture;
 use tokio::task::JoinHandle;
 
-use super::durable_register::{FeedManager, unhosted};
+use super::durable_boot::{SLOT, SYSTEM};
+use super::durable_register::{FeedManager, feed_with, unhosted};
 
 /// How long a session waits at most for a frame it was promised.
 const BOUND: Duration = Duration::from_secs(30);
+
+/// Owners whose every session is live.
+struct Anyone;
+
+impl DurableOwners for Anyone {
+    fn live(&self, _owner: SessionId) -> BoxFuture<'_, Result<bool, AuthError>> {
+        Box::pin(async { Ok(true) })
+    }
+}
 
 /// A session of `manager` served over loopback, signed in as the alice the roster grants, with the task serving it.
 async fn attach(
@@ -153,5 +167,46 @@ async fn a_manager_without_an_engine_refuses_waking_calls() {
         list(&mut client, "l1", &["costs", "other"]).await,
         vec![DurableState::Unknown, DurableState::Unknown]
     );
+    server.abort();
+}
+
+/// An engine settled again under another cluster retires the attached owner's instance, and the owner is told so as it happens and finds the cause when it lists the declaration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_reaches_the_attached_owner() {
+    let fixture = Fixture::acquire().await;
+    let log = "r101_wire_retired";
+    let (manager, ingest, _oplog, _retries) = feed_with(&fixture, log, |store| {
+        DurableHost::new(store, SLOT, Arc::new(Anyone))
+    })
+    .await;
+    let (mut client, _acknowledgement, server) = attach(&manager).await;
+    let DurableOutcome::Declared { instance } = declare(
+        &mut client,
+        "d1",
+        &format!("SELECT id, cost FROM {log}_items"),
+    )
+    .await
+    else {
+        panic!("the declaration is admitted");
+    };
+
+    manager.settle_durable(SYSTEM + 1).await.expect("settle");
+    let told = loop {
+        if let ControlMessage::DurableRetired(retired) = next_control(&mut client).await {
+            break retired;
+        }
+    };
+    assert_eq!(
+        told,
+        DurableRetired {
+            instance,
+            cause: DurableCause::Context
+        }
+    );
+    assert_eq!(
+        list(&mut client, "l1", &["costs"]).await,
+        vec![DurableState::Retired(DurableCause::Context)]
+    );
+    ingest.abort();
     server.abort();
 }

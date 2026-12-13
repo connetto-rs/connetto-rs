@@ -289,7 +289,7 @@ async fn feed(
 }
 
 /// The manager of [`hosting_with`] ingesting the live feed of its slot, with the count of read retries the ingest reported.
-async fn feed_with(
+pub(super) async fn feed_with(
     fixture: &Fixture,
     log: &str,
     host: impl FnOnce(PgDurableStore) -> DurableHost,
