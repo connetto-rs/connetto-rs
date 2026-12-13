@@ -11,8 +11,7 @@ use tokio::sync::{OwnedMutexGuard, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::SessionId;
-use crate::durable::{CaptureError, Captured, Declaration, DurableCallError};
+use crate::durable::{CaptureError, Captured, DurableCallError, Registrant};
 
 /// How long a caller waits past its registration's deadline for an admission already under way to answer.
 pub(crate) const GRACE: Duration = Duration::from_secs(10);
@@ -67,12 +66,6 @@ pub(crate) enum Phase {
     Captured { spec: Spec, captured: Captured },
     /// The caller was answered, and the deferred commits fold.
     Answered,
-}
-
-/// Who registers, and what they declared.
-pub(crate) struct Registrant {
-    pub(crate) owner: SessionId,
-    pub(crate) declaration: Declaration,
 }
 
 /// The one registration in flight.

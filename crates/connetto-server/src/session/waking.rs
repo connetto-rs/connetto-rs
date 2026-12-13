@@ -70,7 +70,9 @@ fn registration_outcome(error: &DurableCallError) -> DurableOutcome {
     match error {
         DurableCallError::Unhosted => DurableOutcome::Refused(DurableRefusal::Unhosted),
         DurableCallError::Expired => DurableOutcome::Refused(DurableRefusal::Expired),
-        DurableCallError::Refused(_) | DurableCallError::Capture(CaptureError::Catalog(_)) => {
+        DurableCallError::Refused(_)
+        | DurableCallError::RefusedTable(_)
+        | DurableCallError::Capture(CaptureError::Catalog(_)) => {
             DurableOutcome::Refused(DurableRefusal::Unsupported)
         }
         DurableCallError::Unknown(_)

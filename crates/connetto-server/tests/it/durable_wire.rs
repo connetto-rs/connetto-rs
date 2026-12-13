@@ -20,7 +20,7 @@ use connetto_test_harness::Fixture;
 use tokio::task::JoinHandle;
 
 use super::durable_boot::{SLOT, SYSTEM};
-use super::durable_register::{FeedManager, feed_with, unhosted};
+use super::durable_register::{FeedManager, feed_with, items_of, unhosted};
 use super::durable_store::commit;
 
 /// How long a session waits at most for a frame it was promised.
@@ -233,4 +233,88 @@ async fn a_feed_gap_reaches_the_attached_owner() {
         }
     );
     assert_eq!(listed, vec![DurableState::Retired(DurableCause::FeedGap)]);
+}
+
+/// A retirement the store failed to record completes when the table's refusal is handled again, and the attached owner is told once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_the_store_failed_completes_when_the_refusal_is_handled_again() {
+    let fixture = Fixture::acquire().await;
+    let log = "r101_wire_refused";
+    let (manager, ingest, _oplog, _retries) = feed_with(&fixture, log, |store| {
+        DurableHost::new(store, SLOT, Arc::new(Anyone))
+    })
+    .await;
+    let (mut client, _acknowledgement, server) = attach(&manager).await;
+    let DurableOutcome::Declared { instance } = declare(
+        &mut client,
+        "d1",
+        &format!("SELECT id, cost FROM {log}_items"),
+    )
+    .await
+    else {
+        panic!("the declaration is admitted");
+    };
+
+    fixture
+        .setup(&[
+            &format!("DROP TRIGGER IF EXISTS {log}_kept ON connetto_durable_instances"),
+            &format!(
+                "CREATE OR REPLACE FUNCTION {log}_kept() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN RAISE EXCEPTION 'the retirement is refused'; END $$"
+            ),
+            &format!(
+                "CREATE TRIGGER {log}_kept BEFORE UPDATE ON connetto_durable_instances \
+                 FOR EACH ROW WHEN (OLD.log = '{log}') EXECUTE FUNCTION {log}_kept()"
+            ),
+        ])
+        .await;
+    let failed = manager.refuse_table(items_of(log), Vec::new()).await;
+    fixture
+        .setup(&[
+            &format!("DROP TRIGGER {log}_kept ON connetto_durable_instances"),
+            &format!("DROP FUNCTION {log}_kept()"),
+        ])
+        .await;
+    assert!(
+        failed.is_err(),
+        "the refusal fails while its retirement cannot be stored"
+    );
+    manager
+        .refuse_table(items_of(log), Vec::new())
+        .await
+        .expect("refuse again");
+
+    client
+        .send_control(ControlMessage::DurableList(DurableList {
+            request_id: "l1".to_owned(),
+            declarations: vec![DurableListed {
+                name: "costs".to_owned(),
+                binds: Vec::new(),
+            }],
+        }))
+        .await
+        .expect("list");
+    let mut told = Vec::new();
+    let states = loop {
+        match next_control(&mut client).await {
+            ControlMessage::DurableRetired(retired) => told.push(retired),
+            ControlMessage::DurableListAnswer(answer) if answer.request_id == "l1" => {
+                break answer.states;
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(
+        told,
+        vec![DurableRetired {
+            instance,
+            cause: DurableCause::TableRefused
+        }]
+    );
+    assert_eq!(
+        states,
+        vec![DurableState::Retired(DurableCause::TableRefused)]
+    );
+    ingest.abort();
+    server.abort();
 }

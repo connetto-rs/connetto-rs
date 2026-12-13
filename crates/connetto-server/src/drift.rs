@@ -227,6 +227,11 @@ impl RefusedSet {
             .any(|name| name.eq_ignore_ascii_case(table))
     }
 
+    /// The tables this process refused, whatever the current guard says.
+    pub(crate) fn tables(&self) -> Vec<String> {
+        self.read().tables.keys().cloned().collect()
+    }
+
     /// Whether this process or the current guard refuses `table`.
     #[must_use]
     pub fn refuses(&self, table: &str) -> bool {
