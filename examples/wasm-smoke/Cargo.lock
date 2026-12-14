@@ -210,7 +210,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2228,7 +2228,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#dbdbb3d99b90e621261cba9e8dcd72944022f36c"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#fb25ab381a6313cb1e15bd3437d7ec497023a19a"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2245,7 +2245,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#dbdbb3d99b90e621261cba9e8dcd72944022f36c"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#fb25ab381a6313cb1e15bd3437d7ec497023a19a"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -3197,7 +3197,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#f4361a90299b5af97d8b28aa8d336cf6db11b3b3"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#b89170ddff8ba69aa09a7e52d0848c1d97560414"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3317,7 +3317,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#22175e5cf9f682c4642dead6fccd3916c1ba0ef9"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#42c6225e08b4e7afe400c3baf7a688b1aaa835fa"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
