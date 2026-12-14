@@ -121,16 +121,15 @@ async fn listed_state(
 
 impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
 where
-    Snap: SnapshotSource<Key>,
-    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Backend = Postgres>,
+    Snap: SnapshotSource<Key> + 'static,
+    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Backend = Postgres> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
-    C: ReadConnector,
+    C: ReadConnector + 'static,
     C::Error: FailedRead,
-    O: Oplog,
+    O: Oplog + 'static,
     Key: CapabilityKey,
     D: ConnettoSchema,
     S: ContentTicketSigner + 'static,
-    Self: Send + Sync + 'static,
 {
     /// Hand `call` to the connection's durable worker, starting it on the first call, so a slow admission never holds up the connection's other frames.
     ///
