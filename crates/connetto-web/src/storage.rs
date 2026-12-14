@@ -139,10 +139,16 @@ impl ReplicaStorage {
     ///
     /// # Errors
     ///
-    /// [`AuthError::Store`] when the module's wasm memory is shared, which the
-    /// in-memory VFS handle refuses.
+    /// [`AuthError::Store`] when the in-memory VFS is not registered.
+    #[expect(
+        unsafe_code,
+        reason = "sqlite-wasm-rs keeps MemVfsUtil::get unsafe for its threading contract"
+    )]
     pub fn in_memory() -> Result<Self, AuthError> {
-        sqlite_wasm_rs::memvfs_util()
+        // SAFETY: the browser crates build without `+atomics`, so each page or
+        // worker runs its own unshared memory on one thread, the one SQLite's
+        // init installed memvfs on and the only one that touches it.
+        unsafe { sqlite_wasm_rs::vfs::memvfs::MemVfsUtil::get() }
             .map(Self::Memory)
             .map_err(|err| AuthError::Store(format!("take the in-memory VFS: {err}")))
     }
@@ -322,12 +328,14 @@ async fn pool_is_free() -> bool {
     let Some(directory) = pool_directory().await else {
         return true;
     };
-    if let Ok(lock) = wasm_bindgen_futures::JsFuture::from(directory.get_file_handle(POOL_LOCK)).await
+    if let Ok(lock) =
+        wasm_bindgen_futures::JsFuture::from(directory.get_file_handle(POOL_LOCK)).await
         && !handle_is_free(&lock.unchecked_into()).await
     {
         return false;
     }
-    let Ok(files) = wasm_bindgen_futures::JsFuture::from(directory.get_directory_handle(POOL_FILES)).await
+    let Ok(files) =
+        wasm_bindgen_futures::JsFuture::from(directory.get_directory_handle(POOL_FILES)).await
     else {
         return true;
     };

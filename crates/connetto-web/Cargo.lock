@@ -371,7 +371,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3884,7 +3884,8 @@ dependencies = [
 [[package]]
 name = "sqlite-wasm-rs"
 version = "0.7.0"
-source = "git+https://github.com/LucaCappelletti94/sqlite-wasm-rs?branch=upstream%2Fsingle-thread-safe-memvfs#de284a3133764bc2e994a5e9b8db9672f7c84296"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "041d3b724dec5e8a8d664028967a027b9a02b304101e83f4db79af17efc8d860"
 dependencies = [
  "cc",
  "js-sys",
