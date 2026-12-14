@@ -645,10 +645,10 @@ async fn a_joiner_that_presents_no_issuer_is_refused_without_the_offer() {
             crls,
         );
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("ring speaks TLS 1.3")
+        .expect("aws-lc-rs speaks TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_cert_resolver(Arc::new(IdentityClientCert::new(
@@ -708,10 +708,10 @@ async fn a_host_that_presents_no_issuer_gets_no_fetch() {
                 crls,
             );
             let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("ring speaks TLS 1.3")
+            .expect("aws-lc-rs speaks TLS 1.3")
             .with_client_cert_verifier(Arc::new(verifier))
             .with_cert_resolver(Arc::new(IdentityServerCert::new(
                 vec![CertificateDer::from(lone_leaf.clone())],

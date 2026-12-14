@@ -78,7 +78,7 @@ impl PeerVerifier {
             anchors,
             accepted: trust.accepted.clone(),
             clock,
-            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algs: rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
             own_key,
             crls,
         }

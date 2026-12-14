@@ -361,23 +361,24 @@ async fn builder_plain_websocket_to_loopback_connects() {
 /// certificate check rather than the network.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builder_wss_to_a_self_signed_listener_is_refused_by_certificate_verification() {
-    // A config built without an explicit provider needs the process-level
-    // default, which this test process has to install.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let key_pair = rcgen::KeyPair::generate().expect("generate the key");
     let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
         .expect("certificate parameters");
     let cert = params
         .self_signed(&key_pair)
         .expect("self-sign the certificate");
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
-            rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der())
-                .expect("the key serializes to pkcs8"),
-        )
-        .expect("the server config");
+    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the provider's default protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
+        rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der())
+            .expect("the key serializes to pkcs8"),
+    )
+    .expect("the server config");
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
