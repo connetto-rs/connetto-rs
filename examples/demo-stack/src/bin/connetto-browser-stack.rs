@@ -30,6 +30,10 @@
 //! names the server binary the verified-topology step spawns and
 //! `CONNETTO_TOPOLOGY_BIN` a prebuilt verified-topology binary.
 
+// Proving the lose-content handler closure `Sync` walks the in-process
+// server's whole state, which nests deeper than the default 128.
+#![recursion_limit = "256"]
+
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
