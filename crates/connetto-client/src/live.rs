@@ -47,11 +47,10 @@ use diesel::result::QueryResult;
 use diesel::sql_types::SqlType;
 use diesel::sqlite::Sqlite;
 use diesel::{Insertable, SqliteConnection};
-use sqlparser::ast::{
-    Expr, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor, visit_relations,
-};
+use sqlparser::ast::{Expr, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
+use sqlparser_walk::walk_relations;
 use subql::backend::Value as SubqlValue;
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 
@@ -197,7 +196,7 @@ fn parse_subscription(sql: &str) -> Result<ParsedSubscription, ClientError> {
     let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
         .map_err(|e| ClientError::Session(e.to_string()))?;
     let mut tables = HashSet::new();
-    let _ = visit_relations(&statements, |name| {
+    let _ = walk_relations(&statements, |name| {
         // The ident VALUE, never its Display: a quoted identifier renders
         // with its quote characters, which would never intersect the plain
         // table names the change tracker reports.

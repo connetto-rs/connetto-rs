@@ -45,10 +45,11 @@ use sqlite_diff_rs::{
 };
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, GroupByExpr, Ident, ObjectNamePart, Select, SelectItem,
-    SetExpr, Statement, TableFactor, TableWithJoins, WildcardAdditionalOptions, visit_relations,
+    SetExpr, Statement, TableFactor, TableWithJoins, WildcardAdditionalOptions,
 };
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
+use sqlparser_walk::walk_relations;
 use subql::EventKind;
 use subql::backend::{
     CdcEvent, Postgres, RowKind, ScalarFamily, Value as PgValue, encode_value_key,
@@ -3151,7 +3152,7 @@ fn read_tables<DB: DatabaseLike>(catalog: &DB, pg_sql: &str) -> Vec<TableId> {
         return Vec::new();
     };
     let mut tables = Vec::new();
-    let _ = visit_relations(&statements, |name| {
+    let _ = walk_relations(&statements, |name| {
         if let Some(id) = relation_target(name)
             .and_then(|target| catalog_helpers::table_id_for_name::<Postgres, _>(catalog, target))
             && !tables.contains(&id)
@@ -3164,12 +3165,12 @@ fn read_tables<DB: DatabaseLike>(catalog: &DB, pg_sql: &str) -> Vec<TableId> {
 }
 
 /// Resolve private reads to catalog identities, preserving schema and quoting.
-fn private_relations<DB: DatabaseLike, V: sqlparser::ast::Visit>(
-    statements: &V,
+fn private_relations<DB: DatabaseLike>(
+    statement: &Statement,
     catalog: &DB,
     audit_tables: &[(TableId, &'static str)],
 ) -> Option<MaterializerError> {
-    match visit_relations(statements, |name| {
+    match walk_relations(statement, |name| {
         let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
             return core::ops::ControlFlow::Continue(());
         };

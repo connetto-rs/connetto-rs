@@ -1607,6 +1607,7 @@ dependencies = [
  "sqlite-diff-rs",
  "sqlite-wasm-rs",
  "sqlparser",
+ "sqlparser-walk",
  "subql",
  "tempfile",
  "thiserror 2.0.21",
@@ -2015,6 +2016,7 @@ dependencies = [
  "sql-traits",
  "sqlite-diff-rs",
  "sqlparser",
+ "sqlparser-walk",
  "subql",
  "subtle",
  "tempfile",
@@ -10614,6 +10616,14 @@ dependencies = [
  "sqlparser-plpgsql",
  "sqlstate",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sqlparser-walk"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sqlparser-walk?branch=main#29424188e8bebc2a510acd5919fdbbd725ac428b"
+dependencies = [
+ "sqlparser",
 ]
 
 [[package]]
