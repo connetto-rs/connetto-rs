@@ -140,6 +140,7 @@ async fn a_boot_time_upstream_refusal_reaches_a_later_tab() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "tab-photos".to_owned(),
         spec: SubscriptionSpec::new(QUERY),
+        snapshot_complete: false,
     }))
     .await
     .expect("tab subscribe");

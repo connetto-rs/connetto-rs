@@ -417,6 +417,7 @@ async fn async_pg_reexec_bootstraps_min() {
 
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "cheapest".to_owned(),
             spec: SubscriptionSpec::new("SELECT MIN(amount) FROM aggs"),
         }))
@@ -1172,6 +1173,7 @@ async fn bootstrap_agg<T: Transport>(
 ) -> connetto_core::messages::SqliteValue {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: sub_id.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))

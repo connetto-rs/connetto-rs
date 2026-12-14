@@ -248,6 +248,7 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
         gate.armed.store(true, Ordering::Release);
         client
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: "orders".to_owned(),
                 spec: SubscriptionSpec::new("SELECT * FROM orders WHERE quantity > 0"),
             }))

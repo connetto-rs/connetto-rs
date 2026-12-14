@@ -229,6 +229,7 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
         .expect("send handshake");
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new(QUERY),
         }))

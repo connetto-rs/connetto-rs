@@ -164,6 +164,7 @@ async fn connect(manager: &Manager, grants: &[&str]) -> LoopbackTransport {
 async fn subscribe<T: Transport>(client: &mut T, label: &str, query: &str) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: label.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))

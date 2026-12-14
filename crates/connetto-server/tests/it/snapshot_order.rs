@@ -184,6 +184,7 @@ async fn snapshot_order_holds_when_the_credit_window_is_closed() {
 
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new(QUERY),
         }))

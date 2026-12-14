@@ -258,6 +258,7 @@ pub(super) async fn setup(fixture: &Fixture, helper: bool) {
 pub(super) async fn subscribe(client: &mut Client, subscription: &str, table: &str) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: subscription.to_owned(),
             spec: SubscriptionSpec::new(format!("SELECT * FROM {table}")),
         }))
@@ -447,6 +448,7 @@ async fn policy_tightening_answers_a_computed_subscription_again_under_new_rules
     let mut client = server.connect("policy-count", None).await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "count".to_owned(),
             spec: SubscriptionSpec::new("SELECT COUNT(*) FROM orders"),
         }))

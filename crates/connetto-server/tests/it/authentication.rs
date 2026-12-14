@@ -199,6 +199,7 @@ async fn absent_grant_yields_an_unidentified_run() {
     // A subscribe drives the snapshot read which captures the caller's identity.
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))
@@ -268,6 +269,7 @@ async fn refused_grant_yields_an_unidentified_run() {
     // The refused grant leaves the run unidentified.
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))
@@ -339,6 +341,7 @@ async fn verified_identity_ignores_a_spoofed_client_id() {
     // Subscribing drives the snapshot read, which records the resolved identity.
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))

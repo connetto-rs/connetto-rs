@@ -170,6 +170,7 @@ async fn login_token_opens_a_handshake_then_revocation_refuses_it() {
     client
         .send_control(ControlMessage::Subscribe(
             connetto_core::messages::Subscribe {
+                snapshot_complete: true,
                 sub_id: "items".to_owned(),
                 spec: connetto_core::messages::SubscriptionSpec::new("SELECT * FROM items"),
             },
@@ -235,6 +236,7 @@ async fn login_token_opens_a_handshake_then_revocation_refuses_it() {
     client
         .send_control(ControlMessage::Subscribe(
             connetto_core::messages::Subscribe {
+                snapshot_complete: true,
                 sub_id: "items".to_owned(),
                 spec: connetto_core::messages::SubscriptionSpec::new("SELECT * FROM items"),
             },

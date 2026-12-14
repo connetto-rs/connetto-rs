@@ -243,6 +243,7 @@ async fn hub_enforces_the_per_tab_credit_window() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "tab-orders".to_owned(),
         spec: SubscriptionSpec::new(QUERY),
+        snapshot_complete: false,
     }))
     .await
     .expect("tab subscribe");
@@ -444,6 +445,7 @@ async fn a_tabs_snapshot_end_waits_for_its_rows() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "tab-orders".to_owned(),
         spec: SubscriptionSpec::new(QUERY),
+        snapshot_complete: false,
     }))
     .await
     .expect("tab subscribe");
@@ -487,6 +489,7 @@ async fn a_tabs_snapshot_end_waits_for_its_rows() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "tab-late".to_owned(),
         spec: SubscriptionSpec::new(QUERY),
+        snapshot_complete: false,
     }))
     .await
     .expect("late subscribe");

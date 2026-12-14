@@ -71,6 +71,8 @@ pub struct Subscribe {
     pub sub_id: String,
     /// What the client wants to observe.
     pub spec: SubscriptionSpec,
+    /// Whether this exact subscription id, query and typed binds have a completed snapshot.
+    pub snapshot_complete: bool,
 }
 
 /// Client cancels a subscription.

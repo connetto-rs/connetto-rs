@@ -215,6 +215,22 @@ fn a_known_empty_subject_checkpoint_survives_the_wire_distinct_from_an_unspecifi
 }
 
 #[test]
+fn subscription_requires_snapshot_completion() {
+    let missing = serde_json::json!({
+        "sub_id": "orders",
+        "spec": { "query": "SELECT * FROM orders" }
+    });
+    assert!(serde_json::from_value::<Subscribe>(missing).is_err());
+    for snapshot_complete in [false, true] {
+        round_trip_control(&ControlMessage::Subscribe(Subscribe {
+            sub_id: "orders".into(),
+            spec: SubscriptionSpec::new("SELECT * FROM orders"),
+            snapshot_complete,
+        }));
+    }
+}
+
+#[test]
 fn writer_frames_round_trip() {
     round_trip_control(&ControlMessage::BindDevice(BindDevice {
         request_id: "bind-1".into(),
@@ -268,10 +284,12 @@ fn subscription_lifecycle_round_trips() {
     round_trip_control(&ControlMessage::Subscribe(Subscribe {
         sub_id: "sub-orders".into(),
         spec: SubscriptionSpec::new("SELECT * FROM orders WHERE user_id = 1"),
+        snapshot_complete: false,
     }));
     round_trip_control(&ControlMessage::Subscribe(Subscribe {
         sub_id: "sub-count".into(),
         spec: SubscriptionSpec::new("SELECT region, COUNT(*) FROM orders GROUP BY region"),
+        snapshot_complete: false,
     }));
     round_trip_control(&ControlMessage::Unsubscribe(Unsubscribe {
         sub_id: "sub-orders".into(),

@@ -2384,9 +2384,7 @@ impl Client {
         ack
     }
 
-    /// Register a subscription. The snapshot and any live patches follow on the
-    /// transport; drain them with [`Client::expect_snapshot`] and
-    /// [`Client::wait_for_live`].
+    /// Register a subscription assuming its snapshot completed when resuming.
     ///
     /// # Panics
     ///
@@ -2396,6 +2394,7 @@ impl Client {
             .send_control(ControlMessage::Subscribe(Subscribe {
                 sub_id: sub_id.to_owned(),
                 spec: SubscriptionSpec::new(query),
+                snapshot_complete: true,
             }))
             .await
             .expect("send subscribe");

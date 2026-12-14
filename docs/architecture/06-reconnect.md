@@ -67,7 +67,7 @@ It is a memory bound and not an abuse defence. One entry per change event, appen
 
 ## Reconnect Handshake
 
-On reconnect the client presents its resume cursor if it holds one. It persists exactly one cursor and sends it in the handshake ([`connetto_core::messages::handshake::Handshake::with_cursor`] when the client holds one), and the server judges it once. Every re-declared subscription replays from that one position, and the server-side cursor bookkeeping beside it is [17-fan-out.md](17-fan-out.md#per-subscription-cursors).
+On reconnect the client presents its resume cursor if it holds one. It persists exactly one cursor and sends it in the handshake ([`connetto_core::messages::handshake::Handshake::with_cursor`] when the client holds one), and the server judges it once. Completed subscriptions may replay from that position, while missing or interrupted snapshots require full replacement. The server-side cursor bookkeeping is [17-fan-out.md](17-fan-out.md#per-subscription-cursors).
 
 ```text
 Handshake {
@@ -100,7 +100,7 @@ The handle is real and everything operational keys on it. The per-subscription c
 
 A grant that fails to resolve does not end the connection. The handshake succeeds on whatever resolved ([12-identity-session-capability.md](12-identity-session-capability.md)).
 
-After `HandshakeAck`, the client re-sends all its `Subscribe` messages.
+After `HandshakeAck`, the client re-sends all its `Subscribe` messages, each carrying `snapshot_complete`.
 
 A silent peer is noticed on both sides. The handshake waits at most [`connetto_client::builder::SyncTuning::answer_within`] (10 s) from the `Handshake` send to the `HandshakeAck`, so a server frozen mid-dial costs one backoff and a redial. Once connected, the client sends `Ping` after [`connetto_client::builder::SyncTuning::probe_after`] (15 s) with no inbound frame and drops the transport after `answer_within` more with none, which shows the application `SyncStatus::Offline` and starts this flow. Every deadline compares real elapsed time, so a timer a throttled tab fires late never drops a link that received a frame. The server closes a session that sent nothing for [`connetto_server::session::SessionConfig::idle_limit`] (60 s) through the exit a dropped socket takes, releasing its registration and subscriptions.
 
@@ -110,7 +110,7 @@ A silent peer is noticed on both sides. The handshake waits at most [`connetto_c
 
 1. The server checks the resume cursor against the oldest retained entry.
 2. If the cursor is at or after it, the server can replay.
-3. For each re-declared subscription, the server reads the oplog entries since the cursor that match the subscription and the caller's [`connetto_core::auth::Principal`], and sends each one. The format matches the live path, with no special catchup message type.
+3. For each re-declared completed subscription, the server reads the oplog entries since the cursor that match the subscription and the caller's [`connetto_core::auth::Principal`], and sends each one. An incomplete subscription receives a full snapshot even when the cursor is within the window.
 
 **Shared catch-up waves.** A resuming subscription attaches its route, reads a ceiling and enrolls with the manager's walker. One [`connetto_server::session::SessionManager`]-owned task starts immediately when idle and processes the resumes gathered during each walk as the next wave. Its cancellation guard exists before spawning and covers every wave until the queue is empty.
 

@@ -162,6 +162,7 @@ async fn a_ban_ends_every_session_of_the_identity_and_shuts_its_doors() {
     for ghost in ["ghost-one", "ghost-two"] {
         client
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: ghost.to_owned(),
                 spec: SubscriptionSpec::new("SELECT * FROM ghost"),
             }))

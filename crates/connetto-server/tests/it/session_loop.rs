@@ -186,6 +186,7 @@ async fn loopback_session_full_lifecycle() {
     // Subscribe: snapshot begin, patch, end (the patch spends the one credit).
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders WHERE quantity > 0"),
         }))
@@ -339,6 +340,7 @@ async fn closes_at_send_budget(label: &str, budget: u64) {
     };
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: label.to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders WHERE quantity > 0"),
         }))
@@ -454,6 +456,7 @@ async fn websocket_session_delivers_snapshot_and_live_patch() {
 
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders WHERE quantity > 0"),
         }))
@@ -691,6 +694,7 @@ async fn loopback_session_composite_key_sync() {
     // Subscribe: snapshot delivers both seed rows.
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "readings".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM readings"),
         }))

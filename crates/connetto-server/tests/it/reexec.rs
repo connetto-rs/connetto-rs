@@ -234,6 +234,7 @@ async fn reexec_bootstraps_folds_and_retriggers() {
     // Subscribe to MIN(amount): bootstrap runs the query through the connector.
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "cheapest".to_owned(),
             spec: SubscriptionSpec::new("SELECT MIN(amount) FROM orders"),
         }))

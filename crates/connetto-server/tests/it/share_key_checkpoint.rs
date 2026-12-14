@@ -153,6 +153,7 @@ async fn read_query(
 ) -> (BTreeSet<i64>, bool) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: label.to_owned(),
             spec: SubscriptionSpec::new(sql),
         }))

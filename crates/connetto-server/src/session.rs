@@ -11233,14 +11233,7 @@ where
         }
     }
 
-    /// Deliver a row subscription, by snapshot or by oplog catchup.
-    ///
-    /// A fresh session snapshots. A resuming session whose cursor is still
-    /// inside the retained window catches up from the oplog instead of
-    /// re-snapshotting. One outside the window, or past where its timeline
-    /// ended, snapshots afresh, and the resync notice goes out with the new
-    /// data rather than here, so a failing read reads like any other refusal
-    /// and costs the client nothing.
+    /// Snapshot incomplete reads and catch up completed reads when their cursor and authorization permit.
     async fn subscribe_row<T: Transport>(
         self: &Arc<Self>,
         transport: &mut T,
@@ -11280,11 +11273,12 @@ where
                 })
                 .await?;
                 match catchup_decision(at, min, current) {
-                    CatchupDecision::Catchup => {
+                    CatchupDecision::Catchup if sub.snapshot_complete => {
                         return self
                             .catch_up_row(transport, sub, state, &reg, at, fence)
                             .await;
                     }
+                    CatchupDecision::Catchup => None,
                     CatchupDecision::FullResync => Some(FullResyncReason::CursorOutsideRetention),
                 }
             }
@@ -11383,6 +11377,7 @@ where
         })?;
         let query = format!("SELECT {columns} FROM {table} WHERE {predicate}");
         let hidden = Subscribe {
+            snapshot_complete: true,
             sub_id: label.clone(),
             spec: SubscriptionSpec::new(query),
         };

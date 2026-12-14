@@ -423,6 +423,7 @@ async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
 async fn subscribe(client: &mut LoopbackTransport, sub_id: &str, query: &str) -> ControlMessage {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: sub_id.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))

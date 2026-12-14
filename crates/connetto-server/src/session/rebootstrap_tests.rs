@@ -186,6 +186,7 @@ async fn subscribe(
         .handle_control(
             server,
             ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: LABEL.to_owned(),
                 spec: SubscriptionSpec::new(sql),
             }),

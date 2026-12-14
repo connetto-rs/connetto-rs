@@ -264,6 +264,7 @@ where
 async fn subscribe_to<T: Transport>(client: &mut T, query: &str) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new(query),
         }))
@@ -611,6 +612,36 @@ async fn an_empty_catchup_still_sends_its_completion() {
         cursor_of(&events[2]),
         "with nothing to replay the ceiling is the resume cursor"
     );
+    expect_idle(&mut client).await;
+}
+
+/// A resume inside the window still snapshots a read whose snapshot never completed on the replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incomplete_read_snapshots_even_inside_the_window() {
+    let fixture = Fixture::acquire().await;
+    let (manager, _script, events, _source) = scripted(&fixture, SessionConfig::default()).await;
+    let mut client = open_scripted(&manager, cursor_of(&events[0])).await;
+    client
+        .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: false,
+            sub_id: "orders".to_owned(),
+            spec: SubscriptionSpec::new(QUERY),
+        }))
+        .await
+        .expect("subscribe");
+
+    let ControlMessage::SnapshotBegin(begin) = next_control_bounded(&mut client).await else {
+        panic!("an incomplete read needs a snapshot");
+    };
+    assert_eq!(begin.sub_id, "orders");
+    let BulkMessage::SnapshotPatch(patch) = next_bulk(&mut client).await else {
+        panic!("expected snapshot data");
+    };
+    assert_eq!(patch.sub_id, "orders");
+    let ControlMessage::SnapshotEnd(end) = next_control_bounded(&mut client).await else {
+        panic!("expected snapshot end");
+    };
+    assert_eq!(end.sub_id, "orders");
     expect_idle(&mut client).await;
 }
 
@@ -1234,6 +1265,7 @@ async fn a_connection_shares_one_wait_budget_across_its_subscriptions() {
     arm(&script, &["min_position"; 64], true, None);
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders-again".to_owned(),
             spec: SubscriptionSpec::new(QUERY),
         }))
@@ -2395,6 +2427,7 @@ async fn a_fenced_snapshot_that_missed_an_unencodable_transaction_is_refused() {
     let mut client = open_fenced_session(&manager, None).await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "stamps".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM stamps"),
         }))
