@@ -292,6 +292,7 @@ libsqlite3-sys = { version = ">=0.41, <0.42", features = [
 # `wasm-bindgen` gives SQLite its clock, sleep and randomness from the browser.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 sqlite-wasm-rs = { version = "0.7", default-features = false, features = [
+  "bindings",
   "sqlite3mc",
   "wasm-bindgen",
 ] }
