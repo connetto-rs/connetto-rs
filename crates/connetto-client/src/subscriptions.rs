@@ -30,7 +30,9 @@ pub(crate) const SUBSCRIPTION_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_
     CREATE TABLE IF NOT EXISTS _connetto_bind \
     (subscription_id TEXT NOT NULL REFERENCES _connetto_subscription(id) ON DELETE CASCADE, \
     position INTEGER NOT NULL, kind INTEGER NOT NULL, value BLOB, \
-    PRIMARY KEY (subscription_id, position))";
+    PRIMARY KEY (subscription_id, position)); \
+    CREATE TABLE IF NOT EXISTS _connetto_snapshot \
+    (id TEXT PRIMARY KEY, complete BOOLEAN NOT NULL)";
 
 /// Record the persisted subscription set's tables and the declarations that
 /// hold them.
@@ -89,6 +91,98 @@ diesel::table! {
         /// The value's bytes, absent only for SQL `NULL`.
         value -> Nullable<Binary>,
     }
+}
+
+diesel::table! {
+    /// Initial delivery for a row subscription or hidden membership.
+    #[sql_name = "_connetto_snapshot"]
+    snapshot (id) {
+        /// Wire label.
+        id -> Text,
+        /// Whether the last begin reached its matching end.
+        complete -> Bool,
+    }
+}
+
+pub(crate) fn snapshot_complete(
+    database: &mut SqliteConnection,
+    label: &str,
+) -> Result<bool, ClientError> {
+    Ok(snapshot::table
+        .find(label)
+        .select(snapshot::complete)
+        .first(database)
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub(crate) fn begin_snapshot(
+    database: &mut SqliteConnection,
+    label: &str,
+) -> Result<(), ClientError> {
+    diesel::replace_into(snapshot::table)
+        .values((snapshot::id.eq(label), snapshot::complete.eq(false)))
+        .execute(database)?;
+    Ok(())
+}
+
+pub(crate) fn finish_snapshot(
+    database: &mut SqliteConnection,
+    label: &str,
+) -> Result<(), ClientError> {
+    diesel::update(snapshot::table.find(label))
+        .set(snapshot::complete.eq(true))
+        .execute(database)?;
+    Ok(())
+}
+
+pub(crate) fn invalidate_snapshot(
+    database: &mut SqliteConnection,
+    label: &str,
+) -> Result<(), ClientError> {
+    diesel::delete(snapshot::table.find(label)).execute(database)?;
+    Ok(())
+}
+
+pub(crate) fn invalidate_all(database: &mut SqliteConnection) -> Result<(), ClientError> {
+    diesel::delete(snapshot::table).execute(database)?;
+    Ok(())
+}
+
+pub(crate) fn membership_snapshots(
+    database: &mut SqliteConnection,
+    completed_only: bool,
+) -> Result<Vec<String>, ClientError> {
+    let labels = snapshot::table
+        .filter(snapshot::id.like(format!("{}%", crate::MEMBERSHIP_LABEL_PREFIX)))
+        .select(snapshot::id);
+    Ok(if completed_only {
+        labels.filter(snapshot::complete).load(database)?
+    } else {
+        labels.load(database)?
+    })
+}
+
+pub(crate) fn completed_memberships(
+    database: &mut SqliteConnection,
+) -> Result<Vec<String>, ClientError> {
+    let mut labels = membership_snapshots(database, true)?;
+    labels.retain_mut(|label| {
+        if label.starts_with(crate::MEMBERSHIP_LABEL_PREFIX) {
+            label.drain(..crate::MEMBERSHIP_LABEL_PREFIX.len());
+            true
+        } else {
+            false
+        }
+    });
+    Ok(labels)
+}
+
+fn invalidate_expired(database: &mut SqliteConnection, label: &str) -> Result<(), ClientError> {
+    if expired(database)?.iter().any(|ended| ended == label) {
+        invalidate_snapshot(database, label)?;
+    }
+    Ok(())
 }
 
 diesel::joinable!(subscription -> query_text (query_id));
@@ -231,6 +325,14 @@ pub(crate) fn remember(
             .select(query_text::id)
             .first(conn)?;
 
+        if let Some((previous, binds)) = identity_of(conn, sub_id)? {
+            if previous == query_id && binds == spec.binds {
+                invalidate_expired(conn, sub_id)?;
+            } else {
+                invalidate_snapshot(conn, sub_id)?;
+            }
+        }
+
         // Declaring is also re-claiming: a record inside its grace goes back to
         // held rather than staying on a countdown nobody is waiting out.
         diesel::insert_into(subscription::table)
@@ -284,6 +386,7 @@ pub(crate) fn remember(
 pub(crate) fn forget(db: &mut SqliteConnection, sub_id: &str) -> Result<(), ClientError> {
     db.transaction::<_, ClientError, _>(|conn| {
         diesel::delete(bind::table.filter(bind::subscription_id.eq(sub_id))).execute(conn)?;
+        invalidate_snapshot(conn, sub_id)?;
         diesel::delete(subscription::table.filter(subscription::id.eq(sub_id))).execute(conn)?;
         let orphans = query_text::table
             .left_join(subscription::table)
@@ -446,6 +549,7 @@ pub(crate) fn release(db: &mut SqliteConnection, sub_id: &str) -> Result<(), Cli
 ///
 /// [`ClientError::Session`] when the replica rejects the write.
 pub(crate) fn hold(db: &mut SqliteConnection, sub_id: &str) -> Result<(), ClientError> {
+    invalidate_expired(db, sub_id)?;
     diesel::update(subscription::table.filter(subscription::id.eq(sub_id)))
         .set(subscription::stopped_at.eq(None::<i64>))
         .execute(db)?;
@@ -489,6 +593,7 @@ pub(crate) fn anchor_launch(db: &mut SqliteConnection) -> Result<(), ClientError
 ///
 /// [`ClientError::Session`] when the replica rejects the write.
 pub(crate) fn end(db: &mut SqliteConnection, sub_id: &str) -> Result<(), ClientError> {
+    invalidate_snapshot(db, sub_id)?;
     let now = now_secs(db)?;
     diesel::update(subscription::table.filter(subscription::id.eq(sub_id)))
         .set((
@@ -562,6 +667,32 @@ mod tests {
 
     fn watch(db: &mut SqliteConnection, id: &str, spec: &SubscriptionSpec) {
         remember(db, id, spec, DEFAULT_GRACE).expect("remember");
+    }
+
+    #[test]
+    fn completion_follows_the_live_query_and_typed_binds() {
+        let mut replica = replica();
+        let query = "SELECT * FROM orders WHERE customer = ?";
+        let integer = SubscriptionSpec::new(query).with_binds(vec![SqliteValue::Integer(1)]);
+        let text = SubscriptionSpec::new(query).with_binds(vec![SqliteValue::Text("1".into())]);
+        watch(&mut replica, "orders", &integer);
+        begin_snapshot(&mut replica, "orders").expect("begin");
+        finish_snapshot(&mut replica, "orders").expect("complete");
+        release(&mut replica, "orders").expect("grace");
+        watch(&mut replica, "orders", &integer);
+        assert!(snapshot_complete(&mut replica, "orders").expect("reclaim"));
+        watch(&mut replica, "orders", &text);
+        assert!(!snapshot_complete(&mut replica, "orders").expect("typed bind"));
+        begin_snapshot(&mut replica, "orders").expect("begin");
+        let changed = SubscriptionSpec::new("SELECT * FROM items");
+        watch(&mut replica, "orders", &changed);
+        finish_snapshot(&mut replica, "orders").expect("late end");
+        assert!(!snapshot_complete(&mut replica, "orders").expect("different query"));
+        begin_snapshot(&mut replica, "orders").expect("begin");
+        finish_snapshot(&mut replica, "orders").expect("complete");
+        end(&mut replica, "orders").expect("end watch");
+        watch(&mut replica, "orders", &changed);
+        assert!(!snapshot_complete(&mut replica, "orders").expect("new interest"));
     }
 
     /// Every storage class survives the round trip as itself. A value that

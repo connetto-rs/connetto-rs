@@ -42,6 +42,8 @@ After registration the server delivers an initial snapshot, one subscription at 
 
 The completion frame is not free of the rows it completes. It shares the session's outbound queue with the patches and costs no credit, so a backlogged client cannot record the resume position over an empty replica and skip the rows it never had.
 
+Only a matching `SnapshotBegin` and `SnapshotEnd` on one connection establish completion, including an empty answer. Begin invalidates completion and releases partial holdings without removing another subscription's rows or unsent edits. Catch-up ends preserve existing completion without establishing it for an incomplete read.
+
 The route is installed before the read, so live delivery runs throughout the snapshot. A change committed while the snapshot is in flight reaches the client as a `LivePatch` queued behind `SnapshotEnd`. A snapshot read that fails refuses the subscription with the same fixed detail as a registration refusal, rolls the registration back, and leaves the connection and every sibling subscription up.
 
 ### The wire order
@@ -128,6 +130,8 @@ The term intersects the policy, never widening it. A row the term admits and the
 After reconnect the client re-sends all `Subscribe` messages, and across a client restart the same re-declaration comes from its own persisted subscription set. The server judges the handshake cursor against the database's timeline before serving any of them. A cursor past where its timeline ended answers `FullResyncRequired` with `CursorBeyondHistory` ahead of every snapshot.
 
 An incomplete row subscription receives a full snapshot. A completed row subscription is judged against the oplog. A catch-up never shows or hides a row that did not change, so a subscription a key change reaches, while the connection's subject coverage is unknown, is resnapshotted with `FullResyncReason::AuthorizationChange`. Otherwise the decision is [`connetto_server::oplog::catchup_decision`]. The gap replays when the resume position sits at or after the oldest retained entry, and resyncs with `FullResyncReason::CursorOutsideRetention` when it does not or when the log is empty, since nothing retained can prove the client has everything.
+
+Hidden membership reads track completion independently, by catalog table name in `Handshake.completed_memberships`. A term's completion does not complete its hidden reads. The client forgets a hidden completion when it releases that membership's rows, even for an empty answer, and a membership opened again on the same connection is sent whole.
 
 A catch-up installs the route first, carrying the fence of the snapshot that issued the cursor, then takes a ceiling from the oplog and walks it, sending what the subscription wants past its cursor and the rows its fence missed at or below it. It ends with a `SnapshotEnd` stamped at the ceiling. The full reconnect flow is [06-reconnect.md](06-reconnect.md).
 

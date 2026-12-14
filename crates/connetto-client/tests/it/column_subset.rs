@@ -124,13 +124,13 @@ where
                 related_to: Some(id),
                 detail,
             } if id == sub_id => panic!("the column subset was refused: {detail}"),
-            ClientEvent::SnapshotEnd { .. } => return,
+            ClientEvent::SnapshotEnd { sub_id: ended } if ended == sub_id => return,
             _ => {}
         }
     }
 }
 
-async fn alice(server: &Server) -> ConnettoConnection<impl Transport<Error: core::fmt::Display>> {
+async fn alice(server: &Server) -> ConnettoConnection<LoopbackTransport> {
     let mut conn = ClientBuilder::new(
         SyncSchema::new(schema()),
         super::support::NeverDial::<LoopbackTransport>::default(),
@@ -140,6 +140,65 @@ async fn alice(server: &Server) -> ConnettoConnection<impl Transport<Error: core
     .expect("open replica");
     conn.attach(server.attach()).await.expect("connect");
     conn
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_snapshots_only_new_and_interrupted_queries() {
+    use connetto_core::messages::{SqliteValue, SubscriptionSpec};
+    use std::collections::BTreeSet;
+
+    let fixture = Fixture::acquire().await;
+    let server = server(&fixture).await;
+    let mut replica = alice(&server).await;
+    let page = |number| {
+        SubscriptionSpec::new("SELECT * FROM pages WHERE id = ?")
+            .with_binds(vec![SqliteValue::Integer(number)])
+    };
+    tokio::time::timeout(Duration::from_secs(90), async {
+        replica.subscribe("notes", "SELECT * FROM notes").await.unwrap();
+        snapshot_lands(&mut replica, "notes").await;
+        replica.subscribe_spec("empty", page(9)).await.unwrap();
+        snapshot_lands(&mut replica, "empty").await;
+        fixture.exec("UPDATE notes SET body = 'cursor' WHERE id = 1").await;
+        loop {
+            if matches!(replica.pump_one().await.unwrap(), ClientEvent::LivePatch { sub_id, .. } if sub_id == "notes") {
+                break;
+            }
+        }
+        replica.subscribe_spec("partial", page(1)).await.unwrap();
+        loop {
+            if matches!(replica.pump_one().await.unwrap(), ClientEvent::SnapshotApplied { sub_id } if sub_id == "partial") {
+                break;
+            }
+        }
+        replica.disconnect();
+        replica.subscribe_spec("fresh", page(8)).await.unwrap();
+        replica.attach(server.attach()).await.unwrap();
+        let mut pending = BTreeSet::from(["notes", "empty", "partial", "fresh"]);
+        let mut begun = BTreeSet::new();
+        while !pending.is_empty() {
+            match replica.pump_one().await.unwrap() {
+                ClientEvent::SnapshotBegin { sub_id } => {begun.insert(sub_id);}
+                ClientEvent::SnapshotEnd { sub_id } => {pending.remove(sub_id.as_str());}
+                ClientEvent::NonFatal { detail, .. } => panic!("{detail}"),
+                _ => {}
+            }
+        }
+        assert_eq!(begun, BTreeSet::from(["fresh".to_owned(), "partial".to_owned()]));
+        replica.disconnect();
+        replica.subscribe_spec("empty", page(1)).await.unwrap();
+        replica.attach(server.attach()).await.unwrap();
+        loop {
+            match replica.pump_one().await.unwrap() {
+                ClientEvent::SnapshotBegin { sub_id } if sub_id == "empty" => break,
+                ClientEvent::SnapshotEnd { sub_id } if sub_id == "empty" => panic!("A changed bind skipped the first snapshot"),
+                _ => {}
+            }
+        }
+        snapshot_lands(&mut replica, "empty").await;
+        replica.unsubscribe("partial").await.unwrap();
+        assert_eq!(pages::table.select(pages::body).load::<String>(replica.conn()).unwrap(), ["server body"]);
+    }).await.expect("subscription resume deadline");
 }
 
 /// A left-out nullable column matches the server at snapshot completion and after its live-patch event.

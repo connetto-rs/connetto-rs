@@ -530,6 +530,7 @@ pub(crate) fn release_holder(
     config: &ClientConfig,
     holder: &str,
 ) -> Result<Released, ClientError> {
+    crate::subscriptions::invalidate_snapshot(db, holder)?;
     let mut tables: BTreeSet<String> = holding::table
         .filter(holding::holder.eq(holder))
         .select(holding::tbl)
@@ -567,6 +568,20 @@ pub(crate) fn release_table(
     config: &ClientConfig,
     table: &str,
 ) -> Result<(), ClientError> {
+    for label in crate::subscriptions::membership_snapshots(db, false)? {
+        let reads = label
+            .strip_prefix(MEMBERSHIP_LABEL_PREFIX)
+            .is_some_and(|name| {
+                config
+                    .policy_tables
+                    .physical(name)
+                    .unwrap_or(name)
+                    .eq_ignore_ascii_case(table)
+            });
+        if reads {
+            crate::subscriptions::invalidate_snapshot(db, &label)?;
+        }
+    }
     if is_shared(&config.shared_tables, table) {
         diesel::delete(
             shared_holding::table
@@ -610,6 +625,7 @@ pub(crate) fn release_all(
 ///
 /// [`ClientError`] when the holdings cannot be deleted.
 pub(crate) fn release_account(db: &mut SqliteConnection) -> Result<(), ClientError> {
+    crate::subscriptions::invalidate_all(db)?;
     diesel::delete(holding::table.filter(holding::holder.ne_all(RESERVED_HOLDERS))).execute(db)?;
     Ok(())
 }
@@ -764,7 +780,8 @@ pub(crate) fn prune(
     Ok(released)
 }
 
-/// The hidden membership labels holding rows for this identity.
+/// The hidden membership labels holding rows for this identity or recording
+/// a snapshot, which an empty membership does without holding a row.
 ///
 /// # Errors
 ///
@@ -775,6 +792,9 @@ pub(crate) fn membership_holders(
 ) -> Result<Vec<String>, ClientError> {
     let mut holders = subscription_holders(db, config)?;
     holders.retain(|holder| holder.starts_with(MEMBERSHIP_LABEL_PREFIX));
+    holders.extend(crate::subscriptions::membership_snapshots(db, false)?);
+    holders.sort_unstable();
+    holders.dedup();
     Ok(holders)
 }
 

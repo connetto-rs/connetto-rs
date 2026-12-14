@@ -298,8 +298,10 @@ pub(super) fn inserts(name: &str, ids: &[i64]) -> Patch {
         .fold(Patch::default(), |patch, id| patch.insert(name, *id))
 }
 
-async fn ack_handshake(server: &mut LoopbackTransport) {
-    let Ok(Some(IncomingFrame::Control(ControlMessage::Handshake(_)))) = server.recv().await else {
+async fn ack_handshake(server: &mut LoopbackTransport) -> Vec<String> {
+    let Ok(Some(IncomingFrame::Control(ControlMessage::Handshake(handshake)))) =
+        server.recv().await
+    else {
         panic!("no handshake");
     };
     server
@@ -321,6 +323,7 @@ async fn ack_handshake(server: &mut LoopbackTransport) {
         }))
         .await
         .expect("ack");
+    handshake.completed_memberships
 }
 
 /// A connected client and the server end of its wire, which the test drives
@@ -371,6 +374,16 @@ impl Session {
             server: acked.await.expect("the handshake task"),
             cursor: 0,
         }
+    }
+
+    async fn reconnect(&mut self) -> Vec<String> {
+        self.conn.disconnect();
+        let (mut server, client) = loopback();
+        let (connected, completed) =
+            tokio::join!(self.conn.attach(client), ack_handshake(&mut server));
+        connected.expect("resume");
+        self.server = server;
+        completed
     }
 
     fn next_cursor(&mut self) -> Cursor {
@@ -833,6 +846,148 @@ async fn a_patch_keyed_unlike_the_replica_holds_nothing_and_fails_nothing() {
     );
 }
 
+#[tokio::test]
+async fn empty_membership_completion_lasts_until_the_last_parent_ends() {
+    let mut session = Session::connected().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for parent in ["first", "second"] {
+            session
+                .conn
+                .subscribe(parent, TERM)
+                .await
+                .expect("declare parent");
+            session.snapshot(parent, Vec::new()).await;
+        }
+        session.membership(&["first", "second"]).await;
+        session.snapshot(LABEL, Vec::new()).await;
+        session
+            .conn
+            .unsubscribe("first")
+            .await
+            .expect("release the first parent");
+        assert_eq!(session.reconnect().await, ["crew_members"]);
+        session.membership(&["second"]).await;
+        session
+            .conn
+            .unsubscribe("second")
+            .await
+            .expect("release the last parent");
+        session.membership_closed().await;
+        assert_eq!(session.reconnect().await, Vec::<String>::new());
+    })
+    .await
+    .expect("membership reconnect deadline");
+}
+
+#[tokio::test]
+async fn a_membership_completed_after_its_parent_left_is_not_reported() {
+    let mut session = Session::connected().await;
+    session
+        .conn
+        .subscribe("p", TERM)
+        .await
+        .expect("declare parent");
+    session.membership(&["p"]).await;
+    session.conn.unsubscribe("p").await.expect("release parent");
+    session.membership_closed().await;
+    session.snapshot(LABEL, Vec::new()).await;
+    assert_eq!(session.reconnect().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_forgotten_restarted_snapshot_does_not_block_the_release_pass() {
+    let mut session = Session::connected().await;
+    session
+        .conn
+        .subscribe_spec_with_grace(
+            "s",
+            SubscriptionSpec::new(ORDERS),
+            core::time::Duration::ZERO,
+        )
+        .await
+        .expect("declare");
+    session
+        .control(
+            ControlMessage::SnapshotBegin(SnapshotBegin { sub_id: "s".into() }),
+            "begin",
+            |event| matches!(event, ClientEvent::SnapshotBegin { .. }),
+        )
+        .await;
+    session
+        .server
+        .send_bulk(BulkMessage::SnapshotPatch(SnapshotPatch::new(
+            "s",
+            inserts("orders", &[1, 2]).compressed(),
+        )))
+        .await
+        .expect("page");
+    session
+        .until("apply", |event| {
+            matches!(event, ClientEvent::SnapshotApplied { .. })
+        })
+        .await;
+    session.reconnect().await;
+    session
+        .control(
+            ControlMessage::SnapshotBegin(SnapshotBegin { sub_id: "s".into() }),
+            "restart",
+            |event| matches!(event, ClientEvent::SnapshotBegin { .. }),
+        )
+        .await;
+    session.conn.disconnect();
+    session.conn.release_subscription("s").expect("release");
+    session.reconnect().await;
+    session.holding("t", ORDERS, "orders", &[3]).await;
+    session
+        .resync("t", FullResyncReason::SnapshotInterrupted)
+        .await;
+    session.snapshot("t", vec![inserts("orders", &[4])]).await;
+    assert_eq!(order_ids(&mut session.conn), [4]);
+}
+
+#[tokio::test]
+async fn interrupted_replacement_drops_only_unclaimed_partial_rows() {
+    let mut session = Session::connected().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        session.holding("other", ORDERS, "orders", &[2]).await;
+        session
+            .conn
+            .subscribe("partial", ORDERS)
+            .await
+            .expect("declare");
+        session.control(
+            ControlMessage::SnapshotBegin(SnapshotBegin { sub_id: "partial".into() }),
+            "begin",
+            |event| matches!(event, ClientEvent::SnapshotBegin { sub_id } if sub_id == "partial"),
+        ).await;
+        let page = inserts("orders", &[1, 2, 3]).compressed();
+        let patch = SnapshotPatch::new("partial", page);
+        session
+            .server
+            .send_bulk(BulkMessage::SnapshotPatch(patch))
+            .await
+            .expect("first page");
+        session.until("page", |event| {
+            matches!(event, ClientEvent::SnapshotApplied { sub_id } if sub_id == "partial")
+        }).await;
+        diesel::update(orders::table.find(3))
+            .set(orders::quantity.eq(9))
+            .execute(session.conn.conn())
+            .expect("unsent change");
+        session.reconnect().await;
+        session.snapshot("partial", Vec::new()).await;
+        assert_eq!(order_ids(&mut session.conn), [2, 3]);
+        let quantity = orders::table
+            .find(3)
+            .select(orders::quantity)
+            .first::<i64>(session.conn.conn())
+            .expect("unsent row");
+        assert_eq!(quantity, 9);
+    })
+    .await
+    .expect("partial reconnect deadline");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn membership_rows_are_held_until_the_server_closes_their_subscription() {
     let mut s = Session::connected().await;
@@ -917,6 +1072,29 @@ async fn a_membership_the_server_did_not_reopen_goes_once_the_replay_is_answered
     );
     s.answer_fence().await;
     assert!(holdings(&mut s.conn).is_empty());
+    assert_eq!(member_ids(&mut s.conn), Vec::<i64>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_membership_the_server_did_not_reopen_does_not_block_the_release_pass() {
+    let mut s = Session::connected().await;
+    s.conn.subscribe("t", TERM).await.expect("subscribe t");
+    s.membership(&["t"]).await;
+    s.snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    s.control(
+        ControlMessage::SnapshotBegin(SnapshotBegin {
+            sub_id: LABEL.to_owned(),
+        }),
+        "a restarted snapshot",
+        |event| matches!(event, ClientEvent::SnapshotBegin { .. }),
+    )
+    .await;
+    let mut conn = s.offline().await;
+    conn.unsubscribe("t").await.expect("offline unsubscribe");
+
+    let mut s = Session::attach(conn).await;
+    s.answer_fence().await;
     assert_eq!(member_ids(&mut s.conn), Vec::<i64>::new());
 }
 
@@ -1088,6 +1266,25 @@ async fn a_released_watch_keeps_its_holdings_through_its_grace() {
     assert_eq!(holdings(&mut s.conn), held(&[("a", "orders", &[1])]));
     s.conn.hold_subscription("a").expect("re-claim");
     assert_eq!(holdings(&mut s.conn), held(&[("a", "orders", &[1])]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reclaim_after_the_grace_keeps_the_rows_of_the_served_watch() {
+    let mut s = Session::connected().await;
+    s.holding("a", ORDERS, "orders", &[1, 2]).await;
+    s.holding("c", CREW, "crew_members", &[10]).await;
+    s.conn.release_subscription("a").expect("release");
+    s.conn
+        .conn()
+        .batch_execute(
+            "UPDATE _connetto_subscription SET stopped_at = stopped_at - 100000 WHERE id = 'a'",
+        )
+        .expect("grace ran out");
+    s.conn
+        .hold_subscription("a")
+        .expect("re-claim before retirement");
+    s.conn.unsubscribe("c").await.expect("unsubscribe c");
+    assert_eq!(order_ids(&mut s.conn), [1, 2]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

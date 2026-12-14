@@ -515,6 +515,7 @@ where
                 settled_through,
                 now,
                 cursor_subjects: None,
+                completed_memberships: Vec::new(),
             },
         )
         .await
