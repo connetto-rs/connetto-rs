@@ -3166,19 +3166,16 @@ enum BindVerdict {
 
 impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
 where
-    Snap: SnapshotSource<Key>,
-    Auth: PolicyReach<Watcher = Watcher<Key>, Backend = Postgres>,
+    // Tasks spawned on the manager's handle need it `'static` (R77 decision 11).
+    Snap: SnapshotSource<Key> + 'static,
+    Auth: PolicyReach<Watcher = Watcher<Key>, Backend = Postgres> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
-    C: ReadConnector,
+    C: ReadConnector + 'static,
     C::Error: FailedRead,
-    O: Oplog,
+    O: Oplog + 'static,
     Key: CapabilityKey,
     D: ConnettoSchema,
     S: ContentTicketSigner + 'static,
-    // A provisional expiry timer spawns a `Send` task on the manager's weak
-    // handle (R77 decision 11), which is `Send` only for a `Send + Sync`
-    // manager, and `tokio::spawn` needs the manager to outlive it.
-    Self: Send + Sync + 'static,
 {
     /// Read move-out withdrawals on the privileged pool (R27 decision 6).
     ///

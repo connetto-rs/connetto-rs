@@ -464,6 +464,7 @@ dependencies = [
  "sqlite-diff-rs",
  "sqlite-wasm-rs",
  "sqlparser",
+ "sqlparser-walk",
  "subql",
  "thiserror 2.0.21",
  "tokio",

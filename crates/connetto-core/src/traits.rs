@@ -315,7 +315,7 @@ pub trait ReplicaKeyStore {
 ///
 /// Runs only after the caller's right to the file has been established, so an
 /// implementation MUST still verify the ticket at fetch time.
-pub trait ContentTicketSigner {
+pub trait ContentTicketSigner: Send + Sync {
     /// Signer-specific error.
     type Error: core::fmt::Debug + core::fmt::Display + Send + Sync + 'static;
 

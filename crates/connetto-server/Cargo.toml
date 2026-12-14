@@ -44,10 +44,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # subql's `Value::Decimal` holds a `BigDecimal`, which an uploaded `NUMERIC(p,s)`
 # cell lifts to from its minor units. Already in the build through subql.
 bigdecimal = { version = "0.4", default-features = false }
-# Naming the Postgres dialect when building subql's catalog and engine, and the
-# visitor pass that substitutes subscription bind placeholders in the parsed
-# statement. Version and rev follow subql via the root [patch] blocks.
-sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
+# Naming the Postgres dialect when building subql's catalog and engine.
+# Version and rev follow subql via the root [patch] blocks.
+sqlparser = { version = "0.64", default-features = false }
+# The relations a query reads, walked through the traversal compiled once in sqlparser-walk.
+sqlparser-walk = { git = "https://github.com/connetto-rs/sqlparser-walk", branch = "main" }
 # Bulk payloads ride the wire Zstd-compressed (connetto-core Q2.5). The
 # materializer compresses outbound patchsets and decompresses inbound ones.
 zstd = "0.13"
