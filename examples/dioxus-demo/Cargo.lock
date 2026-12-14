@@ -2432,7 +2432,7 @@ dependencies = [
 [[package]]
 name = "diesel"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 dependencies = [
  "bigdecimal",
  "bitflags 2.13.2",
@@ -2460,7 +2460,7 @@ dependencies = [
 [[package]]
 name = "diesel-async"
 version = "0.10.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 dependencies = [
  "bb8",
  "diesel",
@@ -2474,7 +2474,7 @@ dependencies = [
 [[package]]
 name = "diesel-dynamic-schema"
 version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 dependencies = [
  "diesel",
 ]
@@ -2482,7 +2482,7 @@ dependencies = [
 [[package]]
 name = "diesel-sqlite-session"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/diesel-sqlite-session#7bcab459474831e7588806145723e795a018a02b"
+source = "git+https://github.com/connetto-rs/diesel-sqlite-session#b92a8101c6a0b13696d5bc52badfec538582e279"
 dependencies = [
  "diesel",
  "libsqlite3-sys",
@@ -2493,7 +2493,7 @@ dependencies = [
 [[package]]
 name = "diesel_attribute_parser"
 version = "0.1.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2503,7 +2503,7 @@ dependencies = [
 [[package]]
 name = "diesel_derives"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 dependencies = [
  "diesel_attribute_parser",
  "diesel_table_macro_syntax",
@@ -2516,7 +2516,7 @@ dependencies = [
 [[package]]
 name = "diesel_table_macro_syntax"
 version = "0.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 dependencies = [
  "syn 3.0.10",
 ]
@@ -3158,7 +3158,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 [[package]]
 name = "dsl_auto_type"
 version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 dependencies = [
  "darling 0.24.1",
  "either",
@@ -3370,7 +3370,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5318,15 +5318,16 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.40.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
  "bindgen",
  "cc",
  "openssl-sys",
  "pkg-config",
  "sqlcipher-src",
+ "sqlite-wasm-rs",
  "vcpkg",
 ]
 
@@ -5733,9 +5734,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memfd"
@@ -6796,7 +6797,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#23dbe9e4f161cc4583a3b486037b65e63b2623e0"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d48420099c556bf4307b21a9ea07fa54427c4ed9"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
@@ -6814,7 +6815,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#23dbe9e4f161cc4583a3b486037b65e63b2623e0"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d48420099c556bf4307b21a9ea07fa54427c4ed9"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -6903,7 +6904,7 @@ dependencies = [
 [[package]]
 name = "pg_walstream"
 version = "0.11.0"
-source = "git+https://github.com/isdaniel/pg-walstream?branch=main#c742f82de84f71ef71abc766bd29d10e99a01e3e"
+source = "git+https://github.com/isdaniel/pg-walstream?branch=main#b7a1a891072f2808fb1e6927399389eaf80b0908"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -7246,11 +7247,11 @@ dependencies = [
 
 [[package]]
 name = "postgres-protocol"
-version = "0.6.12"
+version = "0.6.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "byteorder",
  "bytes",
  "fallible-iterator 0.2.0",
@@ -7622,7 +7623,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8140,7 +8141,7 @@ dependencies = [
 [[package]]
 name = "rlsish"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rlsish?branch=main#477237407f7ce76460c7f4afd6bc69948009ca4d"
+source = "git+https://github.com/connetto-rs/rlsish?branch=main#573b4dded856c6f3644bc19b96cbbde444362e61"
 dependencies = [
  "sql-traits",
  "sqlparser",
@@ -8242,11 +8243,10 @@ dependencies = [
 
 [[package]]
 name = "rsqlite-vfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "hashbrown 0.16.1",
  "thiserror 2.0.21",
 ]
 
@@ -8296,14 +8296,14 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -8355,7 +8355,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys 2.17.0",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8582,9 +8582,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -8635,18 +8635,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9020,7 +9020,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9105,7 +9105,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#231e5f9ad03106894dbe8d6e12af8ab9d177e63e"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#a8de9f80aaa9be985da3dfcabe5e2278303a41ba"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -9140,7 +9140,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#ade15f6ad5b608f44ce311ba1d8597efaa03b958"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#9f7607310fa5d2907c48bd2dfa8af51e3322de58"
 dependencies = [
  "jiff 0.2.46",
  "thiserror 2.0.21",
@@ -9148,9 +9148,9 @@ dependencies = [
 
 [[package]]
 name = "sqlcipher-src"
-version = "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"
+version = "421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd6b5280ed2593d07b2816ec531821c15c306903bcca224716f1fbcc2bbfedfe"
+checksum = "dbcf02307df45f68565e0dcba007c21db0973d911f1fd5956b24a2cea3f3f899"
 
 [[package]]
 name = "sqlite-diff-rs"
@@ -9170,36 +9170,41 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+version = "0.7.0"
+source = "git+https://github.com/LucaCappelletti94/sqlite-wasm-rs?branch=upstream%2Fsingle-thread-safe-memvfs#de284a3133764bc2e994a5e9b8db9672f7c84296"
 dependencies = [
  "cc",
  "js-sys",
  "rsqlite-vfs",
+ "sqlcipher-src",
+ "sqlite3mc-src",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "sqlite-wasm-vfs"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f7a5c9ac229421d577bb5a9bb59048838509958b218dd4e0b3c1214a87c361e"
+checksum = "11859fbd5ce417c37e9e8c1993b55b9dc21ea7dd6452ba9097115f06e54a7e4a"
 dependencies = [
- "indexed_db_futures",
+ "futures-util",
  "js-sys",
  "rsqlite-vfs",
  "thiserror 2.0.21",
- "tokio",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "web-sys",
 ]
 
 [[package]]
+name = "sqlite3mc-src"
+version = "207.1.0+sqlite3mc-2.7.1-sqlite-3.54.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cd0a167580dee96e15ecb53f14ee555fa29ecb391042e7e3fca86af43d6ceaa"
+
+[[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#60b855fb3422c28fae89212c41663f6083a98ad9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
 dependencies = [
  "log",
  "recursive",
@@ -9210,7 +9215,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#7a97a5a642f3ad493cf4840fc131ad8c4421c15a"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#5f5b8aec77316f6988245d10abf6167c3156b4b4"
 dependencies = [
  "recursive",
  "seahash",
@@ -9223,7 +9228,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#b30c69f987416389416566aaaa994f7b7c78b2a0"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#22175e5cf9f682c4642dead6fccd3916c1ba0ef9"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -9245,7 +9250,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#6fad5492b706711824df05d3a24d477646182a44"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#9913b87e00906be8f52e3e0b334dd4dd2d0d902d"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
@@ -9257,7 +9262,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#60b855fb3422c28fae89212c41663f6083a98ad9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9267,7 +9272,7 @@ dependencies = [
 [[package]]
 name = "sqlstate"
 version = "0.2.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#4b958019562664b682850e68e111827d92d9f334"
+source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-0-41#e98fbdcf269c30ec27971d911e20ebef743813b9"
 
 [[package]]
 name = "stable_deref_trait"
@@ -9390,7 +9395,7 @@ dependencies = [
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#b26f834ad6888a9e3d74d3fbcf93b7198fad0a3e"
+source = "git+https://github.com/connetto-rs/subql?branch=main#814b67b95bbe74990c89fb2396407f09cc817ff8"
 dependencies = [
  "arc-swap",
  "async-lock",
@@ -9615,7 +9620,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10820,7 +10825,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
