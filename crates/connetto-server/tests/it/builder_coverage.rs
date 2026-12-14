@@ -1928,7 +1928,10 @@ async fn missing(
     turn_on: impl FnOnce(ServerBuilder) -> ServerBuilder,
 ) -> String {
     let (builder, _idp, _keys) = builder_over(fixture, 0).await;
-    match refused(turn_on(builder).build().await, "a missing table refuses") {
+    match refused(
+        Box::pin(turn_on(builder).build()).await,
+        "a missing table refuses",
+    ) {
         BuildError::Preflight(err @ PreflightError::Missing { .. }) => err.to_string(),
         other => panic!("the build answered {other:?}"),
     }
@@ -1961,9 +1964,9 @@ async fn a_missing_schema_table_refuses_naming_it() {
     let (_, _, issuer) = super::enrolment::rooted_issuer();
     // The publication setup creates the enrolment base table, so the first
     // enrolment table the build names is the certificate one (R77 decision 11).
-    let devices = Box::pin(missing(&fixture, move |builder| {
+    let devices = missing(&fixture, move |builder| {
         builder.device_identity(Some(DeviceCertConfig::new(issuer)))
-    }))
+    })
     .await;
     assert!(
         devices.starts_with("table connetto_device_certificates does not exist"),
