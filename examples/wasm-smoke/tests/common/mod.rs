@@ -228,7 +228,8 @@ pub async fn mint_session() -> (String, rosetta_uuid::Uuid) {
 }
 
 pub async fn mint_session_as(username: &str) -> (String, rosetta_uuid::Uuid) {
-    let storage = connetto_web::storage::ReplicaStorage::in_memory().expect("take the in-memory VFS");
+    let storage =
+        connetto_web::storage::ReplicaStorage::in_memory().expect("take the in-memory VFS");
     static NEXT_MINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = NEXT_MINT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let db_name = format!("common-mint-{unique}.sqlite");

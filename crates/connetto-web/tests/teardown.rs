@@ -149,7 +149,11 @@ async fn a_wipe_shreds_one_identitys_replica_and_leaves_the_others_readable() {
 
     // The negative claim, read off the pool's own listing rather than the delete.
     assert!(
-        !storage.list().expect("list the pool").iter().any(|entry| entry == alice),
+        !storage
+            .list()
+            .expect("list the pool")
+            .iter()
+            .any(|entry| entry == alice),
         "the wiped replica is no longer in the pool"
     );
     assert!(!storage.exists(alice), "and does not exist by name either");
@@ -162,7 +166,11 @@ async fn a_wipe_shreds_one_identitys_replica_and_leaves_the_others_readable() {
 
     // Isolation, which is the bug this ordering exists to avoid.
     assert!(
-        storage.list().expect("list the pool").iter().any(|entry| entry == bob),
+        storage
+            .list()
+            .expect("list the pool")
+            .iter()
+            .any(|entry| entry == bob),
         "the other identity's replica is still in the pool"
     );
     assert_eq!(
@@ -508,7 +516,11 @@ async fn a_deferred_wipe_destroys_the_replica_and_its_key() {
     }
 
     assert!(
-        !storage.list().expect("list the pool").iter().any(|entry| entry == name),
+        !storage
+            .list()
+            .expect("list the pool")
+            .iter()
+            .any(|entry| entry == name),
         "the replica is gone from the pool"
     );
     assert_eq!(
