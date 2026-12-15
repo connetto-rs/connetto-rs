@@ -6,7 +6,7 @@ use core::time::Duration;
 
 use connetto_core::messages::{
     ControlMessage, DurableAcknowledge, DurableBoundary, DurableCause, DurableDeclare,
-    DurableOutcome, DurableRetired, DurableState, SubscriptionSpec,
+    DurableOutcome, DurableRetired, DurableState, PauseCause, SubscriptionSpec,
 };
 use connetto_core::traits::Transport as _;
 use connetto_server::defaults::connetto_sessions;
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use super::durable_declare::{
     BOUND, Client, Served, admitted, answered, attach, binds, declare, list, serve, served_owned,
-    served_schema,
+    served_schema, served_schema_with,
 };
 use super::lifecycle::{builder_over_owned, next_control};
 
@@ -433,6 +433,26 @@ async fn capturing(served: &Served) -> bool {
         > 1
 }
 
+/// A connection in a transaction holding an id and no lock an edit waits for, which keeps every capture's slot from reaching its consistent point until it ends.
+async fn holding_captures(
+    served: &Served,
+) -> diesel_async::pooled_connection::bb8::PooledConnection<'_, diesel_async::AsyncPgConnection> {
+    let mut open = served.pool.get().await.expect("admin connection");
+    open.batch_execute("BEGIN; SELECT txid_current();")
+        .await
+        .expect("open");
+    open
+}
+
+/// Wait until a capture stands waiting beside the feed's slot.
+async fn until_capturing(served: &Served) {
+    let deadline = Instant::now() + BOUND;
+    while !capturing(served).await {
+        assert!(Instant::now() < deadline, "a capture starts");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// An edit landing while a declaration captures answers that declaration unsettled, and declaring again follows the edit.
 #[tokio::test]
 async fn an_edit_supersedes_the_declaration_in_flight() {
@@ -444,11 +464,7 @@ async fn an_edit_supersedes_the_declaration_in_flight() {
     let (mut client, _) = attach(&served, &grant, None).await;
     let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
 
-    // A transaction holding an id, and no lock the edit waits for, keeps the capture's slot from reaching its consistent point.
-    let mut open = served.pool.get().await.expect("admin connection");
-    open.batch_execute("BEGIN; SELECT txid_current();")
-        .await
-        .expect("open");
+    let mut open = holding_captures(&served).await;
     client
         .send_control(ControlMessage::DurableDeclare(DurableDeclare {
             request_id: "d1".to_owned(),
@@ -459,14 +475,7 @@ async fn an_edit_supersedes_the_declaration_in_flight() {
         }))
         .await
         .expect("declare");
-    let deadline = Instant::now() + BOUND;
-    while !capturing(&served).await {
-        assert!(
-            Instant::now() < deadline,
-            "the declaration starts its capture"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_capturing(&served).await;
 
     edit(&served, &format!("owner = {UID} OR body = 'public'"), "").await;
     assert_eq!(answered(&mut client, "d1").await, DurableOutcome::Unsettled);
@@ -541,6 +550,231 @@ async fn an_edit_while_no_server_runs_retires_as_policies_changed() {
     // The boot settles the engine before its feed folds this commit.
     let sync = insert(&served, 1, scene.paris, "private").await;
     folded_past(&scene.store, sync).await;
+    assert_eq!(
+        retirement(&scene.store, scene.instance).await,
+        Some(Retirement::PoliciesChanged)
+    );
+}
+
+/// Skip control frames until `expected` arrives.
+async fn until_control(client: &mut Client, expected: &ControlMessage) {
+    while next_control(client).await != *expected {}
+}
+
+/// The pause a follow reports while its capture or its receipt fails.
+const PAUSED: ControlMessage = ControlMessage::DeliveryPaused {
+    cause: PauseCause::DatabaseUnreachable,
+};
+
+/// A capture still short of its consistent point at its deadline pauses delivery and is taken again, and the edit is followed once one completes.
+#[tokio::test]
+async fn a_capture_past_its_deadline_pauses_delivery_until_one_completes() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_schema_with(
+        &fixture,
+        SHARED_DDL,
+        OWNED_POLICIES,
+        &["shares"],
+        |builder| builder.durable_capture_deadline(Duration::from_secs(2)),
+    )
+    .await;
+    let mut scene = Scene::over(&served).await;
+
+    let mut open = holding_captures(&served).await;
+    edit(&served, &shared_using(), "").await;
+    until_control(&mut scene.client, &PAUSED).await;
+    open.batch_execute("ROLLBACK").await.expect("rollback");
+    drop(open);
+    until_control(&mut scene.client, &ControlMessage::DeliveryResumed).await;
+
+    let shared = shared_with_berlin(&served, &scene).await;
+    folded_past(&scene.store, shared).await;
+    assert!(
+        unread(&scene.store, scene.instance)
+            .await
+            .is_some_and(|at| at >= shared),
+        "the shared row wakes berlin under the edit"
+    );
+}
+
+/// Insert paris's row 1 shared with berlin, answering the position its commit lies past.
+async fn shared_with_berlin(served: &Served, scene: &Scene) -> u64 {
+    committed(
+        served,
+        &format!(
+            "INSERT INTO owned (id, owner, body) VALUES (1, '{}', 'draft'); \
+             INSERT INTO shares (row_id, member) VALUES (1, '{}')",
+            scene.paris, scene.berlin
+        ),
+    )
+    .await
+}
+
+/// A table the edit starts reading, truncated after the edit and before the capture's consistent point, cannot be rewound, so every waking query retires as `policies_changed` and declaring again follows the edit.
+#[tokio::test]
+async fn a_truncate_the_capture_cannot_rewind_retires_every_waking_query() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_schema(&fixture, SHARED_DDL, OWNED_POLICIES, &["shares"]).await;
+    let mut scene = Scene::over(&served).await;
+
+    let mut open = holding_captures(&served).await;
+    edit(&served, &shared_using(), "").await;
+    until_capturing(&served).await;
+    open.batch_execute("TRUNCATE shares; COMMIT")
+        .await
+        .expect("truncate");
+    drop(open);
+    let told = loop {
+        if let ControlMessage::DurableRetired(retired) = next_control(&mut scene.client).await {
+            break retired;
+        }
+    };
+    assert_eq!(
+        told,
+        DurableRetired {
+            instance: scene.instance,
+            cause: DurableCause::PoliciesChanged,
+        }
+    );
+    assert_eq!(
+        retirement(&scene.store, scene.instance).await,
+        Some(Retirement::PoliciesChanged)
+    );
+
+    let again = admitted(declare(&mut scene.client, "d2", "again", QUERY, None).await);
+    insert(&served, 1, scene.paris, "draft").await;
+    let shared = committed(
+        &served,
+        &format!(
+            "INSERT INTO shares (row_id, member) VALUES (1, '{}')",
+            scene.berlin
+        ),
+    )
+    .await;
+    folded_past(&scene.store, shared).await;
+    assert!(
+        unread(&scene.store, again)
+            .await
+            .is_some_and(|at| at >= shared),
+        "the share wakes the waking query declared again"
+    );
+}
+
+/// A second edit while the first one's capture waits is the one followed, so the table only the first one reads wakes nobody.
+#[tokio::test]
+async fn a_second_edit_during_a_capture_is_the_one_followed() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_schema(&fixture, SHARED_DDL, OWNED_POLICIES, &["shares"]).await;
+    let scene = Scene::over(&served).await;
+
+    let mut open = holding_captures(&served).await;
+    edit(&served, &shared_using(), "").await;
+    until_capturing(&served).await;
+    edit(&served, &format!("owner = {UID} OR body = 'public'"), "").await;
+    open.batch_execute("ROLLBACK").await.expect("rollback");
+    drop(open);
+
+    let shared = shared_with_berlin(&served, &scene).await;
+    folded_past(&scene.store, shared).await;
+    assert_eq!(
+        unread(&scene.store, scene.instance).await,
+        None,
+        "the first edit's shared rows stay hidden"
+    );
+    let public = insert(&served, 2, scene.paris, "public").await;
+    folded_past(&scene.store, public).await;
+    assert!(
+        unread(&scene.store, scene.instance)
+            .await
+            .is_some_and(|at| at >= public),
+        "the public row wakes berlin under the second edit"
+    );
+}
+
+/// A follow receipt the store refuses for a while pauses delivery, and the edit is followed once the store answers.
+#[tokio::test]
+async fn a_follow_receipt_the_store_refuses_for_a_while_lands_once_it_answers() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_owned(&fixture).await;
+    let mut scene = Scene::over(&served).await;
+    committed(
+        &served,
+        &format!(
+            "CREATE SEQUENCE follow_writes; \
+             CREATE FUNCTION follow_refused() RETURNS trigger AS $$ BEGIN \
+                 IF nextval('follow_writes') <= 2 THEN \
+                     RAISE EXCEPTION 'serialization' USING ERRCODE = '40001'; \
+                 END IF; \
+                 RETURN NEW; \
+             END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER follow_refused BEFORE UPDATE ON connetto_durable_receipts \
+                 FOR EACH ROW \
+                 WHEN (NEW.log = '{OPLOG_TABLE}' AND NEW.operation = '\"Follow\"'::jsonb) \
+                 EXECUTE FUNCTION follow_refused()"
+        ),
+    )
+    .await;
+
+    edit(&served, &format!("owner = {UID} OR body = 'public'"), "").await;
+    until_control(&mut scene.client, &PAUSED).await;
+    until_control(&mut scene.client, &ControlMessage::DeliveryResumed).await;
+    let public = insert(&served, 1, scene.paris, "public").await;
+    folded_past(&scene.store, public).await;
+    assert!(
+        unread(&scene.store, scene.instance)
+            .await
+            .is_some_and(|at| at >= public),
+        "the public row wakes berlin under the edit"
+    );
+}
+
+/// A receipt another engine published while the follow captured, played here by an older receipt of the same log, is restored under the edited RLS policies, retiring the waking query that no longer verifies as `policies_changed`.
+#[tokio::test]
+async fn a_receipt_published_during_the_follow_retires_as_policies_changed() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_schema(&fixture, SHARED_DDL, OWNED_POLICIES, &["shares"]).await;
+    let mut scene = Scene::over(&served).await;
+    committed(
+        &served,
+        &format!(
+            "CREATE TABLE published AS SELECT * FROM connetto_durable_receipts \
+             WHERE log = '{OPLOG_TABLE}'"
+        ),
+    )
+    .await;
+    let later = insert(&served, 1, scene.paris, "draft").await;
+    folded_past(&scene.store, later).await;
+
+    let mut open = holding_captures(&served).await;
+    edit(&served, &shared_using(), "").await;
+    until_capturing(&served).await;
+    committed(
+        &served,
+        "UPDATE connetto_durable_receipts AS stored SET revision = published.revision, \
+             commit_lsn = published.commit_lsn, xid = published.xid, \
+             checkpoint = published.checkpoint, operation = published.operation \
+         FROM published WHERE stored.log = published.log",
+    )
+    .await;
+    open.batch_execute("ROLLBACK").await.expect("rollback");
+    drop(open);
+    let told = loop {
+        if let ControlMessage::DurableRetired(retired) = next_control(&mut scene.client).await {
+            break retired;
+        }
+    };
+    assert_eq!(
+        told,
+        DurableRetired {
+            instance: scene.instance,
+            cause: DurableCause::PoliciesChanged,
+        }
+    );
     assert_eq!(
         retirement(&scene.store, scene.instance).await,
         Some(Retirement::PoliciesChanged)

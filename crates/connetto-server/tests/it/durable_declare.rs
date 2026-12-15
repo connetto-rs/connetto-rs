@@ -108,6 +108,17 @@ pub(super) async fn served_schema(
     policies: &str,
     beside: &[&str],
 ) -> Served {
+    served_schema_with(fixture, ddl, policies, beside, |builder| builder).await
+}
+
+/// [`served_schema`] with its server builder passed through `configure`.
+pub(super) async fn served_schema_with(
+    fixture: &Fixture,
+    ddl: &str,
+    policies: &str,
+    beside: &[&str],
+    configure: impl FnOnce(ServerBuilder) -> ServerBuilder,
+) -> Served {
     let pool = admin_pool(fixture).await;
     for table in beside {
         exec(&pool, &format!("DROP TABLE IF EXISTS {table} CASCADE")).await;
@@ -158,7 +169,7 @@ pub(super) async fn served_schema(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let port = listener.local_addr().expect("address").port();
     let (builder, provider, keys) = builder_over_schema(fixture, port, ddl, policies).await;
-    serve(pool, listener, builder, (provider, keys)).await
+    serve(pool, listener, configure(builder), (provider, keys)).await
 }
 
 /// Attach to `served` presenting `grant`, resuming with `resume` when given.
