@@ -738,6 +738,16 @@ async fn a_follow_receipt_the_store_refuses_for_a_while_lands_once_it_answers() 
     );
 }
 
+/// End the replication connection of every capture waiting for its consistent point.
+async fn drop_capture(served: &Served) {
+    committed(
+        served,
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE query LIKE 'CREATE_REPLICATION_SLOT \"pg_walstream_aligned_%'",
+    )
+    .await;
+}
+
 /// A capture whose replication connection drops pauses delivery and is taken again, and the edit is followed once one completes.
 #[tokio::test]
 async fn a_capture_whose_connection_drops_is_taken_again() {
@@ -749,12 +759,7 @@ async fn a_capture_whose_connection_drops_is_taken_again() {
     let mut open = holding_captures(&served).await;
     edit(&served, &shared_using(), "").await;
     until_capturing(&served).await;
-    committed(
-        &served,
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE query LIKE 'CREATE_REPLICATION_SLOT \"pg_walstream_aligned_%'",
-    )
-    .await;
+    drop_capture(&served).await;
     until_control(&mut scene.client, &PAUSED).await;
     open.batch_execute("ROLLBACK").await.expect("rollback");
     drop(open);
@@ -855,6 +860,124 @@ async fn an_edit_reading_a_refused_table_retires_its_readers() {
     );
 }
 
+/// A commit the superseded declaration deferred folds under the RLS policies before the edit, ahead of the follow.
+#[tokio::test]
+async fn a_commit_the_superseded_declaration_deferred_folds_before_the_follow() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_owned(&fixture).await;
+    let mut scene = Scene::over(&served).await;
+
+    let mut open = holding_captures(&served).await;
+    scene
+        .client
+        .send_control(ControlMessage::DurableDeclare(DurableDeclare {
+            request_id: "d2".to_owned(),
+            name: "again".to_owned(),
+            spec: SubscriptionSpec::new(QUERY).with_binds(binds()),
+            observed: None,
+            alert: connetto_core::messages::DurableAlert::App,
+        }))
+        .await
+        .expect("declare");
+    until_capturing(&served).await;
+    let deferred = insert(&served, 1, scene.berlin, "draft").await;
+    edit(&served, &format!("owner = {UID} OR body = 'public'"), "").await;
+    assert_eq!(
+        answered(&mut scene.client, "d2").await,
+        DurableOutcome::Unsettled
+    );
+    open.batch_execute("ROLLBACK").await.expect("rollback");
+    drop(open);
+
+    folded_past(&scene.store, deferred).await;
+    assert!(
+        unread(&scene.store, scene.instance)
+            .await
+            .is_some_and(|at| at >= deferred),
+        "the row the declaration deferred wakes berlin"
+    );
+}
+
+/// A follow persisting while drift refuses a table no kept waking query reads keeps them all.
+#[tokio::test]
+async fn a_follow_beside_an_unread_refused_table_keeps_the_waking_queries() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_schema(&fixture, WIDE_DDL, OWNED_POLICIES, &["shares", "grants"]).await;
+    let scene = Scene::over(&served).await;
+    // The `Relation` message ahead of the insert carries the shape drift refuses.
+    let refused = committed(
+        &served,
+        &format!(
+            "ALTER TABLE shares DROP COLUMN note; \
+             INSERT INTO shares (row_id, member) VALUES (1, '{}')",
+            scene.berlin
+        ),
+    )
+    .await;
+    folded_past(&scene.store, refused).await;
+
+    edit(&served, &format!("owner = {UID} OR body = 'public'"), "").await;
+    let public = insert(&served, 1, scene.paris, "public").await;
+    folded_past(&scene.store, public).await;
+    assert_eq!(retirement(&scene.store, scene.instance).await, None);
+    assert!(
+        unread(&scene.store, scene.instance)
+            .await
+            .is_some_and(|at| at >= public),
+        "the public row wakes berlin under the edit"
+    );
+}
+
+/// Keep the stored receipt aside as `published`, for [`as_published`] to store again as another engine's.
+async fn publish_later(served: &Served) {
+    committed(
+        served,
+        &format!(
+            "DROP TABLE IF EXISTS published; \
+             CREATE TABLE published AS SELECT * FROM connetto_durable_receipts \
+             WHERE log = '{OPLOG_TABLE}'"
+        ),
+    )
+    .await;
+}
+
+/// Store the receipt [`publish_later`] kept aside, as another engine publishing it would.
+async fn as_published(served: &Served) {
+    committed(
+        served,
+        "UPDATE connetto_durable_receipts AS stored SET revision = published.revision, \
+             commit_lsn = published.commit_lsn, xid = published.xid, \
+             checkpoint = published.checkpoint, operation = published.operation \
+         FROM published WHERE stored.log = published.log",
+    )
+    .await;
+}
+
+/// A commit folding over a receipt another engine published recovers that receipt and folds on it, played here by an older receipt of the same log.
+#[tokio::test]
+async fn a_fold_over_a_published_receipt_recovers_it() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_owned(&fixture).await;
+    let scene = Scene::over(&served).await;
+    publish_later(&served).await;
+    let later = insert(&served, 1, scene.paris, "draft").await;
+    folded_past(&scene.store, later).await;
+    as_published(&served).await;
+
+    let own = insert(&served, 2, scene.berlin, "draft").await;
+    folded_past(&scene.store, own).await;
+    assert_eq!(retirement(&scene.store, scene.instance).await, None);
+    assert!(
+        unread(&scene.store, scene.instance)
+            .await
+            .is_some_and(|at| at >= own),
+        "berlin's row wakes berlin on the recovered receipt"
+    );
+}
+
 /// A receipt another engine published while the follow captured, played here by an older receipt of the same log, is restored under the edited RLS policies, retiring the waking query that no longer verifies as `policies_changed`.
 #[tokio::test]
 async fn a_receipt_published_during_the_follow_retires_as_policies_changed() {
@@ -862,28 +985,14 @@ async fn a_receipt_published_during_the_follow_retires_as_policies_changed() {
     let fixture = Fixture::acquire().await;
     let served = served_schema(&fixture, SHARED_DDL, OWNED_POLICIES, &["shares"]).await;
     let mut scene = Scene::over(&served).await;
-    committed(
-        &served,
-        &format!(
-            "CREATE TABLE published AS SELECT * FROM connetto_durable_receipts \
-             WHERE log = '{OPLOG_TABLE}'"
-        ),
-    )
-    .await;
+    publish_later(&served).await;
     let later = insert(&served, 1, scene.paris, "draft").await;
     folded_past(&scene.store, later).await;
 
     let mut open = holding_captures(&served).await;
     edit(&served, &shared_using(), "").await;
     until_capturing(&served).await;
-    committed(
-        &served,
-        "UPDATE connetto_durable_receipts AS stored SET revision = published.revision, \
-             commit_lsn = published.commit_lsn, xid = published.xid, \
-             checkpoint = published.checkpoint, operation = published.operation \
-         FROM published WHERE stored.log = published.log",
-    )
-    .await;
+    as_published(&served).await;
     open.batch_execute("ROLLBACK").await.expect("rollback");
     drop(open);
     let told = loop {
