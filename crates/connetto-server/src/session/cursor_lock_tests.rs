@@ -226,8 +226,7 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
         while let Some(item) = source.next_item().await.expect("source event") {
             if let SourceItem::Event(event) = item {
                 from.get_or_insert(event.position());
-                manager
-                    .dispatch_event(&event)
+                Box::pin(manager.dispatch_event(&event))
                     .await
                     .expect("dispatch event");
             }

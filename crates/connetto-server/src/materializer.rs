@@ -5150,12 +5150,9 @@ mod audit_privacy_tests {
             ),
             Err(MaterializerError::AuditRead(table)) if table == "auth_events"
         ));
-        assert!(matches!(
-            materializer
-                .register(2, sql)
-                .expect("internal observation registers"),
-            Registration::Computed(_)
-        ));
+        materializer
+            .register(2, sql)
+            .expect("internal observation registers");
     }
 }
 

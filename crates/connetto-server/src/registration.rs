@@ -1,4 +1,4 @@
-//! The waking-query registration in flight, which defers the feed's commits from its floor until its capture's consistent point is known (R101).
+//! The capture aligned with the feed in flight, for a waking-query admission or an RLS policy follow, which defers the feed's commits until its capture's consistent point is known (R101).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ pub(crate) async fn until(deadline: Option<Instant>) {
     }
 }
 
-/// A commit the registration deferred, with the row events of its transaction.
+/// A commit the capture in flight deferred, with the row events of its transaction.
 pub(crate) struct Deferred {
     pub(crate) commit: PgCommit,
     pub(crate) events: Vec<PgChangeEvent>,
@@ -46,49 +46,80 @@ pub(crate) struct Reply {
 
 type Spec = SubscriptionRequest<DefaultIds, Postgres>;
 
-/// Where a registration stands.
+/// A waking query's admission, answered to its caller.
+pub(crate) struct Admission {
+    request: u64,
+    pub(crate) registrant: Registrant,
+    pub(crate) spec: Spec,
+    /// The engine generation the dependencies were read from.
+    pub(crate) generation: u64,
+    reply: Option<oneshot::Sender<Reply>>,
+}
+
+/// The durable engine following edited RLS policies.
+pub(crate) struct Follow {
+    /// The RLS policies to follow, the latest edit's.
+    pub(crate) database: Arc<crate::rules::LiveDatabase>,
+    /// The engine generation the edit's notice found, which a replacement or a restore moves, the new engine judging by the edited RLS policies already.
+    pub(crate) generation: u64,
+    /// How many deferred commits at the front came before the notice, folded under the RLS policies the engine judges by before it follows.
+    pub(crate) prior: usize,
+    /// How many captures in a row failed transiently.
+    pub(crate) failures: u32,
+    /// Whether delivery is paused for those failures.
+    pub(crate) paused: bool,
+}
+
+/// What the capture in flight is for.
+pub(crate) enum Purpose {
+    Admission(Box<Admission>),
+    Follow(Follow),
+}
+
+/// Where the capture in flight stands.
 pub(crate) enum Phase {
-    /// Armed, the loop not yet having started its capture.
+    /// A follow that asks the engine for the tables to capture next.
+    Armed,
+    /// The loop has not yet started the capture.
     Requested {
-        spec: Spec,
         catalog: Box<ParserDB>,
         tables: Vec<TableId>,
         names: Vec<(String, String)>,
     },
     /// The capture runs on its own task.
     Capturing {
-        spec: Spec,
         task: JoinHandle<Result<Captured, CaptureError>>,
         /// Set by the task just before it wakes the loop, so a loop woken before the task returns still finds it done.
         done: Arc<AtomicBool>,
     },
     /// The rows stand at the consistent point, which the engine reaches once every commit below it folded.
-    Captured { spec: Spec, captured: Captured },
-    /// The caller was answered, and the deferred commits fold.
+    Captured(Captured),
+    /// The purpose is settled, and the deferred commits fold.
     Answered,
 }
 
-/// The one registration in flight.
-pub(crate) struct Registration {
-    request: u64,
-    pub(crate) registrant: Registrant,
-    /// The engine generation the dependencies were read from.
-    pub(crate) generation: u64,
+/// The one capture in flight.
+pub(crate) struct InFlight {
+    pub(crate) purpose: Purpose,
     /// The WAL insert position read before arming, which every commit deferred lies at or past.
     pub(crate) floor: PgLsn,
     pub(crate) deadline: Instant,
     pub(crate) phase: Phase,
     pub(crate) deferred: VecDeque<Deferred>,
-    reply: Option<oneshot::Sender<Reply>>,
     /// Held until the deferred commits folded, so the next registration arms only after.
-    _turn: OwnedMutexGuard<()>,
+    _turn: Option<OwnedMutexGuard<()>>,
 }
 
-impl Registration {
+impl InFlight {
     /// A registration of `registrant` armed in `requested`, answering request `request` through the receiver handed back.
-    pub(crate) fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one part of the registration"
+    )]
+    pub(crate) fn admission(
         request: u64,
         registrant: Registrant,
+        spec: Spec,
         requested: Phase,
         generation: u64,
         floor: PgLsn,
@@ -96,33 +127,85 @@ impl Registration {
         turn: OwnedMutexGuard<()>,
     ) -> (Self, oneshot::Receiver<Reply>) {
         let (reply, answer) = oneshot::channel();
-        let registration = Self {
-            request,
-            registrant,
-            generation,
+        let in_flight = Self {
+            purpose: Purpose::Admission(Box::new(Admission {
+                request,
+                registrant,
+                spec,
+                generation,
+                reply: Some(reply),
+            })),
             floor,
             deadline,
             phase: requested,
             deferred: VecDeque::new(),
-            reply: Some(reply),
-            _turn: turn,
+            _turn: Some(turn),
         };
-        (registration, answer)
+        (in_flight, answer)
     }
 
-    /// Whether a commit at or past the floor is deferred, which holds until the consistent point is known.
+    /// A follow of `database` armed at the notice of its edit, holding `turn` when it could take it.
+    pub(crate) fn follow(
+        database: Arc<crate::rules::LiveDatabase>,
+        generation: u64,
+        turn: Option<OwnedMutexGuard<()>>,
+    ) -> Self {
+        Self {
+            purpose: Purpose::Follow(Follow {
+                database,
+                generation,
+                prior: 0,
+                failures: 0,
+                paused: false,
+            }),
+            floor: PgLsn(0),
+            deadline: Instant::now(),
+            phase: Phase::Armed,
+            deferred: VecDeque::new(),
+            _turn: turn,
+        }
+    }
+
+    /// Follow `database` from the notice of its edit, which every later commit is deferred for.
+    ///
+    /// An admission in flight read its dependencies under the RLS policies the edit replaced, so it answers [`DurableCallError::Superseded`], and its deferred commits fold before the follow. A follow in flight follows the latest edit, keeping its deferral.
+    pub(crate) fn rearm(&mut self, database: Arc<crate::rules::LiveDatabase>, generation: u64) {
+        if let Purpose::Follow(follow) = &mut self.purpose {
+            follow.database = database;
+            return;
+        }
+        self.answer(Err(DurableCallError::Superseded));
+        self.purpose = Purpose::Follow(Follow {
+            database,
+            generation,
+            prior: self.deferred.len(),
+            failures: 0,
+            paused: false,
+        });
+        self.floor = PgLsn(0);
+        self.phase = Phase::Armed;
+    }
+
+    /// Whether a commit at or past the floor is deferred, which holds for an admission until the consistent point is known and for a follow until it persisted.
     pub(crate) const fn defers(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Requested { .. } | Phase::Capturing { .. }
-        )
+        match self.purpose {
+            Purpose::Admission(_) => matches!(
+                self.phase,
+                Phase::Requested { .. } | Phase::Capturing { .. }
+            ),
+            Purpose::Follow(_) => !matches!(self.phase, Phase::Answered),
+        }
     }
 
     /// Whether the registration is unanswered past its deadline, or its caller stopped waiting.
     pub(crate) fn lapsed(&self) -> bool {
-        self.reply
-            .as_ref()
-            .is_some_and(|reply| reply.is_closed() || Instant::now() >= self.deadline)
+        match &self.purpose {
+            Purpose::Admission(admission) => admission
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.is_closed() || Instant::now() >= self.deadline),
+            Purpose::Follow(_) => false,
+        }
     }
 
     /// Answer the caller with `outcome`, ending the capture when it still runs.
@@ -131,10 +214,12 @@ impl Registration {
             task.abort();
         }
         self.phase = Phase::Answered;
-        if let Some(reply) = self.reply.take() {
+        if let Purpose::Admission(admission) = &mut self.purpose
+            && let Some(reply) = admission.reply.take()
+        {
             // A caller that stopped waiting is answered by its own deadline.
             let _ = reply.send(Reply {
-                request: self.request,
+                request: admission.request,
                 outcome,
             });
         }
