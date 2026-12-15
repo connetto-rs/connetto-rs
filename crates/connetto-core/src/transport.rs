@@ -342,7 +342,7 @@ async fn dial_stream(url: &str) -> Result<(String, NativeStream), DialError> {
             let tcp = TcpStream::connect((host.as_str(), port))
                 .await
                 .map_err(|err| DialError::Dial(err.to_string()))?;
-            let provider = rustls::crypto::ring::default_provider();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
             let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
                 .with_safe_default_protocol_versions()
                 .map_err(|err| DialError::Tls(err.to_string()))?

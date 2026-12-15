@@ -24,10 +24,7 @@ base64 = { version = "0.22", features = ["std"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-# Pinned exactly, as `connetto-web` and `wasm-smoke` are: 0.3.104 renamed the
-# `LockManager` request bindings that `connetto-web` calls, so a workspace that
-# floats here fails to build a path dependency that builds everywhere else.
-web-sys = { version = "=0.3.103", features = [
+web-sys = { version = "0.3", features = [
     "BroadcastChannel",
     "DedicatedWorkerGlobalScope",
     "MessageEvent",

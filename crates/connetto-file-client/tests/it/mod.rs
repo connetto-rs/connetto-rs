@@ -1,5 +1,8 @@
 //! Integration tests for the native file client.
 #![cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+// Proving an offline device's client future well formed walks the whole
+// client and server state, which nests deeper than the default 128.
+#![recursion_limit = "256"]
 
 mod archive;
 mod bookkeeping_write;

@@ -22,7 +22,7 @@ const GLUE_PARAM: &str = "glue";
 const BOOT_GLOBAL: &str = "connettoBoot";
 
 /// Storage-pool slots reserved by [`boot_db_worker`]: 4 databases plus a rollback journal each.
-const BOOT_SLOTS: u32 = 8;
+const BOOT_SLOTS: usize = 8;
 
 /// How often the generated bootstrap reports progress while the module loads.
 const PROGRESS_BEAT_MS: u64 = 5_000;
@@ -93,9 +93,10 @@ pub enum BootError {
     /// The server closed the connection during the upstream boot.
     #[error("server closed during upstream boot")]
     BootClosed,
-    /// Another context still held the storage pool when the boot's wait for it ran out.
+    /// Another context held the storage pool for the boot's whole wait, or no
+    /// storage backend could be installed.
     #[error(transparent)]
-    StoragePoolHeld(#[from] crate::storage::PoolHeld),
+    Storage(#[from] crate::storage::AcquireError),
     /// An identified session has no content root key for the content store.
     #[error("content key unavailable")]
     ContentKey,

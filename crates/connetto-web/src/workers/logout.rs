@@ -309,7 +309,7 @@ async fn logout_locally(
     auth_db_name: &str,
     account: Option<&str>,
 ) -> Result<(), crate::auth::AuthError> {
-    let storage = crate::storage::ReplicaStorage::install().await;
+    let storage = crate::storage::ReplicaStorage::install().await?;
     let handle = crate::workers::session::AccountStoreHandle {
         db_name: auth_db_name,
         storage: &storage,
@@ -375,7 +375,9 @@ async fn forget_stored(
     }
     let unreadable =
         |error: crate::auth::AuthError| StoredForgetRefusal::Unreadable(error.to_string());
-    let storage = crate::storage::ReplicaStorage::install().await;
+    let storage = crate::storage::ReplicaStorage::install()
+        .await
+        .map_err(unreadable)?;
     storage.reserve(2).await.map_err(unreadable)?;
     {
         let accounts =

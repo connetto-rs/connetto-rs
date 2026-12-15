@@ -31,8 +31,8 @@ wasm-bindgen-futures = "0.4"
 # thread, so the wrapper's cross-thread check never fires.
 send_wrapper = { version = "0.6", features = ["futures"] }
 # OPFS persistence: the sahpool VFS install and its file management utility.
-sqlite-wasm-vfs = "0.2"
-sqlite-wasm-rs = { version = "0.5", default-features = false }
+sqlite-wasm-vfs = { version = "0.3", features = ["sahpool"] }
+sqlite-wasm-rs = { version = "0.7", default-features = false, features = ["bindings", "wasm-bindgen"] }
 thiserror = "2"
 web-sys = { version = "0.3", features = [
   "AuthenticationExtensionsClientInputs",
@@ -214,7 +214,9 @@ unconditional_recursion = "forbid"
 unreachable_patterns = "forbid"
 unused_import_braces = "forbid"
 unused_must_use = "forbid"
-unsafe_code = "forbid"
+# Deny, not forbid, so `storage` can lift it for sqlite-wasm-rs's `MemVfsUtil::get`.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
 deprecated = "deny"
 unknown_lints = "allow"
 

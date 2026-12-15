@@ -201,7 +201,7 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
     let fixture = tokio::time::timeout(Duration::from_secs(120), Fixture::acquire())
         .await
         .expect("the fixture starts before its deadline");
-    tokio::time::timeout(Duration::from_secs(90), async {
+    let revocation = Box::pin(async {
         let gate = Arc::new(PermissionGate::default());
         let materializer = Materializer::builder(DDL).build().expect("materializer");
         let policy = SessionPolicy::new(materializer.catalog(), Some("gone"));
@@ -292,7 +292,8 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
             .expect("the session finishes before its deadline")
             .expect("the session task did not panic")
             .expect("the revoked session ends cleanly");
-    })
-    .await
-    .expect("cursor-lock revocation completes before its deadline");
+    });
+    tokio::time::timeout(Duration::from_secs(90), revocation)
+        .await
+        .expect("cursor-lock revocation completes before its deadline");
 }

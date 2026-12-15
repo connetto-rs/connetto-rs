@@ -6,6 +6,10 @@
 //!
 //! Needs Docker: the fixture starts its own Postgres.
 
+// Proving the spawned session task `Send` walks the session manager's whole
+// state, which nests deeper than the default 128.
+#![recursion_limit = "256"]
+
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
