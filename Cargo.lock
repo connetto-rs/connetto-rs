@@ -10799,7 +10799,7 @@ dependencies = [
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#814b67b95bbe74990c89fb2396407f09cc817ff8"
+source = "git+https://github.com/connetto-rs/subql?branch=main#d69a21628022b000de6adcb55d297bf62393543f"
 dependencies = [
  "arc-swap",
  "async-lock",

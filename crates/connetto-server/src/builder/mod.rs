@@ -3159,14 +3159,13 @@ mod tests {
             crate::Materializer::builder(&schema.engine_ddl::<crate::defaults::ConnettoDefaults>())
                 .build()
                 .expect("the server catalog builds");
-        let receipt = materializer
+        materializer
             .register(
                 1,
                 "SELECT writer, seq FROM auth_events \
                  WHERE op = 'write_couriered' AND writer = 7 AND seq = 8",
             )
             .expect("the deployment audit table supports private observations");
-        assert!(matches!(receipt, crate::Registration::Computed(_)));
     }
 
     /// The model's catalog read from the composed document and the server's

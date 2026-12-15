@@ -101,7 +101,7 @@ impl PendingGuard {
             self.catalog,
             None,
             self.reader,
-            self.interval,
+            Some(self.interval),
             TokioTimer::new(),
             Some(subql::RulesFollowing::new(self.rules, Some(marker))),
         )
