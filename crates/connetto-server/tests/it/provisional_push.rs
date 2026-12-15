@@ -718,6 +718,7 @@ async fn a_bookkeeping_subscription_is_refused(
     .await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "bk-sub".to_owned(),
             spec: SubscriptionSpec::new(format!("SELECT * FROM {table}")),
         }))

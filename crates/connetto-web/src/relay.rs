@@ -8444,6 +8444,7 @@ mod tests {
         let subscribe = Subscribe {
             sub_id: "s1".to_owned(),
             spec,
+            snapshot_complete: false,
         };
         match super::handle_tab_subscribe(
             worker,
@@ -8727,6 +8728,7 @@ mod tests {
         let subscribe = Subscribe {
             sub_id: "s1".to_owned(),
             spec,
+            snapshot_complete: false,
         };
         if super::register_tab_aggregate(&mut worker, &mut agg_routes, &mut tab, 1, subscribe)
             .await

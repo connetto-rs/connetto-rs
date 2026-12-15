@@ -4,10 +4,11 @@ A subscription is how a client names the rows it wants and how the server keeps 
 
 ## What a subscription is
 
-A subscription is a standing query. The client says which rows it wants and asks to be updated as they change. A subscription has three parts.
+A subscription is a standing query. The client says which rows it wants and asks to be updated as they change.
 
 - A **subscription ID** (`sub_id`), a client-chosen string, unique within the session, that correlates the snapshot and update messages.
 - A **spec**, [`connetto_core::messages::SubscriptionSpec`], the query the client wants to observe.
+- **Snapshot completion** (`snapshot_complete`) for the exact identifier, query and typed binds.
 - A **resume cursor**, [`connetto_core::cursor::Cursor`], opaque bytes the server issues and the client stores as-is and returns verbatim in its next `Handshake`.
 
 The shipped spec carries two fields.
@@ -27,7 +28,7 @@ A subscription selects from one table. A join as an output shape is composed loc
 
 ### Registration
 
-The client sends `Subscribe { sub_id, spec }`. The server reverse translates the query from the client's SQLite dialect to Postgres, registers it with the engine under a fresh consumer id, and serves the snapshot or the catch-up.
+The client sends `Subscribe { sub_id, spec, snapshot_complete }`. `snapshot_complete` reports a completed snapshot for the exact identifier, query and typed binds. A missing or interrupted snapshot requires a full snapshot even when the handshake carries a valid resume cursor.
 
 Two gates can answer `RateLimited` with a wait instead of serving. A reader-share permit is taken before the creation allowance, so a subscribe the share defers has spent nothing and its retry is not refused by count. A per-tier per-minute meter on subscription creation (`subscription` in [guard.rs](../../crates/connetto-server/src/guard.rs)) refuses a caller at its allowance and answers the same frame with the wait.
 
@@ -126,7 +127,7 @@ The term intersects the policy, never widening it. A row the term admits and the
 
 After reconnect the client re-sends all `Subscribe` messages, and across a client restart the same re-declaration comes from its own persisted subscription set. The server judges the handshake cursor against the database's timeline before serving any of them. A cursor past where its timeline ended answers `FullResyncRequired` with `CursorBeyondHistory` ahead of every snapshot.
 
-Each re-declared row subscription is then judged against the oplog. A catch-up never shows or hides a row that did not change, so a subscription a key change reaches, while the connection's subject coverage is unknown, is resnapshotted with `FullResyncReason::AuthorizationChange`. Otherwise the decision is [`connetto_server::oplog::catchup_decision`]. The gap replays when the resume position sits at or after the oldest retained entry, and resyncs with `FullResyncReason::CursorOutsideRetention` when it does not or when the log is empty, since nothing retained can prove the client has everything.
+An incomplete row subscription receives a full snapshot. A completed row subscription is judged against the oplog. A catch-up never shows or hides a row that did not change, so a subscription a key change reaches, while the connection's subject coverage is unknown, is resnapshotted with `FullResyncReason::AuthorizationChange`. Otherwise the decision is [`connetto_server::oplog::catchup_decision`]. The gap replays when the resume position sits at or after the oldest retained entry, and resyncs with `FullResyncReason::CursorOutsideRetention` when it does not or when the log is empty, since nothing retained can prove the client has everything.
 
 A catch-up installs the route first, carrying the fence of the snapshot that issued the cursor, then takes a ceiling from the oplog and walks it, sending what the subscription wants past its cursor and the rows its fence missed at or below it. It ends with a `SnapshotEnd` stamped at the ceiling. The full reconnect flow is [06-reconnect.md](06-reconnect.md).
 

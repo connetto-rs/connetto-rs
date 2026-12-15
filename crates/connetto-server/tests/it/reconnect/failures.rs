@@ -36,6 +36,7 @@ impl WaveClient {
     pub(super) async fn subscribe(&mut self, query: &str) {
         self.transport
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: "orders".to_owned(),
                 spec: SubscriptionSpec::new(query),
             }))

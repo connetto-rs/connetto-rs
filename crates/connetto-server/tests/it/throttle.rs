@@ -181,6 +181,7 @@ async fn connect(
 async fn subscribe<T: Transport>(client: &mut T, sub_id: &str, query: &str) -> ControlMessage {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: sub_id.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))

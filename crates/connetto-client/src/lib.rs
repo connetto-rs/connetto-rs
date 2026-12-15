@@ -12314,6 +12314,7 @@ where
             .send_control(ControlMessage::Subscribe(Subscribe {
                 sub_id: sub_id.to_owned(),
                 spec,
+                snapshot_complete: true,
             }))
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;

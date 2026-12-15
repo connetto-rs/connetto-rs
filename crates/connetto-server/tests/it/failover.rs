@@ -125,6 +125,7 @@ async fn connect(manager: &Arc<Manager>, cursor: Option<Cursor>) -> LoopbackTran
     };
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: SUB.to_owned(),
             spec: SubscriptionSpec::new(QUERY),
         }))

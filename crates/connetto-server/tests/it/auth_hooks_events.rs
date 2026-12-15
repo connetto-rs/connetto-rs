@@ -630,6 +630,7 @@ async fn provoke_ban(client: &mut connetto_server::WebSocketTransport<tokio::net
     for subscription in ["ghost-one", "ghost-two"] {
         client
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: subscription.to_owned(),
                 spec: SubscriptionSpec::new("SELECT * FROM ghost"),
             }))

@@ -39,6 +39,7 @@ const ANON_READS_ORDERS_ONLY: [&str; 2] = [
 async fn subscribe_to(client: &mut Client, subscription: &str, query: &str) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: subscription.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))

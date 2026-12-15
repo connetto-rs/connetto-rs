@@ -260,6 +260,7 @@ async fn the_sync_route_serves_a_real_session_over_the_build_parts() {
     let mut client = live_session(&format!("127.0.0.1:{port}"), &token).await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders"),
         }))
@@ -343,6 +344,7 @@ async fn still_serving_then_shut_down(
 ) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "again".to_owned(),
             spec: SubscriptionSpec::new(format!("SELECT * FROM {table}")),
         }))
@@ -394,6 +396,7 @@ async fn a_weakened_replica_identity_refuses_the_table_and_serve_keeps_running()
     let mut client = live_session(&format!("127.0.0.1:{port}"), &token).await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders"),
         }))
@@ -482,6 +485,7 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
     let mut client = live_session(&format!("127.0.0.1:{port}"), &token).await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "owned".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM owned"),
         }))

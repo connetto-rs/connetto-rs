@@ -571,6 +571,7 @@ async fn an_expired_grant_is_swapped_without_any_request() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "s1".to_owned(),
         spec: SubscriptionSpec::new("SELECT * FROM notes"),
+        snapshot_complete: false,
     }))
     .await
     .expect("subscribe");
@@ -802,6 +803,7 @@ async fn an_expired_grant_is_swapped_during_reconnect_backoff() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "s1".to_owned(),
         spec: SubscriptionSpec::new("SELECT * FROM notes"),
+        snapshot_complete: false,
     }))
     .await
     .expect("subscribe before the expiry");
@@ -910,6 +912,7 @@ async fn the_expiry_saves_while_a_recovery_dial_is_pending() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "s1".to_owned(),
         spec: SubscriptionSpec::new("SELECT * FROM notes"),
+        snapshot_complete: false,
     }))
     .await
     .expect("subscribe before the loss");
@@ -931,6 +934,7 @@ async fn the_expiry_saves_while_a_recovery_dial_is_pending() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "s2".to_owned(),
         spec: SubscriptionSpec::new("SELECT * FROM notes"),
+        snapshot_complete: false,
     }))
     .await
     .expect("subscribe after the loss");
@@ -1096,6 +1100,7 @@ async fn the_key_win_resumes_a_fresh_attach_without_a_redial() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "s1".to_owned(),
         spec: SubscriptionSpec::new("SELECT * FROM notes"),
+        snapshot_complete: false,
     }))
     .await
     .expect("subscribe before the loss");
@@ -1117,6 +1122,7 @@ async fn the_key_win_resumes_a_fresh_attach_without_a_redial() {
     tab.send_control(ControlMessage::Subscribe(Subscribe {
         sub_id: "s2".to_owned(),
         spec: SubscriptionSpec::new("SELECT * FROM notes"),
+        snapshot_complete: false,
     }))
     .await
     .expect("subscribe after the loss");

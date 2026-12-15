@@ -247,6 +247,7 @@ async fn dispatch_event_returns_auth_unavailable_and_holds_cursor() {
 
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))
@@ -331,6 +332,7 @@ async fn ingest_emits_auth_retry_events_and_broadcasts_pause_resume() {
 
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))
@@ -560,6 +562,7 @@ async fn a_refusal_the_model_fixes_ends_ingest_instead_of_retrying() {
     };
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))
@@ -642,6 +645,7 @@ async fn a_row_level_security_outage_holds_the_event() {
     };
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))
@@ -715,6 +719,7 @@ async fn a_row_level_security_refusal_ends_ingest_instead_of_retrying() {
     };
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "items".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM items"),
         }))

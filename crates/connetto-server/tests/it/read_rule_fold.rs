@@ -209,6 +209,7 @@ async fn connected_clients(
         };
         client
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: "items".to_owned(),
                 spec: SubscriptionSpec::new("SELECT * FROM items"),
             }))

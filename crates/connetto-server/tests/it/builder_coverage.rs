@@ -228,6 +228,7 @@ async fn next_update(client: &mut WebSocketTransport<TcpStream>, sub_id: &str) -
 async fn first_count(client: &mut WebSocketTransport<TcpStream>, sub_id: &str, query: &str) -> i64 {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: sub_id.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))
@@ -468,6 +469,7 @@ async fn a_stream_end_during_shutdown_is_logged_and_serve_returns_ok() {
             let mut client = live_session(&format!("127.0.0.1:{port}"), &token).await;
             client
                 .send_control(ControlMessage::Subscribe(Subscribe {
+                    snapshot_complete: true,
                     sub_id: "orders".to_owned(),
                     spec: SubscriptionSpec::new("SELECT * FROM orders"),
                 }))
@@ -663,6 +665,7 @@ async fn a_handshake_racing_the_shutdown_is_told_not_registered() {
 
     let mut a = anonymous_session(&format!("127.0.0.1:{port}"), "race-a").await;
     a.send_control(ControlMessage::Subscribe(Subscribe {
+        snapshot_complete: true,
         sub_id: "big".to_owned(),
         spec: SubscriptionSpec::new("SELECT * FROM big ORDER BY body"),
     }))
@@ -782,6 +785,7 @@ async fn the_session_config_credits_are_what_the_client_counts_on() {
     }
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders"),
         }))
@@ -844,6 +848,7 @@ async fn the_throttle_setter_subscriptions_limit_is_met_on_the_wire() {
     let mut client = live_session(&format!("127.0.0.1:{port}"), &token).await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "first".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders"),
         }))
@@ -861,6 +866,7 @@ async fn the_throttle_setter_subscriptions_limit_is_met_on_the_wire() {
     }
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "second".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders"),
         }))
@@ -936,6 +942,7 @@ async fn the_abuse_setter_bans_the_identity_that_crosses() {
     for sub_id in ["ghost-one", "ghost-two"] {
         client
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: sub_id.to_owned(),
                 spec: SubscriptionSpec::new("SELECT * FROM nosuch"),
             }))

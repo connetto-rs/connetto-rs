@@ -127,6 +127,7 @@ async fn snapshot_failure_is_nonfatal_and_the_session_survives() {
 
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "broken".to_owned(),
             spec: SubscriptionSpec::new(QUERY),
         }))
@@ -171,6 +172,7 @@ async fn snapshot_failure_is_nonfatal_and_the_session_survives() {
 async fn first_reply<T: Transport>(client: &mut T, sub_id: &str, query: &str) -> ControlMessage {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: sub_id.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))

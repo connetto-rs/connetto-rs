@@ -142,6 +142,7 @@ async fn websocket_close_during_an_auth_retry_releases_the_queued_resume() {
         state.lock().expect("auth state").down = true;
         let (mut gone, gone_task) = native_client(&manager, "gone", cursor_of(&events[0])).await;
         gone.send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: "orders".to_owned(),
             spec: SubscriptionSpec::new("SELECT * FROM orders WHERE quantity = 2"),
         }))
@@ -155,6 +156,7 @@ async fn websocket_close_during_an_auth_retry_releases_the_queued_resume() {
             native_client(&manager, "healthy", cursor_of(&events[0])).await;
         healthy
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: "orders".to_owned(),
                 spec: SubscriptionSpec::new("SELECT * FROM orders WHERE quantity = 3"),
             }))
@@ -349,6 +351,7 @@ async fn frames_arriving_during_catchup_are_served_in_order_behind_the_replay() 
             .expect("send the first ping");
         held.transport
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: "solo".to_owned(),
                 spec: SubscriptionSpec::new("SELECT * FROM orders WHERE status = 'late'"),
             }))
@@ -422,6 +425,7 @@ async fn held_input_overflow_closes_only_the_offending_session() {
         overflow
             .transport
             .send_control(ControlMessage::Subscribe(Subscribe {
+                snapshot_complete: true,
                 sub_id: "junk".to_owned(),
                 spec: SubscriptionSpec::new(oversized),
             }))

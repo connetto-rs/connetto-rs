@@ -130,6 +130,7 @@ async fn connect(manager: &Manager, clock: &ExpiryClock) -> LoopbackTransport {
 async fn subscribe(client: &mut LoopbackTransport, label: &str, query: &str) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
             sub_id: label.to_owned(),
             spec: SubscriptionSpec::new(query),
         }))
