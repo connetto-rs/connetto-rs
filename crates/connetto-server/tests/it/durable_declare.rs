@@ -22,7 +22,7 @@ use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::lifecycle::{admin_pool, builder_over, builder_over_owned, next_control, wait_ready};
+use super::lifecycle::{admin_pool, builder_over, builder_over_schema, next_control, wait_ready};
 
 diesel::table! {
     owned (id) {
@@ -33,13 +33,13 @@ diesel::table! {
 }
 
 /// How long a fold takes at most to show in a listed declaration.
-const BOUND: Duration = Duration::from_secs(30);
+pub(super) const BOUND: Duration = Duration::from_secs(30);
 
-type Client = WebSocketTransport<TcpStream>;
+pub(super) type Client = WebSocketTransport<TcpStream>;
 
-struct Served {
-    pool: Pool<AsyncPgConnection>,
-    base: String,
+pub(super) struct Served {
+    pub(super) pool: Pool<AsyncPgConnection>,
+    pub(super) base: String,
     address: String,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -53,7 +53,7 @@ impl Drop for Served {
 }
 
 /// Serve `builder` on `listener`, once the fixture behind it is ready.
-async fn serve(
+pub(super) async fn serve(
     pool: Pool<AsyncPgConnection>,
     listener: TcpListener,
     builder: ServerBuilder,
@@ -97,13 +97,35 @@ async fn served_orders(
 }
 
 /// The `owned` fixture, whose rows only their owner reads.
-async fn served_owned(fixture: &Fixture) -> Served {
+pub(super) async fn served_owned(fixture: &Fixture) -> Served {
+    served_schema(fixture, OWNED_PG_DDL, OWNED_POLICIES, &[]).await
+}
+
+/// The schema `ddl`, creating `owned` and the tables `beside`, each published and readable by the reader, served under the policies `policies`.
+pub(super) async fn served_schema(
+    fixture: &Fixture,
+    ddl: &str,
+    policies: &str,
+    beside: &[&str],
+) -> Served {
     let pool = admin_pool(fixture).await;
+    for table in beside {
+        exec(&pool, &format!("DROP TABLE IF EXISTS {table} CASCADE")).await;
+    }
     for statement in [
         "DROP TABLE IF EXISTS owned CASCADE",
         "DROP TABLE IF EXISTS _connetto_settled",
         "DROP TABLE IF EXISTS _connetto_writers",
-        OWNED_PG_DDL,
+    ] {
+        exec(&pool, statement).await;
+    }
+    pool.get()
+        .await
+        .expect("admin connection")
+        .batch_execute(ddl)
+        .await
+        .expect("the schema document runs");
+    for statement in [
         "ALTER TABLE owned ENABLE ROW LEVEL SECURITY",
         "CREATE POLICY owned_p ON owned USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid)",
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') \
@@ -114,6 +136,9 @@ async fn served_owned(fixture: &Fixture) -> Served {
     ] {
         exec(&pool, statement).await;
     }
+    for table in beside {
+        exec(&pool, &format!("GRANT SELECT ON {table} TO app_reader")).await;
+    }
     connetto_test_harness::provision_writers(&pool).await;
     exec(
         &pool,
@@ -121,20 +146,27 @@ async fn served_owned(fixture: &Fixture) -> Served {
          _connetto_session_writers TO app_reader",
     )
     .await;
-    provision_cap_policies(&pool, OWNED_PG_DDL, OWNED_POLICIES).await;
-    fixture.start_replication(&["owned"]).await;
+    provision_cap_policies(&pool, ddl, policies).await;
+    let published: Vec<&str> = core::iter::once("owned")
+        .chain(beside.iter().copied())
+        .collect();
+    fixture.start_replication(&published).await;
     fixture.provision_auth_tables().await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let port = listener.local_addr().expect("address").port();
-    let (builder, provider, keys) = builder_over_owned(fixture, port).await;
+    let (builder, provider, keys) = builder_over_schema(fixture, port, ddl, policies).await;
     serve(pool, listener, builder, (provider, keys)).await
 }
 
 /// Attach to `served` presenting `grant`, resuming with `resume` when given.
-async fn attach(served: &Served, grant: &str, resume: Option<String>) -> (Client, HandshakeAck) {
+pub(super) async fn attach(
+    served: &Served,
+    grant: &str,
+    resume: Option<String>,
+) -> (Client, HandshakeAck) {
     let socket = TcpStream::connect(&served.address).await.expect("connect");
     let mut client = WebSocketTransport::connect(&format!("ws://{}/sync", served.address), socket)
         .await
@@ -155,7 +187,7 @@ async fn attach(served: &Served, grant: &str, resume: Option<String>) -> (Client
 }
 
 /// The answer to the declaration or end `request_id`.
-async fn answered(client: &mut Client, request_id: &str) -> DurableOutcome {
+pub(super) async fn answered(client: &mut Client, request_id: &str) -> DurableOutcome {
     loop {
         if let ControlMessage::DurableAnswer(answer) = next_control(client).await
             && answer.request_id == request_id
@@ -166,7 +198,7 @@ async fn answered(client: &mut Client, request_id: &str) -> DurableOutcome {
 }
 
 /// Declare `query` with `binds` as `name`, having observed `observed`, and answer the outcome.
-async fn declare(
+pub(super) async fn declare(
     client: &mut Client,
     request_id: &str,
     name: &str,
@@ -187,7 +219,7 @@ async fn declare(
 }
 
 /// The instance `outcome` admitted.
-fn admitted(outcome: DurableOutcome) -> u64 {
+pub(super) fn admitted(outcome: DurableOutcome) -> u64 {
     match outcome {
         DurableOutcome::Declared { instance } => instance,
         other => panic!("the declaration was answered {other:?}"),
@@ -195,7 +227,7 @@ fn admitted(outcome: DurableOutcome) -> u64 {
 }
 
 /// The key every declaration here is made with.
-fn binds() -> Vec<SqliteValue> {
+pub(super) fn binds() -> Vec<SqliteValue> {
     vec![SqliteValue::Integer(0)]
 }
 
@@ -220,7 +252,11 @@ async fn end(
 }
 
 /// What became of each of `names`.
-async fn list(client: &mut Client, request_id: &str, names: &[&str]) -> Vec<DurableState> {
+pub(super) async fn list(
+    client: &mut Client,
+    request_id: &str,
+    names: &[&str],
+) -> Vec<DurableState> {
     client
         .send_control(ControlMessage::DurableList(DurableList {
             request_id: request_id.to_owned(),

@@ -9318,7 +9318,7 @@ dependencies = [
 [[package]]
 name = "rlsish"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rlsish?branch=main#f2b320e6a5e5117622025c62780cb548932d0db8"
+source = "git+https://github.com/connetto-rs/rlsish?branch=main#573b4dded856c6f3644bc19b96cbbde444362e61"
 dependencies = [
  "sql-traits",
  "sqlparser",
@@ -10792,7 +10792,7 @@ dependencies = [
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#d1442b2c3061c960f42eb45ed1961912ee9c32cb"
+source = "git+https://github.com/connetto-rs/subql?branch=main#d69a21628022b000de6adcb55d297bf62393543f"
 dependencies = [
  "arc-swap",
  "async-lock",

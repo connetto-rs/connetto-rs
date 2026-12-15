@@ -197,6 +197,10 @@ async fn handshake(client: &mut LoopbackTransport, cursor: Cursor) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::large_futures,
+    reason = "the scenario holds the session manager by value, a test pays for it once"
+)]
 async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
     let fixture = tokio::time::timeout(Duration::from_secs(120), Fixture::acquire())
         .await

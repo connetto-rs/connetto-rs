@@ -2,7 +2,7 @@
 //!
 //! Each change log keys its own rows, since each serves its own slot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use diesel::prelude::*;
@@ -49,8 +49,8 @@ CREATE TABLE IF NOT EXISTS connetto_durable_instances (
     registered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     retired_at TIMESTAMPTZ,
     retired_cause TEXT CHECK (retired_cause IN \
-        ('context', 'feed_gap', 'denied', 'operator', 'engine', 'table_refused', 'released', \
-         'replaced', 'kept')),
+        ('context', 'feed_gap', 'denied', 'operator', 'engine', 'table_refused', \
+         'policies_changed', 'released', 'replaced', 'kept')),
     CHECK ((retired_at IS NULL) = (retired_cause IS NULL)),
     PRIMARY KEY (log, instance)
 );
@@ -192,6 +192,8 @@ pub enum Retirement {
     Engine,
     /// Drift refused a table it depends on.
     TableRefused,
+    /// An edit of the RLS policies it reads no longer allows it.
+    PoliciesChanged,
     /// Its owner released it.
     Released,
     /// A newer declaration of the same name and binds replaced it.
@@ -209,6 +211,7 @@ impl From<Retirement> for connetto_core::messages::DurableCause {
             Retirement::Operator => Self::Operator,
             Retirement::Engine => Self::Engine,
             Retirement::TableRefused => Self::TableRefused,
+            Retirement::PoliciesChanged => Self::PoliciesChanged,
             Retirement::Released => Self::Released,
             Retirement::Replaced => Self::Replaced,
             Retirement::Kept => Self::Kept,
@@ -217,13 +220,14 @@ impl From<Retirement> for connetto_core::messages::DurableCause {
 }
 
 impl Retirement {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Context,
         Self::FeedGap,
         Self::Denied,
         Self::Operator,
         Self::Engine,
         Self::TableRefused,
+        Self::PoliciesChanged,
         Self::Released,
         Self::Replaced,
         Self::Kept,
@@ -239,6 +243,7 @@ impl Retirement {
             Self::Operator => "operator",
             Self::Engine => "engine",
             Self::TableRefused => "table_refused",
+            Self::PoliciesChanged => "policies_changed",
             Self::Released => "released",
             Self::Replaced => "replaced",
             Self::Kept => "kept",
@@ -326,6 +331,16 @@ pub enum ReceiptEffect<'a> {
     Acknowledge,
     /// A [`DurableOperation::Remove`] receipt retires the instance with this cause.
     Remove(Retirement),
+    /// A [`DurableOperation::Follow`] receipt records the tables each instance it keeps reads under the followed RLS policies, by the names the catalog stores.
+    Follow(&'a BTreeMap<u64, Vec<String>>),
+}
+
+/// The cause a receipt's refusal retires its instance with, as the followed RLS policies left it out.
+const fn refused_cause(cause: &DurableRefusalCause) -> Retirement {
+    match cause {
+        DurableRefusalCause::Denied => Retirement::Denied,
+        DurableRefusalCause::Operator(_) => Retirement::PoliciesChanged,
+    }
 }
 
 /// One live instance of a declaration, as its owner's next operation finds it.
@@ -653,6 +668,9 @@ impl PgDurableStore {
             for failure in &receipt.failures {
                 write_failure(conn, log, failure).await?;
             }
+            for refusal in &receipt.refused {
+                retire(conn, log, refusal.instance, refused_cause(&refusal.cause)).await?;
+            }
             match (&receipt.operation, effect) {
                 (DurableOperation::Source, ReceiptEffect::Source(commit)) => {
                     write_commit(conn, log, commit).await?;
@@ -693,6 +711,9 @@ impl PgDurableStore {
                 }
                 (DurableOperation::Remove { instance }, ReceiptEffect::Remove(cause)) => {
                     retire(conn, log, *instance, cause).await?;
+                }
+                (DurableOperation::Follow, ReceiptEffect::Follow(read)) => {
+                    write_tables(conn, log, read, receipt).await?;
                 }
                 _ => return Err(DurableStoreError::Effect),
             }
@@ -1050,6 +1071,34 @@ async fn drop_evidence(
     Ok(())
 }
 
+/// Store the tables each instance `receipt` keeps reads, as `read` names them.
+async fn write_tables(
+    conn: &mut AsyncPgConnection,
+    log: &str,
+    read: &BTreeMap<u64, Vec<String>>,
+    receipt: &DurableReceipt,
+) -> Result<(), DurableStoreError> {
+    use connetto_durable_instances::dsl as instances;
+    for (&instance, tables) in read {
+        if receipt
+            .refused
+            .iter()
+            .any(|refusal| refusal.instance == instance)
+        {
+            continue;
+        }
+        diesel::update(
+            instances::connetto_durable_instances
+                .filter(instances::log.eq(log))
+                .filter(instances::instance.eq(bigint(instance)?)),
+        )
+        .set(instances::tables.eq(tables))
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn retire(
     conn: &mut AsyncPgConnection,
     log: &str,
@@ -1270,6 +1319,19 @@ pub struct DurableHost {
     generation: u64,
     /// The instances a settle or a replacement retired with their owners and cause, until [`Self::take_retired`] hands them on.
     retired: Vec<(u64, SessionId, Retirement)>,
+    /// The tables whose RLS policies changed since the ones the published engine judges by, by the names the catalog stores.
+    edited: BTreeSet<String>,
+}
+
+/// What [`DurableHost::follow`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Followed {
+    /// The follow receipt persisted and the engine published it.
+    Persisted,
+    /// The engine is no longer of the generation the follow was armed for, or another engine published first and this host restored it, so the engine judges by the compiler's RLS policies already.
+    Superseded,
+    /// The followed RLS policies read these tables, which the rows handed in lack.
+    Uncaptured(Vec<TableId>),
 }
 
 impl DurableHost {
@@ -1294,7 +1356,13 @@ impl DurableHost {
             instance_limit: DEFAULT_INSTANCE_LIMIT,
             generation: 0,
             retired: Vec::new(),
+            edited: BTreeSet::new(),
         }
+    }
+
+    /// Record that the RLS policies of `tables` changed since the ones the published engine judges by, so a restore refusing a waking query reading one retires it as [`Retirement::PoliciesChanged`].
+    pub fn edited(&mut self, tables: impl IntoIterator<Item = String>) {
+        self.edited.extend(tables);
     }
 
     /// Hold each instance this host admits to `bytes` of retained state.
@@ -1485,6 +1553,168 @@ impl DurableHost {
         }
     }
 
+    /// The tables the engine needs captured at its boundary to follow `rules`.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableHostError::Unsettled`] before the first settle, and [`DurableHostError::Engine`] for an inconsistent instance record.
+    pub fn follow_dependencies<R: DatabaseLike + 'static>(
+        &mut self,
+        rules: Arc<R>,
+    ) -> Result<Vec<TableId>, DurableHostError> {
+        let engine = self
+            .engine
+            .as_deref_mut()
+            .ok_or(DurableHostError::Unsettled)?;
+        Ok(engine.follow_access_rules(rules).dependencies()?)
+    }
+
+    /// `tables`, captured at the commit `at`, as their rows stood at the engine's boundary, given `events`, every event of the commits between the two in commit order.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableHostError::Unsettled`] before the first settle, and [`DurableHostError::Engine`] when the events contradict the capture, truncate a captured table, or lie outside the commits after the boundary up to `at`.
+    pub fn rewind(
+        &self,
+        tables: Vec<ReplayTable<Postgres>>,
+        at: &PgCommitPosition,
+        events: &[PgChangeEvent],
+    ) -> Result<Vec<ReplayTable<Postgres>>, DurableHostError> {
+        let engine = self.engine.as_deref().ok_or(DurableHostError::Unsettled)?;
+        Ok(engine.rewind_capture(tables, at, events)?)
+    }
+
+    /// Follow `rules` from `tables`, the rows at the engine's boundary of each table [`Self::follow_dependencies`] names, persisting the follow receipt before publishing it.
+    ///
+    /// Each instance keeps its id and unread change. One whose owner is no longer live, or that the rules refuse, leaves with the receipt, queued for [`Self::take_retired`] when the rules refused it. `judge`, a compiler following `rules`, names the tables each kept instance reads, which the receipt stores. A revision conflict restores the stored receipt with the compiler `compiler` answers. A write that failed transiently is settled first by the next call.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableHostError`] when the owners, the store or the engine fail, transiently when [`DurableStoreError::is_transient`] says so.
+    pub async fn follow<R, F>(
+        &mut self,
+        rules: Arc<R>,
+        tables: Vec<ReplayTable<Postgres>>,
+        generation: u64,
+        judge: DurableCompiler,
+        compiler: impl FnOnce() -> F,
+    ) -> Result<Followed, DurableHostError>
+    where
+        R: DatabaseLike + 'static,
+        F: Future<Output = DurableCompiler>,
+    {
+        if generation != self.generation {
+            return Ok(Followed::Superseded);
+        }
+        let owners = live_owners(&self.store, &*self.owners).await?;
+        let engine = self
+            .engine
+            .as_deref_mut()
+            .ok_or(DurableHostError::Unsettled)?;
+        let mut follow = engine.follow_access_rules(rules);
+        let named = follow.dependencies()?;
+        let mut captured: BTreeMap<TableId, ReplayTable<Postgres>> = tables
+            .into_iter()
+            .map(|table| (table.table_id, table))
+            .collect();
+        let missing: Vec<TableId> = named
+            .iter()
+            .copied()
+            .filter(|table| !captured.contains_key(table))
+            .collect();
+        if !missing.is_empty() {
+            return Ok(Followed::Uncaptured(missing));
+        }
+        let tables = named
+            .iter()
+            .filter_map(|table| captured.remove(table))
+            .collect();
+        let catalog = judge.database();
+        let mut read = BTreeMap::new();
+        let prepared = follow.prepare(tables, |instance, request| {
+            if !owners.get(&instance).is_some_and(|&(_, live)| live) {
+                return Err(DurableAuthorizationError::Denied);
+            }
+            // A declaration the rules refuse reads nothing, and the receipt refuses it.
+            if let Ok(dependencies) = judge.replay_dependencies(request) {
+                read.insert(
+                    instance,
+                    dependencies
+                        .into_iter()
+                        .filter_map(|table| {
+                            subql::catalog_helpers::table_name::<Postgres, _>(catalog, table)
+                        })
+                        .collect::<Vec<String>>(),
+                );
+            }
+            Ok(())
+        })?;
+        let receipt = prepared.commit();
+        let landed = self.uncertain
+            && match self.store.revision().await? {
+                Some(stored) if stored == receipt.revision => true,
+                Some(stored) if stored == receipt.expected_revision => false,
+                _ => {
+                    drop(prepared);
+                    self.uncertain = false;
+                    self.recover(compiler().await).await?;
+                    return Ok(Followed::Superseded);
+                }
+            };
+        if !landed {
+            match self
+                .store
+                .persist(receipt, ReceiptEffect::Follow(&read))
+                .await
+            {
+                Ok(()) => {}
+                Err(DurableStoreError::Conflict { .. }) => {
+                    drop(prepared);
+                    self.uncertain = false;
+                    self.recover(compiler().await).await?;
+                    return Ok(Followed::Superseded);
+                }
+                Err(error) => {
+                    self.uncertain = error.is_transient();
+                    return Err(error.into());
+                }
+            }
+        }
+        self.uncertain = false;
+        let refused: Vec<(u64, SessionId, Retirement)> = receipt
+            .refused
+            .iter()
+            .filter_map(|refusal| {
+                let &(owner, _) = owners.get(&refusal.instance)?;
+                Some((refusal.instance, owner, refused_cause(&refusal.cause)))
+            })
+            .filter(|&(_, _, cause)| cause == Retirement::PoliciesChanged)
+            .collect();
+        let Ok(()) = prepared.persist(|_| Ok::<_, core::convert::Infallible>(()));
+        self.retired.extend(refused);
+        self.edited.clear();
+        self.generation += 1;
+        Ok(Followed::Persisted)
+    }
+
+    /// Retire every instance with `cause` into a fresh engine built by `compiler` at the published boundary.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableHostError`] when no settle ran, or the engine or the store fails.
+    pub async fn replace_retiring(
+        &mut self,
+        compiler: DurableCompiler,
+        cause: Retirement,
+    ) -> Result<(), DurableHostError> {
+        let (Some(engine), Some(context)) = (self.engine.as_ref(), self.context.clone()) else {
+            return Err(DurableHostError::Unsettled);
+        };
+        let at = *engine.checkpoint_position();
+        let fresh = Box::new(Engine::new(compiler, context.clone(), at)?);
+        self.install(fresh, context, at, cause).await
+    }
+
     /// Keep the held events only when the feed resumes right after the last position handled, since the source redelivers nothing before `resume`.
     pub fn resume_after(&mut self, resume: Option<PgCommitPosition>) {
         if self.through != resume {
@@ -1537,7 +1767,8 @@ impl DurableHost {
                 }
                 Fold::Duplicate => return Ok(Folded::Duplicate),
                 Fold::Failed(error) if replaced.is_none() => {
-                    self.replace(compiler().await).await?;
+                    self.replace_retiring(compiler().await, Retirement::Engine)
+                        .await?;
                     replaced = Some(error);
                 }
                 Fold::Failed(error) => return Err(error.into()),
@@ -1671,16 +1902,6 @@ impl DurableHost {
         Ok(())
     }
 
-    /// Retire every instance into a fresh engine at the published boundary.
-    async fn replace(&mut self, compiler: DurableCompiler) -> Result<(), DurableHostError> {
-        let (Some(engine), Some(context)) = (self.engine.as_ref(), self.context.clone()) else {
-            return Err(DurableHostError::Unsettled);
-        };
-        let at = *engine.checkpoint_position();
-        let fresh = Box::new(Engine::new(compiler, context.clone(), at)?);
-        self.install(fresh, context, at, Retirement::Engine).await
-    }
-
     /// Prepare `commit` and persist its receipt, publishing it once stored.
     async fn attempt(
         &mut self,
@@ -1792,6 +2013,7 @@ impl DurableHost {
                 .map(|(instance, owner)| (instance, owner, cause)),
         );
         self.engine = Some(engine);
+        self.edited.clear();
         self.generation += 1;
         Ok(())
     }
@@ -1808,17 +2030,18 @@ impl DurableHost {
         {
             return Ok(Settled::Kept);
         }
-        let mut owners = BTreeMap::new();
-        for instance in self.store.instances().await? {
-            if instance.retired.is_none() {
-                let live = self
-                    .owners
-                    .live(instance.owner)
-                    .await
-                    .map_err(DurableHostError::Owners)?;
-                owners.insert(instance.instance, (instance.owner, live));
-            }
-        }
+        let owners = live_owners(&self.store, &*self.owners).await?;
+        let edited: Vec<String> = self.edited.iter().cloned().collect();
+        let reading_edited: BTreeSet<u64> = if edited.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.store
+                .live_reading(&edited)
+                .await?
+                .into_iter()
+                .map(|(instance, _)| instance)
+                .collect()
+        };
         // Every stored instance's admission persisted its owner in the same transaction.
         let restored = Engine::restore(
             compiler(),
@@ -1846,29 +2069,53 @@ impl DurableHost {
                     retirements.push((refusal.instance, Retirement::Denied));
                 }
                 DurableRefusalCause::Operator(error) => {
+                    let cause = if reading_edited.contains(&refusal.instance) {
+                        Retirement::PoliciesChanged
+                    } else {
+                        Retirement::Operator
+                    };
                     tracing::warn!(
                         instance = refusal.instance,
                         %error,
-                        "a waking query no longer verifies under the current rules, so it retires"
+                        cause = cause.label(),
+                        "a waking query no longer verifies under the current RLS policies, so it retires"
                     );
-                    operator.push((refusal.instance, owner));
-                    retirements.push((refusal.instance, Retirement::Operator));
+                    operator.push((refusal.instance, owner, cause));
+                    retirements.push((refusal.instance, cause));
                 }
             }
         }
         self.store.retire(&retirements).await?;
-        self.retired.extend(
-            operator
-                .iter()
-                .map(|&(instance, owner)| (instance, owner, Retirement::Operator)),
-        );
+        self.retired.extend(operator.iter().copied());
         self.engine = Some(engine);
+        self.edited.clear();
         self.generation += 1;
         Ok(Settled::Restored {
             denied,
-            operator: operator.into_iter().map(|(instance, _)| instance).collect(),
+            operator: operator
+                .into_iter()
+                .map(|(instance, ..)| instance)
+                .collect(),
         })
     }
+}
+
+/// The owner of each live instance `store` holds, with whether `owners` finds its session live, read without the engine, which is not `Sync`.
+async fn live_owners(
+    store: &PgDurableStore,
+    owners: &dyn DurableOwners,
+) -> Result<BTreeMap<u64, (SessionId, bool)>, DurableHostError> {
+    let mut live = BTreeMap::new();
+    for instance in store.instances().await? {
+        if instance.retired.is_none() {
+            let session = owners
+                .live(instance.owner)
+                .await
+                .map_err(DurableHostError::Owners)?;
+            live.insert(instance.instance, (instance.owner, session));
+        }
+    }
+    Ok(live)
 }
 
 /// Whether `caller` may act on `instance`, the live session owning it, read from `store` and `owners` alone, since the engine is not `Sync`.
@@ -1910,6 +2157,14 @@ pub enum CaptureError {
     /// A table has more columns than a column id counts.
     #[error("table {0} has more columns than a column id counts")]
     Wide(TableId),
+}
+
+impl CaptureError {
+    /// Whether capturing again may succeed, the replication connection or the copy having failed.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(self, Self::Stream(_) | Self::Copy(_))
+    }
 }
 
 /// The complete rows of a waking query's tables at a capture's consistent point.

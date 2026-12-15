@@ -181,6 +181,8 @@ pub enum DurableCause {
     Replaced,
     /// Its owner moved it to `Kept`.
     Kept,
+    /// An edit of the RLS policies it reads no longer allows it.
+    PoliciesChanged,
 }
 
 /// Client acknowledges the changes of an instance through a boundary the

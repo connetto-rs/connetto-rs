@@ -107,6 +107,7 @@ fn receipt(
         checkpoint: format!("engine at revision {}", expected_revision + 1).into_bytes(),
         changed: Vec::new(),
         failures: Vec::new(),
+        refused: Vec::new(),
         operation,
     }
 }

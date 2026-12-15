@@ -2895,8 +2895,8 @@ pub struct SessionManager<
     device_enrolment: OnceLock<Arc<crate::device_cert::DeviceEnrolment<D>>>,
     /// The durable engine of the Postgres change log (R101), absent for an in-memory one. Locked before the materializer, never while holding it.
     durable: OnceLock<Mutex<crate::durable::DurableHost>>,
-    /// The waking-query registration in flight (R101). Locked before the durable host.
-    registration: Mutex<Option<crate::registration::Registration>>,
+    /// The capture aligned with the feed in flight, a waking-query registration or an RLS policy follow (R101). Locked before the durable host.
+    in_flight: Mutex<Option<crate::registration::InFlight>>,
     /// Held by the registration in flight until its deferred commits folded, so a second one waits for it.
     registration_turn: Arc<Mutex<()>>,
     /// Wakes the ingest loop when a registration arms or its capture ends.
@@ -3119,7 +3119,7 @@ where
         withdrawal_source: withdrawal_source.map(OnceLock::from).unwrap_or_default(),
         device_enrolment: OnceLock::new(),
         durable: OnceLock::new(),
-        registration: Mutex::new(None),
+        in_flight: Mutex::new(None),
         registration_turn: Arc::new(Mutex::new(())),
         registration_wake: Arc::new(Notify::new()),
         registration_requests: AtomicU64::new(0),
@@ -3307,7 +3307,6 @@ where
             .collect();
         let request = self.registration_requests.fetch_add(1, Ordering::Relaxed);
         let requested = crate::registration::Phase::Requested {
-            spec,
             catalog: Box::new(catalog),
             tables,
             names,
@@ -3317,10 +3316,17 @@ where
             declaration,
             tables: read,
         };
-        let (registration, answer) = crate::registration::Registration::new(
-            request, registrant, requested, generation, floor, deadline, turn,
+        let (registration, answer) = crate::registration::InFlight::admission(
+            request, registrant, spec, requested, generation, floor, deadline, turn,
         );
-        *self.registration.lock().await = Some(registration);
+        {
+            let mut slot = self.in_flight.lock().await;
+            // Only a follow armed since this registration took its turn holds the slot, and the dependencies were read under the RLS policies it replaces.
+            if slot.is_some() {
+                return Err(DurableCallError::Superseded);
+            }
+            *slot = Some(registration);
+        }
         self.registration_wake.notify_one();
         match tokio::time::timeout_at(deadline + crate::registration::GRACE, answer).await {
             Ok(Ok(reply)) if reply.request == request => reply.outcome,
@@ -5297,9 +5303,9 @@ where
             durable.lock().await.resume_after(self.resume.get());
         }
         loop {
-            let item = match self.advance_registration(source, on_event).await? {
+            let item = match self.advance_in_flight(source, on_event).await? {
                 Read::Live(deadline) => {
-                    // Woken when a registration arms or its capture ends, and at its deadline.
+                    // Woken when an admission or a follow arms or its capture ends, and at its deadline.
                     let wake = self.registration_wake.notified();
                     tokio::select! {
                         item = source.next_item() => item,
@@ -5311,7 +5317,7 @@ where
                     item = source.next_item_before(boundary) => match item {
                         // Every commit below the consistent point is delivered, so the engine stands at the capture's boundary.
                         Ok(None) => {
-                            self.admit_registration().await;
+                            self.serve_captured::<Src>(on_event).await?;
                             continue;
                         }
                         item => item,
@@ -5463,12 +5469,12 @@ where
         }
     }
 
-    /// Defer `commit` with its transaction's events when the registration in flight holds it, answering whether it did.
+    /// Defer `commit` with its transaction's events when the capture in flight holds it, answering whether it did.
     async fn defer_commit<Src: crate::durable::AlignedFeed>(&self, commit: PgCommit) -> bool {
         let Some(durable) = self.durable.get() else {
             return false;
         };
-        let mut slot = self.registration.lock().await;
+        let mut slot = self.in_flight.lock().await;
         let Some(registration) = slot.as_mut().filter(|registration| registration.defers()) else {
             return false;
         };
@@ -5480,7 +5486,7 @@ where
         registration
             .deferred
             .push_back(crate::registration::Deferred { commit, events });
-        // The registration keeps the commit across a reconnect, so the feed resumes after it.
+        // The capture in flight keeps the commit across a reconnect, so the feed resumes after it.
         self.resume.set(Some(commit.position()));
         true
     }
@@ -5510,8 +5516,8 @@ where
         Ok(())
     }
 
-    /// Move the registration in flight on between transactions, starting its capture, folding the deferred commits and admitting it, and answer what the loop reads next.
-    async fn advance_registration<Src>(
+    /// Move the capture in flight on between transactions, starting its capture, folding the deferred commits, and admitting or following, and answer what the loop reads next.
+    async fn advance_in_flight<Src>(
         &self,
         source: &mut Src,
         on_event: &mut impl FnMut(ReconnectEvent<'_>),
@@ -5520,87 +5526,98 @@ where
         Src: crate::durable::AlignedFeed,
         Src::Error: core::fmt::Display,
     {
-        use crate::registration::{Phase, Read};
+        use crate::registration::{Phase, Purpose, Read};
         let Some(durable) = self.durable.get() else {
             return Ok(Read::Live(None));
         };
-        let mut slot = self.registration.lock().await;
+        let mut slot = self.in_flight.lock().await;
         loop {
-            let Some(registration) = slot.as_mut() else {
+            let Some(in_flight) = slot.as_mut() else {
                 return Ok(Read::Live(None));
             };
             if durable.lock().await.inside_transaction() {
                 return Ok(Read::Live(None));
             }
-            if registration.lapsed() {
-                registration.answer(Err(crate::durable::DurableCallError::TimedOut));
+            if in_flight.lapsed() {
+                in_flight.answer(Err(crate::durable::DurableCallError::TimedOut));
             }
-            let deadline = registration.deadline;
-            match core::mem::replace(&mut registration.phase, Phase::Answered) {
+            let deadline = in_flight.deadline;
+            match core::mem::replace(&mut in_flight.phase, Phase::Answered) {
+                Phase::Armed => {
+                    Box::pin(self.arm_follow_capture(durable, in_flight, source, on_event)).await?;
+                }
                 Phase::Requested {
-                    spec,
                     catalog,
                     tables,
                     names,
                 } => {
-                    let names: Vec<(&str, &str)> = names
-                        .iter()
-                        .map(|(schema, table)| (schema.as_str(), table.as_str()))
-                        .collect();
-                    let capture = source.capture_aligned(&names);
-                    let wake = Arc::clone(&self.registration_wake);
-                    let done = Arc::new(AtomicBool::new(false));
-                    let task = tokio::spawn({
-                        let done = Arc::clone(&done);
-                        async move {
-                            let captured =
-                                crate::durable::read_capture(capture, &catalog, &tables).await;
-                            // The loop woken here may find the task not yet finished, so it reads this flag instead.
-                            done.store(true, Ordering::Release);
-                            wake.notify_one();
-                            captured
-                        }
-                    });
-                    registration.phase = Phase::Capturing { spec, task, done };
+                    in_flight.phase = self.start_capture(source, catalog, tables, &names);
                     return Ok(Read::Live(Some(deadline)));
                 }
-                Phase::Capturing { spec, task, done }
+                Phase::Capturing { task, done }
                     if !done.load(Ordering::Acquire) && !task.is_finished() =>
                 {
-                    registration.phase = Phase::Capturing { spec, task, done };
+                    if matches!(in_flight.purpose, Purpose::Follow(_))
+                        && tokio::time::Instant::now() >= deadline
+                    {
+                        task.abort();
+                        Box::pin(self.follow_capture_failed(
+                            durable,
+                            in_flight,
+                            &"the capture did not reach its consistent point before its deadline",
+                            true,
+                            on_event,
+                        ))
+                        .await?;
+                        continue;
+                    }
+                    in_flight.phase = Phase::Capturing { task, done };
                     return Ok(Read::Live(Some(deadline)));
                 }
-                Phase::Capturing { spec, task, .. } => match task.await {
-                    Ok(Ok(captured)) => registration.phase = Phase::Captured { spec, captured },
-                    Ok(Err(error)) => {
-                        registration.answer(Err(crate::durable::DurableCallError::Capture(error)));
+                Phase::Capturing { task, .. } => match task.await {
+                    Ok(captured) => {
+                        Box::pin(self.capture_ended(durable, in_flight, captured, on_event))
+                            .await?;
                     }
                     Err(error) => std::panic::resume_unwind(error.into_panic()),
                 },
-                Phase::Captured { spec, captured } => {
+                Phase::Captured(captured) => {
                     let boundary = captured.boundary;
-                    while let Some(deferred) = registration.deferred.front_mut() {
+                    if matches!(in_flight.purpose, Purpose::Follow(_)) {
+                        match Box::pin(
+                            self.follow_when_reached::<Src>(durable, in_flight, captured, on_event),
+                        )
+                        .await?
+                        {
+                            Some(read) => return Ok(read),
+                            None => continue,
+                        }
+                    }
+                    while let Some(deferred) = in_flight.deferred.front_mut() {
                         let item = SourceItem::<PgChangeEvent, PgCommit, Src::Relation>::Commit(
                             deferred.commit,
                         );
                         if Src::at_or_past(&item, boundary) {
                             break;
                         }
-                        Box::pin(self.finish_deferred(durable, deferred, source, on_event)).await?;
-                        registration.deferred.pop_front();
+                        let finished =
+                            Box::pin(self.finish_deferred(durable, deferred, source, on_event))
+                                .await;
+                        if let Err(error) = finished {
+                            in_flight.phase = Phase::Captured(captured);
+                            return Err(error);
+                        }
+                        in_flight.deferred.pop_front();
                     }
-                    if registration.deferred.is_empty() {
-                        registration.phase = Phase::Captured { spec, captured };
+                    if in_flight.deferred.is_empty() {
+                        in_flight.phase = Phase::Captured(captured);
                         return Ok(Read::Before { boundary, deadline });
                     }
                     // A deferred commit at or past the consistent point proves every commit below it delivered.
-                    Box::pin(self.admit(durable, registration, spec, captured)).await;
+                    Box::pin(self.admit(durable, in_flight, captured)).await;
                 }
                 Phase::Answered => {
-                    while let Some(deferred) = registration.deferred.front_mut() {
-                        Box::pin(self.finish_deferred(durable, deferred, source, on_event)).await?;
-                        registration.deferred.pop_front();
-                    }
+                    Box::pin(self.fold_deferred(durable, in_flight, source, on_event)).await?;
                     *slot = None;
                     return Ok(Read::Live(None));
                 }
@@ -5608,38 +5625,161 @@ where
         }
     }
 
-    /// Admit the captured registration in flight, once the feed delivered every commit below its consistent point.
-    async fn admit_registration(&self) {
-        use crate::registration::Phase;
-        let Some(durable) = self.durable.get() else {
-            return;
-        };
-        let mut slot = self.registration.lock().await;
-        let Some(registration) = slot.as_mut() else {
-            return;
-        };
-        match core::mem::replace(&mut registration.phase, Phase::Answered) {
-            Phase::Captured { spec, captured } => {
-                Box::pin(self.admit(durable, registration, spec, captured)).await;
-            }
-            phase => registration.phase = phase,
+    /// Fold every commit the settled capture in flight deferred, resuming the delivery a follow's failed captures paused.
+    async fn fold_deferred<Src>(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        source: &mut Src,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError>
+    where
+        Src: CdcSource<Event = PgChangeEvent, Commit = PgCommit>,
+        Src::Error: core::fmt::Display,
+    {
+        while let Some(deferred) = in_flight.deferred.front_mut() {
+            Box::pin(self.finish_deferred(durable, deferred, source, on_event)).await?;
+            in_flight.deferred.pop_front();
         }
+        if let crate::registration::Purpose::Follow(follow) = &in_flight.purpose
+            && follow.paused
+        {
+            self.broadcast_control(ControlMessage::DeliveryResumed)
+                .await;
+        }
+        Ok(())
     }
 
-    /// Admit `spec` from `captured` at the engine's boundary and answer the registration's caller, refusing it when drift refused a table it reads.
+    /// Take the outcome of the capture in flight, failing an admission's caller or retrying a follow's capture when it failed.
+    async fn capture_ended(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        captured: Result<crate::durable::Captured, crate::durable::CaptureError>,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        use crate::registration::{Phase, Purpose};
+        match (captured, &mut in_flight.purpose) {
+            (Ok(captured), Purpose::Admission(_)) => in_flight.phase = Phase::Captured(captured),
+            (Ok(captured), Purpose::Follow(follow)) => {
+                follow.failures = 0;
+                if core::mem::take(&mut follow.paused) {
+                    self.broadcast_control(ControlMessage::DeliveryResumed)
+                        .await;
+                }
+                in_flight.phase = Phase::Captured(captured);
+            }
+            (Err(error), Purpose::Admission(_)) => {
+                in_flight.answer(Err(crate::durable::DurableCallError::Capture(error)));
+            }
+            (Err(error), Purpose::Follow(_)) => {
+                let transient = error.is_transient();
+                Box::pin(
+                    self.follow_capture_failed(durable, in_flight, &error, transient, on_event),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow from `captured` once a deferred commit at or past its consistent point proves every commit below it delivered, or answer the read toward it.
+    async fn follow_when_reached<Src: crate::durable::AlignedFeed>(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        captured: crate::durable::Captured,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<Option<crate::registration::Read>, SessionError> {
+        let boundary = captured.boundary;
+        let reached = in_flight.deferred.back().is_some_and(|deferred| {
+            Src::at_or_past(
+                &SourceItem::<PgChangeEvent, PgCommit, Src::Relation>::Commit(deferred.commit),
+                boundary,
+            )
+        });
+        if reached {
+            Box::pin(self.follow_captured::<Src>(durable, in_flight, captured, on_event)).await?;
+            return Ok(None);
+        }
+        in_flight.phase = crate::registration::Phase::Captured(captured);
+        // A follow reads on toward its consistent point however long the feed takes.
+        let deadline = tokio::time::Instant::now() + durable.lock().await.capture_deadline();
+        Ok(Some(crate::registration::Read::Before {
+            boundary,
+            deadline,
+        }))
+    }
+
+    /// Start capturing `tables`, stored as `names`, on a task of its own that wakes the loop once done.
+    fn start_capture<Src: crate::durable::AlignedFeed>(
+        &self,
+        source: &mut Src,
+        catalog: Box<subql::ParserDB>,
+        tables: Vec<subql::TableId>,
+        names: &[(String, String)],
+    ) -> crate::registration::Phase {
+        let names: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(schema, table)| (schema.as_str(), table.as_str()))
+            .collect();
+        let capture = source.capture_aligned(&names);
+        let wake = Arc::clone(&self.registration_wake);
+        let done = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let done = Arc::clone(&done);
+            async move {
+                let captured = crate::durable::read_capture(capture, &catalog, &tables).await;
+                // The loop woken here may find the task not yet finished, so it reads this flag instead.
+                done.store(true, Ordering::Release);
+                wake.notify_one();
+                captured
+            }
+        });
+        crate::registration::Phase::Capturing { task, done }
+    }
+
+    /// Serve the captured admission or follow in flight, once the feed delivered every commit below its consistent point.
+    async fn serve_captured<Src: crate::durable::AlignedFeed>(
+        &self,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        use crate::registration::{Phase, Purpose};
+        let Some(durable) = self.durable.get() else {
+            return Ok(());
+        };
+        let mut slot = self.in_flight.lock().await;
+        let Some(in_flight) = slot.as_mut() else {
+            return Ok(());
+        };
+        match core::mem::replace(&mut in_flight.phase, Phase::Answered) {
+            Phase::Captured(captured) if matches!(in_flight.purpose, Purpose::Follow(_)) => {
+                Box::pin(self.follow_captured::<Src>(durable, in_flight, captured, on_event))
+                    .await?;
+            }
+            Phase::Captured(captured) => Box::pin(self.admit(durable, in_flight, captured)).await,
+            phase => in_flight.phase = phase,
+        }
+        Ok(())
+    }
+
+    /// Admit the registration in flight from `captured` at the engine's boundary and answer its caller, refusing it when drift refused a table it reads.
     async fn admit(
         &self,
         durable: &Mutex<crate::durable::DurableHost>,
-        registration: &mut crate::registration::Registration,
-        spec: subql::SubscriptionRequest<subql::DefaultIds, Postgres>,
+        in_flight: &mut crate::registration::InFlight,
         captured: crate::durable::Captured,
     ) {
-        let outcome = if registration.lapsed() {
+        let lapsed = in_flight.lapsed();
+        let crate::registration::Purpose::Admission(admission) = &in_flight.purpose else {
+            return;
+        };
+        let outcome = if lapsed {
             Err(crate::durable::DurableCallError::TimedOut)
         } else {
             // Checked under the host's lock, which a refusal's retirement takes after recording the table.
             let mut host = durable.lock().await;
-            match registration
+            match admission
                 .registrant
                 .tables
                 .iter()
@@ -5650,17 +5790,277 @@ where
                 )),
                 None => {
                     host.admit(
-                        &registration.registrant,
-                        spec,
+                        &admission.registrant,
+                        admission.spec.clone(),
                         captured.tables,
-                        registration.generation,
+                        admission.generation,
                         || async move { self.materializer.lock().await.durable_compiler() },
                     )
                     .await
                 }
             }
         };
-        registration.answer(outcome);
+        in_flight.answer(outcome);
+    }
+
+    /// Fold the commits the follow in flight deferred before its notice, under the RLS policies the engine judges by, then ask the engine which tables the edited ones read, following at once when none.
+    ///
+    /// The phase stays armed when this fails, so the follow starts over.
+    async fn arm_follow_capture<Src>(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        source: &mut Src,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError>
+    where
+        Src: crate::durable::AlignedFeed,
+        Src::Error: core::fmt::Display,
+    {
+        use crate::registration::{Phase, Purpose};
+        let Purpose::Follow(follow) = &mut in_flight.purpose else {
+            return Ok(());
+        };
+        while follow.prior > 0
+            && let Some(deferred) = in_flight.deferred.front_mut()
+        {
+            if let Err(error) =
+                Box::pin(self.finish_deferred(durable, deferred, source, on_event)).await
+            {
+                in_flight.phase = Phase::Armed;
+                return Err(error);
+            }
+            in_flight.deferred.pop_front();
+            follow.prior -= 1;
+        }
+        let (tables, deadline) = {
+            let mut host = durable.lock().await;
+            // A replaced or restored engine was built by a compiler judging by the edited RLS policies.
+            if host.generation() != follow.generation {
+                return Ok(());
+            }
+            match host.follow_dependencies(Arc::clone(&follow.database)) {
+                Ok(tables) => (
+                    tables,
+                    tokio::time::Instant::now() + host.capture_deadline(),
+                ),
+                Err(error) => {
+                    in_flight.phase = Phase::Armed;
+                    return Err(error.into());
+                }
+            }
+        };
+        if tables.is_empty() {
+            return self
+                .follow_from(durable, in_flight, Vec::new(), on_event)
+                .await;
+        }
+        let catalog = self.materializer.lock().await.catalog().clone();
+        match crate::durable::capture_names(&catalog, &tables) {
+            Ok(names) => {
+                in_flight.deadline = deadline;
+                in_flight.phase = Phase::Requested {
+                    catalog: Box::new(catalog),
+                    tables,
+                    names,
+                };
+                Ok(())
+            }
+            Err(error) => self.follow_refused(durable, in_flight, &error).await,
+        }
+    }
+
+    /// Follow from `captured`, rewound to the engine's boundary through the commits deferred below its consistent point.
+    async fn follow_captured<Src: crate::durable::AlignedFeed>(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        captured: crate::durable::Captured,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        let mut at = None;
+        let mut events = Vec::new();
+        for deferred in &in_flight.deferred {
+            let item =
+                SourceItem::<PgChangeEvent, PgCommit, Src::Relation>::Commit(deferred.commit);
+            if Src::at_or_past(&item, captured.boundary) {
+                break;
+            }
+            at = Some(deferred.commit.position());
+            events.extend(deferred.events.iter().cloned());
+        }
+        let rewound = {
+            let host = durable.lock().await;
+            let Some(at) = at.or_else(|| host.engine().map(|engine| *engine.checkpoint_position()))
+            else {
+                in_flight.phase = crate::registration::Phase::Armed;
+                return Err(crate::durable::DurableHostError::Unsettled.into());
+            };
+            host.rewind(captured.tables, &at, &events)
+        };
+        match rewound {
+            Ok(tables) => self.follow_from(durable, in_flight, tables, on_event).await,
+            Err(error) => self.follow_refused(durable, in_flight, &error).await,
+        }
+    }
+
+    /// Follow the edited RLS policies from `tables`, the rows at the engine's boundary of the tables they read, retrying a transient store failure with delivery paused, and tell the owners of the waking queries the follow retired.
+    ///
+    /// A follow whose tables changed meanwhile, or that failed, is armed again.
+    async fn follow_from(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        tables: Vec<subql::ReplayTable<Postgres>>,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        use crate::durable::{DurableHostError, Followed};
+        use crate::registration::{Phase, Purpose};
+        let Purpose::Follow(follow) = &in_flight.purpose else {
+            return Ok(());
+        };
+        let mut backoff = self.read_retry.start();
+        let mut paused = false;
+        // Held across the retries, so no acknowledgement or removal lands between a failed write and its settling.
+        let mut host = durable.lock().await;
+        let followed = loop {
+            match Box::pin(host.follow(
+                Arc::clone(&follow.database),
+                tables.clone(),
+                follow.generation,
+                self.materializer.lock().await.durable_compiler(),
+                || async move { self.materializer.lock().await.durable_compiler() },
+            ))
+            .await
+            {
+                Err(DurableHostError::Store(error)) if error.is_transient() => {
+                    let wait = backoff
+                        .next_wait()
+                        .unwrap_or_else(|| self.read_retry.max_backoff());
+                    if !paused {
+                        self.broadcast_control(ControlMessage::DeliveryPaused {
+                            cause: PauseCause::DatabaseUnreachable,
+                        })
+                        .await;
+                        paused = true;
+                    }
+                    on_event(ReconnectEvent::ReadRetrying {
+                        attempt: backoff.attempt(),
+                        backoff: wait,
+                        error: &error.to_string(),
+                    });
+                    tokio::time::sleep(wait).await;
+                }
+                followed => break followed,
+            }
+        };
+        let retired = host.take_retired();
+        drop(host);
+        waking::tell_retired(&self.sessions, retired).await;
+        if paused {
+            self.broadcast_control(ControlMessage::DeliveryResumed)
+                .await;
+        }
+        match followed {
+            // The kept waking queries now read the tables the edited RLS policies name, some of which drift may have refused.
+            Ok(Followed::Persisted) if !self.refused.tables().is_empty() => {
+                Box::pin(self.retire_refused_readers()).await
+            }
+            Ok(Followed::Persisted | Followed::Superseded) => Ok(()),
+            Ok(Followed::Uncaptured(_)) => {
+                in_flight.phase = Phase::Armed;
+                Ok(())
+            }
+            Err(error) => {
+                in_flight.phase = Phase::Armed;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Retry the follow's capture after `error` with the read backoff, delivery paused and the feed unread meanwhile, or replace the engine when capturing again cannot help.
+    async fn follow_capture_failed(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        error: &(dyn core::fmt::Display + Sync),
+        transient: bool,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError> {
+        use crate::registration::{Phase, Purpose};
+        if !transient {
+            return self.follow_refused(durable, in_flight, error).await;
+        }
+        let Purpose::Follow(follow) = &mut in_flight.purpose else {
+            return Ok(());
+        };
+        follow.failures = follow.failures.saturating_add(1);
+        let wait = self.read_retry.backoff(follow.failures);
+        if !follow.paused {
+            self.broadcast_control(ControlMessage::DeliveryPaused {
+                cause: PauseCause::DatabaseUnreachable,
+            })
+            .await;
+            follow.paused = true;
+        }
+        on_event(ReconnectEvent::ReadRetrying {
+            attempt: follow.failures,
+            backoff: wait,
+            error: &error.to_string(),
+        });
+        tokio::time::sleep(wait).await;
+        in_flight.phase = Phase::Armed;
+        Ok(())
+    }
+
+    /// Retire every waking query as `policies_changed` into a fresh engine judging by the edited RLS policies, since the follow cannot be built from a capture, and tell their owners.
+    async fn follow_refused(
+        &self,
+        durable: &Mutex<crate::durable::DurableHost>,
+        in_flight: &mut crate::registration::InFlight,
+        error: &(dyn core::fmt::Display + Sync),
+    ) -> Result<(), SessionError> {
+        tracing::error!(
+            %error,
+            "the waking queries cannot follow the edited RLS policies, so every one retires"
+        );
+        let compiler = self.materializer.lock().await.durable_compiler();
+        let mut host = durable.lock().await;
+        let replaced = host
+            .replace_retiring(compiler, crate::durable::Retirement::PoliciesChanged)
+            .await;
+        let retired = host.take_retired();
+        drop(host);
+        waking::tell_retired(&self.sessions, retired).await;
+        if let Err(error) = replaced {
+            in_flight.phase = crate::registration::Phase::Armed;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Follow `database` from this edit's notice, deferring every later commit until the durable engine follows it.
+    async fn arm_follow(&self, database: Arc<crate::rules::LiveDatabase>, changed: &[String]) {
+        let Some(durable) = self.durable.get() else {
+            return;
+        };
+        let mut slot = self.in_flight.lock().await;
+        let generation = {
+            let mut host = durable.lock().await;
+            host.edited(changed.iter().cloned());
+            host.generation()
+        };
+        if let Some(in_flight) = slot.as_mut() {
+            in_flight.rearm(database, generation);
+        } else {
+            // A registration holding the turn finds the slot taken and answers superseded.
+            let turn = Arc::clone(&self.registration_turn).try_lock_owned().ok();
+            *slot = Some(crate::registration::InFlight::follow(
+                database, generation, turn,
+            ));
+        }
+        drop(slot);
+        self.registration_wake.notify_one();
     }
 
     /// Record `commit` as the log's last, through the durable engine's receipt when one is hosted, pausing delivery while the receipt cannot be written.
@@ -5975,6 +6375,9 @@ where
                 let stored = self.oplog.rules_fingerprints().await.map_err(oplog_err)?;
                 let changed =
                     crate::rules::changed_fingerprints(&stored, &documents, &fingerprints);
+                if let Some(durable) = self.durable.get() {
+                    durable.lock().await.edited(changed.iter().cloned());
+                }
                 self.record_rules(&changed, &fingerprints).await?;
                 self.materializer.lock().await.follow_access_rules(database);
                 Ok(())
@@ -6100,6 +6503,7 @@ where
                 });
             }
         }
+        self.arm_follow(Arc::clone(&database), &changed).await;
         follower.accept(live, database);
         Ok(())
     }

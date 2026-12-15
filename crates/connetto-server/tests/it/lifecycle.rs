@@ -86,6 +86,16 @@ pub(super) async fn builder_over_owned(
     fixture: &Fixture,
     port: u16,
 ) -> (ServerBuilder, MockOauth, TempDir) {
+    builder_over_schema(fixture, port, OWNED_PG_DDL, OWNED_POLICIES).await
+}
+
+/// The one-construction-path server over the schema `ddl` with the policies `policies`, whose `owned` table is writable.
+pub(super) async fn builder_over_schema(
+    fixture: &Fixture,
+    port: u16,
+    ddl: &str,
+    policies: &str,
+) -> (ServerBuilder, MockOauth, TempDir) {
     let url = fixture.admin_url().to_owned();
     let reader = with_user_url(&url, "app_reader", "app_reader");
     let idp = MockOauth::start().await;
@@ -107,8 +117,8 @@ pub(super) async fn builder_over_owned(
     let builder = ServerBuilder::new(
         Database::new(url, reader),
         ServerSchema::new(
-            OWNED_PG_DDL,
-            OWNED_POLICIES,
+            ddl,
+            policies,
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ),
