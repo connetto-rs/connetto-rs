@@ -5,7 +5,7 @@ use connetto_server::builder::{
 };
 use connetto_server::defaults::ConnettoDefaults;
 use connetto_server::rules::{Rules, SetupError};
-use connetto_server::{DefaultAuthHooks, Materializer, OidcProviderConfig, Registration};
+use connetto_server::{DefaultAuthHooks, Materializer, OidcProviderConfig};
 use connetto_test_harness::{
     FIXTURE_READER, FIXTURE_ROLES, Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET,
     MOCK_OAUTH_PROVIDER, MockOauth, OPLOG_TABLE, PUBLICATION, SLOT, isolated_session_keyring,
@@ -47,14 +47,13 @@ fn an_audit_declaration_without_a_final_delimiter_registers_receipts() {
         .with_audit_schema::<unterminated::ConnettoAudit>()
         .build()
         .expect("the catalog builds");
-    let receipt = materializer
+    materializer
         .register(
             1,
             "SELECT writer, seq FROM auth_events \
              WHERE op = 'write_couriered' AND writer = 7 AND seq = 8",
         )
         .expect("the private receipt query registers");
-    assert!(matches!(receipt, Registration::Computed(_)));
     Rules::of::<String, unterminated::Deployment>(schema.documents(), false)
         .expect("authorization accepts the same audit declaration");
 }

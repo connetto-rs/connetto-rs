@@ -10,8 +10,10 @@ use connetto_core::messages::{
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport as _};
 use connetto_core::version::PROTOCOL_VERSION;
-use connetto_server::audit::{AuthEvent, AuthOp, ConnettoAuditSchema};
+use connetto_server::audit::{AuthEvent, AuthOp, ConnettoAuditSchema, MintedKey};
+use connetto_server::authn::schema::Statement;
 use connetto_server::defaults::{_connetto_writers, ConnettoAudit};
+use connetto_server::schema::ConnettoSchema;
 use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource,
     ReconnectEvent, ReconnectPolicy, ResumePoint, SessionManager, loopback, pg_write_target,
@@ -32,7 +34,58 @@ use super::writer_shared::{PG_DDL, seed_notes, writable_catalog};
 
 const BOUND: Duration = Duration::from_secs(30);
 const AUTHOR: [u8; 32] = [41; 32];
-type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, PgReadConnector>;
+type Manager<D> = SessionManager<PgSnapshotSource, RosterAuth, D, PgReadConnector>;
+
+/// The default audit catalog with a receipt filter subql answers by a server read.
+struct ServerReadAudit;
+
+impl ConnettoAuditSchema for ServerReadAudit {
+    const TABLES: &'static [&'static str] = ConnettoAudit::TABLES;
+    const CATALOG_DDL: &'static str = ConnettoAudit::CATALOG_DDL;
+    const COURIER_RECEIPT_FILTER_SQL: &'static str = "SELECT writer, seq FROM auth_events \
+         WHERE op::text = 'write_couriered' AND writer = $1 AND seq = $2";
+    type RowKey = <ConnettoAudit as ConnettoAuditSchema>::RowKey;
+    type Insert = <ConnettoAudit as ConnettoAuditSchema>::Insert;
+
+    fn row_key(values: &[subql::backend::Value<subql::backend::Postgres>]) -> Option<Self::RowKey> {
+        ConnettoAudit::row_key(values)
+    }
+
+    fn audit_insert(event: AuthEvent) -> Self::Insert {
+        ConnettoAudit::audit_insert(event)
+    }
+
+    fn minted_by(
+        conn: &mut AsyncPgConnection,
+        sessions: Vec<SessionId>,
+    ) -> Statement<'_, Vec<MintedKey<Self::RowKey>>> {
+        ConnettoAudit::minted_by(conn, sessions)
+    }
+
+    fn courier_receipts<'c>(
+        conn: &'c mut AsyncPgConnection,
+        viewer: &'c rosetta_uuid::Uuid,
+        writer: i64,
+        sequences: &'c [i64],
+    ) -> Statement<'c, Vec<i64>> {
+        ConnettoAudit::courier_receipts(conn, viewer, writer, sequences)
+    }
+}
+
+/// The default deployment whose receipt filters are server reads.
+struct ServerReadDeployment;
+
+impl ConnettoSchema for ServerReadDeployment {
+    type Auth = <ConnettoDefaults as ConnettoSchema>::Auth;
+    type Writers = <ConnettoDefaults as ConnettoSchema>::Writers;
+    type Audit = ServerReadAudit;
+    type Bans = <ConnettoDefaults as ConnettoSchema>::Bans;
+    type Push = <ConnettoDefaults as ConnettoSchema>::Push;
+    type Enrolments = <ConnettoDefaults as ConnettoSchema>::Enrolments;
+    type Bots = <ConnettoDefaults as ConnettoSchema>::Bots;
+    #[cfg(feature = "content")]
+    type Files = <ConnettoDefaults as ConnettoSchema>::Files;
+}
 
 async fn bounded<T>(id: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(BOUND, future)
@@ -40,9 +93,9 @@ async fn bounded<T>(id: &str, future: impl Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("deadline elapsed for {id}"))
 }
 
-struct Harness {
+struct Harness<D: ConnettoSchema = ConnettoDefaults> {
     fixture: Fixture,
-    manager: Arc<Manager>,
+    manager: Arc<Manager<D>>,
     writer: i64,
     ingest: JoinHandle<()>,
     reconnects: mpsc::UnboundedReceiver<&'static str>,
@@ -52,7 +105,7 @@ struct Harness {
     reconnect_gate: Arc<tokio::sync::Semaphore>,
 }
 
-impl Drop for Harness {
+impl<D: ConnettoSchema> Drop for Harness<D> {
     fn drop(&mut self) {
         self.ingest.abort();
     }
@@ -74,6 +127,13 @@ async fn author_writer(fixture: &Fixture) -> i64 {
 
 impl Harness {
     async fn new() -> Self {
+        Self::of().await
+    }
+}
+
+impl<D: ConnettoSchema> Harness<D> {
+    /// A harness serving deployment `D`.
+    async fn of() -> Self {
         bounded("audit fixture", async {
             let fixture = Fixture::acquire().await;
             seed_notes(&fixture).await;
@@ -86,7 +146,7 @@ impl Harness {
             let receipts_pool = isolated_pool(fixture.admin_url()).await;
             let manager = ManagerBuilder::new(
                 Materializer::builder(&ddl)
-                    .with_audit_schema::<ConnettoAudit>()
+                    .with_audit_schema::<D::Audit>()
                     .with_write_catalog(writable_catalog())
                     .with_read_connector(PgReadConnector::with_session_setup(reads.clone()))
                     .build()
@@ -98,8 +158,7 @@ impl Harness {
                     .and_the_unnamed_caller(),
                 Arc::new(TestGrantChecker),
                 PgReadConnector::with_session_setup(reads.clone()),
-                pg_write_target::<ConnettoDefaults>(receipts_pool.clone(), &ddl)
-                    .expect("write target"),
+                pg_write_target::<D>(receipts_pool.clone(), &ddl).expect("write target"),
             )
             .build();
             let (events, reconnects) = mpsc::unbounded_channel();
@@ -680,7 +739,7 @@ async fn a_transient_typed_reread_retains_its_delivery_until_ingest_recovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn computed_read_recovery_drains_the_retained_audit_delivery() {
-    let mut h = Harness::new().await;
+    let mut h = Harness::<ServerReadDeployment>::of().await;
     let mut client = h.client("computed-recovery", Some("bob")).await;
     register(&mut client, request("computed-recovery", &[1], 10_000)).await;
     let reads = h.reads.clone();
@@ -738,7 +797,7 @@ async fn permanent_typed_read_failure_closes_the_question_and_refuses_new_observ
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_permanent_computed_failure_closes_and_releases_its_question() {
-    let mut h = Harness::new().await;
+    let mut h = Harness::<ServerReadDeployment>::of().await;
     let mut client = h.client("computed-failure", Some("alice")).await;
     register(&mut client, request("computed-failure", &[1], 10_000)).await;
     let reads = h.reads.clone();
