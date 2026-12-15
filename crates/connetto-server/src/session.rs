@@ -5914,26 +5914,69 @@ where
         tables: Vec<subql::ReplayTable<Postgres>>,
         on_event: &mut impl FnMut(ReconnectEvent<'_>),
     ) -> Result<(), SessionError> {
-        use crate::durable::{DurableHostError, Followed};
+        use crate::durable::Followed;
         use crate::registration::{Phase, Purpose};
         let Purpose::Follow(follow) = &in_flight.purpose else {
             return Ok(());
         };
+        let tables = &tables;
+        let followed = self
+            .retrying_durable(durable, on_event, |mut host| {
+                Box::pin(async move {
+                    let judge = self.materializer.lock().await.durable_compiler();
+                    let followed = Box::pin(host.follow(
+                        Arc::clone(&follow.database),
+                        tables.clone(),
+                        follow.generation,
+                        judge,
+                        || async move { self.materializer.lock().await.durable_compiler() },
+                    ))
+                    .await;
+                    (host, followed)
+                })
+            })
+            .await;
+        match followed {
+            // The kept waking queries now read the tables the edited RLS policies name, some of which drift may have refused.
+            Ok(Followed::Persisted) if !self.refused.tables().is_empty() => {
+                Box::pin(self.retire_refused_readers()).await
+            }
+            Ok(Followed::Persisted | Followed::Superseded) => Ok(()),
+            Ok(Followed::Uncaptured(_)) => {
+                in_flight.phase = Phase::Armed;
+                Ok(())
+            }
+            Err(error) => {
+                in_flight.phase = Phase::Armed;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Run `attempt` on the durable host until the store stops failing transiently, delivery paused and retried on the read backoff meanwhile, then tell the owners of the waking queries it retired.
+    async fn retrying_durable<'host, T>(
+        &self,
+        durable: &'host Mutex<crate::durable::DurableHost>,
+        on_event: &mut impl FnMut(ReconnectEvent<'_>),
+        mut attempt: impl FnMut(
+            tokio::sync::MutexGuard<'host, crate::durable::DurableHost>,
+        ) -> crate::authn::provider::BoxFuture<
+            'host,
+            (
+                tokio::sync::MutexGuard<'host, crate::durable::DurableHost>,
+                Result<T, crate::durable::DurableHostError>,
+            ),
+        >,
+    ) -> Result<T, crate::durable::DurableHostError> {
         let mut backoff = self.read_retry.start();
         let mut paused = false;
         // Held across the retries, so no acknowledgement or removal lands between a failed write and its settling.
         let mut host = durable.lock().await;
-        let followed = loop {
-            match Box::pin(host.follow(
-                Arc::clone(&follow.database),
-                tables.clone(),
-                follow.generation,
-                self.materializer.lock().await.durable_compiler(),
-                || async move { self.materializer.lock().await.durable_compiler() },
-            ))
-            .await
-            {
-                Err(DurableHostError::Store(error)) if error.is_transient() => {
+        let settled = loop {
+            let (held, attempted) = attempt(host).await;
+            host = held;
+            match attempted {
+                Err(crate::durable::DurableHostError::Store(error)) if error.is_transient() => {
                     let wait = backoff
                         .next_wait()
                         .unwrap_or_else(|| self.read_retry.max_backoff());
@@ -5951,7 +5994,7 @@ where
                     });
                     tokio::time::sleep(wait).await;
                 }
-                followed => break followed,
+                settled => break settled,
             }
         };
         let retired = host.take_retired();
@@ -5961,21 +6004,7 @@ where
             self.broadcast_control(ControlMessage::DeliveryResumed)
                 .await;
         }
-        match followed {
-            // The kept waking queries now read the tables the edited RLS policies name, some of which drift may have refused.
-            Ok(Followed::Persisted) if !self.refused.tables().is_empty() => {
-                Box::pin(self.retire_refused_readers()).await
-            }
-            Ok(Followed::Persisted | Followed::Superseded) => Ok(()),
-            Ok(Followed::Uncaptured(_)) => {
-                in_flight.phase = Phase::Armed;
-                Ok(())
-            }
-            Err(error) => {
-                in_flight.phase = Phase::Armed;
-                Err(error.into())
-            }
-        }
+        settled
     }
 
     /// Retry the follow's capture after `error` with the read backoff, delivery paused and the feed unread meanwhile, or replace the engine when capturing again cannot help.
@@ -6072,46 +6101,18 @@ where
         let Some(durable) = self.durable.get() else {
             return self.oplog.record_commit(commit).await.map_err(oplog_err);
         };
-        let mut backoff = self.read_retry.start();
-        let mut paused = false;
-        // Held across the retries, so no acknowledgement or removal lands between a failed write and its settling.
-        let mut host = durable.lock().await;
-        let folded = loop {
-            // Boxed, so the ingest future stays small when no durable engine is hosted.
-            match Box::pin(host.fold(commit, || async move {
-                self.materializer.lock().await.durable_compiler()
-            }))
-            .await
-            {
-                Err(crate::durable::DurableHostError::Store(error)) if error.is_transient() => {
-                    let wait = backoff
-                        .next_wait()
-                        .unwrap_or_else(|| self.read_retry.max_backoff());
-                    if !paused {
-                        self.broadcast_control(ControlMessage::DeliveryPaused {
-                            cause: PauseCause::DatabaseUnreachable,
-                        })
-                        .await;
-                        paused = true;
-                    }
-                    on_event(ReconnectEvent::ReadRetrying {
-                        attempt: backoff.attempt(),
-                        backoff: wait,
-                        error: &error.to_string(),
-                    });
-                    // The read backoff is the retry schedule itself.
-                    tokio::time::sleep(wait).await;
-                }
-                folded => break folded,
-            }
-        };
-        let retired = host.take_retired();
-        drop(host);
-        waking::tell_retired(&self.sessions, retired).await;
-        if paused {
-            self.broadcast_control(ControlMessage::DeliveryResumed)
-                .await;
-        }
+        // Boxed, so the ingest future stays small when no durable engine is hosted.
+        let folded = Box::pin(self.retrying_durable(durable, on_event, |mut host| {
+            Box::pin(async move {
+                let folded = host
+                    .fold(commit, || async move {
+                        self.materializer.lock().await.durable_compiler()
+                    })
+                    .await;
+                (host, folded)
+            })
+        }))
+        .await;
         if let crate::durable::Folded::Replaced(error) = folded? {
             tracing::error!(
                 %error,
