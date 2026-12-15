@@ -88,12 +88,11 @@ curl -fsSL "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSIO
   | tar xz -C /tmp
 install -m 0755 "/tmp/sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache
 
-echo "== Rust for $RUNNER: stable and nightly, wasm, clippy, rustfmt, llvm-tools, nextest, wasm-pack"
+echo "== Rust for $RUNNER: stable, wasm, clippy, rustfmt, llvm-tools, nextest, wasm-pack"
 sudo -u "$RUNNER" -H bash -euo pipefail <<EOF
 curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
   -c clippy -c rustfmt -c llvm-tools-preview -t wasm32-unknown-unknown
 source ~/.cargo/env
-rustup toolchain install nightly --profile minimal -c clippy -t wasm32-unknown-unknown
 curl -fsSL https://get.nexte.st/latest/linux | tar xz -C ~/.cargo/bin
 cargo install wasm-pack --locked --version $WASM_PACK_VERSION
 # Downloads live on the host, shared by every VM. Unpacked sources stay local, because builds write
