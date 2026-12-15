@@ -40,10 +40,10 @@ use connetto_core::messages::{
     ControlMessage, MutationRejectReason, WriterOutcome, WriterRef, WriterRequest,
 };
 use connetto_core::test_support::TestGrantChecker;
-use connetto_server::audit::{AuditHook, AuthEvent, AuthOp};
+use connetto_schema_sync::{connetto_courier_notices, connetto_settlements, connetto_writers};
+use connetto_server::audit::{SyncEvent, SyncHook, SyncOp};
 use connetto_server::ban::{Ban, BanError, BanFuture, BanStore, NewBan};
 use connetto_server::courier::CourierEntry;
-use connetto_server::defaults::{_connetto_courier_notices, _connetto_settled, _connetto_writers};
 use connetto_server::device_cert::{DeviceEnrolment, Enrolment};
 use connetto_server::writer_schema::{SettlePath, SettledOutcome};
 use connetto_server::{
@@ -80,7 +80,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -96,7 +96,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -160,13 +160,13 @@ pub(super) struct WriterFacts {
 
 pub(super) async fn writer_facts(pool: &Pool<AsyncPgConnection>, writer: i64) -> WriterFacts {
     let mut conn = pool.get().await.expect("admin connection");
-    let (user, frontier, head, retired) = _connetto_writers::table
-        .filter(_connetto_writers::writer.eq(writer))
+    let (user, frontier, head, retired) = connetto_writers::table
+        .filter(connetto_writers::id.eq(writer))
         .select((
-            _connetto_writers::user_id,
-            _connetto_writers::frontier,
-            _connetto_writers::head,
-            _connetto_writers::retired_at.is_not_null(),
+            connetto_writers::user_id,
+            connetto_writers::frontier,
+            connetto_writers::head,
+            connetto_writers::retired_at.is_not_null(),
         ))
         .get_result::<(Option<rosetta_uuid::Uuid>, i64, Option<Vec<u8>>, bool)>(&mut *conn)
         .await
@@ -183,29 +183,36 @@ pub(super) async fn writer_facts(pool: &Pool<AsyncPgConnection>, writer: i64) ->
 pub(super) struct SettledFacts {
     seq: i64,
     entry_hash: Vec<u8>,
-    outcome: String,
+    outcome: SettledOutcome,
     path: SettlePath,
 }
 
 pub(super) async fn settled_rows(pool: &Pool<AsyncPgConnection>, writer: i64) -> Vec<SettledFacts> {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_settled::table
-        .filter(_connetto_settled::writer.eq(writer))
+    connetto_settlements::table
+        .filter(connetto_settlements::writer_id.eq(writer))
         .select((
-            _connetto_settled::seq,
-            _connetto_settled::entry_hash,
-            _connetto_settled::outcome,
-            _connetto_settled::path,
+            connetto_settlements::seq,
+            connetto_settlements::entry_hash,
+            connetto_settlements::outcome,
+            connetto_settlements::detail,
+            connetto_settlements::path,
         ))
-        .order(_connetto_settled::seq.asc())
-        .load::<(i64, Vec<u8>, String, SettlePath)>(&mut *conn)
+        .order(connetto_settlements::seq.asc())
+        .load::<(
+            i64,
+            Vec<u8>,
+            connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome,
+            Option<serde_json::Value>,
+            SettlePath,
+        )>(&mut *conn)
         .await
         .expect("read the settled rows")
         .into_iter()
-        .map(|(seq, entry_hash, outcome, path)| SettledFacts {
+        .map(|(seq, entry_hash, outcome, detail, path)| SettledFacts {
             seq,
             entry_hash,
-            outcome,
+            outcome: SettledOutcome::from_columns(outcome, detail).expect("stored outcome"),
             path,
         })
         .collect()
@@ -213,11 +220,11 @@ pub(super) async fn settled_rows(pool: &Pool<AsyncPgConnection>, writer: i64) ->
 
 /// Collects the audit events the guard emits, in order.
 #[derive(Default)]
-pub(super) struct Captured(Arc<Mutex<Vec<AuthEvent>>>);
+pub(super) struct Captured(Arc<Mutex<Vec<SyncEvent>>>);
 
 impl Captured {
     /// A fresh sink with its audit hook.
-    fn new() -> (Self, AuditHook) {
+    fn new() -> (Self, SyncHook) {
         let captured = Self::default();
         let sink = Arc::clone(&captured.0);
         let hook = Arc::new(move |event| sink.lock().push(event));
@@ -225,21 +232,21 @@ impl Captured {
     }
 
     /// The writer-state events, `write_forked` and `write_redelivered`.
-    fn write_events(&self) -> Vec<AuthEvent> {
+    fn write_events(&self) -> Vec<SyncEvent> {
         self.0
             .lock()
             .iter()
-            .filter(|event| matches!(event.op, AuthOp::WriteForked | AuthOp::WriteRedelivered))
+            .filter(|event| matches!(event.op, SyncOp::WriteForked | SyncOp::WriteRedelivered))
             .cloned()
             .collect()
     }
 
     /// The `write_couriered` events, the ones a courier range settled.
-    pub(super) fn couriered_events(&self) -> Vec<AuthEvent> {
+    pub(super) fn couriered_events(&self) -> Vec<SyncEvent> {
         self.0
             .lock()
             .iter()
-            .filter(|event| matches!(event.op, AuthOp::WriteCouriered))
+            .filter(|event| matches!(event.op, SyncOp::WriteCouriered))
             .cloned()
             .collect()
     }
@@ -510,9 +517,9 @@ pub(super) fn entries(outcome: CourierOutcome) -> Vec<(u64, CourierEntryOutcome)
 /// The writer row of `key_id`, `None` when the key holds none.
 pub(super) async fn writer_row(pool: &Pool<AsyncPgConnection>, key_id: [u8; 32]) -> Option<i64> {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(key_id.to_vec()))
-        .select(_connetto_writers::writer)
+    connetto_writers::table
+        .filter(connetto_writers::device_key.eq(key_id.to_vec()))
+        .select(connetto_writers::id)
         .get_result(&mut *conn)
         .await
         .optional()
@@ -522,7 +529,7 @@ pub(super) async fn writer_row(pool: &Pool<AsyncPgConnection>, key_id: [u8; 32])
 /// How many settled records stand across every writer.
 pub(super) async fn settled_count(pool: &Pool<AsyncPgConnection>) -> i64 {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_settled::table
+    connetto_settlements::table
         .count()
         .get_result(&mut *conn)
         .await
@@ -591,7 +598,7 @@ pub(super) fn audited_guard() -> (Captured, Arc<RequestGuard>) {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     (captured, guard)
 }
 
@@ -683,23 +690,26 @@ pub(super) async fn settle_directly(
 /// at 1 with `head`.
 async fn seed_direct_refusal(pool: &Pool<AsyncPgConnection>, writer: i64, head: &[u8; 32]) {
     let mut conn = pool.get().await.expect("admin connection");
-    diesel::insert_into(_connetto_settled::table)
+    let (outcome, detail) = SettledOutcome::Rejected(MutationRejectReason::Unauthorized)
+        .to_columns()
+        .expect("settlement columns");
+    diesel::insert_into(connetto_settlements::table)
         .values((
-            _connetto_settled::writer.eq(writer),
-            _connetto_settled::seq.eq(1_i64),
-            _connetto_settled::entry_hash.eq(head.as_slice()),
-            _connetto_settled::previous_hash.eq(GENESIS),
-            _connetto_settled::outcome
-                .eq(SettledOutcome::Rejected(MutationRejectReason::Unauthorized).json()),
-            _connetto_settled::path.eq(SettlePath::Direct),
+            connetto_settlements::writer_id.eq(writer),
+            connetto_settlements::seq.eq(1_i64),
+            connetto_settlements::entry_hash.eq(head.as_slice()),
+            connetto_settlements::previous_hash.eq(GENESIS),
+            connetto_settlements::outcome.eq(outcome),
+            connetto_settlements::detail.eq(detail),
+            connetto_settlements::path.eq(SettlePath::Direct),
         ))
         .execute(&mut *conn)
         .await
         .expect("refusal row");
-    diesel::update(_connetto_writers::table.filter(_connetto_writers::writer.eq(writer)))
+    diesel::update(connetto_writers::table.filter(connetto_writers::id.eq(writer)))
         .set((
-            _connetto_writers::frontier.eq(1_i64),
-            _connetto_writers::head.eq(head.as_slice()),
+            connetto_writers::frontier.eq(1_i64),
+            connetto_writers::head.eq(head.as_slice()),
         ))
         .execute(&mut *conn)
         .await
@@ -879,25 +889,20 @@ async fn a_good_courier_range_settles_the_authors_entries_under_courier() {
     let rows = settled_rows(fixture.admin(), writer).await;
     assert_eq!(
         rows.iter()
-            .map(|row| (
-                row.seq,
-                row.path,
-                row.entry_hash.clone(),
-                row.outcome.as_str()
-            ))
+            .map(|row| (row.seq, row.path, row.entry_hash.clone(), &row.outcome))
             .collect::<Vec<_>>(),
         vec![
             (
                 1,
                 SettlePath::Courier,
                 range.head(1).to_vec(),
-                r#""applied""#
+                &SettledOutcome::Applied
             ),
             (
                 2,
                 SettlePath::Courier,
                 range.head(2).to_vec(),
-                r#""applied""#
+                &SettledOutcome::Applied
             ),
         ]
     );
@@ -1702,7 +1707,7 @@ async fn a_direct_reupload_of_a_courier_settled_entry_is_answered_from_the_recor
             events.len()
         );
     };
-    assert_eq!(event.op, AuthOp::WriteRedelivered);
+    assert_eq!(event.op, SyncOp::WriteRedelivered);
     assert_eq!(
         event.user_id,
         Some(connetto_test_harness::ids::user("alice"))
@@ -1914,7 +1919,7 @@ async fn a_courier_restore_answers_a_settled_original_without_reapplying() {
     let rows = settled_rows(fixture.admin(), writer_2).await;
     assert_eq!(rows.len(), 1, "the copy settles under the renewed key");
     assert_eq!(rows[0].path, SettlePath::Courier);
-    assert_eq!(rows[0].outcome, r#""applied""#);
+    assert_eq!(rows[0].outcome, SettledOutcome::Applied);
     assert_eq!(writer_facts(fixture.admin(), writer_1).await.frontier, 1);
     assert_eq!(settled_rows(fixture.admin(), writer_1).await.len(), 1);
 }
@@ -1999,7 +2004,7 @@ async fn a_courier_restore_keeps_a_refused_original_outcome() {
     let rows_2 = settled_rows(fixture.admin(), writer_2).await;
     assert_eq!(rows_2.len(), 1, "the copy settles the stored refusal");
     assert_eq!(
-        SettledOutcome::from_json(rows_2[0].outcome.as_bytes()).expect("stored refusal"),
+        rows_2[0].outcome,
         SettledOutcome::Rejected(MutationRejectReason::Unauthorized),
     );
     assert_eq!(rows_2[0].path, SettlePath::Courier);
@@ -2007,7 +2012,7 @@ async fn a_courier_restore_keeps_a_refused_original_outcome() {
     let [event] = events.as_slice() else {
         panic!("expected one cross-path audit event");
     };
-    assert_eq!(event.op, AuthOp::WriteRedelivered);
+    assert_eq!(event.op, SyncOp::WriteRedelivered);
     assert_eq!(event.path, Some(SettlePath::Direct));
     assert_eq!(event.other_path, Some(SettlePath::Courier));
     assert_eq!(writer_facts(fixture.admin(), writer_1).await.frontier, 1);
@@ -2315,7 +2320,7 @@ async fn concurrent_courier_restores_reserve_the_original_before_applying() {
         1,
         "the losing restore audits its original replay"
     );
-    assert_eq!(events[0].op, AuthOp::WriteRedelivered);
+    assert_eq!(events[0].op, SyncOp::WriteRedelivered);
 }
 
 /// A row the policy cannot judge settles nothing and is answered `Retry`,
@@ -2390,14 +2395,16 @@ async fn a_range_stops_at_a_sequence_settled_under_another_entry() {
     // The record the other path's transaction left, its frontier not yet
     // read by the range.
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    diesel::insert_into(_connetto_settled::table)
+    diesel::insert_into(connetto_settlements::table)
         .values((
-            _connetto_settled::writer.eq(writer),
-            _connetto_settled::seq.eq(1_i64),
-            _connetto_settled::entry_hash.eq([7_u8; 32].as_slice()),
-            _connetto_settled::previous_hash.eq(GENESIS),
-            _connetto_settled::outcome.eq(SettledOutcome::Applied.json()),
-            _connetto_settled::path.eq(SettlePath::Direct),
+            connetto_settlements::writer_id.eq(writer),
+            connetto_settlements::seq.eq(1_i64),
+            connetto_settlements::entry_hash.eq([7_u8; 32].as_slice()),
+            connetto_settlements::previous_hash.eq(GENESIS),
+            connetto_settlements::outcome.eq(
+                connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome::Applied,
+            ),
+            connetto_settlements::path.eq(SettlePath::Direct),
         ))
         .execute(&mut *conn)
         .await
@@ -2418,7 +2425,7 @@ async fn a_range_stops_at_a_sequence_settled_under_another_entry() {
     let [event] = events.as_slice() else {
         panic!("the fork audits once, got {}", events.len());
     };
-    assert_eq!(event.op, AuthOp::WriteForked);
+    assert_eq!(event.op, SyncOp::WriteForked);
     assert_eq!(event.seq, Some(1));
     assert_eq!(notes(fixture.admin()).await, vec![note(1, "hello", "t0")]);
     assert_eq!(settled_rows(fixture.admin(), writer).await.len(), 1);
@@ -2446,8 +2453,13 @@ async fn an_unreadable_settled_record_fails_the_range() {
     )
     .await;
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    diesel::update(_connetto_settled::table)
-        .set(_connetto_settled::outcome.eq(r#""bogus""#))
+    diesel::update(connetto_settlements::table)
+        .set((
+            connetto_settlements::outcome.eq(
+                connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome::Rejected,
+            ),
+            connetto_settlements::detail.eq(serde_json::json!({})),
+        ))
         .execute(&mut *conn)
         .await
         .expect("spoil the record");
@@ -2456,8 +2468,8 @@ async fn an_unreadable_settled_record_fails_the_range() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, SessionError::Protocol(_)),
-        "an unreadable record is a protocol failure, got {error:?}"
+        matches!(error, SessionError::WriteTarget(_)),
+        "an unreadable record is a store failure, got {error:?}"
     );
     assert_eq!(
         notes(fixture.admin()).await,
@@ -2527,7 +2539,7 @@ async fn a_writer_table_failure_fails_the_range() {
 
     // The settled prefix's records cannot be read.
     fixture
-        .setup(&["DROP TABLE _connetto_settled CASCADE"])
+        .setup(&["DROP TABLE connetto_settlements CASCADE"])
         .await;
     let error = attempt().await;
     assert!(
@@ -2537,7 +2549,7 @@ async fn a_writer_table_failure_fails_the_range() {
 
     // The writer row cannot be read.
     fixture
-        .setup(&["DROP TABLE _connetto_writers CASCADE"])
+        .setup(&["DROP TABLE connetto_writers CASCADE"])
         .await;
     let error = attempt().await;
     assert!(
@@ -2571,7 +2583,7 @@ async fn a_writer_row_that_will_not_stand_fails_the_range() {
         .setup(&[
             "CREATE OR REPLACE FUNCTION drop_writer_rows() RETURNS trigger \
              LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
-            "CREATE TRIGGER drop_writer_rows BEFORE INSERT ON _connetto_writers \
+            "CREATE TRIGGER drop_writer_rows BEFORE INSERT ON connetto_writers \
              FOR EACH ROW EXECUTE FUNCTION drop_writer_rows()",
         ])
         .await;
@@ -2753,14 +2765,16 @@ async fn an_already_settled_sequence_keeps_its_own_audit_rows() {
     // A different entry stands at the sequence, the frontier not yet read
     // by the range, so the range forks and stops.
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    diesel::insert_into(_connetto_settled::table)
+    diesel::insert_into(connetto_settlements::table)
         .values((
-            _connetto_settled::writer.eq(writer),
-            _connetto_settled::seq.eq(1_i64),
-            _connetto_settled::entry_hash.eq([7_u8; 32].as_slice()),
-            _connetto_settled::previous_hash.eq(GENESIS),
-            _connetto_settled::outcome.eq(SettledOutcome::Applied.json()),
-            _connetto_settled::path.eq(SettlePath::Direct),
+            connetto_settlements::writer_id.eq(writer),
+            connetto_settlements::seq.eq(1_i64),
+            connetto_settlements::entry_hash.eq([7_u8; 32].as_slice()),
+            connetto_settlements::previous_hash.eq(GENESIS),
+            connetto_settlements::outcome.eq(
+                connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome::Applied,
+            ),
+            connetto_settlements::path.eq(SettlePath::Direct),
         ))
         .execute(&mut *conn)
         .await
@@ -2776,15 +2790,15 @@ async fn an_already_settled_sequence_keeps_its_own_audit_rows() {
     let [event] = events.as_slice() else {
         panic!("the fork audits once, got {}", events.len());
     };
-    assert_eq!(event.op, AuthOp::WriteForked);
+    assert_eq!(event.op, SyncOp::WriteForked);
     assert!(
         captured.couriered_events().is_empty(),
         "a forked sequence keeps its fork row alone"
     );
 
     // The same entry stands at the sequence, so the range redelivers it.
-    diesel::update(_connetto_settled::table.filter(_connetto_settled::seq.eq(1_i64)))
-        .set(_connetto_settled::entry_hash.eq(range.head(1).as_slice()))
+    diesel::update(connetto_settlements::table.filter(connetto_settlements::seq.eq(1_i64)))
+        .set(connetto_settlements::entry_hash.eq(range.head(1).as_slice()))
         .execute(&mut *conn)
         .await
         .expect("the record the range carries");
@@ -2795,7 +2809,7 @@ async fn an_already_settled_sequence_keeps_its_own_audit_rows() {
     let events = captured.write_events();
     assert_eq!(
         events.iter().map(|event| &event.op).collect::<Vec<_>>(),
-        vec![&AuthOp::WriteForked, &AuthOp::WriteRedelivered]
+        vec![&SyncOp::WriteForked, &SyncOp::WriteRedelivered]
     );
     assert!(
         captured.couriered_events().is_empty(),
@@ -2816,7 +2830,7 @@ async fn a_failed_notice_insert_rolls_back_the_settle() {
         .setup(&[
             "CREATE FUNCTION no_notices() RETURNS trigger LANGUAGE plpgsql \
              AS $$ BEGIN RAISE EXCEPTION 'no notices'; END $$",
-            "CREATE TRIGGER no_notices BEFORE INSERT ON _connetto_courier_notices \
+            "CREATE TRIGGER no_notices BEFORE INSERT ON connetto_courier_notices \
              FOR EACH ROW EXECUTE FUNCTION no_notices()",
         ])
         .await;
@@ -2863,7 +2877,7 @@ async fn a_couriered_settle_writes_its_notice_row() {
     assert_eq!(*courier, connetto_test_harness::ids::user("bob"));
     assert_eq!(*device_key, key_id.to_vec());
     assert_eq!(*seq, 1);
-    assert_eq!(outcome, &SettledOutcome::Applied.json());
+    assert_eq!(outcome, &SettledOutcome::Applied);
 }
 
 /// The account's standing notice rows, by id.
@@ -2875,20 +2889,43 @@ async fn notice_rows(
     rosetta_uuid::Uuid,
     Vec<u8>,
     i64,
-    String,
+    SettledOutcome,
 )> {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_courier_notices::table
+    connetto_courier_notices::table
         .select((
-            _connetto_courier_notices::id,
-            _connetto_courier_notices::user_id,
-            _connetto_courier_notices::courier_user_id,
-            _connetto_courier_notices::device_key,
-            _connetto_courier_notices::seq,
-            _connetto_courier_notices::outcome,
+            connetto_courier_notices::id,
+            connetto_courier_notices::user_id,
+            connetto_courier_notices::courier_user_id,
+            connetto_courier_notices::device_key,
+            connetto_courier_notices::seq,
+            connetto_courier_notices::outcome,
+            connetto_courier_notices::detail,
         ))
-        .order(_connetto_courier_notices::id.asc())
-        .load(&mut *conn)
+        .order(connetto_courier_notices::id.asc())
+        .load::<(
+            i64,
+            rosetta_uuid::Uuid,
+            rosetta_uuid::Uuid,
+            Vec<u8>,
+            i64,
+            connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome,
+            Option<serde_json::Value>,
+        )>(&mut *conn)
         .await
         .expect("read the notices")
+        .into_iter()
+        .map(
+            |(identifier, author, courier, device_key, sequence, outcome, detail)| {
+                (
+                    identifier,
+                    author,
+                    courier,
+                    device_key,
+                    sequence,
+                    SettledOutcome::from_columns(outcome, detail).expect("stored outcome"),
+                )
+            },
+        )
+        .collect()
 }

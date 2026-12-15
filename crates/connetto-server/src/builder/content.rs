@@ -252,9 +252,8 @@ impl FileHalf {
     expect(dead_code, reason = "only the file routes read the hooks")
 )]
 pub(crate) struct FileHooks {
-    /// The server's one audit hook, so a carried commit's row lands in
-    /// emission order beside every other access change.
-    pub(crate) audit: crate::audit::AuditHook,
+    /// Shares emission order with write synchronization events.
+    pub(crate) audit: crate::audit::SyncHook,
     /// The handshake's own authority, which answers whether a ticket's login
     /// session is still live, so a logout or a revocation ends the session's
     /// tickets at their next request.
@@ -365,12 +364,12 @@ pub(crate) async fn build<D: crate::schema::ConnettoSchema>(
 
 /// Records each carried commit under its owner and courier.
 #[cfg(feature = "content")]
-fn carried_audit(audit: crate::audit::AuditHook) -> files::CarriedObserver {
+fn carried_audit(audit: crate::audit::SyncHook) -> files::CarriedObserver {
     std::sync::Arc::new(move |commit: files::CarriedCommit| {
-        let event = crate::audit::AuthEvent::new(
+        let event = crate::audit::SyncEvent::new(
             commit.session,
             Some(commit.owner),
-            crate::audit::AuthOp::ContentCarried,
+            crate::audit::SyncOp::ContentCarried,
         )
         .about_file(&commit.file_id)
         .about_courier(commit.carrier);
@@ -511,8 +510,8 @@ mod tests {
              LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' \
              AS $$ BEGIN UPDATE public.photos SET content_state = p_new_state \
              WHERE content_id = p_file_id; RETURN p_file_id; END; $$",
-        "CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA) RETURNS TEXT \
-             LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT NULL::text $$",
+        "CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA) RETURNS UUID \
+             LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT NULL::uuid $$",
     ];
 
     /// Hooks that record nothing and find every session live, for builds whose
@@ -524,9 +523,7 @@ mod tests {
         }
     }
 
-    /// A carried commit becomes one `content_carried` row naming the owner as
-    /// its account, the carrier as its courier and the file as its subject,
-    /// under the session that minted the ticket.
+    /// A carried commit records its owner, carrier, file and minting session.
     #[test]
     fn a_carried_commit_is_audited_for_its_owner_and_carrier() {
         let rows = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -545,14 +542,14 @@ mod tests {
         let [row] = rows.as_slice() else {
             panic!("one row per carried commit, got {}", rows.len());
         };
-        assert_eq!(row.op, crate::audit::AuthOp::ContentCarried);
+        assert_eq!(row.op, crate::audit::SyncOp::ContentCarried);
         assert_eq!(row.session, Some(session));
         assert_eq!(row.user_id, Some(connetto_test_harness::ids::user("alice")));
         assert_eq!(
             row.courier_user_id,
             Some(connetto_test_harness::ids::user("bob"))
         );
-        assert_eq!(row.subject.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!(row.file_id, Some([0xab; 32]));
     }
 
     /// The no-files deployment is the common one: no settings, no signer, no

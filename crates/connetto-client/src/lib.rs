@@ -949,6 +949,9 @@ pub struct PolicyTables {
     /// catalogue is checked against at open.
     views: HashSet<String>,
     helper_tables: Vec<(String, String)>,
+    /// Each policy helper the copy's views call, by name, with the body it
+    /// runs.
+    helpers: Arc<[(String, String)]>,
 }
 
 impl PolicyTables {
@@ -1217,6 +1220,9 @@ pub(crate) struct ClientConfig {
     /// What a transaction writing the replica runs before its commit, absent
     /// when the build declares no deferred constraint trigger.
     before_commit: Option<Arc<str>>,
+    /// The most arguments a function call in the copy's statements passes,
+    /// which hardening admits beside its own ceiling.
+    function_args: usize,
     /// Whether this connection mirrors a relay's worker, which holds the share
     /// keys, so a key change travels to the relay instead of committing here.
     relay_mirror: bool,
@@ -1280,6 +1286,7 @@ impl ClientConfig {
             shared_tables: HashSet::new(),
             connection_ddl: None,
             before_commit: None,
+            function_args: 0,
             relay_mirror: false,
             standalone: None,
             content_hooks: ContentHooks::NONE,
@@ -1318,6 +1325,7 @@ impl ClientConfig {
             (!schema.connection_ddl().is_empty()).then(|| Arc::from(schema.connection_ddl()));
         let before_commit = schema.before_commit();
         self.before_commit = (!before_commit.is_empty()).then(|| Arc::from(before_commit));
+        self.function_args = schema.function_args();
         self.unset = schema.unset_settings();
         self.kind = schema.kind();
         self.withheld = schema.withheld_tables();
@@ -3052,6 +3060,17 @@ struct PlannedTable {
     /// The table, the one an index root page indexes included.
     #[diesel(sql_type = diesel::sql_types::Text)]
     tbl_name: String,
+}
+
+/// A view's name and its declaring SQL.
+#[derive(diesel::QueryableByName)]
+struct PlannedView {
+    /// The view.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    name: String,
+    /// The `CREATE VIEW` statement.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    sql: String,
 }
 
 /// Every row of one schema, as the change record an import applies.
@@ -6163,7 +6182,7 @@ where
         }
         // Before any statement carrying outside input, and before the first
         // attach: R18's hardening surface, one helper for both open paths.
-        harden::harden_replica_connection(&mut db)?;
+        harden::harden_replica_connection(&mut db, config.function_args)?;
         // Connection state, so every open sets it. Native SQLite enforces by
         // compile default and the browser build does not, and the tier's
         // references have no enforcer but this one (R92 decision 2).
@@ -6513,7 +6532,14 @@ where
                 // Released before the tier opens alone, so one file never has
                 // two live handles.
                 self.db.batch_execute("DETACH DATABASE connetto_local")?;
-                tier_migration::migrate_alone(path, key, &self.config.sql_functions, &plan, from)?;
+                tier_migration::migrate_alone(
+                    path,
+                    key,
+                    &self.config.sql_functions,
+                    &plan,
+                    from,
+                    self.config.function_args,
+                )?;
                 harden::attach_in_window(
                     &mut self.db,
                     path,
@@ -13428,14 +13454,80 @@ where
     }
 
     /// The lowercased application tables SQLite reads to answer `sql`, through
-    /// every view and policy it expands, read off the statement's own plan.
+    /// every view and policy it expands and every policy helper those call.
+    /// A helper runs its body as a statement of its own, so the plan of `sql`
+    /// shows only its own reads, and each helper a view or `sql` names, and
+    /// each helper such a body names, adds the tables of its body's plan.
     /// A `temp` table is the connection's own and never among them.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a statement cannot be planned or the catalog
+    /// read.
+    pub(crate) fn tables_read(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
+        let mut tables = self.planned_tables(sql)?;
+        let helpers = Arc::clone(&self.config.policy_tables.helpers);
+        if helpers.is_empty() {
+            return Ok(tables);
+        }
+        let views = self.view_sql(&tables)?;
+        let mut pending: Vec<usize> = (0..helpers.len())
+            .filter(|&index| {
+                let name = helpers[index].0.as_str();
+                sql.contains(name) || views.iter().any(|view| view.contains(name))
+            })
+            .collect();
+        let mut called = vec![false; helpers.len()];
+        while let Some(index) = pending.pop() {
+            if core::mem::replace(&mut called[index], true) {
+                continue;
+            }
+            let body = helpers[index].1.as_str();
+            tables.extend(self.planned_tables(body)?);
+            pending.extend(
+                (0..helpers.len())
+                    .filter(|&other| !called[other] && body.contains(helpers[other].0.as_str())),
+            );
+        }
+        Ok(tables)
+    }
+
+    /// The SQL of every view named among `tables`, in every database but
+    /// `temp`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a catalog cannot be read.
+    fn view_sql(&mut self, tables: &HashSet<String>) -> Result<Vec<String>, ClientError> {
+        let databases: Vec<PlannedDatabase> =
+            diesel::sql_query("PRAGMA database_list").load(&mut self.db)?;
+        let mut views = Vec::new();
+        for database in databases
+            .into_iter()
+            .filter(|database| database.name != "temp")
+        {
+            let declared: Vec<PlannedView> = diesel::sql_query(format!(
+                "SELECT name, sql FROM {}.sqlite_master WHERE type = 'view'",
+                quote_ident(&database.name)
+            ))
+            .load(&mut self.db)?;
+            views.extend(
+                declared
+                    .into_iter()
+                    .filter(|view| tables.contains(&view.name.to_lowercase()))
+                    .map(|view| view.sql),
+            );
+        }
+        Ok(views)
+    }
+
+    /// The lowercased application tables the plan of `sql` opens.
     ///
     /// # Errors
     ///
     /// [`ClientError`] when the statement cannot be planned or the catalog
     /// read.
-    pub(crate) fn tables_read(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
+    fn planned_tables(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
         let steps: Vec<PlanStep> =
             diesel::sql_query(format!("EXPLAIN {sql}")).load(&mut self.db)?;
         let mut pages: BTreeMap<i32, Vec<String>> = BTreeMap::new();

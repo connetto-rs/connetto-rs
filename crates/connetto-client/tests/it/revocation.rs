@@ -23,7 +23,8 @@ use connetto_core::traits::Transport;
 use connetto_server::LoopbackTransport;
 use connetto_test_harness::Fixture;
 use connetto_test_harness::fanout::{
-    SHARE_KEY_A, SHARE_KEY_B, cross_table_visibility_fixture, keyed_share_fixture,
+    ORGANIZATION, SHARE_KEY_A, SHARE_KEY_B, TEAM, TEAM_NAMESPACE, cross_table_visibility_fixture,
+    keyed_share_fixture,
 };
 use diesel::prelude::*;
 
@@ -35,7 +36,12 @@ const SUB: &str = "items";
 /// The replica's shape. `INTEGER PRIMARY KEY` rather than `INT`, because SQLite
 /// only treats the former as the rowid alias a patchset delete matches on.
 const SQLITE_DDL: &str = "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, \
-                          owner BLOB NOT NULL, team_id INTEGER NOT NULL, label TEXT);";
+                          owner BLOB NOT NULL, team_namespace_id BLOB NOT NULL, team_id BLOB NOT NULL, label TEXT);
+CREATE TABLE IF NOT EXISTS team_members (
+    team_namespace_id BLOB NOT NULL, team_id BLOB NOT NULL,
+    organization_namespace_id BLOB NOT NULL, organization_id BLOB NOT NULL,
+    user_id BLOB NOT NULL, team_role TEXT NOT NULL,
+    PRIMARY KEY (organization_namespace_id, organization_id, team_namespace_id, team_id, user_id));";
 
 /// The member the fixture seeds, so this one's access is never touched.
 const SETTLED: &str = "fanout-owner";
@@ -67,8 +73,10 @@ diesel::table! {
         id -> Integer,
         /// Whose row it is, unread by the policy here.
         owner -> rosetta_uuid::sql_types::Uuid,
-        /// The team whose members may read the row.
-        team_id -> Integer,
+        /// Namespace component of the team's composite key.
+        team_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// Identifier component of the team's composite key.
+        team_id -> rosetta_uuid::sql_types::Uuid,
         /// Payload, unread here.
         label -> Nullable<Text>,
     }
@@ -260,12 +268,16 @@ async fn a_withdrawn_grant_takes_the_rows_off_the_device() {
     let fixture = Fixture::acquire().await;
     let server = cross_table_visibility_fixture(&fixture).await;
 
-    // The grant: a row of the membership table, which the client never reads.
+    let withdrawn_id = connetto_test_harness::ids::user(WITHDRAWN).to_string();
     fixture
-        .exec(&format!(
-            "INSERT INTO team_members (team_id, member) VALUES (1, '{}')",
-            connetto_test_harness::ids::user(WITHDRAWN)
+        .exec(&connetto_test_harness::standard_schema::user(
+            &withdrawn_id,
+            "a18f0000-0000-4000-8000-000000000012",
         ))
+        .await;
+    fixture.exec(&ORGANIZATION.member(&withdrawn_id)).await;
+    fixture
+        .exec(&ORGANIZATION.team_member(TEAM, &withdrawn_id))
         .await;
 
     let mut withdrawn = connect_as(&server, SQLITE_DDL, WITHDRAWN).await;
@@ -275,7 +287,7 @@ async fn a_withdrawn_grant_takes_the_rows_off_the_device() {
 
     fixture
         .exec(&format!(
-            "INSERT INTO items (id, owner, team_id, label) VALUES (41, '{}', 1, 'shared')",
+            "INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (41, '{}', '{TEAM_NAMESPACE}', '{TEAM}', 'shared')",
             connetto_test_harness::ids::user("someone")
         ))
         .await;
@@ -296,8 +308,7 @@ async fn a_withdrawn_grant_takes_the_rows_off_the_device() {
 
     fixture
         .exec(&format!(
-            "DELETE FROM team_members WHERE member = '{}'",
-            connetto_test_harness::ids::user(WITHDRAWN)
+            "DELETE FROM team_members WHERE team_namespace_id = '{TEAM_NAMESPACE}' AND team_id = '{TEAM}' AND user_id = '{withdrawn_id}'"
         ))
         .await;
     // The membership move takes the row off live, so no replacement is owed.

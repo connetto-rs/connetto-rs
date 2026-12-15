@@ -39,7 +39,7 @@ use subql::{PgCommit, PgCommitPosition, PgLsn, PgSqliteEmuSource, SourceItem};
 /// Its own slot and table names, so this never contends with the shared fixture
 /// slot the end-to-end suites create and drop.
 const SLOT: &str = "connetto_slot_gap";
-const OPLOG: &str = "connetto_oplog_gap";
+const OPLOG: u32 = 13;
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
 
@@ -93,7 +93,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -109,7 +109,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -176,13 +176,12 @@ async fn a_recreated_slot_resumes_past_what_was_delivered() {
                 "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
                  WHERE slot_name = '{SLOT}'"
             ),
-            &format!("DROP TABLE IF EXISTS {OPLOG}"),
-            &format!("DROP TABLE IF EXISTS {}", PgOplog::commit_table(OPLOG)),
+            &format!("SELECT connetto_oplog_drop_major({OPLOG})"),
             "CREATE TABLE IF NOT EXISTS gap_churn (id BIGINT PRIMARY KEY, body TEXT)",
         ])
         .await;
     let oplog = PgOplog::new(admin.clone(), OPLOG, OplogConfig::default());
-    oplog.ensure_schema().await.expect("provision the oplog");
+    oplog.provision_major().await.expect("provision the oplog");
 
     fixture
         .setup(&[&format!(
@@ -259,8 +258,7 @@ async fn a_recreated_slot_resumes_past_what_was_delivered() {
     fixture
         .setup(&[
             &format!("SELECT pg_drop_replication_slot('{SLOT}')"),
-            &format!("DROP TABLE IF EXISTS {OPLOG}"),
-            &format!("DROP TABLE IF EXISTS {}", PgOplog::commit_table(OPLOG)),
+            &format!("SELECT connetto_oplog_drop_major({OPLOG})"),
             "DROP TABLE IF EXISTS gap_churn",
         ])
         .await;
@@ -271,15 +269,12 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     let fixture = Fixture::acquire().await;
     let admin = fixture.admin();
     fixture
-        .setup(&[
-            &format!("DROP TABLE IF EXISTS {OPLOG}"),
-            &format!("DROP TABLE IF EXISTS {}", PgOplog::commit_table(OPLOG)),
-        ])
+        .setup(&[&format!("SELECT connetto_oplog_drop_major({OPLOG})")])
         .await;
     // Two handles over one table: the manager owns its own, and the probe is
     // how the test sees what the manager did to it.
     let probe = PgOplog::new(admin.clone(), OPLOG, OplogConfig::default());
-    probe.ensure_schema().await.expect("provision the oplog");
+    probe.provision_major().await.expect("provision the oplog");
     let (records, commits) = records();
     let last = records[2].position();
     for record in records {
@@ -374,10 +369,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     session.await.expect("join session").expect("session ok");
 
     fixture
-        .setup(&[
-            &format!("DROP TABLE IF EXISTS {OPLOG}"),
-            &format!("DROP TABLE IF EXISTS {}", PgOplog::commit_table(OPLOG)),
-        ])
+        .setup(&[&format!("SELECT connetto_oplog_drop_major({OPLOG})")])
         .await;
 }
 

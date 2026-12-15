@@ -1,12 +1,4 @@
--- The roles the deployment runs connetto as and their grants on the synced
--- tables. The server and every client build read this file beside schema.sql
--- and policies.sql, so it holds plain statements over the tables schema.sql
--- declares and the bot registry tables connetto adds to it. Each kind of
--- caller acts as its own role, and its client copy holds a table to that
--- role's grants, leaving out one the role cannot read. connetto's own
--- bookkeeping tables are granted to the reader in bookkeeping.sql, which no
--- translation reads. Apply after schema.sql and the registry tables. A
--- migration runs it once, since PostgreSQL has no CREATE ROLE IF NOT EXISTS.
+-- Apply after `schema.sql` and the registry tables.
 
 -- The non-owner role the connetto-server logs in as, named by
 -- CONNETTO_READER_URL and CONNETTO_READER_ROLE. It holds no table of its own
@@ -14,13 +6,7 @@
 CREATE ROLE connetto_reader LOGIN PASSWORD 'connetto_reader';
 GRANT USAGE ON SCHEMA public TO connetto_reader;
 
--- The kind roles, one per kind of caller. The reader switches to each with
--- SET ROLE and inherits none of them, so no kind's policies apply to another.
-CREATE ROLE anon NOLOGIN;
-CREATE ROLE authenticated NOLOGIN;
-CREATE ROLE bot_installation NOLOGIN;
-CREATE ROLE bot NOLOGIN;
-CREATE ROLE delegated NOLOGIN;
+-- Core defines the caller roles.
 GRANT anon, authenticated, bot_installation, bot, delegated TO connetto_reader
     WITH INHERIT FALSE, SET TRUE;
 GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;
@@ -35,18 +21,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON photos TO anon, authenticated;
 -- writer grants stay off it, because the demo never writes its rows.
 GRANT SELECT ON products TO anon, authenticated;
 
--- The team tables the demo's accounts share through the membership rows, the
--- rows the kinds only read and the notes they write like the orders.
-GRANT SELECT ON teams, team_members TO anon, authenticated;
--- The teams and their membership rows decide what the team_notes, photos and
--- users policies let through, so no client role may change them, whatever
--- default privileges a database grants.
-REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON teams, team_members
+-- Team labels and account names are written by the deployment.
+GRANT SELECT ON team_names, profiles TO anon, authenticated;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON team_names, profiles
     FROM PUBLIC, connetto_reader, anon, authenticated, bot_installation, bot, delegated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON team_notes TO anon, authenticated;
-
--- The account names, which only the server's sign-in writes, as the owner.
-GRANT SELECT ON users TO anon, authenticated;
 
 -- The bot registry, granted per kind. A person's app writes registration
 -- codes and the installations of the bots it adds, and reads the bots and

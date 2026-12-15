@@ -27,7 +27,7 @@
 //!
 //! See `docs/architecture/10-subscription-materializer.md`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use connetto_core::messages::{AggregateChange, ColumnType, MutationPatch, SqliteValue};
@@ -36,8 +36,10 @@ use connetto_core::{CallerKind, KindRoles, quote_ident};
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
 use diesel::sql_types::{BigInt, Binary, Double, Nullable, Text};
 use diesel::{QueryableByName, SqliteConnection, sql_query};
+use pg2sqlite::manifest::ColumnStorage;
 use pg2sqlite::options::{Pg2SqliteOptions, TranslationContext};
 use pg2sqlite::prelude::ReverseTranslator;
+use pg2sqlite::reversed::{ParameterType, ReversedStatement};
 use sql_traits::structs::{Deployment, TargetName};
 use sqlite_diff_rs::{
     ChangesetOp, ChangesetUpdatePairExt, DiffOps, DynTable, Indirect, Insert, ParsedDiffSet,
@@ -408,16 +410,20 @@ pub(crate) enum ConflictProbe {
 }
 
 /// The products of registering a client's SQLite-dialect subscription: the
-/// classified registration plus the Postgres translation it registered.
+/// classified registration plus the Postgres translation and binds it
+/// registered.
 ///
 /// Every later server-side read of the subscription query, the snapshot
-/// above all, must use [`pg_sql`](Self::pg_sql): the client dialect never
-/// reaches a Postgres parser or connection.
+/// above all, must use [`pg_sql`](Self::pg_sql) with
+/// [`binds`](Self::binds): the client dialect never reaches a Postgres parser
+/// or connection.
 pub struct SqliteRegistration {
     /// The classified registration.
     pub registration: Registration,
     /// The subscription query reverse translated to Postgres.
     pub pg_sql: String,
+    /// The client's binds as the Postgres values `pg_sql`'s placeholders take.
+    pub binds: Vec<PgValue<Postgres>>,
 }
 
 /// Outcome of registering a subscription.
@@ -499,7 +505,8 @@ pub struct Dispatched {
     /// Computed subscriptions whose cells could not be encoded.
     pub computed_refused: Vec<SubscriptionId>,
     /// Membership moves this event caused: a subscription's answer changed
-    /// because a relationship row moved, never because a row it reads changed
+    /// because a relationship row moved, or because a term seed reread found
+    /// the subscriber's set changed, never because a row it reads changed
     /// (R27). Empty for every event until a membership term is registered.
     pub narrowings: Vec<TermMove>,
     /// What the oplog keeps for this event, its compressed patch included, or
@@ -555,6 +562,8 @@ pub struct Drained {
     /// The reads subql ended for good, whose subscriptions the engine no
     /// longer holds.
     pub stopped: Vec<EndedRead>,
+    /// Membership moves the term seed rereads of the drain found.
+    pub narrowings: Vec<TermMove>,
 }
 
 /// A computed subscription whose read subql ended for good.
@@ -779,6 +788,11 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         {
             private_tables.push((marker, crate::epoch::POLICY_CHANGES_TABLE));
         }
+        if let Some(sync_events) =
+            catalog_helpers::table_id::<Postgres, _>(&catalog, "connetto_sync_events")
+        {
+            private_tables.push((sync_events, "connetto_sync_events"));
+        }
         let mut engine = SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});
         if let Some(deployment) = &deployment {
             engine = engine.with_deployment(deployment.clone());
@@ -822,12 +836,13 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
     ///
     /// The query is reverse translated to Postgres against this materializer's
     /// catalog with its `?` and `?N` placeholders mapped to `$N`, and the
-    /// binds ride the registration natively as typed subql values, so no bind
-    /// value is ever rendered into SQL text. The client speaks its native
-    /// SQLite dialect, the same one it runs against its local replica, and the
-    /// server owns translation because it owns the schema. The returned
-    /// [`SqliteRegistration`] carries the translation for every later
-    /// consumer of the query, the snapshot read above all.
+    /// binds ride the registration natively as the typed subql values their
+    /// placeholders take, so no bind value is ever rendered into SQL text. The
+    /// client speaks its native SQLite dialect, the same one it runs against
+    /// its local replica, and the server owns translation because it owns the
+    /// schema. The returned [`SqliteRegistration`] carries the translation and
+    /// the binds for every later consumer of the query, the snapshot read
+    /// above all.
     ///
     /// # Errors
     ///
@@ -843,19 +858,21 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         binds: &[SqliteValue],
         budget: ReadBudget,
     ) -> Result<SqliteRegistration, MaterializerError> {
-        let pg_sql = self.translate_subscription_sql(sqlite_sql, Some(caller.kind))?;
+        let translated = self.translate_subscription(sqlite_sql, Some(caller.kind))?;
+        let binds = translated.binds(binds);
         let registration = self.register_translated(
             consumer_id,
             Some(caller),
-            &pg_sql,
-            binds,
+            &translated.sql,
+            &binds,
             None,
             budget,
             None,
         )?;
         Ok(SqliteRegistration {
             registration,
-            pg_sql,
+            pg_sql: translated.sql,
+            binds,
         })
     }
 
@@ -873,13 +890,16 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
     /// parameter form such as `:name` is one such case), and
     /// [`MaterializerError::NotGranted`] when `kind`'s client copy cannot
     /// hold the rows it asks for.
-    pub fn translate_subscription_sql(
+    pub fn translate_subscription(
         &self,
         sqlite_sql: &str,
         kind: Option<CallerKind>,
-    ) -> Result<String, MaterializerError> {
-        let mut pg = translate_select(&self.catalog, self.caller.as_ref(), sqlite_sql)?;
-        if let Some(error) = private_relations(&pg, &self.catalog, &self.audit_tables) {
+    ) -> Result<TranslatedQuery, MaterializerError> {
+        let ReversedStatement {
+            mut statement,
+            parameters,
+        } = translate_select(&self.catalog, self.caller.as_ref(), sqlite_sql)?;
+        if let Some(error) = private_relations(&statement, &self.catalog, &self.audit_tables) {
             return Err(error);
         }
         let version = |table| {
@@ -887,9 +907,12 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             let version = self.write.version_column(&name)?;
             catalog_helpers::column_id::<Postgres, _>(&self.catalog, table, version.name())
         };
-        widen_column_subset(&self.catalog, &self.shapes, &mut pg, kind, version)
+        widen_column_subset(&self.catalog, &self.shapes, &mut statement, kind, version)
             .map_err(MaterializerError::NotGranted)?;
-        Ok(pg.to_string())
+        Ok(TranslatedQuery {
+            sql: statement.to_string(),
+            parameters,
+        })
     }
 
     /// The durable request for the translated waking query `pg_sql` with `binds`, read as `caller` and stating `seed`, whose read rule subql folds into its filter (R101).
@@ -904,7 +927,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         consumer_id: u64,
         caller: RequestCaller<'_>,
         pg_sql: &str,
-        binds: &[SqliteValue],
+        binds: &[PgValue<Postgres>],
         seed: TermSeed,
     ) -> Result<SubscriptionRequest<DefaultIds, Postgres>, MaterializerError> {
         let reads = read_tables(&self.catalog, pg_sql);
@@ -917,7 +940,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         }
         let request = seeded(
             self.request(consumer_id, Some(caller), pg_sql)
-                .binds(wire_binds(binds)),
+                .binds(binds.to_vec()),
             Some(seed),
         );
         let registered = self.register_request(
@@ -1055,21 +1078,61 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     }
 }
 
-/// Convert wire bind values into the typed subql values a
-/// [`SubscriptionRequest`] carries. Total by construction: every wire variant
-/// has a subql counterpart, blobs included, so a bind can only be refused by
-/// the engine's own placeholder pairing.
-pub(crate) fn wire_binds(binds: &[SqliteValue]) -> Vec<PgValue<Postgres>> {
-    binds
-        .iter()
-        .map(|bind| match bind {
-            SqliteValue::Null => PgValue::Null,
-            SqliteValue::Integer(value) => PgValue::Int(*value),
-            SqliteValue::Real(value) => PgValue::Float(*value),
-            SqliteValue::Text(value) => PgValue::String(value.clone()),
-            SqliteValue::Blob(bytes) => PgValue::Bytes(bytes.clone()),
-        })
-        .collect()
+/// A client's SQLite-dialect query reverse translated into Postgres, with
+/// what each of its placeholders takes.
+#[derive(Debug, Clone)]
+pub struct TranslatedQuery {
+    /// The Postgres statement, each SQLite bind index kept as `$N`.
+    pub sql: String,
+    /// What `$N` takes, keyed by `N`, for each placeholder pg2sqlite could
+    /// pair with one column.
+    pub parameters: BTreeMap<u32, ParameterType>,
+}
+
+impl TranslatedQuery {
+    /// The client's `binds` as the Postgres values `sql`'s placeholders take.
+    ///
+    /// A client binds a value in the shape its replica stores it, so a bind
+    /// meeting a column the replica stores differently is read back: sixteen
+    /// bytes or UUID text for a `uuid`, an integer of minor units for a
+    /// `NUMERIC`. Every other bind keeps its wire type, and one that does not
+    /// read back is left for the engine or the database to refuse.
+    #[must_use]
+    pub fn binds(&self, binds: &[SqliteValue]) -> Vec<PgValue<Postgres>> {
+        (1..)
+            .zip(binds)
+            .map(|(number, bind)| {
+                pg_bind(
+                    bind,
+                    self.parameters
+                        .get(&number)
+                        .map(|parameter| &parameter.storage),
+                )
+            })
+            .collect()
+    }
+}
+
+/// `bind` as the Postgres value it stands for in a column stored as
+/// `storage`.
+fn pg_bind(bind: &SqliteValue, storage: Option<&ColumnStorage>) -> PgValue<Postgres> {
+    match (bind, storage) {
+        (SqliteValue::Blob(bytes), Some(ColumnStorage::UuidBlob)) => uuid::Uuid::from_slice(bytes)
+            .map_or_else(|_| PgValue::Bytes(bytes.clone()), PgValue::Uuid),
+        (SqliteValue::Text(text), Some(ColumnStorage::UuidText)) => uuid::Uuid::parse_str(text)
+            .map_or_else(|_| PgValue::String(text.clone()), PgValue::Uuid),
+        (SqliteValue::Integer(units), Some(ColumnStorage::MinorUnits { scale })) => {
+            PgValue::Decimal(bigdecimal::BigDecimal::new(
+                (*units).into(),
+                i64::from(*scale),
+            ))
+        }
+        (SqliteValue::Null, _) => PgValue::Null,
+        (SqliteValue::Integer(value), _) => PgValue::Int(*value),
+        (SqliteValue::Real(value), _) => PgValue::Float(*value),
+        (SqliteValue::Text(value), _) => PgValue::String(value.clone()),
+        (SqliteValue::Blob(bytes), _) => PgValue::Bytes(bytes.clone()),
+    }
 }
 
 /// One term's seed: the compared columns and the value rows the caller's
@@ -1330,6 +1393,28 @@ where
             consumer_id,
             self.request(consumer_id, None, select_sql),
             ReadBudget::new(core::time::Duration::from_secs(5)),
+            None,
+        )
+    }
+
+    /// Observes a courier receipt, which the engine matches from the change stream.
+    ///
+    /// # Errors
+    /// Returns an error when the query cannot be registered.
+    pub fn register_courier_receipt(
+        &mut self,
+        consumer_id: u64,
+        writer: i64,
+        sequence: i64,
+        budget: ReadBudget,
+    ) -> Result<Registration, MaterializerError> {
+        self.register_translated(
+            consumer_id,
+            None,
+            crate::audit::SyncStore::COURIER_RECEIPT_FILTER_SQL,
+            &[PgValue::Int(writer), PgValue::Int(sequence)],
+            None,
+            budget,
             None,
         )
     }
@@ -1988,7 +2073,8 @@ where
             None => ChangeRecord::marker(table, pk, event.clone()),
         });
 
-        let narrowings = term_moves(&self.catalog, notifications.engine.narrowings());
+        let mut narrowings = term_moves(&self.catalog, notifications.engine.narrowings());
+        narrowings.extend(term_moves(&self.catalog, &reads.narrowings));
 
         Ok(Dispatched {
             patches,
@@ -2026,7 +2112,15 @@ where
             computed_refused,
             failure,
             stopped,
+            narrowings: term_moves(&self.catalog, &reads.narrowings),
         }
+    }
+
+    /// Queue a seed reread for every membership term whose member policies
+    /// may read the clock, for the next [`resolve_reads`](Self::resolve_reads),
+    /// and answer how many it queued.
+    pub fn requeue_clock_terms(&mut self) -> usize {
+        self.engine.requeue_clock_terms()
     }
 
     /// One event's patchset and its compressed bytes.
@@ -2581,7 +2675,9 @@ where
     fn write_target(&self, table: &str) -> Result<(), MaterializerError> {
         if self.table_id(table).is_ok_and(|identity| {
             self.audit_tables.iter().any(|(private, name)| {
-                *private == identity && *name == crate::epoch::POLICY_CHANGES_TABLE
+                *private == identity
+                    && (*name == crate::epoch::POLICY_CHANGES_TABLE
+                        || *name == "connetto_sync_events")
             })
         }) {
             return Err(MaterializerError::NotWritable(table.to_owned()));
@@ -2912,13 +3008,13 @@ where
         consumer_id: u64,
         caller: RequestCaller<'_>,
         pg_sql: &str,
-        binds: &[SqliteValue],
+        binds: &[PgValue<Postgres>],
         subscriber: Option<PgValue<Postgres>>,
         subjects: Vec<PgValue<Postgres>>,
     ) -> Result<Vec<subql::term::TermDescription>, MaterializerError> {
         let mut request = self
             .request(consumer_id, Some(caller), pg_sql)
-            .binds(wire_binds(binds));
+            .binds(binds.to_vec());
         if subscriber.is_some() || !subjects.is_empty() {
             if let Some(subscriber) = subscriber {
                 request = request.subscriber(subscriber);
@@ -2940,6 +3036,9 @@ where
     /// registered with no subject is refused, a caller comparison registered
     /// with no value it admits is refused, and one registered without values
     /// admits nobody until a membership row changes.
+    /// A registration seeded with membership values registers under `viewer`
+    /// when there is one, because subql rereads a term's seed with the
+    /// subscription's read setup, and that read must answer as the subscriber.
     ///
     /// An aggregate over a row-level-security table cannot share one fold
     /// across viewers, which subql refuses at registration. When `viewer`
@@ -2969,7 +3068,7 @@ where
         consumer_id: u64,
         caller: Option<RequestCaller<'_>>,
         pg_sql: &str,
-        binds: &[SqliteValue],
+        binds: &[PgValue<Postgres>],
         seed: Option<TermSeed>,
         budget: ReadBudget,
         viewer: Option<crate::reexec::ConnettoReadSetup>,
@@ -2983,32 +3082,44 @@ where
             return Err(MaterializerError::RefusedRead(name));
         }
         let retry_seed = viewer.as_ref().and_then(|_| seed.clone());
+        let rereads_seed = seed
+            .as_ref()
+            .is_some_and(|seed| !seed.term_values.is_empty());
         let request = self
             .request(consumer_id, caller, pg_sql)
-            .binds(wire_binds(binds));
+            .binds(binds.to_vec());
         let reader = caller.map(|caller| (caller.kind, reads.as_slice()));
-        let registered =
-            match self.register_request(consumer_id, seeded(request, seed), budget, reader) {
-                Err(MaterializerError::Register(subql::RegisterError::AggregatorOnRlsTable {
-                    ..
-                })) if viewer.is_some() => {
-                    let setup = viewer.expect("matched Some above");
-                    let request = self
-                        .request(consumer_id, caller, pg_sql)
-                        .binds(wire_binds(binds));
-                    let mut registered = self.register_request_with(
-                        consumer_id,
-                        seeded(request, retry_seed).database_reads_per_consumer(),
-                        setup,
-                        reader,
-                    )?;
-                    if let Registration::Computed(capture) = &mut registered {
-                        capture.per_viewer = true;
-                    }
-                    registered
+        let first = match viewer.as_ref().filter(|_| rereads_seed) {
+            Some(setup) => self.register_request_with(
+                consumer_id,
+                seeded(request, seed),
+                setup.clone(),
+                reader,
+            ),
+            None => self.register_request(consumer_id, seeded(request, seed), budget, reader),
+        };
+        let registered = match first {
+            Err(MaterializerError::Register(
+                subql::RegisterError::AggregatorOnRlsTable { .. }
+                | subql::RegisterError::RowCaptureOnRlsTable { .. },
+            )) if viewer.is_some() => {
+                let setup = viewer.expect("matched Some above");
+                let request = self
+                    .request(consumer_id, caller, pg_sql)
+                    .binds(binds.to_vec());
+                let mut registered = self.register_request_with(
+                    consumer_id,
+                    seeded(request, retry_seed).database_reads_per_consumer(),
+                    setup,
+                    reader,
+                )?;
+                if let Registration::Computed(capture) = &mut registered {
+                    capture.per_viewer = true;
                 }
-                other => other?,
-            };
+                registered
+            }
+            other => other?,
+        };
         let sub_id = registered.subscription_id();
         if let (Registration::Row(_), Some(caller)) = (&registered, caller)
             && self.shapes.shows_part(caller.kind)
@@ -3175,8 +3286,10 @@ fn private_relations<DB: DatabaseLike>(
         let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
             return core::ops::ControlFlow::Continue(());
         };
-        if let Some(table) = connetto_translate::BOOKKEEPING_TABLES
+        if let Some(table) = crate::writer_schema::TABLES
             .iter()
+            .copied()
+            .chain(std::iter::once("connetto_device_enrolments"))
             .find(|table| ident.value.eq_ignore_ascii_case(table))
         {
             return core::ops::ControlFlow::Break(MaterializerError::BookkeepingRead(
@@ -3198,7 +3311,8 @@ fn private_relations<DB: DatabaseLike>(
 
 /// Reverse translate one SQLite-dialect statement into Postgres against
 /// `catalog`, the SQLite caller functions mapped to the settings the server
-/// binds. Placeholders translate as syntax, values never enter the SQL.
+/// binds. Placeholders translate as syntax, values never enter the SQL, and
+/// the result says what each placeholder takes.
 ///
 /// # Errors
 ///
@@ -3208,7 +3322,7 @@ pub(crate) fn translate_select(
     catalog: &ParserDB,
     caller: Option<&CallerMappings>,
     sqlite_sql: &str,
-) -> Result<Statement, MaterializerError> {
+) -> Result<ReversedStatement, MaterializerError> {
     let mut statements = Parser::parse_sql(&SQLiteDialect {}, sqlite_sql)
         .map_err(|err| MaterializerError::Translate(format!("{err}")))?;
     if statements.len() != 1 {
@@ -3227,7 +3341,6 @@ pub(crate) fn translate_select(
     let context = TranslationContext::new(options);
     statement
         .reverse_translate(catalog, &context)
-        .map(|reversed| reversed.statement)
         .map_err(|err| MaterializerError::Translate(format!("{err}")))
 }
 
@@ -4504,8 +4617,9 @@ mod membership_term_tests {
     fn a_seeded_membership_term_registers() {
         let mut mat = materializer(Some(mapping()));
         let pg_sql = mat
-            .translate_subscription_sql(CLIENT_SQL, None)
-            .expect("the caller function reverse translates");
+            .translate_subscription(CLIENT_SQL, None)
+            .expect("the caller function reverse translates")
+            .sql;
         assert!(
             pg_sql.contains("current_setting"),
             "the mapping must rewrite the caller, got {pg_sql}"
@@ -4596,8 +4710,9 @@ mod membership_term_tests {
         let unguarded = materializer_over(POLICIES);
         let mut guarded = materializer_over(&open_members());
         let pg_sql = guarded
-            .translate_subscription_sql(CLIENT_SQL, None)
-            .expect("the caller function reverse translates");
+            .translate_subscription(CLIENT_SQL, None)
+            .expect("the caller function reverse translates")
+            .sql;
         let expected = unguarded
             .describe_terms(1, person(), &pg_sql, &[], None, Vec::new())
             .expect("the term describes without row-level security");
@@ -4626,8 +4741,9 @@ mod membership_term_tests {
     fn a_registration_without_a_caller_states_no_role() {
         let mut guarded = materializer_over(&open_members());
         let pg_sql = guarded
-            .translate_subscription_sql(CLIENT_SQL, None)
-            .expect("the caller function reverse translates");
+            .translate_subscription(CLIENT_SQL, None)
+            .expect("the caller function reverse translates")
+            .sql;
         match guarded.register_translated(
             1,
             None,
@@ -4650,8 +4766,9 @@ mod membership_term_tests {
     fn an_unseeded_term_is_refused_at_registration() {
         let mut mat = materializer(Some(mapping()));
         let pg_sql = mat
-            .translate_subscription_sql(CLIENT_SQL, None)
-            .expect("translates");
+            .translate_subscription(CLIENT_SQL, None)
+            .expect("translates")
+            .sql;
         let refused = mat.register_translated(
             1,
             Some(person()),
@@ -5062,7 +5179,7 @@ mod audit_privacy_tests {
 
     #[test]
     fn policy_marker_subscriptions_are_private() {
-        let materializer = Materializer::builder(crate::epoch::POLICY_CHANGES_DDL)
+        let materializer = Materializer::builder(crate::schema::standard_schema())
             .with_write_catalog(
                 RuntimeWritableCatalog::builder()
                     .writable(crate::epoch::POLICY_CHANGES_TABLE)
@@ -5071,7 +5188,7 @@ mod audit_privacy_tests {
             .build()
             .expect("marker catalog");
         assert!(matches!(
-            materializer.translate_subscription_sql("SELECT * FROM connetto_policy_changes", None),
+            materializer.translate_subscription("SELECT * FROM connetto_policy_changes", None),
             Err(MaterializerError::AuditRead(table))
                 if table == crate::epoch::POLICY_CHANGES_TABLE
         ));
@@ -5098,12 +5215,12 @@ mod audit_privacy_tests {
             "WITH receipts AS (SELECT * FROM private_receipts) SELECT * FROM receipts",
         ] {
             assert!(matches!(
-                materializer.translate_subscription_sql(sql, None),
+                materializer.translate_subscription(sql, None),
                 Err(MaterializerError::AuditRead(table)) if table == "private_receipts"
             ));
         }
         materializer
-            .translate_subscription_sql("SELECT * FROM docs", None)
+            .translate_subscription("SELECT * FROM docs", None)
             .expect("application tables remain readable");
         materializer
             .register_translated(
@@ -5121,13 +5238,13 @@ mod audit_privacy_tests {
             "SELECT * FROM docs WHERE id IN (SELECT id FROM \"Audit.Space\".\"Receipt.Log\")",
         ] {
             assert!(matches!(
-                materializer.translate_subscription_sql(sql, None),
+                materializer.translate_subscription(sql, None),
                 Err(MaterializerError::AuditRead(table))
                     if table == "\"Audit.Space\".\"Receipt.Log\""
             ));
         }
         materializer
-            .translate_subscription_sql("SELECT * FROM \"Receipt.Log\"", None)
+            .translate_subscription("SELECT * FROM \"Receipt.Log\"", None)
             .expect("the same leaf in the application schema is public");
         assert!(
             materializer
@@ -5153,8 +5270,8 @@ mod audit_privacy_tests {
             .with_audit_schema::<ConnettoAudit>()
             .build()
             .expect("the catalog builds");
-        let sql = "SELECT writer, seq FROM auth_events \
-                   WHERE op = 'write_couriered' AND writer = 7 AND seq = 8";
+        let sql = "SELECT writer_id, seq FROM connetto_sync_events \
+                   WHERE operation = 'write_couriered' AND writer_id = 7 AND seq = 8";
         assert!(matches!(
             materializer.register_sqlite(
                 1,
@@ -5163,10 +5280,10 @@ mod audit_privacy_tests {
                 &[],
                 ReadBudget::new(core::time::Duration::from_secs(5)),
             ),
-            Err(MaterializerError::AuditRead(table)) if table == "auth_events"
+            Err(MaterializerError::AuditRead(table)) if table == "connetto_sync_events"
         ));
         materializer
-            .register(2, sql)
+            .register_courier_receipt(2, 7, 8, ReadBudget::new(core::time::Duration::from_secs(5)))
             .expect("internal observation registers");
     }
 }

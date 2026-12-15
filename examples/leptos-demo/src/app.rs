@@ -1207,16 +1207,16 @@ fn TeamNotesPane(view: RwSignal<View>, source: Source) -> impl IntoView {
         support::TeamsOfAccount,
         connetto_client::Lifetime::Element,
     );
-    // The team picker's text, the team the panel reads and writes.
-    let team_input = RwSignal::new(String::new());
-    // Fill the picker with the roster's first team while it stands empty, so
-    // a roster landing after the panel mounts still names one.
+    // The team the panel reads and writes.
+    let team_input = RwSignal::new(None::<support::TeamIdentity>);
+    // Pick the roster's first team while none is picked, so a roster landing
+    // after the panel mounts still names one.
     Effect::new(move |_| {
         roster.value().with(|teams| {
-            if team_input.get_untracked().is_empty()
-                && let Some(first) = teams.iter().min()
+            if team_input.get_untracked().is_none()
+                && let Some(first) = teams.first()
             {
-                team_input.set(first.clone());
+                team_input.set(Some(first.identity));
             }
         });
     });
@@ -1232,20 +1232,29 @@ fn TeamNotesPane(view: RwSignal<View>, source: Source) -> impl IntoView {
                 "team notes "
                 <span class="badge synced">"synced + peer"</span>
             </h2>
-            <p>{move || support::view::team_line(&picked.get())}</p>
-            <p>{move || roster.value().with(|teams| support::view::teams_line(teams))}</p>
-            <input
-                type="text"
+            <p>{move || roster.value().with(|teams| {
+                let name = teams.iter().find(|team| Some(team.identity) == picked.get())
+                    .map_or("", |team| team.name.as_str());
+                support::view::team_line(name)
+            })}</p>
+            <p>{move || roster.value().with(|teams| {
+                support::view::teams_line(&teams.iter().map(|team| team.name.clone()).collect::<Vec<_>>())
+            })}</p>
+            <select
                 name="team"
-                placeholder="the team to read and write"
-                prop:value=move || team_input.get()
-                on:input=move |ev| team_input.set(event_target_value(&ev))
-            />
-            {move || {
-                let team = picked.get();
-                (!team.is_empty())
-                    .then(|| view! { <TeamNotes view=view source=source.get_value() team=team /> })
-            }}
+                prop:value=move || team_input.get().map(|team| format!("{}/{}", team.namespace_id, team.id)).unwrap_or_default()
+                on:change=move |event| {
+                    let value = event_target_value(&event);
+                    team_input.set(roster.value().with(|teams| teams.iter()
+                        .find(|team| format!("{}/{}", team.identity.namespace_id, team.identity.id) == value)
+                        .map(|team| team.identity)));
+                }
+            >
+                {move || roster.value().with(|teams| teams.iter().map(|team| view! {
+                    <option value=format!("{}/{}", team.identity.namespace_id, team.identity.id)>{team.name.clone()}</option>
+                }).collect_view())}
+            </select>
+            {move || picked.get().map(|team| view! { <TeamNotes view=view source=source.get_value() team=team /> })}
             {move || {
                 let events = view.with(|v| v.team.as_ref().map(|t| t.events.clone()).unwrap_or_default());
                 (!events.is_empty()).then(|| {
@@ -1283,15 +1292,15 @@ fn TeamNotesPane(view: RwSignal<View>, source: Source) -> impl IntoView {
 /// the account of a still-provisional row, read again when the notes change
 /// or a provisional event arrives.
 #[component]
-fn TeamNotes(view: RwSignal<View>, source: Source, team: String) -> impl IntoView {
+fn TeamNotes(view: RwSignal<View>, source: Source, team: support::TeamIdentity) -> impl IntoView {
     let members = use_live(
         &source,
-        support::TeamMembersOf { team: team.clone() },
+        support::TeamMembersOf { team },
         connetto_client::Lifetime::Element,
     );
     let notes = use_live(
         &source,
-        support::TeamNotesFor { team: team.clone() },
+        support::TeamNotesFor { team },
         connetto_client::Lifetime::Element,
     );
     let note_body = RwSignal::new(String::new());
@@ -1349,7 +1358,7 @@ fn TeamNotes(view: RwSignal<View>, source: Source, team: String) -> impl IntoVie
             <button class="primary" on:click=move |_| {
                 let body = note_body.get_untracked().trim().to_owned();
                 note_body.set(String::new());
-                act(Action::AddTeamNote { team: team.clone(), body });
+                act(Action::AddTeamNote { team, body });
             }>
                 <Fa icon=Icon::Plus />
                 "Add note"

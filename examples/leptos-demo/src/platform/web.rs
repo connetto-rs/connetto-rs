@@ -925,14 +925,14 @@ impl Platform {
     }
 
     /// Write one note into `team`, answering with the pane's outcome line.
-    fn add_team_note(&self, team: String, body: String) {
+    fn add_team_note(&self, team: support::TeamIdentity, body: String) {
         let v = self.view.read_untracked();
         if v.session != Session::SignedIn || logging_out(&v) {
             return;
         }
         let author = v.identity.clone().unwrap_or_default();
         drop(v);
-        if author.is_empty() || team.is_empty() {
+        if author.is_empty() {
             return;
         }
         let Some(client) = self.client() else {

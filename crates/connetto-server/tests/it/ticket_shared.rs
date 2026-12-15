@@ -77,7 +77,7 @@ impl SnapshotSource for NeverSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -93,7 +93,7 @@ impl SnapshotSource for NeverSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -276,11 +276,8 @@ pub(crate) async fn setup_reader_admitting(
              END $$",
             visible_files.as_str(),
             "GRANT USAGE ON SCHEMA public TO app_reader",
-            "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader",
-            // The writer tables are provisioned by the fixture; the write
-            // target runs as this role and needs DML on them.
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_reader",
+            "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader, anon, authenticated, bot_installation, bot, delegated",
+            "GRANT connetto_sync_service TO app_reader",
         ])
         .await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(with_user(
@@ -301,7 +298,7 @@ pub(crate) async fn setup_reader(fixture: &Fixture) -> Pool<AsyncPgConnection> {
 
 /// [`setup_reader_admitting`] under `predicate`, with a
 /// `connetto_file_owner` answering `owner`, an SQL expression over the
-/// argument `file_id`, as the caller's own rights read it.
+/// argument `target`, as the caller's own rights read it.
 pub(crate) async fn setup_reader_with_owner(
     fixture: &Fixture,
     predicate: &str,
@@ -309,15 +306,15 @@ pub(crate) async fn setup_reader_with_owner(
 ) -> Pool<AsyncPgConnection> {
     let pool = setup_reader_admitting(fixture, predicate).await;
     let owner_fn = format!(
-        "CREATE OR REPLACE FUNCTION connetto_file_owner(file_id bytea) \
-         RETURNS text LANGUAGE sql SECURITY INVOKER SET search_path = public AS $$ \
-             SELECT {owner} \
+        "CREATE OR REPLACE FUNCTION connetto_file_owner(target bytea) \
+         RETURNS uuid LANGUAGE sql SECURITY INVOKER SET search_path = public AS $$ \
+             SELECT ({owner})::uuid \
          $$"
     );
     fixture
         .setup(&[
             owner_fn.as_str(),
-            "GRANT EXECUTE ON FUNCTION connetto_file_owner(bytea) TO app_reader",
+            "GRANT EXECUTE ON FUNCTION connetto_file_owner(bytea) TO app_reader, anon, authenticated, bot_installation, bot, delegated",
         ])
         .await;
     pool
@@ -348,9 +345,8 @@ pub(crate) async fn setup_slow_reader(fixture: &Fixture) -> Pool<AsyncPgConnecti
                  ); \
              END; $$",
             "GRANT USAGE ON SCHEMA public TO app_reader",
-            "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_reader",
+            "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader, anon, authenticated, bot_installation, bot, delegated",
+            "GRANT connetto_sync_service TO app_reader",
         ])
         .await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(with_user(

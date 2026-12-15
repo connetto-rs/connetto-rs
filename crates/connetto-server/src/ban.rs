@@ -1,13 +1,7 @@
 //! The structural contract for `connetto_bans`, the identities a deployment is
 //! currently refusing.
 //!
-//! connetto owns no schema. A deployment declares the table and implements
-//! [`ConnettoBanSchema`] for it, by hand or through
-//! [`connetto_schema!`](crate::connetto_schema), and names it as the `Bans`
-//! member of its [`ConnettoSchema`](crate::schema::ConnettoSchema), the same
-//! arrangement as [`ConnettoStoreSchema`](crate::authn::ConnettoStoreSchema),
-//! [`ConnettoWriterSchema`](crate::writer_schema::ConnettoWriterSchema)
-//! and [`ConnettoAuditSchema`](crate::audit::ConnettoAuditSchema).
+//! A deployment declares the table and implements [`ConnettoBanSchema`], by hand or through [`connetto_schema!`](crate::connetto_schema), as its [`ConnettoSchema`](crate::schema::ConnettoSchema) `Bans` member.
 //!
 //! Current state, not history. One row per banned identity, replaced when a
 //! later crossing bans the same person again. The append-only record of every

@@ -222,7 +222,7 @@ pub(crate) use pg::{BinaryRows, attach_binds};
 
 mod pg {
     use diesel::row::{Field, NamedRow, Row};
-    use diesel::sql_types::{BigInt, Binary, Double, Nullable, Text};
+    use diesel::sql_types::{BigInt, Binary, Double, Nullable, Numeric, Text};
     use diesel::{ExpressionMethods, QueryDsl, QueryableByName, sql_query};
     use diesel_async::pooled_connection::bb8::Pool;
     use diesel_async::{AsyncConnection, AsyncConnectionCore, AsyncPgConnection, RunQueryDsl};
@@ -233,7 +233,6 @@ mod pg {
         ColumnId, DatabaseLike, ParserDB, PgCommitPosition, PgLsn, TableId, catalog_helpers,
     };
 
-    use connetto_core::messages::SqliteValue;
     use connetto_core::{Cursor, Principal};
 
     use super::{
@@ -357,7 +356,7 @@ mod pg {
         fn plan_page<'a>(
             &self,
             select_sql: &str,
-            binds: &[SqliteValue],
+            binds: &[Value<Postgres>],
             page: &PageSpec,
         ) -> Result<PagePlan<'a>, SnapshotError> {
             let table = table_from_select(select_sql)?;
@@ -405,15 +404,13 @@ mod pg {
                 resume.as_ref().map(KeyFilter::predicate),
                 page.max_rows.max(1).saturating_add(1),
             );
-            // The translated query carries `$N` placeholders, so the wire
-            // binds go on first and the resume key takes the numbers after
-            // them. A NULL bind has no inherent type and rides as nullable
-            // text, which diesel-rendered queries never produce (they render
-            // IS NULL instead of binding NULL).
-            let mut query = attach_binds(
-                sql_query(sql).into_boxed::<diesel::pg::Pg>(),
-                binds.to_vec(),
-            );
+            // The translated query carries `$N` placeholders, so the binds go
+            // on first and the resume key takes the numbers after them. A NULL
+            // bind has no inherent type and rides as nullable text, which
+            // diesel-rendered queries never produce (they render IS NULL
+            // instead of binding NULL).
+            let mut query = attach_binds(sql_query(sql).into_boxed::<diesel::pg::Pg>(), binds)
+                .map_err(|err| SnapshotError::Backend(err.to_string()))?;
             if let Some(resume) = &resume {
                 query = resume.bind(query);
             }
@@ -606,15 +603,36 @@ mod pg {
     type Boxed<'a> =
         diesel::query_builder::BoxedSqlQuery<'a, diesel::pg::Pg, diesel::query_builder::SqlQuery>;
 
-    /// Attach the wire binds to `query` in placeholder order, each with its
-    /// natural Postgres type.
-    pub(crate) fn attach_binds(query: Boxed<'_>, binds: Vec<SqliteValue>) -> Boxed<'_> {
-        binds.into_iter().fold(query, |query, bind| match bind {
-            SqliteValue::Null => query.bind::<Nullable<Text>, _>(None::<String>),
-            SqliteValue::Integer(value) => query.bind::<BigInt, _>(value),
-            SqliteValue::Real(value) => query.bind::<Double, _>(value),
-            SqliteValue::Text(value) => query.bind::<Text, _>(value),
-            SqliteValue::Blob(bytes) => query.bind::<Binary, _>(bytes),
+    /// Attach `binds` to `query` in placeholder order, each as its Postgres
+    /// type.
+    ///
+    /// # Errors
+    ///
+    /// [`diesel::result::Error::SerializationError`] for a value with no
+    /// parameter form here, which no client bind decodes to.
+    pub(crate) fn attach_binds<'a>(
+        query: Boxed<'a>,
+        binds: &[Value<Postgres>],
+    ) -> Result<Boxed<'a>, diesel::result::Error> {
+        binds.iter().try_fold(query, |query, bind| {
+            Ok(match bind {
+                Value::Null => query.bind::<Nullable<Text>, _>(None::<String>),
+                Value::Int(value) => query.bind::<BigInt, _>(*value),
+                Value::Float(value) => query.bind::<Double, _>(*value),
+                Value::String(value) => query.bind::<Text, _>(value.clone()),
+                Value::Bytes(value) => query.bind::<Binary, _>(value.clone()),
+                Value::Uuid(value) => query.bind::<diesel::sql_types::Uuid, _>(*value),
+                Value::Decimal(value) => query.bind::<Numeric, _>(value.clone()),
+                other => {
+                    return Err(diesel::result::Error::SerializationError(
+                        format!(
+                            "a {:?} bind has no Postgres parameter form",
+                            other.scalar_kind()
+                        )
+                        .into(),
+                    ));
+                }
+            })
         })
     }
 
@@ -711,7 +729,7 @@ mod pg {
         async fn estimate(
             &self,
             select_sql: &str,
-            binds: &[SqliteValue],
+            binds: &[Value<Postgres>],
             caller: &Principal<Key>,
         ) -> Result<SnapshotEstimate, Self::Error> {
             let table = table_from_select(select_sql)?;
@@ -721,8 +739,9 @@ mod pg {
             let query = attach_binds(
                 sql_query(format!("EXPLAIN (FORMAT JSON) {select_sql}"))
                     .into_boxed::<diesel::pg::Pg>(),
-                binds.to_vec(),
-            );
+                binds,
+            )
+            .map_err(|err| SnapshotError::Backend(err.to_string()))?;
             // Measured 2026-08-21, and it decides the shape of this method: the
             // planner's own width counts a value stored out of line as its
             // pointer, so a table of four-kilobyte rows predicted 22 bytes a
@@ -786,7 +805,7 @@ mod pg {
         async fn snapshot_page(
             &self,
             select_sql: &str,
-            binds: &[SqliteValue],
+            binds: &[Value<Postgres>],
             caller: &Principal<Key>,
             page: &PageSpec,
         ) -> Result<SnapshotPage, Self::Error> {

@@ -74,8 +74,7 @@ async fn write_lands_under_rls_and_fans_out_over_cdc() {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS notes CASCADE",
-            "DROP TABLE IF EXISTS _connetto_settled",
-            "DROP TABLE IF EXISTS _connetto_writers",
+            "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices",
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_writer') \
              THEN CREATE ROLE app_writer LOGIN PASSWORD 'app_writer'; END IF; END $$",
             "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, body TEXT, edited_at TEXT)",
@@ -87,17 +86,13 @@ async fn write_lands_under_rls_and_fans_out_over_cdc() {
             "GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app_writer",
         ])
         .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
     fixture
-        .exec(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_writer",
-        )
+        .exec("GRANT connetto_sync_service TO app_writer")
         .await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
-    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated TO app_writer WITH INHERIT FALSE, SET TRUE").await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO app_writer WITH INHERIT FALSE, SET TRUE").await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).

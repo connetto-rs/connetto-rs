@@ -36,7 +36,7 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 tokio = { workspace = true, features = ["fs"] }
 thiserror.workspace = true
 # `postgres` for the drift guard's live catalog, which reads over diesel's blocking connection.
-diesel = { workspace = true, features = ["postgres", "postgres_backend", "serde_json", "uuid", "chrono"] }
+diesel = { workspace = true, features = ["postgres", "postgres_backend", "serde_json", "uuid", "chrono", "numeric"] }
 # Session deadlines and provider-token expiries are zone-aware timestamp columns,
 # and diesel maps those to chrono rather than to `std::time::SystemTime`, which it
 # only offers for a zone-less timestamp. Already in the build through subql.
@@ -98,6 +98,11 @@ ring = "0.17"
 axum = { workspace = true, features = ["ws"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "serde"] }
+rosetta-utc = { version = "0.3.0", features = ["diesel", "postgres"] }
+# connetto-schema's core SQL, and the connetto layer's tables read and written
+# through their generated models beside its SQL and published tables.
+connetto-schema.workspace = true
+connetto-schema-sync.workspace = true
 # The device issuer key read at boot is wiped once loaded.
 zeroize = "1"
 sha2 = "0.10"

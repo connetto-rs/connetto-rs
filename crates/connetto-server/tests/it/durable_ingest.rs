@@ -13,7 +13,7 @@ use subql::{
 };
 
 use super::durable_boot::{ITEMS, SYSTEM, compiler, earlier_process, host, live};
-use super::durable_store::{commit, fresh};
+use super::durable_store::{commit, fresh, major_of};
 
 /// An insert into `items` of `(id, cost)` at `ordinal` of the transaction `commit` closes.
 pub(super) fn insert(commit: PgCommit, ordinal: u64, id: i32, cost: i32) -> PgChangeEvent {
@@ -58,7 +58,7 @@ async fn restored(
     let (oplog, store) = fresh(fixture, log, start).await;
     earlier_process(&store, start.position(), &[1]).await;
     let mut host = host(
-        PgDurableStore::new(fixture.admin().clone(), log),
+        PgDurableStore::new(fixture.admin().clone(), major_of(log)),
         Some(&[1]),
     );
     assert_eq!(
@@ -196,11 +196,13 @@ async fn a_transient_store_failure_keeps_the_commit_for_the_retry() {
     let fixture = Fixture::acquire().await;
     let start = commit(1_000, 700);
     let log = "r101_ingest_retry";
+    let major = major_of(log);
     let (oplog, store, mut host) = restored(&fixture, log, start).await;
     // The first, second and fourth receipt writes fail as a serialization failure does.
     fixture
         .exec(&format!(
             "DROP SEQUENCE IF EXISTS {log}_writes; CREATE SEQUENCE {log}_writes; \
+             GRANT USAGE ON SEQUENCE {log}_writes TO connetto_log_service; \
              CREATE OR REPLACE FUNCTION {log}_fail() RETURNS trigger AS $$ BEGIN \
                  IF nextval('{log}_writes') IN (1, 2, 4) THEN \
                      RAISE EXCEPTION 'serialization' USING ERRCODE = '40001'; \
@@ -209,7 +211,7 @@ async fn a_transient_store_failure_keeps_the_commit_for_the_retry() {
              END $$ LANGUAGE plpgsql; \
              DROP TRIGGER IF EXISTS {log}_fail ON connetto_durable_receipts; \
              CREATE TRIGGER {log}_fail BEFORE UPDATE ON connetto_durable_receipts \
-                 FOR EACH ROW WHEN (NEW.log = '{log}') EXECUTE FUNCTION {log}_fail()"
+                 FOR EACH ROW WHEN (NEW.major = {major}) EXECUTE FUNCTION {log}_fail()"
         ))
         .await;
 
@@ -233,7 +235,7 @@ async fn a_transient_store_failure_keeps_the_commit_for_the_retry() {
     fold_failing(&mut host, landed).await;
     fixture
         .exec(&format!(
-            "UPDATE connetto_durable_receipts SET revision = revision + 1 WHERE log = '{log}'"
+            "UPDATE connetto_durable_receipts SET revision = revision + 1 WHERE major = {major}"
         ))
         .await;
     assert!(matches!(fold(&mut host, landed).await, Folded::Receipt));
@@ -263,7 +265,7 @@ async fn a_revision_conflict_restores_the_stored_receipt() {
     let log = "r101_ingest_conflict";
     let (_oplog, store, mut first) = restored(&fixture, log, start).await;
     let mut second = host(
-        PgDurableStore::new(fixture.admin().clone(), log),
+        PgDurableStore::new(fixture.admin().clone(), major_of(log)),
         Some(&[1]),
     );
     second

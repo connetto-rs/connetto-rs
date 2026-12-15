@@ -317,11 +317,9 @@ async fn offline_write_reflushes_after_resume() {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS orders CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
             "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT)",
         ])
         .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
     // Writes need an explicitly writable table: a default materializer
     // rejects every client mutation.
     let materializer = Materializer::builder(PG_DDL)
@@ -436,11 +434,9 @@ async fn a_deferred_write_stays_local_and_lands_after_the_outage() {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS orders CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
             "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT)",
         ])
         .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
     let writes = diesel_async::pooled_connection::bb8::Pool::builder()
         .max_size(1)
         // Opened at build, so the 100 ms checkout bounds only the outage and never the first connect.

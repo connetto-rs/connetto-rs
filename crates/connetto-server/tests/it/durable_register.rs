@@ -28,7 +28,7 @@ use subql::{
 
 use super::durable_boot::{ITEMS, SYSTEM, compiler, host, live, retired};
 use super::durable_ingest::insert;
-use super::durable_store::{commit, declaration, fresh, owner, registrant};
+use super::durable_store::{commit, declaration, fresh, major_of, owner, registrant};
 
 /// The rows of `items` at the boundary, one row `(1, 5)`.
 fn items() -> Vec<ReplayTable<Postgres>> {
@@ -47,7 +47,7 @@ fn costs(consumer: u64) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
 async fn booted(fixture: &Fixture, log: &str, live: &[u8], start: PgCommit) -> DurableHost {
     let (_oplog, _store) = fresh(fixture, log, start).await;
     let mut host = host(
-        PgDurableStore::new(fixture.admin().clone(), log),
+        PgDurableStore::new(fixture.admin().clone(), major_of(log)),
         Some(live),
     );
     assert_eq!(
@@ -96,7 +96,7 @@ async fn an_admitted_instance_is_stored_with_its_owner_and_folds_later_commits()
     let start = start();
     let log = "r101_register_admit";
     let mut host = booted(&fixture, log, &[1, 2], start).await;
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
 
     assert_eq!(admit(&mut host, 1, items()).await.expect("admit"), 1);
     assert_eq!(admit(&mut host, 2, items()).await.expect("admit"), 2);
@@ -125,7 +125,7 @@ async fn a_dead_owner_is_denied_and_nothing_is_stored() {
     let fixture = Fixture::acquire().await;
     let log = "r101_register_dead";
     let mut host = booted(&fixture, log, &[1], start()).await;
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
     let revision = store.revision().await.expect("revision");
 
     assert!(matches!(
@@ -142,7 +142,7 @@ async fn a_refused_admission_stores_nothing_and_keeps_its_id_free() {
     let fixture = Fixture::acquire().await;
     let log = "r101_register_refused";
     let mut host = booted(&fixture, log, &[1], start()).await;
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
     let revision = store.revision().await.expect("revision");
 
     assert!(matches!(
@@ -170,7 +170,7 @@ async fn an_admission_behind_another_engine_is_superseded_and_restores_it() {
     let log = "r101_register_superseded";
     let mut first = booted(&fixture, log, &[1, 2], start).await;
     let mut second = host(
-        PgDurableStore::new(fixture.admin().clone(), log),
+        PgDurableStore::new(fixture.admin().clone(), major_of(log)),
         Some(&[1, 2]),
     );
     assert!(matches!(
@@ -198,7 +198,7 @@ async fn an_admission_behind_another_engine_is_superseded_and_restores_it() {
         retired: None,
     };
     assert_eq!(
-        PgDurableStore::new(fixture.admin().clone(), log)
+        PgDurableStore::new(fixture.admin().clone(), major_of(log))
             .instances()
             .await
             .expect("instances"),
@@ -243,7 +243,7 @@ pub(super) async fn unhosted(
     )
     .with_oplog(PgOplog::new(
         fixture.admin().clone(),
-        log,
+        major_of(log),
         OplogConfig::default(),
     ))
     .build();
@@ -331,7 +331,7 @@ pub(super) async fn feed_with(
 
 /// Wait, at most 30 seconds, until the durable receipt of `log` stands at or past `position`.
 async fn folded_through(fixture: &Fixture, log: &str, position: PgLsn) {
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let stored = store.load().await.expect("load");
@@ -356,7 +356,7 @@ async fn restored_answer(
     instance: u64,
 ) -> BTreeSet<(i64, i64)> {
     let mut check = host(
-        PgDurableStore::new(fixture.admin().clone(), log),
+        PgDurableStore::new(fixture.admin().clone(), major_of(log)),
         Some(&[1]),
     );
     let at = oplog
@@ -406,7 +406,7 @@ async fn a_registration_through_the_feed_answers_the_whole_table() {
         .await
         .expect("register");
     writer.await.expect("writer");
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
     let before = store.wal_insert_position().await.expect("insert position");
     fixture
         .exec(&format!("INSERT INTO {log}_items VALUES (100, 100)"))
@@ -445,7 +445,7 @@ async fn a_registration_past_its_deadline_stores_nothing_and_the_feed_continues(
             .await,
         Err(DurableCallError::TimedOut)
     ));
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
     assert_eq!(store.instances().await.expect("instances"), []);
     blocker.batch_execute("COMMIT").await.expect("commit");
     drop(blocker);
@@ -477,7 +477,7 @@ async fn the_owner_acknowledges_and_removes_its_instance_through_the_manager() {
         .register_durable(owner(1), declaration(), costs_of(log))
         .await
         .expect("register");
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
     let before = store.wal_insert_position().await.expect("insert position");
     fixture
         .exec(&format!("INSERT INTO {log}_items VALUES (2, 2)"))
@@ -523,6 +523,7 @@ async fn the_owner_acknowledges_and_removes_its_instance_through_the_manager() {
 async fn a_receipt_the_store_refuses_for_a_while_folds_once_it_answers() {
     let fixture = Fixture::acquire().await;
     let log = "r101_register_retry";
+    let major = major_of(log);
     let (manager, ingest, oplog, retries) = feed(&fixture, log, Duration::from_secs(30)).await;
     let instance = manager
         .register_durable(owner(1), declaration(), costs_of(log))
@@ -532,6 +533,7 @@ async fn a_receipt_the_store_refuses_for_a_while_folds_once_it_answers() {
     fixture
         .exec(&format!(
             "DROP SEQUENCE IF EXISTS {log}_writes; CREATE SEQUENCE {log}_writes; \
+             GRANT USAGE ON SEQUENCE {log}_writes TO connetto_log_service; \
              CREATE OR REPLACE FUNCTION {log}_fail() RETURNS trigger AS $$ BEGIN \
                  IF nextval('{log}_writes') <= 2 THEN \
                      RAISE EXCEPTION 'serialization' USING ERRCODE = '40001'; \
@@ -540,11 +542,11 @@ async fn a_receipt_the_store_refuses_for_a_while_folds_once_it_answers() {
              END $$ LANGUAGE plpgsql; \
              DROP TRIGGER IF EXISTS {log}_fail ON connetto_durable_receipts; \
              CREATE TRIGGER {log}_fail BEFORE UPDATE ON connetto_durable_receipts \
-                 FOR EACH ROW WHEN (NEW.log = '{log}') EXECUTE FUNCTION {log}_fail()"
+                 FOR EACH ROW WHEN (NEW.major = {major}) EXECUTE FUNCTION {log}_fail()"
         ))
         .await;
 
-    let store = PgDurableStore::new(fixture.admin().clone(), log);
+    let store = PgDurableStore::new(fixture.admin().clone(), major_of(log));
     let before = store.wal_insert_position().await.expect("insert position");
     fixture
         .exec(&format!("INSERT INTO {log}_items VALUES (2, 2)"))
@@ -611,7 +613,7 @@ async fn a_failed_capture_is_the_answer_and_stores_nothing() {
         Err(DurableCallError::Capture(_))
     ));
     assert_eq!(
-        PgDurableStore::new(fixture.admin().clone(), log)
+        PgDurableStore::new(fixture.admin().clone(), major_of(log))
             .instances()
             .await
             .expect("instances"),
@@ -650,7 +652,7 @@ async fn a_registration_over_a_refused_table_is_refused() {
         "answered {registered:?}"
     );
     assert_eq!(
-        PgDurableStore::new(fixture.admin().clone(), log)
+        PgDurableStore::new(fixture.admin().clone(), major_of(log))
             .instances()
             .await
             .expect("instances"),

@@ -16,7 +16,7 @@ use connetto_server::{ServerBuilder, ServerParts, ThrottleConfig, TierLimits, We
 use connetto_test_harness::server_fixture::{
     OWNED_PG_DDL, OWNED_POLICIES, PG_SERIAL, exec, mint_tokens, reset_fixture, served_major,
 };
-use connetto_test_harness::{Fixture, OPLOG_TABLE, provision_cap_policies};
+use connetto_test_harness::{Fixture, provision_cap_policies};
 use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _};
@@ -123,13 +123,7 @@ pub(super) async fn served_schema_with(
     for table in beside {
         exec(&pool, &format!("DROP TABLE IF EXISTS {table} CASCADE")).await;
     }
-    for statement in [
-        "DROP TABLE IF EXISTS owned CASCADE",
-        "DROP TABLE IF EXISTS _connetto_settled",
-        "DROP TABLE IF EXISTS _connetto_writers",
-    ] {
-        exec(&pool, statement).await;
-    }
+    exec(&pool, "DROP TABLE IF EXISTS owned CASCADE").await;
     pool.get()
         .await
         .expect("admin connection")
@@ -150,13 +144,7 @@ pub(super) async fn served_schema_with(
     for table in beside {
         exec(&pool, &format!("GRANT SELECT ON {table} TO app_reader")).await;
     }
-    connetto_test_harness::provision_writers(&pool).await;
-    exec(
-        &pool,
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
-    )
-    .await;
+    exec(&pool, "GRANT connetto_sync_service TO app_reader").await;
     provision_cap_policies(&pool, ddl, policies).await;
     let published: Vec<&str> = core::iter::once("owned")
         .chain(beside.iter().copied())
@@ -340,7 +328,7 @@ async fn declarations_follow_their_revision() {
         .await,
     );
     assert_ne!(second, first, "a replacement is a new revision");
-    let stored = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE)
+    let stored = PgDurableStore::new(served.pool.clone(), served_major().get())
         .instances()
         .await
         .expect("instances");
@@ -569,6 +557,35 @@ async fn a_capture_past_its_deadline_leaves_the_declaration_unsettled() {
     assert_eq!(
         list(&mut client, "l1", &["orders"]).await,
         vec![DurableState::Unknown]
+    );
+}
+
+/// A declaration whose name is empty or past 256 characters, or whose query is past 65536 characters, is refused as unsupported and nothing is stored for it, while a name of exactly 256 characters is admitted.
+#[tokio::test]
+async fn a_declaration_past_the_stored_bounds_is_refused() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_orders(&fixture, |builder| builder).await;
+    let (grant, _account, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (mut client, _) = attach(&served, &grant, None).await;
+
+    let longest = "é".repeat(256);
+    let too_long = "é".repeat(257);
+    let long_query = format!("{ORDERS}{}", " ".repeat(65_537 - ORDERS.len()));
+    let refused = DurableOutcome::Refused(DurableRefusal::Unsupported);
+    assert_eq!(declare(&mut client, "d1", "", ORDERS, None).await, refused);
+    assert_eq!(
+        declare(&mut client, "d2", &too_long, ORDERS, None).await,
+        refused
+    );
+    assert_eq!(
+        declare(&mut client, "d3", "orders", &long_query, None).await,
+        refused
+    );
+    admitted(declare(&mut client, "d4", &longest, ORDERS, None).await);
+    assert_eq!(
+        list(&mut client, "l1", &["", &too_long, "orders"]).await,
+        vec![DurableState::Unknown; 3]
     );
 }
 

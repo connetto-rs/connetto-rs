@@ -20,9 +20,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
 
 use connetto_client::{ClientEvent, CourierCandidate, provisional::ProvisionalState};
-use connetto_server::audit::AuthOp;
+use connetto_schema_sync::connetto_sync_events;
+use connetto_server::audit::SyncOp;
 use connetto_server::authn::identity::deterministic_uuid;
-use connetto_server::defaults::auth_events;
 use connetto_test_harness::stack::{
     DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, provision_enrolment_tables,
     spawn_server, wait_until_closed,
@@ -319,9 +319,12 @@ async fn run_courier() {
         .expect("admin connection");
     let couriered: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
         diesel_async::RunQueryDsl::load(
-            auth_events::table
-                .filter(auth_events::op.eq(AuthOp::WriteCouriered))
-                .select((auth_events::user_id, auth_events::courier_user_id)),
+            connetto_sync_events::table
+                .filter(connetto_sync_events::operation.eq(SyncOp::WriteCouriered))
+                .select((
+                    connetto_sync_events::user_id,
+                    connetto_sync_events::courier_user_id,
+                )),
             &mut *conn,
         )
         .await
@@ -422,17 +425,18 @@ async fn wait_candidate(
 /// The server's notes are alice's two, each once.
 async fn assert_server_notes(fixture: &connetto_test_harness::Fixture, alice: &str) {
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let rows: Vec<(String, Vec<u8>, String)> = diesel_async::RunQueryDsl::load(
-        team_notes::table
-            .select((team_notes::team_id, team_notes::author_id, team_notes::body))
-            .order(team_notes::body.asc()),
-        &mut *conn,
-    )
-    .await
-    .expect("read the notes");
+    let rows: Vec<(rosetta_uuid::Uuid, rosetta_uuid::Uuid, String)> =
+        diesel_async::RunQueryDsl::load(
+            team_notes::table
+                .select((team_notes::team_id, team_notes::author_id, team_notes::body))
+                .order(team_notes::body.asc()),
+            &mut *conn,
+        )
+        .await
+        .expect("read the notes");
     let rows: Vec<(String, String, String)> = rows
         .into_iter()
-        .map(|(team, author, body)| (team, uuid_text(&author), body))
+        .map(|(team, author, body)| (team_label(team), author.to_string(), body))
         .collect();
     let expected: Vec<(String, String, String)> = NOTES
         .iter()

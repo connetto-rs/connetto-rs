@@ -405,19 +405,16 @@ fn whole_table_specs(local: &HashSet<String>, tables: &HashSet<String>) -> Vec<S
         .collect()
 }
 
-/// The tables a relay tab's watch over `sql` reads through its views and
-/// policies beyond the `named` ones, which the tab mirrors too since its hub
-/// serves only the tables a subscription names, and none on any other
-/// connection.
+/// The tables a watch over `sql` reads through its views and policies beyond
+/// the `named` ones. The replica's views filter through their rows, which
+/// neither a server nor a relay's hub serves unless a subscription names
+/// them.
 fn read_beyond<T: Transport>(
     conn: &mut ConnettoConnection<T>,
     sql: &str,
     binds: &[SqliteValue],
     named: &HashSet<String>,
 ) -> Result<HashSet<String>, ClientError> {
-    if !conn.is_relay_mirror() {
-        return Ok(HashSet::new());
-    }
     let mut read = conn.tables_read(&inline_binds(sql, binds)?)?;
     read.retain(|table| !named.contains(table));
     Ok(read)

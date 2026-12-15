@@ -25,7 +25,7 @@ use connetto_core::messages::{
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport as _};
-use connetto_server::defaults::{_connetto_settled, _connetto_writers};
+use connetto_schema_sync::{connetto_settlements, connetto_writers};
 use connetto_server::writer_schema::SettlePath;
 use connetto_server::{
     AbuseConfig, ManagerBuilder, Materializer, NoConnector, PageSpec, RequestGuard, SessionConfig,
@@ -58,7 +58,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::auth::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -74,7 +74,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &connetto_core::auth::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -118,11 +118,11 @@ struct WriterFacts {
 
 async fn writer_facts(pool: &Pool<AsyncPgConnection>, writer: i64) -> WriterFacts {
     let mut conn = pool.get().await.expect("admin connection");
-    let (frontier, retired) = _connetto_writers::table
-        .filter(_connetto_writers::writer.eq(writer))
+    let (frontier, retired) = connetto_writers::table
+        .filter(connetto_writers::id.eq(writer))
         .select((
-            _connetto_writers::frontier,
-            _connetto_writers::retired_at.is_not_null(),
+            connetto_writers::frontier,
+            connetto_writers::retired_at.is_not_null(),
         ))
         .get_result::<(i64, bool)>(&mut *conn)
         .await
@@ -133,8 +133,8 @@ async fn writer_facts(pool: &Pool<AsyncPgConnection>, writer: i64) -> WriterFact
 /// The settled entries of a writer, read as admin, ordered by sequence.
 async fn settled_count(pool: &Pool<AsyncPgConnection>, writer: i64) -> i64 {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_settled::table
-        .filter(_connetto_settled::writer.eq(writer))
+    connetto_settlements::table
+        .filter(connetto_settlements::writer_id.eq(writer))
         .count()
         .get_result(&mut *conn)
         .await
@@ -144,10 +144,10 @@ async fn settled_count(pool: &Pool<AsyncPgConnection>, writer: i64) -> i64 {
 /// One settled entry's path, read as admin, for the row at `seq`.
 async fn settled_path(pool: &Pool<AsyncPgConnection>, writer: i64, seq: i64) -> Option<SettlePath> {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_settled::table
-        .filter(_connetto_settled::writer.eq(writer))
-        .filter(_connetto_settled::seq.eq(seq))
-        .select(_connetto_settled::path)
+    connetto_settlements::table
+        .filter(connetto_settlements::writer_id.eq(writer))
+        .filter(connetto_settlements::seq.eq(seq))
+        .select(connetto_settlements::path)
         .first(&mut *conn)
         .await
         .ok()

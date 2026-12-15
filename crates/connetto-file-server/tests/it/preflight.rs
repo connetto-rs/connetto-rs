@@ -240,9 +240,9 @@ async fn preflight_refuses_an_owner_function_running_as_definer() {
     setup_with(
         &mut conn,
         &[
-            "CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA)
-             RETURNS TEXT LANGUAGE sql SECURITY DEFINER SET search_path TO '' AS $$
-             SELECT NULL::text $$",
+            "CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA)
+             RETURNS UUID LANGUAGE sql SECURITY DEFINER SET search_path TO '' AS $$
+             SELECT NULL::uuid $$",
         ],
     )
     .await;
@@ -269,8 +269,8 @@ async fn preflight_refuses_an_owner_function_without_search_path() {
     setup_with(
         &mut conn,
         &[
-            "CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA)
-             RETURNS TEXT LANGUAGE sql SECURITY INVOKER AS $$ SELECT NULL::text $$",
+            "CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA)
+             RETURNS UUID LANGUAGE sql SECURITY INVOKER AS $$ SELECT NULL::uuid $$",
         ],
     )
     .await;

@@ -124,6 +124,15 @@ fn verdict(warning: &TranslationWarning) -> Verdict {
         | TranslationWarning::LeftToServer { .. }
         | TranslationWarning::HiddenReferencedRows { .. }
         | TranslationWarning::ReadsLeftToServer { .. } => Verdict::Shown,
+        // The replica's foreign keys are omitted, so the keys a script holds
+        // are pg2sqlite's own helper tables, and the client runs the script's
+        // setup, `PRAGMA foreign_keys = ON` among it, on every connection it
+        // opens.
+        TranslationWarning::LossyDowngrade {
+            construct,
+            location: DowngradeLocation::Script,
+            ..
+        } if construct == "FOREIGN KEY" => Verdict::Shown,
         TranslationWarning::LossyDowngrade { location, .. } => Verdict::Refuses(match location {
             DowngradeLocation::Column { table, column } => {
                 Some(WarningPlace::column(table, column))
@@ -166,6 +175,31 @@ impl Acknowledgements {
     pub fn with(mut self, place: WarningPlace, reason: impl Into<String>) -> Self {
         self.entries.push((place, reason.into()));
         self
+    }
+
+    /// The same acknowledgements plus those of connetto-schema's core, for a
+    /// deployment translated over it with [`crate::Documents::with_core`].
+    /// A replica writes no audit or account event, the server numbers each
+    /// one and the replica reads the row images as JSON text.
+    #[must_use]
+    pub fn with_core(self) -> Self {
+        const NUMBERED: &str = "the server numbers every event and the replica inserts none";
+        const IMAGE: &str = "the replica reads the row image as JSON text and compares none";
+        ["audit_events", "platform_audit_events", "account_events"]
+            .into_iter()
+            .fold(self, |acknowledged, table| {
+                acknowledged.with(WarningPlace::column(table, "id"), NUMBERED)
+            })
+            .with(WarningPlace::column("audit_events", "old_row"), IMAGE)
+            .with(WarningPlace::column("audit_events", "new_row"), IMAGE)
+            .with(
+                WarningPlace::column("platform_audit_events", "old_row"),
+                IMAGE,
+            )
+            .with(
+                WarningPlace::column("platform_audit_events", "new_row"),
+                IMAGE,
+            )
     }
 
     /// The reason accepting `warning`, `None` when it is shown only or no
@@ -279,6 +313,21 @@ mod tests {
             },
             reason: "no longer blank padded".to_owned(),
         }
+    }
+
+    #[test]
+    fn the_script_foreign_key_downgrade_is_shown_only() {
+        let warning = TranslationWarning::LossyDowngrade {
+            construct: "FOREIGN KEY".to_owned(),
+            from: "always enforced".to_owned(),
+            to: "enforced under PRAGMA foreign_keys".to_owned(),
+            location: DowngradeLocation::Script,
+            reason: "connection state".to_owned(),
+        };
+        let none = Acknowledgements::new();
+        none.check(std::slice::from_ref(&warning))
+            .expect("shown, never refused");
+        assert_eq!(none.reason_for(&warning), None);
     }
 
     /// A text-to-timestamp cast held by `object`, `None` for a top-level query.

@@ -41,14 +41,14 @@ fn append_lines(
 /// while the picker stands empty. The effect reads the roster, so a roster
 /// landing after the panel mounts fills the picker too.
 #[cfg(feature = "peer")]
-fn use_first_team(roster: ReadSignal<Vec<String>>) -> Signal<String> {
-    let mut team: Signal<String> = use_signal(String::new);
+fn use_first_team(roster: ReadSignal<Vec<support::Team>>) -> Signal<Option<support::TeamIdentity>> {
+    let mut team = use_signal(|| None);
     use_effect(move || {
-        let first = roster.read().first().cloned();
+        let first = roster.read().first().map(|team| team.identity);
         if let Some(first) = first
-            && team.peek().is_empty()
+            && team.peek().is_none()
         {
-            team.set(first);
+            team.set(Some(first));
         }
     });
     team
@@ -68,7 +68,7 @@ pub(crate) fn TeamNotesPanel(parts: SessionParts) -> Element {
         support::TeamsOfAccount,
         connetto_client::Lifetime::Element,
     );
-    let teams: Vec<String> = teams_live.value().read().iter().cloned().collect();
+    let teams: Vec<support::Team> = teams_live.value().read().iter().cloned().collect();
     let mut team = use_first_team(teams_live.value());
 
     // One line per R77 event, the panel's standing the run reads off the page.
@@ -93,7 +93,17 @@ pub(crate) fn TeamNotesPanel(parts: SessionParts) -> Element {
     let tidy_client = client.clone();
     let tidy_events = events;
 
-    let picked = team.read().clone();
+    let picked = *team.read();
+    let picked_line = support::view::team_line(
+        teams
+            .iter()
+            .find(|team| Some(team.identity) == picked)
+            .map_or("", |team| team.name.as_str()),
+    );
+    let names = teams
+        .iter()
+        .map(|team| team.name.clone())
+        .collect::<Vec<_>>();
     let event_lines = events.read().clone();
     rsx! {
         div { class: "panel toned tone-team",
@@ -102,20 +112,29 @@ pub(crate) fn TeamNotesPanel(parts: SessionParts) -> Element {
                 "team notes "
                 span { class: "badge synced", "synced + peer" }
             }
-            p { {support::view::team_line(&picked)} }
-            p { {support::view::teams_line(&teams)} }
-            input {
-                r#type: "text",
+            p { "{picked_line}" }
+            p { {support::view::teams_line(&names)} }
+            select {
                 name: "team",
-                placeholder: "the team to read and write",
-                value: picked.clone(),
-                oninput: move |event| team.set(event.value()),
+                value: picked.map(|team| format!("{}/{}", team.namespace_id, team.id)).unwrap_or_default(),
+                onchange: move |event| {
+                    let value = event.value();
+                    team.set(teams_live.value().read().iter()
+                        .find(|team| format!("{}/{}", team.identity.namespace_id, team.identity.id) == value)
+                        .map(|team| team.identity));
+                },
+                for entry in teams {
+                    option {
+                        value: format!("{}/{}", entry.identity.namespace_id, entry.identity.id),
+                        "{entry.name}"
+                    }
+                }
             }
-            if !picked.is_empty() {
+            if let Some(picked) = picked {
                 TeamNotes {
-                    key: "{picked}",
+                    key: "{picked.namespace_id}/{picked.id}",
                     parts: parts.clone(),
-                    team: picked.clone(),
+                    team: picked,
                 }
             }
             if !event_lines.is_empty() {
@@ -190,18 +209,18 @@ pub(crate) fn TeamNotesPanel(parts: SessionParts) -> Element {
 /// provisional, and the note's field and write.
 #[cfg(feature = "peer")]
 #[component]
-fn TeamNotes(parts: SessionParts, team: String) -> Element {
+fn TeamNotes(parts: SessionParts, team: support::TeamIdentity) -> Element {
     let client = parts.0.client.clone();
     let author = parts.0.native.session().map(|session| *session.user_id());
     let notes_live = use_live(
         &client,
-        support::TeamNotesFor { team: team.clone() },
+        support::TeamNotesFor { team },
         connetto_client::Lifetime::Element,
     );
     // The team's roster rows, which the replica settles a peer's note against.
     let members_live = use_live(
         &client,
-        support::TeamMembersOf { team: team.clone() },
+        support::TeamMembersOf { team },
         connetto_client::Lifetime::Element,
     );
     // The notes' lines, the peer rows marked provisional off the provenance.
@@ -241,7 +260,7 @@ fn TeamNotes(parts: SessionParts, team: String) -> Element {
     let mut note: Signal<String> = use_signal(String::new);
     let outcome: Signal<String> = use_signal(|| "idle".to_owned());
     let write_client = client.clone();
-    let write_team = team.clone();
+    let write_team = team;
     let write_author = author;
     let write_outcome = outcome;
 
@@ -285,7 +304,7 @@ fn TeamNotes(parts: SessionParts, team: String) -> Element {
                 class: "primary",
                 onclick: move |_| {
                     let client = write_client.clone();
-                    let team = write_team.clone();
+                    let team = write_team;
                     let author = write_author;
                     let mut note = note;
                     let mut outcome = write_outcome;
@@ -333,15 +352,25 @@ mod tests {
     use super::use_first_team;
 
     thread_local! {
-        static ROSTER: RefCell<Option<Signal<Vec<String>>>> = const { RefCell::new(None) };
-        static PICKED: RefCell<String> = const { RefCell::new(String::new()) };
+        static ROSTER: RefCell<Option<Signal<Vec<super::support::Team>>>> = const { RefCell::new(None) };
+        static PICKED: RefCell<Option<super::support::TeamIdentity>> = const { RefCell::new(None) };
+    }
+
+    fn team(number: u8) -> super::support::Team {
+        super::support::Team {
+            identity: super::support::TeamIdentity {
+                namespace_id: [1; 16].into(),
+                id: [number; 16].into(),
+            },
+            name: format!("T{number}"),
+        }
     }
 
     fn picker() -> Element {
-        let roster = use_signal(Vec::<String>::new);
+        let roster = use_signal(Vec::<super::support::Team>::new);
         let team = use_first_team(roster.into());
         ROSTER.with(|slot| *slot.borrow_mut() = Some(roster));
-        PICKED.with(|picked| *picked.borrow_mut() = team.read().clone());
+        PICKED.with(|picked| *picked.borrow_mut() = *team.read());
         rsx! {}
     }
 
@@ -366,12 +395,15 @@ mod tests {
         let mut dom = VirtualDom::new(picker);
         dom.rebuild_in_place();
         settle(&mut dom).await;
-        assert_eq!(PICKED.with(|picked| picked.borrow().clone()), "");
+        assert_eq!(PICKED.with(|picked| *picked.borrow()), None);
 
         let mut roster = ROSTER.with(|slot| slot.borrow().expect("the picker rendered"));
-        dom.in_runtime(|| roster.set(vec!["T1".to_owned(), "T2".to_owned()]));
+        dom.in_runtime(|| roster.set(vec![team(1), team(2)]));
         settle(&mut dom).await;
-        assert_eq!(PICKED.with(|picked| picked.borrow().clone()), "T1");
+        assert_eq!(
+            PICKED.with(|picked| *picked.borrow()),
+            Some(team(1).identity)
+        );
     }
 
     /// A picked team stands when the roster changes afterwards, so a team
@@ -381,12 +413,18 @@ mod tests {
         let mut dom = VirtualDom::new(picker);
         dom.rebuild_in_place();
         let mut roster = ROSTER.with(|slot| slot.borrow().expect("the picker rendered"));
-        dom.in_runtime(|| roster.set(vec!["T1".to_owned()]));
+        dom.in_runtime(|| roster.set(vec![team(1)]));
         settle(&mut dom).await;
-        assert_eq!(PICKED.with(|picked| picked.borrow().clone()), "T1");
+        assert_eq!(
+            PICKED.with(|picked| *picked.borrow()),
+            Some(team(1).identity)
+        );
 
-        dom.in_runtime(|| roster.set(vec!["T0".to_owned(), "T1".to_owned()]));
+        dom.in_runtime(|| roster.set(vec![team(0), team(1)]));
         settle(&mut dom).await;
-        assert_eq!(PICKED.with(|picked| picked.borrow().clone()), "T1");
+        assert_eq!(
+            PICKED.with(|picked| *picked.borrow()),
+            Some(team(1).identity)
+        );
     }
 }

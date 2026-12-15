@@ -110,13 +110,11 @@ pub async fn reset_audit_table(pool: &Pool<AsyncPgConnection>) {
 /// Reset the orders fixture, auth tables and reader role for one server run.
 pub async fn reset_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
     exec(pool, "DROP TABLE IF EXISTS orders CASCADE").await;
-    // Stale writer state from a previous run would suppress replayed
-    // mutations, so recreate the writer tables fresh.
-    exec(pool, "DROP TABLE IF EXISTS _connetto_settled").await;
-    exec(pool, "DROP TABLE IF EXISTS _connetto_writers").await;
-    exec(pool, "DROP TABLE IF EXISTS _connetto_session_writers").await;
-    exec(pool, "DROP TABLE IF EXISTS _connetto_courier_notices").await;
-    crate::provision_writers(pool).await;
+    exec(
+        pool,
+        "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices",
+    )
+    .await;
     reset_audit_table(pool).await;
     exec(pool, PG_DDL).await;
     provision_cap_policies(pool, PG_DDL, NO_POLICIES).await;
@@ -131,17 +129,6 @@ pub async fn reset_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
     exec(
         pool,
         "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_reader",
-    )
-    .await;
-    exec(
-        pool,
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers, _connetto_courier_notices TO app_reader",
-    )
-    .await;
-    exec(
-        pool,
-        "GRANT USAGE ON SEQUENCE _connetto_courier_notices_id_seq TO app_reader",
     )
     .await;
     // The kind roles a caller acts as, granted what the fixture's tables

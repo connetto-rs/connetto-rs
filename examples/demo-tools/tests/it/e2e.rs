@@ -780,8 +780,7 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
     // subject to the policy.
     for stmt in [
         "DROP TABLE IF EXISTS owned CASCADE",
-        "DROP TABLE IF EXISTS _connetto_settled",
-        "DROP TABLE IF EXISTS _connetto_writers",
+        "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices",
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') \
          THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
         "CREATE TABLE owned (id INT PRIMARY KEY, owner UUID, body TEXT)",
@@ -792,13 +791,7 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
     ] {
         exec(&admin, stmt).await;
     }
-    connetto_test_harness::provision_writers(&admin).await;
-    exec(
-        &admin,
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
-    )
-    .await;
+    exec(&admin, "GRANT connetto_sync_service TO app_reader").await;
     provision_cap_policies(&admin, OWNED_PG_DDL, OWNED_POLICIES).await;
     fixture.start_replication(&["owned"]).await;
     fixture.provision_auth_tables().await;
@@ -1133,9 +1126,9 @@ async fn e2e_startup_refuses_without_a_reader_role() {
     );
 }
 
-/// A reconnect log without its commit table refuses startup naming the table, since a gap check with no recorded commit could not tell a caught-up feed from a skipped one.
+/// Startup requires the log service's commit-watermark permission.
 #[tokio::test]
-async fn e2e_startup_refuses_a_reconnect_log_without_its_commit_table() {
+async fn e2e_startup_refuses_a_reconnect_log_without_commit_update_permission() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
@@ -1144,11 +1137,13 @@ async fn e2e_startup_refuses_a_reconnect_log_without_its_commit_table() {
     let pool = Pool::builder().build(manager).await.expect("build pool");
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    let commit_table = connetto_server::PgOplog::commit_table(connetto_test_harness::OPLOG_TABLE);
-    exec(&pool, &format!("DROP TABLE {commit_table}")).await;
+    exec(
+        &pool,
+        "REVOKE UPDATE (xid_horizon) ON connetto_oplog_commits FROM connetto_log_service",
+    )
+    .await;
 
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
-    // Auth is configured so the boot reaches the change-log preflight, where the missing commit table refuses.
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
     let authorization = Authorization::new(NO_POLICIES);
@@ -1158,16 +1153,19 @@ async fn e2e_startup_refuses_a_reconnect_log_without_its_commit_table() {
         .collect();
     extra.extend(authorization.env_pairs());
     let output = run_server_exit_output(&url, Some(&reader_url), &extra).await;
-    // The next test's reset provisions the log again, commit table included.
-    connetto_test_harness::provision_oplog(&pool).await;
+    exec(
+        &pool,
+        "GRANT UPDATE (xid_horizon) ON connetto_oplog_commits TO connetto_log_service",
+    )
+    .await;
     assert!(
         !output.status.success(),
-        "expected a refusal without the commit table"
+        "expected a refusal without commit update permission"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(&commit_table),
-        "expected the refusal to name {commit_table}, got: {stderr}"
+        stderr.contains("connetto_oplog_commits"),
+        "expected the refusal to name the commit table, got: {stderr}"
     );
 }
 
@@ -1743,8 +1741,8 @@ const CONTENT_CONTRACT_STATEMENTS: &[&str] = &[
      p_caller TEXT) RETURNS BYTEA LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' \
      AS $$ BEGIN UPDATE public.photos SET content_state = p_new_state \
      WHERE content_id = p_file_id; RETURN p_file_id; END; $$",
-    "CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA) RETURNS TEXT \
-     LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT NULL::text $$",
+    "CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA) RETURNS UUID \
+     LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT NULL::uuid $$",
 ];
 
 /// Brings the database to a content-ready deployment, or to none at all.

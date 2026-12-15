@@ -8,17 +8,18 @@ use connetto_client::{
     ClientError, ClientEvent, ConnettoClient, Grant, LiveQuery, LiveValue, StandaloneRefusal,
     SyncStatus,
 };
-use connetto_core::Cursor;
 use connetto_core::auth::CapabilitySubject;
 use connetto_core::messages::{
-    BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, SnapshotBegin, SnapshotEnd,
-    SnapshotPatch, TabResetAnswer, TabResetOutcome,
+    ControlMessage, FullResyncReason, FullResyncRequired, TabResetAnswer, TabResetOutcome,
 };
 use connetto_core::traits::IncomingFrame;
 use diesel::prelude::*;
-use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
+use sqlite_diff_rs::{Insert, SimpleTable, Value};
 
-use super::support::{Script, TEAM_NOTES, relay_tab as tab, relay_tab_of, team_row, translated};
+use super::support::{
+    MEMBERS, Script, TEAM_NOTES, relay_tab as tab, relay_tab_of, serve, serve_team,
+    subscription_of, subscription_where, team, translated,
+};
 
 diesel::table! {
     notes (id) {
@@ -26,19 +27,6 @@ diesel::table! {
         owner -> Text,
     }
 }
-
-mod team {
-    diesel::table! {
-        notes (id) {
-            id -> BigInt,
-            team_id -> Text,
-        }
-    }
-}
-
-/// The whole-table subscription a tab of [`TEAM_NOTES`] sends for the table
-/// the `notes` policy reads.
-const MEMBERS: &str = r#"SELECT * FROM "members""#;
 
 /// The whole-table subscription of `notes`.
 const NOTES: &str = r#"SELECT * FROM "notes""#;
@@ -76,26 +64,6 @@ async fn until_event(
     .unwrap_or_else(|_| panic!("the tab emitted no {expected:?} in time"));
 }
 
-/// The `count`th subscription the tab sent whose query `pick` accepts.
-async fn subscription_where(script: &Script, count: usize, pick: impl Fn(&str) -> bool) -> String {
-    tokio::time::timeout(
-        BOUND,
-        script.until_sent(count, |message| match message {
-            ControlMessage::Subscribe(subscribe) if pick(&subscribe.spec.query) => {
-                Some(subscribe.sub_id.clone())
-            }
-            _ => None,
-        }),
-    )
-    .await
-    .expect("the tab sent the subscription in time")
-}
-
-/// The `count`th subscription of `query` the tab sent.
-async fn subscription_of(script: &Script, query: &str, count: usize) -> String {
-    subscription_where(script, count, |sent| sent == query).await
-}
-
 /// Serve subscription `sub_id` a snapshot of one `notes` row per id.
 fn serve_notes(script: &Script, sub_id: &str, ids: &[i64]) {
     let table = SimpleTable::new("notes", &[("id", ""), ("owner", "")], &[0]);
@@ -110,49 +78,6 @@ fn serve_notes(script: &Script, sub_id: &str, ids: &[i64]) {
                 .expect("set owner")
         }),
     );
-}
-
-/// Serve subscription `sub_id` a snapshot of `rows`.
-fn serve(
-    script: &Script,
-    sub_id: &str,
-    rows: impl IntoIterator<Item = Insert<SimpleTable, String, Vec<u8>>>,
-) {
-    let patchset = rows
-        .into_iter()
-        .fold(
-            PatchSet::<SimpleTable, String, Vec<u8>>::new(),
-            DiffOps::insert,
-        )
-        .build();
-    script.say(IncomingFrame::Control(ControlMessage::SnapshotBegin(
-        SnapshotBegin {
-            sub_id: sub_id.to_owned(),
-        },
-    )));
-    script.say(IncomingFrame::Bulk(BulkMessage::SnapshotPatch(
-        SnapshotPatch {
-            sub_id: sub_id.to_owned(),
-            patchset_zstd: zstd::encode_all(patchset.as_slice(), 3).expect("compress"),
-        },
-    )));
-    script.say(IncomingFrame::Control(ControlMessage::SnapshotEnd(
-        SnapshotEnd {
-            sub_id: sub_id.to_owned(),
-            cursor: Cursor::new(vec![1]),
-        },
-    )));
-}
-
-/// Serve a [`TEAM_NOTES`] tab notes of teams `a` and `b` and a membership of
-/// team `a` alone.
-fn serve_team(script: &Script, notes: &str, members: &str) {
-    serve(
-        script,
-        notes,
-        [team_row("notes", 1, "a"), team_row("notes", 2, "b")],
-    );
-    serve(script, members, [team_row("members", 1, "a")]);
 }
 
 /// Await `count` answering `expected`.

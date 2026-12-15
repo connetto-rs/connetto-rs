@@ -7,57 +7,15 @@
 use diesel::prelude::*;
 
 use crate::session::{SlotResume, StreamCheck};
+use connetto_schema_sync::connetto_epoch;
 use diesel_async::pooled_connection::bb8::Pool;
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
 
-/// The table recording the cluster, which the deployment's migration creates and the server's preflight requires.
+/// The table recording the cluster, connetto-schema's layer table the server's preflight requires.
 pub const EPOCH_TABLE: &str = "connetto_epoch";
 
-/// The migration that creates [`EPOCH_TABLE`], one row at most.
-pub const EPOCH_DDL: &str = "CREATE TABLE IF NOT EXISTS connetto_epoch (\
-    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), \
-    system_identifier TEXT NOT NULL)";
-
-/// The published singleton marking changes to live authorization rules.
+/// The published singleton marking changes to live authorization rules, connetto-schema's layer table.
 pub const POLICY_CHANGES_TABLE: &str = "connetto_policy_changes";
-
-/// The migration creating and seeding [`POLICY_CHANGES_TABLE`] with full previous images.
-pub const POLICY_CHANGES_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS public.connetto_policy_changes (
-    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
-    changed BOOLEAN NOT NULL DEFAULT FALSE
-);
-INSERT INTO public.connetto_policy_changes (singleton) VALUES (TRUE)
-    ON CONFLICT (singleton) DO NOTHING;
-ALTER TABLE public.connetto_policy_changes REPLICA IDENTITY FULL;";
-
-/// The optional superuser-installed trigger marking function DDL and privilege changes in their transaction.
-pub const POLICY_CHANGES_TRIGGER_DDL: &str = "\
-CREATE OR REPLACE FUNCTION public.connetto_mark_policy_changes()
-RETURNS event_trigger
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog
-AS $connetto$
-BEGIN
-    UPDATE public.connetto_policy_changes SET changed = NOT changed WHERE singleton;
-END;
-$connetto$;
-CREATE EVENT TRIGGER connetto_policy_changes_trigger
-    ON ddl_command_end
-    WHEN TAG IN ('CREATE FUNCTION', 'ALTER FUNCTION', 'DROP FUNCTION',
-                 'ALTER ROUTINE', 'DROP ROUTINE', 'GRANT', 'REVOKE')
-    EXECUTE FUNCTION public.connetto_mark_policy_changes();";
-
-diesel::table! {
-    /// The cluster the deployment last served from.
-    connetto_epoch (singleton) {
-        /// Always true, which keeps the table to one row.
-        singleton -> Bool,
-        /// The cluster's system identifier in decimal, since it exceeds a signed integer.
-        system_identifier -> Text,
-    }
-}
 
 /// The recorded cluster against the one the database reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,11 +74,16 @@ pub async fn recorded(pool: &Pool<AsyncPgConnection>) -> Result<Option<String>, 
         .get()
         .await
         .map_err(|err| EpochError::Pool(err.to_string()))?;
-    Ok(connetto_epoch::table
-        .select(connetto_epoch::system_identifier)
-        .first(&mut conn)
-        .await
-        .optional()?)
+    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+        crate::capability::act_as(conn, crate::capability::ServiceRole::Sync).await?;
+        connetto_epoch::table
+            .select(connetto_epoch::system_identifier)
+            .first(conn)
+            .await
+            .optional()
+    })
+    .await
+    .map_err(EpochError::Query)
 }
 
 /// Record `system` as the cluster the deployment serves from.
@@ -134,14 +97,19 @@ pub async fn record(pool: &Pool<AsyncPgConnection>, system: u64) -> Result<(), E
         .await
         .map_err(|err| EpochError::Pool(err.to_string()))?;
     let current = system.to_string();
-    diesel::insert_into(connetto_epoch::table)
-        .values(connetto_epoch::system_identifier.eq(&current))
-        .on_conflict(connetto_epoch::singleton)
-        .do_update()
-        .set(connetto_epoch::system_identifier.eq(&current))
-        .execute(&mut conn)
-        .await?;
-    Ok(())
+    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+        crate::capability::act_as(conn, crate::capability::ServiceRole::Sync).await?;
+        diesel::insert_into(connetto_epoch::table)
+            .values(connetto_epoch::system_identifier.eq(&current))
+            .on_conflict(connetto_epoch::singleton)
+            .do_update()
+            .set(connetto_epoch::system_identifier.eq(&current))
+            .execute(conn)
+            .await
+    })
+    .await
+    .map(drop)
+    .map_err(EpochError::Query)
 }
 
 /// Why every login session is revoked, since a restore rewound the session store with the rows.
@@ -180,96 +148,6 @@ pub const fn revocation(settled: Epoch, check: StreamCheck) -> Option<Revocation
 mod tests {
     use super::{Epoch, Revocation, revocation};
     use crate::session::{SlotResume, StreamCheck};
-
-    diesel::table! {
-        connetto_policy_changes (singleton) {
-            singleton -> Bool,
-            changed -> Bool,
-        }
-    }
-
-    async fn marker(fixture: &connetto_test_harness::Fixture) -> (bool, bool) {
-        use diesel_async::RunQueryDsl;
-
-        let mut connection = fixture.admin().get().await.expect("admin connection");
-        let rows = connetto_policy_changes::table
-            .load::<(bool, bool)>(&mut connection)
-            .await
-            .expect("marker row");
-        assert_eq!(rows.len(), 1);
-        rows[0]
-    }
-
-    #[tokio::test]
-    async fn policy_marker_is_singleton_published_and_has_previous_images() {
-        use diesel::ExpressionMethods;
-        use diesel_async::RunQueryDsl;
-
-        let fixture = connetto_test_harness::Fixture::acquire().await;
-        fixture.setup(&[super::POLICY_CHANGES_DDL]).await;
-        fixture.setup(&[super::POLICY_CHANGES_DDL]).await;
-        assert_eq!(marker(&fixture).await, (true, false));
-        let mut connection = fixture.admin().get().await.expect("admin connection");
-        assert!(
-            diesel::insert_into(connetto_policy_changes::table)
-                .values(connetto_policy_changes::singleton.eq(false))
-                .execute(&mut connection)
-                .await
-                .is_err()
-        );
-        assert!(
-            diesel::insert_into(connetto_policy_changes::table)
-                .values(connetto_policy_changes::singleton.eq(true))
-                .execute(&mut connection)
-                .await
-                .is_err()
-        );
-        drop(connection);
-        fixture.start_replication(&[]).await;
-        crate::preflight::require(
-            fixture.admin(),
-            &[
-                crate::preflight::Artifact::PublishedTable {
-                    publication: connetto_test_harness::PUBLICATION,
-                    table: super::POLICY_CHANGES_TABLE,
-                },
-                crate::preflight::Artifact::PreviousImages {
-                    publication: connetto_test_harness::PUBLICATION,
-                },
-            ],
-        )
-        .await
-        .expect("published marker has full previous images");
-    }
-
-    #[tokio::test]
-    async fn policy_trigger_marks_function_and_privilege_changes_transactionally() {
-        let fixture = connetto_test_harness::Fixture::acquire().await;
-        fixture.setup(&[super::POLICY_CHANGES_DDL]).await;
-        fixture.setup(&[super::POLICY_CHANGES_TRIGGER_DDL]).await;
-        let mut previous = marker(&fixture).await;
-        for statement in [
-            "CREATE FUNCTION public.marker_helper() RETURNS BOOLEAN LANGUAGE SQL AS 'SELECT TRUE'",
-            "CREATE OR REPLACE FUNCTION public.marker_helper() RETURNS BOOLEAN LANGUAGE SQL AS 'SELECT FALSE'",
-            "ALTER FUNCTION public.marker_helper() IMMUTABLE",
-            "GRANT EXECUTE ON FUNCTION public.marker_helper() TO PUBLIC",
-            "REVOKE EXECUTE ON FUNCTION public.marker_helper() FROM PUBLIC",
-            "DROP FUNCTION public.marker_helper()",
-        ] {
-            fixture.exec(statement).await;
-            let current = marker(&fixture).await;
-            assert_eq!(current, (true, !previous.1), "{statement}");
-            previous = current;
-        }
-        fixture
-            .exec("BEGIN; CREATE FUNCTION public.marker_rolled_back() RETURNS BOOLEAN LANGUAGE SQL AS 'SELECT TRUE'; ROLLBACK")
-            .await;
-        assert_eq!(marker(&fixture).await, previous);
-        fixture
-            .exec("CREATE TABLE marker_unrelated (id INTEGER)")
-            .await;
-        assert_eq!(marker(&fixture).await, previous);
-    }
 
     const fn check(resume: SlotResume) -> StreamCheck {
         StreamCheck { system: 9, resume }

@@ -22,12 +22,14 @@ use connetto_core::messages::{BulkMessage, ControlMessage, LivePatch, SUBSCRIPTI
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::transport::{LoopbackTransport, loopback};
 use connetto_server::{
-    AbuseConfig, Position, ReaderReserve, RequestGuard, ThrottleConfig, TierLimits, TimelineHistory,
+    AbuseConfig, Position, ReaderReserve, RequestGuard, SessionConfig, ThrottleConfig, TierLimits,
+    TimelineHistory,
 };
 use connetto_test_harness::Client;
 use connetto_test_harness::Fixture;
 use connetto_test_harness::fanout::{
-    SHARE_KEY, membership_term_fixture, subject_set_term_fixture, subject_set_term_fixture_guarded,
+    ORGANIZATION, SHARE_KEY, TEAM, TEAM_NAMESPACE, membership_term_fixture,
+    membership_term_fixture_with, subject_set_term_fixture, subject_set_term_fixture_guarded,
     term_over_owner_fixture,
 };
 use diesel::prelude::*;
@@ -36,10 +38,25 @@ use sqlite_diff_rs::{
 };
 use subql::{PgCommitPosition, PgLsn, PgXid};
 
-/// The motivating filter, in the client's own SQLite dialect: the caller is
-/// the no-arg function the deployment mapped `current_setting` onto.
-const TERM_QUERY: &str = "SELECT * FROM items WHERE team_id IN \
-    (SELECT team_id FROM team_members WHERE member = current_app_user())";
+const TERM_QUERY: &str = "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM team_members m \
+    WHERE m.team_namespace_id = items.team_namespace_id AND m.team_id = items.team_id \
+    AND m.user_id = current_app_user())";
+
+const ALICE: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
+const TEAM_TWO: &str = "a18f0000-0000-4000-8000-000000000002";
+const TEAM_THREE: &str = "a18f0000-0000-4000-8000-000000000003";
+const TEAM_NINE: &str = "a18f0000-0000-4000-8000-000000000009";
+
+async fn seed_alice(fixture: &Fixture) {
+    fixture
+        .exec(&connetto_test_harness::standard_schema::user(
+            ALICE,
+            "a18f0000-0000-4000-8000-000000000011",
+        ))
+        .await;
+    fixture.exec(&ORGANIZATION.member(ALICE)).await;
+    fixture.exec(&ORGANIZATION.team_member(TEAM, ALICE)).await;
+}
 
 /// How long a patch that should arrive is given.
 const DELIVERY: Duration = Duration::from_secs(30);
@@ -52,7 +69,7 @@ const QUIET: Duration = Duration::from_secs(5);
 /// `INTEGER PRIMARY KEY` rather than `INT`, because SQLite only treats the
 /// former as the rowid alias a patchset delete matches on.
 const REPLICA_DDL: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, \
-    owner BLOB NOT NULL, team_id INTEGER NOT NULL, label TEXT)";
+    owner BLOB NOT NULL, team_namespace_id BLOB NOT NULL, team_id BLOB NOT NULL, label TEXT)";
 
 diesel::table! {
     /// The replica's copy of the fixture's subscribed table.
@@ -61,8 +78,10 @@ diesel::table! {
         id -> Integer,
         /// Whose row it is, which is what the owner policy reads.
         owner -> Binary,
-        /// The team the row belongs to, which is what the term compares.
-        team_id -> Integer,
+        /// Namespace component of the team's composite key.
+        team_namespace_id -> Binary,
+        /// Identifier component of the team's composite key.
+        team_id -> Binary,
         /// Payload, unread here.
         label -> Nullable<Text>,
     }
@@ -74,7 +93,8 @@ diesel::table! {
 struct ReplicaRow {
     id: i32,
     owner: Vec<u8>,
-    team_id: i32,
+    team_namespace_id: Vec<u8>,
+    team_id: Vec<u8>,
     label: Option<String>,
 }
 
@@ -132,8 +152,9 @@ impl Replica {
                     let row = ReplicaRow {
                         id: int_of(&values[0]),
                         owner: blob_of(&values[1]),
-                        team_id: int_of(&values[2]),
-                        label: values.get(3).and_then(label_of),
+                        team_namespace_id: blob_of(&values[2]),
+                        team_id: blob_of(&values[3]),
+                        label: values.get(4).and_then(label_of),
                     };
                     diesel::replace_into(items::table)
                         .values(&row)
@@ -148,13 +169,19 @@ impl Replica {
                             .execute(&mut self.conn)
                             .expect("apply owner update");
                     }
-                    if let Some(team) = entries.get(2).and_then(|((), new)| new.as_ref()) {
+                    if let Some(namespace) = entries.get(2).and_then(|((), new)| new.as_ref()) {
                         diesel::update(items::table.filter(items::id.eq(id)))
-                            .set(items::team_id.eq(int_of(team)))
+                            .set(items::team_namespace_id.eq(blob_of(namespace)))
+                            .execute(&mut self.conn)
+                            .expect("apply namespace update");
+                    }
+                    if let Some(team) = entries.get(3).and_then(|((), new)| new.as_ref()) {
+                        diesel::update(items::table.filter(items::id.eq(id)))
+                            .set(items::team_id.eq(blob_of(team)))
                             .execute(&mut self.conn)
                             .expect("apply team update");
                     }
-                    if let Some(label) = entries.get(3).and_then(|((), new)| new.as_ref()) {
+                    if let Some(label) = entries.get(4).and_then(|((), new)| new.as_ref()) {
                         diesel::update(items::table.filter(items::id.eq(id)))
                             .set(items::label.eq(label_of(label)))
                             .execute(&mut self.conn)
@@ -187,14 +214,14 @@ const MEMBERSHIP_SUB: &str = "connetto-membership:team_members";
 /// Read the announce and the hidden subscription's own snapshot, which the
 /// server sends right behind the term subscription's frames (R27 step 5), and
 /// assert the snapshot carries the caller's own membership rows.
-async fn expect_membership_opened(client: &mut Client) {
+async fn expect_membership_opened(client: &mut Client, member_table: &str) {
     let msg = client.next_control().await;
     let ControlMessage::MembershipOpened(opened) = msg else {
         panic!("expected the membership announce, got {msg:?}");
     };
-    assert_eq!(opened.sub_id, MEMBERSHIP_SUB);
-    assert_eq!(opened.member_table, "team_members");
-    let patches = client.expect_snapshot(MEMBERSHIP_SUB).await;
+    assert_eq!(opened.sub_id, format!("connetto-membership:{member_table}"));
+    assert_eq!(opened.member_table, member_table);
+    let patches = client.expect_snapshot(&opened.sub_id).await;
     assert!(
         !patches.is_empty(),
         "the caller's own membership rows arrive on the hidden subscription"
@@ -204,7 +231,7 @@ async fn expect_membership_opened(client: &mut Client) {
         panic!("expected a patchset");
     };
     let op = set.iter().next().expect("one membership row");
-    assert_eq!(op.table().name(), "team_members");
+    assert_eq!(op.table().name(), member_table);
 }
 
 /// Apply the next `sub_id` frame caused by a change past everything
@@ -408,14 +435,31 @@ async fn no_live_past(
 fn items_patch(id: i64, label: &str) -> Vec<u8> {
     let table = SimpleTable::new(
         "items",
-        &[("id", ""), ("owner", ""), ("team_id", ""), ("label", "")],
+        &[
+            ("id", ""),
+            ("owner", ""),
+            ("team_namespace_id", ""),
+            ("team_id", ""),
+            ("label", ""),
+        ],
         &[0],
     );
     let mut insert = Insert::<_, String, Vec<u8>>::from(table);
     for (index, value) in [
         WireValue::Integer(id),
         WireValue::Blob(connetto_test_harness::ids::user("bob").as_bytes().to_vec()),
-        WireValue::Integer(1),
+        WireValue::Blob(
+            uuid::Uuid::parse_str(TEAM_NAMESPACE)
+                .expect("namespace")
+                .as_bytes()
+                .to_vec(),
+        ),
+        WireValue::Blob(
+            uuid::Uuid::parse_str(TEAM)
+                .expect("team")
+                .as_bytes()
+                .to_vec(),
+        ),
         WireValue::Text(label.to_owned()),
     ]
     .into_iter()
@@ -557,17 +601,16 @@ async fn a_membership_change_moves_rows_without_a_resync() {
     let fixture = Fixture::acquire().await;
     let server = membership_term_fixture(&fixture).await;
 
-    // Teams 2 and 3 beside the fixture's team 1, alice a member of team 1
-    // only, and rows that never change again for the rest of the test.
-    fixture.exec("INSERT INTO teams (id) VALUES (2), (3)").await;
-    fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
-        .await;
+    fixture.exec(&ORGANIZATION.team(TEAM_TWO)).await;
+    fixture.exec(&ORGANIZATION.team(TEAM_THREE)).await;
+    seed_alice(&fixture).await;
     fixture
         .exec(
-            "INSERT INTO items (id, owner, team_id, label) VALUES \
-             (11, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'one'), (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'two'), \
-             (22, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'more'), (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', 3, 'three')",
+            &format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES \
+             (11, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM}', 'one'), \
+             (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_TWO}', 'two'), \
+             (22, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_TWO}', 'more'), \
+             (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_THREE}', 'three')"),
         )
         .await;
 
@@ -581,7 +624,7 @@ async fn a_membership_change_moves_rows_without_a_resync() {
     for patch in alice.expect_snapshot("docs").await {
         replica.apply(&patch.patchset_zstd);
     }
-    expect_membership_opened(&mut alice).await;
+    expect_membership_opened(&mut alice, "team_members").await;
     // Events committed before the subscription registered may still be in the
     // change stream and repeat snapshot rows (R28's documented overlap, which
     // replaces harmlessly). Drain to silence so the next frame is the move's.
@@ -600,7 +643,7 @@ async fn a_membership_change_moves_rows_without_a_resync() {
 
     // Move-in: the membership row and only the membership row changes.
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
+        .exec(&ORGANIZATION.team_member(TEAM_TWO, ALICE))
         .await;
     live_until(
         &mut alice,
@@ -625,7 +668,7 @@ async fn a_membership_change_moves_rows_without_a_resync() {
 
     // Move-out: leaving team 2 withdraws its rows, again with no resync.
     fixture
-        .exec("DELETE FROM team_members WHERE team_id = 2 AND member = 'f7d8be13-2a72-5104-bd02-7a5964737a91'")
+        .exec(&format!("DELETE FROM team_members WHERE team_namespace_id = '{TEAM_NAMESPACE}' AND team_id = '{TEAM_TWO}' AND user_id = '{ALICE}'"))
         .await;
     live_until(
         &mut alice,
@@ -653,11 +696,101 @@ async fn a_membership_change_moves_rows_without_a_resync() {
     let pong = alice.barrier(7).await;
     assert!(matches!(pong, ControlMessage::Pong(_)));
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
+        .exec(&ORGANIZATION.team_member(TEAM_THREE, ALICE))
         .await;
     assert!(
         alice.try_live(QUIET).await.is_none(),
         "nothing is subscribed any more, on either label"
+    );
+}
+
+/// A block that expires moves a term set back with no table change.
+///
+/// Core's `team_members` policies drop the members of an organization that
+/// blocks the caller while the block's `expires_at` lies ahead, so the term
+/// reads the clock. The block withdraws the team's rows, and only the
+/// manager's periodic clock reread can return them once the block lapses,
+/// since nothing commits when it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_block_returns_the_team_rows_on_the_clock_reread() {
+    let fixture = Fixture::acquire().await;
+    let server = membership_term_fixture_with(
+        &fixture,
+        SessionConfig::new().with_clock_term_period(Duration::from_secs(1)),
+    )
+    .await;
+    seed_alice(&fixture).await;
+    fixture
+        .exec(&format!(
+            "INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES \
+             (11, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM}', 'one')"
+        ))
+        .await;
+
+    let mut alice = server.connect();
+    alice
+        .handshake_with("clock-alice", "user:f7d8be13-2a72-5104-bd02-7a5964737a91")
+        .await;
+    alice.subscribe("docs", TERM_QUERY).await;
+    let mut replica = Replica::new();
+    let mut accounted = Accounted::default();
+    for patch in alice.expect_snapshot("docs").await {
+        replica.apply(&patch.patchset_zstd);
+    }
+    expect_membership_opened(&mut alice, "team_members").await;
+    assert_eq!(
+        replica.ids(),
+        vec![0, 11],
+        "the snapshot carries the team's rows"
+    );
+    // A move needs a stream position to stand at, and a clock reread can see
+    // the block before the stream carries any commit, so one row's arrival
+    // proves the stream is live first.
+    fixture
+        .exec(&format!(
+            "INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES \
+             (12, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM}', 'two')"
+        ))
+        .await;
+    live_until(
+        &mut alice,
+        "docs",
+        &mut replica,
+        &mut accounted,
+        &[0, 11, 12],
+        DELIVERY,
+    )
+    .await;
+
+    fixture
+        .exec(&format!(
+            "INSERT INTO user_blocks (organization_namespace_id, organization_id, user_id, expires_at) \
+             VALUES ('{}', '{}', '{ALICE}', now() + interval '8 seconds')",
+            ORGANIZATION.namespace, ORGANIZATION.id
+        ))
+        .await;
+    live_until(
+        &mut alice,
+        "docs",
+        &mut replica,
+        &mut accounted,
+        &[],
+        DELIVERY,
+    )
+    .await;
+
+    live_until(
+        &mut alice,
+        "docs",
+        &mut replica,
+        &mut accounted,
+        &[0, 11, 12],
+        DELIVERY,
+    )
+    .await;
+    assert!(
+        alice.try_resync("docs", QUIET).await.is_none(),
+        "a lapsed block moves the rows back without a resync"
     );
 }
 
@@ -681,9 +814,11 @@ async fn the_first_row_of_a_team_already_joined_arrives_live() {
     // subscribes. She is in team 1 too, which holds the fixture's row, so the
     // snapshot is non-empty and teaches the engine team 1 and only team 1.
     // Team 3 she never joins.
-    fixture.exec("INSERT INTO teams (id) VALUES (2), (3)").await;
+    fixture.exec(&ORGANIZATION.team(TEAM_TWO)).await;
+    fixture.exec(&ORGANIZATION.team(TEAM_THREE)).await;
+    seed_alice(&fixture).await;
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
+        .exec(&ORGANIZATION.team_member(TEAM_TWO, ALICE))
         .await;
 
     let mut alice = server.connect();
@@ -696,7 +831,7 @@ async fn the_first_row_of_a_team_already_joined_arrives_live() {
     for patch in alice.expect_snapshot("docs").await {
         replica.apply(&patch.patchset_zstd);
     }
-    expect_membership_opened(&mut alice).await;
+    expect_membership_opened(&mut alice, "team_members").await;
     while let Some(patch) = alice.try_live(QUIET).await {
         if patch.sub_id == "docs" {
             accounted.note(&patch.cursor);
@@ -711,7 +846,7 @@ async fn the_first_row_of_a_team_already_joined_arrives_live() {
 
     // No membership row moves from here on, so only the seed can admit team 2.
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'first')")
+        .exec(&format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_TWO}', 'first')"))
         .await;
     // Content-targeted: a team admitted only by the seed still admits its
     // first row, however many settling frames interleave before it.
@@ -729,7 +864,7 @@ async fn the_first_row_of_a_team_already_joined_arrives_live() {
     // than everything.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', 3, 'nope')")
+        .exec(&format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_THREE}', 'nope')"))
         .await;
     no_live_past(&mut alice, "docs", &mut replica, &accounted, QUIET).await;
 }
@@ -750,10 +885,9 @@ async fn a_membership_move_may_deliver_a_row_ahead_of_its_own_event() {
     let fixture = Fixture::acquire().await;
     let server = membership_term_fixture(&fixture).await;
 
-    fixture.exec("INSERT INTO teams (id) VALUES (2), (3)").await;
-    fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
-        .await;
+    fixture.exec(&ORGANIZATION.team(TEAM_TWO)).await;
+    fixture.exec(&ORGANIZATION.team(TEAM_THREE)).await;
+    seed_alice(&fixture).await;
 
     let mut alice = server.connect();
     alice
@@ -765,7 +899,7 @@ async fn a_membership_move_may_deliver_a_row_ahead_of_its_own_event() {
     for patch in alice.expect_snapshot("docs").await {
         replica.apply(&patch.patchset_zstd);
     }
-    expect_membership_opened(&mut alice).await;
+    expect_membership_opened(&mut alice, "team_members").await;
     while let Some(patch) = alice.try_live(QUIET).await {
         if patch.sub_id == "docs" {
             accounted.note(&patch.cursor);
@@ -778,10 +912,13 @@ async fn a_membership_move_may_deliver_a_row_ahead_of_its_own_event() {
     // move's read sees the row and the row's own event still follows.
     fixture
         .exec(
-            "BEGIN; \
-             INSERT INTO team_members (team_id, member) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91'); \
-             INSERT INTO items (id, owner, team_id, label) VALUES (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'first'); \
-             COMMIT",
+            &format!(
+                "BEGIN; {}; \
+                 INSERT INTO items (id, owner, team_namespace_id, team_id, label) \
+                 VALUES (21, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_TWO}', 'first'); \
+                 COMMIT",
+                ORGANIZATION.team_member(TEAM_TWO, ALICE),
+            ),
         )
         .await;
     live_until(
@@ -798,7 +935,7 @@ async fn a_membership_move_may_deliver_a_row_ahead_of_its_own_event() {
     // row of a team she never joined must not arrive at all.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', 3, 'nope')")
+        .exec(&format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (31, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_THREE}', 'nope')"))
         .await;
     no_live_past(&mut alice, "docs", &mut replica, &accounted, QUIET).await;
 }
@@ -816,17 +953,18 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
     let fixture = Fixture::acquire().await;
     let server = term_over_owner_fixture(&fixture).await;
 
-    fixture.exec("INSERT INTO teams (id) VALUES (2), (9)").await;
-    fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
-        .await;
+    fixture.exec(&ORGANIZATION.team(TEAM_TWO)).await;
+    fixture.exec(&ORGANIZATION.team(TEAM_NINE)).await;
+    seed_alice(&fixture).await;
     // Team 2 holds one of alice's rows and one of bob's. Team 9 holds one of
     // alice's rows, but alice is never a member of team 9.
     fixture
         .exec(
-            "INSERT INTO items (id, owner, team_id, label) VALUES \
-             (11, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'one'), (21, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 2, 'two'), \
-             (22, '515e93c6-3782-59db-96be-ad5b8cf872a5', 2, 'not-hers'), (91, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 9, 'excluded')",
+            &format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES \
+             (11, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM}', 'one'), \
+             (21, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM_TWO}', 'two'), \
+             (22, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM_TWO}', 'not-hers'), \
+             (91, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM_NINE}', 'excluded')"),
         )
         .await;
 
@@ -840,7 +978,7 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
     for patch in alice.expect_snapshot("docs").await {
         replica.apply(&patch.patchset_zstd);
     }
-    expect_membership_opened(&mut alice).await;
+    expect_membership_opened(&mut alice, "team_members").await;
     // Drain the R28 backlog overlap, as above, so the next frame is the move's.
     while let Some(patch) = alice.try_live(QUIET).await {
         if patch.sub_id == "docs" {
@@ -860,7 +998,7 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
     // Term admits, policy forbids: joining team 2 moves in only what the
     // policy grants. Bob's row 22 is admitted by the term and must not arrive.
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
+        .exec(&ORGANIZATION.team_member(TEAM_TWO, ALICE))
         .await;
     live_until(
         &mut alice,
@@ -890,7 +1028,7 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
     // what stops the local query matching, which R27 step 5 serves.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("DELETE FROM team_members WHERE team_id = 2 AND member = 'f7d8be13-2a72-5104-bd02-7a5964737a91'")
+        .exec(&format!("DELETE FROM team_members WHERE team_namespace_id = '{TEAM_NAMESPACE}' AND team_id = '{TEAM_TWO}' AND user_id = '{ALICE}'"))
         .await;
     no_live_past(&mut alice, "docs", &mut replica, &accounted, QUIET).await;
     assert!(
@@ -915,12 +1053,14 @@ async fn the_term_intersects_the_policy_and_never_widens_it() {
 async fn a_direct_caller_comparison_registers_and_self_seeds() {
     let fixture = Fixture::acquire().await;
     let server = term_over_owner_fixture(&fixture).await;
+    seed_alice(&fixture).await;
 
     fixture
-        .exec(
-            "INSERT INTO items (id, owner, team_id, label) VALUES \
-             (51, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'hers'), (52, '515e93c6-3782-59db-96be-ad5b8cf872a5', 1, 'his')",
-        )
+        .exec(&format!(
+            "INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES \
+             (51, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM}', 'hers'), \
+             (52, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM}', 'his')"
+        ))
         .await;
 
     let mut alice = server.connect();
@@ -950,7 +1090,7 @@ async fn a_direct_caller_comparison_registers_and_self_seeds() {
 
     // A live row owned by the caller arrives.
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (53, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'new')")
+        .exec(&format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (53, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM}', 'new')"))
         .await;
     live_until(
         &mut alice,
@@ -965,7 +1105,7 @@ async fn a_direct_caller_comparison_registers_and_self_seeds() {
     // One owned by somebody else stays silent.
     accounted.note_committed(&fixture).await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (54, '515e93c6-3782-59db-96be-ad5b8cf872a5', 1, 'not-hers')")
+        .exec(&format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (54, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM}', 'not-hers')"))
         .await;
     no_live_past(&mut alice, "mine", &mut replica, &accounted, QUIET).await;
 }
@@ -982,16 +1122,17 @@ async fn a_share_key_admits_the_rows_its_membership_grants() {
     // The guarded shape pg2sqlite emits for `= ANY(string_to_array(...))`,
     // which is the one its reverse direction reads back as that membership.
     // A bare `instr` search is read as a position query and refused.
-    const SET_QUERY: &str = "SELECT * FROM items WHERE team_id IN \
-        (SELECT team_id FROM team_members WHERE CASE WHEN current_app_subjects() IS NOT NULL \
-          THEN current_app_subjects() <> '' AND instr(member, ',') = 0 \
-          AND instr(',' || current_app_subjects() || ',', ',' || member || ',') > 0 END)";
+    const SET_QUERY: &str = "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM team_subjects m \
+        WHERE m.team_namespace_id = items.team_namespace_id AND m.team_id = items.team_id \
+        AND CASE WHEN current_app_subjects() IS NOT NULL \
+          THEN current_app_subjects() <> '' AND instr(m.subject, ',') = 0 \
+          AND instr(',' || current_app_subjects() || ',', ',' || m.subject || ',') > 0 END)";
 
     let fixture = Fixture::acquire().await;
     let server = subject_set_term_fixture(&fixture).await;
     fixture
         .exec(&format!(
-            "INSERT INTO items (id, owner, team_id, label) VALUES (11, '{}', 1, 'one')",
+            "INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (11, '{}', '{TEAM_NAMESPACE}', '{TEAM}', 'one')",
             connetto_test_harness::ids::user("nobody")
         ))
         .await;
@@ -1011,7 +1152,7 @@ async fn a_share_key_admits_the_rows_its_membership_grants() {
     for patch in holder.expect_snapshot("docs").await {
         replica.apply(&patch.patchset_zstd);
     }
-    expect_membership_opened(&mut holder).await;
+    expect_membership_opened(&mut holder, "team_subjects").await;
     while let Some(patch) = holder.try_live(QUIET).await {
         if patch.sub_id == "docs" {
             replica.apply(&patch.patchset_zstd);
@@ -1033,9 +1174,7 @@ async fn a_share_key_admits_the_rows_its_membership_grants() {
 async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
     let fixture = Fixture::acquire().await;
     let server = membership_term_fixture(&fixture).await;
-    fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
-        .await;
+    seed_alice(&fixture).await;
     fixture
         .exec(
             "CREATE FUNCTION refuse_the_mirror_read() RETURNS boolean LANGUAGE plpgsql AS $$ \
@@ -1046,8 +1185,8 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
                END IF; \
                RETURN true; \
              END $$; \
-             ALTER TABLE team_members ENABLE ROW LEVEL SECURITY; \
-             CREATE POLICY refuse_the_mirror ON team_members USING (refuse_the_mirror_read())",
+             GRANT EXECUTE ON FUNCTION refuse_the_mirror_read() TO anon, authenticated, bot_installation, bot, delegated; \
+             CREATE POLICY refuse_the_mirror ON team_members AS RESTRICTIVE USING (refuse_the_mirror_read())",
         )
         .await;
 
@@ -1077,12 +1216,17 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
 
     // Refused as a unit, so neither label is live any more.
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (12, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 1, 'late')")
+        .exec(&format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (12, '{ALICE}', '{TEAM_NAMESPACE}', '{TEAM}', 'late')"))
         .await;
     assert!(
         alice.try_live(QUIET).await.is_none(),
         "nothing is subscribed any more, on either label"
     );
+    fixture
+        .exec(
+            "DROP POLICY refuse_the_mirror ON team_members; DROP FUNCTION refuse_the_mirror_read()",
+        )
+        .await;
 }
 
 /// A term's membership read runs under the term's own reader-share slot, so a caller the unreserved share
@@ -1092,10 +1236,11 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
 /// when the membership subscription opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paged_term_serves_its_membership_under_its_own_reader_slot() {
-    const SET_QUERY: &str = "SELECT * FROM items WHERE team_id IN \
-        (SELECT team_id FROM team_members WHERE CASE WHEN current_app_subjects() IS NOT NULL \
-          THEN current_app_subjects() <> '' AND instr(member, ',') = 0 \
-          AND instr(',' || current_app_subjects() || ',', ',' || member || ',') > 0 END)";
+    const SET_QUERY: &str = "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM team_subjects m \
+        WHERE m.team_namespace_id = items.team_namespace_id AND m.team_id = items.team_id \
+        AND CASE WHEN current_app_subjects() IS NOT NULL \
+          THEN current_app_subjects() <> '' AND instr(m.subject, ',') = 0 \
+          AND instr(',' || current_app_subjects() || ',', ',' || m.subject || ',') > 0 END)";
 
     let fixture = Fixture::acquire().await;
     let guard = RequestGuard::new(
@@ -1106,7 +1251,7 @@ async fn a_paged_term_serves_its_membership_under_its_own_reader_slot() {
     let server = subject_set_term_fixture_guarded(&fixture, Arc::new(guard)).await;
     fixture
         .exec(&format!(
-            "INSERT INTO items (id, owner, team_id, label) VALUES (11, '{}', 1, 'one')",
+            "INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (11, '{}', '{TEAM_NAMESPACE}', '{TEAM}', 'one')",
             connetto_test_harness::ids::user("nobody")
         ))
         .await;
@@ -1135,5 +1280,11 @@ async fn a_paged_term_serves_its_membership_under_its_own_reader_slot() {
         }
     }
     ended.sort();
-    assert_eq!(ended, vec![MEMBERSHIP_SUB.to_owned(), "docs".to_owned()]);
+    assert_eq!(
+        ended,
+        vec![
+            "connetto-membership:team_subjects".to_owned(),
+            "docs".to_owned()
+        ]
+    );
 }

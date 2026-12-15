@@ -19,11 +19,13 @@ use connetto_core::PROTOCOL_VERSION;
 use connetto_core::messages::{ControlMessage, Handshake, Subscribe, SubscriptionSpec};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
+use connetto_schema_sync::connetto_oplog_entries;
+use connetto_schema_sync::public_connetto_change_op::ConnettoChangeOp;
 use connetto_server::{
-    CHANGE_OP_TYPE, ChangeOp, ChangeOpSql, ChangeRecord, InMemoryOplog, ManagerBuilder,
-    Materializer, Oplog, OplogConfig, PageSpec, PgOplog, PgReadConnector, PgSnapshotSource,
-    ReadBudget, RuntimeWritableCatalog, SnapshotEstimate, SnapshotPage, SnapshotSource, UnseenIds,
-    loopback, pg_write_target, split_snapshot_cursor,
+    ChangeRecord, InMemoryOplog, ManagerBuilder, Materializer, Oplog, OplogConfig, PageSpec,
+    PgOplog, PgReadConnector, PgSnapshotSource, ReadBudget, RuntimeWritableCatalog,
+    SnapshotEstimate, SnapshotPage, SnapshotSource, UnseenIds, loopback, pg_write_target,
+    split_snapshot_cursor,
 };
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::{ExpressionMethods, QueryDsl, Queryable, Selectable, SelectableHelper};
@@ -317,7 +319,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -333,7 +335,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -449,14 +451,6 @@ async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
     }
 }
 
-/// One `op` cell read back from the oplog table, decoded as the enum rather
-/// than as text.
-#[derive(diesel::QueryableByName)]
-struct OpRow {
-    #[diesel(sql_type = ChangeOpSql)]
-    op: ChangeOp,
-}
-
 /// The `pg_typeof` of a column, as text.
 #[derive(diesel::QueryableByName)]
 struct TypeNameRow {
@@ -473,13 +467,13 @@ async fn pg_oplog_appends_and_reads_back() {
 
     {
         let mut conn = pool.get().await.expect("get connection");
-        sql_query("DROP TABLE IF EXISTS connetto_oplog_test")
+        sql_query("SELECT connetto_oplog_drop_major(2)")
             .execute(&mut *conn)
             .await
-            .expect("drop oplog table");
+            .expect("drop oplog major");
     }
-    let oplog = PgOplog::new(pool.clone(), "connetto_oplog_test", OplogConfig::default());
-    oplog.ensure_schema().await.expect("ensure schema");
+    let oplog = PgOplog::new(pool.clone(), 2, OplogConfig::default());
+    oplog.provision_major().await.expect("provision major");
 
     // Turn insert, update, and delete events from the emulator into oplog
     // records and append each. The emulator now stamps monotonic LSNs, so no
@@ -569,34 +563,44 @@ async fn pg_oplog_appends_and_reads_back() {
     // text. Each pins something the others do not: the values written, the
     // column's declared type, and the refusal.
     let mut conn = pool.get().await.expect("get connection");
-    // `ORDER BY` on a dynamic table name requires raw SQL; no typed `table!` covers it.
-    let ops: Vec<OpRow> =
-        sql_query("SELECT op FROM connetto_oplog_test ORDER BY commit_lsn, xid, ordinal")
-            .load(&mut *conn)
-            .await
-            .expect("read the verbs back");
+    let ops: Vec<ConnettoChangeOp> = connetto_oplog_entries::table
+        .filter(connetto_oplog_entries::major.eq(2_i64))
+        .order((
+            connetto_oplog_entries::commit_lsn,
+            connetto_oplog_entries::xid,
+            connetto_oplog_entries::ordinal,
+        ))
+        .select(connetto_oplog_entries::op)
+        .load(&mut *conn)
+        .await
+        .expect("read the verbs back");
     assert_eq!(
-        ops.iter().map(|row| row.op).collect::<Vec<_>>(),
-        vec![ChangeOp::Insert, ChangeOp::Update, ChangeOp::Delete],
+        ops,
+        vec![
+            ConnettoChangeOp::Insert,
+            ConnettoChangeOp::Update,
+            ConnettoChangeOp::Delete
+        ],
         "each record carries the verb of the change it retains",
     );
     // Postgres sends an enum label as its text, so decoding alone would pass
     // against a text column. Only the declared type separates the two.
-    let declared: Vec<TypeNameRow> =
-        sql_query("SELECT pg_typeof(op)::text AS name FROM connetto_oplog_test LIMIT 1")
-            .load(&mut *conn)
-            .await
-            .expect("read the column type");
+    let declared: Vec<TypeNameRow> = sql_query(
+        "SELECT pg_typeof(op)::text AS name FROM connetto_oplog_entries WHERE major = 2 LIMIT 1",
+    )
+    .load(&mut *conn)
+    .await
+    .expect("read the column type");
     assert_eq!(
         <[_]>::first(&declared).map(|row| row.name.as_str()),
-        Some(CHANGE_OP_TYPE),
+        Some("connetto_change_op"),
         "the verb column is the enum type rather than text",
     );
     // No cast, so the column's own type is what rejects this.
     let refused = sql_query(
-        "INSERT INTO connetto_oplog_test \
-         (commit_lsn, xid, ordinal, table_name, op, pk, is_tombstone, event, payload) \
-         VALUES (9999, 1, 0, 'orders', 'nonsense', '\\x00', false, '\\x00', '\\x00')",
+        "INSERT INTO connetto_oplog_entries \
+         (major, commit_lsn, xid, ordinal, table_name, op, pk, is_tombstone, event, payload) \
+         VALUES (2, 9999, 1, 0, 'orders', 'nonsense', '\\x00', false, '\\x00', '\\x00')",
     )
     .execute(&mut *conn)
     .await;
@@ -605,10 +609,10 @@ async fn pg_oplog_appends_and_reads_back() {
         "a verb outside the set is refused, which is what the enum buys over text",
     );
 
-    sql_query("DROP TABLE IF EXISTS connetto_oplog_test")
+    sql_query("SELECT connetto_oplog_drop_major(2)")
         .execute(&mut *conn)
         .await
-        .expect("drop oplog table");
+        .expect("drop oplog major");
 }
 
 /// A two-column key survives the oplog, and two rows differing only in the
@@ -630,17 +634,13 @@ async fn pg_oplog_round_trips_a_composite_key() {
     let pool = Pool::builder().build(manager).await.expect("build pool");
     {
         let mut conn = pool.get().await.expect("get connection");
-        sql_query("DROP TABLE IF EXISTS connetto_oplog_composite")
+        sql_query("SELECT connetto_oplog_drop_major(3)")
             .execute(&mut *conn)
             .await
-            .expect("drop oplog table");
+            .expect("drop oplog major");
     }
-    let oplog = PgOplog::new(
-        pool.clone(),
-        "connetto_oplog_composite",
-        OplogConfig::default(),
-    );
-    oplog.ensure_schema().await.expect("ensure schema");
+    let oplog = PgOplog::new(pool.clone(), 3, OplogConfig::default());
+    oplog.provision_major().await.expect("provision major");
 
     let mat = Materializer::builder(PAIRS_DDL)
         .build()
@@ -688,10 +688,10 @@ async fn pg_oplog_round_trips_a_composite_key() {
     );
 
     let mut conn = pool.get().await.expect("get connection");
-    sql_query("DROP TABLE IF EXISTS connetto_oplog_composite")
+    sql_query("SELECT connetto_oplog_drop_major(3)")
         .execute(&mut *conn)
         .await
-        .expect("drop oplog table");
+        .expect("drop oplog major");
 }
 
 /// Postgres counts an entry's bytes exactly as `ChangeRecord::stored_bytes` does, so a budget of the two newest rows keeps both and one byte less keeps only the newest, as the in-memory log would.
@@ -703,12 +703,7 @@ async fn pg_oplog_drops_the_oldest_rows_past_its_byte_budget() {
     let (records, _) = two_transactions();
     let two_newest: u64 = records[1..].iter().map(ChangeRecord::stored_bytes).sum();
     for (budget, kept_from) in [(two_newest, 1), (two_newest - 1, 2)] {
-        let oplog = fresh_oplog(
-            &pool,
-            "connetto_oplog_bytes",
-            OplogConfig::default().with_max_bytes(budget),
-        )
-        .await;
+        let oplog = fresh_oplog(&pool, 4, OplogConfig::default().with_max_bytes(budget)).await;
         for record in &records {
             oplog.append(record).await.expect("append");
         }
@@ -824,22 +819,17 @@ fn two_transactions() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
     (records, commits)
 }
 
-/// A fresh `PgOplog` over `table`, retaining what `config` allows.
-async fn fresh_oplog(pool: &Pool<AsyncPgConnection>, table: &str, config: OplogConfig) -> PgOplog {
-    let mut conn = pool.get().await.expect("get connection");
-    for drop in [
-        table.to_owned(),
-        PgOplog::commit_table(table),
-        PgOplog::xid_table(table),
-        PgOplog::rules_table(table),
-    ] {
-        sql_query(format!("DROP TABLE IF EXISTS {drop}"))
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog table");
-    }
-    let oplog = PgOplog::new(pool.clone(), table, config);
-    oplog.ensure_schema().await.expect("ensure schema");
+/// A fresh `PgOplog` for `major`, retaining what `config` allows.
+async fn fresh_oplog(pool: &Pool<AsyncPgConnection>, major: u32, config: OplogConfig) -> PgOplog {
+    let mut connection = pool.get().await.expect("get connection");
+    // Partition removal is a deployment function.
+    sql_query("SELECT connetto_oplog_drop_major($1)")
+        .bind::<diesel::sql_types::BigInt, _>(i64::from(major))
+        .execute(&mut *connection)
+        .await
+        .expect("drop oplog major");
+    let oplog = PgOplog::new(pool.clone(), major, config);
+    oplog.provision_major().await.expect("provision major");
     oplog
 }
 
@@ -855,12 +845,7 @@ async fn pg_oplog_orders_the_rows_of_one_transaction_by_their_ordinal() {
         entries.iter().map(ChangeRecord::position).collect()
     };
 
-    let oplog = fresh_oplog(
-        &pool,
-        "connetto_oplog_ordinals",
-        OplogConfig::default().with_max_entries(100),
-    )
-    .await;
+    let oplog = fresh_oplog(&pool, 5, OplogConfig::default().with_max_entries(100)).await;
     for record in &records {
         oplog.append(record).await.expect("append");
     }
@@ -909,13 +894,12 @@ async fn pg_oplog_orders_the_rows_of_one_transaction_by_their_ordinal() {
         vec![at[1], at[2]],
         "trimming through a transaction's first row keeps its second"
     );
+    oplog
+        .append(&records[0])
+        .await
+        .expect("restore the first row");
 
-    let pruned = fresh_oplog(
-        &pool,
-        "connetto_oplog_pruned",
-        OplogConfig::default().with_max_entries(2),
-    )
-    .await;
+    let pruned = fresh_oplog(&pool, 6, OplogConfig::default().with_max_entries(2)).await;
     for record in &records {
         pruned.append(record).await.expect("append");
     }
@@ -929,15 +913,38 @@ async fn pg_oplog_orders_the_rows_of_one_transaction_by_their_ordinal() {
         vec![at[1], at[2]],
         "a window of two keeps the newest two in commit order, dropping the transaction's first row"
     );
+    assert_eq!(
+        positions(
+            oplog
+                .entries_since(PgCommitPosition::before_commit(PgLsn(0)))
+                .await
+                .expect("read the other major")
+        ),
+        at,
+        "pruning one major preserves the other major's larger window"
+    );
+    pruned
+        .forget_through(at[2])
+        .await
+        .expect("forget the pruned major");
+    assert_eq!(
+        positions(
+            oplog
+                .entries_since(PgCommitPosition::before_commit(PgLsn(0)))
+                .await
+                .expect("read the other major")
+        ),
+        at,
+        "forgetting one major preserves the other major's entries"
+    );
 
     let mut conn = pool.get().await.expect("get connection");
-    for table in ["connetto_oplog_ordinals", "connetto_oplog_pruned"] {
-        for drop in [table.to_owned(), PgOplog::commit_table(table)] {
-            sql_query(format!("DROP TABLE IF EXISTS {drop}"))
-                .execute(&mut *conn)
-                .await
-                .expect("drop oplog table");
-        }
+    for major in [5, 6] {
+        sql_query("SELECT connetto_oplog_drop_major($1)")
+            .bind::<diesel::sql_types::BigInt, _>(major)
+            .execute(&mut *conn)
+            .await
+            .expect("drop oplog major");
     }
 }
 
@@ -951,12 +958,7 @@ async fn pg_oplog_keeps_the_later_of_two_recorded_commits() {
     let (earlier, later) = (commits[0], commits[1]);
     assert!(earlier.end_lsn() < later.end_lsn());
 
-    let oplog = fresh_oplog(
-        &pool,
-        "connetto_oplog_commits",
-        OplogConfig::default().with_max_entries(100),
-    )
-    .await;
+    let oplog = fresh_oplog(&pool, 7, OplogConfig::default().with_max_entries(100)).await;
     assert_eq!(oplog.last_commit().await.expect("read"), None);
     oplog.record_commit(earlier).await.expect("record");
     assert_eq!(oplog.last_commit().await.expect("read"), Some(earlier));
@@ -972,26 +974,33 @@ async fn pg_oplog_keeps_the_later_of_two_recorded_commits() {
     );
 
     let mut conn = pool.get().await.expect("get connection");
-    for drop in [
-        "connetto_oplog_commits".to_owned(),
-        PgOplog::commit_table("connetto_oplog_commits"),
-    ] {
-        sql_query(format!("DROP TABLE IF EXISTS {drop}"))
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog table");
-    }
+    sql_query("SELECT connetto_oplog_drop_major(7)")
+        .execute(&mut *conn)
+        .await
+        .expect("drop oplog major");
 }
 
 /// Rules records land where the change stream resumes, carrying their own verb,
 /// and each table's fingerprint is replaced without touching the others.
 #[tokio::test]
 async fn pg_oplog_records_rules_at_the_resume_position_and_upserts_fingerprints() {
-    const TABLE: &str = "connetto_oplog_rules";
+    const MAJOR: u32 = 8;
     let fixture = Fixture::acquire().await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(fixture.admin_url());
     let pool = Pool::builder().build(manager).await.expect("build pool");
-    let oplog = fresh_oplog(&pool, TABLE, OplogConfig::default().with_max_entries(100)).await;
+    let oplog = fresh_oplog(&pool, MAJOR, OplogConfig::default().with_max_entries(100)).await;
+    let other = fresh_oplog(&pool, 14, OplogConfig::default().with_max_entries(100)).await;
+    let other_fingerprints = BTreeMap::from([("orders".to_owned(), "other".to_owned())]);
+    other
+        .record_rules(&["orders".to_owned()], &other_fingerprints)
+        .await
+        .expect("record the other major's rules");
+    let (_, other_commit) = single_row(2);
+    other
+        .record_commit(other_commit)
+        .await
+        .expect("record the other major's commit");
+    assert_eq!(oplog.last_commit().await.expect("read commit"), None);
 
     let first = BTreeMap::from([("orders".to_owned(), "first".to_owned())]);
     oplog
@@ -1031,28 +1040,70 @@ async fn pg_oplog_records_rules_at_the_resume_position_and_upserts_fingerprints(
         "rules records sit at the commit the stream resumes after"
     );
     assert_eq!(oplog.rules_fingerprints().await.expect("read"), second);
+    assert_eq!(
+        other
+            .rules_fingerprints()
+            .await
+            .expect("read the other rules"),
+        other_fingerprints
+    );
+    assert_eq!(
+        oplog.last_commit().await.expect("read commit"),
+        Some(commit)
+    );
+    assert_eq!(
+        other.last_commit().await.expect("read the other commit"),
+        Some(other_commit)
+    );
 
     let mut conn = pool.get().await.expect("get connection");
-    let ops: Vec<OpRow> = sql_query(format!(
-        "SELECT op FROM {TABLE} ORDER BY commit_lsn, xid, ordinal"
-    ))
-    .load(&mut *conn)
-    .await
-    .expect("read the verbs back");
+    let ops: Vec<ConnettoChangeOp> = connetto_oplog_entries::table
+        .filter(connetto_oplog_entries::major.eq(i64::from(MAJOR)))
+        .order((
+            connetto_oplog_entries::commit_lsn,
+            connetto_oplog_entries::xid,
+            connetto_oplog_entries::ordinal,
+        ))
+        .select(connetto_oplog_entries::op)
+        .load(&mut *conn)
+        .await
+        .expect("read the verbs back");
     assert_eq!(
-        ops.iter().map(|row| row.op).collect::<Vec<_>>(),
-        [ChangeOp::Insert, ChangeOp::Rules, ChangeOp::Rules]
+        ops,
+        [
+            ConnettoChangeOp::Insert,
+            ConnettoChangeOp::Rules,
+            ConnettoChangeOp::Rules
+        ]
     );
-    for drop in [
-        TABLE.to_owned(),
-        PgOplog::commit_table(TABLE),
-        PgOplog::xid_table(TABLE),
-        PgOplog::rules_table(TABLE),
-    ] {
-        sql_query(format!("DROP TABLE IF EXISTS {drop}"))
+    other
+        .record_refusal("orders")
+        .await
+        .expect("refuse in the other major");
+    assert_eq!(
+        oplog.refusals().await.expect("read refusals"),
+        [] as [String; 0]
+    );
+    oplog.record_refusal("orders").await.expect("refuse");
+    assert_eq!(oplog.refusals().await.expect("read refusals"), ["orders"]);
+    oplog
+        .readmit(&["orders".to_owned()])
+        .await
+        .expect("readmit");
+    assert_eq!(
+        oplog.refusals().await.expect("read refusals"),
+        [] as [String; 0]
+    );
+    assert_eq!(
+        other.refusals().await.expect("read the other refusals"),
+        ["orders"]
+    );
+    for major in [i64::from(MAJOR), 14] {
+        sql_query("SELECT connetto_oplog_drop_major($1)")
+            .bind::<diesel::sql_types::BigInt, _>(major)
             .execute(&mut *conn)
             .await
-            .expect("drop oplog table");
+            .expect("drop oplog major");
     }
 }
 
@@ -1108,12 +1159,7 @@ async fn pg_oplog_tells_a_pruned_missed_transaction_from_a_retained_one() {
     let fixture = Fixture::acquire().await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(fixture.admin_url());
     let pool = Pool::builder().build(manager).await.expect("build pool");
-    let oplog = fresh_oplog(
-        &pool,
-        "connetto_oplog_xids",
-        OplogConfig::default().with_max_entries(10),
-    )
-    .await;
+    let oplog = fresh_oplog(&pool, 9, OplogConfig::default().with_max_entries(10)).await;
     for n in 1..=20 {
         let (record, commit) = single_row(n);
         oplog.append(&record).await.expect("append");
@@ -1384,7 +1430,7 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
     let page = source
         .snapshot_page(
             &reg.pg_sql,
-            &binds,
+            &reg.binds,
             &connetto_core::Principal::<String>::unidentified(
                 connetto_core::SessionId::from_token_hash("test-user"),
             ),
@@ -1424,6 +1470,87 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
         ],
         "the bound predicate filtered on the backend"
     );
+}
+
+/// A client binds a value in the shape its replica stores it, sixteen bytes
+/// for a `uuid` and minor units for a `NUMERIC`, so the snapshot has to
+/// compare each bind as the Postgres value it stands for.
+#[tokio::test]
+async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
+    use connetto_core::messages::SqliteValue;
+    const DDL: &str = "CREATE TABLE stored (id UUID PRIMARY KEY, amount NUMERIC(10,2) NOT NULL);";
+    let first = uuid::Uuid::from_u128(1);
+    let second = uuid::Uuid::from_u128(2);
+    let fixture = Fixture::acquire().await;
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(fixture.admin_url());
+    let pool = Pool::builder().build(manager).await.expect("build pool");
+    {
+        let mut conn = pool.get().await.expect("get connection");
+        sql_query("DROP TABLE IF EXISTS stored")
+            .execute(&mut *conn)
+            .await
+            .expect("drop table");
+        sql_query(DDL)
+            .execute(&mut *conn)
+            .await
+            .expect("create table");
+        sql_query(format!(
+            "INSERT INTO stored VALUES ('{first}', 19.99), ('{second}', 20.00)"
+        ))
+        .execute(&mut *conn)
+        .await
+        .expect("seed rows");
+    }
+    let materializer: Materializer<_, _, connetto_server::NoConnector> = Materializer::builder(DDL)
+        .with_write_catalog(RuntimeWritableCatalog::default())
+        .with_caller(
+            connetto_server::CallerMappings::of::<String>(
+                connetto_test_harness::FIXTURE_READER,
+                connetto_core::KindRoles::defaults(),
+                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+            )
+            .expect("the deployment description builds"),
+        )
+        .build()
+        .expect("the catalog parses");
+    let source = PgSnapshotSource::from_ddl(pool, DDL).expect("build source");
+    for (sqlite_sql, bind) in [
+        (
+            "SELECT * FROM stored WHERE id = ?",
+            SqliteValue::Blob(second.as_bytes().to_vec()),
+        ),
+        (
+            "SELECT * FROM stored WHERE amount = ?",
+            SqliteValue::Integer(1999),
+        ),
+    ] {
+        let translated = materializer
+            .translate_subscription(sqlite_sql, None)
+            .expect("the query translates");
+        let page = source
+            .snapshot_page(
+                &translated.sql,
+                &translated.binds(&[bind]),
+                &connetto_core::Principal::<String>::unidentified(
+                    connetto_core::SessionId::from_token_hash("test-user"),
+                ),
+                &PageSpec {
+                    after: None,
+                    max_rows: 16,
+                    timeout: std::time::Duration::from_secs(30),
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{sqlite_sql} has to read: {err}"));
+        let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&page.patchset) else {
+            panic!("{sqlite_sql} has to answer a patchset");
+        };
+        assert_eq!(
+            set.iter().count(),
+            1,
+            "{sqlite_sql} matches exactly the row its bind stands for"
+        );
+    }
 }
 
 /// A page's cursor carries the fence of the snapshot it was read under, holding a transaction committed before it and missing one still running.

@@ -10,14 +10,13 @@ use connetto_core::messages::{
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys};
-use connetto_server::epoch::POLICY_CHANGES_TRIGGER_DDL;
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::server_fixture::{
     PG_DDL, PG_SERIAL, exec, mint_token, reset_fixture, served_major, signing_keys, with_user_url,
 };
 use connetto_test_harness::{
     FIXTURE_READER, FIXTURE_ROLES, Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET,
-    MOCK_OAUTH_PROVIDER, MockOauth, OPLOG_TABLE, PUBLICATION, SLOT, provision_cap_policies,
+    MOCK_OAUTH_PROVIDER, MockOauth, PUBLICATION, SLOT, provision_cap_policies,
 };
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 use tempfile::TempDir;
@@ -25,12 +24,13 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::lifecycle::{BOUND, admin_pool, next_control, wait_ready};
 
-pub(super) const NEVER: Duration = Duration::from_secs(3600);
 const KEEP_DDL: &str = "CREATE TABLE keep (id INT PRIMARY KEY, body TEXT, order_id INT);";
 const POLICY: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n\
     CREATE POLICY orders_live ON orders USING (quantity > 0);";
 const HELPER: &str = "CREATE OR REPLACE FUNCTION public.live_rule(quantity integer) \
     RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT quantity > 0';";
+/// Core revokes the default `EXECUTE` on new functions, so the helper is granted as a deployment grants it.
+const HELPER_GRANT: &str = "GRANT EXECUTE ON FUNCTION public.live_rule(integer) TO PUBLIC;";
 const TIGHTEN: &str = "ALTER POLICY orders_live ON orders USING (quantity > 1)";
 const TIGHTEN_HELPER: &str = "CREATE OR REPLACE FUNCTION public.live_rule(quantity integer) \
     RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT quantity > 1';";
@@ -39,7 +39,7 @@ const TIGHTEN_HELPER: &str = "CREATE OR REPLACE FUNCTION public.live_rule(quanti
 fn policies(helper: bool) -> String {
     if helper {
         format!(
-            "{HELPER}\nALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n\
+            "{HELPER}\n{HELPER_GRANT}\nALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n\
             CREATE POLICY orders_live ON orders USING (public.live_rule(quantity));"
         )
     } else {
@@ -60,7 +60,8 @@ pub(super) struct Running {
 }
 
 impl Running {
-    pub(super) async fn start(fixture: &Fixture, interval: Duration, helper: bool) -> Self {
+    /// A server reconciling every `interval` when set, else only on stream messages and marker calls.
+    pub(super) async fn start(fixture: &Fixture, interval: Option<Duration>, helper: bool) -> Self {
         Self::start_over(
             fixture,
             interval,
@@ -73,12 +74,12 @@ impl Running {
 
     /// A server whose kinds' client copies are translated from `roles`.
     pub(super) async fn start_with_roles(fixture: &Fixture, roles: &str) -> Self {
-        Self::start_over(fixture, NEVER, false, fixture.admin_url(), roles).await
+        Self::start_over(fixture, None, false, fixture.admin_url(), roles).await
     }
 
     async fn start_over(
         fixture: &Fixture,
-        interval: Duration,
+        interval: Option<Duration>,
         helper: bool,
         owner_url: &str,
         roles: &str,
@@ -108,8 +109,6 @@ impl Running {
         )
         .slot(SLOT)
         .publication(PUBLICATION)
-        .oplog_table(OPLOG_TABLE)
-        .drift_reconciliation(interval)
         .writable(RuntimeWritableCatalog::builder().writable("orders").build())
         .oidc_providers(vec![OidcProvider::Generic(
             OidcProviderConfig::new(
@@ -120,15 +119,22 @@ impl Running {
             )
             .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
         )]);
+        let builder = match interval {
+            Some(every) => builder.drift_reconciliation(every),
+            None => builder,
+        };
         let (shutdown, signal) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
+        let mut task = tokio::spawn(async move {
             builder
                 .serve(listener, async move {
                     let _ = signal.await;
                 })
                 .await
         });
-        wait_ready(&base).await;
+        tokio::select! {
+            () = wait_ready(&base) => {}
+            stopped = &mut task => panic!("the server stopped before serving: {stopped:?}"),
+        }
         let (token, user) = mint_token(&base).await;
         Self {
             address,
@@ -222,11 +228,6 @@ impl Drop for Running {
 
 pub(super) async fn setup(fixture: &Fixture, helper: bool) {
     let pool = admin_pool(fixture).await;
-    exec(
-        &pool,
-        "DROP EVENT TRIGGER IF EXISTS connetto_policy_changes_trigger",
-    )
-    .await;
     reset_fixture(&pool, fixture).await;
     for statement in [
         "DROP TABLE IF EXISTS keep CASCADE",
@@ -243,6 +244,7 @@ pub(super) async fn setup(fixture: &Fixture, helper: bool) {
     }
     if helper {
         exec(&pool, HELPER).await;
+        exec(&pool, HELPER_GRANT).await;
         exec(
             &pool,
             "ALTER POLICY orders_live ON orders USING (public.live_rule(quantity))",
@@ -301,8 +303,9 @@ pub(super) async fn snapshot_patches(
     subscription: &str,
 ) -> (Vec<Vec<u8>>, Cursor) {
     tokio::time::timeout(BOUND, async {
-        let ControlMessage::SnapshotBegin(begin) = next_control(client).await else {
-            panic!("expected snapshot begin");
+        let begin = match next_control(client).await {
+            ControlMessage::SnapshotBegin(begin) => begin,
+            other => panic!("expected snapshot begin, got {other:?}"),
         };
         assert_eq!(begin.sub_id, subscription);
         let mut patches = Vec::new();
@@ -406,7 +409,7 @@ async fn policy_tightening_replaces_rows_and_judges_later_events_under_new_rules
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
     let (mut client, _) = initial(&fixture, &server, "policy-live").await;
     fixture.exec(TIGHTEN).await;
     fixture
@@ -444,7 +447,7 @@ async fn policy_tightening_answers_a_computed_subscription_again_under_new_rules
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
     let mut client = server.connect("policy-count", None).await;
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
@@ -495,16 +498,21 @@ async fn policy_tightening_answers_a_computed_subscription_again_under_new_rules
 }
 
 #[tokio::test]
-async fn helper_trigger_follows_the_committed_change_before_later_rows() {
+async fn helper_marker_follows_the_committed_change_before_later_rows() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
     let _keyring = connetto_test_harness::isolated_session_keyring();
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, true).await;
-    fixture.exec(POLICY_CHANGES_TRIGGER_DDL).await;
-    let server = Running::start(&fixture, NEVER, true).await;
-    let (mut client, _) = initial(&fixture, &server, "helper-trigger").await;
+    let server = Running::start(&fixture, None, true).await;
+    let (mut client, _) = initial(&fixture, &server, "helper-marker").await;
     fixture
-        .exec(&format!("BEGIN; {TIGHTEN_HELPER} COMMIT;"))
+        .exec(&format!(
+            "BEGIN; {TIGHTEN_HELPER} SELECT public.connetto_mark_policy_changes(); COMMIT;"
+        ))
         .await;
     assert_eq!(
         replacement(&mut client, "orders").await,
@@ -519,9 +527,6 @@ async fn helper_trigger_follows_the_committed_change_before_later_rows() {
     live_after_change(&mut client).await;
     drop(client);
     server.stop().await;
-    fixture
-        .exec("DROP EVENT TRIGGER connetto_policy_changes_trigger")
-        .await;
 }
 
 #[tokio::test]
@@ -530,7 +535,7 @@ async fn reconciliation_finds_a_helper_change_without_a_marker_event() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, true).await;
-    let server = Running::start(&fixture, Duration::from_secs(1), true).await;
+    let server = Running::start(&fixture, Some(Duration::from_secs(1)), true).await;
     let (mut client, _) = initial(&fixture, &server, "helper-interval").await;
     fixture.exec(TIGHTEN_HELPER).await;
     assert_eq!(
@@ -583,7 +588,7 @@ async fn offline_client_resyncs_after_a_runtime_rules_change() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
     let (offline, cursor) = initial(&fixture, &server, "offline-runtime").await;
     drop(offline);
     let (mut observer, _) = initial(&fixture, &server, "runtime-observer").await;
@@ -611,12 +616,12 @@ async fn offline_client_resyncs_when_rules_change_between_processes() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
     let (offline, cursor) = initial(&fixture, &server, "offline-restart").await;
     drop(offline);
     server.stop().await;
     fixture.exec(TIGHTEN).await;
-    let restarted = Running::start(&fixture, NEVER, false).await;
+    let restarted = Running::start(&fixture, None, false).await;
     let mut resumed = restarted.connect("offline-restart", Some(cursor)).await;
     subscribe(&mut resumed, "orders", "orders").await;
     assert_eq!(
@@ -690,7 +695,7 @@ async fn live_only_non_key_column_moves_database_queried_facts_and_subscriber_ro
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
     let (mut client, _) = initial(&fixture, &server, "live-column").await;
     let user = server.user;
     fixture.exec("ALTER TABLE keep ADD COLUMN note TEXT").await;

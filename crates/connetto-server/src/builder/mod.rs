@@ -27,7 +27,9 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
-use crate::audit::{AuthOp, ConnettoAuditSchema, MintedKey, pg_audit_hook, record_awaited};
+use crate::audit::{
+    AuthOp, ConnettoAuditSchema, MintedKey, SyncOp, SyncStore, pg_audit_hook, pg_sync_hook,
+};
 use crate::auth::{Authorization, WatcherContext};
 use crate::authn::schema::{ConnettoStoreSchema, Desc};
 use crate::ban::ConnettoBanSchema;
@@ -51,16 +53,14 @@ use crate::session::{
     StreamCheck, StreamCheckError,
 };
 use crate::throttle::{ThrottleConfig, Tier};
-use crate::writer_schema::ConnettoWriterSchema;
+use crate::writer_schema;
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ContentVerb, FatalErrorReason};
 use connetto_core::traits::{ContentTicketSigner, HandshakeAuthority};
-use connetto_core::{Major, SchemaVersion};
 use diesel_async::AsyncConnection as _;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Postgres;
 use subql::visibility::PolicyReach as _;
 use subql::{ParserDB, PgStreamingConfig};
@@ -351,6 +351,7 @@ impl Database {
 /// caller acts as.
 #[derive(Clone, Debug)]
 pub struct ServerSchema {
+    core: String,
     pg_ddl: String,
     pg_policies: String,
     pg_roles: String,
@@ -373,6 +374,7 @@ impl ServerSchema {
         reader_role: impl Into<String>,
     ) -> Self {
         Self {
+            core: String::new(),
             pg_ddl: pg_ddl.into(),
             pg_policies: pg_policies.into(),
             pg_roles: pg_roles.into(),
@@ -392,6 +394,7 @@ impl ServerSchema {
             &self.pg_roles,
             &self.reader_role,
         )
+        .with_core(&self.core)
         .with_kind_roles(&self.kind_roles)
         .with_unset_settings(self.unset)
     }
@@ -421,6 +424,16 @@ impl ServerSchema {
     #[must_use]
     pub const fn with_unset_settings(mut self, unset: connetto_core::auth::UnsetSettings) -> Self {
         self.unset = unset;
+        self
+    }
+
+    /// Hold connetto-schema's core tables on every replica, `core` being the
+    /// core SQL the client build passed to [`connetto_translate::emit`], for
+    /// a deployment whose policies read core. The server streams those tables
+    /// under core's own policies.
+    #[must_use]
+    pub fn with_core(mut self, core: impl Into<String>) -> Self {
+        self.core = core.into();
         self
     }
 
@@ -507,6 +520,9 @@ pub enum BuildError {
     /// A deployment artifact the server needs is absent.
     #[error(transparent)]
     Preflight(#[from] crate::preflight::PreflightError),
+    /// The schema major's reconnect log could not be provisioned.
+    #[error(transparent)]
+    Oplog(#[from] crate::oplog::PgOplogError),
     /// The policy and engine catalogs disagree on a table id.
     #[error("the policy and engine catalogs number the table {table} differently")]
     CatalogMismatch {
@@ -1116,7 +1132,11 @@ where
     pub async fn writes_of(&self, session: SessionId) -> Result<Vec<SessionWrites>, SessionsError> {
         let failed = |err: &dyn fmt::Display| SessionsError::Writers(err.to_string());
         let mut conn = self.pool.get().await.map_err(|err| failed(&err))?;
-        let binds = <D::Writers as ConnettoWriterSchema>::binds_of(&mut conn, session.as_uuid())
+        let binds = conn
+            .transaction(async move |connection| {
+                crate::capability::act_as(connection, crate::capability::ServiceRole::Sync).await?;
+                writer_schema::binds_of(connection, session.as_uuid()).await
+            })
             .await
             .map_err(|err| failed(&err))?;
         Ok(binds
@@ -1225,7 +1245,7 @@ where
         person: rosetta_uuid::Uuid,
         requester: &DataRequester,
     ) -> Result<(), DataRequestError> {
-        record_awaited::<D>(&self.pool, requester.event(person, AuthOp::DataErased)).await?;
+        SyncStore::record(&self.pool, requester.event(person, SyncOp::DataErased)).await?;
         Ok(())
     }
 
@@ -1273,14 +1293,14 @@ where
             .filter(|state| !state.is_empty())
             .ok_or(DataRequestError::NoQueries)?;
         let archive_bytes = state.download(&person, session, &mut sink).await?;
-        let query_list_hash = state.query_list_hash().to_owned();
+        let query_list_hash = state.query_list_hash().to_hex().to_string();
         let event = requester
-            .event(person, AuthOp::DataDownloaded)
+            .event(person, SyncOp::DataDownloaded)
             .about_download(
-                query_list_hash.clone(),
+                *state.query_list_hash().as_bytes(),
                 i64::try_from(archive_bytes).unwrap_or(i64::MAX),
             );
-        record_awaited::<D>(&self.pool, event).await?;
+        SyncStore::record(&self.pool, event).await?;
         Ok(DownloadReceipt {
             archive_bytes,
             query_list_hash,
@@ -1373,10 +1393,9 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     keys: TokenKeys,
     slot: String,
     publication: String,
-    oplog_table: String,
     owner_pool_size: u32,
     slot_lag_watch: Duration,
-    drift_reconciliation: Duration,
+    drift_reconciliation: Option<Duration>,
     durable_quota: usize,
     durable_capture_deadline: Duration,
     durable_instance_limit: u64,
@@ -1539,10 +1558,9 @@ impl ServerBuilder {
             keys,
             slot: "connetto_slot".to_owned(),
             publication: "connetto_pub".to_owned(),
-            oplog_table: "connetto_oplog".to_owned(),
             owner_pool_size: 10,
             slot_lag_watch: Duration::from_secs(60),
-            drift_reconciliation: Duration::from_secs(60),
+            drift_reconciliation: None,
             durable_quota: crate::durable::DEFAULT_QUOTA,
             durable_capture_deadline: crate::durable::DEFAULT_CAPTURE_DEADLINE,
             durable_instance_limit: crate::durable::DEFAULT_INSTANCE_LIMIT,
@@ -1590,7 +1608,6 @@ where
             keys,
             slot,
             publication,
-            oplog_table,
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
@@ -1626,7 +1643,6 @@ where
             keys,
             slot,
             publication,
-            oplog_table,
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
@@ -1681,13 +1697,6 @@ where
         self
     }
 
-    /// Name the table the reconnect log lives in.
-    #[must_use]
-    pub fn oplog_table(mut self, table: impl Into<String>) -> Self {
-        self.oplog_table = table.into();
-        self
-    }
-
     /// Size the owner pool.
     #[must_use]
     pub fn owner_pool_size(mut self, size: u32) -> Self {
@@ -1703,11 +1712,12 @@ where
         self
     }
 
-    /// How often the drift guard re-reads every table's live shape between
-    /// schema messages, catching a change no row has carried yet.
+    /// Turn on the drift guard's timed reconciliation, re-reading every table's
+    /// live shape and rules `every` interval, so a change no row and no marker
+    /// call has carried is still found. Off unless set.
     #[must_use]
     pub fn drift_reconciliation(mut self, every: Duration) -> Self {
-        self.drift_reconciliation = every;
+        self.drift_reconciliation = Some(every);
         self
     }
 
@@ -1941,7 +1951,6 @@ where
             keys,
             slot,
             publication,
-            oplog_table,
             owner_pool_size,
             slot_lag_watch,
             drift_reconciliation,
@@ -2028,6 +2037,7 @@ where
                         documents.roles(),
                         documents.reader_role(),
                     )
+                    .with_core(documents.core())
                     .with_unset_settings(schema.unset)
                     .with_kind_roles(&schema.kind_roles),
                 )?;
@@ -2045,15 +2055,23 @@ where
             })
             .transpose()?;
 
+        let major = connetto_core::Major::declared_in(&schema.pg_ddl)
+            .map_err(connetto_translate::SchemaError::from)?;
         let pool = build_pool(&database.owner_url, owner_pool_size).await?;
         require_schema_tables::<D>(&pool, bans, device_identity.is_some(), push.is_some()).await?;
         let synced = synced_tables(&schema.pg_ddl)?;
+        // The replica holds the core tables too, read through the same roles.
+        let served = [
+            synced.as_slice(),
+            connetto_translate::schema_tables(&schema.core)?.as_slice(),
+        ]
+        .concat();
         require_cap_policies(&pool, &synced).await?;
-        let (oplog, lag_watch) = prepare_change_log::<D>(
+        let (oplog, lag_watch) = prepare_change_log(
             &pool,
             &slot,
             &publication,
-            &oplog_table,
+            major.get(),
             oplog_config,
             slot_lag_watch,
             device_identity.is_some(),
@@ -2067,7 +2085,7 @@ where
             &reader_pool,
             &schema.reader_role,
             &schema.kind_roles,
-            &synced,
+            &served,
         )
         .await?;
         if portability
@@ -2095,6 +2113,8 @@ where
         let guard = build_guard::<D>(&pool, reader_reserve.gate(), &throttle, abuse, bans);
         let download_reader = reader_pool.clone();
         let audit = pg_audit_hook::<D>(pool.clone());
+        let sync = pg_sync_hook(pool.clone());
+        guard.set_sync_hook(Arc::clone(&sync));
         let (service, registry) = build_auth::<D>(
             &pool,
             Arc::clone(&guard),
@@ -2118,7 +2138,7 @@ where
             &publication,
             content,
             content::FileHooks {
-                audit,
+                audit: sync,
                 sessions: Arc::clone(&authority) as Arc<dyn connetto_core::SessionLiveness>,
             },
         )
@@ -2138,11 +2158,13 @@ where
             })
             .transpose()?;
         preflight::require(&pool, &[Artifact::Table(crate::epoch::EPOCH_TABLE)]).await?;
+        let pg_ddl = schema.engine_ddl::<D>();
         let feed = Feed {
             database_url: database.owner_url,
             slot,
             publication,
-            pg_ddl: schema.engine_ddl::<D>(),
+            guard: Arc::new(crate::drift::GuardCatalog::parse(&pg_ddl)?),
+            pg_ddl,
             drift_reconciliation,
         };
         let file_router = reader.file_router;
@@ -2182,7 +2204,7 @@ where
             .with_session(
                 session_config
                     .with_schema_version(Some(write_side.version))
-                    .with_schema_major(Some(write_side.major))
+                    .with_schema_major(Some(major))
                     .with_sunset(sunset)
                     .with_courier(courier)
                     .with_presence_lease(push.as_ref().map(|(config, _)| config.presence_lease())),
@@ -2200,7 +2222,7 @@ where
         // The manager was built a moment ago, so nothing installed one before.
         let _ = manager.install_durable(
             crate::durable::DurableHost::new(
-                crate::durable::PgDurableStore::new(pool.clone(), oplog_table),
+                crate::durable::PgDurableStore::new(pool.clone(), major.get()),
                 feed.slot.clone(),
                 owners,
             )
@@ -2329,11 +2351,12 @@ async fn require_schema_tables<D: ConnettoSchema>(
     devices: bool,
     push: bool,
 ) -> Result<(), BuildError> {
-    let members: [(&[&str], bool); 7] = [
+    let members: [(&[&str], bool); 8] = [
         (<D::Auth as ConnettoStoreSchema>::TABLES, true),
-        (<D::Writers as ConnettoWriterSchema>::TABLES, true),
+        (writer_schema::TABLES, true),
         (<D::Bans as ConnettoBanSchema>::TABLES, bans),
         (<D::Audit as ConnettoAuditSchema>::TABLES, true),
+        (&["connetto_sync_events"], true),
         (<D::Enrolments as ConnettoEnrolmentSchema>::TABLES, devices),
         (<D::Bots as ConnettoBotSchema>::TABLES, true),
         (<D::Push as crate::push::ConnettoPushSchema>::TABLES, push),
@@ -2421,60 +2444,166 @@ fn install_device_identity<D: ConnettoSchema>(
     status
 }
 
-/// Check what the change stream needs, then set up the reconnect log and the
-/// slot watch, handing back the watch's stop handle so a refusal after it
-/// started cannot leave it running. Everything here reads or writes connetto's
-/// own bookkeeping, so it runs on the owner pool.
-async fn prepare_change_log<D: ConnettoSchema>(
+/// What the log service writes of the reconnect log's and the durable engine's tables.
+const LOG_ACCESS: [Artifact<'static>; 9] = [
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_oplog_entries",
+        insert: &[
+            "major",
+            "commit_lsn",
+            "xid",
+            "ordinal",
+            "table_name",
+            "op",
+            "pk",
+            "is_tombstone",
+            "event",
+            "payload",
+        ],
+        update: &[],
+        delete: true,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_oplog_commits",
+        insert: &["major", "commit_lsn", "xid", "end_lsn", "xid_horizon"],
+        update: &[
+            "commit_lsn",
+            "xid",
+            "end_lsn",
+            "xid_horizon",
+            "first_receipt",
+        ],
+        delete: false,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_oplog_xids",
+        insert: &["major", "xid", "commit_lsn"],
+        update: &["commit_lsn"],
+        delete: true,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_oplog_refusals",
+        insert: &["major", "table_name"],
+        update: &[],
+        delete: true,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_oplog_rules",
+        insert: &["major", "table_name", "fingerprint"],
+        update: &["fingerprint"],
+        delete: false,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_durable_receipts",
+        insert: &[
+            "major",
+            "revision",
+            "commit_lsn",
+            "xid",
+            "checkpoint",
+            "operation",
+            "source",
+            "authority",
+        ],
+        update: &[
+            "revision",
+            "commit_lsn",
+            "xid",
+            "checkpoint",
+            "operation",
+            "source",
+            "authority",
+        ],
+        delete: false,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_durable_instances",
+        insert: &[
+            "major", "instance", "owner", "name", "query", "binds", "alert", "tables",
+        ],
+        update: &["retired_cause"],
+        delete: false,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_durable_unread_changes",
+        insert: &["major", "instance", "commit_lsn", "xid"],
+        update: &["commit_lsn", "xid"],
+        delete: true,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_durable_failures",
+        insert: &[
+            "major",
+            "instance",
+            "at_lsn",
+            "at_xid",
+            "last_valid_lsn",
+            "last_valid_xid",
+            "cause",
+        ],
+        update: &[],
+        delete: true,
+    },
+];
+
+/// Provision the major's log state and check the change stream before starting its slot watch.
+async fn prepare_change_log(
     pool: &PgPool,
     slot: &str,
     publication: &str,
-    oplog_table: &str,
+    major: u32,
     oplog_config: OplogConfig,
     lag_watch: Duration,
     device_identity: bool,
 ) -> Result<(PgOplog, Option<BackgroundTask>), BuildError> {
-    // Absent, these turn the change stream into a retry loop that never
-    // succeeds and the first change into a failure on a boot that looked
-    // healthy (R32), and a table without its previous image cannot answer
-    // whether a caller could see the version that just went (R6).
-    let commit_table = PgOplog::commit_table(oplog_table);
-    let xid_table = PgOplog::xid_table(oplog_table);
+    let oplog = PgOplog::new(pool.clone(), major, oplog_config);
+    oplog.provision_major().await?;
     let mut artifacts = vec![
         Artifact::ReplicationSlot(slot),
         Artifact::Publication(publication),
-        Artifact::Table(oplog_table),
+        Artifact::Table("connetto_oplog_entries"),
+        Artifact::Table("connetto_oplog_commits"),
+        Artifact::Table("connetto_oplog_xids"),
+        Artifact::Table("connetto_oplog_refusals"),
+        Artifact::Table("connetto_oplog_rules"),
         Artifact::TableColumn {
-            table: oplog_table,
+            table: "connetto_oplog_entries",
             column: "payload",
         },
-        Artifact::Table(&commit_table),
         Artifact::TableColumn {
-            table: &commit_table,
+            table: "connetto_oplog_commits",
             column: "xid_horizon",
         },
-        Artifact::Table(&xid_table),
         Artifact::TableColumn {
-            table: &commit_table,
+            table: "connetto_oplog_commits",
             column: "first_receipt",
         },
         // Writer frontiers and transaction-completion markers must reach ingestion.
         Artifact::PublishedTable {
             publication,
-            table: D::Writers::WRITERS_TABLE,
+            table: writer_schema::WRITERS_TABLE,
         },
         Artifact::PublishedTable {
             publication,
-            table: D::Writers::SETTLED_TABLE,
+            table: writer_schema::SETTLED_TABLE,
         },
     ];
-    artifacts.extend(crate::durable::DURABLE_TABLES.map(Artifact::Table));
+    artifacts.extend(LOG_ACCESS);
     // The enrolment table stands only with device identity, so its publication
     // is required only then (R77 decision 11).
     if device_identity {
         artifacts.push(Artifact::PublishedTable {
             publication,
-            table: connetto_translate::BOOKKEEPING_TABLES[2],
+            table: "connetto_device_enrolments",
         });
     }
     artifacts.push(Artifact::PreviousImages { publication });
@@ -2490,7 +2619,7 @@ async fn prepare_change_log<D: ConnettoSchema>(
             crate::slot::log_lag_forever(pool.clone(), slot.to_owned(), lag_watch),
         )))
     };
-    Ok((PgOplog::new(pool.clone(), oplog_table, oplog_config), watch))
+    Ok((oplog, watch))
 }
 
 /// Build the guard both surfaces share, the request limits and the abuse
@@ -2657,12 +2786,14 @@ fn is_loopback_origin(origin: &str) -> bool {
 }
 
 /// Refuse catalogs that number a table differently.
-fn require_one_numbering(model: &ParserDB, engine_ddl: &str) -> Result<(), BuildError> {
-    let engine = ParserDB::parse(&PostgreSqlDialect {}, engine_ddl)
-        .map_err(|err| SetupError::Catalog(format!("{err:?}")))?;
+fn require_one_numbering(
+    model: &ParserDB,
+    engine: &ParserDB,
+    engine_ddl: &str,
+) -> Result<(), BuildError> {
     for table in connetto_translate::schema_tables(engine_ddl)? {
         let in_model = subql::catalog_helpers::table_id::<Postgres, _>(model, &table);
-        let in_engine = subql::catalog_helpers::table_id::<Postgres, _>(&engine, &table);
+        let in_engine = subql::catalog_helpers::table_id::<Postgres, _>(engine, &table);
         if in_model != in_engine {
             return Err(BuildError::CatalogMismatch { table });
         }
@@ -2721,12 +2852,13 @@ async fn build_write_side<D: ConnettoSchema>(
     engine_connector: PgReadConnector,
 ) -> Result<WriteSide<D>, BuildError> {
     let documents = Rules::of::<String, D>(schema.documents(), schema.devices)?;
-    require_one_numbering(&documents.catalog_arc(), &feed.pg_ddl)?;
-    let read =
-        crate::drift::read_rules(&feed.pg_ddl, &feed.database_url, &feed.publication).await?;
-    let (rules, boot_rules) =
-        crate::rules::BootRules::read(documents, Arc::clone(read.database()))?;
-    let auth = Authorization::new(&rules, pools.reader.clone())?;
+    require_one_numbering(&documents.catalog_arc(), feed.guard.catalog(), &feed.pg_ddl)?;
+    let read = crate::drift::read_rules(&feed.guard, &feed.database_url, &feed.publication).await?;
+    let (rules, auth, accepted, boot_rules) = crate::rules::BootRules::read(
+        documents,
+        crate::rules::LiveRead::of(&read),
+        pools.reader.clone(),
+    )?;
     require_policy_tables::<D>(
         &pools.owner,
         &feed.publication,
@@ -2766,7 +2898,7 @@ async fn build_write_side<D: ConnettoSchema>(
     let rules = Arc::new(crate::rules::Coordinator::new(
         auth.clone(),
         rules,
-        boot_rules.database(),
+        accepted,
         pools.reader,
     ));
     Ok(WriteSide {
@@ -2776,9 +2908,8 @@ async fn build_write_side<D: ConnettoSchema>(
         rules,
         write,
         withdrawals,
-        version: bundle.version(),
-        major: bundle.major(),
         boot_rules,
+        version: bundle.version(),
     })
 }
 
@@ -2896,8 +3027,10 @@ struct Feed {
     database_url: String,
     slot: String,
     publication: String,
+    /// The engine catalog [`Self::pg_ddl`] parses to, which every connect's guard judges.
+    guard: Arc<crate::drift::GuardCatalog>,
     pg_ddl: String,
-    drift_reconciliation: Duration,
+    drift_reconciliation: Option<Duration>,
 }
 
 /// The two pools the write side takes over.
@@ -2933,10 +3066,10 @@ struct WriteSide<D: ConnettoSchema> {
     rules: Arc<dyn crate::rules::RulesFollower>,
     write: PgWriteTarget<D>,
     withdrawals: PgSnapshotSource,
-    version: SchemaVersion,
-    major: Major,
     /// The boot's read of the live rules, which the manager settles before the stream starts.
     boot_rules: crate::rules::BootRules,
+    /// The version of the schema bundle the replicas open.
+    version: connetto_core::SchemaVersion,
 }
 
 /// The change-stream future, one reconnecting ingestion that closes every
@@ -2950,11 +3083,11 @@ fn change_stream<D: ConnettoSchema>(
 ) -> ChangeStream {
     Box::pin(async move {
         let connect = |resume: ResumePoint| {
-            let (url, slot, publication, ddl, every) = (
+            let (url, slot, publication, guard, every) = (
                 feed.database_url.clone(),
                 feed.slot.clone(),
                 feed.publication.clone(),
-                feed.pg_ddl.clone(),
+                Arc::clone(&feed.guard),
                 feed.drift_reconciliation,
             );
             let (pool, manager, service) =
@@ -2967,9 +3100,10 @@ fn change_stream<D: ConnettoSchema>(
                 let config = PgStreamingConfig::new(url.clone(), slot, publication.clone())
                     .start(resume.get());
                 let source =
-                    crate::drift::connect_guarded(config, &ddl, &url, &publication, every).await?;
+                    crate::drift::connect_guarded(config, &guard, &url, &publication, every)
+                        .await?;
                 manager
-                    .follow_live_rules(Arc::clone(source.rules().database()))
+                    .follow_live_rules(source.rules())
                     .await
                     .map_err(StreamConnectError::Rules)?;
                 Box::pin(manager.settle_durable(check.system))
@@ -3079,6 +3213,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
+    use sqlparser::dialect::PostgreSqlDialect;
     use tower::{Layer, ServiceExt};
 
     #[tokio::test]
@@ -3147,7 +3282,7 @@ mod tests {
     /// The deployment's tables in the order a deployment writes them, where
     /// connetto's registry tables sort ahead of `items` in a catalog.
     const NUMBERED: &str = "-- connetto:major 1\nCREATE TABLE items (id INT PRIMARY KEY, \
-                            team INT); CREATE TABLE team_members (team INT, member TEXT);";
+                            team INT); CREATE TABLE crew_members (team INT, member TEXT);";
 
     /// The roles document creating the reader role the tests read as.
     const READER_ROLES: &str = "CREATE ROLE app_reader LOGIN;";
@@ -3160,10 +3295,11 @@ mod tests {
                 .build()
                 .expect("the server catalog builds");
         materializer
-            .register(
+            .register_courier_receipt(
                 1,
-                "SELECT writer, seq FROM auth_events \
-                 WHERE op = 'write_couriered' AND writer = 7 AND seq = 8",
+                7,
+                8,
+                crate::reexec::ReadBudget::new(Duration::from_secs(5)),
             )
             .expect("the deployment audit table supports private observations");
     }
@@ -3176,7 +3312,8 @@ mod tests {
         let engine_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
         let model =
             ParserDB::parse(&PostgreSqlDialect {}, &engine_ddl).expect("the model catalog parses");
-        require_one_numbering(&model, &engine_ddl).expect("one document numbers its tables once");
+        require_one_numbering(&model, &model, &engine_ddl)
+            .expect("one document numbers its tables once");
     }
 
     /// A server catalog read without the registry tables gives `items` another
@@ -3188,8 +3325,10 @@ mod tests {
         let model_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
         let model =
             ParserDB::parse(&PostgreSqlDialect {}, &model_ddl).expect("the model catalog parses");
-        let refused =
-            require_one_numbering(&model, NUMBERED).expect_err("the two catalogs disagree");
+        let engine =
+            ParserDB::parse(&PostgreSqlDialect {}, NUMBERED).expect("the engine catalog parses");
+        let refused = require_one_numbering(&model, &engine, NUMBERED)
+            .expect_err("the two catalogs disagree");
         assert!(
             matches!(&refused, BuildError::CatalogMismatch { table } if table == "items"),
             "{refused}"

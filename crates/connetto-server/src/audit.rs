@@ -1,23 +1,10 @@
-//! The structural contract for `auth_events`, the durable record of changes to
-//! who can reach what.
+//! Account events stored through the deployment's audit schema.
 //!
-//! connetto owns no schema. A deployment declares the table (see
-//! `docs/architecture/08-authorization.md`) and implements [`ConnettoAuditSchema`]
-//! for it, by hand or through [`connetto_schema!`](crate::connetto_schema), and
-//! names it as the `Audit` member of its
-//! [`ConnettoSchema`](crate::schema::ConnettoSchema). The same arrangement as [`ConnettoStoreSchema`](crate::authn::schema::ConnettoStoreSchema)
-//! and [`ConnettoWriterSchema`](crate::writer_schema::ConnettoWriterSchema).
-//!
-//! **This table holds state changes, never denials.** A caller probing keys
-//! generates one refusal per attempt, so refusals go to structured logging and
-//! would drown this table at exactly the moment it matters. What lands here is
-//! the durable: a login began or ended, a share key was issued, a ban was
-//! imposed, a person's data was downloaded or erased. The split is normative
-//! in `08-authorization.md` and `denials_never_reach_the_audit_table` pins it.
-//!
-//! Typed reads return minted keys and courier receipt sequences.
+//! Synchronization events use [`SyncStore`] and the `connetto_sync_events` layer table.
 
-use crate::writer_schema::SettlePath;
+mod sync;
+pub use sync::{SyncEvent, SyncHook, SyncOp, SyncStore, pg_sync_hook};
+
 use connetto_core::SessionId;
 use diesel::deserialize::{self, FromSql, FromSqlRow};
 use diesel::expression::AsExpression;
@@ -73,38 +60,12 @@ pub enum AuthOp {
     CapabilityMinted,
     /// A permission changed. Produced by the grant-change watcher (R7).
     PermissionChange,
-    /// The authorization model changed. Produced by R5b.
-    ModelChange,
     /// An identity was banned, on crossing an abuse threshold.
     Banned,
     /// A ban was lifted through [`BanStore::lift`](crate::ban::BanStore::lift),
     /// which is the only thing that produces this. An expiry that merely lapses
     /// leaves its row behind and no record.
     BanLifted,
-    /// A different entry arrived at an already-settled `(writer, sequence)`,
-    /// which stands; the second was refused `Forked`. State, because a fork
-    /// decides which history stands.
-    WriteForked,
-    /// An already-settled entry arrived again through another path and was
-    /// answered from the settled record. State, because the cross-path
-    /// delivery is the trace the courier needs.
-    WriteRedelivered,
-    /// A couriered entry settled, applied or refused alike, since both fix
-    /// the sequence. The row names the author in `user_id` and the courier's
-    /// account in `courier_user_id` (R78 decision 10).
-    WriteCouriered,
-    /// A person's data left the server as a portability download (R61). The
-    /// row names the query-list hash and the archive size.
-    DataDownloaded,
-    /// The application finished erasing a person's data and recorded it
-    /// (R61). connetto deletes nothing itself, so this records the
-    /// application's act.
-    DataErased,
-    /// A device of another account uploaded a file for its owner and the
-    /// commit is durable (R79 decision 17). The row names the owner in
-    /// `user_id`, the carrier's account in `courier_user_id` and the file id
-    /// in `subject`, under the carrier's minting session.
-    ContentCarried,
 }
 
 impl AuthOp {
@@ -123,15 +84,8 @@ impl AuthOp {
             Self::TokenReplayed => "token_replayed",
             Self::CapabilityMinted => "capability_minted",
             Self::PermissionChange => "permission_change",
-            Self::ModelChange => "model_change",
             Self::Banned => "banned",
             Self::BanLifted => "ban_lifted",
-            Self::WriteForked => "write_forked",
-            Self::WriteRedelivered => "write_redelivered",
-            Self::WriteCouriered => "write_couriered",
-            Self::DataDownloaded => "data_downloaded",
-            Self::DataErased => "data_erased",
-            Self::ContentCarried => "content_carried",
         }
     }
 }
@@ -156,15 +110,8 @@ impl FromSql<AuthOpSql, Pg> for AuthOp {
             b"token_replayed" => Ok(Self::TokenReplayed),
             b"capability_minted" => Ok(Self::CapabilityMinted),
             b"permission_change" => Ok(Self::PermissionChange),
-            b"model_change" => Ok(Self::ModelChange),
             b"banned" => Ok(Self::Banned),
             b"ban_lifted" => Ok(Self::BanLifted),
-            b"write_forked" => Ok(Self::WriteForked),
-            b"write_redelivered" => Ok(Self::WriteRedelivered),
-            b"write_couriered" => Ok(Self::WriteCouriered),
-            b"data_downloaded" => Ok(Self::DataDownloaded),
-            b"data_erased" => Ok(Self::DataErased),
-            b"content_carried" => Ok(Self::ContentCarried),
             other => Err(format!(
                 "unrecognised connetto_auth_op label {:?}",
                 String::from_utf8_lossy(other)
@@ -180,9 +127,7 @@ impl FromSql<AuthOpSql, Pg> for AuthOp {
 /// decides rather than whichever process happened to emit.
 #[derive(Debug, Clone)]
 pub struct AuthEvent {
-    /// The session the change concerns. Absent only on a data request staff
-    /// made with no session behind it, where [`acted_by`](Self::acted_by)
-    /// names who acted instead.
+    /// The session the change concerns.
     pub session: Option<SessionId>,
     /// Who it concerns, absent when the caller has no identity.
     pub user_id: Option<rosetta_uuid::Uuid>,
@@ -199,17 +144,6 @@ pub struct AuthEvent {
     /// as they were read and
     /// [`ConnettoAuditSchema::row_key`] maps them to the column.
     pub pk: Option<Vec<Value<Postgres>>>,
-    /// The server-issued writer named by a write-state event.
-    pub writer: Option<i64>,
-    /// The writer sequence named by a write-state event.
-    pub seq: Option<i64>,
-    /// The standing entry's settlement path.
-    pub path: Option<SettlePath>,
-    /// The arriving write's path.
-    pub other_path: Option<SettlePath>,
-    /// The courier's account, on a couriered write the author's identity came
-    /// through, absent for every other event (R78 decision 10).
-    pub courier_user_id: Option<rosetta_uuid::Uuid>,
     /// The configured provider a sign-in came through, absent for everything
     /// else.
     pub provider: Option<String>,
@@ -219,15 +153,6 @@ pub struct AuthEvent {
     /// The key a share mint issued, as its grant row names it, absent for
     /// everything else.
     pub subject: Option<String>,
-    /// The hash of the registered query list a download ran, absent for
-    /// everything else.
-    pub query_list_hash: Option<String>,
-    /// The size in bytes of the archive a download produced, absent for
-    /// everything else.
-    pub archive_bytes: Option<i64>,
-    /// Who acted on a data request made with no session, as the application
-    /// names them, absent for everything else.
-    pub acted_by: Option<String>,
 }
 
 impl AuthEvent {
@@ -240,58 +165,10 @@ impl AuthEvent {
             op,
             table_name: None,
             pk: None,
-            writer: None,
-            seq: None,
-            path: None,
-            other_path: None,
-            courier_user_id: None,
             provider: None,
             issuer: None,
             subject: None,
-            query_list_hash: None,
-            archive_bytes: None,
-            acted_by: None,
         }
-    }
-
-    /// An event staff caused through a data request with no session behind
-    /// it, naming who acted as the application names them.
-    #[must_use]
-    pub fn by_operator(
-        user_id: Option<rosetta_uuid::Uuid>,
-        op: AuthOp,
-        acted_by: impl Into<String>,
-    ) -> Self {
-        Self {
-            session: None,
-            user_id,
-            op,
-            table_name: None,
-            pk: None,
-            writer: None,
-            seq: None,
-            path: None,
-            other_path: None,
-            courier_user_id: None,
-            provider: None,
-            issuer: None,
-            subject: None,
-            query_list_hash: None,
-            archive_bytes: None,
-            acted_by: Some(acted_by.into()),
-        }
-    }
-
-    /// Name the query-list hash and the archive size a download row carries.
-    #[must_use]
-    pub fn about_download(
-        mut self,
-        query_list_hash: impl Into<String>,
-        archive_bytes: i64,
-    ) -> Self {
-        self.query_list_hash = Some(query_list_hash.into());
-        self.archive_bytes = Some(archive_bytes);
-        self
     }
 
     /// Name the row this event concerns.
@@ -302,51 +179,12 @@ impl AuthEvent {
         self
     }
 
-    /// Name the writer, its sequence and the two settle paths this event
-    /// concerns, the shape the two write-state changes carry.
-    #[must_use]
-    pub fn about_write(
-        mut self,
-        writer: i64,
-        seq: i64,
-        path: SettlePath,
-        other_path: SettlePath,
-    ) -> Self {
-        self.writer = Some(writer);
-        self.seq = Some(seq);
-        self.path = Some(path);
-        self.other_path = Some(other_path);
-        self
-    }
-
     /// Name the provider and issuer a sign-in came through, the shape a login
     /// row carries.
     #[must_use]
     pub fn about_login(mut self, provider: impl Into<String>, issuer: impl Into<String>) -> Self {
         self.provider = Some(provider.into());
         self.issuer = Some(issuer.into());
-        self
-    }
-
-    /// Name the courier's account a couriered write came through, the shape a
-    /// `write_couriered` row carries, or the carrier's account a
-    /// `content_carried` row names.
-    #[must_use]
-    pub fn about_courier(mut self, courier_user_id: rosetta_uuid::Uuid) -> Self {
-        self.courier_user_id = Some(courier_user_id);
-        self
-    }
-
-    /// Name the file a `content_carried` row concerns, as its id in lowercase
-    /// hex.
-    #[must_use]
-    pub fn about_file(mut self, file_id: &[u8; 32]) -> Self {
-        use core::fmt::Write as _;
-        let mut hex = String::with_capacity(64);
-        for byte in file_id {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        self.subject = Some(hex);
         self
     }
 
@@ -383,9 +221,6 @@ pub trait ConnettoAuditSchema: Send + Sync + 'static {
     /// The audit enum and table declarations used by the server catalog.
     const CATALOG_DDL: &'static str;
 
-    /// Selects `writer, seq` for `write_couriered` at writer `$1` and sequence `$2`.
-    const COURIER_RECEIPT_FILTER_SQL: &'static str;
-
     /// The type this table stores a shared row's key as.
     type RowKey: core::fmt::Debug + Clone + Send + Sync + 'static;
 
@@ -410,14 +245,6 @@ pub trait ConnettoAuditSchema: Send + Sync + 'static {
         conn: &mut AsyncPgConnection,
         sessions: Vec<SessionId>,
     ) -> crate::authn::schema::Statement<'_, Vec<MintedKey<Self::RowKey>>>;
-
-    /// Distinct requested sequences couriered by or authored by `viewer`.
-    fn courier_receipts<'c>(
-        conn: &'c mut AsyncPgConnection,
-        viewer: &'c rosetta_uuid::Uuid,
-        writer: i64,
-        sequences: &'c [i64],
-    ) -> crate::authn::schema::Statement<'c, Vec<i64>>;
 }
 
 /// Records one change to who can reach what.
@@ -497,29 +324,6 @@ async fn write_in_order<D>(
     }
 }
 
-/// Append one event through the deployment's audit table and wait for it.
-///
-/// For the data requests of R61, whose row exists for disputes: unlike
-/// [`pg_audit_hook`], a failure is returned rather than logged, so the request
-/// that produced the event fails with it.
-///
-/// # Errors
-///
-/// [`AuditWriteError`] when no connection can be had or the insert fails.
-pub async fn record_awaited<D>(
-    pool: &Pool<AsyncPgConnection>,
-    event: AuthEvent,
-) -> Result<(), AuditWriteError>
-where
-    D: crate::schema::ConnettoSchema,
-{
-    let mut conn = pool.get().await.map_err(AuditWriteError::Connection)?;
-    ExecuteDsl::execute(D::Audit::audit_insert(event), &mut conn)
-        .await
-        .map(drop)
-        .map_err(AuditWriteError::Insert)
-}
-
 /// An awaited audit row could not be written.
 #[derive(Debug, thiserror::Error)]
 pub enum AuditWriteError {
@@ -543,8 +347,7 @@ macro_rules! connetto_audit_ddl {
             "DO $$ BEGIN ",
             " EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
             "IF NOT EXISTS ",
-            // A type made before an operation joined the set gains it here.
-            " ALTER TYPE connetto_auth_op ADD VALUE IF NOT EXISTS 'content_carried';"
+            ""
         )
     };
     (@ddl $pk:literal, $before:literal, $after:literal, $guard:literal, $upgrade:literal) => {
@@ -553,9 +356,7 @@ macro_rules! connetto_audit_ddl {
             "CREATE TYPE connetto_auth_op AS ENUM (",
             "'logged_in', 'logged_out', 'session_revoked', 'token_replayed', ",
             "'ended_by_owner', 'ended_all', 'ended_others', 'ended_by_ban', ",
-            "'capability_minted', 'permission_change', 'model_change', ",
-            "'banned', 'ban_lifted', 'write_forked', 'write_redelivered', ",
-            "'write_couriered', 'data_downloaded', 'data_erased', 'content_carried');",
+            "'capability_minted', 'permission_change', 'banned', 'ban_lifted');",
             $after,
             $upgrade,
             " CREATE TABLE ", $guard, "auth_events (",
@@ -566,16 +367,8 @@ macro_rules! connetto_audit_ddl {
             "table_name TEXT, ",
             "pk ", $pk, ", ",
             "subject TEXT, ",
-            "writer BIGINT, ",
-            "seq BIGINT, ",
-            "path connetto_settle_path, ",
-            "other_path connetto_settle_path, ",
-            "courier_user_id UUID, ",
             "provider TEXT, ",
-            "issuer TEXT, ",
-            "query_list_hash TEXT, ",
-            "archive_bytes BIGINT, ",
-            "acted_by TEXT);"
+            "issuer TEXT);"
         )
     };
 }
@@ -613,8 +406,7 @@ macro_rules! connetto_audit_table {
                 /// When it happened, defaulted by the column so one clock
                 /// decides rather than whichever process emitted.
                 at -> diesel::sql_types::Timestamptz,
-                /// The session the change concerns, absent only on a data
-                /// request staff made with no session behind it.
+                /// The session the account event concerns.
                 session -> diesel::sql_types::Nullable<diesel::sql_types::Uuid>,
                 /// Who it concerns, absent when the caller has no identity.
                 user_id -> diesel::sql_types::Nullable<$crate::rosetta_uuid::sql_types::Uuid>,
@@ -626,27 +418,10 @@ macro_rules! connetto_audit_table {
                 pk -> diesel::sql_types::Nullable<$pk_sql>,
                 /// The key a share mint issued.
                 subject -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-                /// The server-issued writer named by a write-state event.
-                writer -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
-                /// The writer sequence named by a write-state event.
-                seq -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
-                /// The standing entry's settlement path.
-                path -> diesel::sql_types::Nullable<$crate::writer_schema::SettlePathSql>,
-                /// The arriving write's path.
-                other_path -> diesel::sql_types::Nullable<$crate::writer_schema::SettlePathSql>,
-                /// The courier's account, on a couriered write the author's
-                /// identity came through, absent for every other event.
-                courier_user_id -> diesel::sql_types::Nullable<$crate::rosetta_uuid::sql_types::Uuid>,
                 /// The configured provider a sign-in came through.
                 provider -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
                 /// The issuer a sign-in's identity was verified from.
                 issuer -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-                /// The hash of the query list a download ran.
-                query_list_hash -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-                /// The size in bytes of the archive a download produced.
-                archive_bytes -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
-                /// Who acted on a data request made with no session.
-                acted_by -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
             }
         }
 
@@ -660,17 +435,9 @@ macro_rules! connetto_audit_table {
             op: $crate::audit::AuthOp,
             table_name: Option<String>,
             pk: Option<$pk>,
-            writer: Option<i64>,
-            seq: Option<i64>,
-            path: Option<$crate::writer_schema::SettlePath>,
-            other_path: Option<$crate::writer_schema::SettlePath>,
-            courier_user_id: Option<$crate::rosetta_uuid::Uuid>,
             provider: Option<String>,
             issuer: Option<String>,
             subject: Option<String>,
-            query_list_hash: Option<String>,
-            archive_bytes: Option<i64>,
-            acted_by: Option<String>,
         }
 
         /// The default audit schema.
@@ -680,8 +447,6 @@ macro_rules! connetto_audit_table {
         impl $crate::audit::ConnettoAuditSchema for ConnettoAudit {
             const TABLES: &'static [&'static str] = &["auth_events"];
             const CATALOG_DDL: &'static str = $ddl;
-            const COURIER_RECEIPT_FILTER_SQL: &'static str = "SELECT writer, seq FROM auth_events \
-                 WHERE op = 'write_couriered' AND writer = $1 AND seq = $2";
             type RowKey = $pk;
             type Insert = diesel::query_builder::InsertStatement<
                 auth_events::table,
@@ -707,17 +472,9 @@ macro_rules! connetto_audit_table {
                     op: event.op,
                     table_name: event.table_name,
                     pk,
-                    writer: event.writer,
-                    seq: event.seq,
-                    path: event.path,
-                    other_path: event.other_path,
-                    courier_user_id: event.courier_user_id,
                     provider: event.provider,
                     issuer: event.issuer,
                     subject: event.subject,
-                    query_list_hash: event.query_list_hash,
-                    archive_bytes: event.archive_bytes,
-                    acted_by: event.acted_by,
                 })
             }
 
@@ -763,38 +520,6 @@ macro_rules! connetto_audit_table {
                             })
                         })
                         .collect())
-                })
-            }
-
-            fn courier_receipts<'c>(
-                conn: &'c mut diesel_async::AsyncPgConnection,
-                viewer: &'c $crate::rosetta_uuid::Uuid,
-                writer: i64,
-                sequences: &'c [i64],
-            ) -> $crate::authn::schema::Statement<'c, Vec<i64>> {
-                Box::pin(async move {
-                    use diesel::BoolExpressionMethods as _;
-                    use diesel::ExpressionMethods as _;
-                    use diesel::NullableExpressionMethods as _;
-                    diesel_async::RunQueryDsl::load(
-                        diesel::QueryDsl::distinct(diesel::QueryDsl::select(
-                            diesel::QueryDsl::filter(
-                                auth_events::table,
-                                auth_events::op
-                                    .eq($crate::audit::AuthOp::WriteCouriered)
-                                    .and(auth_events::writer.eq(writer))
-                                    .and(auth_events::seq.eq_any(sequences))
-                                    .and(
-                                        auth_events::user_id
-                                            .eq(viewer)
-                                            .or(auth_events::courier_user_id.eq(viewer)),
-                                    ),
-                            ),
-                            auth_events::seq.assume_not_null(),
-                        )),
-                        conn,
-                    )
-                    .await
                 })
             }
         }

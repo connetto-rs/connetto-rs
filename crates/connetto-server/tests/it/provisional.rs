@@ -27,7 +27,7 @@ use connetto_core::messages::{
 use connetto_core::schema::SchemaVersion;
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport as _};
-use connetto_server::defaults::{_connetto_settled, _connetto_writers};
+use connetto_schema_sync::{connetto_settlements, connetto_writers};
 use connetto_server::device_cert::DeviceEnrolment;
 use connetto_server::writer_schema::{SettlePath, SettledOutcome, StoredValue};
 use connetto_server::{
@@ -66,7 +66,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -82,7 +82,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -101,30 +101,41 @@ impl SnapshotSource for NoSnapshot {
 /// One settled entry, read as admin, ordered by sequence.
 struct SettledFacts {
     seq: i64,
-    outcome: String,
+    outcome: SettledOutcome,
 }
 
 /// The settled rows of `writer`, ordered by sequence.
 async fn settled_rows(pool: &Pool<AsyncPgConnection>, writer: i64) -> Vec<SettledFacts> {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_settled::table
-        .filter(_connetto_settled::writer.eq(writer))
-        .select((_connetto_settled::seq, _connetto_settled::outcome))
-        .order(_connetto_settled::seq.asc())
-        .load::<(i64, String)>(&mut *conn)
+    connetto_settlements::table
+        .filter(connetto_settlements::writer_id.eq(writer))
+        .select((
+            connetto_settlements::seq,
+            connetto_settlements::outcome,
+            connetto_settlements::detail,
+        ))
+        .order(connetto_settlements::seq.asc())
+        .load::<(
+            i64,
+            connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome,
+            Option<serde_json::Value>,
+        )>(&mut *conn)
         .await
         .expect("read the settled rows")
         .into_iter()
-        .map(|(seq, outcome)| SettledFacts { seq, outcome })
+        .map(|(seq, outcome, detail)| SettledFacts {
+            seq,
+            outcome: SettledOutcome::from_columns(outcome, detail).expect("stored outcome"),
+        })
         .collect()
 }
 
 /// Whether the writer row still stands.
 async fn writer_row_stands(pool: &Pool<AsyncPgConnection>, writer: i64) -> bool {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_writers::table
-        .filter(_connetto_writers::writer.eq(writer))
-        .select(_connetto_writers::writer)
+    connetto_writers::table
+        .filter(connetto_writers::id.eq(writer))
+        .select(connetto_writers::id)
         .first::<i64>(&mut *conn)
         .await
         .is_ok()
@@ -139,14 +150,16 @@ async fn insert_settled(
     outcome: SettledOutcome,
 ) {
     let mut conn = pool.get().await.expect("admin connection");
-    diesel::insert_into(_connetto_settled::table)
+    let (outcome, detail) = outcome.to_columns().expect("settlement columns");
+    diesel::insert_into(connetto_settlements::table)
         .values((
-            _connetto_settled::writer.eq(writer),
-            _connetto_settled::seq.eq(seq),
-            _connetto_settled::entry_hash.eq(vec![0; 32]),
-            _connetto_settled::previous_hash.eq(vec![0; 32]),
-            _connetto_settled::outcome.eq(outcome.json()),
-            _connetto_settled::path.eq(SettlePath::Direct),
+            connetto_settlements::writer_id.eq(writer),
+            connetto_settlements::seq.eq(seq),
+            connetto_settlements::entry_hash.eq(vec![0; 32]),
+            connetto_settlements::previous_hash.eq(vec![0; 32]),
+            connetto_settlements::outcome.eq(outcome),
+            connetto_settlements::detail.eq(detail),
+            connetto_settlements::path.eq(SettlePath::Direct),
         ))
         .execute(&mut *conn)
         .await
@@ -163,13 +176,14 @@ async fn insert_writer_row(
 ) -> i64 {
     let user = connetto_test_harness::ids::user(user);
     let mut conn = pool.get().await.expect("admin connection");
-    diesel::insert_into(_connetto_writers::table)
+    diesel::insert_into(connetto_writers::table)
         .values((
-            _connetto_writers::user_id.eq(user),
-            _connetto_writers::device_key.eq(key_id.to_vec()),
-            _connetto_writers::frontier.eq(frontier),
+            connetto_writers::user_id.eq(user),
+            connetto_writers::device_key.eq(key_id.to_vec()),
+            connetto_writers::frontier.eq(frontier),
+            connetto_writers::head.eq((frontier > 0).then(|| vec![0_u8; 32])),
         ))
-        .returning(_connetto_writers::writer)
+        .returning(connetto_writers::id)
         .get_result::<i64>(&mut *conn)
         .await
         .expect("insert the writer row")
@@ -178,8 +192,11 @@ async fn insert_writer_row(
 /// Move a writer's frontier directly.
 async fn set_frontier(pool: &Pool<AsyncPgConnection>, writer: i64, frontier: i64) {
     let mut conn = pool.get().await.expect("admin connection");
-    diesel::update(_connetto_writers::table.filter(_connetto_writers::writer.eq(writer)))
-        .set(_connetto_writers::frontier.eq(frontier))
+    diesel::update(connetto_writers::table.filter(connetto_writers::id.eq(writer)))
+        .set((
+            connetto_writers::frontier.eq(frontier),
+            connetto_writers::head.eq((frontier > 0).then(|| vec![0_u8; 32])),
+        ))
         .execute(&mut *conn)
         .await
         .expect("set the frontier");
@@ -651,7 +668,7 @@ async fn an_unreadable_record_table_fails_the_ask() {
     let manager = manager(fixture.admin(), guard, Some(enrol.installable()));
     insert_writer_row(fixture.admin(), "x1", x1_id, 2).await;
     fixture
-        .setup(&["DROP TABLE _connetto_settled CASCADE"])
+        .setup(&["DROP TABLE connetto_settlements CASCADE"])
         .await;
 
     let (server_transport, mut recv) = loopback();
@@ -824,7 +841,7 @@ async fn a_prune_keeps_the_refusals_while_the_writer_row_stands() {
     assert_eq!(rows[0].seq, 2);
     assert_eq!(
         rows[0].outcome,
-        SettledOutcome::Rejected(MutationRejectReason::Unauthorized).json()
+        SettledOutcome::Rejected(MutationRejectReason::Unauthorized)
     );
     assert!(
         writer_row_stands(admin, number_writer_id).await,

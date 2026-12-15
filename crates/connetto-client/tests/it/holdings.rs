@@ -24,12 +24,12 @@ use sqlite_diff_rs::{
 };
 
 const DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, quantity INTEGER); \
-    CREATE TABLE team_members (id INTEGER PRIMARY KEY, order_id INTEGER); \
+    CREATE TABLE crew_members (id INTEGER PRIMARY KEY, order_id INTEGER); \
     CREATE TABLE reals (id REAL PRIMARY KEY, label TEXT);";
 const ORDERS: &str = "SELECT * FROM orders WHERE quantity > 0";
 const TERM: &str =
-    "SELECT * FROM orders WHERE id IN (SELECT order_id FROM team_members WHERE id > 0)";
-const LABEL: &str = "connetto-membership:team_members";
+    "SELECT * FROM orders WHERE id IN (SELECT order_id FROM crew_members WHERE id > 0)";
+const LABEL: &str = "connetto-membership:crew_members";
 
 diesel::table! {
     /// The synced table most tests hold rows of.
@@ -742,23 +742,23 @@ async fn membership_rows_are_held_until_no_term_needs_their_table() {
     s.control(
         ControlMessage::MembershipOpened(MembershipOpened {
             sub_id: LABEL.to_owned(),
-            member_table: "team_members".to_owned(),
+            member_table: "crew_members".to_owned(),
         }),
         "the membership notice",
         |event| matches!(event, ClientEvent::MembershipOpened { .. }),
     )
     .await;
-    s.snapshot(LABEL, vec![inserts("team_members", &[10])])
+    s.snapshot(LABEL, vec![inserts("crew_members", &[10])])
         .await;
     assert_eq!(
         holdings(&mut s.conn),
-        held(&[(LABEL, "team_members", &[10])])
+        held(&[(LABEL, "crew_members", &[10])])
     );
 
     s.conn.unsubscribe("t1").await.expect("unsubscribe t1");
     assert_eq!(
         holdings(&mut s.conn),
-        held(&[(LABEL, "team_members", &[10])]),
+        held(&[(LABEL, "crew_members", &[10])]),
         "t2's term still reads the membership table"
     );
     s.conn.unsubscribe("t2").await.expect("unsubscribe t2");
@@ -781,18 +781,18 @@ async fn a_compound_query_keeps_every_table_it_reads_as_a_possible_term() {
     s.control(
         ControlMessage::MembershipOpened(MembershipOpened {
             sub_id: LABEL.to_owned(),
-            member_table: "team_members".to_owned(),
+            member_table: "crew_members".to_owned(),
         }),
         "the membership notice",
         |event| matches!(event, ClientEvent::MembershipOpened { .. }),
     )
     .await;
-    s.snapshot(LABEL, vec![inserts("team_members", &[10])])
+    s.snapshot(LABEL, vec![inserts("crew_members", &[10])])
         .await;
     s.conn.subscribe("x", ORDERS).await.expect("subscribe x");
     assert_eq!(
         holdings(&mut s.conn),
-        held(&[(LABEL, "team_members", &[10])]),
+        held(&[(LABEL, "crew_members", &[10])]),
         "the compound query's term still reads the membership table"
     );
 }
@@ -967,7 +967,7 @@ async fn a_truncate_releases_every_holding_on_the_table() {
     let mut s = Session::connected().await;
     s.holding("a", ORDERS, "orders", &[1]).await;
     s.holding("b", ORDERS, "orders", &[1, 2]).await;
-    s.holding("m", "SELECT * FROM team_members", "team_members", &[10])
+    s.holding("m", "SELECT * FROM crew_members", "crew_members", &[10])
         .await;
     s.resync(
         "a",
@@ -978,7 +978,7 @@ async fn a_truncate_releases_every_holding_on_the_table() {
     .await;
     assert_eq!(
         holdings(&mut s.conn),
-        held(&[("m", "team_members", &[10])]),
+        held(&[("m", "crew_members", &[10])]),
         "the table is empty upstream, so no subscription holds a row of it"
     );
 }
@@ -987,7 +987,7 @@ async fn a_truncate_releases_every_holding_on_the_table() {
 async fn a_cursor_beyond_history_releases_every_holding_once_per_connection() {
     let mut s = Session::connected().await;
     s.holding("a", ORDERS, "orders", &[1]).await;
-    s.holding("m", "SELECT * FROM team_members", "team_members", &[10])
+    s.holding("m", "SELECT * FROM crew_members", "crew_members", &[10])
         .await;
     s.resync("a", FullResyncReason::CursorBeyondHistory).await;
     assert!(holdings(&mut s.conn).is_empty());
@@ -998,10 +998,10 @@ async fn a_cursor_beyond_history_releases_every_holding_once_per_connection() {
         held(&[("a", "orders", &[1])]),
         "a later notice spares what an earlier replacement delivered"
     );
-    s.snapshot("m", vec![inserts("team_members", &[10])]).await;
+    s.snapshot("m", vec![inserts("crew_members", &[10])]).await;
     assert_eq!(
         holdings(&mut s.conn),
-        held(&[("a", "orders", &[1]), ("m", "team_members", &[10])])
+        held(&[("a", "orders", &[1]), ("m", "crew_members", &[10])])
     );
 }
 

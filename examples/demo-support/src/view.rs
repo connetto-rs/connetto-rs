@@ -178,6 +178,16 @@ pub struct TeamView {
     pub peer: bool,
 }
 
+/// A core team's composite identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "client", derive(diesel::Queryable))]
+pub struct TeamIdentity {
+    /// The team's namespace.
+    pub namespace_id: rosetta_uuid::Uuid,
+    /// The team's identifier within its namespace.
+    pub id: rosetta_uuid::Uuid,
+}
+
 /// `team: <team>`, or `team: none` for an empty one.
 #[must_use]
 pub fn team_line(team: &str) -> String {
@@ -649,7 +659,7 @@ pub enum Action {
     /// Write one note into a team.
     AddTeamNote {
         /// The team's id.
-        team: String,
+        team: TeamIdentity,
         /// The note's body.
         body: String,
     },

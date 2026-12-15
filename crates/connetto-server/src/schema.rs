@@ -71,14 +71,13 @@
 //!
 //! ```compile_fail
 //! use connetto_server::defaults::{
-//!     ConnettoAudit, ConnettoAuthSchema, ConnettoEnrolments, ConnettoWriters,
+//!     ConnettoAudit, ConnettoAuthSchema, ConnettoEnrolments,
 //! };
 //!
 //! struct NoBans;
 //!
 //! impl connetto_server::schema::ConnettoSchema for NoBans {
 //!     type Auth = ConnettoAuthSchema;
-//!     type Writers = ConnettoWriters;
 //!     type Audit = ConnettoAudit;
 //!     type Enrolments = ConnettoEnrolments;
 //!     type Push = connetto_server::defaults::ConnettoPush;
@@ -93,14 +92,12 @@
 //! ```
 //! use connetto_server::defaults::{
 //!     ConnettoAudit, ConnettoAuthSchema, ConnettoBans, ConnettoBots, ConnettoEnrolments,
-//!     ConnettoWriters,
 //! };
 //!
 //! struct Complete;
 //!
 //! impl connetto_server::schema::ConnettoSchema for Complete {
 //!     type Auth = ConnettoAuthSchema;
-//!     type Writers = ConnettoWriters;
 //!     type Audit = ConnettoAudit;
 //!     type Bans = ConnettoBans;
 //!     type Enrolments = ConnettoEnrolments;
@@ -116,14 +113,11 @@ use crate::authn::ConnettoStoreSchema;
 use crate::ban::ConnettoBanSchema;
 use crate::bots::ConnettoBotSchema;
 use crate::device_cert::ConnettoEnrolmentSchema;
-use crate::writer_schema::ConnettoWriterSchema;
 
 /// Every deployment-owned table set.
 pub trait ConnettoSchema: Send + Sync + 'static {
     /// The login sessions and provider tokens.
     type Auth: ConnettoStoreSchema;
-    /// The writer's applied frontier and its settled entries (R75).
-    type Writers: ConnettoWriterSchema;
     /// The audit log of access changes.
     type Audit: ConnettoAuditSchema;
     /// The ban list.
@@ -141,36 +135,57 @@ pub trait ConnettoSchema: Send + Sync + 'static {
     type Files: connetto_file_server::ConnettoFileSchema;
 }
 
-/// Composes the application, registry, bookkeeping and private audit catalog.
+/// connetto-schema's core SQL followed by its connetto layer, as the two
+/// synql crates embed them at the locked revision.
+#[must_use]
+pub fn standard_schema() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| {
+        let mut sql = connetto_schema::SQL.trim_end().to_owned();
+        if !sql.ends_with(';') {
+            sql.push(';');
+        }
+        sql.push('\n');
+        sql.push_str(connetto_schema_sync::SQL);
+        sql
+    })
+}
+
+/// Composes the core, layer, application, registry, optional device enrolment and audit catalog.
 #[must_use]
 pub fn engine_ddl<D: ConnettoSchema>(pg_ddl: &str, devices: bool) -> String {
-    let mut ddl =
-        connetto_translate::with_bookkeeping(&connetto_translate::with_registry(pg_ddl), devices);
-    ddl.push('\n');
-    ddl.push_str(D::Audit::CATALOG_DDL);
+    let mut ddl = standard_schema().to_owned();
     if !ddl.trim_end().ends_with(';') {
-        ddl.push_str("\n;");
+        ddl.push(';');
     }
     ddl.push('\n');
-    ddl.push_str(crate::epoch::POLICY_CHANGES_DDL);
+    ddl.push_str(&connetto_translate::with_device_enrolment(
+        &connetto_translate::with_registry(pg_ddl),
+        devices,
+    ));
+    ddl.push('\n');
+    ddl.push_str(D::Audit::CATALOG_DDL);
     ddl
 }
 
 /// The one Postgres catalog the engine classifies and the authorization model
 /// is translated from: [`engine_ddl`], then the roles, the policies and the
 /// cap they generate, in the order a migration applies them, so a role exists
-/// before a policy names it and a grant follows the tables it names.
+/// before a policy names it and a grant follows the tables it names. A role
+/// connetto-schema creates already is not created twice.
 ///
 /// # Errors
 ///
-/// As [`connetto_translate::cap_policies`].
+/// As [`connetto_translate::cap_policies`], or when the roles document does
+/// not parse.
 pub fn catalog<D: ConnettoSchema>(
     documents: connetto_translate::Documents<'_>,
     devices: bool,
 ) -> Result<String, connetto_translate::SchemaError> {
     let cap = connetto_translate::cap_policies(documents.schema(), documents.policies())?;
+    let roles = connetto_translate::roles_beside(standard_schema(), documents.roles())?;
     let mut sql = engine_ddl::<D>(documents.schema(), devices);
-    for document in [documents.roles(), documents.policies(), cap.as_str()] {
+    for document in [roles.as_str(), documents.policies(), cap.as_str()] {
         if document.trim().is_empty() {
             continue;
         }
@@ -186,7 +201,7 @@ pub fn catalog<D: ConnettoSchema>(
 /// Generates the deployment schema from identity types and `audit_ddl`, with optional device and session descriptors.
 ///
 /// Invoked at module scope with `diesel` and `diesel_async` in scope. The
-/// member structs it emits are `ConnettoAuthSchema`, `ConnettoWriters`,
+/// member structs it emits are `ConnettoAuthSchema`,
 /// `ConnettoAudit`, `ConnettoBans`, `ConnettoPush`, `ConnettoEnrolments` and `ConnettoBots`,
 /// and the file member is the file server's `_cfs_` tables. Each descriptor is
 /// the application's own type, destructured field by field, so a field list
@@ -202,7 +217,6 @@ macro_rules! connetto_schema {
         $(,)?
     ) => {
         $crate::connetto_auth_tables!($($($sdesc)::+ { $($sfield : $sfield_sql),* })?);
-        $crate::connetto_writers_table!();
         $crate::connetto_audit_table!($pk, $pk_sql, $ddl);
         $crate::connetto_ban_table!();
         $crate::connetto_push_table!();
@@ -215,7 +229,6 @@ macro_rules! connetto_schema {
 
         impl $crate::schema::ConnettoSchema for $name {
             type Auth = ConnettoAuthSchema;
-            type Writers = ConnettoWriters;
             type Audit = ConnettoAudit;
             type Bans = ConnettoBans;
             type Push = ConnettoPush;

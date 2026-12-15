@@ -28,12 +28,11 @@ use connetto_server::{
 use connetto_test_harness::Fixture;
 use connetto_test_harness::standby::{Pair, Switchboard};
 use connetto_test_harness::{
-    ConnettoDefaults, OPLOG_TABLE, PUBLICATION, RosterAuth, SLOT, WITHHELD_ID, exec, pool_for,
-    provision_writers,
+    ConnettoDefaults, OPLOG_MAJOR, PUBLICATION, RosterAuth, SLOT, WITHHELD_ID, exec, pool_for,
 };
+use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::{ParserDB, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig};
@@ -188,13 +187,13 @@ async fn closed(client: &mut LoopbackTransport) -> FatalErrorReason {
     }
 }
 
-/// The orders table, the writer tables and the reconnect log, returning the log's handle.
+/// connetto-schema, the orders table and the reconnect log, returning the log's handle.
 async fn provision(pool: &Pool<AsyncPgConnection>) -> PgOplog {
+    connetto_test_harness::standard_schema::provision(pool).await;
     exec(pool, PG_DDL).await;
     exec(pool, "ALTER TABLE orders REPLICA IDENTITY FULL").await;
-    provision_writers(pool).await;
-    let oplog = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
-    oplog.ensure_schema().await.expect("provision the oplog");
+    let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
+    oplog.provision_major().await.expect("provision the oplog");
     oplog
 }
 
@@ -334,12 +333,7 @@ async fn a_lossy_promotion_resyncs_the_lost_rows_and_resumes_the_rest() {
     let url = board.url();
     let pool = pool_for(&url).await;
     let oplog = provision(&pool).await;
-    pool.get()
-        .await
-        .expect("admin connection")
-        .batch_execute(connetto_test_harness::FIXTURE_ROLES)
-        .await
-        .expect("apply the roles to the fresh cluster");
+    connetto_test_harness::setup_roles(&pool, connetto_test_harness::FIXTURE_ROLES).await;
     exec(
         &pool,
         &format!("CREATE PUBLICATION {PUBLICATION} FOR TABLE orders"),
@@ -420,7 +414,7 @@ async fn a_lossy_promotion_resyncs_the_lost_rows_and_resumes_the_rest() {
     let delivered = Position::from_cursor_bytes(live(&mut watcher, last_beat).await.as_bytes())
         .expect("a stamped cursor")
         .at;
-    let log = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
+    let log = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
     while log.current_position().await.expect("read the log") < Some(delivered) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

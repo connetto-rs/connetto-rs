@@ -79,6 +79,7 @@ async fn maybe_spawn_server() -> Option<ServerGuard> {
         .env("CONNETTO_BIND", &bind)
         .env("CONNETTO_AUTH", "database")
         .env("CONNETTO_WRITABLE", "orders,photos,team_notes")
+        .env("CONNETTO_CORE", "on")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     if let Ok(path) = std::env::var("CONNETTO_TEST_PG_DDL_FILE") {
@@ -121,12 +122,10 @@ fn upstream_bundle() -> connetto_core::schema::SchemaBundle {
         ),
     );
     let demo = connetto_test_harness::stack::DEMO_DEPLOYMENT;
-    connetto_translate::translate::<String>(connetto_translate::Documents::new(
-        &ddl,
-        &policies,
-        demo.roles,
-        demo.reader_role,
-    ))
+    connetto_translate::translate::<String>(
+        connetto_translate::Documents::new(&ddl, &policies, demo.roles, demo.reader_role)
+            .with_core(connetto_schema::SQL),
+    )
     .unwrap_or_else(|err| panic!("translating the upstream schema: {err}"))
 }
 

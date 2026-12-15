@@ -238,7 +238,12 @@ impl InProcServer {
                     DEMO_DEPLOYMENT.policies,
                     DEMO_DEPLOYMENT.roles,
                     DEMO_DEPLOYMENT.reader_role,
-                ),
+                )
+                .with_core(if DEMO_DEPLOYMENT.core {
+                    connetto_schema::SQL
+                } else {
+                    ""
+                }),
                 keys: TokenKeys::from_pem(
                     fs::read(&keys.private)
                         .with_context(|| format!("reading {}", keys.private.display()))?,

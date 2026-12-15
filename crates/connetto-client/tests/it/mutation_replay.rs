@@ -25,7 +25,7 @@ use connetto_client::{
 use connetto_core::messages::{ControlMessage, FatalErrorReason, HandshakeAck};
 use connetto_core::traits::{HandshakeAuthority, IncomingFrame, ReplicaKeyStore, Transport};
 use connetto_core::{Cursor, test_support::TestGrantChecker};
-use connetto_server::audit::{AuthEvent, AuthOp};
+use connetto_server::audit::{SyncEvent, SyncOp};
 use connetto_server::writer_schema::SettlePath;
 use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, NoConnector, RequestGuard,
@@ -98,11 +98,9 @@ async fn reset_orders(fixture: &Fixture) {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS orders CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
             "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT)",
         ])
         .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
 }
 
 /// A manager whose `orders` table accepts client writes into the real Postgres
@@ -563,18 +561,18 @@ where
 async fn a_restored_write_its_device_uploads_again_applies_once_and_is_audited() {
     let fixture = Fixture::acquire().await;
     reset_orders(&fixture).await;
-    let events: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
+    let events: Arc<Mutex<Vec<SyncEvent>>> = Arc::default();
     let guard = Arc::new(RequestGuard::default());
-    guard.set_audit_hook({
+    guard.set_sync_hook({
         let events = Arc::clone(&events);
         Arc::new(move |event| events.lock().push(event))
     });
     let manager = writable_manager(&fixture, guard);
-    let write_events = || -> Vec<AuthEvent> {
+    let write_events = || -> Vec<SyncEvent> {
         events
             .lock()
             .iter()
-            .filter(|event| matches!(event.op, AuthOp::WriteForked | AuthOp::WriteRedelivered))
+            .filter(|event| matches!(event.op, SyncOp::WriteForked | SyncOp::WriteRedelivered))
             .cloned()
             .collect()
     };
@@ -662,7 +660,7 @@ async fn a_restored_write_its_device_uploads_again_applies_once_and_is_audited()
     let audited = write_events();
     assert_eq!(audited.len(), 1, "the cross-path re-upload audits once");
     let event = &audited[0];
-    assert_eq!(event.op, AuthOp::WriteRedelivered);
+    assert_eq!(event.op, SyncOp::WriteRedelivered);
     assert_eq!(
         event.user_id,
         Some(connetto_test_harness::ids::user("token"))

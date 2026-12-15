@@ -1,16 +1,14 @@
-//! The demo deployment's `users` table, which `demo-server` writes in each
-//! sign-in's transaction under `CONNETTO_USERS=database`, as the stacks run
-//! it.
+//! Login registration and teammate visibility of demo profiles.
 
 use std::path::PathBuf;
 
-use connetto_demo_tools::users::users;
+use connetto_demo_tools::users::profiles;
 use connetto_server::deterministic_uuid;
 use connetto_test_harness::server_fixture::mint_tokens;
 use connetto_test_harness::stack::{DEMO_DEPLOYMENT, provision, spawn_server};
 use connetto_test_harness::{MOCK_OAUTH_PROVIDER, MockOauth, with_user};
-use diesel::QueryDsl as _;
 use diesel::sql_types::{Bool, Text};
+use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
 
 diesel::define_sql_function! {
@@ -38,9 +36,9 @@ async fn visible_to(reader_url: &str, caller: &rosetta_uuid::Uuid) -> Vec<rosett
     .execute(&mut connection)
     .await
     .expect("bind the caller");
-    users::table
-        .select(users::id)
-        .order(users::id)
+    profiles::table
+        .select(profiles::user_id)
+        .order(profiles::user_id)
         .load(&mut connection)
         .await
         .expect("read the names")
@@ -80,8 +78,9 @@ async fn a_sign_in_registers_its_account_once_and_teammates_read_it() {
     let (_, carol, _) = mint_tokens(&base, "carol").await;
 
     let mut connection = provisioned.fixture.admin().get().await.expect("the owner");
-    let mut rows: Vec<(rosetta_uuid::Uuid, String)> = users::table
-        .select((users::id, users::login_name))
+    let mut rows: Vec<(rosetta_uuid::Uuid, String)> = profiles::table
+        .filter(profiles::user_id.eq_any([alice, bob, carol]))
+        .select((profiles::user_id, profiles::login_name))
         .load(&mut connection)
         .await
         .expect("read the users");
@@ -95,13 +94,26 @@ async fn a_sign_in_registers_its_account_once_and_teammates_read_it() {
     assert_eq!(rows, expected, "one row per account, named by its subject");
     drop(connection);
 
+    let namespace = connetto_test_harness::ids::user(&format!("namespace:{alice}")).to_string();
+    let organization_id = connetto_test_harness::ids::user("profile-test-organization").to_string();
+    let crew_team = connetto_test_harness::ids::user("crew").to_string();
+    let solo_team = connetto_test_harness::ids::user("solo").to_string();
+    let organization = connetto_test_harness::standard_schema::Organization {
+        namespace: &namespace,
+        id: &organization_id,
+    };
     provisioned
         .fixture
-        .exec(&format!(
-            "INSERT INTO teams (id) VALUES ('crew'), ('solo'); \
-             INSERT INTO team_members (team_id, member_id) VALUES \
-             ('crew', '{alice}'), ('crew', '{bob}'), ('solo', '{carol}')"
-        ))
+        .setup(&[
+            &organization.founded_by(&alice.to_string()),
+            &organization.member(&bob.to_string()),
+            &organization.member(&carol.to_string()),
+            &organization.team(&crew_team),
+            &organization.team(&solo_team),
+            &organization.team_member(&crew_team, &alice.to_string()),
+            &organization.team_member(&crew_team, &bob.to_string()),
+            &organization.team_member(&solo_team, &carol.to_string()),
+        ])
         .await;
     let reader = with_user(
         provisioned.fixture.admin_url(),

@@ -50,6 +50,10 @@ connetto-exchange = { path = "crates/connetto-exchange", version = "0.0.0" }
 connetto-translate = { path = "crates/connetto-translate", version = "0.0.0" }
 # The deployment schema connetto runs on, its SQL read from the checked out repository.
 connetto-schema-source = { git = "https://github.com/connetto-rs/connetto-schema", branch = "main" }
+# The same schema's synql crates, the core's Diesel models and SQL and the
+# connetto layer's models, SQL and published tables.
+connetto-schema = { git = "https://github.com/connetto-rs/connetto-schema", branch = "main", default-features = false, features = ["models"] }
+connetto-schema-sync = { git = "https://github.com/connetto-rs/connetto-schema", branch = "main", default-features = false, features = ["models"] }
 arc-swap = "1.9"
 # The push token a client binds to its session and the server sends to, with
 # its `serde` so it rides the control plane and the binding table.
@@ -153,6 +157,14 @@ allow_attributes_without_reason = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Build scripts translate the deployments over connetto-schema's core, which
+# takes minutes unoptimised.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
 
 # Fast test iteration: release-grade optimization without the fat link.
 # Mirrors subql's profile of the same name. Use via

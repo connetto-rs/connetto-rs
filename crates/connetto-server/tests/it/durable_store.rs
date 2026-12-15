@@ -52,36 +52,29 @@ pub(super) fn registrant(byte: u8) -> Registrant {
     }
 }
 
-/// A fresh change log named `log` with one recorded commit at `start`, and its empty durable store.
+/// The schema major a test's change log `log` keys its rows under, one per name and above every major a fixture schema declares.
+pub(super) fn major_of(log: &str) -> u32 {
+    let hash = log.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    1_000 + hash % 1_000_000_000
+}
+
+/// A freshly provisioned major for the change log `log` with one recorded commit at `start`, and its empty durable store.
 pub(super) async fn fresh(
     fixture: &Fixture,
     log: &str,
     start: PgCommit,
 ) -> (PgOplog, PgDurableStore) {
-    for table in [
-        log.to_owned(),
-        PgOplog::commit_table(log),
-        PgOplog::xid_table(log),
-        format!("{log}_refused"),
-        format!("{log}_rules"),
-    ] {
-        fixture.exec(&format!("DROP TABLE IF EXISTS {table}")).await;
-    }
-    for table in [
-        "connetto_durable_unread",
-        "connetto_durable_failures",
-        "connetto_durable_instances",
-        "connetto_durable_receipts",
-    ] {
-        fixture
-            .exec(&format!("DELETE FROM {table} WHERE log = '{log}'"))
-            .await;
-    }
+    let major = major_of(log);
+    fixture
+        .exec(&format!("SELECT connetto_oplog_drop_major({major})"))
+        .await;
     let pool: Pool<AsyncPgConnection> = fixture.admin().clone();
-    let oplog = PgOplog::new(pool.clone(), log, OplogConfig::default());
-    oplog.ensure_schema().await.expect("ensure oplog schema");
+    let oplog = PgOplog::new(pool.clone(), major, OplogConfig::default());
+    oplog.provision_major().await.expect("provision the major");
     oplog.record_commit(start).await.expect("record start");
-    (oplog, PgDurableStore::new(pool, log))
+    (oplog, PgDurableStore::new(pool, major))
 }
 
 fn installed(at: PgCommitPosition) -> StoredReceipt {
@@ -153,7 +146,10 @@ async fn an_install_marks_the_commit_row_so_a_lost_receipt_is_seen() {
         .await
         .expect("record a later commit");
     fixture
-        .exec("DELETE FROM connetto_durable_receipts WHERE log = 'r101_store_marker'")
+        .exec(&format!(
+            "DELETE FROM connetto_durable_receipts WHERE major = {}",
+            major_of("r101_store_marker")
+        ))
         .await;
     assert_eq!(
         store.load().await.expect("load"),
@@ -172,8 +168,8 @@ async fn an_install_without_a_commit_row_fails_and_stores_nothing() {
     let (_oplog, store) = fresh(&fixture, "r101_store_no_commit", start).await;
     fixture
         .exec(&format!(
-            "DELETE FROM {}",
-            PgOplog::commit_table("r101_store_no_commit")
+            "DELETE FROM connetto_oplog_commits WHERE major = {}",
+            major_of("r101_store_no_commit")
         ))
         .await;
 

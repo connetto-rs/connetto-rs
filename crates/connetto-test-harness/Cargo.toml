@@ -26,6 +26,10 @@ connetto-server = { path = "../connetto-server", features = ["test-seams"] }
 # The cap document the deployment migration applies beside the schema, generated the
 # way the build generates it, so every fixture is held to the bot cap like a deployment.
 connetto-translate = { workspace = true }
+# connetto-schema's core and layer SQL, which every fixture cluster holds, and
+# the tables the layer's publication carries already.
+connetto-schema-source.workspace = true
+connetto-schema-sync.workspace = true
 # The demo stack mints the demo's device certificate authority with the operator tool.
 connetto-ca = { path = "../connetto-ca" }
 # The linux leg of the two-device peer proof (R76 slice 9b) signs in,
@@ -108,6 +112,8 @@ parking_lot = "0.12"
 tempfile = "3"
 
 [dev-dependencies]
+# connetto-schema's core SQL, which the demo replica holds beneath its tables.
+connetto-schema = { workspace = true }
 # The peer exchange proof writes the order's timestamptz as the canonical UTC
 # text the replica holds.
 jiff = "1"

@@ -115,7 +115,7 @@ pub(crate) fn depart_alone(
     if let Some((_, key)) = replica {
         crate::cipher::unlock(&mut db, key)?;
     }
-    crate::harden::harden_replica_connection(&mut db)?;
+    crate::harden::harden_replica_connection(&mut db, config.function_args)?;
     crate::install_helper_tables(&mut db, config.helper_tables())?;
     // The departure writes shared rows, whose indexes, triggers and defaults
     // may call connetto's or the application's functions.

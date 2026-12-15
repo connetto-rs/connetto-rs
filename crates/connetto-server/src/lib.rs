@@ -33,6 +33,8 @@
 //!
 //! See `docs/architecture/10-subscription-materializer.md` for the normative
 //! boundary and `docs/architecture/subql.md` for the shipped `subql` surface.
+// Proving the change stream's ingest future `Send` walks the select over the
+// reconnecting ingest and the clock rereads, which nests deeper than 128.
 #![recursion_limit = "256"]
 
 pub mod abuse;
@@ -140,11 +142,11 @@ pub use materializer::{
     CallerMappings, ComputedCapture, ComputedChange, Dispatched, Drained, FoldSeeded, MatchedPatch,
     Materializer, MaterializerError, ReadConnector, Registration, RequestCaller,
     RuntimeVersionColumn, RuntimeWritableCatalog, RuntimeWritableCatalogBuilder, SeedPlan,
-    SqliteRegistration,
+    SqliteRegistration, TranslatedQuery,
 };
 pub use oplog::{
-    CHANGE_OP_TYPE, CatchupDecision, ChangeOp, ChangeOpSql, ChangeRecord, Commits, InMemoryOplog,
-    Oplog, OplogConfig, catchup_decision,
+    CatchupDecision, ChangeOp, ChangeRecord, Commits, InMemoryOplog, Oplog, OplogConfig,
+    catchup_decision,
 };
 pub use oplog::{PgOplog, PgOplogError};
 pub use preflight::{Artifact, PreflightError};
@@ -166,4 +168,4 @@ pub use snapshot::{PgSnapshotSource, RowSource, SnapshotError, SourceRow};
 pub use throttle::{Limit, ReadLimits, ThrottleConfig, Tier, TierLimits};
 pub use timeline::{Position, TimelineError, TimelineHistory};
 pub use write_target::{PgWriteTarget, pg_write_target};
-pub use writer_schema::{ConnettoWriterSchema, SettlePath, SettledOutcome, SettledRow, WriterRow};
+pub use writer_schema::{SettlePath, SettledOutcome, SettledRow, WriterRow};

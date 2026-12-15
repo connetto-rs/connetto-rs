@@ -22,9 +22,9 @@ use connetto_client::{
 };
 use connetto_core::exchange::RetractCause;
 use connetto_core::messages::MutationRejectReason;
+use connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome;
+use connetto_schema_sync::{connetto_settlements, connetto_writers};
 use connetto_server::authn::identity::deterministic_uuid;
-use connetto_server::defaults::{_connetto_settled, _connetto_writers};
-use connetto_server::writer_schema::SettledOutcome;
 use connetto_test_harness::stack::{
     DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, provision_enrolment_tables,
     spawn_server, wait_until_closed,
@@ -117,36 +117,41 @@ async fn assert_the_refusal_survived_the_sweep(
     refused_seq: i64,
 ) {
     let mut conn = pool.get().await.expect("admin connection");
-    let writer_query = _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(alice_key.to_vec()))
-        .select(_connetto_writers::writer);
+    let writer_query = connetto_writers::table
+        .filter(connetto_writers::device_key.eq(alice_key))
+        .select(connetto_writers::id);
     let writer: i64 = diesel_async::RunQueryDsl::get_result(writer_query, &mut conn)
         .await
         .expect("the author's writer stands, the sweep keeps its row");
-    let expected = SettledOutcome::Rejected(MutationRejectReason::Unauthorized).json();
+    let expected = (
+        ConnettoSettleOutcome::Rejected,
+        Some(serde_json::json!({"reason": MutationRejectReason::Unauthorized})),
+    );
     let until = Instant::now() + BOUND;
     loop {
-        let applied_query = _connetto_settled::table
-            .filter(_connetto_settled::writer.eq(writer))
-            .filter(_connetto_settled::seq.eq(applied_seq))
-            .select(_connetto_settled::outcome)
+        let applied_query = connetto_settlements::table
+            .filter(connetto_settlements::writer_id.eq(writer))
+            .filter(connetto_settlements::seq.eq(applied_seq))
+            .select(connetto_settlements::outcome)
             .limit(1);
-        let applied: Option<String> = diesel_async::RunQueryDsl::load(applied_query, &mut conn)
-            .await
-            .expect("read the applied record")
-            .into_iter()
-            .next();
-        let refused_query = _connetto_settled::table
-            .filter(_connetto_settled::writer.eq(writer))
-            .filter(_connetto_settled::seq.eq(refused_seq))
-            .select(_connetto_settled::outcome)
+        let applied: Option<ConnettoSettleOutcome> =
+            diesel_async::RunQueryDsl::load(applied_query, &mut conn)
+                .await
+                .expect("read the applied record")
+                .into_iter()
+                .next();
+        let refused_query = connetto_settlements::table
+            .filter(connetto_settlements::writer_id.eq(writer))
+            .filter(connetto_settlements::seq.eq(refused_seq))
+            .select((connetto_settlements::outcome, connetto_settlements::detail))
             .limit(1);
-        let refused: Option<String> = diesel_async::RunQueryDsl::load(refused_query, &mut conn)
-            .await
-            .expect("read the refusal record")
-            .into_iter()
-            .next();
-        if applied.is_none() && refused.as_deref() == Some(expected.as_str()) {
+        let refused: Option<(ConnettoSettleOutcome, Option<serde_json::Value>)> =
+            diesel_async::RunQueryDsl::load(refused_query, &mut conn)
+                .await
+                .expect("read the refusal record")
+                .into_iter()
+                .next();
+        if applied.is_none() && refused.as_ref() == Some(&expected) {
             return;
         }
         assert!(
@@ -369,12 +374,13 @@ async fn run_adjudication() {
     );
 
     // The operator removes alice from T1 while both stay offline.
-    provisioned
-        .fixture
-        .exec(&format!(
-            "DELETE FROM team_members WHERE team_id = 'T1' AND member_id = '{alice_id}'"
-        ))
-        .await;
+    connetto_test_harness::demo::remove_team_member(
+        provisioned.fixture.admin_url(),
+        "T1",
+        &alice_id.parse().expect("alice UUID"),
+    )
+    .await
+    .expect("remove alice from T1");
 
     // The watches let go and the closed builds stand down, alice never to
     // meet bob again over a link.
@@ -694,18 +700,20 @@ async fn assert_postgres_final(
     let mut conn = pool.get().await.expect("admin connection");
     let mut remaining = remaining;
     remaining.sort();
-    let rows: Vec<(String, Vec<u8>)> = diesel_async::RunQueryDsl::load(
+    let rows: Vec<(rosetta_uuid::Uuid, rosetta_uuid::Uuid)> = diesel_async::RunQueryDsl::load(
         team_members::table
-            .select((team_members::team_id, team_members::member_id))
-            .order((team_members::team_id.asc(), team_members::member_id.asc())),
+            .filter(team_members::team_namespace_id.eq(team_namespace()))
+            .select((team_members::team_id, team_members::user_id))
+            .order((team_members::team_id.asc(), team_members::user_id.asc())),
         &mut *conn,
     )
     .await
     .expect("read the roster");
-    let rows: Vec<(String, String)> = rows
+    let mut rows: Vec<(String, String)> = rows
         .into_iter()
-        .map(|(team, member)| (team, uuid_text(&member)))
+        .map(|(team, member)| (team_label(team), member.to_string()))
         .collect();
+    rows.sort();
     assert_eq!(
         rows, remaining,
         "the server holds the roster the operator left"

@@ -60,17 +60,19 @@ diesel::define_sql_function! {
     fn set_config(name: Text, value: Text, is_local: Bool) -> Text;
 }
 
-/// Bind a write's writer and sequence under `W`'s settings for the rest of
-/// the transaction, so the deployment stamps the rows it writes (R105
-/// decision 6).
-pub(crate) async fn bind_writer<W: crate::writer_schema::ConnettoWriterSchema>(
+/// Bind the writer and sequence for the transaction.
+pub(crate) async fn bind_writer(
     conn: &mut AsyncPgConnection,
     writer: i64,
     seq: i64,
 ) -> diesel::QueryResult<()> {
     diesel::select((
-        set_config(W::WRITER_SETTING, writer.to_string(), true),
-        set_config(W::SEQ_SETTING, seq.to_string(), true),
+        set_config(
+            crate::writer_schema::WRITER_SETTING,
+            writer.to_string(),
+            true,
+        ),
+        set_config(crate::writer_schema::SEQ_SETTING, seq.to_string(), true),
     ))
     .execute(conn)
     .await
@@ -316,6 +318,39 @@ impl CallerBinding {
 /// connetto's bookkeeping is granted to, keeping the caller's settings bound.
 pub(crate) async fn reset_role(conn: &mut AsyncPgConnection) -> diesel::QueryResult<()> {
     diesel::select(set_config("role", NO_ROLE, true))
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// A connetto-schema service role a store's statements run as, which its
+/// layer tables grant and their policies admit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceRole {
+    /// `connetto_sync_service`, the writers, settlements, epoch and sync
+    /// events.
+    Sync,
+    /// `connetto_log_service`, the reconnect log.
+    Log,
+}
+
+impl ServiceRole {
+    /// The role's name.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Sync => "connetto_sync_service",
+            Self::Log => "connetto_log_service",
+        }
+    }
+}
+
+/// Switch the rest of the transaction to `role`, as `SET LOCAL ROLE` does,
+/// keeping whatever settings are bound. The login must hold `role`.
+pub(crate) async fn act_as(
+    conn: &mut AsyncPgConnection,
+    role: ServiceRole,
+) -> diesel::QueryResult<()> {
+    diesel::select(set_config("role", role.name(), true))
         .execute(conn)
         .await
         .map(drop)

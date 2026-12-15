@@ -10,10 +10,13 @@ use std::time::Duration;
 
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ControlMessage, FatalError, FatalErrorReason, SqliteValue};
+use connetto_schema_sync::connetto_sync_events;
+use connetto_server::audit::{AuthOp, SyncOp};
 use connetto_server::builder::{
     BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec,
     TokenKeys,
 };
+use connetto_server::defaults::auth_events;
 use connetto_server::device_cert::DeviceCertConfig;
 use connetto_server::portability::{
     DataRequestError, DataRequester, PersonEnded, PortabilityBind, PortabilityError,
@@ -25,10 +28,13 @@ use connetto_server::{
 };
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET, MOCK_OAUTH_PROVIDER, MockOauth,
-    OPLOG_TABLE, PUBLICATION, SLOT, isolated_session_keyring, provision_cap_policies,
+    PUBLICATION, SLOT, isolated_session_keyring, provision_cap_policies,
 };
 use diesel::sqlite::SqliteConnection;
-use diesel::{Connection as _, ExpressionMethods, QueryDsl as _, QueryableByName};
+use diesel::{
+    Connection as _, ExpressionMethods, NullableExpressionMethods as _, QueryDsl as _, Queryable,
+    QueryableByName,
+};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _};
 use futures_util::FutureExt as _;
@@ -179,10 +185,6 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
     exec(pool, "DROP TABLE IF EXISTS stamps CASCADE").await;
     exec(pool, "DROP TABLE IF EXISTS amounts CASCADE").await;
     exec(pool, "DROP TABLE IF EXISTS media CASCADE").await;
-    exec(pool, "DROP TABLE IF EXISTS _connetto_settled").await;
-    exec(pool, "DROP TABLE IF EXISTS _connetto_writers").await;
-    exec(pool, "DROP TABLE IF EXISTS _connetto_session_writers").await;
-    connetto_test_harness::provision_writers(pool).await;
     reset_audit_table(pool).await;
     let mut conn = pool.get().await.expect("a connection");
     conn.batch_execute(PG_DDL).await.expect("the tables create");
@@ -204,12 +206,7 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
         "GRANT SELECT ON records, mod_notes, stamps, amounts, media TO app_reader",
     )
     .await;
-    exec(
-        pool,
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
-    )
-    .await;
+    exec(pool, "GRANT connetto_sync_service TO app_reader").await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
@@ -316,7 +313,6 @@ async fn portability_builder_base(
     )
     .slot(SLOT)
     .publication(PUBLICATION)
-    .oplog_table(OPLOG_TABLE)
     .oidc_providers(vec![provider])
     .writable(
         RuntimeWritableCatalog::builder()
@@ -432,20 +428,14 @@ struct NoteRow {
 }
 
 /// The one audit row a finished download leaves.
-#[derive(Debug, PartialEq, Eq, QueryableByName)]
+#[derive(Debug, PartialEq, Eq, Queryable)]
 struct AuditRow {
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
-    session: Option<uuid::Uuid>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<rosetta_uuid::sql_types::Uuid>)]
+    session: Option<rosetta_uuid::Uuid>,
     user_id: Option<rosetta_uuid::Uuid>,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    op: String,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    query_list_hash: Option<String>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-    archive_bytes: Option<i64>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    acted_by: Option<String>,
+    op: SyncOp,
+    query_list_hash: Option<Vec<u8>>,
+    archive_size: Option<i64>,
+    operator_id: Option<rosetta_uuid::Uuid>,
 }
 
 /// Every entry of the archive by name.
@@ -579,22 +569,32 @@ fn assert_manifest(manifest: &serde_json::Value, query_list_hash: &str) {
 /// The download's audit rows, ordered.
 async fn audit_rows(pool: &Pool<AsyncPgConnection>) -> Vec<AuditRow> {
     let mut conn = pool.get().await.expect("a connection");
-    diesel::sql_query(
-        "SELECT session, user_id, CAST(op AS TEXT) AS op, query_list_hash, archive_bytes, acted_by \
-         FROM auth_events ORDER BY at",
-    )
-    .load(&mut conn)
-    .await
-    .expect("read auth_events")
+    connetto_sync_events::table
+        .select((
+            connetto_sync_events::session_id,
+            connetto_sync_events::user_id,
+            connetto_sync_events::operation,
+            connetto_sync_events::query_list_hash,
+            connetto_sync_events::archive_size,
+            connetto_sync_events::operator_id,
+        ))
+        .load(&mut conn)
+        .await
+        .expect("read sync events")
 }
 
 /// The sessions a `session_revoked` audit row names, ordered.
 async fn revoked_sessions(pool: &Pool<AsyncPgConnection>) -> Vec<uuid::Uuid> {
-    let mut rows = audit_rows(pool).await;
-    rows.retain(|row| row.op == "session_revoked");
-    let mut sessions: Vec<uuid::Uuid> = rows
+    let mut connection = pool.get().await.expect("a connection");
+    let sessions: Vec<SessionId> = auth_events::table
+        .filter(auth_events::op.eq(AuthOp::SessionRevoked))
+        .select(auth_events::session.assume_not_null())
+        .load(&mut connection)
+        .await
+        .expect("read session revocations");
+    let mut sessions: Vec<uuid::Uuid> = sessions
         .into_iter()
-        .map(|row| row.session.expect("a session revocation names its session"))
+        .map(|session| *session.as_uuid())
         .collect();
     sessions.sort();
     sessions
@@ -678,12 +678,17 @@ async fn a_download_carries_only_the_rows_the_queries_reach() {
     assert_eq!(
         audit_rows(&pool).await,
         vec![AuditRow {
-            session: Some(*alice_session.as_uuid()),
+            session: Some(rosetta_uuid::Uuid::from(*alice_session.as_uuid())),
             user_id: Some(connetto_test_harness::ids::user("alice")),
-            op: "data_downloaded".to_owned(),
-            query_list_hash: Some(receipt.query_list_hash.clone()),
-            archive_bytes: Some(i64::try_from(sink.bytes.len()).expect("the size fits")),
-            acted_by: None,
+            op: SyncOp::DataDownloaded,
+            query_list_hash: Some(
+                blake3::Hash::from_hex(&receipt.query_list_hash)
+                    .expect("query hash")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            archive_size: Some(i64::try_from(sink.bytes.len()).expect("the size fits")),
+            operator_id: None,
         }],
         "one download leaves one audit row"
     );
@@ -746,7 +751,7 @@ async fn an_operator_download_leaves_the_same_archive_and_names_who_acted() {
         .handle
         .download_data(
             connetto_test_harness::ids::user("alice"),
-            &DataRequester::Operator("staff:marco".to_owned()),
+            &DataRequester::Operator(connetto_test_harness::ids::user("marco")),
             &mut sink,
         )
         .await
@@ -760,10 +765,15 @@ async fn an_operator_download_leaves_the_same_archive_and_names_who_acted() {
         vec![AuditRow {
             session: None,
             user_id: Some(connetto_test_harness::ids::user("alice")),
-            op: "data_downloaded".to_owned(),
-            query_list_hash: Some(receipt.query_list_hash.clone()),
-            archive_bytes: Some(i64::try_from(sink.bytes.len()).expect("the size fits")),
-            acted_by: Some("staff:marco".to_owned()),
+            op: SyncOp::DataDownloaded,
+            query_list_hash: Some(
+                blake3::Hash::from_hex(&receipt.query_list_hash)
+                    .expect("query hash")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            archive_size: Some(i64::try_from(sink.bytes.len()).expect("the size fits")),
+            operator_id: Some(connetto_test_harness::ids::user("marco")),
         }],
         "the operator's row names who acted and no session"
     );
@@ -781,7 +791,7 @@ async fn a_download_fails_when_the_audit_table_is_gone() {
 
     let (builder, _idp, _keys) = portability_builder(&fixture, record_list()).await;
     let parts = builder.build().await.expect("the deployment assembles");
-    exec(&pool, "DROP TABLE auth_events").await;
+    exec(&pool, "DROP TABLE connetto_sync_events").await;
     let mut sink = BytesSink::default();
     let err = parts
         .handle
@@ -850,7 +860,7 @@ async fn a_download_fails_when_the_cluster_record_cannot_be_read() {
         .handle
         .download_data(
             connetto_test_harness::ids::user("alice"),
-            &DataRequester::Operator("staff:marco".to_owned()),
+            &DataRequester::Operator(connetto_test_harness::ids::user("marco")),
             &mut sink,
         )
         .await
@@ -1231,7 +1241,7 @@ async fn a_download_pages_through_a_table_keyed_by_a_timestamp() {
         .handle
         .download_data(
             connetto_test_harness::ids::user("alice"),
-            &DataRequester::Operator("staff:marco".to_owned()),
+            &DataRequester::Operator(connetto_test_harness::ids::user("marco")),
             &mut sink,
         )
         .await
@@ -1300,7 +1310,7 @@ async fn a_download_pages_through_a_table_keyed_by_a_scaled_decimal() {
         .handle
         .download_data(
             connetto_test_harness::ids::user("alice"),
-            &DataRequester::Operator("staff:marco".to_owned()),
+            &DataRequester::Operator(connetto_test_harness::ids::user("marco")),
             &mut sink,
         )
         .await
@@ -1897,7 +1907,7 @@ async fn a_chunk_lost_inside_a_file_fails_the_download() {
         .handle
         .download_data(
             connetto_test_harness::ids::user("alice"),
-            &DataRequester::Operator("staff:marco".to_owned()),
+            &DataRequester::Operator(connetto_test_harness::ids::user("marco")),
             &mut sink,
         )
         .await;

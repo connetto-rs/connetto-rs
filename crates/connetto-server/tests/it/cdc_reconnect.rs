@@ -44,12 +44,12 @@ const SQLITE_DDL: &str =
     "CREATE TABLE orders (id INTEGER PRIMARY KEY, price REAL, quantity INTEGER, status TEXT);";
 const QUERY: &str = "SELECT * FROM orders WHERE quantity > 0";
 
-/// The catalog DDL the engine classifies, the orders table with the bot
-/// registry and the bookkeeping tables the publication carries (R77
-/// decision 11). A publication row for a table outside the catalog wedges the
-/// change stream.
+/// The catalog DDL the engine classifies, connetto-schema's core and layer,
+/// then the orders table with the bot registry, the bookkeeping and audit
+/// tables the publication carries (R77 decision 11). A publication row for a
+/// table outside the catalog wedges the change stream.
 fn catalog_ddl() -> String {
-    connetto_translate::with_bookkeeping(&connetto_translate::with_registry(PG_DDL), true)
+    connetto_server::schema::engine_ddl::<ConnettoDefaults>(PG_DDL, true)
 }
 
 async fn exec(pool: &Pool<AsyncPgConnection>, sql: &str) {
@@ -72,7 +72,7 @@ impl SnapshotSource for EmptySnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -88,7 +88,7 @@ impl SnapshotSource for EmptySnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {

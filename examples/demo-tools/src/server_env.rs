@@ -21,9 +21,8 @@
 //!   `CONNETTO_READER_URL` logs in as.
 //! - `CONNETTO_WRITABLE`: the tables clients may write, one per entry, each
 //!   `table` or `table:version_column` for conflict-checked updates.
-//! - `CONNETTO_SLOT` (default `connetto_slot`), `CONNETTO_PUBLICATION`
-//!   (default `connetto_pub`), `CONNETTO_OPLOG_TABLE` (default
-//!   `connetto_oplog`): the replication objects and the reconnect log.
+//! - `CONNETTO_SLOT` (default `connetto_slot`) and `CONNETTO_PUBLICATION`
+//!   (default `connetto_pub`) name the replication objects.
 //! - `CONNETTO_OWNER_POOL_SIZE` (default `10`): the owner pool's size.
 //! - `CONNETTO_READER_POOL_SIZE` (default `10`) and
 //!   `CONNETTO_READER_RESERVE` (default `3`): the reader pool's size and the
@@ -31,6 +30,9 @@
 //! - `CONNETTO_SLOT_LAG_SECS` (default `60`, `0` turning the watch off): how
 //!   far behind the owner's timeline the slot may run before one warning
 //!   fires.
+//! - `CONNETTO_CLOCK_TERM_SECS` (default `60`, `0` turning the rereads off):
+//!   how often the server rereads the membership terms whose member policies
+//!   read the clock, the longest such a subscriber's set lags time.
 //! - `CONNETTO_SUNSET` (unset): the application schema major's sunset (R107),
 //!   an RFC 3339 instant in UTC. The server sends it on every handshake
 //!   acknowledgement, and at the instant it refuses every new handshake and
@@ -62,9 +64,11 @@
 //!   `github` presets all of those for GitHub.
 //! - `CONNETTO_BANS`: set to `database` to ban identities that cross an
 //!   abuse threshold.
-//! - `CONNETTO_USERS`: set to `database` to register each account in the
-//!   demo deployment's `users` table, inside its sign-in's transaction,
-//!   through [`DemoHooks`].
+//! - `CONNETTO_USERS`: set to `database` to register each account in core's
+//!   `users` and the demo deployment's `profiles`, inside its sign-in's
+//!   transaction, through [`DemoHooks`].
+//! - `CONNETTO_CORE` (default `off`): `on` holds connetto-schema's core tables
+//!   on every replica beneath the catalog DDL, for policies that read core.
 //! - `CONNETTO_AUTH_COOKIE_SAMESITE` (default `strict`, or `none` for a
 //!   cross-origin deployment): the session cookie's same-site policy.
 //! - `CONNETTO_AUTH_REDIRECT_ALLOWLIST`: a comma-separated list of exact
@@ -129,7 +133,7 @@ use connetto_server::builder::{
 use connetto_server::device_cert::{AndroidStatus, AppAttestEnvironment, DeviceCertConfig};
 use connetto_server::{
     AuthConfig, CookieSameSite, OAuthEndpoints, OAuthProvider, OAuthProviderConfig,
-    OidcProviderConfig, ReaderReserve, RuntimeWritableCatalog,
+    OidcProviderConfig, ReaderReserve, RuntimeWritableCatalog, SessionConfig,
 };
 
 use crate::env::{read_ddl, var_or};
@@ -213,15 +217,13 @@ fn database_toggle(key: &str) -> Result<bool> {
     }
 }
 
-/// Whether `CONNETTO_COURIER` turns the courier path on, `off` or unset
-/// leaving it off (R78 decision 1).
-fn parse_courier(text: Option<&str>) -> Result<bool> {
+/// Whether the switch `key`, read as `text`, is on, `off` or unset leaving it
+/// off.
+fn parse_switch(key: &str, text: Option<&str>) -> Result<bool> {
     match text {
         None | Some("off") => Ok(false),
         Some("on") => Ok(true),
-        Some(other) => Err(anyhow!(
-            "unknown CONNETTO_COURIER {other:?}, expected on or off"
-        )),
+        Some(other) => Err(anyhow!("unknown {key} {other:?}, expected on or off")),
     }
 }
 
@@ -655,21 +657,35 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
         std::env::var("CONNETTO_READER_ROLE")
             .context("set CONNETTO_READER_ROLE to the role the roles document creates")?,
     );
+    let schema = if parse_switch("CONNETTO_CORE", var_nonempty("CONNETTO_CORE").as_deref())? {
+        schema.with_core(connetto_schema::SQL)
+    } else {
+        schema
+    };
     let (discovered, built) = identity_providers()?;
     let keys = jwt_keys()?;
     let content = content_settings().await?;
     let device_identity = device_certs()?;
     let sunset = sunset_from_env()?;
-    let courier = parse_courier(var_nonempty("CONNETTO_COURIER").as_deref())?;
+    // R78 decision 1.
+    let courier = parse_switch(
+        "CONNETTO_COURIER",
+        var_nonempty("CONNETTO_COURIER").as_deref(),
+    )?;
     let builder = ServerBuilder::new(database, schema, keys)
         .slot(var_or("CONNETTO_SLOT", "connetto_slot"))
         .publication(var_or("CONNETTO_PUBLICATION", "connetto_pub"))
-        .oplog_table(var_or("CONNETTO_OPLOG_TABLE", "connetto_oplog"))
         .owner_pool_size(env_u32("CONNETTO_OWNER_POOL_SIZE", 10)?)
         .slot_lag_watch(Duration::from_secs(u64::from(env_u32(
             "CONNETTO_SLOT_LAG_SECS",
             60,
         )?)))
+        .session_config(
+            SessionConfig::new().with_clock_term_period(Duration::from_secs(u64::from(env_u32(
+                "CONNETTO_CLOCK_TERM_SECS",
+                60,
+            )?))),
+        )
         .reader_reserve(reader_reserve()?)
         .oidc_providers(discovered)
         .bans(bans)
@@ -695,14 +711,14 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
 mod tests {
     use super::*;
 
-    /// `on` turns the courier path on, `off` or no value leaves it off, and
-    /// any other value is refused naming it.
+    /// `on` turns a switch on, `off` or no value leaves it off, and any other
+    /// value is refused naming it.
     #[test]
-    fn the_courier_switch_reads_on_and_off_only() {
-        assert!(parse_courier(Some("on")).expect("on"));
-        assert!(!parse_courier(Some("off")).expect("off"));
-        assert!(!parse_courier(None).expect("unset"));
-        let err = parse_courier(Some("yes")).expect_err("an unknown value");
+    fn a_switch_reads_on_and_off_only() {
+        assert!(parse_switch("CONNETTO_COURIER", Some("on")).expect("on"));
+        assert!(!parse_switch("CONNETTO_COURIER", Some("off")).expect("off"));
+        assert!(!parse_switch("CONNETTO_COURIER", None).expect("unset"));
+        let err = parse_switch("CONNETTO_COURIER", Some("yes")).expect_err("an unknown value");
         assert!(err.to_string().contains("\"yes\""), "{err}");
     }
 

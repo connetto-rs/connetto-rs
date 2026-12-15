@@ -2571,8 +2571,7 @@ impl StarPage<'_> {
         }
     }
 
-    /// Put `text` into the input named `name`, the panel's field a note or a
-    /// team is written through, reattaching the session on a dropped read.
+    /// Fill a named input, reattaching the session on a dropped read.
     async fn set_input(&mut self, name: &str, text: &str) -> Result<()> {
         match self {
             Self::Ios { app, inspector } => {
@@ -3972,9 +3971,7 @@ async fn star_walk(
     if !demo_has_device_identity() {
         bail!("the star needs a demo build with its device identity");
     }
-    // The unattended run seeds the team before any phone signs in and syncs
-    // its roster, the `member_id`s the deterministic UUIDs the policies
-    // compare, and keeps the ids the R77 phase removes carol by.
+    // Seed the phones' roster before sign-in.
     let r77_member_ids = if unattended {
         let ids = star::Device::ALL
             .iter()
@@ -3985,6 +3982,14 @@ async fn star_walk(
                 )
             })
             .collect::<Vec<_>>();
+        for account in ["alice", "bob"] {
+            remove_team_member(
+                &stack.pg_url,
+                R77_TEAM,
+                &connetto_test_harness::ids::user(account),
+            )
+            .await?;
+        }
         seed_team_members(&stack.pg_url, R77_TEAM, &ids).await?;
         Some([ids[0], ids[1], ids[2]])
     } else {

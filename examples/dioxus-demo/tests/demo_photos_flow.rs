@@ -1,8 +1,7 @@
 //! End-to-end proof for the demo's photos surface.
 //!
 //! Applies the shared deployment's own `schema.sql`, `policies.sql`,
-//! `roles.sql`, `bookkeeping.sql` and `content.sql` in the documented order,
-//! then proves:
+//! `roles.sql`, `server-grants.sql` and `content.sql` before exercising the following operations.
 //!
 //! - stage (`orders` + `photos` row in one transaction), local resolve, upload,
 //!   `content_state` flip via `connetto_set_content_state`, signed-URL resolve,
@@ -34,14 +33,13 @@ use connetto_core::KindRoles;
 use connetto_core::traits::ReplicaKeyStore;
 use connetto_core::transport::LoopbackTransport;
 use connetto_demo_deployment::{
-    BOOKKEEPING_SQL, CONTENT_SQL, POLICIES_SQL, READER_ROLE, ROLES_SQL, SCHEMA_SQL, SEED_SQL,
+    CONTENT_SQL, POLICIES_SQL, READER_ROLE, ROLES_SQL, SCHEMA_SQL, SEED_SQL, SERVER_GRANTS_SQL,
 };
 use connetto_demo_support::{demo_schema, notes, photos, stage_photo_row};
 use connetto_file_client::{ContentClient, FsStore, MimeClass, ReqwestHttp, Resolved};
 use connetto_file_server::{
     AppPools, Config, DefaultFileSchema, FsStore as ServerStore, TicketSigner, TicketVerifier,
 };
-use connetto_server::epoch::EPOCH_DDL;
 use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::{
     Fixture, HarnessAuth, Server, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
@@ -372,11 +370,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     file_task.abort();
 }
 
-/// Applies the deployment's `schema.sql`, the file server's `DEPLOYMENT_DDL`,
-/// the epoch DDL, `roles.sql`, `bookkeeping.sql`, `content.sql`, `policies.sql`
-/// and `seed.sql`, in the order the deployment documents. `provision_writers`
-/// runs before `bookkeeping.sql` because it grants on the writer tables, which
-/// the writer step creates.
+/// Provisions the deployment over the fixture's core and layer.
 async fn provision(fixture: &Fixture) {
     fixture
         .setup(&[
@@ -384,8 +378,7 @@ async fn provision(fixture: &Fixture) {
             "DROP TABLE IF EXISTS photos CASCADE",
             "DROP TABLE IF EXISTS order_lines CASCADE",
             "DROP TABLE IF EXISTS orders CASCADE",
-            "DROP TABLE IF EXISTS _connetto_settled",
-            "DROP TABLE IF EXISTS _connetto_writers",
+            "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices",
         ])
         .await;
     for stmt in split_plain(SCHEMA_SQL) {
@@ -394,10 +387,8 @@ async fn provision(fixture: &Fixture) {
     for stmt in split_plain(connetto_file_server::DEPLOYMENT_DDL) {
         fixture.exec(&stmt).await;
     }
-    fixture.exec(EPOCH_DDL).await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
     fixture.setup_roles(ROLES_SQL).await;
-    fixture.exec(BOOKKEEPING_SQL).await;
+    fixture.exec(SERVER_GRANTS_SQL).await;
     fixture.exec(CONTENT_SQL).await;
     fixture.exec(POLICIES_SQL).await;
     fixture.exec(SEED_SQL).await;
@@ -449,8 +440,6 @@ async fn start_file_server(
 }
 
 async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
-    // The role the demo's own write path applies client mutations as, with
-    // the grants `roles.sql`, `bookkeeping.sql` and `content.sql` give it.
     let writer_pool = pool_for(&with_user(
         fixture.admin_url(),
         "connetto_reader",

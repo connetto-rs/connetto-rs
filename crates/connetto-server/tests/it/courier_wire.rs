@@ -216,12 +216,11 @@ async fn seed_notices(
 ) {
     fixture
         .setup(&[&format!(
-            "INSERT INTO _connetto_courier_notices (user_id, courier_user_id, device_key, seq, outcome) \
-             SELECT '{author}', '{courier}', '\\x{hex}', s, '{outcome}' FROM generate_series(1, {count}) s",
+            "INSERT INTO connetto_courier_notices (user_id, courier_user_id, device_key, seq, outcome) \
+             SELECT '{author}', '{courier}', '\\x{hex}', s, 'applied' FROM generate_series(1, {count}) s",
             author = connetto_test_harness::ids::user(author),
             courier = connetto_test_harness::ids::user(courier),
             hex = key_hex(key_id),
-            outcome = connetto_server::writer_schema::SettledOutcome::Applied.json(),
         )])
         .await;
 }
@@ -232,7 +231,7 @@ async fn notice_count(
 ) -> i64 {
     use diesel::QueryDsl;
     let mut conn = pool.get().await.expect("admin connection");
-    connetto_server::defaults::_connetto_courier_notices::table
+    connetto_schema_sync::connetto_courier_notices::table
         .count()
         .get_result(&mut *conn)
         .await
@@ -1051,7 +1050,7 @@ async fn a_store_failure_in_a_range_ends_the_connection() {
         .setup(&[
             "CREATE OR REPLACE FUNCTION refuse_writer_rows() RETURNS trigger \
              LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no writer rows'; END $$",
-            "CREATE TRIGGER refuse_writer_rows BEFORE INSERT ON _connetto_writers \
+            "CREATE TRIGGER refuse_writer_rows BEFORE INSERT ON connetto_writers \
              FOR EACH ROW EXECUTE FUNCTION refuse_writer_rows()",
         ])
         .await;
@@ -1248,10 +1247,7 @@ async fn an_identified_handshake_carries_the_standing_courier_notices() {
     server.await.expect("join").expect("session ok");
 }
 
-/// Notice rows the deployment's table holds in a shape no frame can carry
-/// (a key that is no device key, a sequence below zero, an outcome no
-/// settle wrote) are never sent and stand, and a well formed row beside
-/// them still goes out alone.
+/// An unreadable notice detail stays retained while valid notices are delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_courier_notices_stand_and_the_rest_go_out() {
     let fixture = Fixture::acquire().await;
@@ -1259,14 +1255,11 @@ async fn malformed_courier_notices_stand_and_the_rest_go_out() {
     let store = Enrolments::new(&fixture).await;
     let (_author, author_id) = store.enrol("alice", tomorrow()).await;
     let manager = courier_on(&fixture, &store);
-    let applied = connetto_server::writer_schema::SettledOutcome::Applied.json();
     let key = key_hex(author_id);
     fixture
         .setup(&[&format!(
-            "INSERT INTO _connetto_courier_notices (user_id, courier_user_id, device_key, seq, outcome) VALUES \
-             ('f7d8be13-2a72-5104-bd02-7a5964737a91', '515e93c6-3782-59db-96be-ad5b8cf872a5', '\\x010203', 1, '{applied}'), \
-             ('f7d8be13-2a72-5104-bd02-7a5964737a91', '515e93c6-3782-59db-96be-ad5b8cf872a5', '\\x{key}', -1, '{applied}'), \
-             ('f7d8be13-2a72-5104-bd02-7a5964737a91', '515e93c6-3782-59db-96be-ad5b8cf872a5', '\\x{key}', 2, 'not an outcome')"
+            "INSERT INTO connetto_courier_notices (user_id, courier_user_id, device_key, seq, outcome, detail) VALUES \
+             ('f7d8be13-2a72-5104-bd02-7a5964737a91', '515e93c6-3782-59db-96be-ad5b8cf872a5', '\\x{key}', 2, 'rejected', '{{}}')"
         )])
         .await;
 
@@ -1279,7 +1272,7 @@ async fn malformed_courier_notices_stand_and_the_rest_go_out() {
     );
     client.close().await;
     server.await.expect("join").expect("session ok");
-    assert_eq!(notice_count(fixture.admin()).await, 3);
+    assert_eq!(notice_count(fixture.admin()).await, 1);
 
     seed_notices(&fixture, "alice", author_id, "bob", 1).await;
     let (mut client, server) = super::courier_frontier::loopback_client(&manager);
@@ -1288,7 +1281,7 @@ async fn malformed_courier_notices_stand_and_the_rest_go_out() {
     assert_eq!(only.notices.len(), 1, "the well formed row goes out alone");
     assert_eq!(only.notices[0].seq, 1);
     client.courier_notice_ack(&only.notice_id).await;
-    wait_notice_count(fixture.admin(), 3).await;
+    wait_notice_count(fixture.admin(), 1).await;
     client.close().await;
     server.await.expect("join").expect("session ok");
 }
@@ -1307,7 +1300,7 @@ async fn a_failed_notice_delete_keeps_the_rows_for_the_next_handshake() {
         .setup(&[
             "CREATE OR REPLACE FUNCTION no_notice_delete() RETURNS trigger LANGUAGE plpgsql \
              AS $$ BEGIN RAISE EXCEPTION 'no notice delete'; END $$",
-            "CREATE TRIGGER no_notice_delete BEFORE DELETE ON _connetto_courier_notices \
+            "CREATE TRIGGER no_notice_delete BEFORE DELETE ON connetto_courier_notices \
              FOR EACH ROW EXECUTE FUNCTION no_notice_delete()",
         ])
         .await;

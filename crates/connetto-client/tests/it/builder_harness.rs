@@ -178,20 +178,13 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS orders CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_writer') \
              THEN CREATE ROLE app_writer LOGIN PASSWORD 'app_writer'; END IF; END $$",
             PG_DDL,
             "GRANT USAGE ON SCHEMA public TO app_writer",
+            "GRANT connetto_sync_service TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_writer",
         ])
-        .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
-    fixture
-        .exec(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_writer",
-        )
         .await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     let snapshot = PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL))
@@ -253,21 +246,14 @@ async fn builder_held_credential_reads_the_callers_own_row() {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS orders CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_writer') \
              THEN CREATE ROLE app_writer LOGIN PASSWORD 'app_writer'; END IF; END $$",
             PG_DDL,
             POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
+            "GRANT connetto_sync_service TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_writer",
         ])
-        .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
-    fixture
-        .exec(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_writer",
-        )
         .await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     // The one catalog the server parts read, the way the harness appends it
@@ -343,34 +329,30 @@ async fn builder_held_credential_reads_the_callers_own_row() {
 
 async fn insert_courier_receipt(fixture: &Fixture, author: &[u8; 32]) {
     use connetto_core::SessionId;
-    use connetto_server::audit::{AuthEvent, AuthOp, ConnettoAuditSchema};
-    use connetto_server::defaults::{_connetto_writers, ConnettoAudit};
+    use connetto_schema_sync::connetto_writers;
+    use connetto_server::audit::{SyncEvent, SyncOp, SyncStore};
+    use connetto_server::writer_schema::SettlePath;
 
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let insert = diesel::insert_into(_connetto_writers::table)
+    let insert = diesel::insert_into(connetto_writers::table)
         .values((
-            _connetto_writers::user_id.eq(connetto_test_harness::ids::user("alice")),
-            _connetto_writers::device_key.eq(author.as_slice()),
-            _connetto_writers::frontier.eq(0_i64),
+            connetto_writers::user_id.eq(connetto_test_harness::ids::user("alice")),
+            connetto_writers::device_key.eq(author.as_slice()),
         ))
-        .returning(_connetto_writers::writer);
+        .returning(connetto_writers::id);
     let writer: i64 = diesel_async::RunQueryDsl::get_result(insert, &mut *conn)
         .await
         .expect("insert author writer");
-    let mut receipt = AuthEvent::new(
+    let receipt = SyncEvent::new(
         SessionId::from_uuid(uuid::Uuid::new_v4()),
         Some(connetto_test_harness::ids::user("alice")),
-        AuthOp::WriteCouriered,
+        SyncOp::WriteCouriered,
     )
+    .about_write(writer, 1, SettlePath::Courier, SettlePath::Courier)
     .about_courier(connetto_test_harness::ids::user("bob"));
-    receipt.writer = Some(writer);
-    receipt.seq = Some(1);
-    assert_eq!(
-        diesel_async::RunQueryDsl::execute(ConnettoAudit::audit_insert(receipt), &mut *conn)
-            .await
-            .expect("commit courier receipt"),
-        1
-    );
+    SyncStore::insert(&mut conn, receipt)
+        .await
+        .expect("commit courier receipt");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -383,13 +365,8 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
     tokio::time::timeout(Duration::from_secs(60), async {
         let fixture = Fixture::acquire().await;
         fixture
-            .setup(&[
-                "DROP TABLE IF EXISTS orders CASCADE",
-                "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
-                PG_DDL,
-            ])
+            .setup(&["DROP TABLE IF EXISTS orders CASCADE", PG_DDL])
             .await;
-        connetto_test_harness::provision_writers(fixture.admin()).await;
         connetto_test_harness::provision_audit(fixture.admin()).await;
         insert_courier_receipt(&fixture, &AUTHOR).await;
         let schema = SyncSchema::new(

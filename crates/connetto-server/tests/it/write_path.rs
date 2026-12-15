@@ -66,7 +66,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -82,7 +82,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -717,15 +717,15 @@ async fn a_write_the_settled_record_covers_is_acknowledged_unapplied() {
     fixture
         .setup(&[
             &format!(
-                "UPDATE _connetto_writers SET frontier = 2, head = '\\x{}' \
-                 WHERE writer = {}",
+                "UPDATE connetto_writers SET frontier = 2, head = '\\x{}' \
+                 WHERE id = {}",
                 hex(&h1),
                 writer.number
             ),
             &format!(
-                "INSERT INTO _connetto_settled \
-                 (writer, seq, entry_hash, previous_hash, outcome, path) \
-                 VALUES ({}, 2, '\\x{}', '\\x{}', '\"applied\"', 'direct')",
+                "INSERT INTO connetto_settlements \
+                 (writer_id, seq, entry_hash, previous_hash, outcome, path) \
+                 VALUES ({}, 2, '\\x{}', '\\x{}', 'applied', 'direct')",
                 writer.number,
                 hex(&h2),
                 hex(&h1)

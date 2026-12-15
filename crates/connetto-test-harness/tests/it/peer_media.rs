@@ -62,8 +62,10 @@ diesel::table! {
         content_state -> Nullable<Text>,
         /// The thumbnail.
         thumb_id -> Nullable<Binary>,
+        /// The team's namespace.
+        team_namespace_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
         /// The team the photo is posted to.
-        team_id -> Nullable<Text>,
+        team_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -365,7 +367,10 @@ async fn run_camp() {
         &full,
         MimeClass::Png,
         &alice_id.parse().expect("a user UUID"),
-        Some(TEAM),
+        Some(&connetto_demo_support::TeamIdentity {
+            namespace_id: team_namespace(),
+            id: team_id(TEAM),
+        }),
     )
     .await
     .expect("stage the photo");
@@ -439,12 +444,13 @@ async fn run_camp() {
     );
 
     // The operator removes alice from the team while all stay offline.
-    provisioned
-        .fixture
-        .exec(&format!(
-            "DELETE FROM team_members WHERE team_id = '{TEAM}' AND member_id = '{alice_id}'"
-        ))
-        .await;
+    connetto_test_harness::demo::remove_team_member(
+        provisioned.fixture.admin_url(),
+        TEAM,
+        &alice_id.parse().expect("alice UUID"),
+    )
+    .await
+    .expect("remove alice from the photo team");
 
     drop(alice_watches);
     drop(bob_watches);

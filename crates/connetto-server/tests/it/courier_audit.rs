@@ -10,10 +10,9 @@ use connetto_core::messages::{
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport as _};
 use connetto_core::version::PROTOCOL_VERSION;
-use connetto_server::audit::{AuthEvent, AuthOp, ConnettoAuditSchema, MintedKey};
-use connetto_server::authn::schema::Statement;
-use connetto_server::defaults::{_connetto_writers, ConnettoAudit};
-use connetto_server::schema::ConnettoSchema;
+use connetto_schema_sync::{connetto_sync_events, connetto_writers};
+use connetto_server::audit::{SyncEvent, SyncOp, SyncStore};
+use connetto_server::writer_schema::SettlePath;
 use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource,
     ReconnectEvent, ReconnectPolicy, ResumePoint, SessionManager, loopback, pg_write_target,
@@ -21,7 +20,7 @@ use connetto_server::{
 use connetto_test_harness::{
     ConnettoDefaults, Fixture, PUBLICATION, RosterAuth, SLOT, engine_ddl, provision_audit,
 };
-use diesel::ExpressionMethods;
+use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, bb8::Pool};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -34,58 +33,7 @@ use super::writer_shared::{PG_DDL, seed_notes, writable_catalog};
 
 const BOUND: Duration = Duration::from_secs(30);
 const AUTHOR: [u8; 32] = [41; 32];
-type Manager<D> = SessionManager<PgSnapshotSource, RosterAuth, D, PgReadConnector>;
-
-/// The default audit catalog with a receipt filter subql answers by a server read.
-struct ServerReadAudit;
-
-impl ConnettoAuditSchema for ServerReadAudit {
-    const TABLES: &'static [&'static str] = ConnettoAudit::TABLES;
-    const CATALOG_DDL: &'static str = ConnettoAudit::CATALOG_DDL;
-    const COURIER_RECEIPT_FILTER_SQL: &'static str = "SELECT writer, seq FROM auth_events \
-         WHERE op::text = 'write_couriered' AND writer = $1 AND seq = $2";
-    type RowKey = <ConnettoAudit as ConnettoAuditSchema>::RowKey;
-    type Insert = <ConnettoAudit as ConnettoAuditSchema>::Insert;
-
-    fn row_key(values: &[subql::backend::Value<subql::backend::Postgres>]) -> Option<Self::RowKey> {
-        ConnettoAudit::row_key(values)
-    }
-
-    fn audit_insert(event: AuthEvent) -> Self::Insert {
-        ConnettoAudit::audit_insert(event)
-    }
-
-    fn minted_by(
-        conn: &mut AsyncPgConnection,
-        sessions: Vec<SessionId>,
-    ) -> Statement<'_, Vec<MintedKey<Self::RowKey>>> {
-        ConnettoAudit::minted_by(conn, sessions)
-    }
-
-    fn courier_receipts<'c>(
-        conn: &'c mut AsyncPgConnection,
-        viewer: &'c rosetta_uuid::Uuid,
-        writer: i64,
-        sequences: &'c [i64],
-    ) -> Statement<'c, Vec<i64>> {
-        ConnettoAudit::courier_receipts(conn, viewer, writer, sequences)
-    }
-}
-
-/// The default deployment whose receipt filters are server reads.
-struct ServerReadDeployment;
-
-impl ConnettoSchema for ServerReadDeployment {
-    type Auth = <ConnettoDefaults as ConnettoSchema>::Auth;
-    type Writers = <ConnettoDefaults as ConnettoSchema>::Writers;
-    type Audit = ServerReadAudit;
-    type Bans = <ConnettoDefaults as ConnettoSchema>::Bans;
-    type Push = <ConnettoDefaults as ConnettoSchema>::Push;
-    type Enrolments = <ConnettoDefaults as ConnettoSchema>::Enrolments;
-    type Bots = <ConnettoDefaults as ConnettoSchema>::Bots;
-    #[cfg(feature = "content")]
-    type Files = <ConnettoDefaults as ConnettoSchema>::Files;
-}
+type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, PgReadConnector>;
 
 async fn bounded<T>(id: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(BOUND, future)
@@ -93,19 +41,18 @@ async fn bounded<T>(id: &str, future: impl Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("deadline elapsed for {id}"))
 }
 
-struct Harness<D: ConnettoSchema = ConnettoDefaults> {
+struct Harness {
     fixture: Fixture,
-    manager: Arc<Manager<D>>,
+    manager: Arc<Manager>,
     writer: i64,
     ingest: JoinHandle<()>,
     reconnects: mpsc::UnboundedReceiver<&'static str>,
     connections: mpsc::UnboundedReceiver<&'static str>,
-    reads: Pool<AsyncPgConnection>,
     writes: Pool<AsyncPgConnection>,
     reconnect_gate: Arc<tokio::sync::Semaphore>,
 }
 
-impl<D: ConnettoSchema> Drop for Harness<D> {
+impl Drop for Harness {
     fn drop(&mut self) {
         self.ingest.abort();
     }
@@ -113,13 +60,13 @@ impl<D: ConnettoSchema> Drop for Harness<D> {
 
 async fn author_writer(fixture: &Fixture) -> i64 {
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    diesel::insert_into(_connetto_writers::table)
+    diesel::insert_into(connetto_writers::table)
         .values((
-            _connetto_writers::user_id.eq(connetto_test_harness::ids::user("alice")),
-            _connetto_writers::device_key.eq(AUTHOR.to_vec()),
-            _connetto_writers::frontier.eq(0_i64),
+            connetto_writers::user_id.eq(connetto_test_harness::ids::user("alice")),
+            connetto_writers::device_key.eq(AUTHOR.to_vec()),
+            connetto_writers::frontier.eq(0_i64),
         ))
-        .returning(_connetto_writers::writer)
+        .returning(connetto_writers::id)
         .get_result(&mut *conn)
         .await
         .expect("insert author writer")
@@ -127,13 +74,6 @@ async fn author_writer(fixture: &Fixture) -> i64 {
 
 impl Harness {
     async fn new() -> Self {
-        Self::of().await
-    }
-}
-
-impl<D: ConnettoSchema> Harness<D> {
-    /// A harness serving deployment `D`.
-    async fn of() -> Self {
         bounded("audit fixture", async {
             let fixture = Fixture::acquire().await;
             seed_notes(&fixture).await;
@@ -146,7 +86,6 @@ impl<D: ConnettoSchema> Harness<D> {
             let receipts_pool = isolated_pool(fixture.admin_url()).await;
             let manager = ManagerBuilder::new(
                 Materializer::builder(&ddl)
-                    .with_audit_schema::<D::Audit>()
                     .with_write_catalog(writable_catalog())
                     .with_read_connector(PgReadConnector::with_session_setup(reads.clone()))
                     .build()
@@ -158,7 +97,8 @@ impl<D: ConnettoSchema> Harness<D> {
                     .and_the_unnamed_caller(),
                 Arc::new(TestGrantChecker),
                 PgReadConnector::with_session_setup(reads.clone()),
-                pg_write_target::<D>(receipts_pool.clone(), &ddl).expect("write target"),
+                pg_write_target::<ConnettoDefaults>(receipts_pool.clone(), &ddl)
+                    .expect("write target"),
             )
             .build();
             let (events, reconnects) = mpsc::unbounded_channel();
@@ -219,7 +159,6 @@ impl<D: ConnettoSchema> Harness<D> {
                 ingest,
                 reconnects,
                 connections,
-                reads,
                 writes: receipts_pool,
                 reconnect_gate,
             }
@@ -269,17 +208,14 @@ impl<D: ConnettoSchema> Harness<D> {
 
     async fn receipt(&self, seq: i64, courier: &str) {
         bounded("commit audit receipt", async {
-            let mut conn = self.fixture.admin().get().await.expect("admin connection");
-            let mut event = AuthEvent::new(
+            let event = SyncEvent::new(
                 SessionId::from_uuid(uuid::Uuid::new_v4()),
                 Some(connetto_test_harness::ids::user("alice")),
-                AuthOp::WriteCouriered,
+                SyncOp::WriteCouriered,
             )
+            .about_write(self.writer, seq, SettlePath::Courier, SettlePath::Courier)
             .about_courier(connetto_test_harness::ids::user(courier));
-            event.writer = Some(self.writer);
-            event.seq = Some(seq);
-            ConnettoAudit::audit_insert(event)
-                .execute(&mut *conn)
+            SyncStore::record(self.fixture.admin(), event)
                 .await
                 .expect("commit courier receipt");
         })
@@ -445,7 +381,12 @@ async fn deleted_partial_evidence_must_exist_again_before_confirmation() {
     h.receipt(1, "bob").await;
     let mut client = h.client("deleted", Some("alice")).await;
     register(&mut client, request("deleted", &[1, 2], 1_000)).await;
-    h.sql("DELETE FROM auth_events WHERE seq = 1").await;
+    let mut connection = h.fixture.admin().get().await.expect("admin connection");
+    diesel::delete(connetto_sync_events::table.filter(connetto_sync_events::seq.eq(1)))
+        .execute(&mut connection)
+        .await
+        .expect("delete receipt");
+    drop(connection);
     h.receipt(2, "bob").await;
     expect_answer(&mut client, "deleted", CourierAuditOutcome::Expired).await;
     h.receipt(1, "bob").await;
@@ -614,7 +555,7 @@ async fn retired_writer_evidence_survives_without_an_enrolment() {
     let mut client = h.client("retired", Some("bob")).await;
     register(&mut client, request("retired", &[1], 10_000)).await;
     h.sql(&format!(
-        "UPDATE _connetto_writers SET retired_at = now() WHERE writer = {}",
+        "UPDATE connetto_writers SET retired_at = now() WHERE id = {}",
         h.writer,
     ))
     .await;
@@ -633,13 +574,17 @@ async fn unrelated_audit_operations_never_witness_courier_receipts() {
     let h = Harness::new().await;
     let mut client = h.client("unrelated", Some("alice")).await;
     register(&mut client, request("unrelated", &[1], 1_000)).await;
-    h.sql(&format!(
-        "INSERT INTO auth_events (session, user_id, op, writer, seq, courier_user_id) \
-         VALUES ('{}', 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'write_redelivered', {}, 1, '515e93c6-3782-59db-96be-ad5b8cf872a5')",
-        uuid::Uuid::new_v4(),
-        h.writer,
-    ))
-    .await;
+    SyncStore::record(
+        h.fixture.admin(),
+        SyncEvent::new(
+            SessionId::from_uuid(uuid::Uuid::new_v4()),
+            Some(connetto_test_harness::ids::user("alice")),
+            SyncOp::WriteRedelivered,
+        )
+        .about_write(h.writer, 1, SettlePath::Direct, SettlePath::Courier),
+    )
+    .await
+    .expect("record redelivery");
     h.receipt(2, "bob").await;
     expect_answer(&mut client, "unrelated", CourierAuditOutcome::Expired).await;
 }
@@ -649,15 +594,28 @@ async fn the_connection_sequence_cap_preserves_other_questions_and_cancel_frees_
     let h = Harness::new().await;
     let last = u64::try_from(MAX_MANIFEST_ROWS).expect("manifest bound fits");
     assert_eq!(last, 8_192);
-    h.sql(&format!(
-        "INSERT INTO auth_events (session, user_id, op, writer, seq, courier_user_id) \
-         SELECT '{}', 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'write_couriered', {}, seq, '515e93c6-3782-59db-96be-ad5b8cf872a5' \
-         FROM generate_series(1, {}) AS seq",
-        uuid::Uuid::new_v4(),
-        h.writer,
-        last - 1,
-    ))
-    .await;
+    let mut connection = h.fixture.admin().get().await.expect("admin connection");
+    let session = rosetta_uuid::Uuid::from(uuid::Uuid::new_v4());
+    let receipts: Vec<_> = (1..last)
+        .map(|sequence| {
+            (
+                connetto_sync_events::session_id.eq(session),
+                connetto_sync_events::user_id.eq(connetto_test_harness::ids::user("alice")),
+                connetto_sync_events::operation.eq(SyncOp::WriteCouriered),
+                connetto_sync_events::writer_id.eq(h.writer),
+                connetto_sync_events::seq.eq(i64::try_from(sequence).expect("sequence fits")),
+                connetto_sync_events::path.eq(SettlePath::Courier),
+                connetto_sync_events::other_path.eq(SettlePath::Courier),
+                connetto_sync_events::courier_user_id.eq(connetto_test_harness::ids::user("bob")),
+            )
+        })
+        .collect();
+    diesel::insert_into(connetto_sync_events::table)
+        .values(receipts)
+        .execute(&mut connection)
+        .await
+        .expect("insert receipts");
+    drop(connection);
     let mut client = h.client("capacity", Some("alice")).await;
     let seqs: Vec<_> = (1..=last).collect();
     for index in 0..8 {
@@ -738,39 +696,11 @@ async fn a_transient_typed_reread_retains_its_delivery_until_ingest_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn computed_read_recovery_drains_the_retained_audit_delivery() {
-    let mut h = Harness::<ServerReadDeployment>::of().await;
-    let mut client = h.client("computed-recovery", Some("bob")).await;
-    register(&mut client, request("computed-recovery", &[1], 10_000)).await;
-    let reads = h.reads.clone();
-    let held = bounded("hold computed pool", reads.get())
-        .await
-        .expect("hold computed pool");
-    h.receipt(1, "bob").await;
-    h.event("audit-read-retrying").await;
-    expect_database_pause(&mut client, "computed-recovery-pause").await;
-    drop(held);
-    expect_answer(
-        &mut client,
-        "computed-recovery",
-        CourierAuditOutcome::Confirmed,
-    )
-    .await;
-    expect_control(
-        &mut client,
-        "computed-recovery-resume",
-        ControlMessage::DeliveryResumed,
-    )
-    .await;
-    assert_eq!(barrier(&mut client, 2).await, []);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permanent_typed_read_failure_closes_the_question_and_refuses_new_observations() {
     let h = Harness::new().await;
     let mut client = h.client("typed-failure", Some("alice")).await;
     register(&mut client, request("typed-failure", &[1], 10_000)).await;
-    h.sql("ALTER TABLE auth_events RENAME TO unavailable_auth_events")
+    h.sql("ALTER TABLE connetto_sync_events RENAME TO unavailable_sync_events")
         .await;
     send(
         &mut client,
@@ -784,7 +714,7 @@ async fn permanent_typed_read_failure_closes_the_question_and_refuses_new_observ
     )
     .await;
     expect_answer(&mut client, "opening-failure", CourierAuditOutcome::Refused).await;
-    h.sql("ALTER TABLE unavailable_auth_events RENAME TO auth_events")
+    h.sql("ALTER TABLE unavailable_sync_events RENAME TO connetto_sync_events")
         .await;
     h.receipt(1, "bob").await;
     send(
@@ -793,43 +723,6 @@ async fn permanent_typed_read_failure_closes_the_question_and_refuses_new_observ
     )
     .await;
     expect_answer(&mut client, "typed-failure", CourierAuditOutcome::Confirmed).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_permanent_computed_failure_closes_and_releases_its_question() {
-    let mut h = Harness::<ServerReadDeployment>::of().await;
-    let mut client = h.client("computed-failure", Some("alice")).await;
-    register(&mut client, request("computed-failure", &[1], 10_000)).await;
-    let reads = h.reads.clone();
-    let held = bounded("hold computed pool", reads.get())
-        .await
-        .expect("hold computed pool");
-    h.receipt(1, "bob").await;
-    h.event("audit-read-retrying").await;
-    expect_database_pause(&mut client, "computed-failure-pause").await;
-    h.sql("ALTER TABLE auth_events RENAME TO unavailable_auth_events")
-        .await;
-    drop(held);
-    expect_answer(&mut client, "computed-failure", CourierAuditOutcome::Failed).await;
-    expect_control(
-        &mut client,
-        "computed-failure-resume",
-        ControlMessage::DeliveryResumed,
-    )
-    .await;
-    h.sql("ALTER TABLE unavailable_auth_events RENAME TO auth_events")
-        .await;
-    send(
-        &mut client,
-        ControlMessage::CourierAuditRequest(request("computed-failure", &[1], 10_000)),
-    )
-    .await;
-    expect_answer(
-        &mut client,
-        "computed-failure",
-        CourierAuditOutcome::Confirmed,
-    )
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -978,7 +871,12 @@ async fn a_reread_observes_evidence_deleted_since_the_initial_read() {
         request("replacement-evidence", &[1, 2], 10_000),
     )
     .await;
-    h.sql("DELETE FROM auth_events WHERE seq = 1").await;
+    let mut connection = h.fixture.admin().get().await.expect("admin connection");
+    diesel::delete(connetto_sync_events::table.filter(connetto_sync_events::seq.eq(1)))
+        .execute(&mut connection)
+        .await
+        .expect("delete receipt");
+    drop(connection);
     h.receipt(2, "bob").await;
     register(&mut client, request("replacement-evidence", &[1, 2], 9_000)).await;
     h.receipt(1, "bob").await;

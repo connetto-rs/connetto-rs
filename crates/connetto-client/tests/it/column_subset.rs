@@ -71,21 +71,14 @@ async fn server(fixture: &Fixture) -> Server {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS notes, pages CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_writer') \
              THEN CREATE ROLE app_writer LOGIN PASSWORD 'app_writer'; END IF; END $$",
             PG_DDL,
             POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
+            "GRANT connetto_sync_service TO app_writer",
             "GRANT SELECT ON notes, pages TO app_writer",
         ])
-        .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
-    fixture
-        .exec(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_writer",
-        )
         .await;
     fixture
         .exec(

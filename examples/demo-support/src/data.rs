@@ -4,6 +4,7 @@
 
 use std::time::SystemTime;
 
+pub use crate::view::TeamIdentity;
 use connetto_client::teardown::ExpiryWarning;
 use connetto_client::{
     ClientError, ClientEvent, ConnettoClient, KeyedSpec, LiveGroups, LiveQuery, LiveSource,
@@ -71,8 +72,10 @@ diesel::table! {
         thumb_id -> Nullable<diesel::sql_types::Binary>,
         /// The preview's upload state.
         thumb_state -> Nullable<diesel::sql_types::Text>,
+        /// The team's namespace.
+        team_namespace_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
         /// The team allowed to read the photo.
-        team_id -> Nullable<diesel::sql_types::Text>,
+        team_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -90,11 +93,19 @@ diesel::table! {
 
 diesel::table! {
     /// The team membership rows, synced to every replica the team reads.
-    team_members (team_id, member_id) {
-        /// The team the membership sits in.
-        team_id -> diesel::sql_types::Text,
-        /// The account the membership names, the demo's account ids.
-        member_id -> rosetta_uuid::sql_types::Uuid,
+    team_members (organization_namespace_id, organization_id, team_namespace_id, team_id, user_id) {
+        /// The team's namespace.
+        team_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// The team's identifier.
+        team_id -> rosetta_uuid::sql_types::Uuid,
+        /// The organization's namespace.
+        organization_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// The organization's identifier.
+        organization_id -> rosetta_uuid::sql_types::Uuid,
+        /// The member's account.
+        user_id -> rosetta_uuid::sql_types::Uuid,
+        /// The member's team privilege.
+        team_role -> diesel::sql_types::Text,
     }
 }
 
@@ -103,8 +114,10 @@ diesel::table! {
     team_notes (id) {
         /// The replica-minted key.
         id -> rosetta_uuid::sql_types::Uuid,
+        /// The team's namespace.
+        team_namespace_id -> rosetta_uuid::sql_types::Uuid,
         /// The team the note sits in.
-        team_id -> diesel::sql_types::Text,
+        team_id -> rosetta_uuid::sql_types::Uuid,
         /// Who wrote the note, which the policy settles the row against.
         author_id -> rosetta_uuid::sql_types::Uuid,
         /// The note's body.
@@ -115,12 +128,35 @@ diesel::table! {
 diesel::table! {
     /// Each account's login name, synced for the caller's own account and
     /// everyone sharing a team with it.
-    users (id) {
+    profiles (user_id) {
         /// The account id.
-        id -> rosetta_uuid::sql_types::Uuid,
+        user_id -> rosetta_uuid::sql_types::Uuid,
         /// The login name, the identity provider's subject.
         login_name -> diesel::sql_types::Text,
     }
+}
+
+diesel::table! {
+    /// The demo's team labels.
+    team_names (team_namespace_id, team_id) {
+        /// The team's namespace.
+        team_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// The team's identifier.
+        team_id -> rosetta_uuid::sql_types::Uuid,
+        /// The displayed label.
+        name -> diesel::sql_types::Text,
+    }
+}
+
+diesel::allow_tables_to_appear_in_same_query!(team_names, team_members);
+
+/// A labelled core team.
+#[derive(Queryable, Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Team {
+    /// The team's composite identity.
+    pub identity: TeamIdentity,
+    /// The displayed label.
+    pub name: String,
 }
 
 diesel::define_sql_function! {
@@ -174,8 +210,10 @@ pub struct Photo {
     pub thumb_id: Option<Vec<u8>>,
     /// The preview's upload state.
     pub thumb_state: Option<String>,
+    /// The team's namespace.
+    pub team_namespace_id: Option<Uuid>,
     /// The team allowed to read the photo.
-    pub team_id: Option<String>,
+    pub team_id: Option<Uuid>,
 }
 
 /// One row of the shared `products` catalogue.
@@ -196,10 +234,18 @@ pub struct Product {
 #[diesel(table_name = team_members)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct TeamMember {
-    /// The team the membership sits in.
-    pub team_id: String,
-    /// The account the membership names.
-    pub member_id: Uuid,
+    /// The team's namespace.
+    pub team_namespace_id: Uuid,
+    /// The team's identifier.
+    pub team_id: Uuid,
+    /// The organization's namespace.
+    pub organization_namespace_id: Uuid,
+    /// The organization's identifier.
+    pub organization_id: Uuid,
+    /// The member's account.
+    pub user_id: Uuid,
+    /// The member's team privilege.
+    pub team_role: String,
 }
 
 /// One row of the synced `team_notes` table.
@@ -209,22 +255,25 @@ pub struct TeamMember {
 pub struct TeamNote {
     /// The note's id.
     pub id: Uuid,
+    /// The team's namespace.
+    pub team_namespace_id: Uuid,
     /// The team the note sits in.
-    pub team_id: String,
+    pub team_id: Uuid,
     /// Who wrote the note.
     pub author_id: Uuid,
     /// The note's body.
     pub body: String,
 }
 
-/// One row of the synced `users` table.
+/// One row of the synced `profiles` table.
 #[derive(
     Queryable, Selectable, Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize,
 )]
-#[diesel(table_name = users)]
+#[diesel(table_name = profiles)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct User {
     /// The account id.
+    #[diesel(column_name = user_id)]
     pub id: Uuid,
     /// The login name.
     pub login_name: String,
@@ -499,7 +548,7 @@ pub fn stage_photo_row(
     file_id: FileId,
     owner_id: &Uuid,
     thumb_id: Option<FileId>,
-    team_id: Option<&str>,
+    team: Option<&TeamIdentity>,
 ) -> Result<Uuid, diesel::result::Error> {
     conn.transaction(|conn| {
         let order_id = Uuid::new_v4();
@@ -518,7 +567,8 @@ pub fn stage_photo_row(
                 photos::owner_id.eq(owner_id),
                 photos::content_id.eq(file_id.as_bytes().as_slice()),
                 photos::thumb_id.eq(thumb_id.as_ref().map(|id| id.as_bytes().as_slice())),
-                photos::team_id.eq(team_id),
+                photos::team_namespace_id.eq(team.map(|team| team.namespace_id)),
+                photos::team_id.eq(team.map(|team| team.id)),
             ))
             .execute(conn)?;
         Ok(photo_id)
@@ -673,17 +723,26 @@ pub struct TeamsOfAccount;
 
 impl LiveSpec for TeamsOfAccount {
     const NAME: &'static str = "teams_of_account";
-    type Row = String;
-    type Handle = LiveQuery<String>;
+    type Row = Team;
+    type Handle = LiveQuery<Team>;
 
     fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
     where
         T: Transport + MaybeSend + 'static,
         T::Error: core::fmt::Display,
     {
-        team_members::table
-            .filter(team_members::member_id.eq(current_app_user()))
-            .select(team_members::team_id)
+        team_names::table
+            .inner_join(
+                team_members::table.on(team_members::team_namespace_id
+                    .eq(team_names::team_namespace_id)
+                    .and(team_members::team_id.eq(team_names::team_id))),
+            )
+            .filter(team_members::user_id.eq(current_app_user()))
+            .select((
+                (team_names::team_namespace_id, team_names::team_id),
+                team_names::name,
+            ))
+            .order(team_names::name.asc())
     }
 }
 
@@ -693,7 +752,7 @@ impl LiveSpec for TeamsOfAccount {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TeamMembersOf {
     /// The team whose roster is watched.
-    pub team: String,
+    pub team: TeamIdentity,
 }
 
 impl LiveSpec for TeamMembersOf {
@@ -707,9 +766,10 @@ impl LiveSpec for TeamMembersOf {
         T::Error: core::fmt::Display,
     {
         team_members::table
-            .filter(team_members::team_id.eq(self.team.clone()))
-            .select(team_members::member_id)
-            .order(team_members::member_id.asc())
+            .filter(team_members::team_namespace_id.eq(self.team.namespace_id))
+            .filter(team_members::team_id.eq(self.team.id))
+            .select(team_members::user_id)
+            .order(team_members::user_id.asc())
     }
 }
 
@@ -717,7 +777,7 @@ impl LiveSpec for TeamMembersOf {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TeamNotesFor {
     /// The team whose notes are watched.
-    pub team: String,
+    pub team: TeamIdentity,
 }
 
 impl LiveSpec for TeamNotesFor {
@@ -731,7 +791,8 @@ impl LiveSpec for TeamNotesFor {
         T::Error: core::fmt::Display,
     {
         team_notes::table
-            .filter(team_notes::team_id.eq(self.team.clone()))
+            .filter(team_notes::team_namespace_id.eq(self.team.namespace_id))
+            .filter(team_notes::team_id.eq(self.team.id))
             .order(team_notes::id.asc())
     }
 }
@@ -744,8 +805,7 @@ impl KeyedSpec for TeamNotesFor {
     }
 }
 
-/// Every `users` row this account reads, its own and its teammates', the
-/// names every badge shows.
+/// The caller's and teammates' login names.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UserNames;
 
@@ -759,7 +819,7 @@ impl LiveSpec for UserNames {
         T: Transport + MaybeSend + 'static,
         T::Error: core::fmt::Display,
     {
-        users::table.order(users::id.asc())
+        profiles::table.order(profiles::user_id.asc())
     }
 }
 
@@ -803,7 +863,7 @@ pub async fn follow_own_name<Source: LiveSource>(
 /// named when the kind's copy may not write team notes.
 pub async fn add_team_note<T>(
     client: &ConnettoClient<T>,
-    team: &str,
+    team: &TeamIdentity,
     author: &Uuid,
     body: &str,
 ) -> Result<usize, ClientError>
@@ -815,7 +875,8 @@ where
         .write(move |conn| {
             diesel::insert_into(team_notes::table)
                 .values((
-                    team_notes::team_id.eq(team),
+                    team_notes::team_namespace_id.eq(team.namespace_id),
+                    team_notes::team_id.eq(team.id),
                     team_notes::author_id.eq(author),
                     team_notes::body.eq(body),
                 ))
@@ -1223,12 +1284,16 @@ mod photo_tests {
         conn.batch_execute(
             "CREATE TABLE orders (id BLOB PRIMARY KEY, owner_id BLOB NOT NULL, quantity INTEGER NOT NULL);
              CREATE TABLE photos (id BLOB PRIMARY KEY, order_id BLOB NOT NULL, owner_id BLOB NOT NULL,
-                 content_id BLOB NOT NULL, content_state TEXT, thumb_id BLOB, thumb_state TEXT, team_id TEXT);",
+                 content_id BLOB NOT NULL, content_state TEXT, thumb_id BLOB, thumb_state TEXT, team_namespace_id BLOB, team_id BLOB);",
         )
         .unwrap();
         let full = FileId::from_bytes([1; 32]);
         let thumb = FileId::from_bytes([2; 32]);
-        for (thumbnail, team) in [(Some(thumb), Some("team")), (None, None)] {
+        let identity = TeamIdentity {
+            namespace_id: user("namespace"),
+            id: user("team"),
+        };
+        for (thumbnail, team) in [(Some(thumb), Some(&identity)), (None, None)] {
             let id = stage_photo_row(&mut conn, full, &user("author"), thumbnail, team).unwrap();
             let row = photos::table.find(id).first::<Photo>(&mut conn).unwrap();
             assert_eq!(row.content_id, full.as_bytes());
@@ -1236,7 +1301,8 @@ mod photo_tests {
                 row.thumb_id.as_deref(),
                 thumbnail.as_ref().map(|id| id.as_bytes().as_slice())
             );
-            assert_eq!(row.team_id.as_deref(), team);
+            assert_eq!(row.team_namespace_id, team.map(|team| team.namespace_id));
+            assert_eq!(row.team_id, team.map(|team| team.id));
             assert_eq!(row.thumb_state, None);
             assert_eq!(row.content_state, None);
         }
@@ -1267,6 +1333,7 @@ mod live_spec_tests {
             content_state: None,
             thumb_id: Some(vec![9; 32]),
             thumb_state: Some("uploaded".to_owned()),
+            team_namespace_id: None,
             team_id: None,
         };
         let encoded = rmp_serde::to_vec_named(&vec![order.clone()]).expect("encode orders");

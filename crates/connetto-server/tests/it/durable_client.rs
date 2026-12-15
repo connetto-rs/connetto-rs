@@ -13,10 +13,10 @@ use connetto_client::{
 use connetto_core::traits::{MaybeSend, ReplicaKeyStore as _, Transport};
 use connetto_server::WebSocketTransport;
 use connetto_server::durable::{self, PgDurableStore, StoredInstance};
+use connetto_test_harness::Fixture;
 use connetto_test_harness::server_fixture::{
-    OWNED_PG_DDL, OWNED_POLICIES, PG_SERIAL, exec, mint_tokens,
+    OWNED_PG_DDL, OWNED_POLICIES, PG_SERIAL, exec, mint_tokens, served_major,
 };
-use connetto_test_harness::{Fixture, OPLOG_TABLE};
 use diesel::{ExpressionMethods as _, QueryDsl as _, RunQueryDsl as _};
 use diesel_async::SimpleAsyncConnection as _;
 use tokio::net::TcpStream;
@@ -276,7 +276,7 @@ async fn a_waking_declaration_keeps_its_server_instance_across_a_restart() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     let served = served_owned(&fixture).await;
-    let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+    let store = PgDurableStore::new(served.pool.clone(), served_major().get());
     let (grant, user, _refresh) = mint_tokens(&served.base, "berlin").await;
     let dir = tempfile::tempdir().expect("data dir");
 
@@ -324,7 +324,7 @@ async fn durable_waking_to_kept_ends_the_server_instance_without_releasing_the_d
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     let served = served_owned(&fixture).await;
-    let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+    let store = PgDurableStore::new(served.pool.clone(), served_major().get());
     let (grant, user, _refresh) = mint_tokens(&served.base, "berlin").await;
     let directory = tempfile::tempdir().expect("data directory");
     let running = Running::open(&served, directory.path(), &grant, &user).await;
@@ -390,7 +390,7 @@ async fn durable_limit_refusal_stays_on_redeclaration_until_moved_to_kept() {
         builder.durable_instance_limit(1)
     })
     .await;
-    let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+    let store = PgDurableStore::new(served.pool.clone(), served_major().get());
     let (grant, user, _refresh) = mint_tokens(&served.base, "berlin").await;
     let directory = tempfile::tempdir().expect("data directory");
     let running = Running::open(&served, directory.path(), &grant, &user).await;
@@ -451,7 +451,7 @@ async fn a_refusing_policy_edit_retires_the_waking_handle() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     let served = served_owned(&fixture).await;
-    let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+    let store = PgDurableStore::new(served.pool.clone(), served_major().get());
     let (grant, user, _refresh) = mint_tokens(&served.base, "berlin").await;
     let dir = tempfile::tempdir().expect("data dir");
 

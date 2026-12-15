@@ -244,6 +244,9 @@ where
         };
         let declaration =
             Declaration::new(declare.name.as_str(), &declare.spec, declare.alert.clone());
+        if !declaration.storable() {
+            return DurableOutcome::Refused(DurableRefusal::Unsupported);
+        }
         let live = match store
             .declared(caller.owner, &declaration.name, &declaration.binds)
             .await
@@ -316,10 +319,12 @@ where
         let consumer = self.next_consumer_id();
         // Held across the seed read, as a live subscription's registration holds it, so no change lands between the seed and the request.
         let mut materializer = self.materializer.lock().await;
-        let pg_sql = materializer
-            .translate_subscription_sql(&spec.query, Some(reader.kind))
+        let translated = materializer
+            .translate_subscription(&spec.query, Some(reader.kind))
             .inspect_err(|error| tracing::debug!(%error, "a waking query did not translate"))
             .ok()?;
+        let binds = translated.binds(&spec.binds);
+        let pg_sql = translated.sql;
         let stated = Self::caller_seed(&caller.principal);
         // A refusal here is not one, since the registration below re-raises anything genuinely refused.
         let terms = materializer
@@ -327,7 +332,7 @@ where
                 consumer,
                 reader,
                 &pg_sql,
-                &spec.binds,
+                &binds,
                 stated.subscriber,
                 stated.subjects,
             )
@@ -338,7 +343,7 @@ where
             .inspect_err(|error| tracing::debug!(%error, "a waking query could not be seeded"))
             .ok()?;
         materializer
-            .durable_request(consumer, reader, &pg_sql, &spec.binds, seed)
+            .durable_request(consumer, reader, &pg_sql, &binds, seed)
             .inspect_err(|error| tracing::debug!(%error, "a waking query was refused"))
             .ok()
     }

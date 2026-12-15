@@ -1,14 +1,4 @@
--- The row-level security the backend enforces on the synced tables, kept apart
--- from schema.sql because the two reach the server as separate documents:
--- schema.sql feeds CONNETTO_PG_DDL and is what clients sync, this file feeds
--- CONNETTO_PG_POLICIES and is what the authorization model is derived from.
--- Apply both to Postgres, this one last, after schema.sql, the file server
--- DDL, the epoch DDL, roles.sql and content.sql.
--- build.rs translates the pair together, which is what splits the replica's
--- orders into a backing table, a view of the logical name, and INSTEAD OF
--- triggers. The caller is read from app.user_id, which the server binds per
--- transaction and the replica answers with the registered current_app_user()
--- function, so both ends compare against the same identity.
+-- Deployment policies applied after core, layer, schema.sql, roles.sql and content.sql.
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 CREATE POLICY orders_p ON orders USING (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);  -- NOSONAR S1192, SQL DDL has no constants for the caller setting the three policies share
 
@@ -39,54 +29,58 @@ ALTER TABLE photos ENABLE ROW LEVEL SECURITY;
 CREATE POLICY photos_read ON photos FOR SELECT USING (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
   OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
-  OR team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
 );
-CREATE POLICY photos_insert ON photos FOR INSERT WITH CHECK (
+CREATE POLICY photos_team_read ON photos FOR SELECT TO authenticated USING (
+  (team_namespace_id, team_id) IN (SELECT team_namespace_id, team_id FROM team_members WHERE user_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
+);
+CREATE POLICY photos_insert ON photos FOR INSERT TO authenticated WITH CHECK (
   (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
     OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
   AND (team_id IS NULL
-    OR team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
+    OR (team_namespace_id, team_id) IN (SELECT team_namespace_id, team_id FROM team_members WHERE user_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
 );
-CREATE POLICY photos_update ON photos FOR UPDATE USING (
+CREATE POLICY photos_update ON photos FOR UPDATE TO authenticated USING (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
   OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
 ) WITH CHECK (
   (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
     OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
   AND (team_id IS NULL
-    OR team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
+    OR (team_namespace_id, team_id) IN (SELECT team_namespace_id, team_id FROM team_members WHERE user_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
+);
+CREATE POLICY photos_anon_insert ON photos FOR INSERT TO anon WITH CHECK (
+  (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
+  AND team_id IS NULL
+);
+CREATE POLICY photos_anon_update ON photos FOR UPDATE TO anon USING (
+  owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
+) WITH CHECK (
+  (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
+  AND team_id IS NULL
 );
 CREATE POLICY photos_delete ON photos FOR DELETE USING (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
   OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
 );
 
--- The membership rows carry no policy of their own. A policy on the table
--- that holds the membership has to read that same table to answer who is a
--- member, and PostgreSQL refuses that loop for a reader the table does not
--- own. The roster is the demo's shared reference data, and the note rows are
--- what the membership gates.
+-- Every account reads the team labels.
+ALTER TABLE team_names ENABLE ROW LEVEL SECURITY;
+CREATE POLICY team_names_read ON team_names FOR SELECT USING (true);
 
--- Every account reads every team row, the shared reference data a membership
--- names. No policy admits a write, and roles.sql revokes them besides.
-ALTER TABLE teams ENABLE ROW LEVEL SECURITY;
-CREATE POLICY teams_read ON teams FOR SELECT USING (true);
-
--- The notes of a team settle from the membership rows the replica syncs, so
--- the write of an author the replica knows only through those rows settles
--- the same way on every end of the team.
 ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY team_notes_p ON team_notes USING (
-  team_id IN (SELECT team_id FROM team_members WHERE member_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
+CREATE POLICY team_notes_p ON team_notes TO authenticated USING (
+  (team_namespace_id, team_id) IN (SELECT team_namespace_id, team_id FROM team_members WHERE user_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
 );
 
--- An account reads its own name and the names of everyone sharing a team
--- with it, read through the membership rows the replica syncs. No subquery
--- names a column of the row, so PostgreSQL computes each set once per
--- statement, and the caller is read once as a scalar subquery.
-ALTER TABLE users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY users_read ON users FOR SELECT USING (
-  id = (SELECT NULLIF(current_setting('app.user_id', true), '')::uuid)
-  OR id IN (SELECT member_id FROM team_members WHERE team_id IN (
-    SELECT team_id FROM team_members WHERE member_id = (SELECT NULLIF(current_setting('app.user_id', true), '')::uuid)))
+-- Accounts read their own names and their teammates' names.
+ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
+CREATE POLICY profiles_read ON profiles FOR SELECT USING (
+  user_id = (SELECT NULLIF(current_setting('app.user_id', true), '')::uuid)
+);
+CREATE POLICY profiles_teammates_read ON profiles FOR SELECT TO authenticated USING (
+  user_id IN (SELECT user_id FROM team_members WHERE (team_namespace_id, team_id) IN (
+    SELECT team_namespace_id, team_id FROM team_members WHERE user_id = (SELECT NULLIF(current_setting('app.user_id', true), '')::uuid)))
 );

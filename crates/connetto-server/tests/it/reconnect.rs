@@ -1505,8 +1505,7 @@ async fn a_shared_match_agrees_with_matching_each_consumer() {
     }
 }
 
-/// Its own log table, shared by the manager before the restart and the one after it.
-const RESTART_OPLOG: &str = "connetto_oplog_restart";
+const RESTART_OPLOG: u32 = 12;
 
 type RestartManager =
     SessionManager<SeedSnapshot, RosterAuth, ConnettoDefaults, NoConnector, PgOplog>;
@@ -1567,20 +1566,16 @@ async fn open_restarted_session(
 async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running() {
     let fixture = Fixture::acquire().await;
     fixture
-        .setup(&[
-            &format!("DROP TABLE IF EXISTS {RESTART_OPLOG}"),
-            &format!(
-                "DROP TABLE IF EXISTS {}",
-                PgOplog::commit_table(RESTART_OPLOG)
-            ),
-        ])
+        .setup(&[&format!(
+            "SELECT connetto_oplog_drop_major({RESTART_OPLOG})"
+        )])
         .await;
     PgOplog::new(
         fixture.admin().clone(),
         RESTART_OPLOG,
         OplogConfig::default(),
     )
-    .ensure_schema()
+    .provision_major()
     .await
     .expect("provision the log");
 
@@ -1661,24 +1656,16 @@ async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running(
 /// An empty restart log, with no refusal recorded.
 async fn fresh_restart_log(fixture: &Fixture) -> PgOplog {
     fixture
-        .setup(&[
-            &format!("DROP TABLE IF EXISTS {RESTART_OPLOG}"),
-            &format!(
-                "DROP TABLE IF EXISTS {}",
-                PgOplog::commit_table(RESTART_OPLOG)
-            ),
-            &format!(
-                "DROP TABLE IF EXISTS {}",
-                PgOplog::refused_table(RESTART_OPLOG)
-            ),
-        ])
+        .setup(&[&format!(
+            "SELECT connetto_oplog_drop_major({RESTART_OPLOG})"
+        )])
         .await;
     let log = PgOplog::new(
         fixture.admin().clone(),
         RESTART_OPLOG,
         OplogConfig::default(),
     );
-    log.ensure_schema().await.expect("provision the log");
+    log.provision_major().await.expect("provision the log");
     log
 }
 
@@ -1772,7 +1759,6 @@ async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
 async fn a_refusal_whose_record_failed_completes_on_the_retry() {
     let fixture = Fixture::acquire().await;
     let log = fresh_restart_log(&fixture).await;
-    let refused_table = PgOplog::refused_table(RESTART_OPLOG);
 
     let before = restarted_manager(&fixture);
     let events = two_logged_inserts(&before, &log).await;
@@ -1786,14 +1772,19 @@ async fn a_refusal_whose_record_failed_completes_on_the_retry() {
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
     fixture
         .exec(&format!(
-            "ALTER TABLE {refused_table} RENAME TO {refused_table}_away"
+            "CREATE OR REPLACE FUNCTION restart_refusal_fail() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN RAISE EXCEPTION 'the refusal is refused'; END $$; \
+             DROP TRIGGER IF EXISTS restart_refusal_fail ON connetto_oplog_refusals; \
+             CREATE TRIGGER restart_refusal_fail BEFORE INSERT ON connetto_oplog_refusals \
+                 FOR EACH ROW WHEN (NEW.major = {RESTART_OPLOG}) EXECUTE FUNCTION restart_refusal_fail()"
         ))
         .await;
     let failed = before.refuse_table(orders, Vec::new()).await;
     fixture
-        .exec(&format!(
-            "ALTER TABLE {refused_table}_away RENAME TO {refused_table}"
-        ))
+        .exec(
+            "DROP TRIGGER restart_refusal_fail ON connetto_oplog_refusals; \
+             DROP FUNCTION restart_refusal_fail()",
+        )
         .await;
     assert!(
         failed.is_err(),
@@ -1869,7 +1860,7 @@ impl SnapshotSource for FencedSeed {
     async fn estimate(
         &self,
         select_sql: &str,
-        binds: &[connetto_core::messages::SqliteValue],
+        binds: &[subql::backend::Value<subql::backend::Postgres>],
         caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         SeedSnapshot.estimate(select_sql, binds, caller).await
@@ -1878,7 +1869,7 @@ impl SnapshotSource for FencedSeed {
     async fn snapshot_page(
         &self,
         select_sql: &str,
-        binds: &[connetto_core::messages::SqliteValue],
+        binds: &[subql::backend::Value<subql::backend::Postgres>],
         auth: &connetto_core::Principal,
         page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {

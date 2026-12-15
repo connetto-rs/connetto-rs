@@ -36,18 +36,28 @@ pub enum AttachPermits {
 /// chain, a 1.5 MB value and a twelve-level foreign-key cascade are all
 /// refused. The three kept here are the ones no application shape reached.
 ///
+/// `function_args` is the widest function call the replica's own statements
+/// make, as the build counted it. The function argument ceiling admits it
+/// and never drops below SQLite's recommended eight.
+///
 /// # Errors
 ///
 /// The first setting SQLite refuses. The attach configuration needs core 3.49
 /// or later, and defensive mode 3.26.
-pub fn harden_replica_connection(conn: &mut SqliteConnection) -> QueryResult<()> {
+pub fn harden_replica_connection(
+    conn: &mut SqliteConnection,
+    function_args: usize,
+) -> QueryResult<()> {
     conn.set_defensive(true)?;
     conn.set_trusted_schema(false)?;
-    // Eight arguments covers every function an application registers here (the
-    // caller function takes none), so a wider one is a schema surprise.
+    // Eight arguments covers every function an application registers here
+    // (the caller function takes none). Only the schema's own calls, which
+    // the build counted, widen it.
     conn.set_limit(
         SqliteLimit::FunctionArg,
-        SqliteLimit::SAFE_FUNCTION_ARG_LIMIT,
+        u32::try_from(function_args)
+            .unwrap_or(u32::MAX)
+            .max(SqliteLimit::SAFE_FUNCTION_ARG_LIMIT),
     )?;
     // Bounds one statement's compiled program, which is what a giant expression
     // inside an attached database's view would otherwise buy cheaply. Measured

@@ -29,7 +29,7 @@ use connetto_server::{
 };
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{
-    Client, ConnettoDefaults, Fixture, HarnessAuth, OPLOG_TABLE, PUBLICATION, SLOT, Server,
+    Client, ConnettoDefaults, Fixture, HarnessAuth, OPLOG_MAJOR, PUBLICATION, SLOT, Server,
     ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
 };
 use diesel::connection::SimpleConnection;
@@ -234,17 +234,20 @@ fn replica_rows(replica: &mut SqliteConnection, table: &str) -> Vec<i64> {
     rows.into_iter().map(|row| row.id).collect()
 }
 
-/// Apply every live patch that arrives until the stream goes idle.
+/// Apply the first live patch, however long the stream takes to start, then
+/// every live patch that follows until the stream goes idle.
 async fn drain_live(client: &mut Client, applier: &Materializer, replica: &mut SqliteConnection) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut idle = Duration::from_secs(30);
     loop {
         assert!(
             tokio::time::Instant::now() < deadline,
             "live patches kept arriving past the deadline, the stream never went idle"
         );
-        let Some(patch) = client.try_live(Duration::from_millis(500)).await else {
+        let Some(patch) = client.try_live(idle).await else {
             break;
         };
+        idle = Duration::from_millis(500);
         applier
             .apply_diffset(&patch.patchset_zstd, replica)
             .expect("apply live patch");
@@ -270,8 +273,8 @@ async fn a_withdrawal_after_a_primary_key_change_uses_the_old_key() {
     fixture.start_replication(&["notes"]).await;
 
     let pool = fixture.admin().clone();
-    let oplog = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
-    oplog.ensure_schema().await.expect("provision the oplog");
+    let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
+    oplog.provision_major().await.expect("provision the oplog");
     let manager = full_manager(
         pool.clone(),
         PG,
@@ -387,8 +390,8 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
     fixture.start_replication(&["instants", "notes"]).await;
 
     let pool = fixture.admin().clone();
-    let oplog = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
-    oplog.ensure_schema().await.expect("provision the oplog");
+    let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
+    oplog.provision_major().await.expect("provision the oplog");
     let manager = full_manager(
         pool.clone(),
         INSTANTS_PG,
@@ -550,8 +553,8 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
     fixture.start_replication(&["instants", "notes"]).await;
 
     let pool = fixture.admin().clone();
-    let oplog = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
-    oplog.ensure_schema().await.expect("provision the oplog");
+    let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
+    oplog.provision_major().await.expect("provision the oplog");
     let manager = full_manager(
         pool.clone(),
         INSTANTS_PG,
@@ -595,7 +598,7 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
 
     // The cursor a resuming client presents is where the log stood once the
     // stream had kept both seeded rows.
-    let log = PgOplog::new(pool.clone(), OPLOG_TABLE, OplogConfig::default());
+    let log = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
     let ceiling = logged_past(
         &log,
         PgCommitPosition::new(PgLsn(0), PgXid(0), 0),

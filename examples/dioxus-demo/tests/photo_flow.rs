@@ -549,6 +549,7 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
         content_state: Some("available".to_owned()),
         thumb_id: Some(available.content_id.clone()),
         thumb_state: Some("available".to_owned()),
+        team_namespace_id: None,
         team_id: None,
     };
     let srcs = demo.sources(&[held]).await;

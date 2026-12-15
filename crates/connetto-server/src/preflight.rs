@@ -117,6 +117,19 @@ pub enum Artifact<'a> {
         /// The table whose policies must bind it.
         table: &'a str,
     },
+    /// A service role's required table and column privileges.
+    ServiceAccess {
+        /// The role that executes the statements.
+        role: &'a str,
+        /// The table the statements access.
+        table: &'a str,
+        /// Columns inserted by the service.
+        insert: &'a [&'a str],
+        /// Columns updated by the service.
+        update: &'a [&'a str],
+        /// Whether the service deletes rows.
+        delete: bool,
+    },
 }
 
 /// Why a kind role cannot be acted as, each named as the deployment would fix
@@ -179,6 +192,8 @@ enum Found {
     Filtered(String),
     /// The connecting role lacks schema usage or table read permission.
     ReadDenied(String),
+    /// The service role lacks required table or column privileges.
+    ServiceDenied(String),
     /// The connection logs in or acts as another role than the one required.
     OtherRole {
         session_user: String,
@@ -196,7 +211,10 @@ impl Artifact<'_> {
         match self {
             Self::ReplicationSlot(_) => "replication slot",
             Self::Publication(_) | Self::PreviousImages { .. } => "publication",
-            Self::Table(_) | Self::ReadInFull(_) | Self::PolicyBoundTable { .. } => "table",
+            Self::Table(_)
+            | Self::ReadInFull(_)
+            | Self::PolicyBoundTable { .. }
+            | Self::ServiceAccess { .. } => "table",
             Self::ActingRole(_) => "role",
             Self::KindRole(_) => "kind role",
             Self::PublishedTable { .. } => "replicated table",
@@ -217,6 +235,7 @@ impl Artifact<'_> {
             | Self::CappedTable(table)
             | Self::ReadInFull(table)
             | Self::PolicyBoundTable { table, .. }
+            | Self::ServiceAccess { table, .. }
             | Self::TableColumn { table, .. } => table,
             Self::PreviousImages { publication } => publication,
         }
@@ -352,6 +371,53 @@ impl Artifact<'_> {
                 } else {
                     Found::Absent
                 });
+            }
+            Self::ServiceAccess {
+                role,
+                table,
+                insert,
+                update,
+                delete,
+            } => {
+                let mut access = pg_class::table
+                    .filter(pg_class::oid.nullable().eq(to_regclass(*table)))
+                    .filter(role_schema_privilege(
+                        *role,
+                        pg_class::relnamespace,
+                        "USAGE",
+                    ))
+                    .filter(role_table_privilege(*role, pg_class::oid, "SELECT"))
+                    .select(pg_class::oid)
+                    .into_boxed();
+                if *delete {
+                    access = access.filter(role_table_privilege(*role, pg_class::oid, "DELETE"));
+                }
+                for column in *insert {
+                    access = access.filter(role_column_privilege(
+                        *role,
+                        pg_class::oid,
+                        *column,
+                        "INSERT",
+                    ));
+                }
+                for column in *update {
+                    access = access.filter(role_column_privilege(
+                        *role,
+                        pg_class::oid,
+                        *column,
+                        "UPDATE",
+                    ));
+                }
+                return Ok(
+                    if diesel::select(diesel::dsl::exists(access))
+                        .get_result(conn)
+                        .await?
+                    {
+                        Found::Fit
+                    } else {
+                        Found::ServiceDenied((*role).to_owned())
+                    },
+                );
             }
             Self::ReadInFull(table) => {
                 // Diesel has no constructor for the `CURRENT_USER` value expression.
@@ -522,6 +588,24 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    /// Whether a role holds a table privilege.
+    #[sql_name = "has_table_privilege"]
+    fn role_table_privilege(role: Text, relation: diesel::sql_types::Oid, privilege: Text) -> Bool;
+}
+
+diesel::define_sql_function! {
+    /// Whether a role holds a column privilege.
+    #[sql_name = "has_column_privilege"]
+    fn role_column_privilege(role: Text, relation: diesel::sql_types::Oid, column: Text, privilege: Text) -> Bool;
+}
+
+diesel::define_sql_function! {
+    /// Whether a role holds a schema privilege.
+    #[sql_name = "has_schema_privilege"]
+    fn role_schema_privilege(role: Text, schema: diesel::sql_types::Oid, privilege: Text) -> Bool;
+}
+
+diesel::define_sql_function! {
     /// Whether `role` holds another role's privileges, as `USAGE` asks.
     #[sql_name = "pg_has_role"]
     fn role_holds(role: Text, held: diesel::sql_types::Oid, privilege: Text) -> Bool;
@@ -622,6 +706,14 @@ pub enum PreflightError {
         /// The table the role cannot read.
         table: String,
         /// The connecting database role.
+        role: String,
+    },
+    /// A service role lacks required table or column privileges.
+    #[error("role {role} lacks required privileges on table {table}")]
+    ServiceAccess {
+        /// The table the service cannot access.
+        table: String,
+        /// The service role.
         role: String,
     },
     /// A connection logs in or acts as another role than the required one.
@@ -827,6 +919,12 @@ pub async fn require(
             }
             Found::ReadDenied(role) => {
                 return Err(PreflightError::ReadDenied {
+                    table: artifact.name().to_owned(),
+                    role,
+                });
+            }
+            Found::ServiceDenied(role) => {
+                return Err(PreflightError::ServiceAccess {
                     table: artifact.name().to_owned(),
                     role,
                 });

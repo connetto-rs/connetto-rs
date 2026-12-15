@@ -97,7 +97,7 @@ use uuid::Uuid;
 use crate::abuse::{Caller, Reaction};
 use crate::bots::schema::{ListEntry, PgBotRegistry, RegistryError, Verb};
 
-use crate::audit::{AuthEvent, AuthOp};
+use crate::audit::{AuthEvent, AuthOp, SyncEvent, SyncOp};
 use crate::auth::{Watcher, WatcherContext};
 use crate::catalog_shapes::CatalogShapes;
 use crate::counters;
@@ -121,9 +121,7 @@ use crate::slot::SlotError;
 use crate::throttle::{ReadLimits, Tier};
 use crate::timeline::{Position, TimelineError, TimelineHistory};
 use crate::write_target::{PgWriteTarget, SettleSpec, Settlement, WriteError, WriteOutcome};
-use crate::writer_schema::{
-    ConnettoWriterSchema, SettlePath, SettledOutcome, SettledRow, WriterRow,
-};
+use crate::writer_schema::{self, SettlePath, SettledOutcome, SettledRow, WriterRow};
 use connetto_core::auth::CapabilityKey;
 use connetto_core::auth::CapabilitySubject;
 
@@ -410,6 +408,24 @@ fn member_tables_of<DB: DatabaseLike>(
     Ok(tables.into())
 }
 
+/// The tables whose changes a filter's terms serve by their own moves, by
+/// catalog name: each membership table, and every table its member policies
+/// read, whose changes the engine answers with a seed reread.
+fn term_tables_of(terms: &[TermDescription]) -> std::sync::Arc<[String]> {
+    let mut tables: Vec<String> = Vec::new();
+    for term in terms {
+        let TermDescription::Membership(membership) = term else {
+            continue;
+        };
+        for stored in core::iter::once(&membership.member_table).chain(&membership.dependencies) {
+            if !tables.iter().any(|held| *held == stored.name) {
+                tables.push(stored.name.to_string());
+            }
+        }
+    }
+    tables.into()
+}
+
 /// Why a subscription was not registered, beyond the materializer's own
 /// refusals. Every cause is answered on the wire with the one fixed
 /// `SUBSCRIPTION_REFUSED` detail (R38), so this exists for the structured log.
@@ -533,7 +549,7 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
     async fn estimate(
         &self,
         select_sql: &str,
-        binds: &[SqliteValue],
+        binds: &[PgValue<Postgres>],
         caller: &Principal<Key>,
     ) -> Result<SnapshotEstimate, Self::Error>;
 
@@ -564,7 +580,7 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
     async fn snapshot_page(
         &self,
         select_sql: &str,
-        binds: &[SqliteValue],
+        binds: &[PgValue<Postgres>],
         caller: &Principal<Key>,
         page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error>;
@@ -609,9 +625,13 @@ struct RowRegistration {
     sub_id: SubscriptionId,
     /// The subscription query reverse translated to Postgres.
     pg_sql: String,
+    /// The client's binds as the Postgres values `pg_sql`'s placeholders take.
+    binds: std::sync::Arc<[PgValue<Postgres>]>,
     /// The membership tables the subscription's terms watch, empty for a
     /// filter naming none (R27).
     member_tables: std::sync::Arc<[MemberTable]>,
+    /// The tables whose changes the terms serve by their own moves.
+    term_tables: std::sync::Arc<[String]>,
     /// Whether a term of the filter reads the caller's subject set, which the
     /// registration's seed then holds, so a key change registers it again.
     reads_subjects: bool,
@@ -623,8 +643,12 @@ struct Registered {
     registration: Registration,
     /// The subscription query reverse translated to Postgres.
     pg_sql: String,
+    /// The client's binds as the Postgres values `pg_sql`'s placeholders take.
+    binds: std::sync::Arc<[PgValue<Postgres>]>,
     /// The membership tables the filter's terms watch (R27).
     member_tables: std::sync::Arc<[MemberTable]>,
+    /// The tables whose changes the terms serve by their own moves.
+    term_tables: std::sync::Arc<[String]>,
     /// Whether a term of the filter reads the caller's subject set.
     reads_subjects: bool,
 }
@@ -637,7 +661,9 @@ impl Registered {
                 consumer_id,
                 sub_id,
                 pg_sql: self.pg_sql,
+                binds: self.binds,
                 member_tables: self.member_tables,
+                term_tables: self.term_tables,
                 reads_subjects: self.reads_subjects,
             }),
             Registration::Computed(capture) => Err(capture),
@@ -681,6 +707,10 @@ pub struct SessionConfig {
     courier: bool,
     /// The foreground lease of push presence, absent when the deployment accepts no push bindings.
     presence_lease: Option<Duration>,
+    /// How often the manager rereads the membership terms whose member
+    /// policies read the clock, the longest a term set lags time. Zero turns
+    /// the rereads off.
+    clock_term_period: Duration,
     #[cfg(feature = "test-seams")]
     key_expiry_clock: Option<tokio::sync::watch::Receiver<SystemTime>>,
 }
@@ -700,6 +730,7 @@ impl Default for SessionConfig {
             send_queue_bytes: 64 * 1024 * 1024,
             courier: false,
             presence_lease: None,
+            clock_term_period: Duration::from_secs(60),
             #[cfg(feature = "test-seams")]
             key_expiry_clock: None,
         }
@@ -748,6 +779,15 @@ impl SessionConfig {
     #[must_use]
     pub const fn with_courier(mut self, on: bool) -> Self {
         self.courier = on;
+        self
+    }
+
+    /// Sets how often the manager rereads the membership terms whose member
+    /// policies read the clock, 60 s by default. Zero turns the rereads off,
+    /// leaving such a set behind time until a table change moves it.
+    #[must_use]
+    pub const fn with_clock_term_period(mut self, every: Duration) -> Self {
+        self.clock_term_period = every;
         self
     }
 
@@ -1000,6 +1040,22 @@ impl Applied {
             failure: dispatched.failure,
             stopped: dispatched.stopped,
             drain_due: false,
+            unknown_attempts: HashMap::new(),
+        }
+    }
+
+    /// The work of a drain no event caused, nothing owed but the drain.
+    fn drain() -> Self {
+        Self {
+            record: None,
+            patches: Vec::new(),
+            refused: Vec::new(),
+            narrowings: None,
+            computed: VecDeque::new(),
+            computed_refused: Vec::new(),
+            failure: None,
+            stopped: Vec::new(),
+            drain_due: true,
             unknown_attempts: HashMap::new(),
         }
     }
@@ -1872,15 +1928,20 @@ struct Route<Key> {
     /// per subscriber per event.
     pg_sql: std::sync::Arc<str>,
     /// The subscription's bind values, paired with `pg_sql`'s placeholders.
-    binds: std::sync::Arc<[SqliteValue]>,
-    /// The membership tables this subscription's terms watch, empty for a
-    /// filter naming none. A grant moved by a change to one of these tables is
-    /// served incrementally by the term's own move (R27 decision 2), so the
-    /// R7 resend is suppressed for exactly these tables.
-    member_tables: std::sync::Arc<[MemberTable]>,
+    binds: std::sync::Arc<[PgValue<Postgres>]>,
+    /// The tables whose changes this subscription's terms serve by their own
+    /// moves, empty for a filter naming none. A grant moved by a change to one
+    /// of these tables is served incrementally by the term's membership move
+    /// or seed reread (R27 decision 2), so the R7 resend is suppressed for
+    /// exactly these tables.
+    term_tables: std::sync::Arc<[String]>,
     /// The fence of the snapshot a resumed subscription was issued after, which
     /// decides whether a change below where catchup left its cursor was missed.
     fence: Option<Arc<ReadFence>>,
+    /// The fence of the snapshot whose rows the client holds, set once the
+    /// read's first page names one. A permission change it holds is already in
+    /// those rows, so it sends no R7 resend.
+    held: Option<Arc<ReadFence>>,
 }
 
 impl<Key> Route<Key> {
@@ -2333,7 +2394,7 @@ const GROUPED_SEED_PAGE_BYTES: usize = 4 * 1024 * 1024;
 struct MissedReplay {
     label: String,
     consumer_id: u64,
-    fence: ReadFence,
+    fence: Arc<ReadFence>,
     /// The snapshot's own fenced cursor, which each replayed row carries, so resuming from it would replay them again.
     cursor: Cursor,
 }
@@ -2913,6 +2974,8 @@ pub struct SessionManager<
     /// Where a reconnect of the change feed resumes, the last row or commit the ingest finished handling.
     resume: ResumePoint,
     ingested_commits: OnceLock<tokio::sync::broadcast::Sender<PgCommit>>,
+    /// The last commit the ingest acknowledged, the cursor of a move no event caused.
+    last_commit: parking_lot::Mutex<Option<PgCommitPosition>>,
     /// The ingest loop's unfinished event, kept across pause retries and stream reconnects so no stage runs twice.
     held: Mutex<Option<EventProgress>>,
     /// Run loops that have started and not yet ended, which the shutdown
@@ -3127,6 +3190,7 @@ where
         history: parking_lot::RwLock::new(None),
         resume: ResumePoint::default(),
         ingested_commits: OnceLock::new(),
+        last_commit: parking_lot::Mutex::new(None),
         held: Mutex::new(None),
         open_sessions: Arc::new(AtomicUsize::new(0)),
         shutting_down: AtomicBool::new(false),
@@ -3945,14 +4009,7 @@ where
             {
                 Ok(rows) => {
                     for (seq, settled) in rows {
-                        match SettledOutcome::from_json(&settled.outcome) {
-                            Ok(outcome) => {
-                                records.insert(seq, outcome);
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "a settled record held no outcome the table defines");
-                            }
-                        }
+                        records.insert(seq, settled.outcome);
                     }
                 }
                 Err(err) => {
@@ -4067,14 +4124,11 @@ where
         }
     }
 
-    /// Register the `_connetto_settled` filter for an author whose writer
-    /// number a revalidation just learned, the settled rows the question
-    /// could not watch while the number was unknown. The caller holds the
-    /// dispatch gate.
+    /// Register the settlement filter while the caller holds the dispatch gate.
     async fn register_settled_filter(&self, session_id: SessionId, key: &[u8], writer: i64) {
         let consumer_id = self.next_consumer_id();
-        let sql = "SELECT seq FROM _connetto_settled WHERE writer = $1";
-        let binds = [SqliteValue::Integer(writer)];
+        let sql = "SELECT seq FROM connetto_settlements WHERE writer_id = $1";
+        let binds = [PgValue::Int(writer)];
         let mut materializer = self.materializer.lock().await;
         match materializer.register_translated(
             consumer_id,
@@ -4194,12 +4248,12 @@ where
     ) {
         let (writers_sql, writers_bind) = match writer {
             Some(writer) => (
-                "SELECT frontier, retired_at FROM _connetto_writers WHERE writer = $1",
-                SqliteValue::Integer(writer),
+                "SELECT frontier, retired_at FROM connetto_writers WHERE id = $1",
+                PgValue::Int(writer),
             ),
             None => (
-                "SELECT frontier, retired_at FROM _connetto_writers WHERE device_key = $1",
-                SqliteValue::Blob(key.to_vec()),
+                "SELECT frontier, retired_at FROM connetto_writers WHERE device_key = $1",
+                PgValue::Bytes(key.to_vec()),
             ),
         };
         let mut consumers = Vec::new();
@@ -4215,7 +4269,7 @@ where
             .register_one_filter(
                 enrolment_consumer,
                 "SELECT revoked_at FROM connetto_device_enrolments WHERE key_id = $1",
-                &[SqliteValue::Blob(key.to_vec())],
+                &[PgValue::Bytes(key.to_vec())],
             )
             .await
         {
@@ -4289,7 +4343,7 @@ where
         &self,
         consumer_id: u64,
         sql: &str,
-        binds: &[SqliteValue],
+        binds: &[PgValue<Postgres>],
     ) -> Option<SubscriptionId> {
         let mut materializer = self.materializer.lock().await;
         match materializer.register_translated(
@@ -4349,6 +4403,46 @@ where
         consumers.retain(|_id, (sid, _)| *sid != session_id);
     }
 
+    /// Reread every membership term whose member policies read the clock,
+    /// under the dispatch gate, and serve what the rereads moved.
+    ///
+    /// # Errors
+    ///
+    /// The [`SessionError`] a read failure of the drain becomes, the reads it
+    /// left queued drained by the next event or period.
+    async fn reread_clock_terms(&self) -> Result<(), SessionError> {
+        let _gate = self.dispatch_gate.lock().await;
+        let queued = counters::timed_lock(&self.materializer)
+            .await
+            .requeue_clock_terms();
+        if queued == 0 {
+            return Ok(());
+        }
+        self.dispose_read_failure(None, &mut Applied::drain()).await
+    }
+
+    /// Reread the clock terms once per `clock_term_period`, never returning,
+    /// and pending forever when the period is zero.
+    async fn reread_clock_terms_forever(&self) -> core::convert::Infallible {
+        let period = self.config.clock_term_period;
+        if period.is_zero() {
+            core::future::pending::<()>().await;
+        }
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick completes at once, and the registrations just read their seeds.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if let Err(error) = self.reread_clock_terms().await {
+                tracing::warn!(
+                    error = %error,
+                    "rereading the clock terms failed, and the next event or period drains what stayed queued"
+                );
+            }
+        }
+    }
+
     /// Re-read every open question once after a change-stream (re)connect,
     /// pushing what settled while the stream was away (R77 decision 11).
     pub(crate) async fn revalidate_all_provisional(&self) {
@@ -4364,6 +4458,13 @@ where
 
     async fn add_route(&self, consumer_id: u64, route: Route<Key>) {
         self.routes.lock().await.insert(consumer_id, route);
+    }
+
+    /// Record `fence` as the snapshot `consumer_id`'s rows came from.
+    async fn hold_snapshot_fence(&self, consumer_id: u64, fence: &Arc<ReadFence>) {
+        if let Some(route) = self.routes.lock().await.get_mut(&consumer_id) {
+            route.held = Some(Arc::clone(fence));
+        }
     }
 
     async fn remove_route(&self, consumer_id: u64) {
@@ -4440,7 +4541,7 @@ where
         for consumer_id in &applied.refused {
             self.wake_courier_audit_locked(*consumer_id).await?;
         }
-        if self.event_table(event) == D::Writers::SETTLED_TABLE {
+        if self.event_table(event) == writer_schema::SETTLED_TABLE {
             applied.patches.clear();
             applied.refused.clear();
             applied.narrowings = None;
@@ -4510,15 +4611,15 @@ where
             applied.refused.clear();
         }
         if let Some(narrowings) = applied.narrowings.take() {
-            self.fan_out_moves(event, narrowings).await;
+            self.fan_out_moves(Some(event), narrowings).await;
         }
-        self.deliver_owed(applied).await?;
+        self.deliver_owed(applied).await;
         // The gate is held here, so the questions an event woke revalidate
         // in place rather than re-taking it.
         for (session_id, key) in provisional_targets {
             self.revalidate_one_locked(session_id, &key).await;
         }
-        self.dispose_read_failure(applied).await?;
+        self.dispose_read_failure(Some(event), applied).await?;
         self.announce_grant_moves(event).await;
         Ok(())
     }
@@ -4549,7 +4650,11 @@ where
     /// [`SessionError::ReadUnavailable`] when a transient read failure
     /// pauses delivery in place, and [`SessionError::Materializer`] when the
     /// failure is one this path does not dispose of.
-    async fn dispose_read_failure(&self, applied: &mut Applied) -> Result<(), SessionError> {
+    async fn dispose_read_failure(
+        &self,
+        cause: Option<&PgChangeEvent>,
+        applied: &mut Applied,
+    ) -> Result<(), SessionError> {
         loop {
             // subql already unregistered each of these, so ending the route
             // is all that remains.
@@ -4607,12 +4712,13 @@ where
             applied.computed_refused.extend(drained.computed_refused);
             applied.failure = drained.failure;
             applied.stopped.extend(drained.stopped);
-            self.deliver_owed(applied).await?;
+            self.fan_out_moves(cause, drained.narrowings).await;
+            self.deliver_owed(applied).await;
         }
     }
 
-    /// Revalidate private audit observers before consuming each computed delivery.
-    async fn deliver_owed(&self, applied: &mut Applied) -> Result<(), SessionError> {
+    /// Refuse the computed subscriptions whose values cannot be encoded, then deliver every owed value.
+    async fn deliver_owed(&self, applied: &mut Applied) {
         for subscription_id in applied.computed_refused.drain(..) {
             self.refuse_computed(
                 subscription_id,
@@ -4622,13 +4728,9 @@ where
             )
             .await;
         }
-        while let Some(change) = applied.computed.front() {
-            self.wake_courier_audit_locked(change.consumer_id).await?;
-            if let Some(change) = applied.computed.pop_front() {
-                self.deliver_computed(change).await;
-            }
+        while let Some(change) = applied.computed.pop_front() {
+            self.deliver_computed(change).await;
         }
-        Ok(())
     }
 
     /// What each of `watchers` is sent of `event`, and when `kept_matters`,
@@ -4839,13 +4941,20 @@ where
     /// membership set has already moved, so a redispatched event would re-fire
     /// no narrowing, and instead the subscription is replaced whole through
     /// the same ordered notice-and-replacement instruction a moved grant uses
-    /// (R7). The healthy path stays incremental, which is what the phase's
-    /// proof asserts.
-    async fn fan_out_moves(&self, event: &PgChangeEvent, moves: Vec<TermMove>) {
+    /// (R7). A clock move before any acknowledged commit has no cursor and
+    /// replaces its subscription the same way. The healthy path stays
+    /// incremental, which is what the phase's proof asserts.
+    ///
+    /// A move carries its causing event's position as its cursor, or the last
+    /// acknowledged commit when a clock reread caused it.
+    async fn fan_out_moves(&self, cause: Option<&PgChangeEvent>, moves: Vec<TermMove>) {
         if moves.is_empty() {
             return;
         }
-        let cursor = self.stamp(event.position());
+        let cursor = cause
+            .map(PgChangeEvent::position)
+            .or_else(|| *self.last_commit.lock())
+            .map(|position| self.stamp(position));
         for term_move in moves {
             let route = {
                 self.routes
@@ -4856,10 +4965,10 @@ where
                     .cloned()
             };
             let Some(route) = route else { continue };
-            let served = if term_move.entered {
-                self.move_in(&route, &term_move, &cursor).await
-            } else {
-                self.move_out(event, &route, &term_move, &cursor).await
+            let served = match &cursor {
+                Some(cursor) if term_move.entered => self.move_in(&route, &term_move, cursor).await,
+                Some(cursor) => self.move_out(cause, &route, &term_move, cursor).await,
+                None => false,
             };
             if !served {
                 let _ = route.tx.send(Outbound::Resnapshot {
@@ -4914,7 +5023,7 @@ where
         &self,
         source: &Snap,
         sql: &str,
-        binds: &[SqliteValue],
+        binds: &[PgValue<Postgres>],
         route: &Route<Key>,
     ) -> Option<SnapshotPage> {
         let limits = self.guard.read_limits(Tier::of(&route.principal));
@@ -4964,15 +5073,17 @@ where
     /// only what is denied is sent, keys only, as indirect deletes: a row the
     /// policy still admits through something other than the term stays put,
     /// and the replica's own membership copy answers the local query. Returns
-    /// whether the move was served.
+    /// whether the move was served. A move no event caused moved the policy
+    /// by time, so its rows are always read.
     async fn move_out(
         &self,
-        event: &PgChangeEvent,
+        cause: Option<&PgChangeEvent>,
         route: &Route<Key>,
         term_move: &TermMove,
         cursor: &[u8],
     ) -> bool {
-        let policy_moved = self.policy_concerns(event, term_move.table_id, &route.principal);
+        let policy_moved = cause
+            .is_none_or(|event| self.policy_concerns(event, term_move.table_id, &route.principal));
         if !policy_moved {
             return true;
         }
@@ -5212,6 +5323,13 @@ where
             routes
                 .values()
                 .filter_map(|route| {
+                    if route
+                        .held
+                        .as_ref()
+                        .is_some_and(|fence| fence.seen(event.position()) == Seen::Held)
+                    {
+                        return None;
+                    }
                     let table = route.table.as_deref()?;
                     let table_id =
                         (0..)
@@ -5225,15 +5343,11 @@ where
                         return None;
                     }
                     // A subscription whose own term watches the moved grant's
-                    // table is served incrementally by the membership move
-                    // this same event produces (R27 decision 2). The resend
-                    // would double-deliver what the move already sends, and
-                    // the phase's proof asserts its absence.
-                    if route
-                        .member_tables
-                        .iter()
-                        .any(|member| member.table == moved_table)
-                    {
+                    // table is served incrementally by the membership move or
+                    // seed reread this same event produces (R27 decision 2).
+                    // The resend would double-deliver what the move already
+                    // sends, and the phase's proof asserts its absence.
+                    if route.term_tables.contains(&moved_table) {
                         return None;
                     }
                     let sent = route.tx.send(Outbound::Resnapshot {
@@ -5332,6 +5446,7 @@ where
                     }
                     self.finish_commit(commit, source, on_event).await?;
                     self.resume.set(Some(commit.position()));
+                    *self.last_commit.lock() = Some(commit.position());
                     self.announce(commit);
                 }
                 Ok(Some(SourceItem::Event(event)))
@@ -6136,13 +6251,40 @@ where
     /// the timeline changed or the feed skipped a stretch. `on_event` observes each retry and the final give-up, for logging
     /// or metrics. Returns `Ok(())` when a source signals a clean shutdown, or
     /// an error only once `policy` exhausts its attempts (a policy with no
-    /// `max_attempts` retries forever).
+    /// `max_attempts` retries forever). While it runs, the membership terms
+    /// whose member policies read the clock are reread once per
+    /// [`SessionConfig::with_clock_term_period`], under the same gate as each
+    /// event.
     ///
     /// # Errors
     ///
     /// [`SessionError`] when the reconnect policy gives up, or when a dispatch
     /// fails.
     pub async fn ingest_with_reconnect<Src, Connect, F, E>(
+        &self,
+        connect: Connect,
+        policy: &ReconnectPolicy,
+        on_event: impl FnMut(ReconnectEvent<'_>),
+    ) -> Result<(), SessionError>
+    where
+        Src: crate::durable::AlignedFeed,
+        Src::Relation: StreamSignal,
+        Src::Error: core::fmt::Display,
+        Connect: FnMut(ResumePoint) -> F,
+        F: core::future::Future<Output = Result<Src, E>>,
+        E: core::fmt::Display,
+    {
+        // Boxed once per call, so the select beside the clock rereads stays
+        // small for every caller that holds it.
+        let ingest = Box::pin(self.reconnecting_ingest(connect, policy, on_event));
+        tokio::select! {
+            outcome = ingest => outcome,
+            never = self.reread_clock_terms_forever() => match never {},
+        }
+    }
+
+    /// [`ingest_with_reconnect`](Self::ingest_with_reconnect) without the clock rereads.
+    async fn reconnecting_ingest<Src, Connect, F, E>(
         &self,
         mut connect: Connect,
         policy: &ReconnectPolicy,
@@ -6326,7 +6468,11 @@ where
             Some(DriftSignal::Refused { table, reasons }) => {
                 self.refuse_table(table, reasons).await
             }
-            Some(DriftSignal::RulesChanged { database, .. }) => self.follow_rules(database).await,
+            Some(DriftSignal::RulesChanged { database, .. }) => {
+                // The signal carries the database alone, so its rules are answered here.
+                let read = crate::rules::LiveRead::reading(&self.catalog, database);
+                self.follow_rules(read).await
+            }
             Some(DriftSignal::ChangesLost { table }) => Err(SessionError::DriftUnserved(format!(
                 "lost changes of {}",
                 self.table_name(table)
@@ -6342,9 +6488,9 @@ where
     /// Returns a generation the catalog refuses to install or a failed durable write.
     pub async fn follow_live_rules(
         &self,
-        database: Arc<crate::rules::LiveDatabase>,
+        live: &subql::LiveRules<crate::rules::LiveDatabase>,
     ) -> Result<(), SessionError> {
-        self.follow_rules(database).await
+        self.follow_rules(crate::rules::LiveRead::of(live)).await
     }
 
     /// Settle the boot's read of the live rules, whose generation the build
@@ -6417,10 +6563,7 @@ where
                     .is_some_and(|sunset| time::OffsetDateTime::now_utc() >= sunset))
     }
 
-    async fn follow_rules(
-        &self,
-        database: Arc<crate::rules::LiveDatabase>,
-    ) -> Result<(), SessionError> {
+    async fn follow_rules(&self, read: crate::rules::LiveRead) -> Result<(), SessionError> {
         let Some(follower) = &self.rules else {
             return Ok(());
         };
@@ -6432,29 +6575,30 @@ where
         }
         tokio::select! {
             () = &mut closing => Ok(()),
-            result = self.follow_rules_inner(follower.as_ref(), database) => result,
+            result = self.follow_rules_inner(follower.as_ref(), read) => result,
         }
     }
 
     async fn follow_rules_inner(
         &self,
         follower: &dyn crate::rules::RulesFollower,
-        database: Arc<crate::rules::LiveDatabase>,
+        read: crate::rules::LiveRead,
     ) -> Result<(), SessionError> {
         let _following = self.rules_follow.lock().await;
         if self.rules_are_closing() {
             return Ok(());
         }
+        let crate::rules::LiveRead { database, tables } = read;
         let changed: Vec<String> = follower
-            .changed(&database)
+            .changed(&tables)
             .into_iter()
             .filter(|table| !self.refused.holds(table))
             .collect();
         if changed.is_empty() {
             return Ok(());
         }
-        let live = match follower.translate(Arc::clone(&database), &changed) {
-            Ok(live) => live,
+        let (live, replacement) = match follower.translate(Arc::clone(&database), &changed) {
+            Ok(planned) => planned,
             Err(error) => {
                 tracing::error!(error = %error, "live authorization rules cannot be planned");
                 let refused = self.materializer.lock().await.rules_reach(&changed);
@@ -6464,8 +6608,7 @@ where
         };
         let unserved =
             |error: crate::rules::SetupError| SessionError::DriftUnserved(error.to_string());
-        let replacement = follower.install(&live).map_err(unserved)?;
-        let fingerprints = live.fingerprints().map_err(unserved)?;
+        let fingerprints = live.fingerprints(&tables).map_err(unserved)?;
         let reached = self.record_rules(&changed, &fingerprints).await?;
         let _gate = self.dispatch_gate.lock().await;
         if self.rules_are_closing() {
@@ -6504,8 +6647,8 @@ where
                 });
             }
         }
-        self.arm_follow(Arc::clone(&database), &changed).await;
-        follower.accept(live, database);
+        self.arm_follow(database, &changed).await;
+        follower.accept(live, tables);
         Ok(())
     }
 
@@ -6590,9 +6733,6 @@ where
         attempts: u32,
         cause: &E,
     ) {
-        if self.fail_courier_audit_locked(subscription_id).await {
-            return;
-        }
         let route = { self.computed_routes.lock().await.remove(&subscription_id) };
         self.materializer.lock().await.unregister(subscription_id);
         let Some(route) = route else { return };
@@ -8510,15 +8650,11 @@ where
                     tracing::warn!(id, "a courier notice holds no sequence, it stands");
                     continue;
                 };
-                let Ok(outcome) = SettledOutcome::from_json(outcome.as_bytes()) else {
-                    tracing::warn!(id, "a courier notice holds no stored outcome, it stands");
-                    continue;
-                };
                 notices.push(CourierNoticeRow {
                     courier: format!("{courier}"),
                     writer: WriterRef::Device(key),
                     seq,
-                    verdict: crate::provisional::verdict_of(&facts, seq, Some(&outcome)),
+                    verdict: crate::provisional::verdict_of(&facts, seq, Some(outcome)),
                 });
                 ids.push(*id);
             }
@@ -9846,9 +9982,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`SessionError::WriteTarget`] when the writer tables fail,
-    /// [`SessionError::Protocol`] when a record holds no outcome the table
-    /// defines.
+    /// [`SessionError::WriteTarget`] when the writer tables fail.
     async fn settled_records(
         &self,
         writer: i64,
@@ -9866,14 +10000,7 @@ where
             .await
             .map_err(|err| SessionError::WriteTarget(err.detail()))?
         {
-            records.insert(
-                u64::try_from(seq).unwrap_or(0),
-                SettledOutcome::from_json(&settled.outcome).map_err(|err| {
-                    SessionError::Protocol(format!(
-                        "a settled record holds no outcome the table defines: {err}"
-                    ))
-                })?,
-            );
+            records.insert(u64::try_from(seq).unwrap_or(0), settled.outcome);
         }
         Ok(records)
     }
@@ -9977,7 +10104,7 @@ where
             }
             Ok(WriteOutcome::Settled(settlement)) => {
                 self.record_couriered(&settle, settlement.fresh);
-                self.recorded_outcome(author, &settle, &settlement)
+                Ok(self.recorded_outcome(author, &settle, settlement))
             }
             Err(WriteError::Unauthorized) => {
                 self.courier_settle_refusal(author, &settle, MutationRejectReason::Unauthorized)
@@ -10037,12 +10164,12 @@ where
                     Some(row) => self.recorded_outcome(
                         author,
                         settle,
-                        &Settlement {
+                        Settlement {
                             row,
                             forked: false,
                             fresh: false,
                         },
-                    )?,
+                    ),
                 };
                 let settlement = self
                     .target
@@ -10050,7 +10177,7 @@ where
                     .await
                     .map_err(|err| SessionError::WriteTarget(err.detail()))?;
                 self.record_couriered(settle, settlement.fresh);
-                self.recorded_outcome(author, settle, &settlement).map(Some)
+                Ok(Some(self.recorded_outcome(author, settle, settlement)))
             }
             Some((writer, frontier, hash, previous)) if provenance.seq == frontier + 1 => {
                 settle.original = Some((writer, provenance.seq, hash, previous));
@@ -10082,7 +10209,7 @@ where
             .await
             .map_err(|err| SessionError::WriteTarget(err.detail()))?;
         self.record_couriered(settle, settlement.fresh);
-        self.recorded_outcome(author, settle, &settlement)
+        Ok(self.recorded_outcome(author, settle, settlement))
     }
 
     /// One sweep pass (R75 decision 5).
@@ -10521,11 +10648,11 @@ where
             SessionError::WriteTarget("a settled entry hash is not 32 bytes".to_owned())
         })?;
         if hash != stored {
-            self.guard.record(
-                AuthEvent::new(
+            self.guard.record_sync(
+                SyncEvent::new(
                     state.session_id,
                     state.principal.identity().map(|identity| identity.user_id),
-                    AuthOp::WriteForked,
+                    SyncOp::WriteForked,
                 )
                 .about_write(
                     writer,
@@ -10540,11 +10667,11 @@ where
         }
         if row.path != SettlePath::Direct {
             // A cross-path delivery stands on both paths' audit.
-            self.guard.record(
-                AuthEvent::new(
+            self.guard.record_sync(
+                SyncEvent::new(
                     state.session_id,
                     state.principal.identity().map(|identity| identity.user_id),
-                    AuthOp::WriteRedelivered,
+                    SyncOp::WriteRedelivered,
                 )
                 .about_write(
                     writer,
@@ -10565,9 +10692,8 @@ where
         row: &SettledRow,
         state: &mut SessionState<Key>,
     ) -> Result<(), SessionError> {
-        let outcome = SettledOutcome::from_json(&row.outcome)
-            .map_err(|err| SessionError::WriteTarget(err.to_string()))?;
-        self.answer_outcome(transport, seq, &outcome, state).await
+        self.answer_outcome(transport, seq, &row.outcome, state)
+            .await
     }
 
     /// Send the frame for a stored outcome, an `Unauthorized` refusal counting
@@ -10704,11 +10830,11 @@ where
                         None => SettledOutcome::Applied,
                         Some(row) => {
                             if row.path != SettlePath::Direct {
-                                self.guard.record(
-                                    AuthEvent::new(
+                                self.guard.record_sync(
+                                    SyncEvent::new(
                                         state.session_id,
                                         state.principal.identity().map(|identity| identity.user_id),
-                                        AuthOp::WriteRedelivered,
+                                        SyncOp::WriteRedelivered,
                                     )
                                     .about_write(
                                         writer,
@@ -10718,8 +10844,7 @@ where
                                     ),
                                 );
                             }
-                            SettledOutcome::from_json(&row.outcome)
-                                .map_err(|err| SessionError::WriteTarget(err.to_string()))?
+                            row.outcome
                         }
                     };
                     let settlement = self
@@ -10727,7 +10852,7 @@ where
                         .settle_refusal(&settle, &outcome)
                         .await
                         .map_err(|err| SessionError::WriteTarget(err.detail()))?;
-                    let outcome = self.recorded_outcome(&state.principal, &settle, &settlement)?;
+                    let outcome = self.recorded_outcome(&state.principal, &settle, settlement);
                     return self.answer_outcome(transport, seq, &outcome, state).await;
                 }
                 Some((orig_writer, orig_frontier, orig_hash, orig_previous))
@@ -10896,11 +11021,11 @@ where
         let Some(courier) = settle.courier.as_ref().filter(|_| fresh) else {
             return;
         };
-        self.guard.record(
-            AuthEvent::new(
+        self.guard.record_sync(
+            SyncEvent::new(
                 courier.session,
                 Some(courier.author),
-                AuthOp::WriteCouriered,
+                SyncOp::WriteCouriered,
             )
             .about_write(
                 settle.writer,
@@ -10916,17 +11041,17 @@ where
         &self,
         caller: &Principal<Key>,
         settle: &SettleSpec,
-        settlement: &Settlement,
-    ) -> Result<SettledOutcome, SessionError> {
-        let row = &settlement.row;
+        settlement: Settlement,
+    ) -> SettledOutcome {
+        let row = settlement.row;
         let operation = if settlement.forked {
-            Some(AuthOp::WriteForked)
+            Some(SyncOp::WriteForked)
         } else {
-            (row.path != settle.path).then_some(AuthOp::WriteRedelivered)
+            (row.path != settle.path).then_some(SyncOp::WriteRedelivered)
         };
         if let Some(operation) = operation {
-            self.guard.record(
-                AuthEvent::new(
+            self.guard.record_sync(
+                SyncEvent::new(
                     caller.session_id(),
                     caller.identity().map(|identity| identity.user_id),
                     operation,
@@ -10940,10 +11065,9 @@ where
             );
         }
         if settlement.forked {
-            return Ok(SettledOutcome::Rejected(MutationRejectReason::Forked));
+            return SettledOutcome::Rejected(MutationRejectReason::Forked);
         }
-        SettledOutcome::from_json(&row.outcome)
-            .map_err(|err| SessionError::WriteTarget(err.to_string()))
+        row.outcome
     }
 
     /// Answer the write target's outcome: confirm, conflict, re-answer from
@@ -10976,7 +11100,7 @@ where
             }
             Ok(WriteOutcome::Settled(settlement)) => {
                 state.indeterminate = None;
-                let outcome = self.recorded_outcome(&state.principal, settle, &settlement)?;
+                let outcome = self.recorded_outcome(&state.principal, settle, settlement);
                 self.answer_outcome(transport, seq, &outcome, state).await
             }
             Err(WriteError::Unauthorized) => {
@@ -11059,7 +11183,7 @@ where
             .settle_refusal(settle, outcome)
             .await
             .map_err(|err| SessionError::WriteTarget(err.detail()))?;
-        let outcome = self.recorded_outcome(&state.principal, settle, &settlement)?;
+        let outcome = self.recorded_outcome(&state.principal, settle, settlement);
         state.indeterminate = None;
         match outcome {
             SettledOutcome::Rejected(reason) => self.reject(transport, settle.seq, reason).await,
@@ -11326,7 +11450,9 @@ where
             kind: state.principal.kind(),
             request: &watcher.request,
         };
-        let pg_sql = materializer.translate_subscription_sql(&sub.spec.query, Some(caller.kind))?;
+        let translated = materializer.translate_subscription(&sub.spec.query, Some(caller.kind))?;
+        let binds: std::sync::Arc<[PgValue<Postgres>]> = translated.binds(&sub.spec.binds).into();
+        let pg_sql = translated.sql;
         // The rule's caller-reading term only describes when the caller is stated.
         let subscriber = state
             .principal
@@ -11344,16 +11470,10 @@ where
         // re-raises anything genuinely refused, term problems included, since
         // subql describes and registers through one compile path.
         let terms = materializer
-            .describe_terms(
-                consumer_id,
-                caller,
-                &pg_sql,
-                &sub.spec.binds,
-                subscriber,
-                subjects,
-            )
+            .describe_terms(consumer_id, caller, &pg_sql, &binds, subscriber, subjects)
             .unwrap_or_default();
         let member_tables = member_tables_of(&terms, materializer.catalog())?;
+        let term_tables = term_tables_of(&terms);
         let seed = Some(self.seed_for_terms(&terms, &state.principal).await?);
         let reads_subjects = terms
             .iter()
@@ -11365,7 +11485,7 @@ where
             consumer_id,
             Some(caller),
             &pg_sql,
-            &sub.spec.binds,
+            &binds,
             seed,
             self.guard.reexec_budget(),
             viewer,
@@ -11373,7 +11493,9 @@ where
         Ok(Registered {
             registration,
             pg_sql,
+            binds,
             member_tables,
+            term_tables,
             reads_subjects,
         })
     }
@@ -11805,6 +11927,7 @@ where
             ));
         };
         reg.member_tables = std::sync::Arc::from(Vec::new());
+        reg.term_tables = std::sync::Arc::from(Vec::new());
         reg.reads_subjects |= member.subjects;
         self.subscribe_row(transport, hidden, state, reg, tier, Some(permit))
             .await
@@ -11838,8 +11961,9 @@ where
                 principal: Arc::clone(&state.principal),
                 table: crate::snapshot::table_from_select(&reg.pg_sql).ok(),
                 pg_sql: reg.pg_sql.as_str().into(),
-                binds: sub.spec.binds.clone().into(),
-                member_tables: reg.member_tables.clone(),
+                binds: std::sync::Arc::clone(&reg.binds),
+                term_tables: reg.term_tables.clone(),
+                held: fence.clone(),
                 fence,
             },
         )
@@ -11991,7 +12115,7 @@ where
         let limits = self.guard.read_limits(tier);
         let estimate = self
             .snapshot_source
-            .estimate(&reg.pg_sql, &sub.spec.binds, &state.principal)
+            .estimate(&reg.pg_sql, &reg.binds, &state.principal)
             .await
             .map_err(|err| {
                 refuse_read(&sub.sub_id, &SubscribeRefusal::Estimate(err.to_string()))
@@ -12013,7 +12137,7 @@ where
             .snapshot_source
             .snapshot_page(
                 &reg.pg_sql,
-                &sub.spec.binds,
+                &reg.binds,
                 &state.principal,
                 &PageSpec {
                     after: None,
@@ -12031,6 +12155,10 @@ where
             })?;
         admit_page(&sub.sub_id, &page, max_rows, estimate.width, limits)?;
         let (cursor, replay) = self.first_page_end(&page.cursor, &sub.sub_id, reg.consumer_id);
+        if let Some(replay) = &replay {
+            self.hold_snapshot_fence(reg.consumer_id, &replay.fence)
+                .await;
+        }
         if let Some(reason) = resync {
             transport
                 .send_control(ControlMessage::FullResyncRequired(FullResyncRequired {
@@ -12209,7 +12337,7 @@ where
         let replay = fence.map(|fence| MissedReplay {
             label: label.to_owned(),
             consumer_id,
-            fence,
+            fence: Arc::new(fence),
             cursor: cursor.clone(),
         });
         (cursor, replay)
@@ -12341,7 +12469,7 @@ where
             .snapshot_source
             .snapshot_page(
                 &reg.pg_sql,
-                &sub.spec.binds,
+                &reg.binds,
                 &state.principal,
                 &PageSpec {
                     after: Some(after),
@@ -12500,8 +12628,11 @@ where
         S: Send + Sync + 'static,
     {
         self.attach_row_route(&sub, state, reg, fence.clone()).await;
-        let ceiling = read_log::<O, _, _>(&mut state.resume_read_budget, || {
-            self.oplog.current_position()
+        // An event dispatches and appends its record under the gate, so one dispatched
+        // before this registration is in the log this read sees, and a later one finds the route.
+        let ceiling = read_log::<O, _, _>(&mut state.resume_read_budget, || async {
+            let _gate = self.dispatch_gate.lock().await;
+            self.oplog.current_position().await
         })
         .await?;
         let (mut after, mut missed) = (from, MissedSent::None);
@@ -13810,8 +13941,9 @@ mod tests {
                 .build()
                 .expect("the catalog parses");
             let pg_sql = materializer
-                .translate_subscription_sql(&format!("SELECT * FROM docs WHERE {filter}"), None)
-                .expect("the caller function reverse translates");
+                .translate_subscription(&format!("SELECT * FROM docs WHERE {filter}"), None)
+                .expect("the caller function reverse translates")
+                .sql;
             let terms = materializer
                 .describe_terms(
                     1,

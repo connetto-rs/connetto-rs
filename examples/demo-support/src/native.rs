@@ -399,7 +399,7 @@ pub async fn stage_photo(
     bytes: &[u8],
     mime: connetto_file_core::MimeClass,
     identity: &rosetta_uuid::Uuid,
-    team: Option<&str>,
+    team: Option<&crate::TeamIdentity>,
 ) -> Result<(connetto_file_core::FileId, rosetta_uuid::Uuid), connetto_file_client::ContentError> {
     let thumb_id = if let Some(thumbnail) = crate::make_photo_thumbnail(bytes) {
         Some(

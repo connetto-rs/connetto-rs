@@ -195,7 +195,7 @@ impl SnapshotSource for SeedSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -211,7 +211,7 @@ impl SnapshotSource for SeedSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -249,7 +249,7 @@ impl SnapshotSource for CursoredSeed {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -265,7 +265,7 @@ impl SnapshotSource for CursoredSeed {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -300,7 +300,7 @@ impl SnapshotSource for RecordingSeed {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -316,7 +316,7 @@ impl SnapshotSource for RecordingSeed {
     async fn snapshot_page(
         &self,
         select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -453,7 +453,7 @@ impl SnapshotSource for GadgetSeed {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -469,7 +469,7 @@ impl SnapshotSource for GadgetSeed {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -521,7 +521,7 @@ impl SnapshotSource for GatedSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -533,7 +533,7 @@ impl SnapshotSource for GatedSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -621,11 +621,9 @@ async fn reset_orders(fixture: &Fixture) {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS orders CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
             "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT)",
         ])
         .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
 }
 
 /// The server target's orders, read as admin, mapped to the client `Order`.
@@ -4123,7 +4121,7 @@ impl SnapshotSource for StatusSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -4139,7 +4137,7 @@ impl SnapshotSource for StatusSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &connetto_core::Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -4308,15 +4306,15 @@ async fn a_restart_resyncs_a_client_it_cannot_prove_current() {
 async fn a_durable_log_lets_a_restart_resume_incrementally() {
     let fixture = Fixture::acquire().await;
     reset_orders(&fixture).await;
-    let table = "connetto_oplog_restart";
+    let major = 11;
     fixture
-        .setup(&[&format!("DROP TABLE IF EXISTS {table}")])
+        .setup(&[&format!("SELECT connetto_oplog_drop_major({major})")])
         .await;
-    PgOplog::new(fixture.admin().clone(), table, OplogConfig::default())
-        .ensure_schema()
+    PgOplog::new(fixture.admin().clone(), major, OplogConfig::default())
+        .provision_major()
         .await
-        .expect("provision the oplog table");
-    let oplog = || PgOplog::new(fixture.admin().clone(), table, OplogConfig::default());
+        .expect("provision the oplog major");
+    let oplog = || PgOplog::new(fixture.admin().clone(), major, OplogConfig::default());
 
     let db = tempfile::tempdir().expect("temp dir");
 

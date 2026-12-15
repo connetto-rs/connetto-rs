@@ -16,7 +16,6 @@ use parking_lot::Mutex;
 
 use connetto_core::Cursor;
 use connetto_core::auth::Principal;
-use connetto_core::messages::SqliteValue;
 use connetto_core::test_support::TestGrantChecker;
 use connetto_server::{
     ManagerBuilder, Materializer, NoConnector, Oplog, OplogConfig, PageSpec, PgOplog,
@@ -30,8 +29,7 @@ use subql::{
 
 const PG_DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);";
 
-/// Its own log table, so this never contends with the shared fixture's.
-const OPLOG: &str = "connetto_oplog_resume";
+const OPLOG: u32 = 10;
 
 /// The cluster the histories here belong to.
 const CLUSTER: u64 = 7;
@@ -51,7 +49,7 @@ impl SnapshotSource for EmptySnapshot {
     async fn estimate(
         &self,
         _sql: &str,
-        _binds: &[SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -67,7 +65,7 @@ impl SnapshotSource for EmptySnapshot {
     async fn snapshot_page(
         &self,
         _sql: &str,
-        _binds: &[SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -158,13 +156,10 @@ type Manager = SessionManager<EmptySnapshot, RosterAuth, ConnettoDefaults, NoCon
 /// A manager over a fresh log table, and a second handle on that table for the test to read it through.
 async fn manager(fixture: &Fixture) -> (Arc<Manager>, PgOplog) {
     fixture
-        .setup(&[
-            &format!("DROP TABLE IF EXISTS {OPLOG}"),
-            &format!("DROP TABLE IF EXISTS {}", PgOplog::commit_table(OPLOG)),
-        ])
+        .setup(&[&format!("SELECT connetto_oplog_drop_major({OPLOG})")])
         .await;
     let probe = PgOplog::new(fixture.admin().clone(), OPLOG, OplogConfig::default());
-    probe.ensure_schema().await.expect("provision the log");
+    probe.provision_major().await.expect("provision the log");
     let manager = ManagerBuilder::new(
         Materializer::builder(PG_DDL)
             .build()

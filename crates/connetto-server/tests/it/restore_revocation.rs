@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use connetto_test_harness::server_fixture::{PG_SERIAL, exec, mint_tokens, reset_fixture};
-use connetto_test_harness::{Fixture, OPLOG_TABLE, SLOT, isolated_session_keyring};
+use connetto_test_harness::{Fixture, OPLOG_MAJOR, SLOT, isolated_session_keyring};
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use tokio::net::TcpListener;
@@ -86,10 +86,10 @@ async fn back_up_the_log(pool: &Pool<AsyncPgConnection>) {
         pool,
         &format!(
             "DO $$ DECLARE t TEXT; BEGIN \
-               FOR t IN SELECT tablename FROM pg_tables \
-                 WHERE schemaname = 'public' AND tablename LIKE '{OPLOG_TABLE}%' LOOP \
+               FOREACH t IN ARRAY ARRAY['connetto_oplog_entries', 'connetto_oplog_commits', \
+                 'connetto_oplog_xids', 'connetto_oplog_refusals', 'connetto_oplog_rules'] LOOP \
                  EXECUTE format('DROP TABLE IF EXISTS %I', 'backup_' || t); \
-                 EXECUTE format('CREATE TABLE %I AS TABLE %I', 'backup_' || t, t); \
+                 EXECUTE format('CREATE TABLE %I AS SELECT * FROM %I WHERE major = {OPLOG_MAJOR}', 'backup_' || t, t); \
                END LOOP; \
              END $$"
         ),
@@ -103,10 +103,10 @@ async fn restore_the_log(pool: &Pool<AsyncPgConnection>) {
         pool,
         &format!(
             "DO $$ DECLARE t TEXT; BEGIN \
-               FOR t IN SELECT tablename FROM pg_tables \
-                 WHERE schemaname = 'public' AND tablename LIKE '{OPLOG_TABLE}%' LOOP \
-                 EXECUTE format('TRUNCATE %I', t); \
-                 EXECUTE format('INSERT INTO %I SELECT * FROM %I', t, 'backup_' || t); \
+               FOREACH t IN ARRAY ARRAY['connetto_oplog_entries', 'connetto_oplog_commits', \
+                 'connetto_oplog_xids', 'connetto_oplog_refusals', 'connetto_oplog_rules'] LOOP \
+                 EXECUTE format('DELETE FROM %I WHERE major = {OPLOG_MAJOR}', t); \
+                 EXECUTE format('INSERT INTO %I SELECT * FROM %I WHERE major = {OPLOG_MAJOR}', t, 'backup_' || t); \
                  EXECUTE format('DROP TABLE %I', 'backup_' || t); \
                END LOOP; \
              END $$"

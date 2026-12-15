@@ -26,8 +26,6 @@ const PG_DDL: &str = "-- connetto:major 1\n\
                       CREATE TABLE keep (id INT PRIMARY KEY, body TEXT);";
 /// How long a frame that must arrive is given.
 const DELIVERY: Duration = Duration::from_secs(30);
-/// Long enough that only the stream's `Relation` message can find a drift.
-const NEVER: Duration = Duration::from_secs(3600);
 
 /// The two tables, one row each.
 async fn tables(fixture: &Fixture) {
@@ -43,8 +41,9 @@ async fn tables(fixture: &Fixture) {
 }
 
 /// A server over the catalog `PG_DDL` declares, re-reading every live shape
-/// `every`.
-async fn serve(fixture: &Fixture, every: Duration) -> Server {
+/// `every` when set, so without it only the stream's `Relation` message can
+/// find a drift.
+async fn serve(fixture: &Fixture, every: Option<Duration>) -> Server {
     let admin = fixture.admin().clone();
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot = PgSnapshotSource::from_ddl(admin.clone(), &engine_ddl)
@@ -58,8 +57,11 @@ async fn serve(fixture: &Fixture, every: Duration) -> Server {
                 .writable("keep")
                 .build(),
         )
-        .with_replication(["notes", "keep"])
-        .with_drift_reconciliation(every);
+        .with_replication(["notes", "keep"]);
+    let config = match every {
+        Some(every) => config.with_drift_reconciliation(every),
+        None => config,
+    };
     spawn_server(config, snapshot, auth, admin.clone(), admin).await
 }
 
@@ -138,7 +140,7 @@ async fn write_note(client: &mut Client, seq: u64, id: i64) -> MutationRejectRea
 async fn a_dropped_column_refuses_the_table_live_for_reads_and_writes() {
     let fixture = Fixture::acquire().await;
     tables(&fixture).await;
-    let server = serve(&fixture, NEVER).await;
+    let server = serve(&fixture, None).await;
     let mut client = connect(&server).await;
     client.subscribe("n", "SELECT * FROM notes").await;
     client.expect_snapshot("n").await;
@@ -173,7 +175,7 @@ async fn a_column_dropped_before_boot_refuses_the_table_at_the_first_connect() {
     let fixture = Fixture::acquire().await;
     tables(&fixture).await;
     fixture.exec("ALTER TABLE notes DROP COLUMN extra").await;
-    let server = serve(&fixture, NEVER).await;
+    let server = serve(&fixture, None).await;
     let mut client = connect(&server).await;
 
     // A subscribe ahead of the first connect is served and then ended by it.
@@ -193,7 +195,7 @@ async fn a_column_dropped_before_boot_refuses_the_table_at_the_first_connect() {
 async fn reconciliation_finds_a_dropped_column_no_change_reports() {
     let fixture = Fixture::acquire().await;
     tables(&fixture).await;
-    let server = serve(&fixture, Duration::from_secs(1)).await;
+    let server = serve(&fixture, Some(Duration::from_secs(1))).await;
     let mut client = connect(&server).await;
     client.subscribe("n", "SELECT * FROM notes").await;
     client.expect_snapshot("n").await;
@@ -211,7 +213,7 @@ async fn reconciliation_finds_a_dropped_column_no_change_reports() {
 async fn a_dropped_column_ends_a_statistic_reading_the_table() {
     let fixture = Fixture::acquire().await;
     tables(&fixture).await;
-    let server = serve(&fixture, NEVER).await;
+    let server = serve(&fixture, None).await;
     let mut client = connect(&server).await;
     client.subscribe("c", "SELECT COUNT(*) FROM notes").await;
 
@@ -230,7 +232,7 @@ async fn a_dropped_column_ends_a_statistic_reading_the_table() {
 async fn a_refusal_outlives_a_reconnect_and_ends_with_the_process() {
     let fixture = Fixture::acquire().await;
     tables(&fixture).await;
-    let server = serve(&fixture, NEVER).await;
+    let server = serve(&fixture, None).await;
     let mut client = connect(&server).await;
     client.subscribe("k", "SELECT * FROM keep").await;
     client.expect_snapshot("k").await;
@@ -269,7 +271,7 @@ async fn a_refusal_outlives_a_reconnect_and_ends_with_the_process() {
     drop(client);
     drop(server);
 
-    let server = serve(&fixture, NEVER).await;
+    let server = serve(&fixture, None).await;
     let mut client = connect(&server).await;
     client.subscribe("n", "SELECT * FROM notes").await;
     assert!(

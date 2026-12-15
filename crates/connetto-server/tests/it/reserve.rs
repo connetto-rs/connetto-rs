@@ -107,14 +107,15 @@ async fn setup(fixture: &Fixture, snail_secs: f64) -> Pool<AsyncPgConnection> {
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reserve') \
              THEN CREATE ROLE app_reserve LOGIN PASSWORD 'app_reserve'; END IF; END $$",
             &snail,
+            "GRANT EXECUTE ON FUNCTION reserve_snail() \
+             TO app_reserve, anon, authenticated, bot_installation, bot, delegated",
             "CREATE TABLE slow_rows (id INT PRIMARY KEY, body TEXT)",
             "CREATE TABLE fast_rows (id INT PRIMARY KEY, body TEXT)",
             "ALTER TABLE slow_rows ENABLE ROW LEVEL SECURITY",
             "CREATE POLICY slow_p ON slow_rows FOR SELECT USING (reserve_snail())",
             "GRANT USAGE ON SCHEMA public TO app_reserve",
             "GRANT SELECT ON slow_rows, fast_rows TO app_reserve",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers TO app_reserve",
+            "GRANT connetto_sync_service TO app_reserve",
         ])
         .await;
     let mut conn = fixture.admin().get().await.expect("admin connection");

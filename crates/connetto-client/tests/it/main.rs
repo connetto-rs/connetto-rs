@@ -121,6 +121,8 @@ mod peer_archive;
 #[cfg(feature = "peer")]
 mod peer_support;
 
+mod policy_reads;
+
 #[cfg(feature = "native-auth")]
 mod pump_fault;
 

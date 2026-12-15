@@ -309,6 +309,10 @@ uuid = { version = "1", default-features = false, features = ["js"] }
 send_wrapper = "0.6"
 
 [dev-dependencies]
+# connetto-schema's core SQL, which the demo replica holds beneath its tables,
+# and the connetto layer's writer tables the enrolment tests read.
+connetto-schema = { workspace = true }
+connetto-schema-sync = { workspace = true }
 parking_lot = "0.12"
 # The bot registration tests mint and verify the Ed25519 key the exchange signs with.
 ring = { version = "0.17", features = ["std"] }

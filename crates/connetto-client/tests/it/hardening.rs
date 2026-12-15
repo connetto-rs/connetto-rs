@@ -234,6 +234,53 @@ async fn a_tier_rests_at_one_attached_database_and_stays_writable() {
 }
 
 #[tokio::test]
+async fn a_schema_calling_a_wider_function_widens_the_ceiling_to_that_call() {
+    let dir = tempdir().expect("tempdir");
+    let credential = credential();
+    let store = super::support::key_store(&credential).await;
+    let schema = SyncSchema::new(
+        SchemaBundle::new(
+            SOURCE,
+            "",
+            connetto_core::ReplicaCopy::new(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); \
+                 CREATE VIEW wide AS SELECT json_object('a', 1, 'b', 2, 'c', 3, 'd', 4, 'e', 5) AS body",
+                Vec::<(String, String)>::new(),
+                ["wide"],
+            )
+            .with_function_args(10),
+            None::<&str>,
+        )
+        .expect("the source declares major 1"),
+    );
+    let mut conn = ClientBuilder::new(
+        schema,
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(credential)
+    .durable(
+        DataDir::new(dir.path().to_path_buf()),
+        store,
+        MemoryRefreshStore::default(),
+    )
+    .open_driven()
+    .await
+    .expect("a schema whose own call takes ten arguments opens");
+
+    assert_eq!(
+        conn.conn().get_limit(SqliteLimit::FunctionArg),
+        10,
+        "the ceiling is the schema's widest call and no wider"
+    );
+    let body = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+        "(SELECT body FROM wide)",
+    ))
+    .get_result::<String>(conn.conn())
+    .expect("the wide call runs");
+    assert_eq!(body, r#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#);
+}
+
+#[tokio::test]
 async fn a_window_without_the_create_permit_refuses_a_missing_file() {
     let dir = tempdir().expect("tempdir");
     let mut conn = open_plain(&dir).await;

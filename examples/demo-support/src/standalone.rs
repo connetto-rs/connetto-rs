@@ -4,12 +4,15 @@
 use core::time::Duration;
 
 use connetto_client::{ClientBuilder, ClientError, Colleague, Snapshot};
+use connetto_schema::authz_membership_state::MembershipState;
+use connetto_schema::authz_resource_kind::ResourceKind;
+use connetto_schema::{memberships, organizations, resources, teams, users};
 use connetto_web::builder::WebClientBuilder;
 use connetto_web::{BrowserSocket, ChangeAuthor, ChangeStreamError, StandaloneWorker, workers};
 use diesel::prelude::*;
 use wasm_bindgen::JsValue;
 
-use crate::{orders, team_members, team_notes};
+use crate::{TeamIdentity, orders, profiles, team_members, team_names, team_notes};
 
 /// The OPFS prefix the standalone replica lives under.
 pub const DB_PREFIX: &str = "connetto-standalone-demo";
@@ -53,11 +56,16 @@ pub fn author_name(author: &rosetta_uuid::Uuid) -> String {
 /// How long the teammate takes to answer a new order.
 const TEAMMATE_DELAY: Duration = Duration::from_secs(1);
 
-diesel::table! {
-    /// The team rows, which only a server or a colleague writes.
-    teams (id) {
-        /// The team's name.
-        id -> diesel::sql_types::Text,
+fn identity(name: &str) -> rosetta_uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+}
+
+/// The standalone team's composite identity.
+#[must_use]
+pub fn team_identity() -> TeamIdentity {
+    TeamIdentity {
+        namespace_id: identity("demo-organization-namespace"),
+        id: identity(TEAM),
     }
 }
 
@@ -74,22 +82,85 @@ pub fn snapshot() -> Result<Snapshot, ClientError> {
         BrowserSocket::connect(crate::DEMO_WS_URL)
     })
     .build_snapshot(&visitor, |connection| {
-        connection.write_as(&Colleague::person(&teammate), |connection| {
+        let team = team_identity();
+        let founder = identity("demo-organization-founder");
+        let organization = identity("demo-organization");
+        connection.write_as(&Colleague::person(&founder), |connection| {
+            for (account, namespace, name) in [
+                (founder, team.namespace_id, "demo-organization-founder"),
+                (visitor, identity(&format!("namespace:{visitor}")), VISITOR),
+                (
+                    teammate,
+                    identity(&format!("namespace:{teammate}")),
+                    TEAMMATE,
+                ),
+            ] {
+                diesel::insert_into(users::table)
+                    .values((
+                        users::id.eq(account),
+                        users::owned_namespace_id.eq(namespace),
+                    ))
+                    .execute(connection)?;
+                diesel::insert_into(profiles::table)
+                    .values((profiles::user_id.eq(account), profiles::login_name.eq(name)))
+                    .execute(connection)?;
+            }
+            diesel::insert_into(organizations::table)
+                .values((
+                    organizations::namespace_id.eq(team.namespace_id),
+                    organizations::id.eq(organization),
+                    organizations::created_by_id.eq(founder),
+                ))
+                .execute(connection)?;
+            diesel::insert_into(resources::table)
+                .values((
+                    resources::namespace_id.eq(team.namespace_id),
+                    resources::id.eq(organization),
+                    resources::kind.eq(ResourceKind::Organization),
+                    resources::organization_namespace_id.eq(team.namespace_id),
+                    resources::organization_id.eq(organization),
+                ))
+                .execute(connection)?;
+            for account in [founder, visitor, teammate] {
+                diesel::insert_into(memberships::table)
+                    .values((
+                        memberships::organization_namespace_id.eq(team.namespace_id),
+                        memberships::organization_id.eq(organization),
+                        memberships::user_id.eq(account),
+                        memberships::state.eq(MembershipState::Active),
+                    ))
+                    .execute(connection)?;
+            }
             diesel::insert_into(teams::table)
-                .values(teams::id.eq(TEAM))
+                .values((
+                    teams::namespace_id.eq(team.namespace_id),
+                    teams::id.eq(team.id),
+                    teams::organization_namespace_id.eq(team.namespace_id),
+                    teams::organization_id.eq(organization),
+                ))
                 .execute(connection)?;
-            diesel::insert_into(team_members::table)
-                .values(&vec![
-                    (
-                        team_members::team_id.eq(TEAM),
-                        team_members::member_id.eq(visitor),
-                    ),
-                    (
-                        team_members::team_id.eq(TEAM),
-                        team_members::member_id.eq(teammate),
-                    ),
-                ])
+            diesel::insert_into(team_names::table)
+                .values((
+                    team_names::team_namespace_id.eq(team.namespace_id),
+                    team_names::team_id.eq(team.id),
+                    team_names::name.eq(TEAM),
+                ))
                 .execute(connection)?;
+            for account in [visitor, teammate] {
+                diesel::insert_into(team_members::table)
+                    .values((
+                        team_members::team_namespace_id.eq(team.namespace_id),
+                        team_members::team_id.eq(team.id),
+                        team_members::organization_namespace_id.eq(team.namespace_id),
+                        team_members::organization_id.eq(organization),
+                        team_members::user_id.eq(account),
+                        team_members::team_role.eq("member"),
+                    ))
+                    .execute(connection)?;
+            }
+            Ok(())
+        })?;
+        connection.write_as(&Colleague::person(&teammate), |connection| {
             post_note(connection, "Welcome. Add an order and I will take a look.")
         })?;
         connection.write_as(&Colleague::person(&visitor), |connection| {
@@ -185,9 +256,11 @@ fn orders_now(connection: &mut SqliteConnection) -> QueryResult<(i64, Option<i64
 
 /// Post `body` to the team as the teammate.
 fn post_note(connection: &mut SqliteConnection, body: &str) -> QueryResult<()> {
+    let team = team_identity();
     diesel::insert_into(team_notes::table)
         .values((
-            team_notes::team_id.eq(TEAM),
+            team_notes::team_namespace_id.eq(team.namespace_id),
+            team_notes::team_id.eq(team.id),
             team_notes::author_id.eq(teammate_id()),
             team_notes::body.eq(body),
         ))

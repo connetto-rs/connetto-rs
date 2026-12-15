@@ -288,12 +288,13 @@ async fn run_exchange() {
     );
 
     // The operator removes alice from T1 while both stay offline.
-    provisioned
-        .fixture
-        .exec(&format!(
-            "DELETE FROM team_members WHERE team_id = 'T1' AND member_id = '{alice_id}'"
-        ))
-        .await;
+    connetto_test_harness::demo::remove_team_member(
+        provisioned.fixture.admin_url(),
+        "T1",
+        &alice_id.parse().expect("alice UUID"),
+    )
+    .await
+    .expect("remove alice from T1");
 
     // The watches let go and the rebuilt replicas re-announce the remembered
     // subscriptions on their attach, inside the grace.
@@ -498,33 +499,36 @@ async fn assert_postgres_final(
     let mut conn = pool.get().await.expect("admin connection");
     let mut remaining = remaining;
     remaining.sort();
-    let rows: Vec<(String, Vec<u8>)> = diesel_async::RunQueryDsl::load(
+    let rows: Vec<(rosetta_uuid::Uuid, rosetta_uuid::Uuid)> = diesel_async::RunQueryDsl::load(
         team_members::table
-            .select((team_members::team_id, team_members::member_id))
-            .order((team_members::team_id.asc(), team_members::member_id.asc())),
+            .filter(team_members::team_namespace_id.eq(team_namespace()))
+            .select((team_members::team_id, team_members::user_id))
+            .order((team_members::team_id.asc(), team_members::user_id.asc())),
         &mut *conn,
     )
     .await
     .expect("read the roster");
-    let rows: Vec<(String, String)> = rows
+    let mut rows: Vec<(String, String)> = rows
         .into_iter()
-        .map(|(team, member)| (team, uuid_text(&member)))
+        .map(|(team, member)| (team_label(team), member.to_string()))
         .collect();
+    rows.sort();
     assert_eq!(
         rows, remaining,
         "the server holds the roster the operator left"
     );
-    let rows: Vec<(String, Vec<u8>, String)> = diesel_async::RunQueryDsl::load(
-        team_notes::table
-            .select((team_notes::team_id, team_notes::author_id, team_notes::body))
-            .order(team_notes::body.asc()),
-        &mut *conn,
-    )
-    .await
-    .expect("read the notes");
+    let rows: Vec<(rosetta_uuid::Uuid, rosetta_uuid::Uuid, String)> =
+        diesel_async::RunQueryDsl::load(
+            team_notes::table
+                .select((team_notes::team_id, team_notes::author_id, team_notes::body))
+                .order(team_notes::body.asc()),
+            &mut *conn,
+        )
+        .await
+        .expect("read the notes");
     let rows: Vec<(String, String, String)> = rows
         .into_iter()
-        .map(|(team, author, body)| (team, uuid_text(&author), body))
+        .map(|(team, author, body)| (team_label(team), author.to_string(), body))
         .collect();
     assert_eq!(
         rows,
