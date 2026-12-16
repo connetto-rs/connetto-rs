@@ -59,12 +59,19 @@ impl ReplicaStorage {
     /// [`AuthError::Store`] when OPFS is refused and the in-memory VFS is
     /// refused too, as [`in_memory`](Self::in_memory) is.
     pub async fn install() -> Result<Self, AuthError> {
-        match sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::WasmOsCallback>(
-            &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
-            true,
-        )
-        .await
-        {
+        let opfs = async {
+            let util = sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::WasmOsCallback>(
+                &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
+                true,
+            )
+            .await?;
+            // A pool this context released is handed back still paused.
+            if util.is_paused() {
+                util.resume().await?;
+            }
+            Ok::<_, sqlite_wasm_vfs::sahpool::OpfsSAHError>(util)
+        };
+        match opfs.await {
             Ok(util) => {
                 POOL_INSTALLED_HERE.set(true);
                 Ok(Self::Opfs(util))
@@ -884,15 +891,34 @@ pub async fn take_pending_wipes() -> Result<Vec<PendingWipe>, AuthError> {
 
 #[cfg(test)]
 mod tests {
+    use diesel::connection::SimpleConnection as _;
+    use diesel::{Connection as _, SqliteConnection};
     use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
     use super::{
-        PendingWipe, acknowledge_pending_wipe, defer_pending_content_wipe, mark_wipe_pending,
-        pending_wipes,
+        PendingWipe, ReplicaStorage, acknowledge_pending_wipe, defer_pending_content_wipe,
+        mark_wipe_pending, pending_wipes,
     };
     use crate::auth::PendingWork;
 
     wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+    #[wasm_bindgen_test]
+    async fn a_released_pool_taken_back_serves_its_databases() {
+        const NAME: &str = "released-pool-taken-back.sqlite";
+        let first = ReplicaStorage::acquire().await.expect("acquire the pool");
+        assert_eq!(first.vfs_name(), "opfs-sahpool");
+        SqliteConnection::establish(&first.db_url(NAME))
+            .expect("open a database in the pool")
+            .batch_execute("CREATE TABLE kept (id INTEGER PRIMARY KEY)")
+            .expect("write the database");
+        first.release().expect("release the pool");
+
+        let again = ReplicaStorage::acquire().await.expect("take the pool back");
+        assert_eq!(again.vfs_name(), "opfs-sahpool");
+        assert!(again.exists(NAME), "the pool taken back lists its database");
+        again.delete_db(NAME).expect("delete the database");
+    }
 
     #[wasm_bindgen_test]
     fn a_wipe_record_without_an_account_has_no_index_cleanup() {
