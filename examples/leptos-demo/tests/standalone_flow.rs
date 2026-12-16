@@ -14,14 +14,33 @@ use core::time::Duration;
 
 use connetto_client::LiveValue;
 use connetto_demo_support::standalone::{LEADER_LOCK, visitor_id};
+use connetto_demo_support::team_notes;
 use connetto_demo_support::web::served_glue_url;
-use connetto_demo_support::{orders, team_notes};
 use connetto_web::builder::{AttachedTab, TabTopology, WebClientBuilder};
 use connetto_web::workers::{self, WorkerBootstrap};
 use diesel::prelude::*;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TeamNotesCount;
+
+impl connetto_client::LiveSpec for TeamNotesCount {
+    const NAME: &'static str = "team_notes_count";
+    type Row = i64;
+    type Handle = LiveValue<i64>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        team_notes::table.count()
+    }
+}
 
 /// Wait until `count` answers `expected`, failing after 20 seconds.
 async fn settle(count: &mut LiveValue<i64>, expected: i64, what: &str) {
@@ -68,12 +87,15 @@ async fn the_teammate_answers_each_new_order_and_a_reset_puts_the_snapshot_back(
     let tab = attach().await;
     let mut orders = tab
         .client
-        .watch_value(orders::table.count())
+        .live(
+            connetto_demo_support::OrdersCount,
+            connetto_client::Lifetime::Element,
+        )
         .await
         .expect("watch the orders");
     let mut notes = tab
         .client
-        .watch_value(team_notes::table.count())
+        .live(TeamNotesCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the team notes");
     settle(&mut orders, 2, "the seeded orders").await;

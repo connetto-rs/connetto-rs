@@ -82,8 +82,8 @@ impl SyncTuning {
     }
 
     /// The default grace a live query outlives its last handle for. Clamped
-    /// to [`MAX_GRACE`], because past the ceiling a grace is a pin by
-    /// definition and a pin is said with [`ConnettoClient::pin`](crate::live::ConnettoClient::pin).
+    /// to [`MAX_GRACE`], because a query meant to outlive the ceiling is
+    /// declared with [`Lifetime::Kept`](crate::Lifetime::Kept).
     #[must_use]
     pub fn with_watch_grace(mut self, grace: Duration) -> Self {
         self.watch_grace = grace.min(MAX_GRACE);
@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_grace_clamps_to_the_pin_ceiling() {
+    fn watch_grace_clamps_to_the_ceiling() {
         assert_eq!(
             SyncTuning::default()
                 .with_watch_grace(MAX_GRACE + Duration::from_secs(1))

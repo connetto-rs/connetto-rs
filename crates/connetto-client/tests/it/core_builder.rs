@@ -16,6 +16,13 @@ use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, LoopbackTransport, SchemaBundle, loopback};
 use diesel::prelude::*;
 
+super::support::live_spec!(
+    AllOrders,
+    Order,
+    connetto_client::LiveQuery<Order>,
+    orders::table.select(Order::as_select())
+);
+
 use super::support::{NeverDial, Once};
 
 const DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, label TEXT);";
@@ -32,7 +39,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -142,7 +149,7 @@ async fn connect_driven_returns_a_connection_the_test_can_pump() {
 #[tokio::test]
 async fn connect_with_pump_delivers_the_same_row_through_a_live_query() {
     let builder = ClientBuilder::new(bundle(), Once::new(snapshot_server()))
-        .with_tuning(SyncTuning::default())
+        .with_tuning(SyncTuning::default().with_watch_grace(Duration::ZERO))
         .with_reconnect(ReconnectPolicy::default())
         .with_sleeper(|d| tokio::time::sleep(d));
     let (client, pump) = builder
@@ -152,7 +159,7 @@ async fn connect_with_pump_delivers_the_same_row_through_a_live_query() {
     tokio::spawn(pump);
     let mut live: LiveQuery<Order> = client
         .client()
-        .watch_with_grace(orders::table.select(Order::as_select()), Duration::ZERO)
+        .live(AllOrders, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     tokio::time::timeout(Duration::from_secs(5), live.changed())

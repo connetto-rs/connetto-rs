@@ -34,7 +34,11 @@ pub fn PhotosPane() -> Element {
     let UserId(user_id) = use_context::<UserId>();
     let uid = user_id.read().clone().unwrap_or_default();
 
-    let photos_live = use_live(&client, support::PhotosRows);
+    let photos_live = use_live(
+        &client,
+        support::PhotosRows,
+        connetto_client::Lifetime::Element,
+    );
     let rows: Vec<support::Photo> = photos_live.value().read().iter().cloned().collect();
     let photos_error = photos_live.error().read().clone();
 

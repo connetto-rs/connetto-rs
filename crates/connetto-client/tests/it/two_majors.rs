@@ -548,7 +548,7 @@ async fn an_app_updates_with_pending_work_and_drains_the_held_major() {
     // The synced table resyncs from the major 2 manager, both rows present
     // with the note column queryable.
     let mut live: LiveQuery<(i32, Option<String>, Option<String>)> = client
-        .watch(items_v2::table.order(items_v2::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("live items");
     let until = deadline();
@@ -694,7 +694,7 @@ async fn a_decommissioned_major_is_update_required_and_its_drain_loses_its_work(
 
     // Device B keeps working on major 2, its snapshot arriving.
     let mut live: LiveQuery<(i32, Option<String>, Option<String>)> = client
-        .watch(items_v2::table.order(items_v2::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("live items");
     loop {
@@ -896,3 +896,10 @@ async fn a_drained_write_settles_with_the_hash_the_client_stored() {
     pump.await.expect("the pump ends on close");
     router.close();
 }
+
+super::support::live_spec!(
+    Items,
+    (i32, Option<String>, Option<String>),
+    connetto_client::LiveQuery<(i32, Option<String>, Option<String>)>,
+    items_v2::table.order(items_v2::id)
+);

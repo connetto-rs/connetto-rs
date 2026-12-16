@@ -5,7 +5,6 @@
 mod common;
 mod harness;
 
-use connetto_client::dsl::Watchable;
 use connetto_client::{ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, LiveQuery};
 use connetto_file_core::{FileId, MimeClass};
 use connetto_wasm_smoke::build::Once;
@@ -24,6 +23,25 @@ use web_sys::{BroadcastChannel, DedicatedWorkerGlobalScope, Response};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PhotosById;
+
+impl connetto_client::LiveSpec for PhotosById {
+    const NAME: &'static str = "photos_by_id";
+    type Row = Photo;
+    type Handle = connetto_client::LiveQuery<Photo>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        photos::table.order(photos::id).select(Photo::as_select())
+    }
+}
+
 diesel::table! {
     photos (id) {
         id -> rosetta_uuid::sql_types::Uuid,
@@ -34,7 +52,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
@@ -164,10 +182,8 @@ async fn an_offline_photo_replays_on_connect_and_flips_available() {
         let _ = pump_done_tx.send(());
     });
 
-    let mut live: LiveQuery<Photo> = photos::table
-        .order(photos::id)
-        .select(Photo::as_select())
-        .live(&client)
+    let mut live: LiveQuery<Photo> = client
+        .live(PhotosById, connetto_client::Lifetime::Element)
         .await
         .expect("photo live query");
 

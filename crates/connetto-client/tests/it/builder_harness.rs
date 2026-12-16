@@ -23,6 +23,13 @@ use connetto_test_harness::{
     with_user,
 };
 use diesel::prelude::*;
+
+super::support::live_spec!(
+    AllOrders,
+    Order,
+    connetto_client::LiveQuery<Order>,
+    orders::table.order(orders::id)
+);
 use tempfile::tempdir;
 
 const PG_DDL: &str = "-- connetto:major 1
@@ -44,7 +51,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -223,7 +230,7 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
         .expect("an anonymous build connects");
     let mut live = client
         .client()
-        .watch::<_, Order>(orders::table.order(orders::id))
+        .live(AllOrders, connetto_client::Lifetime::Element)
         .await
         .expect("watch the synced table");
     until_first_rows(&mut live).await;
@@ -318,7 +325,7 @@ async fn builder_held_credential_reads_the_callers_own_row() {
         .expect("the signed-in build connects");
     let mut live = client
         .client()
-        .watch::<_, Order>(orders::table.order(orders::id))
+        .live(AllOrders, connetto_client::Lifetime::Element)
         .await
         .expect("watch the synced table");
 

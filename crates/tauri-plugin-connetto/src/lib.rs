@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use connetto_client::ClientError;
 use connetto_client::LiveSource;
-use connetto_client::live_wire::{SubscribeRequest, decode, encode};
+use connetto_client::live_wire::{ReleaseRequest, SubscribeRequest, decode, encode};
 use serde::Deserialize;
 use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, JavaScriptChannelId, Request, Response};
 use tauri::plugin::{Builder, TauriPlugin};
@@ -70,7 +70,13 @@ where
     let loading = Arc::clone(&hub);
     let closing = Arc::clone(&hub);
     let plugin = Builder::new("connetto")
-        .invoke_handler(tauri::generate_handler![subscribe, stop, ack])
+        .invoke_handler(tauri::generate_handler![
+            subscribe,
+            release,
+            declarations,
+            stop,
+            ack
+        ])
         .setup(move |app, _api| {
             app.manage(hub);
             Ok(())
@@ -131,6 +137,23 @@ fn subscribe<R: Runtime>(
             }
         }),
     )
+}
+
+/// Release the registered declaration.
+#[tauri::command]
+async fn release(request: Request<'_>, hub: State<'_, Arc<Hub>>) -> Result<(), Refusal> {
+    let request: ReleaseRequest = decode(&request_bytes(request.body())?)?;
+    (hub.start.release)(&request.name, &request.descriptor)?.await?;
+    Ok(())
+}
+
+/// List the stored declarations.
+#[tauri::command]
+async fn declarations(hub: State<'_, Arc<Hub>>) -> Result<Response, Refusal> {
+    let declarations = (hub.start.declarations)().await?;
+    Ok(Response::new(InvokeResponseBody::Raw(encode(
+        &declarations,
+    )?)))
 }
 
 /// End the webview's subscription `id`.

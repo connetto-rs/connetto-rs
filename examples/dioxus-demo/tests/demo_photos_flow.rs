@@ -67,6 +67,29 @@ mod thumbnails {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ThumbnailState {
+    content_id: Vec<u8>,
+}
+
+impl connetto_client::LiveSpec for ThumbnailState {
+    const NAME: &'static str = "thumbnail_state";
+    type Row = Option<String>;
+    type Handle = connetto_client::LiveQuery<Option<String>>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        thumbnails::photos::table
+            .filter(thumbnails::photos::content_id.eq(self.content_id.clone()))
+            .select(thumbnails::photos::thumb_state)
+    }
+}
+
 fn owner() -> rosetta_uuid::Uuid {
     connetto_test_harness::ids::user("alice")
 }
@@ -186,10 +209,11 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     // thumbnail state column (R79 decisions 15 and 17). The watch subscribes
     // before the write that leads to the flip, so the flip cannot be missed.
     let mut thumb_watch: connetto_client::live::LiveQuery<Option<String>> = a
-        .watch(
-            thumbnails::photos::table
-                .filter(thumbnails::photos::content_id.eq(file_id.as_bytes().to_vec()))
-                .select(thumbnails::photos::thumb_state),
+        .live(
+            ThumbnailState {
+                content_id: file_id.as_bytes().to_vec(),
+            },
+            connetto_client::Lifetime::Element,
         )
         .await
         .expect("watch the thumbnail state");
@@ -244,7 +268,12 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     // Device B connects and sees the flip via replication.
     let (b, b_content) =
         connect_device(replica_dir.path(), "device-b", &server, chunk_dir.path()).await;
-    b.pin("photos", "SELECT * FROM photos").await.expect("pin");
+    b.live(
+        connetto_demo_support::PhotosRows,
+        connetto_client::Lifetime::Kept,
+    )
+    .await
+    .expect("keep photos");
     let replica_state = wait_for_replica_state(&b, file_id.as_bytes()).await;
     assert_eq!(
         replica_state.as_deref(),

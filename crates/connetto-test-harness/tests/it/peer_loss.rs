@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use connetto_client::live::{ConnettoClient, LiveQuery};
-use connetto_client::{ClientEvent, NativeClient, NativeTransport};
+use connetto_client::{ClientEvent, Lifetime, NativeClient, NativeTransport};
 use connetto_file_client::{ContentClient, ContentEvent, FileId, FsStore, MimeClass, ReqwestHttp};
 use connetto_server::audit::AuthOp;
 use connetto_server::authn::identity::deterministic_uuid;
@@ -180,7 +180,7 @@ async fn watch_photos(
 ) -> LiveQuery<(Vec<u8>, Option<String>)> {
     client
         .client()
-        .watch(photos::table.select((photos::content_id, photos::content_state)))
+        .live(PhotoStates, Lifetime::Element)
         .await
         .expect("the photos follow")
 }

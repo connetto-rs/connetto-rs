@@ -6,7 +6,6 @@ mod common;
 mod harness;
 mod photo;
 
-use connetto_client::dsl::Watchable;
 use connetto_client::{ConnettoClient, LiveQuery};
 use connetto_wasm_smoke::locks;
 use connetto_wasm_smoke::workers::await_db_worker_ready;
@@ -17,6 +16,27 @@ use wasm_bindgen_futures::spawn_local;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PhotosById;
+
+impl connetto_client::LiveSpec for PhotosById {
+    const NAME: &'static str = "photos_by_id";
+    type Row = photo::Photo;
+    type Handle = connetto_client::LiveQuery<photo::Photo>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        photo::photos::table
+            .order(photo::photos::id)
+            .select(photo::Photo::as_select())
+    }
+}
 
 #[wasm_bindgen_test]
 async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
@@ -48,10 +68,8 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
         let _ = pump_done_tx.send(());
     });
 
-    let mut live: LiveQuery<photo::Photo> = photo::photos::table
-        .order(photo::photos::id)
-        .select(photo::Photo::as_select())
-        .live(&client)
+    let mut live: LiveQuery<photo::Photo> = client
+        .live(PhotosById, connetto_client::Lifetime::Element)
         .await
         .expect("photo live query");
 

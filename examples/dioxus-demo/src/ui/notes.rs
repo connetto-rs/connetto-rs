@@ -14,7 +14,11 @@ pub fn NotesPane() -> Element {
     let ClientSlot(client_slot) = use_context::<ClientSlot>();
     let client = client_slot.read().clone().expect("mounted with a client");
 
-    let notes_live = use_live(&client, support::NotesRows);
+    let notes_live = use_live(
+        &client,
+        support::NotesRows,
+        connetto_client::Lifetime::Element,
+    );
     let rows: Vec<support::Note> = notes_live.value().read().iter().cloned().collect();
     let notes_error = notes_live.error().read().clone();
 

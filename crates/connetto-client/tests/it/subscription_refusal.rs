@@ -35,7 +35,15 @@ diesel::table! {
     }
 }
 
-#[derive(Clone, PartialEq, diesel::Queryable, diesel::Selectable, Debug)]
+#[derive(
+    Clone,
+    PartialEq,
+    diesel::Queryable,
+    diesel::Selectable,
+    Debug,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
@@ -227,7 +235,7 @@ async fn client_over(answers: Vec<Answer>) -> connetto_client::ConnettoClient<Lo
 async fn a_kind_refusal_reaches_the_live_handle_with_the_table_and_the_kind() {
     let client = client_on(not_granting_server("photos", CallerKind::Authenticated)).await;
     let mut photos: LiveQuery<Photo> = client
-        .watch(photos::table.order_by(photos::id))
+        .live(Photos, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
 
@@ -254,7 +262,7 @@ async fn a_kind_refusal_reaches_the_live_handle_with_the_table_and_the_kind() {
 async fn a_refused_subscription_reaches_the_live_handle_error() {
     let client = client_over(vec![Answer::Refuse]).await;
     let mut photos: LiveQuery<Photo> = client
-        .watch(photos::table.order_by(photos::id))
+        .live(Photos, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
 
@@ -280,7 +288,7 @@ async fn a_refused_subscription_reaches_the_live_handle_error() {
 async fn a_schema_refusal_reaches_the_live_handle_error() {
     let client = client_over(vec![Answer::RefuseSchema]).await;
     let mut photos: LiveQuery<Photo> = client
-        .watch(photos::table.order_by(photos::id))
+        .live(Photos, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
 
@@ -297,11 +305,11 @@ async fn a_schema_refusal_reaches_the_live_handle_error() {
 async fn a_refusal_leaves_the_other_handles_waiting() {
     let client = client_over(vec![Answer::Refuse, Answer::Serve]).await;
     let mut refused: LiveQuery<Photo> = client
-        .watch(photos::table.order_by(photos::id))
+        .live(Photos, connetto_client::Lifetime::Element)
         .await
         .expect("watch the refused query");
     let mut served: LiveQuery<Photo> = client
-        .watch(photos::table.filter(photos::content_state.is_not_null()))
+        .live(ReadyPhotos, connetto_client::Lifetime::Element)
         .await
         .expect("watch the served query");
     // The served handle is already waiting when the other refusal lands.
@@ -334,11 +342,11 @@ async fn a_refusal_leaves_the_other_handles_waiting() {
 async fn a_refusal_reaches_value_and_computed_handles() {
     let client = client_over(vec![Answer::Refuse, Answer::Refuse]).await;
     let mut count = client
-        .watch_value::<_, i64>(photos::table.count())
+        .live(PhotoCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the count");
     let mut ids = client
-        .watch_rows::<_, (i64,)>(photos::table.select((photos::id,)))
+        .live(PhotoIds, connetto_client::Lifetime::Element)
         .await
         .expect("watch the computed ids");
     let err = tokio::time::timeout(BOUND, count.changed())
@@ -359,7 +367,7 @@ async fn a_refusal_reaches_value_and_computed_handles() {
 async fn another_non_fatal_detail_refuses_nothing() {
     let client = client_over(vec![Answer::OtherError]).await;
     let mut photos: LiveQuery<Photo> = client
-        .watch(photos::table.order_by(photos::id))
+        .live(Photos, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     tokio::time::timeout(BOUND, photos.changed())
@@ -375,7 +383,7 @@ async fn another_non_fatal_detail_refuses_nothing() {
 async fn a_re_served_subscription_clears_its_refusal() {
     let client = client_over(vec![Answer::RefuseThenServe]).await;
     let mut photos: LiveQuery<Photo> = client
-        .watch(photos::table.order_by(photos::id))
+        .live(Photos, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     tokio::time::timeout(BOUND, photos.changed())
@@ -394,3 +402,31 @@ async fn a_re_served_subscription_clears_its_refusal() {
     assert!(served.is_ok(), "the re-served snapshot clears the refusal");
     assert_eq!(photos.rows().len(), 1, "the served row reached the handle");
 }
+
+super::support::live_spec!(
+    Photos,
+    Photo,
+    connetto_client::LiveQuery<Photo>,
+    photos::table.order_by(photos::id)
+);
+
+super::support::live_spec!(
+    ReadyPhotos,
+    Photo,
+    connetto_client::LiveQuery<Photo>,
+    photos::table.filter(photos::content_state.is_not_null())
+);
+
+super::support::live_spec!(
+    PhotoCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    connetto_client::Scalar::new(photos::table.count())
+);
+
+super::support::live_spec!(
+    PhotoIds,
+    (i64,),
+    connetto_client::LiveRows<(i64,)>,
+    connetto_client::Rows::new(photos::table.select((photos::id,)))
+);

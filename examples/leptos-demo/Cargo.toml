@@ -35,6 +35,7 @@ web = [
 # demo's query descriptors and rows, which the client feature holds.
 tauri = [
     "connetto-demo-support/client",
+    "dep:connetto-client",
     "dep:connetto-tauri-page",
     "dep:serde",
     "dep:serde-wasm-bindgen",
@@ -103,6 +104,7 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [dev-dependencies]
+connetto-core = { path = "../../crates/connetto-core", default-features = false }
 wasm-bindgen-test = "0.3"
 futures-channel = "0.3"
 serde_json = "1"

@@ -15,7 +15,11 @@ pub fn ProductsPane() -> Element {
     let ClientSlot(client_slot) = use_context::<ClientSlot>();
     let client = client_slot.read().clone().expect("mounted with a client");
 
-    let products_live = use_live(&client, support::ProductsByName);
+    let products_live = use_live(
+        &client,
+        support::ProductsByName,
+        connetto_client::Lifetime::Element,
+    );
     let rows: Vec<support::Product> = products_live.value().read().iter().cloned().collect();
     let rows_error = products_live.error().read().clone();
 

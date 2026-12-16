@@ -16,6 +16,62 @@ use connetto_core::messages::{
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use diesel::prelude::*;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ItemById(i32);
+
+impl connetto_client::LiveSpec for ItemById {
+    const NAME: &'static str = "ItemById";
+    type Row = Item;
+    type Handle = connetto_client::LiveQuery<Item>;
+
+    fn query<TransportType>(
+        &self,
+    ) -> impl connetto_client::Watchable<TransportType, Self::Row, Handle = Self::Handle>
+    + use<TransportType>
+    where
+        TransportType:
+            connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        TransportType::Error: core::fmt::Display,
+    {
+        items::table.filter(items::id.eq(self.0))
+    }
+}
+
+super::support::live_spec!(
+    ItemIds,
+    i32,
+    connetto_client::LiveQuery<i32>,
+    items::table.select(items::id)
+);
+super::support::live_spec!(
+    ItemCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    items::table.count()
+);
+super::support::live_spec!(
+    LabelCounts,
+    (Option<String>, i64),
+    connetto_client::LiveGroups<Option<String>, i64>,
+    connetto_client::Groups::new(
+        items::table
+            .group_by(items::label)
+            .select((items::label, diesel::dsl::count_star()))
+    )
+);
+super::support::live_spec!(
+    ComputedIds,
+    (i32,),
+    connetto_client::LiveRows<(i32,)>,
+    connetto_client::Rows::new(items::table.select((items::id,)))
+);
+super::support::live_spec!(
+    AllItems,
+    Item,
+    connetto_client::LiveQuery<Item>,
+    items::table.order(items::id)
+);
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use std::collections::VecDeque;
 use std::future::ready;
@@ -355,25 +411,29 @@ async fn a_return_beyond_the_grace_locks_and_refuses() {
     );
     assert!(
         matches!(
-            client.pin("pin", "SELECT id FROM items").await,
+            client.live(ItemIds, connetto_client::Lifetime::Kept).await,
             Err(ClientError::Locked)
         ),
-        "pins are refused while locked"
+        "kept declarations are refused while locked"
     );
     assert!(
-        matches!(client.unpin("pin").await, Err(ClientError::Locked)),
-        "unpins are refused while locked"
+        matches!(client.release(&ItemIds).await, Err(ClientError::Locked)),
+        "releases are refused while locked"
     );
     assert!(
         matches!(
-            client.watch::<_, i32>(items::table.select(items::id)).await,
+            client
+                .live(ItemIds, connetto_client::Lifetime::Element)
+                .await,
             Err(ClientError::Locked)
         ),
         "watches are refused while locked"
     );
     assert!(
         matches!(
-            client.watch_value::<_, i64>(items::table.count()).await,
+            client
+                .live(ItemCount, connetto_client::Lifetime::Element)
+                .await,
             Err(ClientError::Locked)
         ),
         "value watches are refused while locked"
@@ -381,11 +441,7 @@ async fn a_return_beyond_the_grace_locks_and_refuses() {
     assert!(
         matches!(
             client
-                .watch_groups::<_, Option<String>, i64>(
-                    items::table
-                        .group_by(items::label)
-                        .select((items::label, diesel::dsl::count_star())),
-                )
+                .live(LabelCounts, connetto_client::Lifetime::Element)
                 .await,
             Err(ClientError::Locked)
         ),
@@ -394,7 +450,7 @@ async fn a_return_beyond_the_grace_locks_and_refuses() {
     assert!(
         matches!(
             client
-                .watch_rows::<_, (i32,)>(items::table.select((items::id,)))
+                .live(ComputedIds, connetto_client::Lifetime::Element)
                 .await,
             Err(ClientError::Locked)
         ),
@@ -608,7 +664,16 @@ async fn a_relayed_gate_state_locks_a_mechanismless_tab() {
 }
 
 /// A row of the `items` table.
-#[derive(Queryable, Selectable, Identifiable, Debug, PartialEq, Clone)]
+#[derive(
+    Queryable,
+    Selectable,
+    Identifiable,
+    Debug,
+    PartialEq,
+    Clone,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[diesel(table_name = items)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Item {
@@ -728,7 +793,7 @@ async fn a_locked_handle_keeps_old_rows_and_wakes_once_after_unlock() {
     unlock_gate(&client, &mut events, &mechanism).await;
 
     let mut query = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(AllItems, connetto_client::Lifetime::Element)
         .await
         .expect("watch the synced table");
     client
@@ -818,8 +883,7 @@ async fn a_locked_handle_keeps_old_rows_and_wakes_once_after_unlock() {
     );
 }
 
-/// A gated launch starts locked: `with_conn` and pins are refused with
-/// `Locked` until the mechanism approves the launch's prompt.
+/// A gated launch refuses reads and kept declarations until approval.
 #[tokio::test]
 async fn a_gated_launch_refuses_with_conn_until_approval() {
     let (client, _script) = client().await;
@@ -838,10 +902,10 @@ async fn a_gated_launch_refuses_with_conn_until_approval() {
     );
     assert!(
         matches!(
-            client.pin("pin", "SELECT id FROM items").await,
+            client.live(ItemIds, connetto_client::Lifetime::Kept).await,
             Err(ClientError::Locked)
         ),
-        "a gated launch refuses pins until approval"
+        "a gated launch refuses kept declarations until approval"
     );
     assert_eq!(mechanism.asks(), 0, "the launch prompt is not asked yet");
 
@@ -988,10 +1052,9 @@ async fn a_zero_grace_rechecks_a_return_that_measures_no_time_away() {
     );
 }
 
-/// A locked gate refuses a pinned insert and a watched update before either
-/// writes anything.
+/// A locked gate refuses a kept insert and a watched update before writing.
 #[tokio::test]
-async fn a_locked_gate_refuses_pinned_inserts_and_watched_updates_before_writing() {
+async fn a_locked_gate_refuses_kept_inserts_and_watched_updates_before_writing() {
     let (client, _script) = client().await;
     client
         .with_conn(|conn| {
@@ -1009,11 +1072,15 @@ async fn a_locked_gate_refuses_pinned_inserts_and_watched_updates_before_writing
     assert!(
         matches!(
             client
-                .insert_pinned::<_, Item, i32>("pin", items::label.eq("new"))
+                .insert_live(
+                    items::label.eq("new"),
+                    |row: &Item| ItemById(row.id),
+                    connetto_client::Lifetime::Kept
+                )
                 .await,
             Err(ClientError::Locked)
         ),
-        "a pinned insert is refused while locked"
+        "a kept insert is refused while locked"
     );
     assert!(
         matches!(
@@ -1121,7 +1188,7 @@ async fn a_locked_value_handle_keeps_its_value_until_the_unlock() {
     unlock_gate(&client, &mut events, &mechanism).await;
 
     let mut count = client
-        .watch_value::<_, i64>(items::table.count())
+        .live(ItemCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the count");
     let wire = script.last_subscribed();

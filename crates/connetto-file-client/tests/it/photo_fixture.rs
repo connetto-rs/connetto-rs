@@ -6,7 +6,10 @@ use std::marker::PhantomData;
 
 use connetto_client::live::ConnettoClient;
 use connetto_client::reconnect::ReconnectPolicy;
-use connetto_client::{ClientBuilder, Gate, Grant, HeldCredential, MemoryRefreshStore, SyncSchema};
+use connetto_client::{
+    ClientBuilder, Gate, Grant, HeldCredential, LiveQuery, LiveSpec, MemoryRefreshStore,
+    SyncSchema, Watchable,
+};
 use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::Transport;
 use connetto_core::transport::LoopbackTransport;
@@ -46,6 +49,30 @@ diesel::table! {
         content_state -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
         /// Optimistic concurrency column.
         edited_at -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
+    }
+}
+
+/// All photo entries on the replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Photos;
+
+impl LiveSpec for Photos {
+    const NAME: &'static str = "photos";
+    type Row = (
+        i32,
+        Option<String>,
+        Option<Vec<u8>>,
+        Option<String>,
+        Option<String>,
+    );
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        photos::table
     }
 }
 

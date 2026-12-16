@@ -1,7 +1,7 @@
 //! R15 step 6: the typed write-and-keep surface.
 //!
-//! `insert_watched`, `insert_pinned`, and `update_watched` compose a write with
-//! keeping its row: the table is inferred from the row type and the primary key
+//! `insert_watched`, `insert_live`, and `update_watched` retain the written row.
+//! The table is inferred from the row type and the primary key
 //! read back through the row's `Identifiable` impl. Driven offline while the
 //! pump redials, so the write stays local and the assertions read the
 //! client's own replica.
@@ -45,7 +45,16 @@ struct NewOrder {
     status: String,
 }
 
-#[derive(Queryable, Selectable, Identifiable, Debug, Clone, PartialEq)]
+#[derive(
+    Queryable,
+    Selectable,
+    Identifiable,
+    Debug,
+    Clone,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -322,26 +331,45 @@ async fn insert_watched_tracks_the_written_row() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn insert_pinned_pins_the_written_row() {
+async fn insert_live_keeps_the_written_row() {
     let client = offline_client().await;
-    let row: Order = client
+    let (row, handle) = client
         .client()
-        .insert_pinned::<NewOrder, Order, i64>(
-            "keeper",
+        .insert_live(
             NewOrder {
                 id: 7,
                 price: 1.0,
                 quantity: 1,
-                status: "pinned".to_owned(),
+                status: "kept".to_owned(),
             },
+            |row: &Order| OrderById { id: row.id },
+            connetto_client::Lifetime::Kept,
         )
         .await
-        .expect("insert_pinned");
+        .expect("insert live row");
     assert_eq!(row.id, 7);
+    assert_eq!(handle.rows(), vec![row]);
+    drop(handle);
 
-    let pins = client.client().pins().await.expect("pins");
-    assert_eq!(pins.len(), 1, "exactly one pin was recorded");
-    assert_eq!(pins[0].0, "keeper", "under the chosen name");
+    let declarations = client.client().declarations().await.expect("declarations");
+    assert_eq!(
+        declarations.len(),
+        1,
+        "exactly one declaration was recorded"
+    );
+    assert_eq!(
+        declarations[0],
+        ("order_by_id".to_owned(), r#"{"id":7}"#.to_owned())
+    );
+    client
+        .client()
+        .release(&OrderById { id: 7 })
+        .await
+        .expect("release");
+    assert_eq!(
+        client.client().declarations().await.expect("declarations"),
+        []
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -378,4 +406,25 @@ async fn update_watched_returns_the_updated_row() {
         vec![row],
         "the live query holds the updated row"
     );
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OrderById {
+    id: i64,
+}
+
+impl connetto_client::LiveSpec for OrderById {
+    const NAME: &'static str = "order_by_id";
+    type Row = Order;
+    type Handle = connetto_client::LiveQuery<Order>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.filter(orders::id.eq(self.id))
+    }
 }

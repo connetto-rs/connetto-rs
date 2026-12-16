@@ -21,6 +21,33 @@ use connetto_core::traits::{IncomingFrame, MaybeSend, ReplicaKeyStore, Transport
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use tokio::sync::{oneshot, watch};
 
+macro_rules! live_spec {
+    ($name:ident, $row:ty, $handle:ty, $query:expr) => {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct $name;
+
+        impl connetto_client::LiveSpec for $name {
+            const NAME: &'static str = stringify!($name);
+            type Row = $row;
+            type Handle = $handle;
+
+            fn query<TransportType>(
+                &self,
+            ) -> impl connetto_client::Watchable<TransportType, Self::Row, Handle = Self::Handle>
+            + use<TransportType>
+            where
+                TransportType:
+                    connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+                TransportType::Error: core::fmt::Display,
+            {
+                $query
+            }
+        }
+    };
+}
+
+pub(crate) use live_spec;
+
 /// A gate mechanism that stays locked and asks a prompt the test holds.
 #[derive(Clone)]
 pub struct LockedMechanism {

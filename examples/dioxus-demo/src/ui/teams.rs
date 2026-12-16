@@ -63,7 +63,11 @@ pub(crate) fn TeamNotesPanel(parts: SessionParts) -> Element {
     let client = parts.0.client.clone();
 
     // The teams the account's roster names, the picker's source.
-    let teams_live = use_live(&client, support::TeamsOfAccount);
+    let teams_live = use_live(
+        &client,
+        support::TeamsOfAccount,
+        connetto_client::Lifetime::Element,
+    );
     let teams: Vec<String> = teams_live.value().read().iter().cloned().collect();
     let mut team = use_first_team(teams_live.value());
 
@@ -189,9 +193,17 @@ pub(crate) fn TeamNotesPanel(parts: SessionParts) -> Element {
 fn TeamNotes(parts: SessionParts, team: String) -> Element {
     let client = parts.0.client.clone();
     let author = parts.0.native.session().map(|session| *session.user_id());
-    let notes_live = use_live(&client, support::TeamNotesFor { team: team.clone() });
+    let notes_live = use_live(
+        &client,
+        support::TeamNotesFor { team: team.clone() },
+        connetto_client::Lifetime::Element,
+    );
     // The team's roster rows, which the replica settles a peer's note against.
-    let members_live = use_live(&client, support::TeamMembersOf { team: team.clone() });
+    let members_live = use_live(
+        &client,
+        support::TeamMembersOf { team: team.clone() },
+        connetto_client::Lifetime::Element,
+    );
     // The notes' lines, the peer rows marked provisional off the provenance.
     let note_lines: Signal<Vec<(support::TeamNote, Option<String>)>> = use_signal(Vec::new);
     {

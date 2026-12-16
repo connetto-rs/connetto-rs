@@ -6,7 +6,9 @@
 
 use std::collections::BTreeSet;
 
-use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection};
+use connetto_client::{
+    ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, Lifetime, LiveQuery, SyncTuning,
+};
 use connetto_core::Cursor;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, HandshakeAck, LivePatch,
@@ -37,6 +39,97 @@ diesel::table! {
         /// A column a filter reads.
         quantity -> BigInt,
     }
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct HeldOrders(i64);
+
+impl connetto_client::LiveSpec for HeldOrders {
+    const NAME: &'static str = "held_orders";
+    type Row = (i64, i64);
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<TransportType>(
+        &self,
+    ) -> impl connetto_client::Watchable<TransportType, Self::Row, Handle = Self::Handle>
+    + use<TransportType>
+    where
+        TransportType: Transport + connetto_core::traits::MaybeSend + 'static,
+        TransportType::Error: core::fmt::Display,
+    {
+        orders::table.filter(orders::quantity.gt(self.0))
+    }
+}
+
+/// Follow `spec` for `lifetime` and answer the subscription it sends with a
+/// snapshot of `ids`, returning the handle and the subscription's id.
+async fn live_holding(
+    client: &ConnettoClient<LoopbackTransport>,
+    server: &mut LoopbackTransport,
+    spec: HeldOrders,
+    lifetime: Lifetime,
+    ids: &[i64],
+    cursor: u8,
+) -> (LiveQuery<(i64, i64)>, String) {
+    let mut events = client.events();
+    let live = client.live(spec, lifetime).await.expect("declare");
+    let sub_id = loop {
+        match server.recv().await.expect("the client's next frame") {
+            Some(IncomingFrame::Control(ControlMessage::Subscribe(subscribe))) => {
+                break subscribe.sub_id;
+            }
+            Some(_) => {}
+            None => panic!("the client closed before subscribing"),
+        }
+    };
+    server
+        .send_control(ControlMessage::SnapshotBegin(SnapshotBegin {
+            sub_id: sub_id.clone(),
+        }))
+        .await
+        .expect("snapshot begin");
+    server
+        .send_bulk(BulkMessage::SnapshotPatch(SnapshotPatch::new(
+            &sub_id,
+            inserts("orders", ids).compressed(),
+        )))
+        .await
+        .expect("snapshot patch");
+    server
+        .send_control(ControlMessage::SnapshotEnd(SnapshotEnd {
+            sub_id: sub_id.clone(),
+            cursor: Cursor::new(vec![0, 0, 0, 0, 0, 0, 0, cursor]),
+        }))
+        .await
+        .expect("snapshot end");
+    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                events.recv().await.expect("snapshot event"),
+                ClientEvent::SnapshotEnd { sub_id: ended, .. } if ended == sub_id
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("snapshot within the bound");
+    (live, sub_id)
+}
+
+async fn released(events: &mut tokio::sync::broadcast::Receiver<ClientEvent>, sub_id: &str) {
+    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                events.recv().await.expect("release event"),
+                ClientEvent::WatchReleased { sub_id: ended } if ended == sub_id
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("release within the bound");
 }
 
 /// One holding as the replica stores it: holder, table, key.
@@ -213,6 +306,10 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) async fn connected() -> Self {
+        Self::connected_with_tuning(SyncTuning::default()).await
+    }
+
+    async fn connected_with_tuning(tuning: SyncTuning) -> Self {
         let (mut server, client_end) = loopback();
         let acked = tokio::spawn(async move {
             ack_handshake(&mut server).await;
@@ -222,6 +319,7 @@ impl Session {
             super::support::bundle(DDL),
             super::support::Once::new(client_end),
         )
+        .with_tuning(tuning)
         .signed_in(super::support::held("holdings"))
         .connect_driven()
         .await
@@ -655,43 +753,102 @@ async fn a_watch_whose_grace_ran_out_holds_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unsubscribe_or_an_unpin_releases_that_subscriptions_holdings() {
-    let mut s = Session::connected().await;
-    s.holding("a", ORDERS, "orders", &[1]).await;
-    s.holding("b", ORDERS, "orders", &[1]).await;
-    s.holding("k", ORDERS, "orders", &[1]).await;
-    s.conn
-        .pin_subscription("keep", "k", &SubscriptionSpec::new(ORDERS))
-        .expect("pin");
-
-    s.conn.unsubscribe("a").await.expect("unsubscribe");
+async fn an_element_drop_or_a_kept_release_releases_only_its_holdings() {
+    let Session {
+        conn, mut server, ..
+    } = Session::connected_with_tuning(
+        SyncTuning::default().with_watch_grace(core::time::Duration::ZERO),
+    )
+    .await;
+    let (client, pump) = ConnettoClient::with_pump(conn);
+    let pump = tokio::spawn(pump);
+    let mut events = client.events();
+    let (first, first_id) = live_holding(
+        &client,
+        &mut server,
+        HeldOrders(-2),
+        Lifetime::Element,
+        &[1],
+        1,
+    )
+    .await;
+    let (second, second_id) = live_holding(
+        &client,
+        &mut server,
+        HeldOrders(-1),
+        Lifetime::Element,
+        &[1],
+        2,
+    )
+    .await;
+    let (kept, kept_id) =
+        live_holding(&client, &mut server, HeldOrders(0), Lifetime::Kept, &[1], 3).await;
+    drop(first);
+    released(&mut events, &first_id).await;
     assert_eq!(
-        holdings(&mut s.conn),
-        held(&[("b", "orders", &[1]), ("k", "orders", &[1])])
+        client.with_conn(holdings).await.expect("holdings"),
+        held(&[(&second_id, "orders", &[1]), (&kept_id, "orders", &[1])])
     );
-    s.conn.unpin_subscription("keep").expect("unpin");
-    assert_eq!(holdings(&mut s.conn), held(&[("b", "orders", &[1])]));
+    drop(kept);
+    released(&mut events, &kept_id).await;
+    assert_eq!(
+        client.with_conn(holdings).await.expect("holdings"),
+        held(&[(&second_id, "orders", &[1]), (&kept_id, "orders", &[1])]),
+        "the declaration holds its subscription past its last handle"
+    );
+    client.release(&HeldOrders(0)).await.expect("release kept");
+    assert_eq!(
+        client.with_conn(holdings).await.expect("holdings"),
+        held(&[(&second_id, "orders", &[1])])
+    );
+    drop((second, client, server));
+    pump.await.expect("pump ends");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_repinned_name_leaves_the_old_subscription_a_watch_with_its_holdings() {
-    let mut s = Session::connected().await;
-    s.holding("k1", ORDERS, "orders", &[1]).await;
-    s.conn
-        .pin_subscription("keep", "k1", &SubscriptionSpec::new(ORDERS))
-        .expect("pin k1");
-    let narrower = "SELECT * FROM orders WHERE quantity > 1";
-    s.holding("k2", narrower, "orders", &[2]).await;
-    s.conn
-        .pin_subscription("keep", "k2", &SubscriptionSpec::new(narrower))
-        .expect("pin k2");
+async fn releasing_one_declaration_preserves_an_element_and_another_declaration() {
+    let Session {
+        conn, mut server, ..
+    } = Session::connected_with_tuning(
+        SyncTuning::default().with_watch_grace(core::time::Duration::ZERO),
+    )
+    .await;
+    let (client, pump) = ConnettoClient::with_pump(conn);
+    let pump = tokio::spawn(pump);
+    let mut events = client.events();
+    let (element, first_id) = live_holding(
+        &client,
+        &mut server,
+        HeldOrders(0),
+        Lifetime::Element,
+        &[1],
+        1,
+    )
+    .await;
+    let first_kept = client
+        .live(HeldOrders(0), Lifetime::Kept)
+        .await
+        .expect("keep first");
+    let (second_kept, second_id) =
+        live_holding(&client, &mut server, HeldOrders(1), Lifetime::Kept, &[2], 2).await;
+    drop(first_kept);
+    client
+        .release(&HeldOrders(0))
+        .await
+        .expect("release first declaration");
     assert_eq!(
-        holdings(&mut s.conn),
-        held(&[("k1", "orders", &[1]), ("k2", "orders", &[2])]),
-        "the old subscription falls back to a held watch"
+        client.with_conn(holdings).await.expect("holdings"),
+        held(&[(&first_id, "orders", &[1]), (&second_id, "orders", &[2])]),
+        "the element still holds the first subscription"
     );
-    s.conn.unsubscribe("k1").await.expect("end the old one");
-    assert_eq!(holdings(&mut s.conn), held(&[("k2", "orders", &[2])]));
+    drop(element);
+    released(&mut events, &first_id).await;
+    assert_eq!(
+        client.with_conn(holdings).await.expect("holdings"),
+        held(&[(&second_id, "orders", &[2])])
+    );
+    drop((second_kept, client, server));
+    pump.await.expect("pump ends");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

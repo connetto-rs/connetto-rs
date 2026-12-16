@@ -101,7 +101,9 @@ fn spawn_follow(
     let following = tokio::spawn(follow(
         client.clone(),
         AllItems,
-        move |rows| {
+        connetto_client::Lifetime::Element,
+        move |rows, retirement| {
+            assert_eq!(retirement, None);
             snapshot_sender
                 .send(rows)
                 .expect("the test holds the receiver");

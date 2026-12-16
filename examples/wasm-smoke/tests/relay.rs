@@ -16,7 +16,6 @@
 
 mod common;
 
-use connetto_client::dsl::Watchable;
 use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, LiveQuery};
 use connetto_core::{Transport, loopback};
 use connetto_wasm_smoke::build::{self, Once};
@@ -28,6 +27,44 @@ use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 use web_sys::MessagePort;
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OrdersById;
+
+impl connetto_client::LiveSpec for OrdersById {
+    const NAME: &'static str = "orders_by_id";
+    type Row = Order;
+    type Handle = connetto_client::LiveQuery<Order>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.order(orders::id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct NotesById;
+
+impl connetto_client::LiveSpec for NotesById {
+    const NAME: &'static str = "notes_by_id";
+    type Row = Note;
+    type Handle = connetto_client::LiveQuery<Note>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        notes::table.order(notes::id)
+    }
+}
 
 /// The replica schema: `orders` is the server-synced table, `notes` exists
 /// only in the worker replica and the tab mirrors, giving the routing tests a
@@ -50,7 +87,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -60,7 +97,7 @@ struct Order {
     created_at: String,
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = notes)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Note {
@@ -181,14 +218,12 @@ async fn relay_serves_generic_snapshots_and_routes_live_patches() {
         .expect("tab connect through relay");
     let tab = running.client().clone();
     wasm_bindgen_futures::spawn_local(pump);
-    let mut orders_live: LiveQuery<Order> = orders::table
-        .order(orders::id)
-        .live(&tab)
+    let mut orders_live: LiveQuery<Order> = tab
+        .live(OrdersById, connetto_client::Lifetime::Element)
         .await
         .expect("typed orders live query in the tab");
-    let mut notes_live: LiveQuery<Note> = notes::table
-        .order(notes::id)
-        .live(&tab)
+    let mut notes_live: LiveQuery<Note> = tab
+        .live(NotesById, connetto_client::Lifetime::Element)
         .await
         .expect("typed notes live query in the tab");
 

@@ -38,7 +38,11 @@ fn Screen(view: RwSignal<View>) -> impl IntoView {
     if view.with_untracked(|state| state.attached && state.identity.is_some())
         && let Some(source) = platform::source()
     {
-        let names = use_live(&source, support::UserNames);
+        let names = use_live(
+            &source,
+            support::UserNames,
+            connetto_client::Lifetime::Element,
+        );
         provide_context(Memo::new(move |_| {
             names.value().with(|rows| {
                 rows.iter()
@@ -438,10 +442,26 @@ fn Dashboard(view: RwSignal<View>) -> impl IntoView {
 /// living in the shared store.
 #[component]
 fn Panes(view: RwSignal<View>, source: Source) -> impl IntoView {
-    let orders = use_live(&source, support::OrdersNewestFirst);
-    let notes = use_live(&source, support::NotesRows);
-    let photos = use_live(&source, support::PhotosRows);
-    let products = use_live(&source, support::ProductsByName);
+    let orders = use_live(
+        &source,
+        support::OrdersNewestFirst,
+        connetto_client::Lifetime::Element,
+    );
+    let notes = use_live(
+        &source,
+        support::NotesRows,
+        connetto_client::Lifetime::Element,
+    );
+    let photos = use_live(
+        &source,
+        support::PhotosRows,
+        connetto_client::Lifetime::Element,
+    );
+    let products = use_live(
+        &source,
+        support::ProductsByName,
+        connetto_client::Lifetime::Element,
+    );
     Effect::new(move |_| {
         orders.value().track();
         notes.value().track();
@@ -556,8 +576,16 @@ fn OrdersPane(
     source: Source,
     orders: UseLive<Vec<support::Order>>,
 ) -> impl IntoView {
-    let count = use_live(&source, support::OrdersCount);
-    let groups = use_live(&source, support::OrdersCountsByQuantity);
+    let count = use_live(
+        &source,
+        support::OrdersCount,
+        connetto_client::Lifetime::Element,
+    );
+    let groups = use_live(
+        &source,
+        support::OrdersCountsByQuantity,
+        connetto_client::Lifetime::Element,
+    );
     let rows = keyed(orders.value(), |row: &support::Order| row.id);
     let no_identity = move || view.with(|v| v.identity.as_deref().is_none_or(str::is_empty));
     let has_rows = move || orders.value().with(|rows| !rows.is_empty());
@@ -1174,7 +1202,11 @@ fn NearbyPane(view: RwSignal<View>) -> impl IntoView {
 /// It stands beside the nearby panel and syncs through the server.
 #[component]
 fn TeamNotesPane(view: RwSignal<View>, source: Source) -> impl IntoView {
-    let roster = use_live(&source, support::TeamsOfAccount);
+    let roster = use_live(
+        &source,
+        support::TeamsOfAccount,
+        connetto_client::Lifetime::Element,
+    );
     // The team picker's text, the team the panel reads and writes.
     let team_input = RwSignal::new(String::new());
     // Fill the picker with the roster's first team while it stands empty, so
@@ -1252,8 +1284,16 @@ fn TeamNotesPane(view: RwSignal<View>, source: Source) -> impl IntoView {
 /// or a provisional event arrives.
 #[component]
 fn TeamNotes(view: RwSignal<View>, source: Source, team: String) -> impl IntoView {
-    let members = use_live(&source, support::TeamMembersOf { team: team.clone() });
-    let notes = use_live(&source, support::TeamNotesFor { team: team.clone() });
+    let members = use_live(
+        &source,
+        support::TeamMembersOf { team: team.clone() },
+        connetto_client::Lifetime::Element,
+    );
+    let notes = use_live(
+        &source,
+        support::TeamNotesFor { team: team.clone() },
+        connetto_client::Lifetime::Element,
+    );
     let note_body = RwSignal::new(String::new());
     let ids = Memo::new(move |_| {
         notes.value().with(|rows| {

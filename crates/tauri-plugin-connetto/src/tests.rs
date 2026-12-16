@@ -99,28 +99,29 @@ impl LiveSpec for Whole {
 }
 
 /// One spec's published answer, encoded.
-type Answer = watch::Sender<Vec<u8>>;
+type Answer = watch::Sender<(Vec<u8>, Option<connetto_client::Retirement>)>;
 
 /// A source whose answers the test publishes, one per spec name.
 #[derive(Clone, Default)]
 struct Scripted {
     answers: Arc<Mutex<HashMap<&'static str, Answer>>>,
+    declarations: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Scripted {
-    fn answer<Spec: LiveSpec>(&self) -> watch::Sender<Vec<u8>> {
+    fn answer<Spec: LiveSpec>(&self) -> Answer {
         self.answers
             .lock()
             .expect("no test thread panics holding the answers")
             .entry(Spec::NAME)
-            .or_insert_with(|| watch::channel(Vec::new()).0)
+            .or_insert_with(|| watch::channel((Vec::new(), None)).0)
             .clone()
     }
 
     /// Answer every follower of `Spec` with `rows`.
     fn publish<Spec: LiveSpec<Row = Item>>(&self, rows: &[Item]) {
         self.answer::<Spec>()
-            .send_replace(encode(rows).expect("items encode"));
+            .send_replace((encode(rows).expect("items encode"), None));
     }
 
     /// End every feed of `Spec`, failing its followers.
@@ -142,7 +143,7 @@ impl Scripted {
 
 /// A feed of [`Scripted`].
 struct Feed<Spec> {
-    answer: watch::Receiver<Vec<u8>>,
+    answer: watch::Receiver<(Vec<u8>, Option<connetto_client::Retirement>)>,
     spec: PhantomData<fn() -> Spec>,
 }
 
@@ -150,7 +151,7 @@ impl<Spec: LiveSpec> LiveHandle for Feed<Spec> {
     type Snapshot = LiveSnapshot<Spec>;
 
     fn snapshot(&self) -> Self::Snapshot {
-        decode(&self.answer.borrow()).expect("the test publishes this spec's snapshots")
+        decode(&self.answer.borrow().0).expect("the test publishes this spec's snapshots")
     }
 
     async fn changed(&mut self) -> Result<(), ClientError> {
@@ -163,15 +164,51 @@ impl<Spec: LiveSpec> LiveHandle for Feed<Spec> {
     fn sub_id(&self) -> &str {
         Spec::NAME
     }
+
+    fn retirement(&self) -> Option<connetto_client::Retirement> {
+        self.answer.borrow().1
+    }
 }
 
 impl LiveSource for Scripted {
     type Feed<Spec: LiveSpec> = Feed<Spec>;
 
+    fn release<'source, Spec: LiveSpec>(
+        &'source self,
+        spec: &'source Spec,
+    ) -> impl Future<Output = Result<(), ClientError>> + MaybeSend + 'source {
+        let key = serde_json::to_string(spec).expect("spec serializes");
+        self.declarations
+            .lock()
+            .expect("declarations lock")
+            .retain(|(name, stored)| name != Spec::NAME || stored != &key);
+        core::future::ready(Ok(()))
+    }
+
+    fn declarations(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, ClientError>> + MaybeSend + '_ {
+        core::future::ready(Ok(self
+            .declarations
+            .lock()
+            .expect("declarations lock")
+            .clone()))
+    }
+
     fn subscribe<Spec: LiveSpec>(
         &self,
-        _spec: Spec,
+        spec: Spec,
+        lifetime: connetto_client::Lifetime,
     ) -> impl Future<Output = Result<Feed<Spec>, ClientError>> + MaybeSend + '_ {
+        if matches!(
+            lifetime,
+            connetto_client::Lifetime::Kept | connetto_client::Lifetime::Waking(_)
+        ) {
+            self.declarations.lock().expect("declarations lock").push((
+                Spec::NAME.to_owned(),
+                serde_json::to_string(&spec).expect("spec serializes"),
+            ));
+        }
         let answer = self.answer::<Spec>().subscribe();
         async move {
             Ok(Feed {
@@ -195,6 +232,57 @@ fn start(source: Option<Scripted>) -> Start {
 
 fn hub(source: Option<Scripted>) -> Hub {
     Hub::new(start(source))
+}
+
+#[tokio::test]
+async fn registered_declarations_are_kept_listed_and_released() {
+    let source = Scripted::default();
+    source.publish::<Whole>(&[item(1, "a")]);
+    let commands = start(Some(source));
+    let descriptor = encode(&Whole).expect("spec encodes");
+    let feed = (commands.subscribe)(Whole::NAME, &descriptor, connetto_client::Lifetime::Kept)
+        .expect("registered")
+        .await
+        .expect("subscribed");
+    drop(feed);
+    assert_eq!(
+        (commands.declarations)().await.expect("listed"),
+        vec![(Whole::NAME.to_owned(), "null".to_owned())]
+    );
+    (commands.release)(Whole::NAME, &descriptor)
+        .expect("registered")
+        .await
+        .expect("released");
+    assert_eq!((commands.declarations)().await.expect("listed"), []);
+    assert!(matches!(
+        (commands.release)("missing", &descriptor),
+        Err(Refusal::Unregistered(_))
+    ));
+}
+
+#[tokio::test]
+async fn retirement_without_row_changes_is_forwarded_after_acknowledgement() {
+    let source = Scripted::default();
+    source.publish::<Keyed>(&[item(1, "a")]);
+    let hub = hub(Some(source.clone()));
+    let mut page = Page::subscribe(&hub, "page", "window", 1, &Keyed).expect("registered");
+    let first = page.next().await;
+    assert_eq!(first.retirement, None);
+    let cause = connetto_client::Retirement::Retired(connetto_core::messages::DurableCause::Denied);
+    source
+        .answer::<Keyed>()
+        .send_modify(|answer| answer.1 = Some(cause));
+    hub.ack("page", 1, first.seq);
+    let retired = page.next().await;
+    assert_eq!(retired.retirement, Some(cause));
+    assert_eq!(retired.body, first.body);
+    source
+        .answer::<Keyed>()
+        .send_modify(|answer| answer.1 = None);
+    hub.ack("page", 1, retired.seq);
+    let cleared = page.next().await;
+    assert_eq!(cleared.retirement, None);
+    assert_eq!(cleared.body, first.body);
 }
 
 /// The page side of one subscription, which receives its messages and keeps
@@ -222,6 +310,7 @@ impl Page {
                 name: Spec::NAME.to_owned(),
                 descriptor: ByteBuf::from(encode(spec).expect("specs encode")),
                 channel: String::from("__CHANNEL__:1"),
+                lifetime: connetto_client::Lifetime::Element,
             },
             Box::new(move |message| {
                 let _ = outlet.send(message);
@@ -500,8 +589,12 @@ fn settle(forwarding: &mut Pin<Box<impl Future<Output = ()>>>) {
 fn a_page_that_stops_acknowledging_holds_one_message() {
     let source = Scripted::default();
     source.publish::<Keyed>(&[item(1, "a")]);
-    let starting = start(Some(source.clone()))(Keyed::NAME, &encode(&Keyed).expect("specs encode"))
-        .expect("keyed is registered");
+    let starting = (start(Some(source.clone())).subscribe)(
+        Keyed::NAME,
+        &encode(&Keyed).expect("specs encode"),
+        connetto_client::Lifetime::Element,
+    )
+    .expect("keyed is registered");
     let (outlet, mut messages) = mpsc::unbounded_channel();
     let (acks, acknowledged) = mpsc::unbounded_channel();
     let mut forwarding = Box::pin(forward(
@@ -551,6 +644,7 @@ fn a_request_arrives_as_bytes_or_as_androids_array_of_numbers() {
         name: Keyed::NAME.to_owned(),
         descriptor: ByteBuf::from(encode(&Keyed).expect("specs encode")),
         channel: String::from("__CHANNEL__:1"),
+        lifetime: connetto_client::Lifetime::Element,
     };
     let bytes = encode(&request).expect("requests encode");
     let numbers = serde_json::to_value(&bytes).expect("bytes are numbers");
@@ -669,6 +763,7 @@ mod ipc {
                 name: Spec::NAME.to_owned(),
                 descriptor: ByteBuf::from(encode(spec).expect("specs encode")),
                 channel: format!("__CHANNEL__:{CHANNEL}"),
+                lifetime: connetto_client::Lifetime::Element,
             };
             self.invoke(
                 "subscribe",

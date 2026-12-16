@@ -39,7 +39,8 @@ pub use courier::{
 pub use durable::{
     DurableAcknowledge, DurableAlert, DurableAnswer, DurableBoundary, DurableCause, DurableDeclare,
     DurableEnd, DurableList, DurableListAnswer, DurableListed, DurableOutcome, DurableRefusal,
-    DurableRetired, DurableState,
+    DurableRetired, DurableState, Lifetime, Retirement, TabDeclaration, TabDeclare,
+    TabDeclareAnswer, TabDeclareOutcome, TabRelease,
 };
 pub use enrolment::{
     DeviceAttestation, DeviceRevokedAck, DeviceSummary, DevicesList, DevicesRequest,

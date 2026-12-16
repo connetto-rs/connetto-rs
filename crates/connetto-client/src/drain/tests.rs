@@ -815,6 +815,7 @@ async fn the_main_wire_waits_for_the_drain_to_settle_the_older_prefix() {
         connection_id: "main".to_owned(),
         push: false,
         push_attach_pending: false,
+        durable: false,
         #[cfg(feature = "device-identity")]
         challenge: None,
         #[cfg(feature = "device-identity")]

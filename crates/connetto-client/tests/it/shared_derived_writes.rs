@@ -305,7 +305,7 @@ async fn before_trigger_writes_report_only_the_application_table() {
     let pump = tokio::spawn(pump);
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut query: connetto_client::LiveQuery<(i64, String, Option<String>)> = client
-            .watch(effects::table.order(effects::id))
+            .live(Effects, connetto_client::Lifetime::Element)
             .await
             .expect("watch stamped effects");
         client
@@ -1403,7 +1403,7 @@ async fn a_watch_follows_a_write_to_a_shared_table() {
     let pump = tokio::spawn(pump);
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut query: connetto_client::LiveQuery<(i64, String, Option<String>)> = client
-            .watch(effects::table.order(effects::id))
+            .live(Effects, connetto_client::Lifetime::Element)
             .await
             .expect("watch the shared effects");
         client
@@ -1423,3 +1423,10 @@ async fn a_watch_follows_a_write_to_a_shared_table() {
     .await
     .expect("the edit reaches the watch");
 }
+
+super::support::live_spec!(
+    Effects,
+    (i64, String, Option<String>),
+    connetto_client::LiveQuery<(i64, String, Option<String>)>,
+    effects::table.order(effects::id)
+);

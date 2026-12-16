@@ -10,11 +10,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use connetto_client::{
-    ClientEvent, KeyValue, KeyringAuth, LiveQuery, NativeClient, NativeTransport, SyncSchema,
-    provisional::ProvisionalRow,
+    ClientEvent, KeyValue, KeyringAuth, Lifetime, LiveQuery, LiveSpec, NativeClient,
+    NativeTransport, SyncSchema, Watchable, provisional::ProvisionalRow,
 };
 use connetto_core::device_cert::DeviceCertificate;
 use connetto_core::messages::MutationRejectReason;
+use connetto_core::traits::{MaybeSend, Transport};
 use connetto_test_harness::native_client;
 use connetto_test_harness::stack::DEMO_DEPLOYMENT;
 use diesel::prelude::*;
@@ -277,26 +278,95 @@ pub struct Watches {
     notes: LiveQuery<(String, Vec<u8>, String)>,
 }
 
-/// Declare the roster and notes watches on the client's shared session, the
-/// subscriptions remembered in the durable store so a later build of the same
-/// replica re-announces them within the grace.
+/// The team's membership rows in key order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Roster;
+
+impl LiveSpec for Roster {
+    const NAME: &'static str = "roster";
+    type Row = (String, Vec<u8>);
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        team_members::table
+            .select((team_members::team_id, team_members::member_id))
+            .order((team_members::team_id.asc(), team_members::member_id.asc()))
+    }
+}
+
+/// The team's notes in body order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Notes;
+
+impl LiveSpec for Notes {
+    const NAME: &'static str = "notes";
+    type Row = (String, Vec<u8>, String);
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        team_notes::table
+            .select((team_notes::team_id, team_notes::author_id, team_notes::body))
+            .order(team_notes::body.asc())
+    }
+}
+
+/// Order quantities in owner order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrdersByOwner;
+
+impl LiveSpec for OrdersByOwner {
+    const NAME: &'static str = "orders_by_owner";
+    type Row = (Vec<u8>, i64);
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table
+            .select((orders::owner_id, orders::quantity))
+            .order(orders::owner_id.asc())
+    }
+}
+
+/// Photo content identities and availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhotoStates;
+
+impl LiveSpec for PhotoStates {
+    const NAME: &'static str = "photo_states";
+    type Row = (Vec<u8>, Option<String>);
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        use crate::peer_media::photos;
+        photos::table.select((photos::content_id, photos::content_state))
+    }
+}
+
+/// Holds the roster and notes subscriptions on the client's shared session.
 pub async fn watch_tables<C>(client: &NativeClient<NativeTransport, C>) -> Watches {
     let roster = client
         .client()
-        .watch(
-            team_members::table
-                .select((team_members::team_id, team_members::member_id))
-                .order((team_members::team_id.asc(), team_members::member_id.asc())),
-        )
+        .live(Roster, Lifetime::Element)
         .await
         .expect("the roster follows");
     let notes = client
         .client()
-        .watch(
-            team_notes::table
-                .select((team_notes::team_id, team_notes::author_id, team_notes::body))
-                .order(team_notes::body.asc()),
-        )
+        .live(Notes, Lifetime::Element)
         .await
         .expect("the notes follow");
     Watches { roster, notes }

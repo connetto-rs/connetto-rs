@@ -135,7 +135,7 @@ async fn an_open_live_query_refreshes_after_an_offline_key_change() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
     let query: connetto_client::LiveQuery<i64> = client
-        .watch(visible::table.select(visible::id).order(visible::id))
+        .live(VisibleIds, connetto_client::Lifetime::Element)
         .await
         .expect("watch policy rows offline");
     assert_eq!(query.rows(), vec![1]);
@@ -188,7 +188,7 @@ async fn a_pump_without_a_reconnect_driver_expires_a_key_while_offline() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
     let mut query: connetto_client::LiveQuery<i64> = client
-        .watch(visible::table.select(visible::id).order(visible::id))
+        .live(VisibleIds, connetto_client::Lifetime::Element)
         .await
         .expect("watch policy rows offline");
     assert_eq!(query.rows(), vec![1, 2]);
@@ -259,7 +259,7 @@ async fn locked_changes_preserve_the_keys_and_visibility_seen_after_unlock() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
     let query: connetto_client::LiveQuery<i64> = client
-        .watch(visible::table.select(visible::id).order(visible::id))
+        .live(VisibleIds, connetto_client::Lifetime::Element)
         .await
         .expect("watch policy rows");
     let gate = Arc::new(TestGate::default());
@@ -342,7 +342,7 @@ async fn an_unfinished_redial_does_not_hold_back_key_expiry() {
     let client = core.client();
     client.with_conn(seed).await.expect("seed cached rows");
     let mut query: connetto_client::LiveQuery<i64> = client
-        .watch(visible::table.select(visible::id).order(visible::id))
+        .live(VisibleIds, connetto_client::Lifetime::Element)
         .await
         .expect("watch policy rows");
     assert_eq!(query.rows(), vec![1, 2]);
@@ -408,11 +408,11 @@ async fn live_key_changes_reconcile_overlapping_subscriptions_without_redial() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
     let mut first = client
-        .watch(papers::table.filter(papers::id.gt(0)).order(papers::id))
+        .live(Papers, connetto_client::Lifetime::Element)
         .await
         .expect("watch papers");
     let mut overlapping = client
-        .watch(papers::table.filter(papers::id.ge(2)).order(papers::id))
+        .live(OverlappingPapers, connetto_client::Lifetime::Element)
         .await
         .expect("watch an overlapping predicate");
     assert_eq!(first.rows(), [] as [(i32, String); 0]);
@@ -525,3 +525,24 @@ async fn an_existing_cursor_survives_a_replica_without_a_subjects_column() {
         "the stored cursor remains usable"
     );
 }
+
+super::support::live_spec!(
+    VisibleIds,
+    i64,
+    connetto_client::LiveQuery<i64>,
+    visible::table.select(visible::id).order(visible::id)
+);
+
+super::support::live_spec!(
+    Papers,
+    (i32, String),
+    connetto_client::LiveQuery<(i32, String)>,
+    papers::table.filter(papers::id.gt(0)).order(papers::id)
+);
+
+super::support::live_spec!(
+    OverlappingPapers,
+    (i32, String),
+    connetto_client::LiveQuery<(i32, String)>,
+    papers::table.filter(papers::id.ge(2)).order(papers::id)
+);

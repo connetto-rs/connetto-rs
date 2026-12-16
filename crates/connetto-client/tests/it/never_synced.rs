@@ -53,7 +53,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = drafts)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Draft {
@@ -61,7 +61,7 @@ struct Draft {
     body: Option<String>,
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = items)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Item {
@@ -204,7 +204,7 @@ async fn an_empty_first_sync_still_counts_as_having_synced() {
     let mut events = client.events();
 
     let query = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch the synced table");
     assert!(
@@ -280,7 +280,7 @@ async fn device_private_rows_do_not_wait_on_a_server() {
     tokio::spawn(pump);
 
     let query = client
-        .watch::<_, Draft>(drafts::table.order(drafts::id))
+        .live(Drafts, connetto_client::Lifetime::Element)
         .await
         .expect("watch the device-private table");
     assert_eq!(
@@ -328,7 +328,7 @@ async fn local_writes_keep_refreshing_with_no_server_and_no_way_to_get_one() {
     tokio::spawn(pump);
 
     let mut query = client
-        .watch::<_, Draft>(drafts::table.order(drafts::id))
+        .live(Drafts, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     assert!(
@@ -408,7 +408,7 @@ async fn a_query_watched_with_no_server_answers_and_then_subscribes() {
     tokio::spawn(pump);
 
     let query = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watching a synced table must not need a server");
     assert_eq!(
@@ -474,7 +474,7 @@ async fn a_run_that_starts_before_its_server_ends_up_subscribed() {
 
     let query = client
         .client()
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watching must not need a server");
     assert!(query.never_synced(), "no server has answered yet");
@@ -523,14 +523,14 @@ async fn a_dropped_watch_keeps_its_subscription_for_the_grace() {
     tokio::spawn(pump);
 
     let query = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     // A second, differently shaped query over the same table. It holds its own
     // subscription, so dropping the first genuinely releases one, and its
     // refresh is the barrier proving the pump finished the drop pass.
     let mut probe = client
-        .watch::<_, Item>(items::table.filter(items::id.gt(0)))
+        .live(PositiveItems, connetto_client::Lifetime::Element)
         .await
         .expect("probe");
     assert_eq!(
@@ -570,7 +570,7 @@ async fn a_dropped_watch_keeps_its_subscription_for_the_grace() {
     // And re-watching it finds the same subscription rather than minting a
     // second one for the same query.
     let again = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("re-watch");
     assert_eq!(
@@ -613,16 +613,16 @@ async fn the_last_handle_dropping_raises_watch_released_for_its_watch() {
     let mut events = client.events();
 
     let shared_first = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     let shared_second = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch the same query");
     let shared = declared_ids(&client).await;
     let other = client
-        .watch::<_, Item>(items::table.filter(items::id.gt(0)))
+        .live(PositiveItems, connetto_client::Lifetime::Element)
         .await
         .expect("watch another query");
     let mut both = declared_ids(&client).await;
@@ -679,7 +679,7 @@ async fn a_release_the_replica_refuses_fails_the_drain_and_raises_nothing() {
     let mut events = client.events();
 
     let watch = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     client
@@ -733,14 +733,13 @@ async fn next_release(events: &mut tokio::sync::broadcast::Receiver<ClientEvent>
     .expect("a watch was released within 5 s")
 }
 
-/// A pin survives closing and reopening the application, with no server ever
-/// involved, which is the case it exists for.
+/// A kept declaration survives an offline restart.
 #[tokio::test]
-async fn a_pin_survives_a_restart_with_no_server() {
+async fn a_kept_declaration_survives_a_restart_with_no_server() {
     let dir = tempdir().expect("temp dir");
     let credential = super::support::held("tester");
 
-    {
+    let query = {
         let store = super::support::key_store(&credential).await;
         let conn = ClientBuilder::new(
             super::support::bundle(DDL),
@@ -756,18 +755,30 @@ async fn a_pin_survives_a_restart_with_no_server() {
         .await
         .expect("open with no server");
         let (client, pump) = ConnettoClient::with_pump(conn);
-        tokio::spawn(pump);
+        let pump = tokio::spawn(pump);
         client
-            .pin("offline-pack", "SELECT * FROM items")
+            .live(Items, connetto_client::Lifetime::Kept)
             .await
-            .expect("pinning must not need a server");
+            .expect("keeping must not need a server");
         assert_eq!(
-            client.pins().await.expect("pins"),
-            vec![("offline-pack".to_owned(), "SELECT * FROM items".to_owned())]
+            client.declarations().await.expect("declarations"),
+            vec![("Items".to_owned(), "null".to_owned())]
         );
-    }
-
-    // The process ends. A pin has no handle and no clock, so it is still there.
+        let query = client
+            .with_conn(|connection| {
+                connection
+                    .declared_subscriptions()
+                    .expect("subscriptions")
+                    .remove(0)
+                    .1
+                    .query
+            })
+            .await
+            .expect("connection");
+        client.close().await;
+        pump.await.expect("pump");
+        query
+    };
     let store = super::support::key_store(&credential).await;
     let mut conn = ClientBuilder::new(
         super::support::bundle(DDL),
@@ -783,9 +794,9 @@ async fn a_pin_survives_a_restart_with_no_server() {
     .await
     .expect("reopen");
     assert_eq!(
-        conn.pins().expect("pins"),
-        vec![("offline-pack".to_owned(), "SELECT * FROM items".to_owned())],
-        "the pin outlived the process that made it"
+        conn.declarations().expect("declarations"),
+        vec![("Items".to_owned(), "null".to_owned())],
+        "the declaration outlived the process that made it"
     );
 
     // And it is what the first connection re-declares.
@@ -793,14 +804,19 @@ async fn a_pin_survives_a_restart_with_no_server() {
     conn.attach(script.clone()).await.expect("attach");
     assert_eq!(
         *script.subscribes.lock().expect("subscribes lock"),
-        vec!["SELECT * FROM items".to_owned()],
-        "the pin reached the first server that turned up"
+        vec![query],
+        "the declaration reached the first server"
     );
 
-    conn.unpin_subscription("offline-pack").expect("unpin");
+    let (client, _pump) = ConnettoClient::with_pump(conn);
+    client.release(&Items).await.expect("release");
     assert!(
-        conn.pins().expect("pins").is_empty(),
-        "unpinning removes the pin from the replica, restart or not"
+        client
+            .declarations()
+            .await
+            .expect("declarations")
+            .is_empty(),
+        "release removes the stored declaration"
     );
 }
 
@@ -809,9 +825,7 @@ async fn a_pin_survives_a_restart_with_no_server() {
 ///
 /// Both halves matter. Sending nothing at all would pass a test that only
 /// checked the expired one, so a live sibling has to travel in the same
-/// attach. The expired record is reached through the public surface: unpinning
-/// ends a pin at once rather than starting a countdown, which leaves exactly
-/// the past-grace state a watch reaches five minutes after its last handle.
+/// attach. Releasing a zero-grace subscription makes it expire immediately.
 #[tokio::test]
 async fn a_subscription_past_its_grace_is_not_re_declared() {
     let dir = tempdir().expect("temp dir");
@@ -834,18 +848,14 @@ async fn a_subscription_past_its_grace_is_not_re_declared() {
 
     let ended = SubscriptionSpec::new("SELECT * FROM items WHERE id = 1");
     let live = SubscriptionSpec::new("SELECT * FROM items WHERE id = 2");
-    conn.subscribe_spec("wire-1", ended.clone())
+    conn.subscribe_spec_with_grace("wire-1", ended.clone(), core::time::Duration::ZERO)
         .await
         .expect("declare the one that will end");
     conn.subscribe_spec("wire-2", live.clone())
         .await
         .expect("declare the one that stays");
 
-    // Pinning then unpinning ends `wire-1` immediately, which is the same
-    // record state as a watch whose grace has run out.
-    conn.pin_subscription("temporary", "wire-1", &ended)
-        .expect("pin");
-    conn.unpin_subscription("temporary").expect("unpin");
+    conn.release_subscription("wire-1").expect("release");
     assert_eq!(
         conn.declared_subscriptions().expect("declared").len(),
         2,
@@ -878,7 +888,7 @@ async fn a_subscription_past_its_grace_is_not_re_declared() {
 ///
 /// The zero-grace watch is the half observable without waiting five minutes,
 /// and it is also the contract: one that asked for no grace and died held is
-/// dropped at once. The pin is the exclusion that makes the anchor safe.
+/// dropped at once. A kept declaration must survive the same restart.
 #[tokio::test]
 async fn a_watch_the_previous_run_died_holding_starts_its_countdown_at_launch() {
     let dir = tempdir().expect("temp dir");
@@ -886,8 +896,7 @@ async fn a_watch_the_previous_run_died_holding_starts_its_countdown_at_launch() 
 
     let abandoned = SubscriptionSpec::new("SELECT * FROM items WHERE id = 1");
     let kept = SubscriptionSpec::new("SELECT * FROM items WHERE id = 2");
-    let packed = SubscriptionSpec::new("SELECT * FROM items WHERE id = 3");
-    {
+    let packed = {
         let store = super::support::key_store(&credential).await;
         let mut conn = ClientBuilder::new(
             super::support::bundle(DDL),
@@ -908,11 +917,24 @@ async fn a_watch_the_previous_run_died_holding_starts_its_countdown_at_launch() 
         conn.subscribe_spec("wire-2", kept.clone())
             .await
             .expect("declare the one whose grace is still running");
-        conn.pin_subscription("pack", "wire-3", &packed)
-            .expect("pin");
-        // The process ends with all three still held: nothing released them,
-        // so none of the three carries a stop moment.
-    }
+        let (client, _pump) = ConnettoClient::with_pump(conn);
+        let _packed = client
+            .live(ItemById { id: 3 }, connetto_client::Lifetime::Kept)
+            .await
+            .expect("keep item");
+        client
+            .with_conn(|connection| {
+                connection
+                    .declared_subscriptions()
+                    .expect("subscriptions")
+                    .into_iter()
+                    .find(|(identifier, _)| identifier == "wire-3")
+                    .expect("kept subscription")
+                    .1
+            })
+            .await
+            .expect("connection")
+    };
 
     let store = super::support::key_store(&credential).await;
     let mut conn = ClientBuilder::new(
@@ -947,10 +969,9 @@ async fn a_watch_the_previous_run_died_holding_starts_its_countdown_at_launch() 
         "and the abandoned record is forgotten rather than lingering"
     );
     assert_eq!(
-        conn.pins().expect("pins"),
-        vec![("pack".to_owned(), packed.query)],
-        "a pin is untouched at launch: its grace is zero by design, so \
-         anchoring one would end it at the first pump"
+        conn.declarations().expect("declarations"),
+        vec![("item_by_id".to_owned(), r#"{"id":3}"#.to_owned())],
+        "the kept declaration survives launch"
     );
 }
 
@@ -983,7 +1004,7 @@ async fn a_re_claim_inside_the_grace_mints_no_second_subscription() {
         let (client, pump) = ConnettoClient::with_pump(conn);
         tokio::spawn(pump);
         let watching = client
-            .watch::<_, Item>(items::table.order(items::id))
+            .live(Items, connetto_client::Lifetime::Element)
             .await
             .expect("watch");
         // Died holding it: the handle never runs its drop, so nothing releases
@@ -1008,7 +1029,7 @@ async fn a_re_claim_inside_the_grace_mints_no_second_subscription() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     tokio::spawn(pump);
     let again = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("re-watch the query the previous run died holding");
 
@@ -1033,4 +1054,46 @@ async fn a_re_claim_inside_the_grace_mints_no_second_subscription() {
         "and a re-claimed record is no longer counting down"
     );
     drop(again);
+}
+
+super::support::live_spec!(
+    Items,
+    Item,
+    connetto_client::LiveQuery<Item>,
+    items::table.order(items::id)
+);
+
+super::support::live_spec!(
+    Drafts,
+    Draft,
+    connetto_client::LiveQuery<Draft>,
+    drafts::table.order(drafts::id)
+);
+
+super::support::live_spec!(
+    PositiveItems,
+    Item,
+    connetto_client::LiveQuery<Item>,
+    items::table.filter(items::id.gt(0))
+);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ItemById {
+    id: i32,
+}
+
+impl connetto_client::LiveSpec for ItemById {
+    const NAME: &'static str = "item_by_id";
+    type Row = Item;
+    type Handle = connetto_client::LiveQuery<Item>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        items::table.filter(items::id.eq(self.id))
+    }
 }

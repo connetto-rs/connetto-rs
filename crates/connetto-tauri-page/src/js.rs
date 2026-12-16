@@ -105,6 +105,25 @@ impl Core for Js {
         }))
     }
 
+    fn declaration_command(
+        &self,
+        command: &'static str,
+        request: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, connetto_client::ClientError>> + Send>> {
+        Box::pin(SendWrapper::new(async move {
+            let response = invoke(command, Uint8Array::from(request.as_slice()).into())
+                .await
+                .map_err(|refusal| {
+                    connetto_client::ClientError::Remote(
+                        refusal
+                            .as_string()
+                            .unwrap_or_else(|| format!("{refusal:?}")),
+                    )
+                })?;
+            Ok(Uint8Array::new(&response).to_vec())
+        }))
+    }
+
     fn stop(&self, id: u64) {
         send("plugin:connetto|stop", arguments(id, None));
     }

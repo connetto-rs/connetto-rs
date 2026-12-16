@@ -17,9 +17,21 @@ pub fn OrdersPane() -> Element {
     let UserId(user_id) = use_context::<UserId>();
     let uid = user_id.read().clone().unwrap_or_default();
 
-    let orders_live = use_live(&client, support::OrdersNewestFirst);
-    let count = use_live(&client, support::OrdersCount);
-    let counts_by_quantity = use_live(&client, support::OrdersCountsByQuantity);
+    let orders_live = use_live(
+        &client,
+        support::OrdersNewestFirst,
+        connetto_client::Lifetime::Element,
+    );
+    let count = use_live(
+        &client,
+        support::OrdersCount,
+        connetto_client::Lifetime::Element,
+    );
+    let counts_by_quantity = use_live(
+        &client,
+        support::OrdersCountsByQuantity,
+        connetto_client::Lifetime::Element,
+    );
 
     let rows: Vec<support::Order> = orders_live.value().read().iter().cloned().collect();
     let sum: i64 = rows.iter().map(|row| row.quantity).sum();

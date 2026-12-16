@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use connetto_client::{
     AffectedRow, ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, DataDir, Grant,
-    KeyValue, LiveQuery, MemoryRefreshStore, RawSql, Watchable,
+    KeyValue, LiveQuery, MemoryRefreshStore,
 };
 use connetto_core::messages::{
     AggregateChange, MutationRejectReason, SUBSCRIPTION_REFUSED, SqliteValue,
@@ -40,6 +40,77 @@ use connetto_server::{
 use connetto_test_harness::wire_tables::orders_table;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::*;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OrdersAbove(i64);
+
+impl connetto_client::LiveSpec for OrdersAbove {
+    const NAME: &'static str = "OrdersAbove";
+    type Row = Order;
+    type Handle = connetto_client::LiveQuery<Order>;
+
+    fn query<TransportType>(
+        &self,
+    ) -> impl connetto_client::Watchable<TransportType, Self::Row, Handle = Self::Handle>
+    + use<TransportType>
+    where
+        TransportType:
+            connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        TransportType::Error: core::fmt::Display,
+    {
+        orders::table
+            .filter(orders::quantity.gt(self.0))
+            .order(orders::id)
+    }
+}
+
+super::support::live_spec!(
+    OrderCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    orders::table.count()
+);
+super::support::live_spec!(
+    LatestSeen,
+    Option<String>,
+    connetto_client::LiveValue<Option<String>>,
+    metrics::table.select(diesel::dsl::max(metrics::seen))
+);
+super::support::live_spec!(
+    BoxedGadgets,
+    Gadget,
+    connetto_client::LiveQuery<Gadget>,
+    connetto_client::Boxed::new(|| gadgets::table.order(gadgets::label).into_boxed())
+);
+super::support::live_spec!(
+    BoxedOrders,
+    Order,
+    connetto_client::LiveQuery<Order>,
+    connetto_client::Boxed::new(|| orders::table
+        .filter(orders::quantity.gt(0))
+        .order(orders::id)
+        .into_boxed())
+);
+super::support::live_spec!(
+    BoxedCountAsRows,
+    i64,
+    connetto_client::LiveQuery<i64>,
+    connetto_client::Boxed::new(|| orders::table.count().into_boxed())
+);
+super::support::live_spec!(
+    CountAsRows,
+    i64,
+    connetto_client::LiveQuery<i64>,
+    connetto_client::Boxed::new(|| orders::table.count())
+);
+super::support::live_spec!(
+    IdsAsScalar,
+    i64,
+    connetto_client::LiveValue<i64>,
+    connetto_client::Scalar::new(orders::table.select(orders::id))
+);
+// Diesel cannot express row-value `IN` over tuple literals on SQLite.
+super::support::live_spec!(TupleOrders, Order, connetto_client::LiveQuery<Order>, connetto_client::RawSql::new(sql_query("SELECT id, price, quantity, status FROM orders WHERE (quantity, status) IN ((?, ?), (?, ?)) ORDER BY id").into_boxed_clone::<diesel::sqlite::Sqlite>().bind::<diesel::sql_types::BigInt, _>(3_i64).bind::<diesel::sql_types::Text, _>("seed").bind::<diesel::sql_types::BigInt, _>(7_i64).bind::<diesel::sql_types::Text, _>("live")));
 use diesel::sql_query;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::backend::{Postgres, ScalarFamily, Value as PgValue};
@@ -288,7 +359,16 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, QueryableByName, Selectable, Debug, PartialEq, Clone)]
+#[derive(
+    Queryable,
+    QueryableByName,
+    Selectable,
+    Debug,
+    PartialEq,
+    Clone,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -338,7 +418,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = gadgets)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Gadget {
@@ -1412,6 +1492,15 @@ async fn connect_client(
     client_id: &str,
     dir: &Path,
 ) -> ConnettoConnection<WebSocketTransport<TcpStream>> {
+    connect_client_tuned(addr, client_id, dir, connetto_client::SyncTuning::default()).await
+}
+
+async fn connect_client_tuned(
+    addr: std::net::SocketAddr,
+    client_id: &str,
+    dir: &Path,
+    tuning: connetto_client::SyncTuning,
+) -> ConnettoConnection<WebSocketTransport<TcpStream>> {
     // One user, one session per client. TestGrantChecker reads the part
     // between "user:" and "#" as the identity, so these stay the same caller
     // while holding distinct durable handles, which is what two devices of
@@ -1427,6 +1516,7 @@ async fn connect_client(
         super::support::bundle(SQLITE_DDL),
         super::support::NeverDial::<WebSocketTransport<TcpStream>>::default(),
     )
+    .with_tuning(tuning)
     .signed_in(credential)
     .durable(
         DataDir::new(dir.to_path_buf()),
@@ -2663,23 +2753,20 @@ async fn live_query_stays_fresh_and_unsubscribes_on_drop() {
     let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
-    let conn = connect_client(addr, "client-a", db.path()).await;
+    let conn = connect_client_tuned(
+        addr,
+        "client-a",
+        db.path(),
+        connetto_client::SyncTuning::default().with_watch_grace(Duration::ZERO),
+    )
+    .await;
     let (client, pump) = ConnettoClient::with_pump(conn);
     tokio::spawn(pump);
     let mut events = client.events();
 
-    // An ordinary typed diesel query, no SQL strings in sight: the postfix
-    // live() dispatches to a row LiveQuery at compile time.
-    // No grace, so the last drop ends the subscription at once. That is what
-    // this test is about, and the default grace would otherwise keep it alive
-    // for five minutes and deliver the patch below on purpose.
+    // Zero grace makes the last drop end coverage before the next patch.
     let mut live: LiveQuery<Order> = client
-        .watch_with_grace(
-            orders::table
-                .filter(orders::quantity.gt(0))
-                .order(orders::id),
-            Duration::ZERO,
-        )
+        .live(OrdersAbove(0), connetto_client::Lifetime::Element)
         .await
         .expect("watch");
     // The snapshot may land before `watch` returns, so the wait is for the rows
@@ -2785,16 +2872,10 @@ async fn raw_sql_row_value_in_follows_only_listed_pairs() {
     let mut events = client.events();
 
     // Diesel cannot write a row-value IN over a list of tuples on SQLite yet.
-    let query = sql_query(
-        "SELECT id, price, quantity, status FROM orders \
-         WHERE (quantity, status) IN ((?, ?), (?, ?)) ORDER BY id",
-    )
-    .into_boxed_clone::<diesel::sqlite::Sqlite>()
-    .bind::<diesel::sql_types::BigInt, _>(3_i64)
-    .bind::<diesel::sql_types::Text, _>("seed")
-    .bind::<diesel::sql_types::BigInt, _>(7_i64)
-    .bind::<diesel::sql_types::Text, _>("live");
-    let mut live: LiveQuery<Order> = RawSql::new(query).live(&client).await.expect("live");
+    let mut live: LiveQuery<Order> = client
+        .live(TupleOrders, connetto_client::Lifetime::Element)
+        .await
+        .expect("live");
     let seed = [order(1, 1.0, 3, "seed")];
     tokio::select! {
         () = until_rows(&mut live, &seed) => {}
@@ -2868,25 +2949,25 @@ async fn live_value_tracks_a_server_aggregate() {
     tokio::spawn(pump);
     let mut events = client.events();
 
-    // The shape guards: an aggregate query is refused by watch, a row query by
-    // watch_value, each pointing at the right method.
-    let misrouted_row = client.watch::<_, i64>(orders::table.count()).await;
-    assert!(
-        matches!(&misrouted_row, Err(e) if e.to_string().contains("watch_value")),
-        "watch must refuse an aggregate query",
-    );
-    let misrouted_value = client
-        .watch_value::<_, i64>(orders::table.select(orders::id))
+    let misrouted_row = client
+        .live(CountAsRows, connetto_client::Lifetime::Element)
         .await;
     assert!(
-        matches!(&misrouted_value, Err(e) if e.to_string().contains("use watch")),
-        "watch_value must refuse a row query",
+        matches!(&misrouted_row, Err(e) if e.to_string().contains("use `Scalar`")),
+        "the row spec must refuse an aggregate query",
+    );
+    let misrouted_value = client
+        .live(IdsAsScalar, connetto_client::Lifetime::Element)
+        .await;
+    assert!(
+        matches!(&misrouted_value, Err(e) if e.to_string().contains("row query: use it unwrapped")),
+        "the scalar spec must refuse a row query",
     );
 
-    // The real thing: COUNT(*) as a typed diesel query. The postfix live()
-    // dispatches to a LiveValue and infers the value type (i64) from the
-    // query itself, no annotation anywhere.
-    let mut count = orders::table.count().live(&client).await.expect("live");
+    let mut count = client
+        .live(OrderCount, connetto_client::Lifetime::Element)
+        .await
+        .expect("live");
 
     // The bootstrap arrives as a server push (the connector seed), never from
     // the subset replica.
@@ -2989,9 +3070,8 @@ async fn live_value_decodes_a_temporal_aggregate() {
 
     // MAX(seen) is Nullable<Timestamp>, which diesel loads as Option<String>
     // on SQLite.
-    let mut latest: connetto_client::LiveValue<Option<String>> = metrics::table
-        .select(diesel::dsl::max(metrics::seen))
-        .live(&client)
+    let mut latest: connetto_client::LiveValue<Option<String>> = client
+        .live(LatestSeen, connetto_client::Lifetime::Element)
         .await
         .expect("live temporal aggregate");
 
@@ -3059,20 +3139,20 @@ async fn identical_row_watches_share_one_subscription() {
     let (addr, server) = serve_one!(manager);
 
     let db = tempfile::tempdir().expect("temp dir");
-    let conn = connect_client(addr, "client-a", db.path()).await;
+    let conn = connect_client_tuned(
+        addr,
+        "client-a",
+        db.path(),
+        connetto_client::SyncTuning::default().with_watch_grace(Duration::ZERO),
+    )
+    .await;
     let (client, pump) = ConnettoClient::with_pump(conn);
     tokio::spawn(pump);
     let mut events = client.events();
 
-    let build = || {
-        orders::table
-            .filter(orders::quantity.gt(0))
-            .order(orders::id)
-    };
-    // No grace: this test ends by proving the last drop unsubscribes, which the
-    // default five minutes would otherwise defer.
+    // Zero grace makes the last drop unsubscribe within the test bound.
     let mut live_a: LiveQuery<Order> = client
-        .watch_with_grace(build(), Duration::ZERO)
+        .live(OrdersAbove(0), connetto_client::Lifetime::Element)
         .await
         .expect("watch a");
     tokio::select! {
@@ -3088,7 +3168,7 @@ async fn identical_row_watches_share_one_subscription() {
     // The second identical watch shares the wire sub: no new subscribe, and it
     // reads its initial rows from the replica the first subscription filled.
     let mut live_b: LiveQuery<Order> = client
-        .watch_with_grace(build(), Duration::ZERO)
+        .live(OrdersAbove(0), connetto_client::Lifetime::Element)
         .await
         .expect("watch b");
     assert_eq!(
@@ -3221,10 +3301,8 @@ async fn distinct_row_queries_do_not_collapse() {
     tokio::spawn(pump);
     let mut events = client.events();
 
-    let mut live_a: LiveQuery<Order> = orders::table
-        .filter(orders::quantity.gt(0))
-        .order(orders::id)
-        .live(&client)
+    let mut live_a: LiveQuery<Order> = client
+        .live(OrdersAbove(0), connetto_client::Lifetime::Element)
         .await
         .expect("watch a");
     tokio::select! {
@@ -3238,10 +3316,8 @@ async fn distinct_row_queries_do_not_collapse() {
 
     // A distinct bind value: same SQL skeleton, different spec. Its own
     // subscribe reaches the server, proving the dedup key includes the binds.
-    let _live_b: LiveQuery<Order> = orders::table
-        .filter(orders::quantity.gt(5))
-        .order(orders::id)
-        .live(&client)
+    let _live_b: LiveQuery<Order> = client
+        .live(OrdersAbove(5), connetto_client::Lifetime::Element)
         .await
         .expect("watch b");
     client.ping(1).await.expect("ping");
@@ -3295,7 +3371,10 @@ async fn identical_value_watches_share_one_sub_and_late_joiner_resolves_from_cac
     tokio::spawn(pump);
     let mut events = client.events();
 
-    let mut count_a = orders::table.count().live(&client).await.expect("live a");
+    let mut count_a = client
+        .live(OrderCount, connetto_client::Lifetime::Element)
+        .await
+        .expect("live a");
     tokio::select! {
         changed = tokio::time::timeout(Duration::from_secs(5), count_a.changed()) => {
             changed.expect("bootstrap timed out").expect("driver alive");
@@ -3310,10 +3389,11 @@ async fn identical_value_watches_share_one_sub_and_late_joiner_resolves_from_cac
         "the bootstrap value is the server's"
     );
 
-    // The second identical watch_value shares the wire sub and resolves at once
-    // from the cached bootstrap, without a second server subscribe (which would
-    // starve the connector's single seed).
-    let mut count_b = orders::table.count().live(&client).await.expect("live b");
+    // A second subscription would starve the connector's single seed.
+    let mut count_b = client
+        .live(OrderCount, connetto_client::Lifetime::Element)
+        .await
+        .expect("live b");
     assert_eq!(
         count_b.value(),
         Some(1),
@@ -3395,14 +3475,9 @@ async fn identical_value_watches_share_one_sub_and_late_joiner_resolves_from_cac
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_fn_drives_a_boxed_row_query() {
+async fn boxed_spec_drives_a_boxed_row_query() {
     let fixture = Fixture::acquire().await;
-    // The load-bearing case for watch_fn: a boxed (.into_boxed()) row query is
-    // not Clone, so plain watch cannot re-run it. Its row type carries a
-    // strongly typed `rosetta_uuid::Uuid` key and a `bool` flag, not raw bytes,
-    // so this proves watch_fn renders the boxed query (a bool bind included),
-    // decodes non-trivial column types from the replica, and refreshes on a CDC
-    // patch.
+    // The factory recreates the boxed query because it is not `Clone`.
     let alpha_id = rosetta_uuid::Uuid::utc_v7();
     let inactive_id = rosetta_uuid::Uuid::utc_v7();
     let beta_id = rosetta_uuid::Uuid::utc_v7();
@@ -3461,7 +3536,7 @@ async fn watch_fn_drives_a_boxed_row_query() {
     // predicate rides the wire (subql types the column as Bool and refuses an
     // integer bind against it), so the flag is exercised on decode, not filter.
     let mut live: LiveQuery<Gadget> = client
-        .watch_fn(|| gadgets::table.order(gadgets::label).into_boxed())
+        .live(BoxedGadgets, connetto_client::Lifetime::Element)
         .await
         .expect("watch_fn");
     // Both seed rows surface, decoded from the replica: the uuid keys and the
@@ -3507,11 +3582,8 @@ async fn watch_fn_drives_a_boxed_row_query() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_fn_shares_a_subscription_with_watch() {
+async fn boxed_and_typed_specs_share_a_subscription() {
     let fixture = Fixture::acquire().await;
-    // A boxed watch_fn and a typed live() watch that render the same spec
-    // collapse onto one wire subscription through the shared attach_wire layer,
-    // so the recorder sees exactly one subscribe.
     let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
@@ -3538,10 +3610,8 @@ async fn watch_fn_shares_a_subscription_with_watch() {
     tokio::spawn(pump);
     let mut events = client.events();
 
-    let mut live_a: LiveQuery<Order> = orders::table
-        .filter(orders::quantity.gt(0))
-        .order(orders::id)
-        .live(&client)
+    let mut live_a: LiveQuery<Order> = client
+        .live(OrdersAbove(0), connetto_client::Lifetime::Element)
         .await
         .expect("watch a");
     tokio::select! {
@@ -3554,15 +3624,9 @@ async fn watch_fn_shares_a_subscription_with_watch() {
     }
     assert_eq!(live_a.rows(), vec![order(1, 1.0, 3, "seed")]);
 
-    // The boxed watch_fn renders the identical spec and reads its initial rows
-    // from the replica the first subscription filled, opening no new subscribe.
+    // Identical rendered queries share coverage across spec types.
     let live_b: LiveQuery<Order> = client
-        .watch_fn(|| {
-            orders::table
-                .filter(orders::quantity.gt(0))
-                .order(orders::id)
-                .into_boxed()
-        })
+        .live(BoxedOrders, connetto_client::Lifetime::Element)
         .await
         .expect("watch_fn b");
     assert_eq!(
@@ -3576,7 +3640,7 @@ async fn watch_fn_shares_a_subscription_with_watch() {
     assert_eq!(
         seen.lock().expect("seen poisoned").len(),
         1,
-        "watch_fn and watch sharing a spec collapse to one wire subscription",
+        "boxed and typed specs collapse to one wire subscription",
     );
 
     drop(client);
@@ -3584,10 +3648,8 @@ async fn watch_fn_shares_a_subscription_with_watch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_fn_rejects_an_aggregate_query() {
+async fn boxed_row_spec_rejects_an_aggregate_query() {
     let fixture = Fixture::acquire().await;
-    // watch_fn drives rows. A boxed aggregate shape is refused with the
-    // row-vs-value error, before any subscription is registered.
     let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
@@ -3611,7 +3673,7 @@ async fn watch_fn_rejects_an_aggregate_query() {
     tokio::spawn(pump);
 
     let result = client
-        .watch_fn::<_, _, i64>(|| orders::table.count().into_boxed())
+        .live(BoxedCountAsRows, connetto_client::Lifetime::Element)
         .await;
     let Err(err) = result else {
         panic!("aggregate must be rejected on the row path");
@@ -4376,7 +4438,10 @@ async fn a_restart_reads_the_last_synced_value_from_the_resting_table() {
     let conn = connect_client(addr, "resting", db.path()).await;
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
-    let mut count = orders::table.count().live(&client).await.expect("live");
+    let mut count = client
+        .live(OrderCount, connetto_client::Lifetime::Element)
+        .await
+        .expect("live");
     tokio::time::timeout(Duration::from_secs(5), count.changed())
         .await
         .expect("bootstrap timed out")
@@ -4413,9 +4478,8 @@ async fn a_restart_reads_the_last_synced_value_from_the_resting_table() {
     assert!(!conn.is_connected(), "the restart reaches no server");
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
-    let count = orders::table
-        .count()
-        .live(&client)
+    let count = client
+        .live(OrderCount, connetto_client::Lifetime::Element)
         .await
         .expect("live offline");
     assert_eq!(

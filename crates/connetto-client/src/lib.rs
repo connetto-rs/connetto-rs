@@ -1,6 +1,9 @@
 #![doc = include_str!("../README.md")]
 
 pub use connetto_core::messages::{
+    DurableAlert, DurableCause, DurableRefusal, Lifetime, Retirement,
+};
+pub use connetto_core::messages::{
     FileState, FullResyncReason, Grant, KeyValue, PauseCause, RowOp, SharedStoreUse, StorageUse,
     StoreBytes, SyncStatus, TrackedWrite, UnsyncedFile, UnsyncedWork, UnsyncedWrite, WriteState,
     WriterGrant, WriterRef, WriterRequest, WriterSecret, WrittenRow,
@@ -82,6 +85,7 @@ mod caller_binding;
 pub mod cipher;
 mod clock;
 mod courier_audit;
+mod declarations;
 mod derived;
 mod derived_composition;
 #[cfg(feature = "device-identity")]
@@ -178,7 +182,7 @@ pub use builder::{
 };
 pub use cipher::{ReplicaKey, UnlockError};
 pub use drain::DrainTimer;
-pub use dsl::{RawSql, Watchable};
+pub use dsl::{Boxed, Groups, RawSql, Rows, Scalar, Watchable};
 #[cfg(all(feature = "native-auth", target_os = "android"))]
 pub use keyring::KeystorePrompt;
 #[cfg(feature = "native-auth")]
@@ -264,6 +268,14 @@ pub enum ClientError {
         /// The kind refused.
         kind: CallerKind,
     },
+    /// A `Kept` or `Waking` declaration needs a caller with a login, since
+    /// the server keeps a waking query for a login's session (R101).
+    #[error("a Kept or Waking declaration needs a signed-in caller")]
+    DeclarationNeedsLogin,
+    /// A `Waking` query reads a device-private table, which no server can
+    /// evaluate while the device is away.
+    #[error("a Waking query must read synced tables only")]
+    WakingReadsLocal,
     /// A local operation on the replica or its bookkeeping failed.
     #[error("session error: {0}")]
     Session(String),
@@ -1632,6 +1644,27 @@ pub enum ClientEvent {
         /// The watch's subscription id, the one its snapshot and patch events
         /// name.
         sub_id: String,
+    },
+    /// A stored declaration's cause changed, or was stated again at an
+    /// attach (R101). Its handles report `retirement`.
+    Declaration {
+        /// The declaration's stable name.
+        name: String,
+        /// The declaration's key, its serialized value.
+        key: String,
+        /// The cause, absent while it wakes or keeps.
+        retirement: Option<connetto_core::messages::Retirement>,
+    },
+    /// The server kept an instance another process declared in place of the
+    /// one a release or a move to `Kept` named (R101 design decision 8). The
+    /// client does not retry.
+    DeclarationConflict {
+        /// The declaration's stable name.
+        name: String,
+        /// The declaration's key.
+        key: String,
+        /// The instance the server kept.
+        current: u64,
     },
     /// The server opened a membership subscription on this client's behalf
     /// (R27): a filter narrowing through a membership table needs that
@@ -4788,6 +4821,7 @@ struct HandshakeOk {
     schema_version: Option<SchemaVersion>,
     sunset_at_secs: Option<u64>,
     push: bool,
+    durable: bool,
     /// Whether the deployment accepts courier ranges (R78 decision 1).
     #[cfg(feature = "peer")]
     courier: bool,
@@ -4960,6 +4994,7 @@ where
                 schema_version: ack.schema_version,
                 sunset_at_secs: ack.sunset_at_secs,
                 push: ack.push,
+                durable: ack.durable,
                 #[cfg(feature = "peer")]
                 courier: ack.courier,
                 #[cfg(feature = "device-identity")]
@@ -5167,6 +5202,14 @@ fn dismiss_request_id() -> String {
     )
 }
 
+/// A fresh request id for a relay tab's declaration or release.
+fn declare_request_id() -> String {
+    format!(
+        "declare-{}",
+        NEXT_SHARE_KEY_REQUEST.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 /// A fresh request id for a relay tab's reset to its snapshot.
 fn reset_request_id() -> String {
     format!(
@@ -5196,6 +5239,8 @@ struct Wire<T> {
     connection_id: String,
     push: bool,
     push_attach_pending: bool,
+    /// Whether the server hosts the durable engine (R101).
+    durable: bool,
     /// The connection's challenge nonce, the device bind signs it.
     #[cfg(feature = "device-identity")]
     challenge: Option<[u8; 32]>,
@@ -5735,6 +5780,11 @@ pub struct ConnettoConnection<T: Transport> {
     relay_dismiss_waits: RelayWaits<()>,
     /// A relay mirror's resets to the snapshot awaiting their answers.
     relay_reset_waits: RelayWaits<()>,
+    /// A relay mirror's declarations and releases awaiting their answers.
+    relay_declare_waits: RelayWaits<Option<Retirement>>,
+    /// The stored declarations a relay mirror's worker stated, as name and
+    /// key, in the order the worker first stated them.
+    relay_declarations: Vec<(String, String)>,
     /// The earliest parsed expiry of a held key, refreshed at every set
     /// change, so an unrelated frame never parses a grant.
     share_key_expiry: Option<i64>,
@@ -5746,6 +5796,9 @@ pub struct ConnettoConnection<T: Transport> {
     /// Whether the durable share-key set is already loaded into the subject
     /// source this connection, so a reconnect re-attach skips it.
     share_key_loaded: bool,
+    /// What the current wire owes and awaits for the stored declarations,
+    /// boxed because every future holding a connection carries it inline.
+    durable_run: Box<declarations::DurableRun>,
     /// Whether the replica is backed by a file rather than `:memory:`. An
     /// in-memory replica has no durable key, so `custody()` overrides the
     /// configured level to `Ephemeral` whenever this is false.
@@ -6304,10 +6357,13 @@ where
             relay_storage_waits: HashMap::new(),
             relay_dismiss_waits: HashMap::new(),
             relay_reset_waits: HashMap::new(),
+            relay_declare_waits: HashMap::new(),
+            relay_declarations: Vec::new(),
             share_key_expiry: None,
             share_key_deadline: None,
             share_key_armed: 0,
             share_key_loaded: false,
+            durable_run: Box::default(),
             // A key is what custody is about, so the absence of one is the
             // signal rather than the path: `Replica::in_memory` is the only
             // constructor that carries none, and `encrypted_file` refuses
@@ -6537,36 +6593,9 @@ where
         // A run armed on an earlier transport is judged again against this grant.
         self.restore = None;
         let (writer, settled_through) = self.writer_handshake()?;
-        let ack = match exchange_handshake(
-            &mut transport,
-            HandshakeInput {
-                config: &self.config,
-                token_source: self.token_source.as_ref(),
-                resume: self.last_cursor.as_ref(),
-                cursor_subjects: self.cursor_subjects.as_deref(),
-                resume_token: self.run.as_ref().map(|run| run.resume_token.as_str()),
-                writer,
-                settled_through,
-                now,
-            },
-        )
-        .await
-        {
-            Err(
-                error @ ClientError::Refused {
-                    reason: FatalErrorReason::WriterUnknown | FatalErrorReason::WriterRetired,
-                },
-            ) => {
-                if let WriterRequest::Number { number, .. } = writer
-                    && let ClientError::Refused { reason } = &error
-                {
-                    self.carry_to_live(WriterRef::Number(number), carry_after(reason));
-                }
-                return Err(error);
-            }
-            Ok(ack) => ack,
-            Err(err) => return Err(err),
-        };
+        let ack = self
+            .attach_handshake(&mut transport, writer, settled_through, now)
+            .await?;
         let bound = self.apply_writer_grant(writer, ack.writer)?;
         let frontier = match bound {
             Some(WriterRef::Number(_)) => ack.writer.map(|grant| grant.frontier),
@@ -6597,6 +6626,7 @@ where
             connection_id: ack.connection_id,
             push: ack.push,
             push_attach_pending: ack.push,
+            durable: ack.durable,
             #[cfg(feature = "device-identity")]
             challenge: ack.challenge,
             #[cfg(feature = "device-identity")]
@@ -6613,6 +6643,7 @@ where
         self.forget_sent();
         self.share_key_settled = self.share_key_generation;
         self.attach_replay = AttachReplay::Pending { frontier };
+        self.durable_attached(ack.durable)?;
         // The sunset, when the ack named it, goes before the connected
         // notice, so an application reading the stream sees the prompt it
         // owes its user before the state that made it urgent (R107).
@@ -6642,7 +6673,8 @@ where
         // the resync's retained ones beside them when the row owes them.
         #[cfg(feature = "peer")]
         self.plan_provisional_asks().await?;
-        self.finish_push_attach().await
+        self.finish_push_attach().await?;
+        self.send_durable_protocol().await
     }
 
     /// Finish the attach's push uploads across a caller's interruption.
@@ -6828,6 +6860,39 @@ where
     /// write lands ahead of an earlier one only its own major can apply (R31).
     fn held_from(&self) -> Option<u64> {
         self.lowest_position_outside(self.config.schema_major)
+    }
+
+    /// Handshake over `transport` presenting `writer`, carrying an unknown
+    /// or retired number's tail to a live writer before the refusal returns.
+    async fn attach_handshake(
+        &mut self,
+        transport: &mut T,
+        writer: WriterRequest,
+        settled_through: Option<u64>,
+        now: i64,
+    ) -> Result<HandshakeOk, ClientError> {
+        let answer = exchange_handshake(
+            transport,
+            HandshakeInput {
+                config: &self.config,
+                token_source: self.token_source.as_ref(),
+                resume: self.last_cursor.as_ref(),
+                cursor_subjects: self.cursor_subjects.as_deref(),
+                resume_token: self.run.as_ref().map(|run| run.resume_token.as_str()),
+                writer,
+                settled_through,
+                now,
+            },
+        )
+        .await;
+        if let Err(ClientError::Refused {
+            reason: reason @ (FatalErrorReason::WriterUnknown | FatalErrorReason::WriterRetired),
+        }) = &answer
+            && let WriterRequest::Number { number, .. } = writer
+        {
+            self.carry_to_live(WriterRef::Number(number), carry_after(reason));
+        }
+        answer
     }
 
     /// The writer to present at the next handshake, with how much of it the
@@ -9947,6 +10012,10 @@ where
         self.relay_storage_waits.clear();
         self.relay_dismiss_waits.clear();
         self.relay_reset_waits.clear();
+        self.relay_declare_waits.clear();
+        // The worker states every declaration again at the next handshake.
+        self.relay_declarations.clear();
+        self.durable_run.disconnected();
         // Desired keys and durable coverage survive a transport failure.
         self.share_key_request = None;
         self.declaration_fence = None;
@@ -10036,6 +10105,7 @@ where
         }
         self.send_share_key_protocol().await?;
         self.publish_coverage()?;
+        self.send_durable_protocol().await?;
         self.check_drain_deadline().await;
         self.step_drain_share_keys().await?;
         Ok(changed)
@@ -10130,6 +10200,9 @@ where
                 None => Some(fence.deadline),
             };
         }
+        if let Some(durable) = self.durable_run.deadline() {
+            deadline = Some(deadline.map_or(durable, |armed| armed.min(durable)));
+        }
         if let Some(relay) = self
             .relay_share_key_waits
             .values()
@@ -10137,6 +10210,7 @@ where
             .chain(self.relay_storage_waits.values().map(|wait| wait.deadline))
             .chain(self.relay_dismiss_waits.values().map(|wait| wait.deadline))
             .chain(self.relay_reset_waits.values().map(|wait| wait.deadline))
+            .chain(self.relay_declare_waits.values().map(|wait| wait.deadline))
             .min()
         {
             deadline = Some(deadline.map_or(relay, |armed| armed.min(relay)));
@@ -10162,7 +10236,13 @@ where
             now,
             "the reset to the snapshot",
         );
-        let expired = share_key_expired || storage_expired || dismiss_expired || reset_expired;
+        let declare_expired =
+            expire_relay_waits(&mut self.relay_declare_waits, now, "the declaration change");
+        let expired = share_key_expired
+            || storage_expired
+            || dismiss_expired
+            || reset_expired
+            || declare_expired;
         if self
             .share_key_request
             .as_ref()
@@ -10171,8 +10251,9 @@ where
                 .declaration_fence
                 .as_ref()
                 .is_some_and(|fence| now >= fence.deadline)
+            || self.durable_run.overran(now)
         {
-            tracing::warn!("a share-key answer overran its bound, dropping the connection");
+            tracing::warn!("a correlated answer overran its bound, dropping the connection");
             self.disconnected();
         } else if expired {
             self.recompute_share_key_deadline();
@@ -10220,6 +10301,7 @@ where
         let _suspended = ExemptWrites::raise(&self.write_flags);
         persist_cursor_and_subjects(&mut self.db, cursor, Some(&subjects))?;
         self.cursor_subjects = Some(subjects);
+        self.durable_run.covered();
         Ok(())
     }
 
@@ -12247,7 +12329,7 @@ where
     /// than by the default.
     ///
     /// Clamped to [`MAX_GRACE`]: wanting to outlive
-    /// the cap is by definition a pin, and the cap is what enforces that
+    /// the cap is by definition a `Kept` declaration, and the cap is what enforces that
     /// boundary mechanically rather than by documentation.
     ///
     /// # Errors
@@ -12319,39 +12401,6 @@ where
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         Ok(())
-    }
-
-    /// Record `sub_id` as a pin under the application's `name`.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Session`] when the replica rejects the write.
-    pub fn pin_subscription(
-        &mut self,
-        name: &str,
-        sub_id: &str,
-        spec: &SubscriptionSpec,
-    ) -> Result<(), ClientError> {
-        self.change_subscriptions(|db| subscriptions::pin(db, name, sub_id, spec))
-    }
-
-    /// End the pin under `name`, leaving its subscription on the ordinary
-    /// grace path. Unknown names are a no-op.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Session`] when the replica rejects the write.
-    pub fn unpin_subscription(&mut self, name: &str) -> Result<(), ClientError> {
-        self.change_subscriptions(|db| subscriptions::unpin(db, name))
-    }
-
-    /// Every pin, as name and query, in name order.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Session`] when the replica cannot be read.
-    pub fn pins(&mut self) -> Result<Vec<(String, String)>, ClientError> {
-        subscriptions::pins(&mut self.db)
     }
 
     /// Start the grace countdown on `sub_id`, because its last handle dropped.
@@ -12865,6 +12914,13 @@ where
             Some(IncomingFrame::Control(ControlMessage::TabResetAnswer(answer))) => {
                 self.settle_relay_reset(answer);
                 return Ok(None);
+            }
+            Some(IncomingFrame::Control(ControlMessage::TabDeclareAnswer(answer))) => {
+                self.settle_relay_declare(answer);
+                return Ok(None);
+            }
+            Some(IncomingFrame::Control(ControlMessage::TabDeclaration(declaration))) => {
+                self.relayed_declaration(declaration)
             }
             // The worker's snapshot of its outbox, which a mirror answers
             // `unsynced_work` from.
@@ -13738,6 +13794,18 @@ where
                     notice_id: notice.notice_id,
                     notices: notice.notices,
                 }))
+            }
+            ControlMessage::DurableAnswer(answer) => {
+                self.settle_durable_answer(answer)?;
+                Ok(None)
+            }
+            ControlMessage::DurableListAnswer(answer) => {
+                self.settle_durable_list(answer)?;
+                Ok(None)
+            }
+            ControlMessage::DurableRetired(retired) => {
+                self.durable_retired(&retired)?;
+                Ok(None)
             }
             other => Err(ClientError::Protocol(format!(
                 "unexpected control frame from server: {other:?}"

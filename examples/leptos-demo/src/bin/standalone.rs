@@ -45,12 +45,17 @@ fn main() {
 /// The orders, the team's notes and the reset, all read through `use_live`.
 #[component]
 fn StandalonePage(tab: AttachedTab) -> impl IntoView {
-    let orders = use_live(&tab.client, support::OrdersNewestFirst);
+    let orders = use_live(
+        &tab.client,
+        support::OrdersNewestFirst,
+        connetto_client::Lifetime::Element,
+    );
     let notes = use_live(
         &tab.client,
         support::TeamNotesFor {
             team: TEAM.to_owned(),
         },
+        connetto_client::Lifetime::Element,
     );
     // Note keys are random, so the page lists notes in the order it saw them.
     let arrival = StoredValue::new(Vec::<Uuid>::new());

@@ -679,6 +679,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "connetto-client",
+ "connetto-core",
  "connetto-demo-support",
  "connetto-file-core",
  "connetto-leptos",

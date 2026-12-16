@@ -80,6 +80,9 @@ struct Held {
     subscribed: HashMap<u64, String>,
     sent: Vec<(u64, Sent)>,
     open_channels: usize,
+    declarations: Vec<(String, String)>,
+    released: Vec<connetto_client::live_wire::ReleaseRequest>,
+    lifetime: Option<connetto_client::Lifetime>,
 }
 
 /// A core whose answers the test scripts.
@@ -105,7 +108,14 @@ impl Scripted {
         let held = self.held();
         let channel = &held.subscribed[&id];
         held.channels[channel]
-            .unbounded_send(encode(&FeedMessage { seq, body }).expect("messages encode"))
+            .unbounded_send(
+                encode(&FeedMessage {
+                    seq,
+                    body,
+                    retirement: None,
+                })
+                .expect("messages encode"),
+            )
             .expect("the page keeps its channel open");
     }
 
@@ -149,6 +159,7 @@ impl Core for Scripted {
         let request: SubscribeRequest = decode(&request).expect("the page encodes its request");
         let script = {
             let mut held = self.held();
+            held.lifetime = Some(request.lifetime);
             held.sent
                 .push((request.id, Sent::Subscribe(request.name.clone())));
             held.subscribed.insert(request.id, request.channel);
@@ -162,6 +173,24 @@ impl Core for Scripted {
             }
         });
         Box::pin(core::future::ready(answered))
+    }
+
+    fn declaration_command(
+        &self,
+        command: &'static str,
+        request: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ClientError>> + Send>> {
+        let result = match command {
+            "plugin:connetto|release" => {
+                self.held()
+                    .released
+                    .push(decode(&request).expect("release decodes"));
+                Ok(Vec::new())
+            }
+            "plugin:connetto|declarations" => encode(&self.held().declarations),
+            _ => panic!("unexpected command"),
+        };
+        Box::pin(core::future::ready(result))
     }
 
     fn stop(&self, id: u64) {
@@ -195,12 +224,64 @@ fn id<Feed: LiveHandle>(feed: &Feed) -> u64 {
 }
 
 #[tokio::test]
+async fn retirement_changes_wake_the_feed_without_changing_rows() {
+    let core = Scripted::default();
+    let rows = vec![item(1, "a")];
+    core.script(Ok(vec![whole(&rows)]));
+    let mut feed = TauriPage::over(core.clone())
+        .subscribe(Items, connetto_client::Lifetime::Kept)
+        .await
+        .expect("the core answers");
+    assert_eq!(core.held().lifetime, Some(connetto_client::Lifetime::Kept));
+    assert_eq!(feed.retirement(), None);
+    let cause = connetto_client::Retirement::Retired(connetto_core::messages::DurableCause::Denied);
+    {
+        let held = core.held();
+        let channel = &held.subscribed[&id(&feed)];
+        held.channels[channel]
+            .unbounded_send(
+                encode(&FeedMessage {
+                    seq: 2,
+                    body: whole(&rows),
+                    retirement: Some(cause),
+                })
+                .expect("message encodes"),
+            )
+            .expect("feed receives");
+    }
+    feed.changed().await.expect("retirement arrives");
+    assert_eq!(feed.snapshot(), rows);
+    assert_eq!(feed.retirement(), Some(cause));
+}
+
+#[tokio::test]
+async fn declaration_commands_preserve_spec_identity() {
+    let core = Scripted::default();
+    let declarations = vec![(Items::NAME.to_owned(), "null".to_owned())];
+    core.held().declarations = declarations.clone();
+    let page = TauriPage::over(core.clone());
+    assert_eq!(
+        page.declarations().await.expect("declarations arrive"),
+        declarations
+    );
+    page.release(&Items).await.expect("release succeeds");
+    let held = core.held();
+    assert_eq!(
+        held.released,
+        vec![connetto_client::live_wire::ReleaseRequest {
+            name: Items::NAME.to_owned(),
+            descriptor: ByteBuf::from(encode(&Items).expect("spec encodes")),
+        }]
+    );
+}
+
+#[tokio::test]
 async fn the_first_answer_resolves_the_subscribe_and_is_acknowledged() {
     let core = Scripted::default();
     core.script(Ok(vec![whole(&[item(1, "a")])]));
 
     let feed = TauriPage::over(core.clone())
-        .subscribe(Items)
+        .subscribe(Items, connetto_client::Lifetime::Element)
         .await
         .expect("the core answers");
 
@@ -218,7 +299,7 @@ async fn keyed_diffs_rebuild_the_answer_in_order() {
     let next = [item(3, "c"), item(1, "A"), item(4, "d")];
     core.script(Ok(vec![FeedBody::Keyed(keyed(&first))]));
     let mut feed = TauriPage::over(core.clone())
-        .subscribe(Items)
+        .subscribe(Items, connetto_client::Lifetime::Element)
         .await
         .expect("the core answers");
     let id = id(&feed);
@@ -240,7 +321,7 @@ async fn a_whole_answer_replaces_the_last() {
     let core = Scripted::default();
     core.script(Ok(vec![whole(&[item(1, "a")])]));
     let mut feed = TauriPage::over(core.clone())
-        .subscribe(Items)
+        .subscribe(Items, connetto_client::Lifetime::Element)
         .await
         .expect("the core answers");
     let id = id(&feed);
@@ -258,7 +339,10 @@ async fn a_refused_subscribe_fails_and_sends_no_stop() {
     let core = Scripted::default();
     core.script(Err("no live spec is registered as items".to_owned()));
 
-    let refused = TauriPage::over(core.clone()).subscribe(Items).await.err();
+    let refused = TauriPage::over(core.clone())
+        .subscribe(Items, connetto_client::Lifetime::Element)
+        .await
+        .err();
 
     assert!(
         matches!(&refused, Some(ClientError::Remote(refusal)) if refusal.contains("registered")),
@@ -274,7 +358,10 @@ async fn an_error_before_the_first_answer_fails_the_subscribe_and_stops_it() {
     let core = Scripted::default();
     core.script(Ok(vec![FeedBody::Failed("not connected".to_owned())]));
 
-    let failed = TauriPage::over(core.clone()).subscribe(Items).await.err();
+    let failed = TauriPage::over(core.clone())
+        .subscribe(Items, connetto_client::Lifetime::Element)
+        .await
+        .err();
 
     assert!(
         matches!(&failed, Some(ClientError::Remote(failure)) if failure == "not connected"),
@@ -290,7 +377,10 @@ async fn a_diff_before_the_first_answer_is_a_protocol_error() {
     let diff = KeyedDiff::between(&[], &keyed(&[item(1, "a")])).expect("they differ");
     core.script(Ok(vec![FeedBody::Diff(diff)]));
 
-    let failed = TauriPage::over(core.clone()).subscribe(Items).await.err();
+    let failed = TauriPage::over(core.clone())
+        .subscribe(Items, connetto_client::Lifetime::Element)
+        .await
+        .err();
 
     assert!(
         matches!(failed, Some(ClientError::Protocol(_))),
@@ -303,7 +393,7 @@ async fn an_error_while_following_fails_changed_unacknowledged() {
     let core = Scripted::default();
     core.script(Ok(vec![whole(&[item(1, "a")])]));
     let mut feed = TauriPage::over(core.clone())
-        .subscribe(Items)
+        .subscribe(Items, connetto_client::Lifetime::Element)
         .await
         .expect("the core answers");
     let id = id(&feed);
@@ -324,7 +414,7 @@ async fn an_answer_of_another_shape_fails_changed_unacknowledged() {
     let core = Scripted::default();
     core.script(Ok(vec![whole(&[item(1, "a")])]));
     let mut feed = TauriPage::over(core.clone())
-        .subscribe(Items)
+        .subscribe(Items, connetto_client::Lifetime::Element)
         .await
         .expect("the core answers");
     let id = id(&feed);
@@ -345,7 +435,7 @@ async fn dropping_the_feed_stops_the_subscription_and_closes_its_channel() {
     let core = Scripted::default();
     core.script(Ok(vec![whole(&[item(1, "a")])]));
     let feed = TauriPage::over(core.clone())
-        .subscribe(Items)
+        .subscribe(Items, connetto_client::Lifetime::Element)
         .await
         .expect("the core answers");
     let id = id(&feed);
@@ -362,7 +452,7 @@ fn dropping_a_pending_subscribe_stops_it() {
     let core = Scripted::default();
     core.script(Ok(Vec::new()));
     let source = TauriPage::over(core.clone());
-    let mut pending = Box::pin(source.subscribe(Items));
+    let mut pending = Box::pin(source.subscribe(Items, connetto_client::Lifetime::Element));
 
     assert!(
         (&mut pending).now_or_never().is_none(),

@@ -21,7 +21,7 @@ pub trait LiveSpec: serde::Serialize + serde::de::DeserializeOwned + Send + Sync
     type Row;
     /// The live handle the query produces, whose snapshot crosses a process
     /// boundary.
-    type Handle: LiveHandle<Snapshot: serde::Serialize + serde::de::DeserializeOwned>;
+    type Handle: LiveHandle<Snapshot: serde::Serialize + serde::de::DeserializeOwned> + MaybeSend;
 
     /// Build the typed query this descriptor names, or a
     /// [`RawSql`](crate::RawSql) for a query Diesel's DSL cannot express yet.
@@ -78,6 +78,7 @@ where
     fn live<'a>(
         self,
         client: &'a ConnettoClient<T>,
+        _sealed: crate::dsl::Sealed,
     ) -> impl Future<Output = Result<LiveUnsynced, ClientError>> + MaybeSend + 'a
     where
         Self: 'a,
