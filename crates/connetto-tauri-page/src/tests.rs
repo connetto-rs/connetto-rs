@@ -81,6 +81,8 @@ struct Held {
     sent: Vec<(u64, Sent)>,
     open_channels: usize,
     declarations: Vec<(String, String)>,
+    declaration_reply: Option<Result<Vec<u8>, ClientError>>,
+    declaration_commands: Vec<&'static str>,
     released: Vec<connetto_client::live_wire::ReleaseRequest>,
     lifetime: Option<connetto_client::Lifetime>,
 }
@@ -180,6 +182,13 @@ impl Core for Scripted {
         command: &'static str,
         request: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ClientError>> + Send>> {
+        {
+            let mut held = self.held();
+            held.declaration_commands.push(command);
+            if let Some(reply) = held.declaration_reply.take() {
+                return Box::pin(core::future::ready(reply));
+            }
+        }
         let result = match command {
             "plugin:connetto|release" => {
                 self.held()
@@ -273,6 +282,73 @@ async fn declaration_commands_preserve_spec_identity() {
             descriptor: ByteBuf::from(encode(&Items).expect("spec encodes")),
         }]
     );
+}
+
+#[tokio::test]
+async fn refused_declaration_commands_preserve_errors_and_allow_retry() {
+    let core = Scripted::default();
+    let declarations = vec![(Items::NAME.to_owned(), "null".to_owned())];
+    core.held().declarations = declarations.clone();
+    let page = TauriPage::over(core.clone());
+
+    core.held().declaration_reply = Some(Err(ClientError::NotConnected));
+    assert!(matches!(
+        page.release(&Items).await,
+        Err(ClientError::NotConnected)
+    ));
+    assert_eq!(core.held().released, []);
+    page.release(&Items).await.expect("release retries");
+    assert_eq!(
+        core.held().released,
+        vec![connetto_client::live_wire::ReleaseRequest {
+            name: Items::NAME.to_owned(),
+            descriptor: ByteBuf::from(encode(&Items).expect("spec encodes")),
+        }]
+    );
+
+    core.held().declaration_reply = Some(Err(ClientError::NotConnected));
+    assert!(matches!(
+        page.declarations().await,
+        Err(ClientError::NotConnected)
+    ));
+    assert_eq!(
+        page.declarations().await.expect("listing retries"),
+        declarations
+    );
+    assert_eq!(
+        core.held().declaration_commands,
+        vec![
+            "plugin:connetto|release",
+            "plugin:connetto|release",
+            "plugin:connetto|declarations",
+            "plugin:connetto|declarations",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn malformed_declaration_answers_are_rejected_without_poisoning_the_page() {
+    let core = Scripted::default();
+    let declarations = vec![(Items::NAME.to_owned(), "null".to_owned())];
+    core.held().declarations = declarations.clone();
+    let page = TauriPage::over(core.clone());
+
+    for bytes in [
+        vec![0xc1],
+        encode(&[Items::NAME]).expect("wrong-shaped listing encodes"),
+    ] {
+        core.held().declaration_reply = Some(Ok(bytes));
+        assert!(matches!(
+            page.declarations().await,
+            Err(ClientError::Protocol(_))
+        ));
+        assert_eq!(
+            page.declarations().await.expect("valid listing arrives"),
+            declarations
+        );
+    }
+    assert_eq!(core.held().released, []);
+    assert_eq!(core.open_channels(), 0);
 }
 
 #[tokio::test]

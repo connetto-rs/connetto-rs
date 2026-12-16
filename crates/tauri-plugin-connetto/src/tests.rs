@@ -720,6 +720,7 @@ mod ipc {
         _app: App<MockRuntime>,
         window: WebviewWindow<MockRuntime>,
         messages: std_mpsc::Receiver<(u32, FeedMessage)>,
+        slot: SourceSlot<Scripted>,
     }
 
     fn run(source: &Scripted) -> Running {
@@ -763,6 +764,7 @@ mod ipc {
             _app: app,
             window,
             messages,
+            slot,
         }
     }
 
@@ -869,6 +871,97 @@ mod ipc {
             decode::<Vec<(String, String)>>(&bytes).expect("listing decodes"),
             []
         );
+    }
+
+    #[test]
+    fn declaration_commands_report_disconnection_and_recover_over_ipc() {
+        let source = Scripted::default();
+        let running = run(&source);
+        let release = connetto_client::live_wire::ReleaseRequest {
+            name: Whole::NAME.to_owned(),
+            descriptor: ByteBuf::from(encode(&Whole).expect("descriptor encodes")),
+        };
+        let request = encode(&release).expect("release encodes");
+        running.slot.set(None);
+        let refusal = serde_json::Value::String(ClientError::NotConnected.to_string());
+        assert_eq!(
+            running.invoke("release", InvokeBody::Raw(request.clone())),
+            Err(refusal.clone())
+        );
+        assert_eq!(
+            running.invoke("declarations", InvokeBody::Json(serde_json::json!({}))),
+            Err(refusal)
+        );
+
+        running.slot.set(Some(source));
+        running
+            .invoke(
+                "release",
+                InvokeBody::Json(serde_json::to_value(request).expect("bytes serialize")),
+            )
+            .expect("release recovers");
+        let response = running
+            .response("declarations", InvokeBody::Json(serde_json::json!({})))
+            .expect("listing recovers");
+        let InvokeResponseBody::Raw(bytes) = response else {
+            panic!("the declaration list is encoded");
+        };
+        assert_eq!(
+            decode::<Vec<(String, String)>>(&bytes).expect("listing decodes"),
+            []
+        );
+    }
+
+    #[test]
+    fn invalid_release_requests_preserve_stored_declarations_over_ipc() {
+        let source = Scripted::default();
+        let declarations = vec![(Whole::NAME.to_owned(), "null".to_owned())];
+        *source.declarations.lock().expect("declarations lock") = declarations.clone();
+        let running = run(&source);
+        let malformed = vec![0xc1];
+        let unknown = connetto_client::live_wire::ReleaseRequest {
+            name: "missing".to_owned(),
+            descriptor: ByteBuf::from(encode(&Whole).expect("descriptor encodes")),
+        };
+        let invalid_descriptor = connetto_client::live_wire::ReleaseRequest {
+            name: Whole::NAME.to_owned(),
+            descriptor: ByteBuf::from(malformed.clone()),
+        };
+        let malformed_error = decode::<connetto_client::live_wire::ReleaseRequest>(&malformed)
+            .expect_err("reserved MessagePack marker");
+        let Err(descriptor_error) = decode::<Whole>(&malformed) else {
+            panic!("invalid descriptor decoded");
+        };
+        for (body, refusal) in [
+            (InvokeBody::Json(serde_json::json!({})), Refusal::NotBytes),
+            (
+                InvokeBody::Raw(malformed),
+                Refusal::Malformed(malformed_error),
+            ),
+            (
+                InvokeBody::Raw(encode(&unknown).expect("request encodes")),
+                Refusal::Unregistered("missing".to_owned()),
+            ),
+            (
+                InvokeBody::Raw(encode(&invalid_descriptor).expect("request encodes")),
+                Refusal::Malformed(descriptor_error),
+            ),
+        ] {
+            assert_eq!(
+                running.invoke("release", body),
+                Err(serde_json::Value::String(refusal.to_string()))
+            );
+            let response = running
+                .response("declarations", InvokeBody::Json(serde_json::json!({})))
+                .expect("listing remains available");
+            let InvokeResponseBody::Raw(bytes) = response else {
+                panic!("the declaration list is encoded");
+            };
+            assert_eq!(
+                decode::<Vec<(String, String)>>(&bytes).expect("listing decodes"),
+                declarations
+            );
+        }
     }
 
     #[test]
