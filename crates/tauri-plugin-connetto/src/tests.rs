@@ -235,6 +235,38 @@ fn hub(source: Option<Scripted>) -> Hub {
 }
 
 #[tokio::test]
+async fn declaration_commands_without_a_source_report_not_connected() {
+    let commands = start(None);
+    assert!(matches!(
+        (commands.declarations)().await,
+        Err(ClientError::NotConnected)
+    ));
+    assert!(matches!(
+        (commands.release)(Whole::NAME, &encode(&Whole).expect("descriptor"))
+            .expect("registered")
+            .await,
+        Err(ClientError::NotConnected)
+    ));
+}
+
+#[tokio::test]
+async fn malformed_release_descriptor_preserves_the_declaration() {
+    let source = Scripted::default();
+    source.publish::<Whole>(&[]);
+    let commands = start(Some(source));
+    let descriptor = encode(&Whole).expect("descriptor");
+    let _feed = (commands.subscribe)(Whole::NAME, &descriptor, connetto_client::Lifetime::Kept)
+        .expect("registered")
+        .await
+        .expect("stored");
+    assert!((commands.release)(Whole::NAME, &[0xff]).is_err());
+    assert_eq!(
+        (commands.declarations)().await.expect("listing"),
+        vec![(Whole::NAME.to_owned(), "null".to_owned())]
+    );
+}
+
+#[tokio::test]
 async fn registered_declarations_are_kept_listed_and_released() {
     let source = Scripted::default();
     source.publish::<Whole>(&[item(1, "a")]);
@@ -693,7 +725,7 @@ mod ipc {
     fn run(source: &Scripted) -> Running {
         let mut context = mock_context(noop_assets());
         let mut allowed = Resolved::default();
-        for command in ["subscribe", "stop", "ack"] {
+        for command in ["subscribe", "stop", "ack", "release", "declarations"] {
             allowed.allowed_commands.insert(
                 format!("plugin:connetto|{command}"),
                 vec![ResolvedCommand::new(
@@ -736,6 +768,14 @@ mod ipc {
 
     impl Running {
         fn invoke(&self, command: &str, body: InvokeBody) -> Result<(), serde_json::Value> {
+            self.response(command, body).map(drop)
+        }
+
+        fn response(
+            &self,
+            command: &str,
+            body: InvokeBody,
+        ) -> Result<InvokeResponseBody, serde_json::Value> {
             get_ipc_response(
                 &self.window,
                 InvokeRequest {
@@ -754,7 +794,6 @@ mod ipc {
                     invoke_key: INVOKE_KEY.to_owned(),
                 },
             )
-            .map(drop)
         }
 
         fn subscribe<Spec: LiveSpec>(&self, id: u64, spec: &Spec) -> Result<(), serde_json::Value> {
@@ -779,6 +818,57 @@ mod ipc {
             assert_eq!(channel, CHANNEL, "the message goes to the page's channel");
             message
         }
+    }
+
+    #[test]
+    fn declaration_listing_and_release_cross_ipc() {
+        let source = Scripted::default();
+        source.publish::<Whole>(&[item(1, "kept")]);
+        let running = run(&source);
+        let request = SubscribeRequest {
+            id: 1,
+            name: Whole::NAME.to_owned(),
+            descriptor: ByteBuf::from(encode(&Whole).expect("descriptor")),
+            channel: format!("__CHANNEL__:{CHANNEL}"),
+            lifetime: connetto_client::Lifetime::Kept,
+        };
+        running
+            .invoke(
+                "subscribe",
+                InvokeBody::Raw(encode(&request).expect("request")),
+            )
+            .expect("subscribe");
+        running.next();
+        let response = running
+            .response("declarations", InvokeBody::Json(serde_json::json!({})))
+            .expect("listing");
+        let InvokeResponseBody::Raw(bytes) = response else {
+            panic!("the declaration list is encoded");
+        };
+        assert_eq!(
+            decode::<Vec<(String, String)>>(&bytes).expect("listing decodes"),
+            vec![(Whole::NAME.to_owned(), "null".to_owned())]
+        );
+        let release = connetto_client::live_wire::ReleaseRequest {
+            name: Whole::NAME.to_owned(),
+            descriptor: request.descriptor,
+        };
+        running
+            .invoke(
+                "release",
+                InvokeBody::Raw(encode(&release).expect("release")),
+            )
+            .expect("released");
+        let response = running
+            .response("declarations", InvokeBody::Json(serde_json::json!({})))
+            .expect("listing");
+        let InvokeResponseBody::Raw(bytes) = response else {
+            panic!("the declaration list is encoded");
+        };
+        assert_eq!(
+            decode::<Vec<(String, String)>>(&bytes).expect("listing decodes"),
+            []
+        );
     }
 
     #[test]

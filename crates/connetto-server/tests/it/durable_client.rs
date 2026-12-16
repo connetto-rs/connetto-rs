@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::durable_declare::{BOUND, Served, served_owned};
+use super::durable_declare::{BOUND, Served, served_owned, served_schema_with};
 
 /// The replica's copy of `owned`, as the spec reads it.
 mod replica {
@@ -316,6 +316,132 @@ async fn a_waking_declaration_keeps_its_server_instance_across_a_restart() {
         Some(durable::Retirement::Released)
     );
     assert_eq!(running.client.declarations().await.expect("listed"), []);
+    running.close().await;
+}
+
+#[tokio::test]
+async fn durable_waking_to_kept_ends_the_server_instance_without_releasing_the_declaration() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_owned(&fixture).await;
+    let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+    let (grant, user, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let directory = tempfile::tempdir().expect("data directory");
+    let running = Running::open(&served, directory.path(), &grant, &user).await;
+    let mut waking = running
+        .client
+        .live(SPEC, Lifetime::Waking(DurableAlert::App))
+        .await
+        .expect("waking");
+    insert(&served, 1, &user, "held").await;
+    reads(&mut waking, &[1]).await;
+    let first = live(&instances_until(&store, |stored| live(stored).is_some()).await)
+        .expect("live instance");
+    let mut kept = running
+        .client
+        .live(SPEC, Lifetime::Kept)
+        .await
+        .expect("kept");
+    let stored = instances_until(&store, |stored| live(stored).is_none()).await;
+    assert!(
+        stored
+            .iter()
+            .any(|stored| stored.instance == first && stored.retired.is_some())
+    );
+    reads(&mut kept, &[1]).await;
+    assert_eq!(kept.retirement(), None);
+    assert_eq!(
+        running.client.declarations().await.expect("listing"),
+        vec![(
+            OwnedAbove::NAME.to_owned(),
+            serde_json::to_string(&SPEC).expect("key")
+        )]
+    );
+    let mut replacement = running
+        .client
+        .live(
+            SPEC,
+            Lifetime::Waking(DurableAlert::Fixed("changed".to_owned())),
+        )
+        .await
+        .expect("waking again");
+    let second =
+        live(&instances_until(&store, |stored| live(stored).is_some()).await).expect("replacement");
+    assert_ne!(first, second);
+    running.client.release(&SPEC).await.expect("released");
+    instances_until(&store, |stored| live(stored).is_none()).await;
+    tokio::time::timeout(BOUND, async {
+        while replacement.retirement() != Some(Retirement::Retired(DurableCause::Released)) {
+            replacement.changed().await.expect("retirement");
+        }
+    })
+    .await
+    .expect("released handle");
+    assert_eq!(running.client.declarations().await.expect("listing"), []);
+    drop((waking, kept, replacement));
+    running.close().await;
+}
+
+#[tokio::test]
+async fn durable_limit_refusal_stays_on_redeclaration_until_moved_to_kept() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_schema_with(&fixture, OWNED_PG_DDL, OWNED_POLICIES, &[], |builder| {
+        builder.durable_instance_limit(1)
+    })
+    .await;
+    let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+    let (grant, user, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let directory = tempfile::tempdir().expect("data directory");
+    let running = Running::open(&served, directory.path(), &grant, &user).await;
+    let first = running
+        .client
+        .live(SPEC, Lifetime::Waking(DurableAlert::App))
+        .await
+        .expect("first declaration");
+    instances_until(&store, |stored| live(stored).is_some()).await;
+    let refused_spec = OwnedAbove { floor: 1 };
+    let mut refused = running
+        .client
+        .live(refused_spec, Lifetime::Waking(DurableAlert::App))
+        .await
+        .expect("second declaration");
+    let retirement = Some(Retirement::Refused(
+        connetto_core::messages::DurableRefusal::Limit,
+    ));
+    tokio::time::timeout(BOUND, async {
+        while refused.retirement() != retirement {
+            refused.changed().await.expect("refusal");
+        }
+    })
+    .await
+    .expect("refused within bound");
+    let again = running
+        .client
+        .live(refused_spec, Lifetime::Waking(DurableAlert::App))
+        .await
+        .expect("same declaration");
+    assert_eq!(again.retirement(), retirement);
+    let kept = running
+        .client
+        .live(refused_spec, Lifetime::Kept)
+        .await
+        .expect("kept");
+    assert_eq!(kept.retirement(), None);
+    assert_eq!(
+        running.client.declarations().await.expect("listing"),
+        vec![
+            (
+                OwnedAbove::NAME.to_owned(),
+                serde_json::to_string(&SPEC).expect("key")
+            ),
+            (
+                OwnedAbove::NAME.to_owned(),
+                serde_json::to_string(&refused_spec).expect("key")
+            ),
+        ]
+    );
+    drop((first, refused, again, kept));
     running.close().await;
 }
 
