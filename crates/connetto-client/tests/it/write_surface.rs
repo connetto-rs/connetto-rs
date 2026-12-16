@@ -408,6 +408,251 @@ async fn update_watched_returns_the_updated_row() {
     );
 }
 
+super::support::live_spec!(
+    GroupedScalar,
+    (String, i64),
+    connetto_client::LiveValue<(String, i64)>,
+    connetto_client::Scalar::new(
+        orders::table
+            .group_by(orders::status)
+            .select((orders::status, diesel::dsl::count_star()))
+    )
+);
+
+super::support::live_spec!(
+    ScalarAsGroups,
+    (i64, i64),
+    connetto_client::LiveGroups<i64, i64>,
+    connetto_client::Groups::new(
+        orders::table.select(diesel::dsl::sql::<(
+            diesel::sql_types::BigInt,
+            diesel::sql_types::BigInt,
+        )>("COUNT(*)"))
+    )
+);
+
+super::support::live_spec!(
+    UngroupedRows,
+    (i64, String),
+    connetto_client::LiveGroups<i64, String>,
+    connetto_client::Groups::new(orders::table.select((orders::id, orders::status)))
+);
+
+super::support::live_spec!(
+    BoxedGroupedRows,
+    (String, i64),
+    connetto_client::LiveQuery<(String, i64)>,
+    connetto_client::Boxed::new(|| {
+        orders::table
+            .group_by(orders::status)
+            .select((orders::status, diesel::dsl::count_star()))
+            .into_boxed()
+    })
+);
+
+super::support::live_spec!(
+    ScalarComputedRows,
+    i64,
+    connetto_client::LiveRows<i64>,
+    connetto_client::Rows::new(orders::table.count())
+);
+
+super::support::live_spec!(
+    GroupedComputedRows,
+    (String, i64),
+    connetto_client::LiveRows<(String, i64)>,
+    connetto_client::Rows::new(
+        orders::table
+            .group_by(orders::status)
+            .select((orders::status, diesel::dsl::count_star()))
+    )
+);
+
+#[tokio::test]
+async fn mismatched_live_shapes_refuse_without_storing_declarations() {
+    use connetto_client::{ClientError, Lifetime};
+
+    let client = offline_client().await;
+    let client = client.client();
+    let refusals = [
+        (
+            client.live(ScalarAsGroups, Lifetime::Kept).await.err(),
+            "scalar aggregate: use `Scalar`, there is no group to key on",
+        ),
+        (
+            client.live(GroupedScalar, Lifetime::Kept).await.err(),
+            "grouped aggregate: use `Groups`, one scalar cannot carry a keyed result",
+        ),
+        (
+            client.live(UngroupedRows, Lifetime::Kept).await.err(),
+            "not a grouped statistic: `Groups` needs a plain-column GROUP BY projected in full beside exactly one aggregate",
+        ),
+        (
+            client.live(BoxedGroupedRows, Lifetime::Kept).await.err(),
+            "grouped statistic: use `Groups`, the replica cannot answer a global statistic as rows",
+        ),
+        (
+            client.live(ScalarComputedRows, Lifetime::Kept).await.err(),
+            "scalar aggregate: use `Scalar`, an answer row cannot carry it",
+        ),
+        (
+            client.live(GroupedComputedRows, Lifetime::Kept).await.err(),
+            "grouped statistic: use `Groups`, the keyed map is its shape",
+        ),
+    ];
+    for (error, expected) in refusals {
+        assert!(
+            matches!(&error, Some(ClientError::Session(detail)) if detail == expected),
+            "{error:?}"
+        );
+    }
+    assert_eq!(client.declarations().await.expect("declarations"), []);
+}
+
+#[tokio::test]
+async fn insert_live_constraint_failure_preserves_the_row_and_declarations() {
+    let client = offline_client().await;
+    let client = client.client();
+    let (original, handle) = client
+        .insert_live(
+            NewOrder {
+                id: 8,
+                price: 2.0,
+                quantity: 3,
+                status: "original".to_owned(),
+            },
+            |row: &Order| OrderById { id: row.id },
+            connetto_client::Lifetime::Kept,
+        )
+        .await
+        .expect("insert original");
+    let declarations = client.declarations().await.expect("declarations");
+    let error = client
+        .insert_live(
+            NewOrder {
+                id: 8,
+                price: 9.0,
+                quantity: 9,
+                status: "duplicate".to_owned(),
+            },
+            |row: &Order| OrderById { id: row.id },
+            connetto_client::Lifetime::Kept,
+        )
+        .await
+        .err()
+        .expect("duplicate primary key");
+    assert!(
+        matches!(&error, connetto_client::ClientError::Session(detail) if detail.contains("UNIQUE constraint failed")),
+        "{error:?}"
+    );
+    let rows = client
+        .with_conn(|connection| orders::table.load::<Order>(connection.conn()))
+        .await
+        .expect("unlocked")
+        .expect("read orders");
+    assert_eq!(rows, [original]);
+    assert_eq!(handle.rows(), rows);
+    assert_eq!(
+        client.declarations().await.expect("declarations"),
+        declarations
+    );
+}
+
+#[tokio::test]
+async fn insert_live_keeps_the_insert_when_its_spec_is_refused() {
+    let client = offline_client().await;
+    let client = client.client();
+    let error = client
+        .insert_live(
+            NewOrder {
+                id: 10,
+                price: 4.0,
+                quantity: 2,
+                status: "inserted".to_owned(),
+            },
+            |_: &Order| ScalarComputedRows,
+            connetto_client::Lifetime::Kept,
+        )
+        .await
+        .err()
+        .expect("aggregate cannot be computed rows");
+    assert!(matches!(error, connetto_client::ClientError::Session(_)));
+    let rows = client
+        .with_conn(|connection| orders::table.load::<Order>(connection.conn()))
+        .await
+        .expect("unlocked")
+        .expect("read inserted row");
+    assert_eq!(
+        rows,
+        vec![Order {
+            id: 10,
+            price: 4.0,
+            quantity: 2,
+            status: "inserted".to_owned(),
+        }]
+    );
+    assert_eq!(client.declarations().await.expect("declarations"), []);
+}
+
+super::support::live_spec!(
+    StatusCounts,
+    (String, i64),
+    connetto_client::LiveGroups<String, i64>,
+    connetto_client::Groups::new(
+        orders::table
+            .group_by(orders::status)
+            .select((orders::status, diesel::dsl::count_star()))
+    )
+);
+
+super::support::live_spec!(
+    OrderIds,
+    i64,
+    connetto_client::LiveRows<i64>,
+    connetto_client::Rows::new(orders::table.select(orders::id))
+);
+
+#[tokio::test]
+async fn releasing_computed_declarations_retires_handles_without_retiring_the_outbox() {
+    use connetto_client::{Lifetime, LiveHandle};
+    use connetto_core::messages::{DurableCause, Retirement};
+
+    async fn released(handle: &mut impl LiveHandle) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.retirement() != Some(Retirement::Retired(DurableCause::Released)) {
+                let _ = handle.changed().await;
+            }
+        })
+        .await
+        .expect("declaration retirement");
+    }
+
+    let client = offline_client().await;
+    let client = client.client();
+    let mut groups = client
+        .live(StatusCounts, Lifetime::Kept)
+        .await
+        .expect("status counts");
+    let mut rows = client
+        .live(OrderIds, Lifetime::Kept)
+        .await
+        .expect("order ids");
+    let unsynced = client.unsynced_live().await.expect("outbox");
+    assert_eq!(groups.retirement(), None);
+    assert_eq!(rows.retirement(), None);
+    assert_eq!(unsynced.retirement(), None);
+
+    client.release(&StatusCounts).await.expect("release counts");
+    released(&mut groups).await;
+    assert_eq!(rows.retirement(), None);
+    assert_eq!(unsynced.retirement(), None);
+
+    client.release(&OrderIds).await.expect("release ids");
+    released(&mut rows).await;
+    assert_eq!(unsynced.retirement(), None);
+    assert_eq!(client.declarations().await.expect("declarations"), []);
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct OrderById {
     id: i64,

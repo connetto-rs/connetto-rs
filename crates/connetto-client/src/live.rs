@@ -3365,7 +3365,7 @@ where
             drop(state);
             self.await_relay(answer, "the declaration").await?
         } else {
-            state
+            let retirement = state
                 .conn
                 .declare_stored(
                     name,
@@ -3374,11 +3374,14 @@ where
                     &lifetime,
                     crate::declarations::Holds::These(wire_ids),
                 )
-                .await?
+                .await?;
+            drop(state);
+            retirement
         };
         self.shared
             .reaper
             .follow_declaration(sub_id, name, key, retirement);
+        self.shared.wake.notify_one();
         Ok(())
     }
 
@@ -3403,7 +3406,10 @@ where
             self.await_relay(answer, "the release").await?;
             return Ok(());
         }
-        state.conn.release_stored(S::NAME, &key).await
+        state.conn.release_stored(S::NAME, &key).await?;
+        drop(state);
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Every stored declaration not yet released, as the spec's name and
