@@ -307,28 +307,20 @@ fn own_subscription(id: i32) -> String {
     format!("declared-{id}")
 }
 
-/// Drop every hold of the declaration `id`, and answer its own subscription
-/// when no other declaration holds it, for the caller to end. A subscription
-/// a handle follows starts its grace when its last handle drops.
+/// Drop every hold of the declaration `id`, and answer its own subscription,
+/// which no other declaration holds, for the caller to end. A subscription a
+/// handle follows starts its grace when its last handle drops.
 fn drop_holds(db: &mut SqliteConnection, id: i32) -> Result<Option<String>, ClientError> {
     let own = own_subscription(id);
-    let owned = diesel::select(diesel::dsl::exists(
-        hold::table
-            .filter(hold::declaration_id.eq(id))
-            .filter(hold::subscription_id.eq(&own)),
-    ))
-    .get_result::<bool>(db)?;
-    diesel::delete(hold::table.filter(hold::declaration_id.eq(id))).execute(db)?;
-    let still_held = diesel::select(diesel::dsl::exists(
-        hold::table.filter(hold::subscription_id.eq(&own)),
-    ))
-    .get_result::<bool>(db)?;
-    Ok((owned && !still_held).then_some(own))
+    let held: Vec<String> = diesel::delete(hold::table.filter(hold::declaration_id.eq(id)))
+        .returning(hold::subscription_id)
+        .get_results(db)?;
+    Ok(held.contains(&own).then_some(own))
 }
 
 /// Forget the declaration `id` and its holds.
 fn delete(db: &mut SqliteConnection, id: i32) -> Result<(), ClientError> {
-    diesel::delete(hold::table.filter(hold::declaration_id.eq(id))).execute(db)?;
+    drop_holds(db, id)?;
     diesel::delete(declaration::table.find(id)).execute(db)?;
     Ok(())
 }
@@ -568,15 +560,8 @@ where
             key: stored.key,
             retirement: Some(Retirement::Retired(DurableCause::Released)),
         });
-        if let Some(own) = own
-            && let Err(error) = self.unsubscribe(&own).await
-        {
-            // A wire that cannot carry the unsubscribe is gone, as for every
-            // durable frame.
-            if matches!(error, ClientError::Transport(_)) {
-                self.disconnected();
-            }
-            return Err(error);
+        if let Some(own) = own {
+            self.unsubscribe(&own).await?;
         }
         self.send_durable_protocol().await
     }

@@ -12611,18 +12611,23 @@ where
     ///
     /// # Errors
     ///
-    /// [`ClientError::Transport`] when the unsubscribe frame cannot be sent.
+    /// [`ClientError::Transport`] when the unsubscribe frame cannot be sent,
+    /// the wire then gone.
     pub async fn unsubscribe(&mut self, sub_id: &str) -> Result<(), ClientError> {
         if self.is_connected() {
             self.change_subscriptions(|db| subscriptions::forget(db, sub_id))?;
             self.pass_released()?;
-            self.wire()?
+            if let Err(error) = self
+                .wire()?
                 .transport
                 .send_control(ControlMessage::Unsubscribe(Unsubscribe {
                     sub_id: sub_id.to_owned(),
                 }))
                 .await
-                .map_err(|e| ClientError::Transport(e.to_string()))?;
+            {
+                self.disconnected();
+                return Err(ClientError::Transport(error.to_string()));
+            }
         } else {
             self.change_subscriptions(|db| subscriptions::end(db, sub_id))?;
         }

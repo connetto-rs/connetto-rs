@@ -40,6 +40,7 @@ Planned in [the shared frame design](../../plans/master-implementation-plan.md#s
 - Content tickets. [`connetto_core::messages::ContentTicketRequest`], [`connetto_core::messages::ContentTicketGrant`]
 - Share keys. [`connetto_core::messages::ReplaceShareKeys`], [`connetto_core::messages::ShareKeysReplaced`], [`connetto_core::messages::TabShareKeyChange`], [`connetto_core::messages::TabShareKeyAnswer`]
 - Relay to tabs. [`connetto_core::messages::SyncStatus`], [`connetto_core::messages::GateState`], [`connetto_core::messages::TabIdentity`], [`connetto_core::messages::TabStorageUse`], [`connetto_core::messages::TabStorageAnswer`], [`connetto_core::messages::TabReset`], [`connetto_core::messages::TabResetAnswer`], [`connetto_core::messages::HeldWork`], [`connetto_core::messages::ControlMessage::TabSunset`]
+- A tab's stored declarations. [`connetto_core::messages::TabDeclare`], [`connetto_core::messages::TabRelease`], [`connetto_core::messages::TabDeclareAnswer`], [`connetto_core::messages::TabDeclaration`], [`connetto_core::messages::TabDeclarationConflict`]
 - Outage and error. `DeliveryPaused` and `DeliveryResumed` on `ControlMessage`, [`connetto_core::messages::FatalError`], [`connetto_core::messages::NonFatalError`], [`connetto_core::messages::RateLimited`]
 
 The relay-to-tab frames are never sent by a real server. The browser worker's hub states them to the tabs it serves, and [09](09-wasm.md) owns the semantics.
