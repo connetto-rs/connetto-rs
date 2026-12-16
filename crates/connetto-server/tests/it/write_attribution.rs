@@ -147,9 +147,16 @@ async fn write(client: &mut WebSocketTransport<TcpStream>, seq: u64, id: i64) {
         )))
         .await
         .expect("send the mutation patch");
-    match next_control(client).await {
-        ControlMessage::MutationApplied(applied) => assert_eq!(applied.client_seq, seq),
-        other => panic!("the write answered {other:?}"),
+    loop {
+        match next_control(client).await {
+            ControlMessage::MutationApplied(applied) => {
+                assert_eq!(applied.client_seq, seq);
+                return;
+            }
+            // The change stream can settle a write before its answer arrives.
+            ControlMessage::WritesSettled(_) => {}
+            other => panic!("the write answered {other:?}"),
+        }
     }
 }
 
