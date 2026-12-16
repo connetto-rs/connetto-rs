@@ -9,7 +9,7 @@ The native local-first sync client for connetto-rs, a transparent sync layer ove
 
 The server produces patches with `sqlite-diff-rs`, whose output is the native SQLite session patchset format, so `SqliteSessionExt::apply_patchset` applies them directly. The connection holds a raw SQLite handle, is `!Send`, and is driven from one task with `ConnettoConnection::pump_one`.
 
-`NativeClientBuilder` connects a server URL and its `SyncSchema` anonymously or using a held credential. It is provided by the default `native-transport` feature. `ConnettoClient` provides a shared handle and typed live Diesel queries through `watch` while a background pump drives synchronization.
+`NativeClientBuilder` connects a server URL and its `SyncSchema` anonymously or using a held credential. It is provided by the default `native-transport` feature. `ConnettoClient` provides a shared handle and typed live Diesel queries through `live` while a background pump drives synchronization.
 
 Optional features add `native-auth` for OAuth sign-in and OS keyring custody, `device-identity` for a device key, `peer` for a server-independent device link, and `bot` for a registration signature.
 
