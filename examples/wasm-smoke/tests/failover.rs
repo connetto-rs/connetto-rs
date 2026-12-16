@@ -13,7 +13,6 @@
 
 mod common;
 
-use connetto_client::dsl::Watchable;
 use connetto_wasm_smoke::build::{self, Once};
 use connetto_wasm_smoke::workers::demo_schema;
 use core::time::Duration;
@@ -33,6 +32,25 @@ use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 use web_sys::BroadcastChannel;
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OrdersById;
+
+impl connetto_client::LiveSpec for OrdersById {
+    const NAME: &'static str = "orders_by_id";
+    type Row = Order;
+    type Handle = connetto_client::LiveQuery<Order>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.order(orders::id)
+    }
+}
 
 /// Progress marker for diagnosing a harness timeout: the stages appear in
 /// the captured console output.
@@ -63,7 +81,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -214,9 +232,8 @@ async fn worker_failover_resumes_replica_and_reconnects_the_tab() {
     let tab = running.client().clone();
     wasm_bindgen_futures::spawn_local(pump);
     let mut events = tab.events();
-    let mut live: LiveQuery<Order> = orders::table
-        .order(orders::id)
-        .live(&tab)
+    let mut live: LiveQuery<Order> = tab
+        .live(OrdersById, connetto_client::Lifetime::Element)
         .await
         .expect("tab live query");
     while !live.rows().iter().any(|row| row.id == before_id) {

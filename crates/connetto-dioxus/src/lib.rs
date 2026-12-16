@@ -13,7 +13,7 @@
 //! window when it lends it, since Windows shows Hello only over a window in
 //! front.
 
-use connetto_client::{LiveSnapshot, LiveSource, LiveSpec, follow};
+use connetto_client::{Lifetime, LiveSnapshot, LiveSource, LiveSpec, Retirement, follow};
 use dioxus_core::{spawn, use_hook};
 use dioxus_hooks::use_signal;
 use dioxus_signals::{ReadSignal, WritableExt};
@@ -35,6 +35,7 @@ pub use hello::use_hello_owner;
 pub struct UseLive<S: 'static> {
     value: ReadSignal<S>,
     error: ReadSignal<Option<String>>,
+    retirement: ReadSignal<Option<Retirement>>,
 }
 
 impl<S> Clone for UseLive<S> {
@@ -59,13 +60,23 @@ impl<S: 'static> UseLive<S> {
     pub fn error(&self) -> ReadSignal<Option<String>> {
         self.error
     }
+
+    /// The declaration's retirement cause.
+    #[must_use]
+    pub fn retirement(&self) -> ReadSignal<Option<Retirement>> {
+        self.retirement
+    }
 }
 
 /// Follow `spec` from `source` for as long as this component is mounted.
 ///
 /// Both are captured on first render, so a component remounts to follow
 /// another spec.
-pub fn use_live<Source, Spec>(source: &Source, spec: Spec) -> UseLive<LiveSnapshot<Spec>>
+pub fn use_live<Source, Spec>(
+    source: &Source,
+    spec: Spec,
+    lifetime: Lifetime,
+) -> UseLive<LiveSnapshot<Spec>>
 where
     Source: LiveSource,
     Spec: LiveSpec,
@@ -73,17 +84,23 @@ where
 {
     let mut value = use_signal(LiveSnapshot::<Spec>::default);
     let mut error = use_signal(|| None::<String>);
+    let mut retirement = use_signal(|| None::<Retirement>);
     let source = source.clone();
     use_hook(move || {
         spawn(follow(
             source,
             spec,
-            move |snapshot| value.set(snapshot),
+            lifetime,
+            move |snapshot, cause| {
+                value.set(snapshot);
+                retirement.set(cause);
+            },
             move |failure| error.set(Some(failure.to_string())),
         ))
     });
     UseLive {
         value: value.into(),
         error: error.into(),
+        retirement: retirement.into(),
     }
 }

@@ -285,7 +285,12 @@ struct NamedScreenProps {
 /// Follows names once for the signed-in component tree.
 #[function_component(NamedScreen)]
 fn named_screen(props: &NamedScreenProps) -> Html {
-    let names = use_live(&*props.client.0, support::UserNames).value();
+    let names = use_live(
+        &*props.client.0,
+        support::UserNames,
+        connetto_client::Lifetime::Element,
+    )
+    .value();
     let stored =
         use_context::<UseStateHandle<support::view::StoredNames>>().expect("stored account names");
     let identifier = props.identity.parse::<rosetta_uuid::Uuid>().ok();
@@ -1109,12 +1114,36 @@ fn dashboard(props: &DashboardProps) -> Html {
     let client = (*props.client.0).clone();
     let identity = props.identity.clone();
 
-    let orders = use_live(&client, support::OrdersNewestFirst);
-    let notes = use_live(&client, support::NotesRows);
-    let photos = use_live(&client, support::PhotosRows);
-    let products = use_live(&client, support::ProductsByName);
-    let count = use_live(&client, support::OrdersCount);
-    let counts_by_quantity = use_live(&client, support::OrdersCountsByQuantity);
+    let orders = use_live(
+        &client,
+        support::OrdersNewestFirst,
+        connetto_client::Lifetime::Element,
+    );
+    let notes = use_live(
+        &client,
+        support::NotesRows,
+        connetto_client::Lifetime::Element,
+    );
+    let photos = use_live(
+        &client,
+        support::PhotosRows,
+        connetto_client::Lifetime::Element,
+    );
+    let products = use_live(
+        &client,
+        support::ProductsByName,
+        connetto_client::Lifetime::Element,
+    );
+    let count = use_live(
+        &client,
+        support::OrdersCount,
+        connetto_client::Lifetime::Element,
+    );
+    let counts_by_quantity = use_live(
+        &client,
+        support::OrdersCountsByQuantity,
+        connetto_client::Lifetime::Element,
+    );
 
     let order_rows = orders.value();
     let note_rows = notes.value();

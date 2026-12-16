@@ -12,7 +12,6 @@ mod harness;
 
 use core::time::Duration;
 
-use connetto_client::dsl::Watchable;
 use connetto_client::{ClientEvent, ConnettoClient, Grant, LiveQuery};
 use connetto_core::auth::CapabilitySubject;
 use connetto_wasm_smoke::workers::{await_db_worker_ready, connect_relay_tab, sleep};
@@ -26,6 +25,25 @@ use web_sys::BroadcastChannel;
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PhotosById;
+
+impl connetto_client::LiveSpec for PhotosById {
+    const NAME: &'static str = "photos_by_id";
+    type Row = Photo;
+    type Handle = connetto_client::LiveQuery<Photo>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        photos::table.order(photos::id).select(Photo::as_select())
+    }
+}
+
 /// How long a tab may take to show what the worker and server settled.
 const SETTLE: Duration = Duration::from_secs(20);
 
@@ -36,7 +54,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
@@ -96,10 +114,8 @@ impl Tab {
             pump.await;
             let _ = done.send(());
         });
-        let live = photos::table
-            .order(photos::id)
-            .select(Photo::as_select())
-            .live(&client)
+        let live = client
+            .live(PhotosById, connetto_client::Lifetime::Element)
             .await
             .expect("photo live query");
         Self {

@@ -10,7 +10,7 @@
 use core::hash::Hash;
 use std::collections::HashMap;
 
-use connetto_client::{LiveSnapshot, LiveSource, LiveSpec, follow};
+use connetto_client::{Lifetime, LiveSnapshot, LiveSource, LiveSpec, Retirement, follow};
 use reactive_graph::computed::Memo;
 use reactive_graph::signal::{ArcRwSignal, ReadSignal, signal};
 use reactive_graph::spawn_local_scoped_with_cancellation;
@@ -25,6 +25,7 @@ use reactive_graph::wrappers::read::Signal;
 pub struct UseLive<Snapshot: Send + Sync + 'static> {
     value: ReadSignal<Snapshot>,
     error: ReadSignal<Option<String>>,
+    retirement: ReadSignal<Option<Retirement>>,
 }
 
 impl<Snapshot: Send + Sync + 'static> Clone for UseLive<Snapshot> {
@@ -47,12 +48,22 @@ impl<Snapshot: Send + Sync + 'static> UseLive<Snapshot> {
     pub const fn error(&self) -> ReadSignal<Option<String>> {
         self.error
     }
+
+    /// The declaration's retirement cause.
+    #[must_use]
+    pub const fn retirement(&self) -> ReadSignal<Option<Retirement>> {
+        self.retirement
+    }
 }
 
 /// Follow `spec` from `source` until the current reactive owner is cleaned up.
 ///
 /// A component calls it once, so it remounts to follow another spec.
-pub fn use_live<Source, Spec>(source: &Source, spec: Spec) -> UseLive<LiveSnapshot<Spec>>
+pub fn use_live<Source, Spec>(
+    source: &Source,
+    spec: Spec,
+    lifetime: Lifetime,
+) -> UseLive<LiveSnapshot<Spec>>
 where
     Source: LiveSource,
     Spec: LiveSpec,
@@ -60,13 +71,22 @@ where
 {
     let (value, set_value) = signal(LiveSnapshot::<Spec>::default());
     let (error, set_error) = signal(None::<String>);
+    let (retirement, set_retirement) = signal(None::<Retirement>);
     spawn_local_scoped_with_cancellation(follow(
         source.clone(),
         spec,
-        move |snapshot| set_value.set(snapshot),
+        lifetime,
+        move |snapshot, cause| {
+            set_value.set(snapshot);
+            set_retirement.set(cause);
+        },
         move |failure| set_error.set(Some(failure.to_string())),
     ));
-    UseLive { value, error }
+    UseLive {
+        value,
+        error,
+        retirement,
+    }
 }
 
 /// One signal per row of `rows`, in snapshot order, each beside its `key`.

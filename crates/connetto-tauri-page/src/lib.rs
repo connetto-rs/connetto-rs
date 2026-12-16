@@ -21,9 +21,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use connetto_client::live_wire::{
-    FeedBody, FeedMessage, KeyedRow, SubscribeRequest, decode, encode, rows_array,
+    FeedBody, FeedMessage, KeyedRow, ReleaseRequest, SubscribeRequest, decode, encode, rows_array,
 };
-use connetto_client::{ClientError, LiveHandle, LiveSnapshot, LiveSource, LiveSpec};
+use connetto_client::{
+    ClientError, Lifetime, LiveHandle, LiveSnapshot, LiveSource, LiveSpec, Retirement,
+};
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 use serde_bytes::ByteBuf;
@@ -45,6 +47,13 @@ pub(crate) trait Core: Send + Sync + 'static {
         &self,
         request: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+    /// Invoke a declaration command.
+    fn declaration_command(
+        &self,
+        command: &'static str,
+        request: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ClientError>> + Send>>;
 
     /// Send the stop command for subscription `id`.
     fn stop(&self, id: u64);
@@ -121,6 +130,7 @@ pub struct Feed<Spec> {
     subscription: Subscription,
     inbox: mpsc::UnboundedReceiver<Vec<u8>>,
     base: Base,
+    retirement: Option<Retirement>,
     sub_id: String,
     spec: PhantomData<fn() -> Spec>,
 }
@@ -143,6 +153,10 @@ impl<Spec: LiveSpec> LiveHandle for Feed<Spec> {
             .expect("the base decoded when it arrived")
     }
 
+    fn retirement(&self) -> Option<Retirement> {
+        self.retirement
+    }
+
     async fn changed(&mut self) -> Result<(), ClientError> {
         let message = receive(&mut self.inbox).await?;
         match message.body {
@@ -159,6 +173,7 @@ impl<Spec: LiveSpec> LiveHandle for Feed<Spec> {
             FeedBody::Failed(failure) => return Err(ClientError::Remote(failure)),
         }
         self.base.snapshot::<Spec>()?;
+        self.retirement = message.retirement;
         self.subscription
             .core
             .ack(self.subscription.id, message.seq);
@@ -173,7 +188,33 @@ impl<Spec: LiveSpec> LiveHandle for Feed<Spec> {
 impl LiveSource for TauriPage {
     type Feed<Spec: LiveSpec> = Feed<Spec>;
 
-    async fn subscribe<Spec: LiveSpec>(&self, spec: Spec) -> Result<Feed<Spec>, ClientError> {
+    async fn release<'source, Spec: LiveSpec>(
+        &'source self,
+        spec: &'source Spec,
+    ) -> Result<(), ClientError> {
+        let request = encode(&ReleaseRequest {
+            name: Spec::NAME.to_owned(),
+            descriptor: ByteBuf::from(encode(spec)?),
+        })?;
+        self.core
+            .declaration_command("plugin:connetto|release", request)
+            .await?;
+        Ok(())
+    }
+
+    async fn declarations(&self) -> Result<Vec<(String, String)>, ClientError> {
+        let bytes = self
+            .core
+            .declaration_command("plugin:connetto|declarations", Vec::new())
+            .await?;
+        decode(&bytes)
+    }
+
+    async fn subscribe<Spec: LiveSpec>(
+        &self,
+        spec: Spec,
+        lifetime: Lifetime,
+    ) -> Result<Feed<Spec>, ClientError> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (sender, mut inbox) = mpsc::unbounded();
         let (channel, open) = self.core.channel(sender);
@@ -182,6 +223,7 @@ impl LiveSource for TauriPage {
             name: Spec::NAME.to_owned(),
             descriptor: ByteBuf::from(encode(&spec)?),
             channel,
+            lifetime,
         })?;
         let mut subscription = Subscription {
             core: Arc::clone(&self.core),
@@ -210,6 +252,7 @@ impl LiveSource for TauriPage {
             subscription,
             inbox,
             base,
+            retirement: message.retirement,
             sub_id: id.to_string(),
             spec: PhantomData,
         })

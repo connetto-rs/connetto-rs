@@ -402,7 +402,7 @@ async fn a_running_client_reads_the_seed_and_follows_a_write() {
     let pump = tokio::spawn(pump);
     let client: &ConnettoClient<Script> = client.client();
     let mut live: LiveQuery<(i64, rosetta_uuid::Uuid, i64)> = client
-        .watch(orders::table.order(orders::id))
+        .live(Orders, connetto_client::Lifetime::Element)
         .await
         .expect("watch orders");
     assert_eq!(live.rows(), owned(&SEEDED));
@@ -439,7 +439,7 @@ async fn a_count_follows_a_write() {
     let (client, pump) = running();
     let client = client.client();
     let mut count: LiveValue<i64> = client
-        .watch_value(orders::table.count())
+        .live(OrderCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the count");
     assert_eq!(count.value(), Some(2));
@@ -457,19 +457,11 @@ async fn grouped_and_row_answers_follow_a_write() {
     let (client, pump) = running();
     let client = client.client();
     let mut groups: LiveGroups<rosetta_uuid::Uuid, i64> = client
-        .watch_groups(
-            orders::table
-                .group_by(orders::owner_id)
-                .select((orders::owner_id, diesel::dsl::count_star())),
-        )
+        .live(OrdersByOwner, connetto_client::Lifetime::Element)
         .await
         .expect("watch the groups");
     let mut doubled: LiveRows<(i64, i64)> = client
-        .watch_rows(
-            orders::table
-                .select((orders::id, orders::quantity * 2))
-                .order(orders::id),
-        )
+        .live(DoubledQuantities, connetto_client::Lifetime::Element)
         .await
         .expect("watch the doubled quantities");
     assert_eq!(
@@ -502,7 +494,7 @@ async fn a_reset_restores_the_seed_while_live_queries_follow() {
     let (client, pump) = running();
     let client = client.client();
     let mut live: LiveQuery<(i64, rosetta_uuid::Uuid, i64)> = client
-        .watch(orders::table.order(orders::id))
+        .live(Orders, connetto_client::Lifetime::Element)
         .await
         .expect("watch orders");
     client
@@ -703,7 +695,7 @@ async fn a_colleague_write_reaches_a_live_query() {
     let (client, pump) = running();
     let client = client.client();
     let mut live: LiveQuery<(i64, rosetta_uuid::Uuid, i64)> = client
-        .watch(orders::table.order(orders::id))
+        .live(Orders, connetto_client::Lifetime::Element)
         .await
         .expect("watch orders");
     client
@@ -733,7 +725,7 @@ async fn a_failing_colleague_write_through_a_running_client_lands_nothing() {
         .await;
     assert!(matches!(failed, Err(ClientError::Db(_))), "got {failed:?}");
     let rows: Vec<(i64, rosetta_uuid::Uuid, i64)> = client
-        .watch(orders::table.order(orders::id))
+        .live(Orders, connetto_client::Lifetime::Element)
         .await
         .expect("watch orders")
         .rows();
@@ -881,3 +873,30 @@ async fn a_reset_while_the_gate_is_locked_is_refused() {
     ));
     pump.abort();
 }
+
+super::support::live_spec!(
+    Orders,
+    (i64, rosetta_uuid::Uuid, i64),
+    connetto_client::LiveQuery<(i64, rosetta_uuid::Uuid, i64)>,
+    orders::table.order(orders::id)
+);
+
+super::support::live_spec!(
+    OrderCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    connetto_client::Scalar::new(orders::table.count())
+);
+
+super::support::live_spec!(OrdersByOwner, (rosetta_uuid::Uuid, i64), connetto_client::LiveGroups<rosetta_uuid::Uuid, i64>, connetto_client::Groups::new(orders::table.group_by(orders::owner_id).select((orders::owner_id, diesel::dsl::count_star()))));
+
+super::support::live_spec!(
+    DoubledQuantities,
+    (i64, i64),
+    connetto_client::LiveRows<(i64, i64)>,
+    connetto_client::Rows::new(
+        orders::table
+            .select((orders::id, orders::quantity * 2))
+            .order(orders::id)
+    )
+);

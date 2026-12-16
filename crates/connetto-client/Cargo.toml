@@ -350,7 +350,7 @@ pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main",
 rosetta-uuid = { version = "0.2.0", features = ["postgres"] }
 # The typed aggregate proof watches the maximum of a `timestamptz` column
 # decoded into `rosetta_utc::TimestampUTC`.
-rosetta-utc = { version = "0.2.0", features = ["diesel", "sqlite"] }
+rosetta-utc = { version = "0.2.0", features = ["diesel", "serde", "sqlite"] }
 # The native-auth test serves connetto-server's auth router on a real port and
 # drives the browser round-trip with a redirect-following-disabled HTTP client.
 axum = { workspace = true }

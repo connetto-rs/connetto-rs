@@ -593,6 +593,7 @@ dependencies = [
  "indexed_db_futures",
  "js-sys",
  "rosetta-uuid",
+ "serde",
  "serde_json",
  "sqlite-diff-rs",
  "sqlite-wasm-rs",

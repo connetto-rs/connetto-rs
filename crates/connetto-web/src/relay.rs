@@ -89,9 +89,10 @@ use connetto_core::messages::{
     FullResyncRequired, GateState, HandshakeAck, LivePatch, MutationApplied, MutationConflict,
     MutationReject, MutationRejectReason, NonFatalError, Pong, RateLimited, SUBSCRIPTION_REFUSED,
     SnapshotBegin, SnapshotEnd, SnapshotPatch, Subscribe, SubscriptionNotGranted, SubscriptionSpec,
-    SyncStatus, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabReset, TabResetAnswer,
-    TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer,
-    TabStorageOutcome, TabStorageUse, UnsyncedWork, WriterRef, WritesSettled,
+    SyncStatus, TabDeclaration, TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabDismissAnswer,
+    TabDismissOutcome, TabDismissRefusal, TabRelease, TabReset, TabResetAnswer, TabResetOutcome,
+    TabShareKeyAnswer, TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome,
+    TabStorageUse, UnsyncedWork, WriterRef, WritesSettled,
 };
 use connetto_core::traits::MaybeSend;
 use connetto_core::{Cursor, IncomingFrame, Major, Transport};
@@ -3529,6 +3530,8 @@ fn recovery_interrupts_attach(event: &HubEvent) -> bool {
                         | ControlMessage::TabStorageUse(_)
                         | ControlMessage::TabDismissRefusal(_)
                         | ControlMessage::TabReset(_)
+                        | ControlMessage::TabDeclare(_)
+                        | ControlMessage::TabRelease(_)
                 )
             )
             | HubEvent::Export(_, _)
@@ -3934,6 +3937,13 @@ where
                         notice.clone(),
                     )));
             }
+            // Every stored declaration and the cause it holds, which the
+            // worker keeps and the tab lists and reports.
+            for declaration in worker.declaration_causes().map_err(RelayError::from)? {
+                let _ = tab
+                    .out
+                    .send(TabOut::Control(ControlMessage::TabDeclaration(declaration)));
+            }
             let _ = notices.send(HubNotice::Handshake {
                 tab: id,
                 client_id: handshake.client_id,
@@ -3990,6 +4000,14 @@ where
         }
         ControlMessage::TabReset(request) if tab.handshaken => {
             serve_tab_reset(worker, state, id, request)?;
+            Ok(())
+        }
+        ControlMessage::TabDeclare(request) if tab.handshaken => {
+            serve_tab_declaration(worker, state, id, TabDeclaring::Declare(request)).await;
+            Ok(())
+        }
+        ControlMessage::TabRelease(request) if tab.handshaken => {
+            serve_tab_declaration(worker, state, id, TabDeclaring::Release(request)).await;
             Ok(())
         }
         // A tab's receipt of a relayed courier notice frame, the first of
@@ -5531,6 +5549,43 @@ where
     Ok(())
 }
 
+/// A tab's change to a stored declaration.
+enum TabDeclaring {
+    Declare(TabDeclare),
+    Release(TabRelease),
+}
+
+/// Store or release a tab's declaration in the worker's replica, which
+/// holds its subscriptions after the tab closes, and answer the tab. The
+/// worker's next event states the cause to every tab.
+async fn serve_tab_declaration<U>(
+    worker: &mut ConnettoConnection<U>,
+    state: &HubState,
+    id: TabId,
+    request: TabDeclaring,
+) where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
+    let answer = match request {
+        TabDeclaring::Declare(request) if hub_locked(state) => TabDeclareAnswer {
+            request_id: request.request_id,
+            outcome: TabDeclareOutcome::Locked,
+        },
+        TabDeclaring::Release(request) if hub_locked(state) => TabDeclareAnswer {
+            request_id: request.request_id,
+            outcome: TabDeclareOutcome::Locked,
+        },
+        TabDeclaring::Declare(request) => worker.declare_for_tab(request).await,
+        TabDeclaring::Release(request) => worker.release_for_tab(request).await,
+    };
+    if let Some(tab) = state.tabs.get(&id) {
+        let _ = tab
+            .out
+            .send(TabOut::Control(ControlMessage::TabDeclareAnswer(answer)));
+    }
+}
+
 /// Answer a tab's storage read from the worker's connection, which holds the
 /// replica and the shared store the tab's mirror does not.
 fn serve_tab_storage_use<U>(
@@ -5952,6 +6007,24 @@ where
         }
         ClientEvent::WritesCouriered { notice_id, notices } => {
             forward_courier_notice(state, &CourierNotice { notice_id, notices });
+            Ok(())
+        }
+        // The worker keeps every tab's stored declarations, so each tab
+        // hears every cause.
+        ClientEvent::Declaration {
+            name,
+            key,
+            retirement,
+        } => {
+            for tab in state.tabs.values().filter(|tab| tab.handshaken) {
+                let _ = tab.out.send(TabOut::Control(ControlMessage::TabDeclaration(
+                    TabDeclaration {
+                        name: name.clone(),
+                        key: key.clone(),
+                        retirement,
+                    },
+                )));
+            }
             Ok(())
         }
         _ => Ok(()),

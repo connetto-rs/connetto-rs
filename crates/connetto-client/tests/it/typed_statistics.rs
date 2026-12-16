@@ -55,7 +55,7 @@ diesel::table! {
 
 /// One replica row, decoded through the same application types the
 /// statistics use.
-#[derive(Debug, Clone, PartialEq, Queryable)]
+#[derive(Debug, Clone, PartialEq, Queryable, serde::Serialize, serde::Deserialize)]
 struct Reading {
     id: i64,
     sensor: Uuid,
@@ -230,27 +230,19 @@ struct Expected {
 async fn watch(client: &ConnettoClient<LoopbackTransport>) -> Watched {
     Watched {
         sensors: client
-            .watch_groups(
-                readings::table
-                    .group_by(readings::sensor)
-                    .select((readings::sensor, diesel::dsl::count_star())),
-            )
+            .live(SensorCounts, connetto_client::Lifetime::Element)
             .await
             .expect("watch sensor groups"),
         tags: client
-            .watch_groups(
-                readings::table
-                    .group_by(readings::tag)
-                    .select((readings::tag, diesel::dsl::count_star())),
-            )
+            .live(TagCounts, connetto_client::Lifetime::Element)
             .await
             .expect("watch tag groups"),
         latest: client
-            .watch_value(readings::table.select(diesel::dsl::max(readings::observed)))
+            .live(LatestObservation, connetto_client::Lifetime::Element)
             .await
             .expect("watch latest"),
         rows: client
-            .watch(readings::table.order(readings::id))
+            .live(Readings, connetto_client::Lifetime::Element)
             .await
             .expect("watch rows"),
     }
@@ -515,3 +507,30 @@ async fn restart_offline(dir: &std::path::Path, expected: &Expected) {
     drop(client);
     pump.await.expect("second pump ends");
 }
+
+super::support::live_spec!(SensorCounts, (Uuid, i64), connetto_client::LiveGroups<Uuid, i64>, connetto_client::Groups::new(readings::table.group_by(readings::sensor).select((readings::sensor, diesel::dsl::count_star()))));
+
+super::support::live_spec!(
+    TagCounts,
+    (Vec<u8>, i64),
+    connetto_client::LiveGroups<Vec<u8>, i64>,
+    connetto_client::Groups::new(
+        readings::table
+            .group_by(readings::tag)
+            .select((readings::tag, diesel::dsl::count_star()))
+    )
+);
+
+super::support::live_spec!(
+    LatestObservation,
+    Option<TimestampUTC>,
+    connetto_client::LiveValue<Option<TimestampUTC>>,
+    connetto_client::Scalar::new(readings::table.select(diesel::dsl::max(readings::observed)))
+);
+
+super::support::live_spec!(
+    Readings,
+    Reading,
+    connetto_client::LiveQuery<Reading>,
+    readings::table.order(readings::id)
+);

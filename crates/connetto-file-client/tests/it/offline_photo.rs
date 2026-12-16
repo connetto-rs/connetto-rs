@@ -14,9 +14,10 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use super::photo_fixture::{
-    PHOTO, attach_content, device, photos, provision, spawn_sync_server, stage_photo,
+    PHOTO, Photos, attach_content, device, photos, provision, spawn_sync_server, stage_photo,
     start_file_server, wait_for_pg_state, wait_for_upload,
 };
+use connetto_client::Lifetime;
 use connetto_client::live::ConnettoClient;
 use connetto_client::reconnect::TokioSleeper;
 use connetto_core::transport::LoopbackTransport;
@@ -65,7 +66,7 @@ async fn a_photo_written_offline_arrives_and_a_second_device_fetches_it() {
     // Device B, a second device, sees the row and the flipped state on its
     // own replica through an ordinary subscription.
     let (b, b_content) = setup_device_b(replica_dir.path(), &server, chunk_dir.path()).await;
-    b.pin("photos", "SELECT * FROM photos")
+    b.live(Photos, Lifetime::Kept)
         .await
         .expect("device B declares a durable interest in the photos");
     let seen = wait_for_replica_state(&b, file_id.as_bytes()).await;
@@ -75,6 +76,7 @@ async fn a_photo_written_offline_arrives_and_a_second_device_fetches_it() {
         "device B learns the bytes are fetchable from the row, not from the content channel"
     );
     assert_device_b_fetches_photo(&b_content, &base_url, file_id).await;
+    b.release(&Photos).await.expect("release the photos");
 
     files.abort();
 }
@@ -102,7 +104,7 @@ async fn a_device_holding_a_lost_photo_uploads_it_again() {
         .expect("the query returns the column it names");
     let file_id = stage_offline_photo(&a_content).await;
     gate.store(true, Ordering::Relaxed);
-    a.pin("photos", "SELECT * FROM photos")
+    a.live(Photos, Lifetime::Kept)
         .await
         .expect("device A follows its own photos, which is how it hears of the loss");
     wait_for_upload(&a_content).await;
@@ -138,6 +140,7 @@ async fn a_device_holding_a_lost_photo_uploads_it_again() {
         Some(PHOTO),
         "the photo is whole again"
     );
+    a.release(&Photos).await.expect("release the photos");
     files.abort();
 }
 
@@ -159,7 +162,7 @@ async fn stage_offline_photo(
 
 /// Connects device B to the sync server and attaches a fresh content client.
 ///
-/// Returns both so the test can pin a subscription and then poll replica state.
+/// Returns both so the test can keep a declaration and poll replica state.
 async fn setup_device_b(
     replica_root: &std::path::Path,
     server: &Arc<Server>,

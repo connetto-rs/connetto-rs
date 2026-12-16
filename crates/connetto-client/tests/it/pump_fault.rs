@@ -39,7 +39,7 @@ diesel::table! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Queryable)]
+#[derive(Debug, Clone, PartialEq, Queryable, serde::Serialize, serde::Deserialize)]
 struct Item {
     id: i32,
     label: Option<String>,
@@ -237,7 +237,7 @@ async fn a_fault_that_stops_the_pump_is_announced_and_releases_waiting_handles()
     let (client, script, _dir, _pump) = client().await;
     let mut events = client.events();
     let mut query = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch the synced table");
     let waiting = tokio::spawn(async move { query.changed().await });
@@ -278,7 +278,7 @@ async fn a_fault_that_stops_the_pump_is_announced_and_releases_waiting_handles()
 
     // A query the server never saw, so nothing already on the wire serves it.
     let mut late = client
-        .watch::<_, Item>(items::table.filter(items::id.gt(0)).order(items::id))
+        .live(PositiveItems, connetto_client::Lifetime::Element)
         .await
         .expect("a watch after the stop still answers locally");
     let late_outcome = tokio::time::timeout(BOUND, late.changed())
@@ -302,7 +302,7 @@ async fn a_local_fault_on_the_drain_side_stops_the_pump_the_same_way() {
     let (client, script, _dir, _pump) = client().await;
     let mut events = client.events();
     let mut query = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch the synced table");
 
@@ -579,7 +579,7 @@ async fn a_handle_outliving_every_clone_falls_back_to_the_driver_stop() {
     let (client, script, _dir, pump) = client().await;
     let mut events = client.events();
     let mut query = client
-        .watch::<_, Item>(items::table.order(items::id))
+        .live(Items, connetto_client::Lifetime::Element)
         .await
         .expect("watch the synced table");
     client
@@ -621,3 +621,17 @@ async fn a_handle_outliving_every_clone_falls_back_to_the_driver_stop() {
         "the transport is closed"
     );
 }
+
+super::support::live_spec!(
+    Items,
+    Item,
+    connetto_client::LiveQuery<Item>,
+    items::table.order(items::id)
+);
+
+super::support::live_spec!(
+    PositiveItems,
+    Item,
+    connetto_client::LiveQuery<Item>,
+    items::table.filter(items::id.gt(0)).order(items::id)
+);

@@ -17,7 +17,6 @@ mod common;
 
 use connetto_client::{
     ClientBuilder, ConnettoClient, ConnettoConnection, Gate, HeldCredential, ReplicaKey,
-    dsl::Watchable,
 };
 use connetto_wasm_smoke::BrowserSocket;
 use connetto_wasm_smoke::build;
@@ -27,6 +26,50 @@ use futures_channel::oneshot;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct NotesFrom {
+    minimum_id: i64,
+}
+
+impl connetto_client::LiveSpec for NotesFrom {
+    const NAME: &'static str = "notes_from";
+    type Row = Note;
+    type Handle = connetto_client::LiveQuery<Note>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        notes::table
+            .filter(notes::id.ge(self.minimum_id))
+            .order(notes::id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct NotesCountFrom {
+    minimum_id: i64,
+}
+
+impl connetto_client::LiveSpec for NotesCountFrom {
+    const NAME: &'static str = "notes_count_from";
+    type Row = i64;
+    type Handle = connetto_client::LiveValue<i64>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        notes::table.filter(notes::id.ge(self.minimum_id)).count()
+    }
+}
 
 const DB_NAME: &str = "tier-smoke.sqlite";
 
@@ -43,7 +86,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = notes)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Note {
@@ -124,20 +167,22 @@ async fn local_tier_placement_dispatch_and_persistence() {
         let _ = pump_done_tx.send(());
     });
 
-    let mut live: connetto_client::LiveQuery<Note> = notes::table
-        .filter(notes::id.ge(id))
-        .order(notes::id)
-        .live(&client)
+    let mut live: connetto_client::LiveQuery<Note> = client
+        .live(
+            NotesFrom { minimum_id: id },
+            connetto_client::Lifetime::Element,
+        )
         .await
         .expect("local live query");
     assert_eq!(live.rows().len(), 1, "the note answers locally");
 
     // The local aggregate probe (json_quote in the wasm SQLite build): the
     // bootstrap is immediate, and a local write recomputes it.
-    let mut count = notes::table
-        .filter(notes::id.ge(id))
-        .count()
-        .live(&client)
+    let mut count = client
+        .live(
+            NotesCountFrom { minimum_id: id },
+            connetto_client::Lifetime::Element,
+        )
         .await
         .expect("local live aggregate");
     assert_eq!(count.value(), Some(1), "bootstrap is answered locally");

@@ -1,13 +1,4 @@
-//! R84: the keyed grouped handle, end to end.
-//!
-//! Runs a `connetto-server` in-process over a localhost WebSocket with the
-//! real read connector against the fixture's Postgres, and drives
-//! [`ConnettoClient::watch_groups`] through it: the seeded groups arrive as a
-//! typed map, a fold delta moves one entry, a group born on the change stream
-//! appears, an emptied one leaves, and a restart with no server reachable
-//! reads the last synced map from the resting table (R83 extended to groups).
-//!
-//! Needs Docker: the fixture starts its own Postgres.
+//! Grouped live specs track PostgreSQL changes and restore cached answers offline.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +6,7 @@ use std::time::Duration;
 
 use connetto_client::{
     ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, DataDir, Grant,
-    MemoryRefreshStore, Watchable,
+    MemoryRefreshStore,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_server::{
@@ -25,6 +16,32 @@ use connetto_server::{
 };
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, committed_at};
 use diesel::prelude::*;
+
+super::support::live_spec!(
+    StatusCounts,
+    (Option<String>, i64),
+    connetto_client::LiveGroups<Option<String>, i64>,
+    orders::table
+        .group_by(orders::status)
+        .select((orders::status, diesel::dsl::count_star()))
+);
+super::support::live_spec!(
+    ClassifiedStatusCounts,
+    (Option<String>, i64),
+    connetto_client::LiveGroups<Option<String>, i64>,
+    connetto_client::Groups::new(by_status())
+);
+super::support::live_spec!(
+    TopTwo,
+    TopOrder,
+    connetto_client::LiveRows<TopOrder>,
+    connetto_client::Rows::new(
+        orders::table
+            .order(orders::id.desc())
+            .limit(2)
+            .select((orders::id, orders::status))
+    )
+);
 use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -183,10 +200,8 @@ async fn a_grouped_watch_maintains_one_entry_per_group() {
     tokio::spawn(pump);
     let mut events = client.events();
 
-    let mut groups = orders::table
-        .group_by(orders::status)
-        .select((orders::status, diesel::dsl::count_star()))
-        .live(&client)
+    let mut groups = client
+        .live(StatusCounts, connetto_client::Lifetime::Element)
         .await
         .expect("live groups");
     assert!(groups.map().is_empty(), "nothing has arrived yet");
@@ -275,7 +290,7 @@ async fn a_restart_reads_the_last_synced_map_from_the_resting_table() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
     let mut groups = client
-        .watch_groups::<_, Option<String>, i64>(by_status())
+        .live(ClassifiedStatusCounts, connetto_client::Lifetime::Element)
         .await
         .expect("watch groups");
     while groups.map().len() < 2 {
@@ -313,7 +328,7 @@ async fn a_restart_reads_the_last_synced_map_from_the_resting_table() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
     let groups = client
-        .watch_groups::<_, Option<String>, i64>(by_status())
+        .live(ClassifiedStatusCounts, connetto_client::Lifetime::Element)
         .await
         .expect("watch groups offline");
     assert_eq!(
@@ -332,7 +347,7 @@ async fn a_restart_reads_the_last_synced_map_from_the_resting_table() {
 
 /// One answer row of the top-orders window, loaded through diesel from the
 /// window's `(id, status)` columns in select order.
-#[derive(Debug, Clone, PartialEq, diesel::Queryable)]
+#[derive(Debug, Clone, PartialEq, diesel::Queryable, serde::Serialize, serde::Deserialize)]
 struct TopOrder {
     id: i64,
     status: Option<String>,
@@ -360,14 +375,8 @@ async fn a_row_shaped_watch_replaces_the_answer_whole() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
 
-    let top_two = || {
-        orders::table
-            .order(orders::id.desc())
-            .limit(2)
-            .select((orders::id, orders::status))
-    };
     let mut top = client
-        .watch_rows::<_, TopOrder>(top_two())
+        .live(TopTwo, connetto_client::Lifetime::Element)
         .await
         .expect("watch rows");
     let expect = |ids: &[(i64, &str)]| {
@@ -436,7 +445,7 @@ async fn a_row_shaped_watch_replaces_the_answer_whole() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump = tokio::spawn(pump);
     let top = client
-        .watch_rows::<_, TopOrder>(top_two())
+        .live(TopTwo, connetto_client::Lifetime::Element)
         .await
         .expect("watch rows offline");
     assert_eq!(

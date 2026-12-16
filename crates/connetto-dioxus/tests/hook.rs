@@ -238,10 +238,12 @@ fn app() -> Element {
         .expect("client slot poisoned")
         .clone()
         .expect("client installed");
-    let rows = use_live(&client, AllOrders);
-    let count = use_live(&client, OrderCount);
+    let rows = use_live(&client, AllOrders, connetto_client::Lifetime::Element);
+    let count = use_live(&client, OrderCount, connetto_client::Lifetime::Element);
     let n = rows.value().read().len();
     let c = *count.value().read();
+    assert_eq!(*rows.retirement().read(), None);
+    assert_eq!(*count.retirement().read(), None);
     rsx! {
         div { "rows:{n} count:{c:?}" }
     }

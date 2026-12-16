@@ -8,8 +8,8 @@ use connetto_client::{
     Gate, Grant, HeldCredential, Located, ReplicaKey, ReplicaPlace, SyncSchema, UnsyncedWrite,
 };
 use connetto_core::messages::{
-    AggregateChange, AggregateColumns, AggregateUpdate, ColumnType, ControlMessage, SnapshotEnd,
-    SqliteValue, SubscriptionSpec,
+    AggregateChange, AggregateColumns, AggregateUpdate, ColumnType, ControlMessage, Lifetime,
+    SnapshotEnd, SqliteValue, SubscriptionSpec, TabDeclare, TabDeclareOutcome,
 };
 use connetto_core::schema::{SchemaBundle, SharedLayout};
 use connetto_core::test_support::FakeTransport;
@@ -162,8 +162,6 @@ diesel::table! {
         id -> Text,
         /// Its query row.
         query_id -> Integer,
-        /// The pin's name, when one names it.
-        pin_name -> Nullable<Text>,
         /// When it was stopped, when it is.
         stopped_at -> Nullable<BigInt>,
         /// Its grace in seconds.
@@ -393,7 +391,15 @@ async fn clear(storage: &ReplicaStorage, names: &[&str]) {
     storage.reserve(8).await.expect("room in the pool");
 }
 
-/// Seed a durable cursor, aggregate answer, pin, queued write and optional shared row.
+/// The name and key of the `Kept` declaration every seeded run stores.
+const KEPT: (&str, &str) = ("kept_orders", "{}");
+
+/// Whether `subs` holds the subscription of the seeded `Kept` declaration.
+fn holds_kept(subs: &[String]) -> bool {
+    subs.iter().any(|id| id.starts_with("declared-"))
+}
+
+/// Seed a durable cursor, aggregate answer, `Kept` declaration, queued write and optional shared row.
 async fn seeded_run(
     storage: &ReplicaStorage,
     id: &str,
@@ -408,8 +414,16 @@ async fn seeded_run(
     conn.subscribe_spec("resume", row_spec.clone())
         .await
         .expect("register the row spec");
-    conn.pin_subscription("pinned", "resume", &row_spec)
-        .expect("name the pin");
+    let declared = conn
+        .declare_for_tab(TabDeclare {
+            request_id: "kept".to_owned(),
+            name: KEPT.0.to_owned(),
+            key: KEPT.1.to_owned(),
+            spec: row_spec.clone(),
+            lifetime: Lifetime::Kept,
+        })
+        .await;
+    assert_eq!(declared.outcome, TabDeclareOutcome::Stored(None));
     conn.subscribe_spec("statistic", stat_spec)
         .await
         .expect("register the computed spec");
@@ -801,7 +815,7 @@ async fn a_same_major_shared_hash_mismatch_is_refused_without_mutation() {
     .await;
 }
 
-/// Replacing a cache invalidates resume state without losing account work or pins.
+/// Replacing a cache invalidates resume state without losing account work or `Kept` declarations.
 #[wasm_bindgen_test]
 async fn a_replaced_shared_cache_clears_resume_state_but_keeps_pending_work() {
     let storage = ReplicaStorage::install().await.expect("install storage");
@@ -841,16 +855,21 @@ async fn a_replaced_shared_cache_clears_resume_state_but_keeps_pending_work() {
         Vec::<String>::new(),
         "the rested statistic is cleared"
     );
-    let subs: Vec<(String, Option<String>)> = subscription::table
-        .select((subscription::id, subscription::pin_name))
+    let subs: Vec<String> = subscription::table
+        .select(subscription::id)
         .load(&mut *conn.conn())
         .expect("read the registrations");
-    assert!(
-        subs.contains(&("resume".to_owned(), Some("pinned".to_owned()))),
-        "the registered spec keeps its named pin: {subs:?}"
+    assert_eq!(
+        conn.declarations().expect("list the declarations"),
+        [(KEPT.0.to_owned(), KEPT.1.to_owned())],
+        "the `Kept` declaration survives the replacement"
     );
     assert!(
-        subs.iter().any(|(id, _)| id == "statistic"),
+        holds_kept(&subs),
+        "the declaration keeps its subscription: {subs:?}"
+    );
+    assert!(
+        subs.iter().any(|id| id == "statistic"),
         "the computed spec is registered still: {subs:?}"
     );
     let specs: Vec<String> = query::table
@@ -929,16 +948,21 @@ async fn a_same_generation_reopen_keeps_the_accounts_resume_state() {
             .get_result(&mut *conn.conn())
             .expect("read the rested value");
     assert_eq!(rested, 42, "the rested statistic survives the reopen");
-    let subs: Vec<(String, Option<String>)> = subscription::table
-        .select((subscription::id, subscription::pin_name))
+    let subs: Vec<String> = subscription::table
+        .select(subscription::id)
         .load(&mut *conn.conn())
         .expect("read the registrations");
-    assert!(
-        subs.contains(&("resume".to_owned(), Some("pinned".to_owned()))),
-        "the registered spec keeps its named pin: {subs:?}"
+    assert_eq!(
+        conn.declarations().expect("list the declarations"),
+        [(KEPT.0.to_owned(), KEPT.1.to_owned())],
+        "the `Kept` declaration survives the reopen"
     );
     assert!(
-        subs.iter().any(|(id, _)| id == "statistic"),
+        holds_kept(&subs),
+        "the declaration keeps its subscription: {subs:?}"
+    );
+    assert!(
+        subs.iter().any(|id| id == "statistic"),
         "the computed spec is registered still: {subs:?}"
     );
     assert_eq!(

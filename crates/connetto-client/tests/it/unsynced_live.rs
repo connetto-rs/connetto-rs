@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use connetto_client::{
-    ClientBuilder, ConnettoClient, DataDir, FileState, KeyValue, LiveSpec as _, LiveUnsynced,
-    MemoryRefreshStore, RowOp, TrackedWrite, Unsynced, UnsyncedFile, UnsyncedWork, UnsyncedWrite,
-    Watchable as _, WriteState, WriterRef, WrittenRow,
+    ClientBuilder, ConnettoClient, DataDir, FileState, KeyValue, LiveUnsynced, MemoryRefreshStore,
+    RowOp, TrackedWrite, Unsynced, UnsyncedFile, UnsyncedWork, UnsyncedWrite, WriteState,
+    WriterRef, WrittenRow,
 };
 use connetto_core::messages::{
     ControlMessage, MutationApplied, MutationReject, MutationRejectReason, PriorRefusal,
@@ -276,9 +276,8 @@ async fn a_refused_write_stays_until_dismissed() {
 #[tokio::test]
 async fn a_tab_follows_its_workers_snapshot_and_dismisses_through_it() {
     let (client, script, pump) = super::support::relay_tab().await;
-    let mut unsynced = Unsynced
-        .query::<Script>()
-        .live(&client)
+    let mut unsynced = client
+        .live(Unsynced, connetto_client::Lifetime::Element)
         .await
         .expect("follow the worker's outbox");
     assert_eq!(unsynced.work(), UnsyncedWork::default());

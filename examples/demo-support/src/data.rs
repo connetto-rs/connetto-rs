@@ -783,7 +783,8 @@ pub async fn follow_own_name<Source: LiveSource>(
     connetto_client::follow(
         source,
         UserNames,
-        |rows| {
+        connetto_client::Lifetime::Element,
+        |rows, _retirement| {
             if let Some(row) = rows.iter().find(|row| row.id == account) {
                 name(&row.login_name);
             }

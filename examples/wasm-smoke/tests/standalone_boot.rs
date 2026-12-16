@@ -29,6 +29,25 @@ use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OrdersCount;
+
+impl connetto_client::LiveSpec for OrdersCount {
+    const NAME: &'static str = "orders_count";
+    type Row = i64;
+    type Handle = connetto_client::LiveValue<i64>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.count()
+    }
+}
+
 diesel::table! {
     orders (id) {
         id -> Binary,
@@ -193,7 +212,7 @@ async fn insert_order(tab: &AttachedTab) {
 
 async fn watch_count(tab: &AttachedTab) -> LiveValue<i64> {
     tab.client
-        .watch_value(orders::table.count())
+        .live(OrdersCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the order count")
 }

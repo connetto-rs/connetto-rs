@@ -16,9 +16,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use connetto_client::{
-    ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, SyncSchema, Watchable,
-};
+use connetto_client::{ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, SyncSchema};
 use connetto_core::schema::SchemaBundle;
 use connetto_core::{Cursor, test_support::TestGrantChecker, traits::HandshakeAuthority};
 use connetto_server::{
@@ -27,6 +25,50 @@ use connetto_server::{
 };
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::*;
+
+super::support::live_spec!(
+    AllNotes,
+    Note,
+    connetto_client::LiveQuery<Note>,
+    notes::table.order(notes::id)
+);
+super::support::live_spec!(
+    NoteCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    notes::table.filter(notes::id.gt(0_i64)).count()
+);
+super::support::live_spec!(
+    JoinedBodies,
+    Option<Csv>,
+    connetto_client::LiveValue<Option<Csv>>,
+    notes::table.select(group_concat(notes::body))
+);
+super::support::live_spec!(BodyCounts, (String, i64), connetto_client::LiveGroups<String, i64>, notes::table.filter(notes::id.gt(0_i64)).group_by(notes::body).select((notes::body, diesel::dsl::count(notes::id))));
+super::support::live_spec!(PairCounts, ((i64, String), i64), connetto_client::LiveGroups<(i64, String), i64>, connetto_client::Groups::new(notes::table.group_by((notes::id, notes::body)).select((notes::id, notes::body, diesel::dsl::count(notes::id)))));
+super::support::live_spec!(
+    MixedCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    orders::table
+        .inner_join(notes::table.on(notes::id.eq(orders::id)))
+        .count()
+);
+super::support::live_spec!(
+    ComputedNotes,
+    (i64,),
+    connetto_client::LiveRows<(i64,)>,
+    connetto_client::Rows::new(notes::table.select((notes::id,)))
+);
+super::support::live_spec!(
+    MixedNotes,
+    (i64, String),
+    connetto_client::LiveQuery<(i64, String)>,
+    orders::table
+        .inner_join(notes::table.on(notes::id.eq(orders::id)))
+        .select((orders::id, notes::body))
+        .order(orders::id)
+);
 use sqlite_diff_rs::{PatchSet, SimpleTable};
 use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::net::{TcpListener, TcpStream};
@@ -61,7 +103,7 @@ diesel::table! {
 
 diesel::allow_tables_to_appear_in_same_query!(orders, notes);
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = notes)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Note {
@@ -88,7 +130,15 @@ diesel::define_sql_function! {
 }
 
 /// The application value a [`CsvList`] loads as, its items in order.
-#[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    diesel::deserialize::FromSqlRow,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct Csv(Vec<String>);
 
 impl diesel::deserialize::FromSql<CsvList, diesel::sqlite::Sqlite> for Csv {
@@ -318,9 +368,8 @@ async fn local_row_watch_registers_no_subscription_and_refreshes() {
     tokio::spawn(pump);
     let mut events = client.events();
 
-    let mut live: connetto_client::LiveQuery<Note> = notes::table
-        .order(notes::id)
-        .live(&client)
+    let mut live: connetto_client::LiveQuery<Note> = client
+        .live(AllNotes, connetto_client::Lifetime::Element)
         .await
         .expect("local live query");
     assert!(live.rows().is_empty(), "the tier starts empty");
@@ -367,10 +416,8 @@ async fn local_aggregate_recomputes_locally() {
     // A filtered count, so the rendered query carries a bind that the local
     // probe must inline. Unlike the server-pushed path, the bootstrap answer
     // is immediate: the local tier is complete by definition.
-    let mut count = notes::table
-        .filter(notes::id.gt(0_i64))
-        .count()
-        .live(&client)
+    let mut count = client
+        .live(NoteCount, connetto_client::Lifetime::Element)
         .await
         .expect("local live aggregate");
     assert_eq!(count.value(), Some(0), "bootstrap is answered locally");
@@ -421,9 +468,8 @@ async fn local_custom_aggregate_decodes_via_extension_seam() {
     tokio::spawn(pump);
     let mut events = client.events();
 
-    let mut joined: connetto_client::LiveValue<Option<Csv>> = notes::table
-        .select(group_concat(notes::body))
-        .live(&client)
+    let mut joined: connetto_client::LiveValue<Option<Csv>> = client
+        .live(JoinedBodies, connetto_client::Lifetime::Element)
         .await
         .expect("local live custom aggregate");
     // The empty set: group_concat is NULL, which loads as None.
@@ -510,11 +556,8 @@ async fn local_grouped_aggregate_recomputes_locally() {
     let mut events = client.events();
 
     // Filtered, so the rendered query carries a bind the local run inlines.
-    let mut counts: connetto_client::LiveGroups<String, i64> = notes::table
-        .filter(notes::id.gt(0_i64))
-        .group_by(notes::body)
-        .select((notes::body, diesel::dsl::count(notes::id)))
-        .live(&client)
+    let mut counts: connetto_client::LiveGroups<String, i64> = client
+        .live(BodyCounts, connetto_client::Lifetime::Element)
         .await
         .expect("local live grouped aggregate");
     assert!(counts.map().is_empty(), "bootstrap is answered locally");
@@ -563,11 +606,7 @@ async fn local_grouped_aggregate_recomputes_locally() {
     // A key of two columns, through the SQL-classified entry point, splits
     // each answer row into a tuple key and the aggregate after it.
     let pairs: connetto_client::LiveGroups<(i64, String), i64> = client
-        .watch_groups(notes::table.group_by((notes::id, notes::body)).select((
-            notes::id,
-            notes::body,
-            diesel::dsl::count(notes::id),
-        )))
+        .live(PairCounts, connetto_client::Lifetime::Element)
         .await
         .expect("local grouped aggregate keyed by two columns");
     assert_eq!(
@@ -602,10 +641,8 @@ async fn mixed_tier_aggregate_is_refused_at_registration() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     tokio::spawn(pump);
 
-    let refused: Result<connetto_client::LiveValue<i64>, _> = orders::table
-        .inner_join(notes::table.on(notes::id.eq(orders::id)))
-        .count()
-        .live(&client)
+    let refused: Result<connetto_client::LiveValue<i64>, _> = client
+        .live(MixedCount, connetto_client::Lifetime::Element)
         .await;
     let Err(err) = refused else {
         panic!("a mixed-tier aggregate must be refused");
@@ -628,14 +665,14 @@ async fn local_row_query_is_refused_as_a_computed_answer() {
     tokio::spawn(pump);
 
     let refused = client
-        .watch_rows::<_, (i64,)>(notes::table.select((notes::id,)))
+        .live(ComputedNotes, connetto_client::Lifetime::Element)
         .await;
     let Err(err) = refused else {
         panic!("a computed row answer over the local tier must be refused");
     };
     assert!(
-        err.to_string().contains("local query: use watch"),
-        "the refusal points at watch, got: {err}"
+        err.to_string().contains("local query: use it unwrapped"),
+        "the refusal points at an unwrapped query, got: {err}"
     );
 
     drop(client);
@@ -663,11 +700,8 @@ async fn mixed_row_query_subscribes_synced_tables_whole() {
 
     // A join across the tier boundary: served locally, backed by a
     // whole-table subscription on the synced side only.
-    let mut joined: connetto_client::LiveQuery<(i64, String)> = orders::table
-        .inner_join(notes::table.on(notes::id.eq(orders::id)))
-        .select((orders::id, notes::body))
-        .order(orders::id)
-        .live(&client)
+    let mut joined: connetto_client::LiveQuery<(i64, String)> = client
+        .live(MixedNotes, connetto_client::Lifetime::Element)
         .await
         .expect("mixed live query");
     assert!(joined.rows().is_empty(), "no orders yet");

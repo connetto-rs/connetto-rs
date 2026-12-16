@@ -430,8 +430,54 @@ The boot check runs at every connect of the change feed, after `settle_resume` h
 5. **A retirement after a fresh server engine is redeclared by the client.** For `Context`, `FeedGap` and `Engine` the client declares the same struct again by itself. For `PoliciesChanged`, `Operator`, `Denied` and `TableRefused` the declaration stays `Kept` and the handle reports the cause to the app.
 6. **The client acknowledges.** Once a reopened declaration's handle holds the new answer, the client acknowledges through the boundary that answer reflects, with no app call.
 7. **Declarations stay with their caller.** When another caller signs in on the device, or the caller signs out, the client stops the previous caller's declarations and keeps them in the store under that caller, reopening them when the caller signs in again. Their server registrations expire with the old login.
+8. **`pin`, `unpin` and `pins` fold into `Kept`.** A pin is a `Kept` declaration of a raw SQL `LiveSpec`, so the three methods go and their callers move to `Kept` and `release`. Pins a replica already stores end at the upgrade. `pin_content` is a file-content pin and stays.
+9. **A browser tab declares through its worker.** The worker stores a tab's `Kept` and `Waking` declarations in its replica and sends them, and the first slice includes this route.
+10. **An anonymous caller gets an explicit error for `Kept` and `Waking`** until anonymous ownership through the resume lease of design decision 5 lands as its own slice, with a persistent anonymous replica and the server's lease.
 
-**First slice.** The client API without push. The trait, the four markers with their Leptos hooks, the local declaration store, reopening at startup, retirement handling, acknowledgement and release land together, proved against real Postgres and a real client. The walk declares a `Waking` struct, disconnects, changes relevant rows, reconnects, sees the declaration listed as changed, catches up and acknowledges, then releases it and sees a later relevant change leave it out. Notification keys and `on_wake` are later slices.
+**First slice.** The client API without push, including the browser tab's route through its worker. The trait, the four markers with their Leptos hooks, the local declaration store, reopening at startup, retirement handling, acknowledgement and release land together, proved against real Postgres and a real client. The walk declares a `Waking` struct, disconnects, changes relevant rows, reconnects, sees the declaration listed as changed, catches up and acknowledges, then releases it and sees a later relevant change leave it out. Notification keys and `on_wake` are later slices.
+
+#### The client API surface
+
+- `ConnettoClient::live(spec, lifetime)` and `LiveSource::subscribe(spec, lifetime)` are the entry point, where `spec` is a `LiveSpec` value and `lifetime` is `Lifetime::Element`, `Lifetime::App`, `Lifetime::Kept` or `Lifetime::Waking(DurableAlert)`. `Element` ends after its last handle drops and the client's grace runs out. `App` holds its subscription until the client stops. A `Kept` or `Waking` handle's drop leaves the declaration standing.
+- `release(spec)` ends a stored declaration, and `declarations()` lists the stored ones by name and key.
+- `LiveHandle::retirement()` answers the retirement cause or refusal a stored declaration holds, and `changed()` resolves when it changes. `Element` and `App` handles always answer none.
+- `insert_live(values, spec_of_row, lifetime)` inserts a row and then declares the `LiveSpec` naming it, the pending-write guard sparing the row in between, returning the row and its handle, and replaces `insert_pinned`. The runtime-checked query shapes the removed verbs served are the `Boxed`, `Scalar`, `Groups` and `Rows` wrappers a spec returns.
+- `watch`, `watch_with_grace`, `watch_fn`, `watch_fn_with_grace`, `watch_value`, `watch_rows`, `watch_groups`, `pin`, `unpin`, `pins` and `insert_pinned` go, and `Watchable::live` stops being a public verb. Every query shape they served is a `LiveSpec` query, so the tests that call them gain named specs.
+- The Leptos, Dioxus and Yew `use_live(source, spec, lifetime)` hooks pass the lifetime through, and `UseLive` gains a `retirement` signal beside `value` and `error`. The Tauri page sends the lifetime over `invoke`, and the plugin gains `release`.
+- `Waking` needs a query that is one server subscription, so a query reading a device-private table fails with an error. `Kept` and `Waking` fail with an error for an anonymous caller.
+
+#### The client's declarations, every event against every situation
+
+A stored declaration is a row of `_connetto_declaration` in the caller's replica, keyed by the spec's `NAME` and its serialized value, holding the marker, the alert, the query, the instance the server last answered, the operation the server is still owed and the cause the handle reports. The replica is per caller, so another caller's sign-in opens another replica and its declarations, and the previous caller's rows wait in its own replica. `_connetto_declaration_hold` links a declaration to the wire subscriptions it holds, replacing the `pin_name` column, so a stored declaration's rows stay covered, its subscriptions are sent again at every attach and none of them expires while it stands. `Element` and `App` are never stored. A `Kept` row sees only the app's declare and release, process start and the caller's replica, and the table below is a `Waking` row's.
+
+The situations are Owed (a declaration is owed, with no live instance stored), Sent (a declaration, release or move to `Kept` is on the wire under its request id, bounded by the share-key wait), Live (an instance is stored and nothing is owed), End owed (a release or a move to `Kept` is owed for the stored instance), and Held (the row is `Kept` with a cause from a retirement or a refusal, and nothing is owed). Sent is in memory only, so a process start or a disconnect turns it back into the operation it carried, still owed.
+
+| Event | Owed | Sent | Live | End owed | Held |
+|---|---|---|---|---|---|
+| The app declares it `Waking` with the same query and alert | the handle, nothing sent | the handle | the handle | the owed end dropped, Live | the handle with the cause, nothing sent |
+| The app declares it `Waking` with another query or alert | the row updated, still owed | the row updated, the declaration owed again once the answer lands | the row updated, a declaration owed naming the stored instance as observed | the owed end replaced by the declaration | the cause cleared, the declaration owed |
+| The app declares it `Kept` | the row `Kept`, nothing owed | the row `Kept`, a move to `Kept` owed if the answer declares | a move to `Kept` owed | a release becomes a move to `Kept` | the cause cleared |
+| The app releases it | the row and its holds deleted | its handles ended, a release owed once the answer lands | its handles ended, a release owed | a move to `Kept` becomes a release | the row and its holds deleted |
+| Attach to a server hosting the durable engine | the declaration sent, observed none | not reachable | listed with the other Live rows | the end sent | an `Unhosted` refusal cleared and its declaration sent, any other cause kept |
+| Attach to a server hosting none | the handle answers `Unhosted`, still owed | not reachable | the handle answers `Unhosted` | still owed | kept |
+| Disconnect | nothing | the carried operation owed again | nothing | nothing | nothing |
+| `Declared { instance }` | not reachable | the instance stored, any cause cleared, Live, or the next owed operation sent | not reachable | not reachable | not reachable |
+| `Ended` | not reachable | a release deletes the row and its holds, a move to `Kept` leaves a `Kept` row | not reachable | not reachable | not reachable |
+| `Conflict { current }` | not reachable | as `Ended`, with `current` left standing at the server, `ClientEvent::DurableConflict` raised and no retry (design decision 8) | not reachable | not reachable | not reachable |
+| `Refused(refusal)` | not reachable | a declaration Held with the refusal, a release or a move to `Kept` owed again at the next attach | not reachable | not reachable | not reachable |
+| `RateLimited { retry_after_ms }` | not reachable | owed again, sent once the wait passes on the monotonic clock | not reachable | not reachable | not reachable |
+| `Unsettled` | not reachable | owed again, sent at the next attach | not reachable | not reachable | not reachable |
+| The answer's wait passes | not reachable | the connection dropped, as for a share-key replacement, so the reattach settles it | not reachable | not reachable | not reachable |
+| Listed `Live { unread: None }` | not reachable | not reachable | the instance stored | not reachable | not reachable |
+| Listed `Live { unread: Some(boundary) }` | not reachable | not reachable | the instance stored, the boundary held in memory | not reachable | not reachable |
+| Listed `Retired(Context or FeedGap or Engine)` | not reachable | not reachable | the instance cleared, the declaration owed and sent (decision 5) | not reachable | not reachable |
+| Listed `Retired` with any other cause | not reachable | not reachable | Held with the cause | not reachable | not reachable |
+| Listed `Unknown` | not reachable | not reachable | the instance cleared, the declaration owed and sent | not reachable | not reachable |
+| `DurableRetired` for the stored instance | not reachable | the answer settles it | as the listed retirement of that cause | a release deletes the row, a move to `Kept` leaves a `Kept` row | not reachable |
+| The first coverage published after the list answer | nothing | nothing | `DurableAcknowledge` through the held boundary sent, the boundary dropped | nothing | nothing |
+| Process start | the subscriptions sent again at the first attach | not reachable | the same | the same | the same |
+
+An identical declaration keeps a Held cause, so an app that declares the same struct at every start sees the cause and sends nothing, and a changed query or alert, or a release followed by a declaration, declares again. The acknowledgement waits for the client's next published coverage, the moment every subscription sent at the attach has its snapshot in the replica, so the declaration's rows hold the answer the boundary reflects whether or not the app holds a handle yet. A browser tab's declare and release are tab requests to its hub, bounded like the share-key change, which the worker applies to its own rows and answers once stored, and the hub pushes each declaration's cause to every tab.
 
 ### Steps
 

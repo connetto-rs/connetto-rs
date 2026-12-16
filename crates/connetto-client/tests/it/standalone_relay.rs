@@ -195,7 +195,7 @@ async fn a_tab_of_a_standalone_hub_refuses_a_share_key_change() {
 async fn a_watch_opened_before_the_hub_states_standalone_moves_to_the_mirror() {
     let (client, script, _pump) = tab().await;
     let mut count = client
-        .watch_value(notes::table.count())
+        .live(NoteCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the note count");
     let computed = subscription_where(&script, 1, |_| true).await;
@@ -215,7 +215,7 @@ async fn a_watch_opened_after_the_hub_states_standalone_reads_the_mirror() {
     let (client, script, _pump) = tab().await;
     hub_states_standalone(&client, &script).await;
     let mut count = client
-        .watch_value(notes::table.count())
+        .live(NoteCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the note count");
     let rows = subscription_of(&script, NOTES, 1).await;
@@ -228,7 +228,7 @@ async fn a_count_on_a_standalone_tab_mirrors_the_table_its_policy_reads() {
     let (client, script, _pump) = relay_tab_of(translated(TEAM_NOTES)).await;
     hub_states_standalone(&client, &script).await;
     let mut count = client
-        .watch_value(team::notes::table.count())
+        .live(TeamNoteCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the note count");
     let members = subscription_of(&script, MEMBERS, 1).await;
@@ -241,7 +241,7 @@ async fn a_count_on_a_standalone_tab_mirrors_the_table_its_policy_reads() {
 async fn a_count_moving_to_the_mirror_mirrors_the_table_its_policy_reads() {
     let (client, script, _pump) = relay_tab_of(translated(TEAM_NOTES)).await;
     let mut count = client
-        .watch_value(team::notes::table.count())
+        .live(TeamNoteCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the note count");
     hub_states_standalone(&client, &script).await;
@@ -255,7 +255,7 @@ async fn a_count_moving_to_the_mirror_mirrors_the_table_its_policy_reads() {
 async fn a_row_watch_on_a_tab_mirrors_the_table_its_policy_reads() {
     let (client, script, _pump) = relay_tab_of(translated(TEAM_NOTES)).await;
     let mut rows: LiveQuery<(i64, String)> = client
-        .watch(team::notes::table.order(team::notes::id))
+        .live(TeamNotes, connetto_client::Lifetime::Element)
         .await
         .expect("watch the notes");
     let members = subscription_of(&script, MEMBERS, 1).await;
@@ -353,7 +353,7 @@ async fn a_snapshot_reset_replaces_the_rows_a_tab_holds() {
     let (client, script, _pump) = tab().await;
     hub_states_standalone(&client, &script).await;
     let mut count = client
-        .watch_value(notes::table.count())
+        .live(NoteCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the note count");
     let rows = subscription_of(&script, NOTES, 1).await;
@@ -374,16 +374,44 @@ async fn a_count_reading_no_table_answers_on_a_standalone_tab_and_mirrors_nothin
     let (client, script, _pump) = tab().await;
     hub_states_standalone(&client, &script).await;
     let mut constant = client
-        .watch_value(diesel::select(
-            diesel::dsl::sql::<diesel::sql_types::BigInt>("count(*)"),
-        ))
+        .live(ConstantCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch a count over no table");
     settle(&mut constant, 1).await;
     let _count: LiveValue<i64> = client
-        .watch_value(notes::table.count())
+        .live(NoteCount, connetto_client::Lifetime::Element)
         .await
         .expect("watch the note count");
     let rows = subscription_of(&script, NOTES, 1).await;
     assert_eq!(subscription_where(&script, 1, |_| true).await, rows);
 }
+
+super::support::live_spec!(
+    NoteCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    connetto_client::Scalar::new(notes::table.count())
+);
+
+super::support::live_spec!(
+    TeamNoteCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    connetto_client::Scalar::new(team::notes::table.count())
+);
+
+super::support::live_spec!(
+    ConstantCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    connetto_client::Scalar::new(diesel::select(
+        diesel::dsl::sql::<diesel::sql_types::BigInt>("count(*)")
+    ))
+);
+
+super::support::live_spec!(
+    TeamNotes,
+    (i64, String),
+    connetto_client::LiveQuery<(i64, String)>,
+    team::notes::table.order(team::notes::id)
+);

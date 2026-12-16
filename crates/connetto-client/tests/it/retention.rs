@@ -237,52 +237,85 @@ async fn rotation_drops_rows_outside_the_new_bound() {
     );
 }
 
-/// Step 4: a pinned query's rows survive an eviction pass that removes every
-/// other row, and go on the first pass after the pin ends.
+/// A kept declaration protects rows until released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pin_keeps_its_rows_until_unpin() {
+async fn a_kept_declaration_keeps_its_rows_until_release() {
     let server = snapshot_server(vec![
         (
-            "a",
+            "wire-1",
             vec![(1, "x".into()), (2, "x".into()), (3, "x".into())],
             1,
         ),
-        ("k", vec![(3, "x".into())], 2),
+        ("wire-2", vec![(3, "x".into())], 2),
     ]);
-    let mut conn = ClientBuilder::new(
+    let connection = ClientBuilder::new(
         super::support::bundle(DDL),
         super::support::Once::new(server),
+    )
+    .with_tuning(
+        connetto_client::SyncTuning::default().with_watch_grace(core::time::Duration::ZERO),
     )
     .signed_in(super::support::held("r15"))
     .connect_driven()
     .await
     .expect("connect");
-
-    conn.subscribe("a", "SELECT * FROM orders WHERE id <= 3")
+    let (client, pump) = connetto_client::ConnettoClient::with_pump(connection);
+    let pump = tokio::spawn(pump);
+    let mut all = client
+        .live(FirstThreeOrders, connetto_client::Lifetime::Element)
         .await
-        .expect("subscribe a");
-    pump_to_snapshot_end(&mut conn).await;
-    let keep = SubscriptionSpec::new("SELECT * FROM orders WHERE id = 3");
-    conn.subscribe_spec("k", keep.clone())
+        .expect("follow orders");
+    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        while all.rows() != vec![1, 2, 3] {
+            all.changed().await.expect("orders changed");
+        }
+    })
+    .await
+    .expect("orders snapshot");
+    let mut events = client.events();
+    let kept = client
+        .live(KeptOrder, connetto_client::Lifetime::Kept)
         .await
-        .expect("subscribe k");
-    pump_to_snapshot_end(&mut conn).await;
-    conn.pin_subscription("keep", "k", &keep).expect("pin");
+        .expect("keep order");
+    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        loop {
+            if matches!(events.recv().await.expect("snapshot event"),
+                ClientEvent::SnapshotEnd { sub_id } if sub_id == "wire-2")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("kept snapshot");
+    drop(all);
+    drop(kept);
+    client.ping(1).await.expect("drain dropped handles");
+    client
+        .with_conn(|connection| {
+            connection.tidy().expect("tidy while kept");
+            assert_eq!(
+                replica_ids(connection),
+                vec![3],
+                "the declaration protects its row"
+            );
+        })
+        .await
+        .expect("connection");
 
-    conn.unsubscribe("a").await.expect("unsubscribe a");
-    conn.tidy().expect("tidy while pinned");
-    assert_eq!(
-        replica_ids(&mut conn),
-        vec![3],
-        "the pin keeps its row while the rest are evicted",
-    );
-
-    conn.unpin_subscription("keep").expect("unpin");
-    conn.tidy().expect("tidy after unpin");
-    assert!(
-        replica_ids(&mut conn).is_empty(),
-        "the pinned row is evictable once the pin ends",
-    );
+    client.release(&KeptOrder).await.expect("release");
+    client
+        .with_conn(|connection| {
+            connection.tidy().expect("tidy after release");
+            assert!(
+                replica_ids(connection).is_empty(),
+                "the released row is evictable"
+            );
+        })
+        .await
+        .expect("connection");
+    client.close().await;
+    pump.await.expect("pump");
 }
 
 /// Step 4 guard: a row a local write touches survives a pass that would
@@ -888,4 +921,45 @@ async fn a_reanchored_grace_never_rides_the_next_upload() {
         vec!["orders".to_owned()],
         "the re-anchor rides no upload"
     );
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FirstThreeOrders;
+
+impl connetto_client::LiveSpec for FirstThreeOrders {
+    const NAME: &'static str = "first_three_orders";
+    type Row = i64;
+    type Handle = connetto_client::LiveQuery<i64>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table
+            .filter(orders::id.le(3))
+            .select(orders::id)
+            .order(orders::id)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptOrder;
+
+impl connetto_client::LiveSpec for KeptOrder {
+    const NAME: &'static str = "kept_order";
+    type Row = i64;
+    type Handle = connetto_client::LiveQuery<i64>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.filter(orders::id.eq(3)).select(orders::id)
+    }
 }

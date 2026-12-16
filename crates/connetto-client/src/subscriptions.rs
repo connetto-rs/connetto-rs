@@ -26,15 +26,14 @@ pub(crate) const SUBSCRIPTION_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_
     (id INTEGER PRIMARY KEY, sql TEXT NOT NULL UNIQUE); \
     CREATE TABLE IF NOT EXISTS _connetto_subscription \
     (id TEXT PRIMARY KEY, query_id INTEGER NOT NULL REFERENCES _connetto_query(id), \
-    pin_name TEXT UNIQUE, stopped_at INTEGER, \
-    grace_secs INTEGER NOT NULL); \
+    stopped_at INTEGER, grace_secs INTEGER NOT NULL); \
     CREATE TABLE IF NOT EXISTS _connetto_bind \
     (subscription_id TEXT NOT NULL REFERENCES _connetto_subscription(id) ON DELETE CASCADE, \
     position INTEGER NOT NULL, kind INTEGER NOT NULL, value BLOB, \
     PRIMARY KEY (subscription_id, position))";
 
-/// Record the persisted subscription set's tables, upgrading a replica written
-/// when each subscription stored a delivery priority.
+/// Record the persisted subscription set's tables and the declarations that
+/// hold them.
 ///
 /// # Errors
 ///
@@ -42,15 +41,8 @@ pub(crate) const SUBSCRIPTION_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_
 pub(crate) fn install(db: &mut SqliteConnection) -> Result<(), ClientError> {
     use diesel::connection::SimpleConnection;
     db.batch_execute(SUBSCRIPTION_DDL)?;
-    match db.batch_execute("ALTER TABLE _connetto_subscription DROP COLUMN priority") {
-        Ok(()) => Ok(()),
-        Err(diesel::result::Error::DatabaseError(_, info))
-            if info.message().contains("no such column") =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
+    db.batch_execute(crate::declarations::DECLARATION_DDL)?;
+    Ok(())
 }
 
 diesel::table! {
@@ -72,14 +64,12 @@ diesel::table! {
         id -> Text,
         /// The query this subscription runs.
         query_id -> Integer,
-        /// The application's name for a pin, and `NULL` for a watch. This is
-        /// the only kind discriminant: a second one could disagree with it.
-        pin_name -> Nullable<Text>,
         /// When the last handle dropped, in seconds since the epoch, and
-        /// `NULL` while a handle still holds it or when it is a pin.
+        /// `NULL` while a handle still holds it. A subscription a stored
+        /// declaration holds ignores it.
         stopped_at -> Nullable<BigInt>,
-        /// How long after `stopped_at` the subscription stays live. Unused by
-        /// a pin, which has no clock.
+        /// How long after `stopped_at` the subscription stays live. Unused
+        /// while a stored declaration holds it, which has no clock.
         grace_secs -> BigInt,
     }
 }
@@ -175,13 +165,13 @@ fn decode_bind(kind: i32, value: Option<Vec<u8>>) -> Result<SqliteValue, ClientE
 pub const DEFAULT_GRACE: Duration = Duration::from_mins(5);
 
 /// The longest grace any watch may ask for. Wanting to outlive this is by
-/// definition a pin, and the cap is what enforces that boundary mechanically
-/// rather than by documentation.
+/// definition a `Kept` declaration, and the cap is what enforces that
+/// boundary mechanically rather than by documentation.
 pub const MAX_GRACE: Duration = Duration::from_mins(10);
 
-/// One row of the join behind [`declared`]: id, query text, pin name, stop
-/// moment, grace.
-type DeclaredRow = (String, String, Option<String>, Option<i64>, i64);
+/// One row of the join behind [`declared`]: id, query text, stop moment,
+/// grace.
+type DeclaredRow = (String, String, Option<i64>, i64);
 
 /// One persisted subscription and what keeps it alive.
 pub(crate) struct Declared {
@@ -189,8 +179,8 @@ pub(crate) struct Declared {
     pub sub_id: String,
     /// What it subscribes to.
     pub spec: SubscriptionSpec,
-    /// Whether the subscription still wants its rows: a pin always, a watch
-    /// while held and until its grace runs out.
+    /// Whether the subscription still wants its rows: always while a stored
+    /// declaration holds it, a watch while held and until its grace runs out.
     pub live: bool,
 }
 
@@ -219,15 +209,11 @@ pub(crate) fn remember(
             .first(conn)?;
 
         // Declaring is also re-claiming: a record inside its grace goes back to
-        // held rather than staying on a countdown nobody is waiting out. An
-        // upsert rather than a replace, so a pin sharing this subscription
-        // keeps its name: a watch declaring the same query must not silently
-        // unpin it.
+        // held rather than staying on a countdown nobody is waiting out.
         diesel::insert_into(subscription::table)
             .values((
                 subscription::id.eq(sub_id),
                 subscription::query_id.eq(query_id),
-                subscription::pin_name.eq(None::<String>),
                 subscription::stopped_at.eq(None::<i64>),
                 subscription::grace_secs.eq(grace_secs),
             ))
@@ -375,12 +361,12 @@ fn binds_of(db: &mut SqliteConnection, sub_id: &str) -> Result<Vec<SqliteValue>,
 /// bind value does not decode.
 pub(crate) fn declared(db: &mut SqliteConnection) -> Result<Vec<Declared>, ClientError> {
     let now = now_secs(db)?;
+    let held = crate::declarations::held(db)?;
     let rows: Vec<DeclaredRow> = subscription::table
         .inner_join(query_text::table)
         .select((
             subscription::id,
             query_text::sql,
-            subscription::pin_name,
             subscription::stopped_at,
             subscription::grace_secs,
         ))
@@ -388,7 +374,7 @@ pub(crate) fn declared(db: &mut SqliteConnection) -> Result<Vec<Declared>, Clien
         .load(db)?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (sub_id, sql, pin_name, stopped_at, grace_secs) in rows {
+    for (sub_id, sql, stopped_at, grace_secs) in rows {
         let stored: Vec<(i32, Option<Vec<u8>>)> = bind::table
             .filter(bind::subscription_id.eq(&sub_id))
             .order(bind::position)
@@ -398,14 +384,12 @@ pub(crate) fn declared(db: &mut SqliteConnection) -> Result<Vec<Declared>, Clien
         for (kind, value) in stored {
             binds.push(decode_bind(kind, value)?);
         }
-        // A pin has no clock. A watch is live while held, and after its last
-        // handle drops until the grace runs out. Nothing runs to end it: the
-        // comparison is the expiry, which is how ban expiry and provider token
-        // refresh already work in this codebase.
-        let live = match (&pin_name, stopped_at) {
-            (Some(_), _) | (None, None) => true,
-            (None, Some(stopped)) => now < stopped.saturating_add(grace_secs),
-        };
+        // A held subscription has no clock. A watch is live while held, and
+        // after its last handle drops until the grace runs out. Nothing runs
+        // to end it: the comparison is the expiry, which is how ban expiry and
+        // provider token refresh already work in this codebase.
+        let live = held.contains(&sub_id)
+            || stopped_at.is_none_or(|stopped| now < stopped.saturating_add(grace_secs));
         out.push(Declared {
             sub_id,
             spec: SubscriptionSpec { query: sql, binds },
@@ -448,17 +432,18 @@ pub(crate) fn hold(db: &mut SqliteConnection, sub_id: &str) -> Result<(), Client
 /// server keeps a subscription nobody asked for. Anchoring here rather than in
 /// the in-memory seed is what makes the countdown outlive this run too.
 ///
-/// A pin is excluded, and that exclusion is load-bearing: a pin's grace is
-/// zero by design, so anchoring one would end it at the first pump.
+/// A subscription a stored declaration holds is excluded, since its clock is
+/// the declaration's.
 ///
 /// # Errors
 ///
 /// [`ClientError::Session`] when the replica rejects the write.
 pub(crate) fn anchor_launch(db: &mut SqliteConnection) -> Result<(), ClientError> {
     let now = now_secs(db)?;
+    let held: Vec<String> = crate::declarations::held(db)?.into_iter().collect();
     diesel::update(
         subscription::table
-            .filter(subscription::pin_name.is_null())
+            .filter(subscription::id.ne_all(held))
             .filter(subscription::stopped_at.is_null()),
     )
     .set(subscription::stopped_at.eq(Some(now)))
@@ -466,80 +451,7 @@ pub(crate) fn anchor_launch(db: &mut SqliteConnection) -> Result<(), ClientError
     Ok(())
 }
 
-/// Record `spec` as a pin under the application's `name`, replacing whatever
-/// that name held. A pin has no grace and ends only by [`unpin`].
-///
-/// # Errors
-///
-/// [`ClientError::Session`] when the replica rejects the write.
-pub(crate) fn pin(
-    db: &mut SqliteConnection,
-    name: &str,
-    sub_id: &str,
-    spec: &SubscriptionSpec,
-) -> Result<(), ClientError> {
-    // Re-pinning a changed query under one name is the documented upgrade
-    // path. The name moves rather than the old record being destroyed, because
-    // a watch handle may still hold that subscription: released of its pin it
-    // simply falls back to grace like any other watch.
-    if let Some(previous) = pinned_id(db, name)?
-        && previous != sub_id
-    {
-        release_pin(db, &previous)?;
-    }
-    // Zero grace, because a pin has no clock: what keeps it alive is its
-    // name. Giving it a countdown it never consults would mean a released pin
-    // survived for a reason that has nothing to do with being pinned.
-    remember(db, sub_id, spec, Duration::ZERO)?;
-    diesel::update(subscription::table.filter(subscription::id.eq(sub_id)))
-        .set(subscription::pin_name.eq(Some(name)))
-        .execute(db)?;
-    Ok(())
-}
-
-/// The subscription id currently pinned under `name`, if any.
-///
-/// # Errors
-///
-/// [`ClientError::Session`] when the replica cannot be read.
-pub(crate) fn pinned_id(
-    db: &mut SqliteConnection,
-    name: &str,
-) -> Result<Option<String>, ClientError> {
-    Ok(subscription::table
-        .filter(subscription::pin_name.eq(name))
-        .select(subscription::id)
-        .first::<String>(db)
-        .optional()?)
-}
-
-/// End the pin under `name` and start its rows down the ordinary grace path.
-/// Unknown names are a no-op, so unpinning is idempotent.
-///
-/// # Errors
-///
-/// [`ClientError::Session`] when the replica rejects the write.
-pub(crate) fn unpin(db: &mut SqliteConnection, name: &str) -> Result<(), ClientError> {
-    let Some(sub_id) = pinned_id(db, name)? else {
-        return Ok(());
-    };
-    let now = now_secs(db)?;
-    // Ended, not put on a countdown. The stated use for a pin is a dataset
-    // downloaded deliberately and cleared explicitly, so leaving a grace tail
-    // would keep the server streaming data the application just released. A
-    // handle still holding this subscription is protected by the reference
-    // count instead, which is where handles are tracked.
-    diesel::update(subscription::table.filter(subscription::id.eq(&sub_id)))
-        .set((
-            subscription::pin_name.eq(None::<String>),
-            subscription::stopped_at.eq(Some(now)),
-            subscription::grace_secs.eq(0_i64),
-        ))
-        .execute(db)?;
-    Ok(())
-}
-
-/// End `sub_id` immediately: no pin, no grace, but the record stays. An
+/// End `sub_id` immediately: no grace, but the record stays. An
 /// offline cancellation cannot evict the rows it strands (they could not be
 /// re-fetched), so the record is kept for the next connected attach, whose
 /// ended-record branch evicts and then forgets it. An ended record is never
@@ -552,34 +464,11 @@ pub(crate) fn end(db: &mut SqliteConnection, sub_id: &str) -> Result<(), ClientE
     let now = now_secs(db)?;
     diesel::update(subscription::table.filter(subscription::id.eq(sub_id)))
         .set((
-            subscription::pin_name.eq(None::<String>),
             subscription::stopped_at.eq(Some(now)),
             subscription::grace_secs.eq(0_i64),
         ))
         .execute(db)?;
     Ok(())
-}
-
-/// Take the pin off `sub_id`, leaving it an ordinary watch.
-fn release_pin(db: &mut SqliteConnection, sub_id: &str) -> Result<(), ClientError> {
-    diesel::update(subscription::table.filter(subscription::id.eq(sub_id)))
-        .set(subscription::pin_name.eq(None::<String>))
-        .execute(db)?;
-    Ok(())
-}
-
-/// Every pin, as name and query, in name order.
-///
-/// # Errors
-///
-/// [`ClientError::Session`] when the replica cannot be read.
-pub(crate) fn pins(db: &mut SqliteConnection) -> Result<Vec<(String, String)>, ClientError> {
-    Ok(subscription::table
-        .inner_join(query_text::table)
-        .filter(subscription::pin_name.is_not_null())
-        .select((subscription::pin_name.assume_not_null(), query_text::sql))
-        .order(subscription::pin_name)
-        .load(db)?)
 }
 
 /// Store the replica's `now` as the stop moment of every record whose stop the
@@ -615,8 +504,9 @@ pub(crate) fn expired(db: &mut SqliteConnection) -> Result<Vec<String>, ClientEr
     // this on every step, and `declared` costs a further query per subscription
     // to rebuild its binds, which is work no expiry check needs.
     let now = now_secs(db)?;
+    let held: Vec<String> = crate::declarations::held(db)?.into_iter().collect();
     Ok(subscription::table
-        .filter(subscription::pin_name.is_null())
+        .filter(subscription::id.ne_all(held))
         .filter((subscription::stopped_at.assume_not_null() + subscription::grace_secs).le(now))
         .select(subscription::id)
         .load(db)?)
@@ -644,38 +534,6 @@ mod tests {
 
     fn watch(db: &mut SqliteConnection, id: &str, spec: &SubscriptionSpec) {
         remember(db, id, spec, DEFAULT_GRACE).expect("remember");
-    }
-
-    /// A replica whose subscriptions each stored a delivery priority keeps its
-    /// declarations across the upgrade and accepts new ones.
-    #[test]
-    fn a_replica_storing_priorities_keeps_and_takes_declarations() {
-        let mut db = SqliteConnection::establish(":memory:").expect("open");
-        db.batch_execute(
-            "CREATE TABLE _connetto_query (id INTEGER PRIMARY KEY, sql TEXT NOT NULL UNIQUE); \
-             CREATE TABLE _connetto_subscription \
-             (id TEXT PRIMARY KEY, query_id INTEGER NOT NULL REFERENCES _connetto_query(id), \
-             priority INTEGER NOT NULL, pin_name TEXT UNIQUE, stopped_at INTEGER, \
-             grace_secs INTEGER NOT NULL); \
-             INSERT INTO _connetto_query (id, sql) VALUES (1, 'SELECT * FROM orders'); \
-             INSERT INTO _connetto_subscription (id, query_id, priority, grace_secs) \
-             VALUES ('wire-0', 1, 3, 60)",
-        )
-        .expect("an older replica");
-        install(&mut db).expect("upgrade");
-        install(&mut db).expect("a second open");
-        let spec = SubscriptionSpec::new("SELECT * FROM items");
-        watch(&mut db, "wire-1", &spec);
-        assert_eq!(
-            listed(&mut db),
-            vec![
-                (
-                    "wire-0".to_owned(),
-                    SubscriptionSpec::new("SELECT * FROM orders")
-                ),
-                ("wire-1".to_owned(), spec),
-            ]
-        );
     }
 
     /// Every storage class survives the round trip as itself. A value that
@@ -897,88 +755,56 @@ mod tests {
         );
     }
 
-    /// A pin has no clock: it survives a drop that would expire any watch, and
-    /// ends only by name.
+    /// Hold `sub_id` for a stored declaration, as a `Kept` one holds its rows.
+    fn hold_for_declaration(db: &mut SqliteConnection, sub_id: &str) {
+        db.batch_execute(&format!(
+            "INSERT INTO _connetto_declaration_hold (declaration_id, subscription_id) \
+             VALUES (1, '{sub_id}')"
+        ))
+        .expect("hold");
+    }
+
+    /// A subscription a stored declaration holds has no clock: it survives a
+    /// drop that would expire any watch, and ends once the hold goes.
     #[test]
-    fn a_pin_outlives_a_drop_and_ends_only_by_name() {
+    fn a_held_subscription_outlives_a_drop_until_its_hold_goes() {
         let mut db = replica();
         let spec = SubscriptionSpec::new("SELECT * FROM orders WHERE id = 1");
-        pin(&mut db, "offline-pack", "wire-0", &spec).expect("pin");
+        remember(&mut db, "wire-0", &spec, Duration::ZERO).expect("remember");
+        hold_for_declaration(&mut db, "wire-0");
         release(&mut db, "wire-0").expect("release");
         assert!(
             expired(&mut db).expect("expired").is_empty(),
-            "a pin ignores the countdown a drop starts"
+            "a held subscription ignores the countdown a drop starts"
         );
-        assert_eq!(
-            pins(&mut db).expect("pins"),
-            vec![("offline-pack".to_owned(), spec.query.clone())]
+        assert!(
+            declared(&mut db).expect("declared")[0].live,
+            "and stays live"
         );
 
-        unpin(&mut db, "offline-pack").expect("unpin");
-        assert!(
-            pins(&mut db).expect("pins").is_empty(),
-            "unpinning removes the pin itself"
-        );
+        db.batch_execute("DELETE FROM _connetto_declaration_hold")
+            .expect("release the hold");
         assert_eq!(
             expired(&mut db).expect("expired"),
             vec!["wire-0".to_owned()],
-            "unpinning puts it back on the grace path, and its grace has passed"
+            "without its hold it is back on the grace path, and its grace has passed"
         );
     }
 
-    /// Watching a pinned query must not silently unpin it. The upsert exists
-    /// for this: a replace would drop the name.
-    #[test]
-    fn declaring_a_watch_over_a_pinned_query_keeps_the_pin() {
-        let mut db = replica();
-        let spec = SubscriptionSpec::new("SELECT * FROM orders");
-        pin(&mut db, "keep", "wire-0", &spec).expect("pin");
-        watch(&mut db, "wire-0", &spec);
-        assert_eq!(
-            pins(&mut db).expect("pins"),
-            vec![("keep".to_owned(), spec.query)],
-            "the pin survives a watch declaring the same subscription"
-        );
-    }
-
-    /// Re-pinning a changed query under one name moves the name rather than
-    /// leaving two, and the displaced subscription becomes an ordinary watch.
-    #[test]
-    fn repinning_a_name_moves_it() {
-        let mut db = replica();
-        pin(
-            &mut db,
-            "pack",
-            "wire-0",
-            &SubscriptionSpec::new("SELECT * FROM orders"),
-        )
-        .expect("pin");
-        let upgraded = SubscriptionSpec::new("SELECT * FROM orders WHERE open = 1");
-        pin(&mut db, "pack", "wire-1", &upgraded).expect("pin");
-        assert_eq!(
-            pins(&mut db).expect("pins"),
-            vec![("pack".to_owned(), upgraded.query)],
-            "one name, one subscription"
-        );
-        assert_eq!(
-            listed(&mut db).len(),
-            2,
-            "the displaced one is still a watch"
-        );
-    }
-
-    /// The launch anchor: a watch with no stop moment gets one, a pin does
-    /// not, and a countdown already running is not restarted.
+    /// The launch anchor: a watch with no stop moment gets one, a held
+    /// subscription does not, and a countdown already running is not
+    /// restarted.
     ///
-    /// The pin case is the load-bearing one. A pin's grace is zero, so
-    /// anchoring it would leave a record that ends the moment its name is
-    /// released for any reason.
+    /// The held case is the load-bearing one. A stored declaration's
+    /// subscription may carry zero grace, so anchoring it would leave a
+    /// record that ends the moment its hold goes for any reason.
     #[test]
-    fn the_launch_anchor_starts_watches_and_spares_pins() {
+    fn the_launch_anchor_starts_watches_and_spares_held_subscriptions() {
         let mut db = replica();
         let spec = SubscriptionSpec::new("SELECT * FROM orders");
         remember(&mut db, "wire-0", &spec, Duration::ZERO).expect("remember");
-        pin(&mut db, "pack", "wire-1", &spec).expect("pin");
+        remember(&mut db, "wire-1", &spec, Duration::ZERO).expect("remember");
+        hold_for_declaration(&mut db, "wire-1");
         remember(&mut db, "wire-2", &spec, Duration::from_secs(300)).expect("remember");
         release(&mut db, "wire-2").expect("release");
         let released_at = stopped_at(&mut db, "wire-2");
@@ -998,7 +824,7 @@ mod tests {
         assert_eq!(
             stopped_at(&mut db, "wire-1"),
             None,
-            "the pin keeps no stop moment"
+            "the held subscription keeps no stop moment"
         );
         assert_eq!(
             stopped_at(&mut db, "wire-2"),

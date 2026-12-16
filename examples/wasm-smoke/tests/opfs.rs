@@ -15,7 +15,6 @@ mod common;
 
 use connetto_client::{
     ClientBuilder, ConnettoClient, ConnettoConnection, Gate, HeldCredential, ReplicaKey,
-    dsl::Watchable,
 };
 use connetto_wasm_smoke::BrowserSocket;
 use connetto_wasm_smoke::build;
@@ -26,6 +25,25 @@ use futures_channel::oneshot;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OrdersById;
+
+impl connetto_client::LiveSpec for OrdersById {
+    const NAME: &'static str = "orders_by_id";
+    type Row = Order;
+    type Handle = connetto_client::LiveQuery<Order>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.order(orders::id)
+    }
+}
 
 const DB_NAME: &str = "opfs-smoke.sqlite";
 
@@ -44,7 +62,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -98,9 +116,8 @@ async fn opfs_encrypted_boot_live_query_and_persistence() {
     });
 
     // The typed verb, in the browser: compile-time dispatch to a LiveQuery.
-    let mut live: connetto_client::LiveQuery<Order> = orders::table
-        .order(orders::id)
-        .live(&client)
+    let mut live: connetto_client::LiveQuery<Order> = client
+        .live(OrdersById, connetto_client::Lifetime::Element)
         .await
         .expect("typed live query");
     let baseline = live.rows().len();

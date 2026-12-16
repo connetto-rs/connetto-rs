@@ -307,6 +307,30 @@
           "markdownDescription": "Denies the ack command without any pre-configured scope."
         },
         {
+          "description": "Enables the declarations command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-declarations",
+          "markdownDescription": "Enables the declarations command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the declarations command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-declarations",
+          "markdownDescription": "Denies the declarations command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the release command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-release",
+          "markdownDescription": "Enables the release command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the release command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-release",
+          "markdownDescription": "Denies the release command without any pre-configured scope."
+        },
+        {
           "description": "Enables the stop command without any pre-configured scope.",
           "type": "string",
           "const": "allow-stop",
@@ -331,10 +355,10 @@
           "markdownDescription": "Denies the subscribe command without any pre-configured scope."
         },
         {
-          "description": "Lets the webview follow the live specs the application registered: subscribe, stop and acknowledge.\n#### This default permission set includes:\n\n- `allow-subscribe`\n- `allow-stop`\n- `allow-ack`",
+          "description": "Lets the webview follow registered live specs and manage declarations.\n#### This default permission set includes:\n\n- `allow-subscribe`\n- `allow-release`\n- `allow-declarations`\n- `allow-stop`\n- `allow-ack`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Lets the webview follow the live specs the application registered: subscribe, stop and acknowledge.\n#### This default permission set includes:\n\n- `allow-subscribe`\n- `allow-stop`\n- `allow-ack`"
+          "markdownDescription": "Lets the webview follow registered live specs and manage declarations.\n#### This default permission set includes:\n\n- `allow-subscribe`\n- `allow-release`\n- `allow-declarations`\n- `allow-stop`\n- `allow-ack`"
         }
       ]
     }

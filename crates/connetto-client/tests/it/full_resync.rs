@@ -22,6 +22,8 @@ use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{LoopbackTransport, loopback};
 use connetto_test_harness::wire_tables::orders_table;
 use diesel::prelude::*;
+
+super::support::live_spec!(StatusCounts, (String, i64), connetto_client::LiveGroups<String, i64>, connetto_client::Groups::new(orders::table.group_by(orders::status).select((orders::status, diesel::dsl::count_star()))));
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 
 const SQLITE_DDL: &str =
@@ -438,11 +440,7 @@ async fn full_resync_clears_the_watched_aggregate_handle() {
     let mut events = client.client().events();
     let mut groups = client
         .client()
-        .watch_groups::<_, String, i64>(
-            orders::table
-                .group_by(orders::status)
-                .select((orders::status, diesel::dsl::count_star())),
-        )
+        .live(StatusCounts, connetto_client::Lifetime::Element)
         .await
         .expect("watch groups");
 

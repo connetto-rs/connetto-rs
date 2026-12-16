@@ -10,7 +10,6 @@
 mod common;
 mod harness;
 
-use connetto_client::dsl::Watchable;
 use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, LiveQuery};
 use connetto_wasm_smoke::BrowserSocket;
 use connetto_wasm_smoke::build::{self, Once};
@@ -22,6 +21,25 @@ use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OrdersById;
+
+impl connetto_client::LiveSpec for OrdersById {
+    const NAME: &'static str = "orders_by_id";
+    type Row = Order;
+    type Handle = connetto_client::LiveQuery<Order>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.order(orders::id).select(Order::as_select())
+    }
+}
+
 diesel::table! {
     orders (id) {
         id -> rosetta_uuid::sql_types::Uuid,
@@ -31,7 +49,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -112,10 +130,9 @@ async fn an_attached_tab_reads_the_workers_policy_split_row() {
     );
     harness::stage("tab attached");
 
-    let mut live: LiveQuery<Order> = orders::table
-        .order(orders::id)
-        .select(Order::as_select())
-        .live(&tab.client)
+    let mut live: LiveQuery<Order> = tab
+        .client
+        .live(OrdersById, connetto_client::Lifetime::Element)
         .await
         .expect("tab live query");
     while !live.rows().iter().any(|row| row.id == written) {

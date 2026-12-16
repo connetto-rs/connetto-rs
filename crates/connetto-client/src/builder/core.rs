@@ -1524,7 +1524,7 @@ where
     /// [`ClientError`] on a key, dial, database, or handshake failure,
     /// including a first dial that fails, since nothing here retries it.
     pub async fn connect_driven(self) -> Result<ConnettoConnection<T>, ClientError> {
-        self.driven().await?.connect().await
+        Box::pin(async move { self.driven().await?.connect().await }).await
     }
 
     /// Open the durable replica with no transport, loading and merging the

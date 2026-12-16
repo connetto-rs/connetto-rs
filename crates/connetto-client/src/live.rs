@@ -2,10 +2,11 @@
 //!
 //! [`ConnettoClient`] wraps a [`ConnettoConnection`] behind a shared async
 //! lock and drives it from one background pump task, so applications never
-//! hand-write a pump loop. [`ConnettoClient::watch`] takes an ordinary typed
-//! diesel query, runs it against the local replica for the immediate answer,
-//! renders it to SQLite SQL plus bind values, and registers the matching
-//! server subscription. The returned [`LiveQuery`] caches the rows, refreshes
+//! hand-write a pump loop. [`ConnettoClient::live`] takes a
+//! [`LiveSpec`] naming an ordinary typed diesel query, runs
+//! it against the local replica for the immediate answer, renders it to
+//! SQLite SQL plus bind values, and registers the matching server
+//! subscription. The returned [`LiveQuery`] caches the rows, refreshes
 //! them whenever a table the query reads changes (a server patch or a local
 //! write alike), and signals each change through an awaitable
 //! [`changed`](LiveQuery::changed). Dropping the handle unsubscribes.
@@ -29,8 +30,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock, RwLockRea
 
 use connetto_core::auth::{CapabilityKey, CapabilitySubject};
 use connetto_core::messages::{
-    AggregateChange, ContentVerb, FatalErrorReason, Grant, SUBSCRIPTION_REFUSED,
-    SUBSCRIPTION_REFUSED_SCHEMA, ShareKeyChange, SqliteValue, SubscriptionSpec,
+    AggregateChange, ContentVerb, FatalErrorReason, Grant, Lifetime, Retirement,
+    SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA, ShareKeyChange, SqliteValue,
+    SubscriptionSpec,
 };
 use connetto_core::traits::{MaybeSend, Transport};
 use connetto_core::{Major, quote_ident};
@@ -61,8 +63,8 @@ use crate::away::{
 use crate::dsl::SplitLast;
 use crate::reconnect::{NoReconnect, NoSleep, ReconnectPolicy, Sleeper, TransportFactory};
 use crate::{
-    ClientError, ClientEvent, Colleague, ConnettoConnection, DrainTimer, KeepaliveTimer, Refused,
-    ResendTimer, ShareKeyTimer, StorageUse, UnsyncedWork, WriterRef,
+    ClientError, ClientEvent, Colleague, ConnettoConnection, DrainTimer, KeepaliveTimer, LiveSpec,
+    Refused, ResendTimer, ShareKeyTimer, StorageUse, UnsyncedWork, WriterRef,
 };
 
 /// Render a typed diesel query to its SQLite SQL (with `?` placeholders) and
@@ -137,7 +139,7 @@ pub fn subscription_tables(sql: &str) -> Result<HashSet<String>, ClientError> {
 /// grouped statistic (R84), whose keyed frames ride the same path.
 ///
 /// The same shape classification the pump uses to route a query to
-/// [`ConnettoClient::watch_value`] or [`ConnettoClient::watch_groups`],
+/// a [`LiveValue`] or a [`LiveGroups`],
 /// exposed so a relay serving the wire protocol from a worker-held connection
 /// can route a tab `Subscribe` to the aggregate path instead of a row
 /// snapshot, matching the direct client.
@@ -324,11 +326,10 @@ fn require_scalar_shape(
     match parsed.shape {
         QueryShape::Aggregate => Ok(()),
         QueryShape::Grouped => Err(ClientError::Session(
-            "grouped aggregate: use watch_groups, one scalar cannot carry a keyed result"
-                .to_owned(),
+            "grouped aggregate: use `Groups`, one scalar cannot carry a keyed result".to_owned(),
         )),
         QueryShape::Rows => Err(ClientError::Session(
-            "row query: use watch, a row projection is answered from the replica".to_owned(),
+            "row query: use it unwrapped, a row projection is answered from the replica".to_owned(),
         )),
     }
 }
@@ -346,12 +347,12 @@ fn require_grouped_shape(
             QueryShape::Grouped => {}
             QueryShape::Aggregate => {
                 return Err(ClientError::Session(
-                    "scalar aggregate: use watch_value, there is no group to key on".to_owned(),
+                    "scalar aggregate: use `Scalar`, there is no group to key on".to_owned(),
                 ));
             }
             QueryShape::Rows => {
                 return Err(ClientError::Session(
-                    "not a grouped statistic: watch_groups needs a plain-column GROUP BY \
+                    "not a grouped statistic: `Groups` needs a plain-column GROUP BY \
                      projected in full beside exactly one aggregate"
                         .to_owned(),
                 ));
@@ -664,9 +665,42 @@ struct Reaper {
     /// The handles the server has refused, by sub id, each with how. They
     /// stay marked until the server re-serves the sub or the handle drops.
     refused: StdMutex<HashMap<String, Refused>>,
+    /// The stored declarations handles follow, and the cause each holds.
+    declarations: StdMutex<DeclarationMarks>,
     /// Wakes every handle waiting in `changed` so one that was refused returns
-    /// the refusal instead of outliving its subscription.
-    refuse_wake: Arc<Notify>,
+    /// the refusal instead of outliving its subscription, and one whose
+    /// declaration's cause moved returns.
+    mark_wake: Arc<Notify>,
+}
+
+/// The cause each stored declaration a handle follows holds, by name and
+/// key, with a count bumped at every change, and the declaration each such
+/// handle follows with the count it last returned at.
+#[derive(Default)]
+struct DeclarationMarks {
+    causes: HashMap<(String, String), (u64, Option<Retirement>)>,
+    handles: HashMap<String, ((String, String), u64)>,
+}
+
+impl DeclarationMarks {
+    /// Set the cause of `declaration`, reporting whether it moved.
+    fn set(&mut self, declaration: (String, String), retirement: Option<Retirement>) -> bool {
+        match self.causes.entry(declaration) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (moves, cause) = slot.get_mut();
+                if *cause == retirement {
+                    return false;
+                }
+                *moves += 1;
+                *cause = retirement;
+                true
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((0, retirement));
+                false
+            }
+        }
+    }
 }
 
 impl Reaper {
@@ -678,8 +712,79 @@ impl Reaper {
             Err(poisoned) => poisoned.into_inner(),
         };
         if refused.insert(sub_id.to_owned(), refusal).is_none() {
-            self.refuse_wake.notify_waiters();
+            self.mark_wake.notify_waiters();
         }
+    }
+
+    fn declarations(&self) -> std::sync::MutexGuard<'_, DeclarationMarks> {
+        self.declarations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Make the handle `sub_id` follow the stored declaration under `name`
+    /// and `key`, which holds `retirement`.
+    fn follow_declaration(
+        &self,
+        sub_id: &str,
+        name: &str,
+        key: &str,
+        retirement: Option<Retirement>,
+    ) {
+        let declaration = (name.to_owned(), key.to_owned());
+        let mut marks = self.declarations();
+        let cause_moved = marks.set(declaration.clone(), retirement);
+        let count = marks
+            .causes
+            .get(&declaration)
+            .map_or(0, |(count, _)| *count);
+        marks
+            .handles
+            .insert(sub_id.to_owned(), (declaration, count));
+        drop(marks);
+        if cause_moved {
+            self.mark_wake.notify_waiters();
+        }
+    }
+
+    /// Record the cause a stored declaration now holds, waking its handles
+    /// when it moved.
+    fn record_declaration(&self, name: &str, key: &str, retirement: Option<Retirement>) {
+        let moved = self
+            .declarations()
+            .set((name.to_owned(), key.to_owned()), retirement);
+        if moved {
+            self.mark_wake.notify_waiters();
+        }
+    }
+
+    /// The cause the declaration the handle `sub_id` follows holds.
+    fn retirement(&self, sub_id: &str) -> Option<Retirement> {
+        let marks = self.declarations();
+        let (declaration, _) = marks.handles.get(sub_id)?;
+        marks
+            .causes
+            .get(declaration)
+            .and_then(|(_, retirement)| *retirement)
+    }
+
+    /// Whether the cause the handle `sub_id` follows moved since it last
+    /// returned, marking the move returned.
+    fn declaration_moved(&self, sub_id: &str) -> bool {
+        let mut marks = self.declarations();
+        let DeclarationMarks { causes, handles } = &mut *marks;
+        let Some((declaration, seen)) = handles.get_mut(sub_id) else {
+            return false;
+        };
+        let count = causes.get(declaration).map_or(0, |(count, _)| *count);
+        let moved = count != *seen;
+        *seen = count;
+        moved
+    }
+
+    /// Let a dropped handle stop following its declaration.
+    fn forget_declaration(&self, sub_id: &str) {
+        self.declarations().handles.remove(sub_id);
     }
 
     /// Let a dropped handle take its refusal mark with it.
@@ -725,23 +830,33 @@ impl LiveHandleCore {
         &self.sub_id
     }
 
+    fn retirement(&self) -> Option<Retirement> {
+        self.reaper.retirement(&self.sub_id)
+    }
+
     async fn changed(&mut self) -> Result<(), ClientError> {
         if let Some(detail) = self.reaper.stopped.get() {
             return Err(ClientError::Stopped(detail.clone()));
         }
         loop {
-            // Created before the check, since a refusal wakes only the futures that already exist.
-            let refuse_wake = self.reaper.refuse_wake.notified();
+            // Created before the check, since a mark wakes only the futures that already exist.
+            let mark_wake = self.reaper.mark_wake.notified();
             if let Some(refusal) = self.reaper.refusal(&self.sub_id) {
                 return Err(refusal);
             }
+            if self.reaper.declaration_moved(&self.sub_id) {
+                return Ok(());
+            }
             let res = tokio::select! {
                 res = self.changed.changed() => res,
-                () = refuse_wake => {
+                () = mark_wake => {
                     if let Some(refusal) = self.reaper.refusal(&self.sub_id) {
                         return Err(refusal);
                     }
-                    // Another handle took the wake, and this one was not refused.
+                    if self.reaper.declaration_moved(&self.sub_id) {
+                        return Ok(());
+                    }
+                    // Another handle's mark woke it.
                     continue;
                 }
             };
@@ -762,6 +877,7 @@ impl Drop for LiveHandleCore {
     fn drop(&mut self) {
         let sub_id = core::mem::take(&mut self.sub_id);
         self.reaper.forget_refusal(&sub_id);
+        self.reaper.forget_declaration(&sub_id);
         let mut pending = match self.reaper.pending.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -783,6 +899,8 @@ type Refresh<T> = Box<dyn FnMut(&mut ConnettoConnection<T>) -> Result<(), Client
 /// subscription per synced table for a mixed-tier query).
 struct LiveEntry<T: Transport> {
     sub_id: String,
+    /// The query as rendered, which a stored declaration of it holds.
+    query: SubscriptionSpec,
     tables: HashSet<String>,
     refresh: Refresh<T>,
     wire_ids: Vec<String>,
@@ -958,6 +1076,8 @@ type ApplyComputed =
 /// a row answer), with the id of the shared wire subscription that feeds it.
 struct ComputedEntry<T: Transport> {
     sub_id: String,
+    /// The query as rendered, which a stored declaration of it holds.
+    query: SubscriptionSpec,
     wire_id: String,
     apply: ApplyComputed,
     /// How a relay tab answers the handle from its own mirror once its hub
@@ -1051,6 +1171,9 @@ struct State<T: Transport> {
     held: Vec<String>,
     /// The handles following this device's unsynced work.
     unsynced: Vec<UnsyncedEntry>,
+    /// The `App` declarations, as name and key, each holding one reference
+    /// on its wire subscriptions until the client stops.
+    app: HashSet<(String, String)>,
 }
 
 /// The pump's exit signal. The flag and the wake form a double-check, so a
@@ -1174,6 +1297,11 @@ pub trait LiveHandle {
 
     /// The subscription id backing this handle.
     fn sub_id(&self) -> &str;
+
+    /// The retirement cause or refusal the stored declaration this handle
+    /// follows holds, and none for an `Element` or `App` handle. A move of
+    /// it resolves [`changed`](Self::changed).
+    fn retirement(&self) -> Option<Retirement>;
 }
 
 /// A typed diesel query kept fresh by the client's pump.
@@ -1204,6 +1332,10 @@ impl<R: Clone + Send + Sync> LiveHandle for LiveQuery<R> {
 
     fn sub_id(&self) -> &str {
         LiveQuery::sub_id(self)
+    }
+
+    fn retirement(&self) -> Option<Retirement> {
+        self.handle.retirement()
     }
 }
 
@@ -1252,7 +1384,8 @@ impl<R> LiveQuery<R> {
 
 /// A server-maintained scalar aggregate kept fresh by the client's pump.
 ///
-/// Created by [`ConnettoClient::watch_value`] for aggregate queries. The
+/// Created by [`ConnettoClient::live`] for a spec whose query is a scalar
+/// aggregate or a [`Scalar`](crate::Scalar). The
 /// replica holds only this client's authorized rows, so it cannot answer a
 /// global statistic: the value comes exclusively from server pushes, and
 /// [`value`](Self::value) is `None` until the server's bootstrap arrives.
@@ -1276,6 +1409,10 @@ impl<V: Clone + Send + Sync> LiveHandle for LiveValue<V> {
 
     fn sub_id(&self) -> &str {
         LiveValue::sub_id(self)
+    }
+
+    fn retirement(&self) -> Option<Retirement> {
+        self.handle.retirement()
     }
 }
 
@@ -1318,7 +1455,8 @@ impl<V> LiveValue<V> {
 /// A grouped aggregate kept fresh by the client's pump, one entry per group
 /// (R84).
 ///
-/// Created by [`ConnettoClient::watch_groups`] for grouped aggregate queries.
+/// Created by [`ConnettoClient::live`] for a spec whose query is a grouped
+/// aggregate or a [`Groups`](crate::Groups).
 /// Over synced tables the replica holds only this client's authorized rows,
 /// so it cannot answer a global statistic. There the map comes exclusively
 /// from server pushes, resting in the statistic's resting table (R83), so an
@@ -1350,6 +1488,10 @@ where
 
     fn sub_id(&self) -> &str {
         LiveGroups::sub_id(self)
+    }
+
+    fn retirement(&self) -> Option<Retirement> {
+        self.handle.retirement()
     }
 }
 
@@ -1391,7 +1533,8 @@ impl<K, V> LiveGroups<K, V> {
 
 /// A server-computed row answer kept fresh by the client's pump (R84).
 ///
-/// Created by [`ConnettoClient::watch_rows`] for row-shaped queries the
+/// Created by [`ConnettoClient::live`] for a spec whose query is a
+/// [`Rows`](crate::Rows), a row-shaped query the
 /// server re-executes rather than syncing (joins, `DISTINCT`, expression
 /// projections). A whole answer replaces the rows, and a keyed computed row
 /// moves alone. Each answer rests in the statistic's resting table (R83), so
@@ -1415,6 +1558,10 @@ impl<R: Clone + Send + Sync> LiveHandle for LiveRows<R> {
 
     fn sub_id(&self) -> &str {
         LiveRows::sub_id(self)
+    }
+
+    fn retirement(&self) -> Option<Retirement> {
+        self.handle.retirement()
     }
 }
 
@@ -1480,6 +1627,10 @@ impl LiveHandle for LiveUnsynced {
     fn sub_id(&self) -> &str {
         LiveUnsynced::sub_id(self)
     }
+
+    fn retirement(&self) -> Option<Retirement> {
+        self.handle.retirement()
+    }
 }
 
 impl LiveUnsynced {
@@ -1544,7 +1695,7 @@ impl GateSink for ClientGateSink {
 /// A shared, background-driven connetto client.
 ///
 /// Wraps a [`ConnettoConnection`] and owns its pump: applications create live
-/// queries with [`watch`](Self::watch), run one-off reads and writes with
+/// queries with [`live`](Self::live), run one-off reads and writes with
 /// [`with_conn`](Self::with_conn), and observe the raw event stream with
 /// [`events`](Self::events). Clones share the one connection. When the last
 /// clone drops, the pump closes the connection cleanly (a proper transport
@@ -1706,6 +1857,7 @@ where
                 wire,
                 held: Vec::new(),
                 unsynced: Vec::new(),
+                app: HashSet::new(),
             }),
             wake: Arc::clone(&wake),
             reaper: Arc::new(Reaper {
@@ -1713,7 +1865,8 @@ where
                 wake: Arc::clone(&wake),
                 stopped: OnceLock::new(),
                 refused: StdMutex::new(HashMap::new()),
-                refuse_wake: Arc::new(Notify::new()),
+                declarations: StdMutex::default(),
+                mark_wake: Arc::new(Notify::new()),
             }),
             events,
             next_live: AtomicU64::new(1),
@@ -1756,33 +1909,13 @@ where
     ///
     /// [`ClientError`] when the query cannot be rendered, the initial local
     /// read fails, or the subscribe frame cannot be sent.
-    pub async fn watch<Q, R>(&self, query: Q) -> Result<LiveQuery<R>, ClientError>
+    pub(crate) async fn watch<Q, R>(&self, query: Q) -> Result<LiveQuery<R>, ClientError>
     where
         Q: QueryFragment<Sqlite> + Clone + Send + 'static,
         Q: for<'query> LoadQuery<'query, SqliteConnection, R>,
         R: Clone + PartialEq + Send + Sync + 'static,
     {
         self.watch_fn(move || query.clone()).await
-    }
-
-    /// Run a diesel query and keep its result fresh, choosing how long the
-    /// subscription outlives its last handle. See
-    /// [`watch_fn_with_grace`](Self::watch_fn_with_grace).
-    ///
-    /// # Errors
-    ///
-    /// Same as [`watch`](Self::watch).
-    pub async fn watch_with_grace<Q, R>(
-        &self,
-        query: Q,
-        grace: Duration,
-    ) -> Result<LiveQuery<R>, ClientError>
-    where
-        Q: QueryFragment<Sqlite> + Clone + Send + 'static,
-        Q: for<'query> LoadQuery<'query, SqliteConnection, R>,
-        R: Clone + PartialEq + Send + Sync + 'static,
-    {
-        self.watch_fn_with_grace(move || query.clone(), grace).await
     }
 
     /// Run a diesel query produced by a factory closure and keep its result
@@ -1815,7 +1948,7 @@ where
     ///
     /// [`ClientError`] when the query cannot be rendered, is aggregate-shaped,
     /// the initial local read fails, or the subscribe frame cannot be sent.
-    pub async fn watch_fn<F, Q, R>(&self, build: F) -> Result<LiveQuery<R>, ClientError>
+    pub(crate) async fn watch_fn<F, Q, R>(&self, build: F) -> Result<LiveQuery<R>, ClientError>
     where
         F: Fn() -> Q + Send + 'static,
         Q: QueryFragment<Sqlite>,
@@ -1831,14 +1964,14 @@ where
     /// The default is [`crate::DEFAULT_GRACE`] and the ceiling is
     /// [`crate::MAX_GRACE`], above
     /// which the request is clamped: wanting to outlive the cap is by
-    /// definition a pin, so use [`pin`](Self::pin) for that. A zero grace ends
+    /// definition a `Kept` declaration. A zero grace ends
     /// the subscription the moment the last handle drops, which is what the
     /// behaviour was before graces existed.
     ///
     /// # Errors
     ///
     /// Same as [`watch_fn`](Self::watch_fn).
-    pub async fn watch_fn_with_grace<F, Q, R>(
+    pub(crate) async fn watch_fn_with_grace<F, Q, R>(
         &self,
         build: F,
         grace: Duration,
@@ -1876,7 +2009,7 @@ where
         let parsed = parse_subscription(&sql)?;
         if parsed.shape == QueryShape::Aggregate {
             return Err(ClientError::Session(
-                "aggregate query: use watch_value, the replica cannot answer a global statistic"
+                "aggregate query: use `Scalar`, the replica cannot answer a global statistic"
                     .to_owned(),
             ));
         }
@@ -1891,7 +2024,7 @@ where
                 != parsed.tables.len()
         {
             return Err(ClientError::Session(
-                "grouped statistic: use watch_groups, the replica cannot answer a global \
+                "grouped statistic: use `Groups`, the replica cannot answer a global \
                  statistic as rows"
                     .to_owned(),
             ));
@@ -1932,9 +2065,8 @@ where
         // handle: the requirement is that the synced side stays live and
         // covering while the handle exists, and whole-table subscribe is the
         // disposable v1 mechanism (predicate pushdown is a later refinement).
-        let mut specs = wire_subscriptions(state.conn.local_tables(), &tables, || {
-            SubscriptionSpec::new(sql).with_binds(binds)
-        });
+        let query = SubscriptionSpec::new(sql).with_binds(binds);
+        let mut specs = wire_subscriptions(state.conn.local_tables(), &tables, || query.clone());
         specs.extend(whole_table_specs(state.conn.local_tables(), &beyond));
         tables.extend(beyond);
         let mut wire_ids = Vec::with_capacity(specs.len());
@@ -1945,6 +2077,7 @@ where
         let reads_synced = !wire_ids.is_empty();
         state.registry.push(LiveEntry {
             sub_id: sub_id.clone(),
+            query,
             tables,
             refresh,
             wire_ids,
@@ -2031,50 +2164,43 @@ where
             .await
     }
 
-    /// Insert `values` and pin the inserted row under `name`, the durable form
-    /// of keeping a written row: it survives restarts and being offline until
-    /// [`unpin`](Self::unpin). Returns the inserted row.
+    /// Insert `values` and follow the spec `spec_of` names for the inserted
+    /// row, for `lifetime` as [`live`](Self::live) does. Returns the row and
+    /// the handle.
     ///
-    /// The table is inferred from the row and its primary key read from the
-    /// row's [`Identifiable`] impl, as in [`insert_watched`](Self::insert_watched).
+    /// Until the server acknowledges the write its row is spared eviction by
+    /// the pending-write guard, so the declaration follows the insert as a
+    /// second step.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Locked`] while the gate is locked, and [`ClientError`]
-    /// when the insert or the pin fails.
-    pub async fn insert_pinned<V, R, K>(&self, name: &str, values: V) -> Result<R, ClientError>
+    /// [`ClientError::Locked`] while the gate is locked, before anything is
+    /// written, and the errors of [`live`](Self::live) or of the insert.
+    pub async fn insert_live<V, R, S>(
+        &self,
+        values: V,
+        spec_of: impl FnOnce(&R) -> S,
+        lifetime: Lifetime,
+    ) -> Result<(R, S::Handle), ClientError>
     where
-        V: Insertable<R::Table>,
         R: HasTable,
-        for<'a> &'a R: Identifiable<Id = &'a K>,
-        K: Clone,
-        R::Table: FindDsl<K>,
-        Find<R::Table, K>: QueryFragment<Sqlite>,
+        V: Insertable<R::Table>,
         InsertStatement<R::Table, <V as Insertable<R::Table>>::Values>:
             for<'q> LoadQuery<'q, SqliteConnection, R>,
+        S: LiveSpec,
     {
-        let mut state = self.shared.lock_interrupting().await;
-        if self.shared.gate.is_locked() {
-            return Err(ClientError::Locked);
-        }
-        let row: R = diesel::insert_into(<R as HasTable>::table())
-            .values(values)
-            .get_result(state.conn.conn())
-            .map_err(|e| ClientError::Session(e.to_string()))?;
-        let key: K = (*Identifiable::id(&row)).clone();
-        let query = <R as HasTable>::table().find(key);
-        let (sql, binds) = render_query(&query)?;
-        let spec = SubscriptionSpec::new(sql).with_binds(binds);
-        let wire_id = attach_wire(
-            &mut state,
-            &self.shared,
-            name,
-            spec.clone(),
-            self.shared.grace,
-        )
-        .await?;
-        state.conn.pin_subscription(name, &wire_id, &spec)?;
-        Ok(row)
+        let row: R = {
+            let mut state = self.shared.lock_interrupting().await;
+            if self.shared.gate.is_locked() {
+                return Err(ClientError::Locked);
+            }
+            diesel::insert_into(<R as HasTable>::table())
+                .values(values)
+                .get_result(state.conn.conn())
+                .map_err(|e| ClientError::Session(e.to_string()))?
+        };
+        let handle = self.live(spec_of(&row), lifetime).await?;
+        Ok((row, handle))
     }
 
     /// Update the rows `target` names and keep the updated row live: the update
@@ -2151,7 +2277,7 @@ where
     /// aggregate-shaped, or the subscribe frame cannot be sent. A server-side
     /// refusal (for example an aggregate on an RLS table) arrives later as
     /// [`ClientEvent::NonFatal`] on [`events`](Self::events).
-    pub async fn watch_value<Q, V>(&self, query: Q) -> Result<LiveValue<V>, ClientError>
+    pub(crate) async fn watch_value<Q, V>(&self, query: Q) -> Result<LiveValue<V>, ClientError>
     where
         Q: Query + QueryFragment<Sqlite>,
         V: Loadable<Q::SqlType> + Clone + PartialEq + Send + Sync,
@@ -2219,7 +2345,10 @@ where
     /// grouped-aggregate-shaped, reads both local and synced tables, or the
     /// subscribe frame cannot be sent. A server-side refusal arrives later as
     /// [`ClientEvent::NonFatal`] on [`events`](Self::events).
-    pub async fn watch_groups<Q, K, V>(&self, query: Q) -> Result<LiveGroups<K, V>, ClientError>
+    pub(crate) async fn watch_groups<Q, K, V>(
+        &self,
+        query: Q,
+    ) -> Result<LiveGroups<K, V>, ClientError>
     where
         Q: Query + QueryFragment<Sqlite>,
         Q::SqlType: SplitLast,
@@ -2303,7 +2432,7 @@ where
     /// complete local tier answers it through [`watch`](Self::watch)), or
     /// the subscribe frame cannot be sent. A server-side refusal arrives
     /// later as [`ClientEvent::NonFatal`] on [`events`](Self::events).
-    pub async fn watch_rows<Q, R>(&self, query: Q) -> Result<LiveRows<R>, ClientError>
+    pub(crate) async fn watch_rows<Q, R>(&self, query: Q) -> Result<LiveRows<R>, ClientError>
     where
         Q: Query + QueryFragment<Sqlite>,
         R: Loadable<Q::SqlType> + Clone + PartialEq + Send + Sync,
@@ -2315,12 +2444,12 @@ where
             QueryShape::Rows => {}
             QueryShape::Aggregate => {
                 return Err(ClientError::Session(
-                    "scalar aggregate: use watch_value, an answer row cannot carry it".to_owned(),
+                    "scalar aggregate: use `Scalar`, an answer row cannot carry it".to_owned(),
                 ));
             }
             QueryShape::Grouped => {
                 return Err(ClientError::Session(
-                    "grouped statistic: use watch_groups, the keyed map is its shape".to_owned(),
+                    "grouped statistic: use `Groups`, the keyed map is its shape".to_owned(),
                 ));
             }
         }
@@ -2332,7 +2461,7 @@ where
                 load_whole::<Q::SqlType, R>,
                 ComputedTier::Refused {
                     kind: "query",
-                    local: "local query: use watch, a complete local tier answers it as rows",
+                    local: "local query: use it unwrapped, a complete local tier answers it as rows",
                     run_local: run_local_rows::<Q::SqlType, R>,
                 },
             )
@@ -2404,6 +2533,7 @@ where
             let wire_ids = attach_mirror_tables(&mut state, &self.shared, &sub_id, &tables).await?;
             state.registry.push(LiveEntry {
                 sub_id: sub_id.clone(),
+                query: SubscriptionSpec::new(sql).with_binds(binds),
                 tables,
                 refresh: local_refresh(local, tx),
                 wire_ids,
@@ -2445,9 +2575,17 @@ where
         // and its answer rests durably, so keeping the subscription alive
         // across a drop would buy nothing the resting table does not already
         // give.
-        let wire_id = attach_wire(&mut state, &self.shared, &sub_id, spec, Duration::ZERO).await?;
+        let wire_id = attach_wire(
+            &mut state,
+            &self.shared,
+            &sub_id,
+            spec.clone(),
+            Duration::ZERO,
+        )
+        .await?;
         state.computed.push(ComputedEntry {
             sub_id: sub_id.clone(),
+            query: spec,
             wire_id,
             apply,
             local,
@@ -3068,63 +3206,6 @@ where
         state.conn.replay_pending().await
     }
 
-    /// Keep a query's rows synced and covered until [`unpin`](Self::unpin),
-    /// under an application-chosen name.
-    ///
-    /// A pin is the durable form of interest: it has no handle and no clock,
-    /// so it survives closing and reopening the application and it survives
-    /// being offline. Pinning the same name and query twice is a no-op, and
-    /// pinning a changed query under an existing name replaces it, which is
-    /// the upgrade path. Collisions between application features are the
-    /// application's to avoid, since the application chooses the names.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Locked`] while the gate is locked.
-    /// [`ClientError::Session`] when the replica rejects the record.
-    pub async fn pin(&self, name: &str, query: &str) -> Result<(), ClientError> {
-        let mut state = self.shared.lock_interrupting().await;
-        if self.shared.gate.is_locked() {
-            return Err(ClientError::Locked);
-        }
-        let spec = SubscriptionSpec::new(query);
-        let wire_id = attach_wire(
-            &mut state,
-            &self.shared,
-            name,
-            spec.clone(),
-            self.shared.grace,
-        )
-        .await?;
-        state.conn.pin_subscription(name, &wire_id, &spec)
-    }
-
-    /// End the pin under `name`. Unknown names are a no-op, so this is safe to
-    /// call unconditionally. Its rows stop being covered by the pin and become
-    /// evictable unless something else still wants them.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Locked`] while the gate is locked.
-    /// [`ClientError::Session`] when the replica rejects the write.
-    pub async fn unpin(&self, name: &str) -> Result<(), ClientError> {
-        let mut state = self.shared.lock_interrupting().await;
-        if self.shared.gate.is_locked() {
-            return Err(ClientError::Locked);
-        }
-        state.conn.unpin_subscription(name)
-    }
-
-    /// Every pin, as name and query, in name order.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Session`] when the replica cannot be read.
-    pub async fn pins(&self) -> Result<Vec<(String, String)>, ClientError> {
-        let mut state = self.shared.lock_interrupting().await;
-        state.conn.pins()
-    }
-
     /// Reclaim replica space now: evict every row no live subscription covers
     /// and return the freed pages to the filesystem.
     ///
@@ -3211,20 +3292,158 @@ where
         self.shared.events.clone()
     }
 
-    /// Postfix-free spelling of the [`Watchable`](crate::dsl::Watchable)
-    /// verb: `client.live(query)` is `query.live(&client)`, with the handle
-    /// type chosen at compile time from the query's shape. The `R` parameter
-    /// is turbofish-friendly for row queries: `client.live::<_, Order>(q)`.
+    /// Follow `spec` for `lifetime`, returning the handle its query's shape
+    /// chooses.
+    ///
+    /// An `Element` subscription ends once its last handle drops and the
+    /// client's grace runs out, and an `App` one holds until the client
+    /// stops. A `Kept` or `Waking` declaration is stored on the device under
+    /// the spec's name and value, and stands after its handles drop until
+    /// [`release`](Self::release). Declaring it again with the same value
+    /// follows the stored declaration, and its handles report what it holds
+    /// through [`LiveHandle::retirement`].
     ///
     /// # Errors
     ///
-    /// See [`watch`](Self::watch) and [`watch_value`](Self::watch_value).
-    pub async fn live<Q, R>(&self, query: Q) -> Result<Q::Handle, ClientError>
-    where
-        Q: crate::dsl::Watchable<T, R>,
-    {
-        query.live(self).await
+    /// [`ClientError::Locked`] while the gate is locked,
+    /// [`ClientError::DeclarationNeedsLogin`] for a `Kept` or `Waking`
+    /// declaration without a signed-in caller,
+    /// [`ClientError::WakingReadsLocal`] for a `Waking` query reading a
+    /// device-private table, and [`ClientError`] when the query cannot be
+    /// rendered or read, or its subscription cannot be sent.
+    pub async fn live<S: LiveSpec>(
+        &self,
+        spec: S,
+        lifetime: Lifetime,
+    ) -> Result<S::Handle, ClientError> {
+        let key = match lifetime {
+            Lifetime::Element => None,
+            _ => Some(declaration_key(&spec)?),
+        };
+        let query = spec.query::<T>();
+        drop(spec);
+        let handle = crate::dsl::Watchable::live(query, self, crate::dsl::Sealed(())).await?;
+        if let Some(key) = key {
+            Box::pin(self.hold_declaration(S::NAME, &key, handle.sub_id(), lifetime)).await?;
+        }
+        Ok(handle)
     }
+
+    /// Hold the subscriptions behind the handle `sub_id` for `lifetime`
+    /// under `name` and `key`.
+    async fn hold_declaration(
+        &self,
+        name: &str,
+        key: &str,
+        sub_id: &str,
+        lifetime: Lifetime,
+    ) -> Result<(), ClientError> {
+        let mut state = self.shared.lock_interrupting().await;
+        let (query, wire_ids) = followed_query(&state, sub_id).ok_or_else(|| {
+            ClientError::Session("this handle follows no query a declaration can hold".to_owned())
+        })?;
+        if !lifetime.is_stored() {
+            if state.app.insert((name.to_owned(), key.to_owned())) {
+                for wire in state
+                    .wire
+                    .iter_mut()
+                    .filter(|wire| wire_ids.contains(&wire.wire_id))
+                {
+                    wire.refs += 1;
+                }
+            }
+            return Ok(());
+        }
+        if self.shared.gate.is_locked() {
+            return Err(ClientError::Locked);
+        }
+        let retirement = if state.conn.is_relay_mirror() {
+            let answer = state
+                .conn
+                .ask_relay_declare(name, key, query, lifetime)
+                .await?;
+            drop(state);
+            self.await_relay(answer, "the declaration").await?
+        } else {
+            let retirement = state
+                .conn
+                .declare_stored(
+                    name,
+                    key,
+                    query,
+                    &lifetime,
+                    crate::declarations::Holds::These(wire_ids),
+                )
+                .await?;
+            drop(state);
+            retirement
+        };
+        self.shared
+            .reaper
+            .follow_declaration(sub_id, name, key, retirement);
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// End the stored declaration of `spec`, its handles reporting
+    /// [`DurableCause::Released`](connetto_core::messages::DurableCause::Released)
+    /// and its rows evictable once nothing else wants them. Unknown
+    /// declarations are a no-op, so this is safe to call unconditionally.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] while the gate is locked, and
+    /// [`ClientError`] when the replica rejects the write.
+    pub async fn release<S: LiveSpec>(&self, spec: &S) -> Result<(), ClientError> {
+        let key = declaration_key(spec)?;
+        let mut state = self.shared.lock_interrupting().await;
+        if self.shared.gate.is_locked() {
+            return Err(ClientError::Locked);
+        }
+        if state.conn.is_relay_mirror() {
+            let answer = state.conn.ask_relay_release(S::NAME, &key).await?;
+            drop(state);
+            self.await_relay(answer, "the release").await?;
+            return Ok(());
+        }
+        state.conn.release_stored(S::NAME, &key).await?;
+        drop(state);
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// Every stored declaration not yet released, as the spec's name and
+    /// its serialized value, in the order they were first declared.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the replica cannot be read.
+    pub async fn declarations(&self) -> Result<Vec<(String, String)>, ClientError> {
+        self.shared.lock_interrupting().await.conn.declarations()
+    }
+}
+
+/// The key a stored declaration of `spec` is held under, its serialized
+/// value.
+fn declaration_key<S: serde::Serialize>(spec: &S) -> Result<String, ClientError> {
+    serde_json::to_string(spec)
+        .map_err(|error| ClientError::Session(format!("the spec does not serialize: {error}")))
+}
+
+/// The rendered query behind the handle `sub_id` and the wire subscriptions
+/// it rides, or none for a handle following no query.
+fn followed_query<T: Transport>(
+    state: &State<T>,
+    sub_id: &str,
+) -> Option<(SubscriptionSpec, Vec<String>)> {
+    if let Some(entry) = state.registry.iter().find(|entry| entry.sub_id == sub_id) {
+        return Some((entry.query.clone(), entry.wire_ids.clone()));
+    }
+    state
+        .computed
+        .iter()
+        .find(|entry| entry.sub_id == sub_id)
+        .map(|entry| (entry.query.clone(), vec![entry.wire_id.clone()]))
 }
 
 /// A configured reconnect driver: the factory, the sleeper, and the policy.
@@ -3282,7 +3501,7 @@ const WIRE_PREFIX: &str = "wire-";
 /// count 1). Returns the wire id. An aggregate handle bootstraps from the
 /// resting table rather than from a cached last value here (R83).
 ///
-/// `holder` names the handle id or pin name that holds the watch, and the
+/// `holder` names the handle id that holds the watch, and the
 /// debug trace pairs it with the wire id.
 async fn attach_wire<T>(
     state: &mut State<T>,
@@ -3381,6 +3600,7 @@ where
         let wire_ids = attach_mirror_tables(state, shared, &entry.sub_id, &local.tables).await?;
         state.registry.push(LiveEntry {
             sub_id: entry.sub_id,
+            query: entry.query,
             tables: local.tables,
             refresh,
             wire_ids,
@@ -3432,7 +3652,8 @@ where
     // The last handle dropping starts a countdown, it does not end the
     // subscription. Navigating away and back inside the grace re-claims the
     // record and pays no fresh snapshot, which is the whole point of the
-    // grace. A pin ignores this: it has no handle to drop.
+    // grace. A declaration's own subscription has no handle to drop, and its
+    // release starts its grace.
     for sub_id in released {
         state.conn.release_subscription(&sub_id)?;
         let _ = events.send(ClientEvent::WatchReleased { sub_id });
@@ -3451,10 +3672,10 @@ where
     }
     // A subscription this run still holds a handle on is never retired, however
     // the record reads. The record carries the durable claim and the reference
-    // count carries the handles, and an unpin arriving while a handle is open
+    // count carries the handles, and a release arriving while a handle is open
     // would otherwise unsubscribe a live query out from under it.
     //
-    // Grace expiry and unpin both surface here as an expired record. The whole
+    // Grace expiry and release both surface here as an expired record. The whole
     // pass waits while the transport is down: the record is left in place so the
     // next connected step retires it, because a row evicted offline could not be
     // re-fetched (R15 D3).
@@ -4306,6 +4527,14 @@ where
             }
         }
         Ok(Some(event)) => {
+            if let ClientEvent::Declaration {
+                name,
+                key,
+                retirement,
+            } = &event
+            {
+                shared.reaper.record_declaration(name, key, *retirement);
+            }
             match &event {
                 ClientEvent::Aggregate { sub_id, change } => {
                     route_computed(
@@ -4522,6 +4751,7 @@ fn refresh_changed<T: Transport>(state: &mut State<T>, events: &broadcast::Sende
         wire: _,
         held: _,
         unsynced: _,
+        app: _,
     } = state;
     for entry in registry.iter_mut() {
         if entry.tables.is_disjoint(&changed) {

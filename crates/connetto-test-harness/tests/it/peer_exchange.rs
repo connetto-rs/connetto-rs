@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
 
 use connetto_client::{
-    ClientEvent,
+    ClientEvent, Lifetime,
     provisional::{ProvisionalRow, ProvisionalState},
 };
 use connetto_core::exchange::RetractCause;
@@ -195,11 +195,7 @@ async fn run_exchange() {
     let bob_watches = watch_tables(&bob).await;
     let alice_orders = alice
         .client()
-        .watch::<_, (Vec<u8>, i64)>(
-            orders::table
-                .select((orders::owner_id, orders::quantity))
-                .order(orders::owner_id.asc()),
-        )
+        .live(OrdersByOwner, Lifetime::Element)
         .await
         .expect("the orders follow");
     let alice_cert = wait_for_certificate(&alice, BOUND)

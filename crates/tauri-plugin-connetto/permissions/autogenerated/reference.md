@@ -1,10 +1,12 @@
 ## Default Permission
 
-Lets the webview follow the live specs the application registered: subscribe, stop and acknowledge.
+Lets the webview follow registered live specs and manage declarations.
 
 #### This default permission set includes the following:
 
 - `allow-subscribe`
+- `allow-release`
+- `allow-declarations`
 - `allow-stop`
 - `allow-ack`
 
@@ -39,6 +41,58 @@ Enables the ack command without any pre-configured scope.
 <td>
 
 Denies the ack command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`connetto:allow-declarations`
+
+</td>
+<td>
+
+Enables the declarations command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`connetto:deny-declarations`
+
+</td>
+<td>
+
+Denies the declarations command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`connetto:allow-release`
+
+</td>
+<td>
+
+Enables the release command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`connetto:deny-release`
+
+</td>
+<td>
+
+Denies the release command without any pre-configured scope.
 
 </td>
 </tr>

@@ -25,7 +25,7 @@ struct Page {
 
 /// Every webview's subscriptions, by webview label.
 pub(crate) struct Hub {
-    start: Start,
+    pub(crate) start: Start,
     pages: Mutex<HashMap<String, Page>>,
 }
 
@@ -58,7 +58,8 @@ impl Hub {
         if held.stopped.remove(&request.id) {
             return Ok(());
         }
-        let starting = (self.start)(&request.name, &request.descriptor)?;
+        let starting =
+            (self.start.subscribe)(&request.name, &request.descriptor, request.lifetime.clone())?;
         let (acks, acknowledged) = mpsc::unbounded_channel();
         held.running.insert(request.id, acks);
         tracing::debug!(target: "tauri_plugin_connetto", subscription = request.id, webview = page, spec = request.name, "subscription starting");

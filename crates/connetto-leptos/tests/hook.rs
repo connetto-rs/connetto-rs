@@ -388,9 +388,15 @@ async fn use_live_follows_rows_scalars_and_groups() {
     let host = host();
     let source = client.clone();
     let _mounted = mount_to(host.clone(), move || {
-        let rows = use_live(&source, AllItems);
-        let count = use_live(&source, ItemCount);
-        let groups = use_live(&source, ItemsPerQuantity);
+        let rows = use_live(&source, AllItems, connetto_client::Lifetime::Element);
+        let count = use_live(&source, ItemCount, connetto_client::Lifetime::Element);
+        assert_eq!(rows.retirement().get(), None);
+        assert_eq!(count.retirement().get(), None);
+        let groups = use_live(
+            &source,
+            ItemsPerQuantity,
+            connetto_client::Lifetime::Element,
+        );
         view! {
             <p>{move || rows.value().with(|rows| {
                 rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(",")
@@ -435,7 +441,7 @@ async fn unmounting_the_component_releases_its_watch() {
     let _mounted = mount_to(host.clone(), move || {
         move || {
             shown.get().then(|| {
-                let rows = use_live(&*source, AllItems);
+                let rows = use_live(&*source, AllItems, connetto_client::Lifetime::Element);
                 view! { <p>{move || rows.value().with(Vec::len)}</p> }
             })
         }
@@ -464,7 +470,7 @@ async fn a_keyed_row_keeps_its_node_when_a_cell_changes() {
     let host = host();
     let source = client.clone();
     let _mounted = mount_to(host.clone(), move || {
-        let rows = use_live(&source, AllItems);
+        let rows = use_live(&source, AllItems, connetto_client::Lifetime::Element);
         let rows = keyed(rows.value(), |row: &Item| row.id);
         view! {
             <ul>

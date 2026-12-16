@@ -1,8 +1,8 @@
-//! The compile-time dispatched `live()` verb.
+//! The queries a [`LiveSpec`](crate::LiveSpec) builds.
 //!
-//! [`Watchable`] gives every typed diesel query a postfix
-//! `query.live(&client)` that returns the right live handle for the query's
-//! shape, chosen by the type system: a row projection produces a
+//! [`Watchable`] marks every typed diesel query a spec can return, and the
+//! client's [`live`](ConnettoClient::live) picks the right live handle for
+//! the query's shape by the type system: a row projection produces a
 //! [`LiveQuery`], a scalar aggregate produces a [`LiveValue`] and a grouped
 //! aggregate a [`LiveGroups`]. A misrouted query does not compile.
 //!
@@ -21,11 +21,11 @@
 //! as with diesel's `load`.
 //!
 //! Boxed queries (`.into_boxed()`) erase their select clause into a trait
-//! object, so no type-level marker survives boxing. Dynamic queries use the
-//! explicit, runtime-guarded [`ConnettoClient::watch`],
-//! [`ConnettoClient::watch_value`] and [`ConnettoClient::watch_groups`]
-//! instead. A row query Diesel's DSL cannot express yet goes live as SQL
-//! through [`RawSql`].
+//! object, so no type-level marker survives boxing. A spec wraps a dynamic
+//! query in the runtime-guarded [`Boxed`], [`Scalar`] or [`Groups`] instead,
+//! and a row query the server computes by re-execution in [`Rows`]. A row
+//! query Diesel's DSL cannot express yet goes live as SQL through
+//! [`RawSql`].
 
 use core::future::Future;
 
@@ -40,7 +40,13 @@ use diesel::sql_types::Untyped;
 use diesel::sqlite::{Sqlite, SqliteConnection};
 
 use crate::ClientError;
-use crate::live::{ConnettoClient, LiveGroups, LiveHandle, LiveQuery, LiveValue, Loadable};
+use crate::live::{
+    ConnettoClient, LiveGroups, LiveHandle, LiveQuery, LiveRows, LiveValue, Loadable,
+};
+
+/// The token only this crate builds, so a [`Watchable`] goes live through
+/// [`ConnettoClient::live`] alone.
+pub struct Sealed(pub(crate) ());
 
 /// Compile-time dispatch marker for a grouped query, carrying its `GROUP BY`
 /// expression's SQL type.
@@ -132,8 +138,9 @@ impl<T, Q, R> WatchDispatch<T, is_aggregate::No, R> for Q
 where
     T: Transport + MaybeSend + 'static,
     T::Error: core::fmt::Display,
-    Q: QueryFragment<Sqlite> + Clone + Send + 'static,
-    Q: for<'query> LoadQuery<'query, diesel::SqliteConnection, R>,
+    Q: AsQuery,
+    Q::Query: QueryFragment<Sqlite> + Clone + Send + 'static,
+    Q::Query: for<'query> LoadQuery<'query, diesel::SqliteConnection, R>,
     R: Clone + PartialEq + Send + Sync + 'static,
 {
     type Handle = LiveQuery<R>;
@@ -145,7 +152,7 @@ where
     where
         Self: 'a,
     {
-        client.watch(self)
+        client.watch(self.as_query())
     }
 }
 
@@ -209,13 +216,12 @@ pub trait Watchable<T: Transport, R>: Sized {
     /// The live handle this query produces.
     type Handle: LiveHandle;
 
-    /// Subscribe and return the live handle. See
-    /// [`ConnettoClient::watch`], [`ConnettoClient::watch_value`] and
-    /// [`ConnettoClient::watch_groups`] for the underlying contracts of the
-    /// handle kinds.
+    /// Subscribe and return the live handle, which only
+    /// [`ConnettoClient::live`] calls.
     fn live<'a>(
         self,
         client: &'a ConnettoClient<T>,
+        sealed: Sealed,
     ) -> impl Future<Output = Result<Self::Handle, ClientError>> + MaybeSend + 'a
     where
         Self: 'a;
@@ -234,6 +240,7 @@ where
     fn live<'a>(
         self,
         client: &'a ConnettoClient<T>,
+        _sealed: Sealed,
     ) -> impl Future<Output = Result<Self::Handle, ClientError>> + MaybeSend + 'a
     where
         Self: 'a,
@@ -270,7 +277,7 @@ where
 pub struct RawSql<Q>(Q);
 
 impl<Q> RawSql<Q> {
-    /// Wrap `query` so it goes live with [`Watchable::live`].
+    /// Wrap `query` so a spec can return it.
     pub const fn new(query: Q) -> Self {
         Self(query)
     }
@@ -289,10 +296,154 @@ where
     fn live<'a>(
         self,
         client: &'a ConnettoClient<T>,
+        _sealed: Sealed,
     ) -> impl Future<Output = Result<LiveQuery<R>, ClientError>> + MaybeSend + 'a
     where
         Self: 'a,
     {
         client.watch(self.0)
+    }
+}
+
+/// A live row query built afresh by a factory closure, for a boxed
+/// (`.into_boxed()`) or otherwise dynamically built query, which carries no
+/// compile-time aggregation marker and is not `Clone`.
+///
+/// The factory runs once to render the server subscription, once for the
+/// first local read and again on every refresh, so each call builds the same
+/// SQL, tables and binds. A boxed aggregate goes through [`Scalar`] instead.
+pub struct Boxed<F>(F);
+
+impl<F> Boxed<F> {
+    /// Wrap the factory `build` so a spec can return it.
+    pub const fn new(build: F) -> Self {
+        Self(build)
+    }
+}
+
+impl<T, F, Q, R> Watchable<T, R> for Boxed<F>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: core::fmt::Display,
+    F: Fn() -> Q + Send + 'static,
+    Q: QueryFragment<Sqlite> + 'static,
+    Q: for<'query> LoadQuery<'query, SqliteConnection, R>,
+    R: Clone + PartialEq + Send + Sync + 'static,
+{
+    type Handle = LiveQuery<R>;
+
+    fn live<'a>(
+        self,
+        client: &'a ConnettoClient<T>,
+        _sealed: Sealed,
+    ) -> impl Future<Output = Result<LiveQuery<R>, ClientError>> + MaybeSend + 'a
+    where
+        Self: 'a,
+    {
+        client.watch_fn(self.0)
+    }
+}
+
+/// A scalar aggregate checked at run time, for a boxed query that carries no
+/// compile-time aggregation marker. The query must be one ungrouped
+/// aggregate of the built-in family (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, or
+/// the variance and stddev family), classified from the rendered SQL.
+pub struct Scalar<Q>(Q);
+
+impl<Q> Scalar<Q> {
+    /// Wrap `query` so a spec can return it.
+    pub const fn new(query: Q) -> Self {
+        Self(query)
+    }
+}
+
+impl<T, Q, V> Watchable<T, V> for Scalar<Q>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: core::fmt::Display,
+    Q: Query + QueryFragment<Sqlite> + Send + 'static,
+    V: Loadable<Q::SqlType> + Clone + PartialEq + Send + Sync,
+{
+    type Handle = LiveValue<V>;
+
+    fn live<'a>(
+        self,
+        client: &'a ConnettoClient<T>,
+        _sealed: Sealed,
+    ) -> impl Future<Output = Result<LiveValue<V>, ClientError>> + MaybeSend + 'a
+    where
+        Self: 'a,
+    {
+        client.watch_value(self.0)
+    }
+}
+
+/// A grouped aggregate checked at run time, for a boxed query that carries
+/// no compile-time aggregation marker. The query selects its plain group
+/// columns first and exactly one aggregate last.
+pub struct Groups<Q>(Q);
+
+impl<Q> Groups<Q> {
+    /// Wrap `query` so a spec can return it.
+    pub const fn new(query: Q) -> Self {
+        Self(query)
+    }
+}
+
+impl<T, Q, K, V> Watchable<T, (K, V)> for Groups<Q>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: core::fmt::Display,
+    Q: Query + QueryFragment<Sqlite> + Send + 'static,
+    Q::SqlType: SplitLast,
+    K: Loadable<<Q::SqlType as SplitLast>::Init> + Eq + core::hash::Hash + Clone + Send + Sync,
+    V: Loadable<<Q::SqlType as SplitLast>::Last> + Clone + PartialEq + Send + Sync,
+{
+    type Handle = LiveGroups<K, V>;
+
+    fn live<'a>(
+        self,
+        client: &'a ConnettoClient<T>,
+        _sealed: Sealed,
+    ) -> impl Future<Output = Result<LiveGroups<K, V>, ClientError>> + MaybeSend + 'a
+    where
+        Self: 'a,
+    {
+        client.watch_groups(self.0)
+    }
+}
+
+/// A row query the server computes by re-execution (joins, `DISTINCT`,
+/// expression projections), each answer row loaded as `R` and the whole
+/// answer replaced in the order the server produced it. Whether a query is
+/// re-executed is the server's tiering decision, which the type system
+/// cannot see, so the spec asks for it by name.
+pub struct Rows<Q>(Q);
+
+impl<Q> Rows<Q> {
+    /// Wrap `query` so a spec can return it.
+    pub const fn new(query: Q) -> Self {
+        Self(query)
+    }
+}
+
+impl<T, Q, R> Watchable<T, R> for Rows<Q>
+where
+    T: Transport + MaybeSend + 'static,
+    T::Error: core::fmt::Display,
+    Q: Query + QueryFragment<Sqlite> + Send + 'static,
+    R: Loadable<Q::SqlType> + Clone + PartialEq + Send + Sync,
+{
+    type Handle = LiveRows<R>;
+
+    fn live<'a>(
+        self,
+        client: &'a ConnettoClient<T>,
+        _sealed: Sealed,
+    ) -> impl Future<Output = Result<LiveRows<R>, ClientError>> + MaybeSend + 'a
+    where
+        Self: 'a,
+    {
+        client.watch_rows(self.0)
     }
 }

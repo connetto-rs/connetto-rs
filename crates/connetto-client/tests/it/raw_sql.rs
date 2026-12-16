@@ -147,7 +147,8 @@ async fn raw_sql_descriptor_follows_only_its_listed_keys() {
         TemplateSlots {
             templates: vec![(1, 1), (2, 2)],
         },
-        move |rows| {
+        connetto_client::Lifetime::Element,
+        move |rows, _retirement| {
             snapshot_sender
                 .send(rows)
                 .expect("the test holds the receiver");

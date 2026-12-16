@@ -11,7 +11,6 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use connetto_client::dsl::Watchable;
 use connetto_client::{
     Auth, ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, FirstThen, LiveQuery,
 };
@@ -34,6 +33,44 @@ use web_sys::{
 };
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OrdersById;
+
+impl connetto_client::LiveSpec for OrdersById {
+    const NAME: &'static str = "orders_by_id";
+    type Row = Order;
+    type Handle = connetto_client::LiveQuery<Order>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        orders::table.order(orders::id).select(Order::as_select())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PhotosById;
+
+impl connetto_client::LiveSpec for PhotosById {
+    const NAME: &'static str = "photos_by_id";
+    type Row = Photo;
+    type Handle = connetto_client::LiveQuery<Photo>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        photos::table.order(photos::id).select(Photo::as_select())
+    }
+}
 
 const AUTH_PROVIDER: &str = "dev-idp";
 const AUTH_USERNAME: &str = "startup";
@@ -60,7 +97,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -69,7 +106,7 @@ struct Order {
     quantity: i64,
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
@@ -337,10 +374,8 @@ async fn a_tab_order_reaches_the_replica_through_the_demo_boot_path() {
         let _ = done_tx.send(());
     });
 
-    let mut live: LiveQuery<Order> = orders::table
-        .order(orders::id)
-        .select(Order::as_select())
-        .live(&client)
+    let mut live: LiveQuery<Order> = client
+        .live(OrdersById, connetto_client::Lifetime::Element)
         .await
         .expect("live query");
 
@@ -408,10 +443,8 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
         let _ = done_tx.send(());
     });
 
-    let mut live: LiveQuery<Photo> = photos::table
-        .order(photos::id)
-        .select(Photo::as_select())
-        .live(&client)
+    let mut live: LiveQuery<Photo> = client
+        .live(PhotosById, connetto_client::Lifetime::Element)
         .await
         .expect("live query");
 

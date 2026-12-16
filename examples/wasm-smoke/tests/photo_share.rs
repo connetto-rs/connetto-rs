@@ -11,7 +11,6 @@
 mod common;
 mod harness;
 
-use connetto_client::dsl::Watchable;
 use connetto_wasm_smoke::build;
 use connetto_wasm_smoke::workers::demo_schema;
 
@@ -26,6 +25,25 @@ use web_sys::BroadcastChannel;
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PhotosById;
+
+impl connetto_client::LiveSpec for PhotosById {
+    const NAME: &'static str = "photos_by_id";
+    type Row = Photo;
+    type Handle = connetto_client::LiveQuery<Photo>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::dsl::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        photos::table.order(photos::id).select(Photo::as_select())
+    }
+}
+
 diesel::table! {
     photos (id) {
         id -> rosetta_uuid::sql_types::Uuid,
@@ -36,7 +54,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
@@ -107,10 +125,8 @@ async fn a_key_holder_sees_the_row_its_key_owns() {
         let _ = pump_done_tx.send(());
     });
 
-    let live: LiveQuery<Photo> = photos::table
-        .order(photos::id)
-        .select(Photo::as_select())
-        .live(&client)
+    let live: LiveQuery<Photo> = client
+        .live(PhotosById, connetto_client::Lifetime::Element)
         .await
         .expect("photo live query");
     let held = live
@@ -155,10 +171,8 @@ async fn a_key_holder_sees_the_row_its_key_owns() {
         bare_pump.await;
         let _ = bare_done_tx.send(());
     });
-    let bare_live: LiveQuery<Photo> = photos::table
-        .order(photos::id)
-        .select(Photo::as_select())
-        .live(&bare_client)
+    let bare_live: LiveQuery<Photo> = bare_client
+        .live(PhotosById, connetto_client::Lifetime::Element)
         .await
         .expect("photo live query");
     assert!(

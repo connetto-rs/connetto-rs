@@ -195,6 +195,100 @@ pub struct DurableAcknowledge {
     pub through: DurableBoundary,
 }
 
+/// How long a live query lives, chosen where the application declares it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lifetime {
+    /// Until its last handle drops and the client's grace runs out.
+    Element,
+    /// Until the client stops.
+    App,
+    /// Stored on the device until released, reopened at every start.
+    Kept,
+    /// Stored on the device and declared at the server until released, its
+    /// part of an alert showing what the alert says.
+    Waking(DurableAlert),
+}
+
+impl Lifetime {
+    /// Whether the device stores the declaration until it is released.
+    #[must_use]
+    pub const fn is_stored(&self) -> bool {
+        matches!(self, Self::Kept | Self::Waking(_))
+    }
+}
+
+/// Why a stored declaration is not waking, as its handles report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Retirement {
+    /// The server retired its instance.
+    Retired(DurableCause),
+    /// The server refused to declare it.
+    Refused(DurableRefusal),
+}
+
+/// A tab asks its relay's worker to store a `Kept` or `Waking` declaration,
+/// which the worker declares at the server.
+///
+/// Relay only, like [`TabDismissRefusal`](super::TabDismissRefusal). A real
+/// server neither sends nor answers it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabDeclare {
+    /// Tab-chosen correlation token, echoed by the answer.
+    pub request_id: String,
+    /// The declaration's stable name.
+    pub name: String,
+    /// The declaration's key, its serialized value.
+    pub key: String,
+    /// The query.
+    pub spec: SubscriptionSpec,
+    /// `Kept` or `Waking`.
+    pub lifetime: Lifetime,
+}
+
+/// A tab asks its relay's worker to release a stored declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabRelease {
+    /// Tab-chosen correlation token, echoed by the answer.
+    pub request_id: String,
+    /// The declaration's stable name.
+    pub name: String,
+    /// The declaration's key.
+    pub key: String,
+}
+
+/// How a worker answered a [`TabDeclare`] or a [`TabRelease`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabDeclareOutcome {
+    /// Stored, with the cause the declaration holds.
+    Stored(Option<Retirement>),
+    /// The worker's gate is locked, so nothing was written.
+    Locked,
+    /// The worker's caller has no login, so nothing was stored.
+    Anonymous,
+    /// The worker refused the declaration.
+    Refused(String),
+}
+
+/// A worker answers a [`TabDeclare`] or a [`TabRelease`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDeclareAnswer {
+    /// Correlation token from the request this answers.
+    pub request_id: String,
+    /// The answer.
+    pub outcome: TabDeclareOutcome,
+}
+
+/// A relay tells every tab the cause a stored declaration now holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDeclaration {
+    /// The declaration's stable name.
+    pub name: String,
+    /// The declaration's key.
+    pub key: String,
+    /// The cause, absent while it wakes or keeps.
+    pub retirement: Option<Retirement>,
+}
+
 /// A position in the server's change stream, which a client only echoes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DurableBoundary {

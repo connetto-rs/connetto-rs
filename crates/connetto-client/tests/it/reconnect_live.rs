@@ -66,7 +66,7 @@ mod pg_readback {
     }
 }
 
-#[derive(Queryable, Selectable, Debug, PartialEq, Clone)]
+#[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = orders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Order {
@@ -246,7 +246,7 @@ async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
     let mut events = client.events();
 
     let mut live: LiveQuery<Order> = client
-        .watch(orders::table.order(orders::id))
+        .live(Orders, connetto_client::Lifetime::Element)
         .await
         .expect("live query");
     fence(client, 1).await;
@@ -577,7 +577,7 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
     let (client, pump) = ConnettoClient::with_pump(conn);
     let pump_handle = tokio::spawn(pump);
     let mut live: LiveQuery<Order> = client
-        .watch(orders::table.order(orders::id))
+        .live(Orders, connetto_client::Lifetime::Element)
         .await
         .expect("first live query");
     fence(&client, 1).await;
@@ -629,7 +629,7 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
     tokio::spawn(pump);
     let mut audit = client.events();
     let mut live: LiveQuery<Order> = client
-        .watch(orders::table.order(orders::id))
+        .live(Orders, connetto_client::Lifetime::Element)
         .await
         .expect("second live query");
 
@@ -663,3 +663,10 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
         "a persisted cursor resumes without a snapshot"
     );
 }
+
+super::support::live_spec!(
+    Orders,
+    Order,
+    connetto_client::LiveQuery<Order>,
+    orders::table.order(orders::id)
+);

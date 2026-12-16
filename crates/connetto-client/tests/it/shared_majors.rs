@@ -509,7 +509,8 @@ async fn another_accounts_upgrade_preserves_queued_writes_and_rebuilds_the_share
 }
 
 #[tokio::test]
-async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_work_and_pins() {
+async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_work_and_declarations()
+ {
     let directory = tempfile::tempdir().unwrap();
     let keys = SharedKeys::default();
     let mut client = open(directory.path(), &keys, "alice", schema(2))
@@ -521,20 +522,6 @@ async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_wo
         .unwrap();
     client.push().await.unwrap().unwrap();
     client
-        .subscribe("words", "SELECT * FROM vocabulary")
-        .await
-        .unwrap();
-    let spec = client
-        .declared_subscriptions()
-        .unwrap()
-        .into_iter()
-        .find(|(id, _)| id == "words")
-        .unwrap()
-        .1;
-    client
-        .pin_subscription("dictionary", "words", &spec)
-        .unwrap();
-    client
         .conn()
         .batch_execute("INSERT INTO _connetto_meta (id, cursor) VALUES (1, X'0102')")
         .unwrap();
@@ -543,7 +530,14 @@ async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_wo
         client.conn(),
         "SELECT hex(generation) AS text FROM connetto_shared._connetto_build",
     );
-    drop(client);
+    let (live_client, pump) = connetto_client::ConnettoClient::with_pump(client);
+    let declaration = live_client
+        .live(Vocabulary, connetto_client::Lifetime::Kept)
+        .await
+        .unwrap();
+    drop(declaration);
+    drop(live_client);
+    drop(pump);
     let mut client = open(directory.path(), &keys, "alice", schema(2))
         .await
         .unwrap();
@@ -566,11 +560,8 @@ async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_wo
     assert_eq!(count(client.conn(), "notes"), 1);
     assert_eq!(pending(client.conn()), queued);
     assert_eq!(
-        client.pins().unwrap(),
-        [(
-            "dictionary".to_owned(),
-            "SELECT * FROM vocabulary".to_owned()
-        )]
+        client.declarations().unwrap(),
+        [("vocabulary".to_owned(), "null".to_owned())]
     );
     assert_ne!(
         texts(
@@ -579,6 +570,9 @@ async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_wo
         ),
         original_generation
     );
+    let (client, _pump) = connetto_client::ConnettoClient::with_pump(client);
+    client.release(&Vocabulary).await.unwrap();
+    assert_eq!(client.declarations().await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -1298,4 +1292,30 @@ async fn a_replica_that_cannot_write_its_generation_record_is_refused() {
         before_shared,
         "the refusal left the shared cache untouched"
     );
+}
+
+diesel::table! {
+    vocabulary (id) {
+        id -> BigInt,
+        label -> Text,
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Vocabulary;
+
+impl connetto_client::LiveSpec for Vocabulary {
+    const NAME: &'static str = "vocabulary";
+    type Row = (i64, String);
+    type Handle = connetto_client::LiveQuery<(i64, String)>;
+
+    fn query<T>(
+        &self,
+    ) -> impl connetto_client::Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        vocabulary::table
+    }
 }

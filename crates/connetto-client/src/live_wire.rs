@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
-use crate::ClientError;
+use crate::{ClientError, Lifetime, Retirement};
 
 /// A far side's request to follow a registered [`LiveSpec`](crate::LiveSpec).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,17 @@ pub struct SubscribeRequest {
     pub descriptor: ByteBuf,
     /// The channel the messages go to, as the far side names it.
     pub channel: String,
+    /// The subscription's lifetime.
+    pub lifetime: Lifetime,
+}
+
+/// A request to release a registered declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseRequest {
+    /// The spec's name.
+    pub name: String,
+    /// The encoded spec.
+    pub descriptor: ByteBuf,
 }
 
 /// One message on a subscription's channel, numbered so the far side can
@@ -36,6 +47,8 @@ pub struct FeedMessage {
     pub seq: u64,
     /// What the message carries.
     pub body: FeedBody,
+    /// The declaration's retirement cause.
+    pub retirement: Option<Retirement>,
 }
 
 /// What a [`FeedMessage`] carries.

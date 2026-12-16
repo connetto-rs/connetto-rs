@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use connetto_client::live_wire::{KeyedRow, decode, encode};
-use connetto_client::{ClientError, KeyedSpec, LiveHandle, LiveSource, LiveSpec};
+use connetto_client::{
+    ClientError, KeyedSpec, Lifetime, LiveHandle, LiveSource, LiveSpec, Retirement,
+};
 
 use crate::Refusal;
 
@@ -17,8 +19,19 @@ pub(crate) type Boxed<'a, Output> = Pin<Box<dyn Future<Output = Output> + Send +
 /// A subscription on its way to its first answer.
 pub(crate) type Starting = Boxed<'static, Result<Box<dyn Answering>, ClientError>>;
 
-/// What starts a subscription from a spec's name and its encoding.
-pub(crate) type Start = Box<dyn Fn(&str, &[u8]) -> Result<Starting, Refusal> + Send + Sync>;
+type Subscribe = Box<dyn Fn(&str, &[u8], Lifetime) -> Result<Starting, Refusal> + Send + Sync>;
+type Release = Box<
+    dyn Fn(&str, &[u8]) -> Result<Boxed<'static, Result<(), ClientError>>, Refusal> + Send + Sync,
+>;
+type Declarations =
+    Box<dyn Fn() -> Boxed<'static, Result<Vec<(String, String)>, ClientError>> + Send + Sync>;
+
+/// The registered operations on the source slot.
+pub(crate) struct Start {
+    pub(crate) subscribe: Subscribe,
+    pub(crate) release: Release,
+    pub(crate) declarations: Declarations,
+}
 
 /// A subscription's answer as it crosses to the webview.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +46,9 @@ pub(crate) enum Answer {
 pub(crate) trait Answering: Send {
     /// The current answer.
     fn answer(&self) -> Result<Answer, ClientError>;
+
+    /// The declaration's retirement cause.
+    fn retirement(&self) -> Option<Retirement>;
 
     /// Wait until the answer changes.
     fn changed(&mut self) -> Boxed<'_, Result<(), ClientError>>;
@@ -58,6 +74,10 @@ where
 
     fn sub_id(&self) -> &str {
         self.0.sub_id()
+    }
+
+    fn retirement(&self) -> Option<Retirement> {
+        self.0.retirement()
     }
 }
 
@@ -89,10 +109,18 @@ where
     fn sub_id(&self) -> &str {
         self.feed.sub_id()
     }
+
+    fn retirement(&self) -> Option<Retirement> {
+        self.feed.retirement()
+    }
 }
 
 /// What starts one spec on a source from the spec's encoding.
-type Starter<Source> = Box<dyn Fn(Source, &[u8]) -> Result<Starting, Refusal> + Send + Sync>;
+type Starter<Source> =
+    Box<dyn Fn(Source, &[u8], Lifetime) -> Result<Starting, Refusal> + Send + Sync>;
+type Releaser<Source> = Box<
+    dyn Fn(Source, &[u8]) -> Result<Boxed<'static, Result<(), ClientError>>, Refusal> + Send + Sync,
+>;
 
 /// The live specs a webview may follow, each by its
 /// [`NAME`](LiveSpec::NAME).
@@ -101,12 +129,14 @@ type Starter<Source> = Box<dyn Fn(Source, &[u8]) -> Result<Starting, Refusal> + 
 /// a script in the webview reaches only the queries registered here.
 pub struct Registry<Source> {
     starters: HashMap<&'static str, Starter<Source>>,
+    releasers: HashMap<&'static str, Releaser<Source>>,
 }
 
 impl<Source> Default for Registry<Source> {
     fn default() -> Self {
         Self {
             starters: HashMap::new(),
+            releasers: HashMap::new(),
         }
     }
 }
@@ -132,10 +162,10 @@ where
         Spec: LiveSpec,
         Source::Feed<Spec>: Send + 'static,
     {
-        self.insert::<Spec>(Box::new(|source, descriptor| {
+        self.insert::<Spec>(Box::new(|source, descriptor, lifetime| {
             let spec: Spec = decode(descriptor)?;
             Ok(Box::pin(async move {
-                let feed = source.subscribe(spec).await?;
+                let feed = source.subscribe(spec, lifetime).await?;
                 Ok(Box::new(Whole(feed)) as Box<dyn Answering>)
             }))
         }))
@@ -154,10 +184,10 @@ where
         Spec::Row: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned,
         Source::Feed<Spec>: LiveHandle<Snapshot = Vec<Spec::Row>> + Send + 'static,
     {
-        self.insert::<Spec>(Box::new(|source, descriptor| {
+        self.insert::<Spec>(Box::new(|source, descriptor, lifetime| {
             let spec: Spec = decode(descriptor)?;
             Ok(Box::pin(async move {
-                let feed = source.subscribe(spec).await?;
+                let feed = source.subscribe(spec, lifetime).await?;
                 Ok(Box::new(Keyed::<Spec, _> {
                     feed,
                     spec: PhantomData,
@@ -167,6 +197,13 @@ where
     }
 
     fn insert<Spec: LiveSpec>(mut self, starter: Starter<Source>) -> Self {
+        self.releasers.insert(
+            Spec::NAME,
+            Box::new(|source, descriptor| {
+                let spec: Spec = decode(descriptor)?;
+                Ok(Box::pin(async move { source.release(&spec).await }))
+            }),
+        );
         let earlier = self.starters.insert(Spec::NAME, starter);
         assert!(
             earlier.is_none(),
@@ -178,18 +215,43 @@ where
 
     /// The starter of every registered spec on whatever source `slot` holds.
     pub(crate) fn start_from(self, slot: SourceSlot<Source>) -> Start {
-        Box::new(move |name, descriptor| {
-            let starter = self
-                .starters
-                .get(name)
-                .ok_or_else(|| Refusal::Unregistered(name.to_owned()))?;
-            match slot.get() {
-                Some(source) => starter(source, descriptor),
-                None => Ok(Box::pin(core::future::ready(Err(
-                    ClientError::NotConnected,
-                )))),
-            }
-        })
+        let release_slot = slot.clone();
+        let declaration_slot = slot.clone();
+        Start {
+            subscribe: Box::new(move |name, descriptor, lifetime| {
+                let starter = self
+                    .starters
+                    .get(name)
+                    .ok_or_else(|| Refusal::Unregistered(name.to_owned()))?;
+                match slot.get() {
+                    Some(source) => starter(source, descriptor, lifetime),
+                    None => Ok(Box::pin(core::future::ready(Err(
+                        ClientError::NotConnected,
+                    )))),
+                }
+            }),
+            release: Box::new(move |name, descriptor| {
+                let releaser = self
+                    .releasers
+                    .get(name)
+                    .ok_or_else(|| Refusal::Unregistered(name.to_owned()))?;
+                match release_slot.get() {
+                    Some(source) => releaser(source, descriptor),
+                    None => Ok(Box::pin(core::future::ready(Err(
+                        ClientError::NotConnected,
+                    )))),
+                }
+            }),
+            declarations: Box::new(move || {
+                let source = declaration_slot.get();
+                Box::pin(async move {
+                    source
+                        .ok_or(ClientError::NotConnected)?
+                        .declarations()
+                        .await
+                })
+            }),
+        }
     }
 }
 

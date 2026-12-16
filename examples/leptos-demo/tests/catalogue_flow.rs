@@ -29,8 +29,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use common::{connect_tab, spawn_worker, stage, walk_login_as};
-use connetto_client::dsl::Watchable;
-use connetto_client::{ClientEvent, ConnettoClient, LiveQuery, LiveSpec, StorageUse};
+use connetto_client::{ClientEvent, ConnettoClient, LiveQuery, StorageUse};
 use connetto_demo_support::web::served_glue_url as glue_url;
 use connetto_demo_support::{PRODUCT_QUERY, Product, ProductsByName};
 use connetto_web::auth::{LOGIN_CHANNEL, LoginMessage, deliver_login_code};
@@ -103,9 +102,8 @@ async fn read_the_catalogue(client_id: &str) -> (Vec<Product>, StorageUse) {
         let _ = done_tx.send(());
     });
 
-    let mut live: LiveQuery<Product> = ProductsByName
-        .query()
-        .live(&client)
+    let mut live: LiveQuery<Product> = client
+        .live(ProductsByName, connetto_client::Lifetime::Element)
         .await
         .expect("live query");
     let rows = loop {

@@ -5,7 +5,8 @@
 # coverage at all, and the demo stack and Android proof need a device. Their
 # shared provisioning module and phone-driving steps are reached from nothing
 # else. The wasm crate, the examples and the Rust that builds only for Android, iOS, Windows, macOS
-# or wasm are outside it too. So these lines are unreachable by any instrument, not missing tests.
+# or wasm are outside it too, and so are the Yew hook and the Tauri page bindings, which only a
+# browser runs. So these lines are unreachable by any instrument, not missing tests.
 coverage:
   ignore:
     - examples/demo-stack/src/bin/**
@@ -33,6 +34,8 @@ coverage:
     - crates/connetto-client/src/keyring/apple.rs
     - crates/connetto-client/src/keyring/windows.rs
     - crates/connetto-dioxus/src/hello.rs
+    - crates/connetto-yew/src/lib.rs
+    - crates/connetto-tauri-page/src/js.rs
     - crates/connetto-file-client/src/browser_store.rs
     - crates/connetto-file-client/src/browser_store/**
     - crates/connetto-file-client/src/http/browser.rs

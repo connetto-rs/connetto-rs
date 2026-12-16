@@ -1,8 +1,8 @@
 //! One subscription's forwarder, which sends its answers to the webview with
 //! one message in flight.
 
-use connetto_client::ClientError;
 use connetto_client::live_wire::{FeedBody, FeedMessage, KeyedDiff};
+use connetto_client::{ClientError, Retirement};
 use serde_bytes::ByteBuf;
 use tokio::sync::mpsc;
 
@@ -18,22 +18,22 @@ struct Sent {
     webview: String,
     seq: u64,
     /// The answer the webview acknowledged last.
-    base: Option<Answer>,
+    base: Option<(Answer, Option<Retirement>)>,
     /// The message not yet acknowledged, and the answer it brings the webview
     /// to.
-    in_flight: Option<(u64, Answer)>,
+    in_flight: Option<(u64, (Answer, Option<Retirement>))>,
 }
 
 impl Sent {
     /// Send what brings the webview from its base to `latest`, if anything
     /// does.
-    fn send(&mut self, latest: Answer) {
+    fn send(&mut self, latest: Answer, retirement: Option<Retirement>) {
         let body = match (&self.base, &latest) {
-            (Some(base), latest) if base == latest => return,
-            (Some(Answer::Keyed(base)), Answer::Keyed(rows)) => {
+            (Some((base, cause)), latest) if base == latest && cause == &retirement => return,
+            (Some((Answer::Keyed(base), _)), Answer::Keyed(rows)) => {
                 match KeyedDiff::between(base, rows) {
                     Some(diff) => FeedBody::Diff(diff),
-                    None => return,
+                    None => FeedBody::Keyed(rows.clone()),
                 }
             }
             (_, Answer::Keyed(rows)) => FeedBody::Keyed(rows.clone()),
@@ -44,8 +44,9 @@ impl Sent {
         (self.outlet)(FeedMessage {
             seq: self.seq,
             body,
+            retirement,
         });
-        self.in_flight = Some((self.seq, latest));
+        self.in_flight = Some((self.seq, (latest, retirement)));
     }
 
     /// Send the error that ends the subscription.
@@ -57,6 +58,7 @@ impl Sent {
         (self.outlet)(FeedMessage {
             seq: self.seq,
             body,
+            retirement: None,
         });
     }
 
@@ -108,7 +110,7 @@ pub(crate) async fn forward(
     };
     tracing::debug!(target: "tauri_plugin_connetto", subscription, webview = sent.webview, handle = feed.sub_id(), "subscription watching");
     match feed.answer() {
-        Ok(answer) => sent.send(answer),
+        Ok(answer) => sent.send(answer, feed.retirement()),
         Err(failure) => return sent.fail(&failure),
     }
     let mut behind = false;
@@ -124,7 +126,7 @@ pub(crate) async fn forward(
                     continue;
                 }
                 match feed.answer() {
-                    Ok(answer) => sent.send(answer),
+                    Ok(answer) => sent.send(answer, feed.retirement()),
                     Err(failure) => return sent.fail(&failure),
                 }
             }
@@ -140,7 +142,7 @@ pub(crate) async fn forward(
                 tracing::debug!(target: "tauri_plugin_connetto", subscription, webview = sent.webview, seq, "acknowledgement taken");
                 if core::mem::take(&mut behind) {
                     match feed.answer() {
-                        Ok(answer) => sent.send(answer),
+                        Ok(answer) => sent.send(answer, feed.retirement()),
                         Err(failure) => return sent.fail(&failure),
                     }
                 }

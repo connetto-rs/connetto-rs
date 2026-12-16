@@ -624,7 +624,7 @@ async fn a_locked_expiry_defers_its_secret_write_until_unlock() {
     let previous = share.record(&share_record("alice")).expect("stored key");
     let (client, pump) = ConnettoClient::with_pump(conn);
     let mut query: connetto_client::LiveQuery<i32> = client
-        .watch(visible::table.select(visible::id).order(visible::id))
+        .live(VisibleIds, connetto_client::Lifetime::Element)
         .await
         .expect("watch policy rows");
     assert_eq!(query.rows(), vec![1]);
@@ -741,7 +741,7 @@ async fn an_expiry_save_failure_hides_rows_and_stops_connected_or_offline_pumps(
         let held = held_set("alice", &share);
         let (client, pump) = ConnettoClient::with_pump(conn);
         let mut query: connetto_client::LiveQuery<i32> = client
-            .watch(visible::table.select(visible::id).order(visible::id))
+            .live(VisibleIds, connetto_client::Lifetime::Element)
             .await
             .expect("watch policy rows");
         assert_eq!(query.rows(), vec![1]);
@@ -770,7 +770,7 @@ async fn an_expiry_save_failure_hides_rows_and_stops_connected_or_offline_pumps(
         ));
         assert_eq!(held_set("alice", &share), held);
         let local: connetto_client::LiveQuery<i32> = client
-            .watch(visible::table.select(visible::id).order(visible::id))
+            .live(VisibleIds, connetto_client::Lifetime::Element)
             .await
             .expect("read after stop");
         assert_eq!(local.rows(), [] as [i32; 0]);
@@ -837,7 +837,7 @@ async fn an_expiry_save_failure_terminates_recovery_during_backoff_or_dial() {
             .await
             .expect("hold the short-lived key");
         let query: connetto_client::LiveQuery<i32> = client
-            .watch(visible::table.select(visible::id).order(visible::id))
+            .live(VisibleIds, connetto_client::Lifetime::Element)
             .await
             .expect("watch policy rows");
         assert_eq!(query.rows(), vec![1]);
@@ -864,7 +864,7 @@ async fn an_expiry_save_failure_terminates_recovery_during_backoff_or_dial() {
             if during_dial { 2 } else { 1 }
         );
         let local: connetto_client::LiveQuery<i32> = client
-            .watch(visible::table.select(visible::id).order(visible::id))
+            .live(VisibleIds, connetto_client::Lifetime::Element)
             .await
             .expect("read after recovery stops");
         assert_eq!(local.rows(), [] as [i32; 0]);
@@ -907,3 +907,10 @@ async fn an_unlocked_expiry_persists_the_reduced_set_before_restart() {
         .expect("reopen expired set");
     assert_eq!(visible_ids(&mut reopened), Vec::<i32>::new());
 }
+
+super::support::live_spec!(
+    VisibleIds,
+    i32,
+    connetto_client::LiveQuery<i32>,
+    visible::table.select(visible::id).order(visible::id)
+);

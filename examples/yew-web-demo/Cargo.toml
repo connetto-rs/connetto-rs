@@ -64,6 +64,7 @@ web-sys = { version = "0.3", features = [
 yew_icons = { version = "0.10.0", features = ["font_awesome_solid"] }
 
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
 # The photo surface tests keep their own tables and row structs.
 diesel = { version = "2", features = ["sqlite"] }
 # FileId and MimeClass for the tests' staging rows.

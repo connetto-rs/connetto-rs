@@ -9349,6 +9349,7 @@ checksum = "21d3a3bfb186b64a244feab9ec4852932a0d90fbec28822f822879d394164c5c"
 dependencies = [
  "diesel",
  "jiff 1.1.1",
+ "serde",
 ]
 
 [[package]]

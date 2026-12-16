@@ -22,7 +22,12 @@ pub(super) fn NamedScreen(children: Element) -> Element {
     let super::UserId(identity) = use_context::<super::UserId>();
     let StoredNames(mut stored) = use_context::<StoredNames>();
     let client = client.read().as_ref().cloned().expect("signed-in client");
-    let names = use_live(&client, support::UserNames).value();
+    let names = use_live(
+        &client,
+        support::UserNames,
+        connetto_client::Lifetime::Element,
+    )
+    .value();
     use_context_provider(|| Names(names));
     use_effect(move || {
         let identity = identity.read();
@@ -72,7 +77,7 @@ pub(super) fn Badge(account: String) -> Element {
             style: "--badge-hue: {badge.hue}",
             {animal_icon(badge.animal)}
             if let Some(name) = name {
-                span { class: "badge-name", "{name}" }
+                span { class: "badge-name", {name} }
                 " "
             }
             span { class: "badge-short", "{badge.short}" }

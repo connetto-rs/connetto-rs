@@ -18,9 +18,21 @@ pub fn RetentionPane() -> Element {
     let (pages, free) = *footprint.read();
     let tidy_client = client.clone();
     // The rows the live subscriptions still cover, which the trim pass spares.
-    let orders_live = use_live(&client, support::OrdersNewestFirst);
-    let notes_live = use_live(&client, support::NotesRows);
-    let photos_live = use_live(&client, support::PhotosRows);
+    let orders_live = use_live(
+        &client,
+        support::OrdersNewestFirst,
+        connetto_client::Lifetime::Element,
+    );
+    let notes_live = use_live(
+        &client,
+        support::NotesRows,
+        connetto_client::Lifetime::Element,
+    );
+    let photos_live = use_live(
+        &client,
+        support::PhotosRows,
+        connetto_client::Lifetime::Element,
+    );
     let covered = orders_live.value().read().len()
         + notes_live.value().read().len()
         + photos_live.value().read().len();

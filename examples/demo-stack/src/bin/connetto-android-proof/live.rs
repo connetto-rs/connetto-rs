@@ -290,6 +290,7 @@ async fn refusal(
         name: name.to_owned(),
         descriptor: encode(&())?.into(),
         channel: channel.as_str().context("Tauri channel id")?.to_owned(),
+        lifetime: connetto_client::Lifetime::Element,
     };
     let bytes = serde_json::to_string(&encode(&request)?)?;
     let result = app.call("Runtime.evaluate", json!({"expression":format!("window.__TAURI__.core.invoke('plugin:connetto|subscribe', new Uint8Array({bytes})).then(() => null, error => String(error))"), "awaitPromise":true, "returnByValue":true})).await?;
