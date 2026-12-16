@@ -307,30 +307,28 @@ fn own_subscription(id: i32) -> String {
     format!("declared-{id}")
 }
 
-/// Drop every hold of the declaration `id`, starting the grace of its own
-/// subscription when no other declaration holds it. A subscription a handle
-/// follows starts its grace when its last handle drops.
-fn drop_holds(db: &mut SqliteConnection, id: i32) -> Result<(), ClientError> {
-    let held: Vec<String> = hold::table
-        .filter(hold::declaration_id.eq(id))
-        .select(hold::subscription_id)
-        .load(db)?;
+/// Drop every hold of the declaration `id`, and answer its own subscription
+/// when no other declaration holds it, for the caller to end. A subscription
+/// a handle follows starts its grace when its last handle drops.
+fn drop_holds(db: &mut SqliteConnection, id: i32) -> Result<Option<String>, ClientError> {
+    let own = own_subscription(id);
+    let owned = diesel::select(diesel::dsl::exists(
+        hold::table
+            .filter(hold::declaration_id.eq(id))
+            .filter(hold::subscription_id.eq(&own)),
+    ))
+    .get_result::<bool>(db)?;
     diesel::delete(hold::table.filter(hold::declaration_id.eq(id))).execute(db)?;
-    for subscription in held {
-        let still_held = diesel::select(diesel::dsl::exists(
-            hold::table.filter(hold::subscription_id.eq(&subscription)),
-        ))
-        .get_result::<bool>(db)?;
-        if !still_held && subscription == own_subscription(id) {
-            subscriptions::release(db, &subscription)?;
-        }
-    }
-    Ok(())
+    let still_held = diesel::select(diesel::dsl::exists(
+        hold::table.filter(hold::subscription_id.eq(&own)),
+    ))
+    .get_result::<bool>(db)?;
+    Ok((owned && !still_held).then_some(own))
 }
 
 /// Forget the declaration `id` and its holds.
 fn delete(db: &mut SqliteConnection, id: i32) -> Result<(), ClientError> {
-    drop_holds(db, id)?;
+    diesel::delete(hold::table.filter(hold::declaration_id.eq(id))).execute(db)?;
     diesel::delete(declaration::table.find(id)).execute(db)?;
     Ok(())
 }
@@ -552,23 +550,34 @@ where
             return Ok(());
         }
         let sent = self.durable_run.is_sent(stored.id);
-        self.change_subscriptions(|db| {
+        let own = self.change_subscriptions(|db| {
+            let own = drop_holds(db, stored.id)?;
             if stored.instance.is_some() || sent {
                 stored.waking = false;
                 stored.owed = Some(Owed::Release);
                 stored.cause = Some(Retirement::Retired(DurableCause::Released));
                 stored.generation += 1;
                 save(db, &stored)?;
-                drop_holds(db, stored.id)
             } else {
-                delete(db, stored.id)
+                delete(db, stored.id)?;
             }
+            Ok(own)
         })?;
         self.notices.push_back(ClientEvent::Declaration {
             name: stored.name,
             key: stored.key,
             retirement: Some(Retirement::Retired(DurableCause::Released)),
         });
+        if let Some(own) = own
+            && let Err(error) = self.unsubscribe(&own).await
+        {
+            // A wire that cannot carry the unsubscribe is gone, as for every
+            // durable frame.
+            if matches!(error, ClientError::Transport(_)) {
+                self.disconnected();
+            }
+            return Err(error);
+        }
         self.send_durable_protocol().await
     }
 

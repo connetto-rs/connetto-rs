@@ -289,6 +289,18 @@ pub struct TabDeclaration {
     pub retirement: Option<Retirement>,
 }
 
+/// A relay tells every tab the server kept the instance another process
+/// declared in place of the one a release or a move to `Kept` named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDeclarationConflict {
+    /// The declaration's stable name.
+    pub name: String,
+    /// The declaration's key.
+    pub key: String,
+    /// The instance the server kept.
+    pub current: u64,
+}
+
 /// A position in the server's change stream, which a client only echoes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DurableBoundary {

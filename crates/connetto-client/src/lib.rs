@@ -12922,6 +12922,13 @@ where
             Some(IncomingFrame::Control(ControlMessage::TabDeclaration(declaration))) => {
                 self.relayed_declaration(declaration)
             }
+            Some(IncomingFrame::Control(ControlMessage::TabDeclarationConflict(conflict))) => {
+                ClientEvent::DeclarationConflict {
+                    name: conflict.name,
+                    key: conflict.key,
+                    current: conflict.current,
+                }
+            }
             // The worker's snapshot of its outbox, which a mirror answers
             // `unsynced_work` from.
             Some(IncomingFrame::Control(ControlMessage::TabUnsynced(work))) => {

@@ -89,10 +89,11 @@ use connetto_core::messages::{
     FullResyncRequired, GateState, HandshakeAck, LivePatch, MutationApplied, MutationConflict,
     MutationReject, MutationRejectReason, NonFatalError, Pong, RateLimited, SUBSCRIPTION_REFUSED,
     SnapshotBegin, SnapshotEnd, SnapshotPatch, Subscribe, SubscriptionNotGranted, SubscriptionSpec,
-    SyncStatus, TabDeclaration, TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabDismissAnswer,
-    TabDismissOutcome, TabDismissRefusal, TabRelease, TabReset, TabResetAnswer, TabResetOutcome,
-    TabShareKeyAnswer, TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome,
-    TabStorageUse, UnsyncedWork, WriterRef, WritesSettled,
+    SyncStatus, TabDeclaration, TabDeclarationConflict, TabDeclare, TabDeclareAnswer,
+    TabDeclareOutcome, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabRelease,
+    TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange,
+    TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse, UnsyncedWork,
+    WriterRef, WritesSettled,
 };
 use connetto_core::traits::MaybeSend;
 use connetto_core::{Cursor, IncomingFrame, Major, Transport};
@@ -670,6 +671,9 @@ struct HubState {
     /// The worker's unsynced work as the tabs were last told it, which a tab
     /// handshaking later hears at once.
     stated_unsynced: UnsyncedWork,
+    /// The declaration conflicts the worker raised while the gate was locked,
+    /// which the unlock states to every tab.
+    held_conflicts: Vec<TabDeclarationConflict>,
     /// A wake owed a probe at the next cycle turn or answered by recovery.
     catch_up_owed: bool,
     push_error: Option<ClientError>,
@@ -2794,11 +2798,15 @@ where
         // The worker's gate state is recorded and pushed the same way the
         // hub's own sync status is.
         HubEvent::Gate(gate) => {
+            let was_locked = hub_locked(state);
             forward_gate_state(state, gate);
             // Secret writes deferred while locked land before anything else.
             if gate == GateState::Unlocked {
                 worker.process_share_keys(true).await?;
                 restate_identity(worker, state)?;
+            }
+            if was_locked && !hub_locked(state) {
+                restate_declarations(worker, state)?;
             }
         }
         // The cycle probes at its next turn, where a lost link can recover.
@@ -3938,11 +3946,14 @@ where
                     )));
             }
             // Every stored declaration and the cause it holds, which the
-            // worker keeps and the tab lists and reports.
-            for declaration in worker.declaration_causes().map_err(RelayError::from)? {
-                let _ = tab
-                    .out
-                    .send(TabOut::Control(ControlMessage::TabDeclaration(declaration)));
+            // worker keeps and the tab lists and reports, unless the gate
+            // hides the application's data.
+            if !locked {
+                for declaration in worker.declaration_causes().map_err(RelayError::from)? {
+                    let _ = tab
+                        .out
+                        .send(TabOut::Control(ControlMessage::TabDeclaration(declaration)));
+                }
             }
             let _ = notices.send(HubNotice::Handshake {
                 tab: id,
@@ -6010,12 +6021,15 @@ where
             Ok(())
         }
         // The worker keeps every tab's stored declarations, so each tab
-        // hears every cause.
+        // hears every cause, the unlock stating what the gate hid.
         ClientEvent::Declaration {
             name,
             key,
             retirement,
         } => {
+            if hub_locked(state) {
+                return Ok(());
+            }
             for tab in state.tabs.values().filter(|tab| tab.handshaken) {
                 let _ = tab.out.send(TabOut::Control(ControlMessage::TabDeclaration(
                     TabDeclaration {
@@ -6027,8 +6041,52 @@ where
             }
             Ok(())
         }
+        ClientEvent::DeclarationConflict { name, key, current } => {
+            let conflict = TabDeclarationConflict { name, key, current };
+            if hub_locked(state) {
+                state.held_conflicts.push(conflict);
+            } else {
+                forward_declaration_conflict(state, &conflict);
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+/// Tell every handshaken tab a declaration conflict the worker raised.
+fn forward_declaration_conflict(state: &HubState, conflict: &TabDeclarationConflict) {
+    for tab in state.tabs.values().filter(|tab| tab.handshaken) {
+        let _ = tab
+            .out
+            .send(TabOut::Control(ControlMessage::TabDeclarationConflict(
+                conflict.clone(),
+            )));
+    }
+}
+
+/// State every stored declaration's cause to every handshaken tab, then each
+/// conflict the locked gate held, once the gate opens.
+fn restate_declarations<U>(
+    worker: &mut ConnettoConnection<U>,
+    state: &mut HubState,
+) -> Result<(), RelayError>
+where
+    U: Transport,
+    U::Error: core::fmt::Display,
+{
+    let causes = worker.declaration_causes().map_err(RelayError::from)?;
+    for tab in state.tabs.values().filter(|tab| tab.handshaken) {
+        for declaration in &causes {
+            let _ = tab.out.send(TabOut::Control(ControlMessage::TabDeclaration(
+                declaration.clone(),
+            )));
+        }
+    }
+    for conflict in core::mem::take(&mut state.held_conflicts) {
+        forward_declaration_conflict(state, &conflict);
+    }
+    Ok(())
 }
 
 /// Relay one courier notice frame the worker holds to every handshaken tab
@@ -9545,6 +9603,211 @@ mod tests {
             worker.relay_identity().expect("identity").subjects,
             None,
             "the worker holds the set it held"
+        );
+    }
+
+    /// The `drafts` declaration [`declared_hub`] stores, as a tab hears it.
+    fn drafts_declaration() -> connetto_core::messages::TabDeclaration {
+        connetto_core::messages::TabDeclaration {
+            name: "drafts".to_owned(),
+            key: "null".to_owned(),
+            retirement: None,
+        }
+    }
+
+    /// The conflict over the `drafts` declaration naming `current`, as a tab
+    /// hears it.
+    fn drafts_conflict(current: u64) -> connetto_core::messages::TabDeclarationConflict {
+        connetto_core::messages::TabDeclarationConflict {
+            name: "drafts".to_owned(),
+            key: "null".to_owned(),
+            current,
+        }
+    }
+
+    /// A worker storing the `drafts` declaration, its hub's gate at `gate`,
+    /// and the receiver of the one tab handshaken with it.
+    async fn declared_hub(
+        gate: connetto_core::messages::GateState,
+    ) -> (
+        connetto_client::ConnettoConnection<connetto_core::test_support::FakeTransport>,
+        super::HubState,
+        tokio::sync::mpsc::UnboundedReceiver<super::TabOut>,
+    ) {
+        use connetto_core::messages::{
+            ControlMessage, Handshake, Lifetime, SubscriptionSpec, TabDeclare, TabDeclareOutcome,
+        };
+        use connetto_core::{Major, PROTOCOL_VERSION};
+        let mut worker = offline_signed_in(DDL);
+        connetto_client::harden::attach_in_window(
+            worker.conn(),
+            ":memory:",
+            super::HUB_SCHEMA,
+            connetto_client::harden::AttachPermits::CreateAndWrite,
+        )
+        .expect("attach the hub metadata");
+        worker
+            .conn()
+            .batch_execute(super::HUB_META_DDL)
+            .expect("the tab watermark");
+        assert_eq!(
+            worker
+                .declare_for_tab(TabDeclare {
+                    request_id: "kept".to_owned(),
+                    name: "drafts".to_owned(),
+                    key: "null".to_owned(),
+                    spec: SubscriptionSpec::new("SELECT * FROM drafts"),
+                    lifetime: Lifetime::Kept,
+                })
+                .await
+                .outcome,
+            TabDeclareOutcome::Stored(None)
+        );
+        let mut state = super::HubState {
+            gate: Some(gate),
+            ..super::HubState::default()
+        };
+        let (notices, _notices_heard) = tokio::sync::mpsc::unbounded_channel();
+        let (out, heard) = tokio::sync::mpsc::unbounded_channel();
+        super::attach_tab(&mut state, 1, out);
+        match super::handle_tab_control(
+            &mut worker,
+            &mut state,
+            &notices,
+            1,
+            ControlMessage::Handshake(
+                Handshake::new(PROTOCOL_VERSION, "locked-declarations")
+                    .with_major(Major::new(1).expect("major")),
+            ),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(super::TabFault::Close(reason)) => panic!("the tab closed: {reason}"),
+            Err(super::TabFault::Refuse(reason)) => panic!("the tab was refused: {reason:?}"),
+            Err(super::TabFault::Hub(error)) => panic!("the hub failed: {error}"),
+        }
+        (worker, state, heard)
+    }
+
+    /// The worker's declaration events as the hub routes them.
+    fn say_declaration_events(
+        worker: &mut connetto_client::ConnettoConnection<
+            connetto_core::test_support::FakeTransport,
+        >,
+        state: &mut super::HubState,
+        current: u64,
+    ) {
+        let declaration = drafts_declaration();
+        let conflict = drafts_conflict(current);
+        for event in [
+            connetto_client::ClientEvent::Declaration {
+                name: declaration.name,
+                key: declaration.key,
+                retirement: declaration.retirement,
+            },
+            connetto_client::ClientEvent::DeclarationConflict {
+                name: conflict.name,
+                key: conflict.key,
+                current: conflict.current,
+            },
+        ] {
+            super::handle_worker_event(worker, state, event).expect("routed");
+        }
+    }
+
+    /// The gate's controller says `gate` to the hub.
+    async fn say_gate(
+        worker: &mut connetto_client::ConnettoConnection<
+            connetto_core::test_support::FakeTransport,
+        >,
+        state: &mut super::HubState,
+        gate: connetto_core::messages::GateState,
+    ) {
+        let (notices, _notices_heard) = tokio::sync::mpsc::unbounded_channel();
+        super::handle_hub_event(
+            worker,
+            state,
+            &notices,
+            None,
+            &mut super::WalkState::default(),
+            super::HubEvent::Gate(gate),
+        )
+        .await
+        .expect("gate");
+    }
+
+    /// The declaration frames the tab heard since the last call.
+    fn declaration_frames(
+        heard: &mut tokio::sync::mpsc::UnboundedReceiver<super::TabOut>,
+    ) -> Vec<connetto_core::messages::ControlMessage> {
+        use connetto_core::messages::ControlMessage;
+        std::iter::from_fn(|| heard.try_recv().ok())
+            .filter_map(|out| match out {
+                super::TabOut::Control(
+                    frame @ (ControlMessage::TabDeclaration(_)
+                    | ControlMessage::TabDeclarationConflict(_)),
+                ) => Some(frame),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A locked hub states no declaration and no conflict, to a tab
+    /// handshaking or handshaken, and the unlock states every standing
+    /// declaration and then each conflict it held, once.
+    #[wasm_bindgen_test]
+    async fn a_locked_hub_holds_declarations_until_the_unlock() {
+        use connetto_core::messages::{ControlMessage, GateState};
+        let (mut worker, mut state, mut heard) = declared_hub(GateState::Locked).await;
+        say_declaration_events(&mut worker, &mut state, 9);
+        assert_eq!(
+            declaration_frames(&mut heard),
+            [],
+            "the locked gate hides both"
+        );
+        say_gate(&mut worker, &mut state, GateState::Unlocked).await;
+        assert_eq!(
+            declaration_frames(&mut heard),
+            [
+                ControlMessage::TabDeclaration(drafts_declaration()),
+                ControlMessage::TabDeclarationConflict(drafts_conflict(9)),
+            ],
+            "the unlock states the declaration, then the held conflict"
+        );
+        say_gate(&mut worker, &mut state, GateState::Locked).await;
+        say_gate(&mut worker, &mut state, GateState::Unlocked).await;
+        assert_eq!(
+            declaration_frames(&mut heard),
+            [ControlMessage::TabDeclaration(drafts_declaration())],
+            "a later unlock never states the held conflict again"
+        );
+    }
+
+    /// An open hub states each declaration at the handshake, and every
+    /// cause and conflict the moment the worker raises it.
+    #[wasm_bindgen_test]
+    async fn an_open_hub_states_declarations_at_once() {
+        use connetto_core::messages::{ControlMessage, GateState};
+        let (mut worker, mut state, mut heard) = declared_hub(GateState::Unlocked).await;
+        assert_eq!(
+            declaration_frames(&mut heard),
+            [ControlMessage::TabDeclaration(drafts_declaration())],
+            "the handshake states the declaration"
+        );
+        say_declaration_events(&mut worker, &mut state, 10);
+        assert_eq!(
+            declaration_frames(&mut heard),
+            [
+                ControlMessage::TabDeclaration(drafts_declaration()),
+                ControlMessage::TabDeclarationConflict(drafts_conflict(10)),
+            ]
+        );
+        say_gate(&mut worker, &mut state, GateState::Unlocked).await;
+        assert_eq!(
+            declaration_frames(&mut heard),
+            [],
+            "an unlock of an open gate restates nothing"
         );
     }
 
