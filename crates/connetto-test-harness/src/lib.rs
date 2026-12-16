@@ -2157,7 +2157,9 @@ fn spawn_ingest_task(
                     .follow_live_rules(Arc::clone(source.rules().database()))
                     .await
                     .map_err(|error| error.to_string())?;
-                let source = source.start().await.map_err(|error| error.to_string())?;
+                let source = Box::pin(source.start())
+                    .await
+                    .map_err(|error| error.to_string())?;
                 manager
                     .watch_guard(source.refusals())
                     .await
