@@ -493,6 +493,10 @@ where
         let sent = existing
             .as_ref()
             .is_some_and(|stored| self.durable_run.is_sent(stored.id));
+        let opens_own = matches!(holds, Holds::Own) && !reads_local;
+        if opens_own && let Ok(tables) = crate::live::subscription_tables(&spec.query) {
+            self.refuse_withheld(&tables)?;
+        }
         let stored = self.change_subscriptions(|db| {
             let stored = match existing {
                 None => insert(db, name, key, alert.as_ref(), &spec)?,
@@ -504,20 +508,25 @@ where
                     stored
                 }
             };
-            if let Holds::These(subscriptions) = &holds {
-                add_holds(db, stored.id, subscriptions)?;
+            match &holds {
+                Holds::These(subscriptions) => add_holds(db, stored.id, subscriptions)?,
+                Holds::Own if opens_own => {
+                    let subscription = own_subscription(stored.id);
+                    subscriptions::remember(
+                        db,
+                        &subscription,
+                        &stored.spec,
+                        subscriptions::DEFAULT_GRACE,
+                    )?;
+                    add_holds(db, stored.id, &[subscription])?;
+                }
+                Holds::Own => {}
             }
             Ok(stored)
         })?;
-        if matches!(holds, Holds::Own) && !reads_local {
-            let subscription = own_subscription(stored.id);
-            self.subscribe_spec_with_grace(
-                &subscription,
-                stored.spec.clone(),
-                subscriptions::DEFAULT_GRACE,
-            )
-            .await?;
-            self.change_subscriptions(|db| add_holds(db, stored.id, &[subscription]))?;
+        if opens_own && self.is_connected() {
+            self.send_subscribe(&own_subscription(stored.id), stored.spec.clone())
+                .await?;
         }
         self.notices.push_back(stored.event());
         self.send_durable_protocol().await?;

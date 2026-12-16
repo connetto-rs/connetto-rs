@@ -13,7 +13,7 @@ use connetto_core::Cursor;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, HandshakeAck, LivePatch,
     MembershipOpened, MutationApplied, MutationReject, MutationRejectReason, SnapshotBegin,
-    SnapshotEnd, SnapshotPatch, SubscriptionSpec, WriterGrant,
+    SnapshotEnd, SnapshotPatch, SubscriptionSpec, TabDeclare, TabDeclareOutcome, WriterGrant,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{LoopbackTransport, loopback};
@@ -568,6 +568,82 @@ async fn a_frame_whose_holdings_cannot_be_written_applies_nothing() {
         "the row goes in with its holding or not at all"
     );
     assert_eq!(holdings(&mut s.conn), held(&[("a", "orders", &[1])]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_tab_declaration_does_not_leave_an_unheld_stored_declaration() {
+    let mut session = Session::connected().await;
+    refuse(&mut session.conn, "INSERT", "_connetto_declaration_hold");
+    let answer = session
+        .conn
+        .declare_for_tab(TabDeclare {
+            request_id: "failed-declaration-hold".to_owned(),
+            name: "held_orders".to_owned(),
+            key: "0".to_owned(),
+            spec: SubscriptionSpec::new(ORDERS),
+            lifetime: Lifetime::Kept,
+        })
+        .await;
+    assert_eq!(answer.request_id, "failed-declaration-hold");
+    assert!(matches!(
+        answer.outcome,
+        TabDeclareOutcome::Refused(detail) if detail.contains("the replica refuses")
+    ));
+    assert_eq!(session.conn.declarations().expect("listing"), []);
+    assert_eq!(
+        session
+            .conn
+            .declared_subscriptions()
+            .expect("subscriptions"),
+        []
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_declaration_release_preserves_its_rows_and_retirement_until_retry() {
+    use connetto_client::LiveHandle;
+    use connetto_core::messages::{DurableCause, Retirement};
+
+    let session = Session::connected().await;
+    let (client, pump) = ConnettoClient::with_pump(session.conn);
+    let pump = tokio::spawn(pump);
+    let mut server = session.server;
+    let (mut handle, subscription) =
+        live_holding(&client, &mut server, HeldOrders(0), Lifetime::Kept, &[1], 1).await;
+    client
+        .with_conn(|connection| refuse(connection, "DELETE", "_connetto_declaration"))
+        .await
+        .expect("gate open");
+    assert!(client.release(&HeldOrders(0)).await.is_err());
+    assert_eq!(
+        client.declarations().await.expect("listing"),
+        vec![("held_orders".to_owned(), "0".to_owned())]
+    );
+    assert_eq!(handle.retirement(), None);
+    assert_eq!(handle.rows(), vec![(1, 5)]);
+    assert_eq!(
+        client.with_conn(holdings).await.expect("holdings"),
+        held(&[(&subscription, "orders", &[1])])
+    );
+    client
+        .with_conn(|connection| {
+            connection
+                .conn()
+                .batch_execute("DROP TRIGGER refuse_DELETE__connetto_declaration")
+        })
+        .await
+        .expect("gate open")
+        .expect("restore storage");
+    client.release(&HeldOrders(0)).await.expect("retry release");
+    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        while handle.retirement() != Some(Retirement::Retired(DurableCause::Released)) {
+            handle.changed().await.expect("retirement");
+        }
+    })
+    .await
+    .expect("released within bound");
+    assert_eq!(client.declarations().await.expect("listing"), []);
+    pump.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

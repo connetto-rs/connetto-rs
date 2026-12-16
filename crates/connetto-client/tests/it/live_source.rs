@@ -494,6 +494,48 @@ async fn relay_release_refusal_leaves_the_declaration_listed() {
 }
 
 #[tokio::test]
+async fn relay_send_failures_do_not_store_or_release_declarations_locally() {
+    let script = Script::default();
+    script.say(super::support::handshake_ack());
+    let mut connection = ClientBuilder::new(
+        super::support::bundle(DDL).relay_mirror(),
+        NeverDial::<Script>::default(),
+    )
+    .with_client_id("tab")
+    .open_driven()
+    .expect("mirror");
+    connection
+        .attach(script.clone())
+        .await
+        .expect("relay connected");
+    let (client, _pump) = ConnettoClient::with_pump(connection);
+    let handle = client.live(AllItems, Lifetime::App).await.expect("handle");
+    script.hang_up();
+    assert!(matches!(
+        tokio::time::timeout(BOUND, client.live(AllItems, Lifetime::Kept))
+            .await
+            .expect("declaration send bound"),
+        Err(ClientError::Transport(_))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(BOUND, client.release(&AllItems))
+            .await
+            .expect("release send bound"),
+        Err(ClientError::Transport(_))
+    ));
+    assert_eq!(client.declarations().await.expect("listing"), []);
+    assert_eq!(handle.retirement(), None);
+    assert_eq!(
+        script.sent(|message| match message {
+            ControlMessage::TabDeclare(request) => Some(request.name.clone()),
+            ControlMessage::TabRelease(request) => Some(request.name.clone()),
+            _ => None,
+        }),
+        vec!["all_items".to_owned(), "all_items".to_owned()]
+    );
+}
+
+#[tokio::test]
 async fn relay_disconnection_fails_the_pending_declaration() {
     let (client, script, pump) = super::support::relay_tab_of(super::support::bundle(DDL)).await;
     let call = {
@@ -733,6 +775,65 @@ fn tab_release() -> TabRelease {
 }
 
 #[tokio::test]
+async fn identical_waking_declarations_share_the_pending_and_accepted_server_instance() {
+    let script = durable_script();
+    let mut worker = ClientBuilder::new(
+        super::support::bundle(DDL),
+        super::support::Once::new(script.clone()),
+    )
+    .signed_in(super::support::held("worker"))
+    .connect_driven()
+    .await
+    .expect("connected");
+    for _ in 0..2 {
+        assert_eq!(
+            worker
+                .declare_for_tab(tab_declaration(Lifetime::Waking(DurableAlert::App)))
+                .await
+                .outcome,
+            TabDeclareOutcome::Stored(None)
+        );
+    }
+    let request = last_declare(&script);
+    script.say(IncomingFrame::Control(ControlMessage::DurableAnswer(
+        DurableAnswer {
+            request_id: request.request_id.clone(),
+            outcome: DurableOutcome::Declared { instance: 73 },
+        },
+    )));
+    answered_through(&mut worker, &script, 424).await;
+    assert_eq!(
+        worker
+            .declare_for_tab(tab_declaration(Lifetime::Waking(DurableAlert::App)))
+            .await
+            .outcome,
+        TabDeclareOutcome::Stored(None)
+    );
+    assert_eq!(
+        script.sent(|message| match message {
+            ControlMessage::DurableDeclare(request) => Some(request.request_id.clone()),
+            _ => None,
+        }),
+        vec![request.request_id]
+    );
+    assert_eq!(
+        worker.declarations().expect("listing"),
+        vec![("all_items".to_owned(), "null".to_owned())]
+    );
+    assert_eq!(
+        worker.release_for_tab(tab_release()).await.outcome,
+        TabDeclareOutcome::Stored(Some(Retirement::Retired(DurableCause::Released)))
+    );
+    assert_eq!(
+        script.sent(|message| match message {
+            ControlMessage::DurableRelease(request) => Some(request.observed),
+            _ => None,
+        }),
+        vec![73]
+    );
+}
+
+#[tokio::test]
 async fn waking_redeclaration_cancels_an_unsent_release_or_replaces_an_ended_instance() {
     for sent in [false, true] {
         let (mut worker, script) = declared_worker().await;
@@ -797,6 +898,62 @@ async fn waking_redeclaration_cancels_an_unsent_release_or_replaces_an_ended_ins
             });
             assert_eq!(listed[0][0].name, "all_items");
         }
+    }
+}
+
+#[tokio::test]
+async fn refused_replacements_preserve_the_stored_query_and_server_instance_until_retry() {
+    use diesel::connection::SimpleConnection;
+
+    for (operation, table) in [
+        ("UPDATE", "_connetto_declaration"),
+        ("UPDATE", "_connetto_subscription"),
+        ("INSERT", "_connetto_declaration_hold"),
+    ] {
+        let (mut worker, script) = declared_worker().await;
+        let subscriptions = worker.declared_subscriptions().expect("subscriptions");
+        worker
+            .conn()
+            .batch_execute(&format!(
+                "CREATE TEMP TRIGGER refuse_replacement BEFORE {operation} ON main.{table} \
+                 BEGIN SELECT RAISE(ABORT, 'replacement storage refused'); END"
+            ))
+            .expect("install refusal");
+        let mut request = tab_declaration(Lifetime::Waking(DurableAlert::Fixed(
+            "replacement".to_owned(),
+        )));
+        request.spec = SubscriptionSpec::new("SELECT * FROM items WHERE id > 0");
+        assert!(matches!(
+            worker.declare_for_tab(request.clone()).await.outcome,
+            TabDeclareOutcome::Refused(detail) if detail.contains("replacement storage refused")
+        ));
+        worker
+            .conn()
+            .batch_execute("DROP TRIGGER refuse_replacement")
+            .expect("restore storage");
+        assert_eq!(
+            worker.declared_subscriptions().expect("subscriptions"),
+            subscriptions
+        );
+        assert_eq!(
+            worker.declaration_causes().expect("causes"),
+            vec![TabDeclaration {
+                name: request.name.clone(),
+                key: request.key.clone(),
+                retirement: None,
+            }]
+        );
+        assert_eq!(
+            worker.declare_for_tab(request.clone()).await.outcome,
+            TabDeclareOutcome::Stored(None)
+        );
+        let replacement = last_declare(&script);
+        assert_eq!(replacement.observed, Some(73));
+        assert_eq!(replacement.spec, request.spec);
+        assert_eq!(
+            replacement.alert,
+            DurableAlert::Fixed("replacement".to_owned())
+        );
     }
 }
 
