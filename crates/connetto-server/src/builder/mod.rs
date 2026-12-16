@@ -2975,7 +2975,7 @@ fn change_stream<D: ConnettoSchema>(
                 Box::pin(manager.settle_durable(check.system))
                     .await
                     .map_err(StreamConnectError::Durable)?;
-                let source = source.start().await?;
+                let source = Box::pin(source.start()).await?;
                 manager
                     .watch_guard(source.refusals())
                     .await
