@@ -17,7 +17,9 @@ use connetto_server::{
 };
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{ConnettoDefaults, Fixture};
-use subql::{CdcSource, PgChangeEvent, PgCommitPosition, PgLsn, PgSqliteEmuSource, SourceItem};
+use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgSqliteEmuSource};
+
+use super::reconnect::one_change;
 
 const DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, team INT, label TEXT); \
     CREATE TABLE members (id INT PRIMARY KEY, team INT, subject TEXT); \
@@ -190,19 +192,6 @@ async fn subscribe<T: Transport>(client: &mut T, label: &str) {
             _ => {}
         }
     }
-}
-
-/// The one event `sql` commits, in a transaction of its own.
-async fn one_change(source: &mut PgSqliteEmuSource, sql: &str) -> PgChangeEvent {
-    source.execute_sql(sql).expect("execute dml");
-    let mut events = Vec::new();
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        if let SourceItem::Event(event) = item {
-            events.push(event);
-        }
-    }
-    let [event] = <[PgChangeEvent; 1]>::try_from(events).expect("one event per statement");
-    event
 }
 
 /// A snapshot cursor read just after `grant` commits, whose fence holds it, or one read just before, whose fence it is beyond.

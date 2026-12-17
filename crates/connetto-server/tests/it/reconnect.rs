@@ -1987,7 +1987,7 @@ fn fenced_cursor(position: PgCommitPosition, fence: Option<&ReadFence>) -> Curso
 }
 
 /// One change of `sql` against the emulator, as the emulator stamps it.
-async fn one_change(source: &mut PgSqliteEmuSource, sql: &str) -> PgChangeEvent {
+pub(super) async fn one_change(source: &mut PgSqliteEmuSource, sql: &str) -> PgChangeEvent {
     source.execute_sql(sql).expect("execute dml");
     let mut events = Vec::new();
     while let Some(item) = source.next_item().await.expect("poll source") {
