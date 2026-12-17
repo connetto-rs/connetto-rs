@@ -202,7 +202,7 @@ Call `provision_replica_key` only for a replica that does not yet exist. For one
 
 ## The page codec
 
-connetto does not implement encryption. At each connect it states whether the database holds encrypted pages and hands the key to an off-the-shelf codec. Both targets build SQLCipher 4.21.0 on SQLite 3.54.1 from the same `sqlcipher-src` release, natively through `libsqlite3-sys` under `bundled-sqlcipher` and in the browser through `sqlite-wasm-rs` under `sqlcipher`, so a file written on one target opens on the other.
+connetto does not implement encryption. At each connect it states whether the database holds encrypted pages and hands the key to an off-the-shelf codec. Both targets build SQLCipher 4.22.0 on SQLite 3.55.0 from the same `sqlcipher-src` release, natively through `libsqlite3-sys` under `bundled-sqlcipher` and in the browser through `sqlite-wasm-rs` under `sqlcipher`, so a file written on one target opens on the other.
 
 The construction is SQLCipher version 4. AES-256-CBC per page, with a fresh 16-byte random IV on every page write, plus a 64-byte HMAC-SHA512 over the ciphertext, the IV, and the page number. Both live in the 80 reserved bytes at the end of every page that SQLite accounts for through its page-reserve field. Page 1 carries a 16-byte random per-database salt in the clear. Rewriting a page in place never reuses an IV.
 
