@@ -304,10 +304,13 @@ mod tests {
 
     /// The grants of every kind on `orders` once `grants` ran after the table.
     fn grants(grants: &str) -> (KindGrants, TableId) {
-        let served = ParserDB::parse::<PostgreSqlDialect>(TABLE).expect("served");
-        let live = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "{TABLE}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
-        ))
+        let served = ParserDB::parse(&PostgreSqlDialect {}, TABLE).expect("served");
+        let live = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "{TABLE}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
+            ),
+        )
         .expect("live");
         let id = catalog_helpers::table_id::<Postgres, _>(&served, "orders").expect("orders");
         (KindGrants::of(&served, &live, KindRoles::defaults()), id)

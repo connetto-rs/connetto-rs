@@ -13,6 +13,7 @@ use connetto_server::{Authorization, ValuesRow, WatcherContext};
 use connetto_test_harness::{ConnettoDefaults, FIXTURE_READER, FIXTURE_ROLES, Fixture};
 use diesel::ExpressionMethods as _;
 use diesel_async::RunQueryDsl;
+use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use subql::backend::{Postgres, Value};
 use subql::visibility::{Verdict, VisibilityPolicy};
 use subql::{ParserDB, catalog_helpers};
@@ -208,13 +209,20 @@ async fn rls_read_filter_enforces_visibility_per_user() {
     assert!(!judge.visible("bob", "shares", &alice_share).await);
     assert!(judge.visible("bob", "shares", &bob_share).await);
 
-    let alice_asset_row = [Value::Uuid(alice_asset), text("a")];
-    let bob_asset_row = [Value::Uuid(bob_asset), text("b")];
+    let alice_asset_row = [
+        Value::Uuid(PgUuid::from(alice_asset.into_bytes())),
+        text("a"),
+    ];
+    let bob_asset_row = [Value::Uuid(PgUuid::from(bob_asset.into_bytes())), text("b")];
     assert!(judge.visible("alice", "assets", &alice_asset_row).await);
     assert!(!judge.visible("bob", "assets", &alice_asset_row).await);
     assert!(judge.visible("bob", "assets", &bob_asset_row).await);
 
-    let event = [Value::Timestamp(occurred_at), text("e")];
+    let event_at = PgDate::from_ymd(2024, 1, 1)
+        .zip(PgTime::from_hms_micro(12, 0, 0, 0))
+        .and_then(|(day, noon)| PgTimestamp::new(day, noon))
+        .expect("timestamp");
+    let event = [Value::Timestamp(event_at), text("e")];
     assert!(judge.visible("alice", "events", &event).await);
     assert!(!judge.visible("bob", "events", &event).await);
 }
@@ -255,21 +263,30 @@ async fn a_date_or_time_key_binds_as_its_own_type() {
         .expect("seed the slot viewers");
     drop(connection);
 
+    let pg_day = PgDate::from_ymd(2024, 1, 1).expect("date");
+    let pg_noon = PgTime::from_hms_micro(12, 0, 0, 0).expect("time");
+    let pg_instant = PgTimestamp::new(pg_day, pg_noon)
+        .and_then(|at| PgTimestampTz::from_pg_micros(at.pg_micros()))
+        .expect("timestamptz");
+    let second = 1_000_000;
     for (table, key, other) in [
         (
             "instants",
-            Value::TimestampTz(instant),
-            Value::TimestampTz(instant + chrono::Duration::seconds(1)),
+            Value::TimestampTz(pg_instant),
+            Value::TimestampTz(
+                PgTimestampTz::from_pg_micros(pg_instant.pg_micros() + second)
+                    .expect("a second later"),
+            ),
         ),
         (
             "days",
-            Value::Date(day),
-            Value::Date(day.succ_opt().expect("the next day")),
+            Value::Date(pg_day),
+            Value::Date(PgDate::from_pg_days(pg_day.pg_days() + 1).expect("the next day")),
         ),
         (
             "slots",
-            Value::Time(noon),
-            Value::Time(noon + chrono::Duration::seconds(1)),
+            Value::Time(pg_noon),
+            Value::Time(PgTime::from_micros(pg_noon.micros() + second).expect("a second later")),
         ),
     ] {
         assert!(

@@ -538,7 +538,7 @@ async fn an_initial_read_ending_under_changed_rules_is_replaced() {
         "the read is still arriving in pages"
     );
     let rules = Arc::new(
-        subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL)
+        subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL)
             .expect("rules catalog"),
     );
     manager.materializer.lock().await.follow_access_rules(rules);
@@ -613,7 +613,7 @@ async fn a_queued_rules_resend_cannot_replace_a_new_subscription_using_the_label
         "the read is still arriving in pages"
     );
     let rules = Arc::new(
-        subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL)
+        subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL)
             .expect("rules catalog"),
     );
     manager.materializer.lock().await.follow_access_rules(rules);

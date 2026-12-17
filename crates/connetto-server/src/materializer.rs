@@ -760,7 +760,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             audit_tables,
             reach,
         } = builder;
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(&pg_ddl)
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, &pg_ddl)
             .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
         let mut shapes = CatalogShapes::of(&catalog)
             .map_err(|err| MaterializerError::Catalog(err.to_string()))?;
@@ -1111,7 +1111,9 @@ pub struct TermSeed {
 pub fn typed_subscriber(identity: &str, kind: ScalarFamily) -> Option<PgValue<Postgres>> {
     match kind {
         ScalarFamily::String => Some(PgValue::String(identity.to_owned())),
-        ScalarFamily::Uuid => uuid::Uuid::parse_str(identity).ok().map(PgValue::Uuid),
+        ScalarFamily::Uuid => uuid::Uuid::parse_str(identity)
+            .ok()
+            .map(|uuid| PgValue::Uuid(uuid.into_bytes().into())),
         ScalarFamily::Int => identity.parse().ok().map(PgValue::Int),
         _ => None,
     }
@@ -1221,7 +1223,7 @@ fn value_literal(value: &PgValue<Postgres>) -> Option<Expr> {
         PgValue::String(s) => AstValue::SingleQuotedString(s.clone()),
         PgValue::Uuid(u) => AstValue::SingleQuotedString(u.to_string()),
         PgValue::Timestamp(t) => AstValue::SingleQuotedString(t.to_string()),
-        PgValue::TimestampTz(t) => AstValue::SingleQuotedString(t.to_rfc3339()),
+        PgValue::TimestampTz(t) => AstValue::SingleQuotedString(t.to_string()),
         PgValue::Date(d) => AstValue::SingleQuotedString(d.to_string()),
         PgValue::Time(t) => AstValue::SingleQuotedString(t.to_string()),
         PgValue::Interval(i) => AstValue::SingleQuotedString(i.to_string()),
@@ -2489,10 +2491,9 @@ where
         Ok(Some(compress(&bytes)?))
     }
 
-    /// The `(table, primary-key bytes)` identity of a CDC event, for the auth
-    /// read filter. Primary-key columns are read from the event's PK image and
-    /// encoded by [`crate::pk`] into a stable, self-describing byte string the
-    /// auth policy treats as opaque and decodes back into typed values.
+    /// The `(table, primary-key bytes)` identity of a CDC event, which its
+    /// oplog record stores. Primary-key columns are read from the event's PK
+    /// image and encoded by [`crate::pk`].
     fn event_identity(&self, event: &PgChangeEvent) -> Option<(String, Vec<u8>)> {
         let db = &self.catalog;
         let table_id = event.table_id(db);
@@ -3789,9 +3790,12 @@ mod widen_tests {
         kind: Option<CallerKind>,
         version: Option<ColumnId>,
     ) -> Result<String, NotGranted> {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "{TABLES}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
-        ))
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "{TABLES}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
+            ),
+        )
         .expect("the test catalog parses");
         let mut statement = Parser::parse_sql(&PostgreSqlDialect {}, sql)
             .expect("the test SQL parses")
@@ -3952,7 +3956,7 @@ mod followed_columns_tests {
 
     fn catalog() -> (ParserDB, CatalogShapes) {
         let catalog =
-            ParserDB::parse::<PostgreSqlDialect>(CATALOG).expect("the test catalog parses");
+            ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("the test catalog parses");
         let shapes = CatalogShapes::of(&catalog)
             .expect("the test catalog names its columns")
             .showing(&catalog, KindRoles::defaults());
@@ -4021,7 +4025,8 @@ mod narrow_tests {
     /// `change` folded, narrowed to `docs`' key and title, and read back as
     /// the key and the cells a client receives.
     fn narrowed(change: ChangeEvent) -> (Vec<Value<String, Vec<u8>>>, Vec<Cell>) {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, owner TEXT);",
         )
         .expect("catalog parses");
@@ -4092,18 +4097,19 @@ mod narrow_tests {
 #[cfg(test)]
 mod wire_contract {
     use super::{PgValue, Postgres, SqliteValue, StorageEncoder, sqlite_value};
+    use sql_values::postgres::{
+        PgDate, PgJsonb, PgNumeric, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
+    };
     use subql::{AggValue, NumericValue};
 
     #[test]
     fn storage_cells_cover_each_scalar_variant() {
         let encoder = StorageEncoder::new();
         assert!(encoder.value(&PgValue::<Postgres>::Missing, None).is_err());
-        let uuid =
-            uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("valid uuid");
-        let timestamp = chrono::NaiveDate::from_ymd_opt(2020, 1, 2)
-            .expect("date")
-            .and_hms_opt(3, 4, 5)
-            .expect("time");
+        let uuid = PgUuid::parse("550e8400-e29b-41d4-a716-446655440000").expect("valid uuid");
+        let date = PgDate::from_ymd(2020, 1, 2).expect("date");
+        let time = PgTime::from_hms_micro(3, 4, 5, 0).expect("time");
+        let timestamp = PgTimestamp::new(date, time).expect("timestamp");
         for (value, expected) in [
             (PgValue::<Postgres>::Null, SqliteValue::Null),
             (PgValue::Bool(true), SqliteValue::Integer(1)),
@@ -4140,15 +4146,17 @@ mod wire_contract {
                 SqliteValue::Text("2020-01-02 03:04:05.000000".to_owned()),
             ),
             (
-                PgValue::TimestampTz(timestamp.and_utc()),
+                PgValue::TimestampTz(
+                    PgTimestampTz::from_pg_micros(timestamp.pg_micros()).expect("timestamptz"),
+                ),
                 SqliteValue::Text("2020-01-02 03:04:05.000000+00:00".to_owned()),
             ),
             (
-                PgValue::Date(timestamp.date()),
+                PgValue::Date(date),
                 SqliteValue::Text("2020-01-02".to_owned()),
             ),
             (
-                PgValue::Time(timestamp.time()),
+                PgValue::Time(time),
                 SqliteValue::Text("03:04:05.000000".to_owned()),
             ),
             (
@@ -4156,7 +4164,7 @@ mod wire_contract {
                 SqliteValue::Text("{\"k\":1}".to_owned()),
             ),
             (
-                PgValue::Jsonb(serde_json::json!({"k": 1})),
+                PgValue::Jsonb(PgJsonb::parse("{\"k\":1}").expect("jsonb")),
                 SqliteValue::Text("{\"k\": 1}".to_owned()),
             ),
             (
@@ -4164,7 +4172,9 @@ mod wire_contract {
                 SqliteValue::Text("1 day 02:03:04.5".to_owned()),
             ),
             (
-                PgValue::Decimal("123456789.1234567890123456789".parse().expect("decimal")),
+                PgValue::Decimal(
+                    PgNumeric::parse("123456789.1234567890123456789").expect("decimal"),
+                ),
                 SqliteValue::Text("123456789.1234567890123456789".to_owned()),
             ),
         ] {
@@ -4264,7 +4274,8 @@ mod wire_contract {
             materializer.computed_columns(capture.subscription_id),
             Some(vec![super::ColumnType::Integer, super::ColumnType::Blob])
         );
-        let uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("uuid");
+        let uuid = sql_values::postgres::PgUuid::parse("550e8400-e29b-41d4-a716-446655440000")
+            .expect("uuid");
         let seeded = materializer
             .install_fold_seed(
                 capture.subscription_id,
@@ -4403,7 +4414,8 @@ mod membership_term_tests {
             .register(1, "SELECT * FROM docs")
             .expect("registration")
             .subscription_id();
-        let rules = Arc::new(ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("rules catalog"));
+        let rules =
+            Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("rules catalog"));
         materializer.follow_access_rules(rules);
         materializer.begin_rules_snapshot(subscription);
         assert_eq!(materializer.older_rules_snapshots(), vec![subscription]);
@@ -4422,7 +4434,8 @@ mod membership_term_tests {
             .expect("registration")
             .subscription_id();
         assert!(!materializer.finish_rules_snapshot(subscription));
-        let rules = Arc::new(ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("rules catalog"));
+        let rules =
+            Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("rules catalog"));
         materializer.follow_access_rules(rules);
         assert_eq!(
             materializer.older_rules_snapshots(),
@@ -4433,7 +4446,8 @@ mod membership_term_tests {
             materializer.older_rules_snapshots(),
             Vec::<SubscriptionId>::new()
         );
-        let rules = Arc::new(ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("rules catalog"));
+        let rules =
+            Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("rules catalog"));
         materializer.follow_access_rules(rules);
         assert_eq!(materializer.older_rules_snapshots(), vec![subscription]);
         assert!(materializer.finish_rules_snapshot(subscription));
@@ -5285,7 +5299,7 @@ mod drift_refusal_tests {
              {extra}",
             connetto_test_harness::FIXTURE_ROLES,
         );
-        let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&catalog).expect("catalog"));
+        let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &catalog).expect("catalog"));
         Arc::new(subql::visibility::LocalPolicy::new(database, deployment()).expect("policies"))
     }
 
@@ -5344,7 +5358,7 @@ mod drift_refusal_tests {
     #[test]
     fn a_rules_change_reaches_the_readers_of_its_readers_under_the_followed_rules() {
         let mut materializer = materializer();
-        let rules = Arc::new(ParserDB::parse::<PostgreSqlDialect>(DDL).expect("rules catalog"));
+        let rules = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("rules catalog"));
         materializer.reach = Some(policy(
             "ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
              CREATE POLICY notes_read ON notes USING (id IN (SELECT id FROM docs));",

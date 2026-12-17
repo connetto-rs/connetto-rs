@@ -4,13 +4,11 @@
 //! serves the logical name through a policy view with INSTEAD OF triggers.
 //! The wire speaks logical Postgres names, so changeset bytes must be
 //! renamed at the sync boundaries. Applying logical-named bytes to the
-//! replica is silent data loss: `sqlite3changeset_apply` resolves the view
-//! through `PRAGMA table_xinfo`, synthesizes an implicit rowid key since a
-//! view declares no PK (`sqlite3session.c:1116,1129-1139`), the shape
-//! checks pass, and every row then fails as a per-row `Constraint`
-//! conflict, which the client's `server_wins` policy maps to Omit. Apply
-//! reports success and delivers nothing. These tests pin that hazard and
-//! prove the fix with the landed upstream pieces:
+//! replica delivers nothing. `sqlite3changeset_apply` resolves the view
+//! through `PRAGMA table_xinfo` and synthesizes an implicit rowid key since
+//! a view declares no PK (`sqlite3session.c:1116,1129-1139`), so the shape
+//! checks pass and the apply then fails without landing a row. These tests
+//! pin that hazard and prove the fix with the landed upstream pieces:
 //! `Pg2Sqlite::translation_manifest` exports the logical to physical map
 //! and `ParsedDiffSet::rename_tables` rewrites the bytes, both directions.
 
@@ -20,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use diesel::connection::SimpleConnection;
 use diesel::sqlite::SqliteFunctionBehavior;
 use diesel::{Connection, RunQueryDsl, SqliteConnection};
-use diesel_sqlite_session::{ConflictAction, ConflictType, SqliteSessionExt};
+use diesel_sqlite_session::{ApplyError, ConflictAction, ConflictType, SqliteSessionExt};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping};
 use sqlite_diff_rs::ParsedDiffSet;
 
@@ -177,32 +175,24 @@ fn server_changeset(server: &mut SqliteConnection) -> Vec<u8> {
 }
 
 /// The hazard this contract exists for: a logical-named changeset applied
-/// to an RLS-translated replica reports success and delivers nothing.
-/// Every row surfaces as a `Constraint` conflict against the view, and the
-/// client's real conflict policy (`server_wins`) maps `Constraint` to
-/// Omit, so the mapping below mirrors it.
+/// to an RLS-translated replica delivers nothing. The client's real conflict
+/// policy (`server_wins`) maps `Constraint` to Omit, so the mapping below
+/// mirrors it, and the apply still fails.
 #[test]
-fn logical_changeset_without_rename_is_silently_dropped() {
+fn logical_changeset_without_rename_fails_to_apply() {
     let (logical, physical) = orders_mapping();
     let (mut server, _) = build_db(PG_DDL_PLAIN, "alice");
     let changeset = server_changeset(&mut server);
 
-    let conflicts = std::cell::Cell::new(0u32);
     let (mut replica, _) = build_db(PG_DDL, "alice");
-    replica
-        .apply_changeset(&changeset, |conflict: ConflictType| {
-            conflicts.set(conflicts.get() + 1);
-            match conflict {
-                ConflictType::Data | ConflictType::Conflict => ConflictAction::Replace,
-                _ => ConflictAction::Omit,
-            }
-        })
-        .expect("apply reports success");
+    let applied = replica.apply_changeset(&changeset, |conflict: ConflictType| match conflict {
+        ConflictType::Data | ConflictType::Conflict => ConflictAction::Replace,
+        _ => ConflictAction::Omit,
+    });
 
-    assert_eq!(
-        conflicts.get(),
-        2,
-        "every row misfires as a per-row conflict"
+    assert!(
+        matches!(applied, Err(ApplyError::ApplyFailed(_))),
+        "the logical-named apply fails: {applied:?}"
     );
     assert_eq!(
         count(&mut replica, &physical),

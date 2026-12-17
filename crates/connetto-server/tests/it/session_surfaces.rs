@@ -40,7 +40,7 @@ async fn minted(
     diesel_async::RunQueryDsl::execute(
         ConnettoAudit::audit_insert(
             AuthEvent::new(session, Some(*user), AuthOp::CapabilityMinted)
-                .about_row("orders", vec![Value::Uuid(row)])
+                .about_row("orders", vec![Value::Uuid(row.into_bytes().into())])
                 .about_key(subject),
         ),
         &mut pool.get().await.expect("a connection"),

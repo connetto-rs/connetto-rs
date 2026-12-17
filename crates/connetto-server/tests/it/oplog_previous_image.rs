@@ -36,7 +36,7 @@ fn row_data(columns: &[(&str, &str)]) -> RowData {
 /// the key alone would pass under exactly the configuration this phase refuses.
 #[test]
 fn the_reconnect_log_round_trips_the_row_as_it_was() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("catalog");
     let event = ChangeEvent::update(
         "public",
         "notes",

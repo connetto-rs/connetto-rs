@@ -187,8 +187,8 @@ fn start_ingest(
             let url = admin_url.clone();
             let ddl = ddl.clone();
             async move {
-                let catalog =
-                    ParserDB::parse::<PostgreSqlDialect>(&ddl).map_err(|err| format!("{err:?}"))?;
+                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
+                    .map_err(|err| format!("{err:?}"))?;
                 let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
                 PgStreamingCdcSource::connect(config, catalog)
                     .await

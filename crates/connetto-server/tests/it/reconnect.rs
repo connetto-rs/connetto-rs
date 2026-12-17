@@ -1782,7 +1782,7 @@ async fn a_refusal_whose_record_failed_completes_on_the_retry() {
         panic!("expected the caught up subscription's completion");
     };
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).expect("catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("catalog");
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
     fixture
         .exec(&format!(

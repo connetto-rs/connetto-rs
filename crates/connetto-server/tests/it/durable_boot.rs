@@ -29,7 +29,7 @@ pub(super) const ITEMS: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT
 
 pub(super) fn compiler(ddl: &str) -> DurableCompiler {
     SubscriptionEngine::new(
-        ParserDB::parse::<PostgreSqlDialect>(ddl).expect("catalog"),
+        ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("catalog"),
         PostgreSqlDialect {},
     )
 }
@@ -69,7 +69,7 @@ pub(super) async fn earlier_process(
     at: PgCommitPosition,
     instances: &[u64],
 ) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ITEMS).expect("catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ITEMS).expect("catalog");
     let items = catalog_helpers::table_id::<Postgres, _>(&catalog, "items").expect("items");
     let mut engine: DurableEngine<PgChangeEvent, DefaultIds, ParserDB> =
         DurableEngine::new(compiler(ITEMS), context(), at).expect("engine");

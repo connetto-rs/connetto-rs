@@ -16,7 +16,7 @@
 //! as the replica's integer count of minor units, and the read path as the
 //! decimal.
 
-use bigdecimal::BigDecimal;
+use sql_values::postgres::{PgNumeric, PgUuid};
 use sqlite_diff_rs::Value as WireValue;
 use subql::backend::{DeclaredType, Postgres, ScalarKind, ScalarKindOf, Value};
 use subql::{ColumnId, ColumnLike as _, DatabaseLike, TableId, TableLike as _, catalog_helpers};
@@ -50,9 +50,10 @@ pub(crate) fn from_wire(value: &Wire, column: WireColumn) -> Value<Postgres> {
         (WireValue::Blob(blob), Some(ScalarKind::Builtin(DeclaredType::Uuid)), _) => {
             uuid_from_blob(blob)
         }
-        (WireValue::Integer(units), _, Some(scale)) => {
-            Value::Decimal(BigDecimal::new((*units).into(), i64::from(scale)))
-        }
+        (WireValue::Integer(units), _, Some(scale)) => Value::Decimal(
+            PgNumeric::parse(&format!("{units}e-{scale}"))
+                .expect("an i64 count of minor units at a catalog scale is a numeric"),
+        ),
         (WireValue::Null, ..) => Value::Null,
         (WireValue::Integer(int), ..) => Value::Int(*int),
         (WireValue::Real(real), ..) => Value::Float(*real),
@@ -67,7 +68,7 @@ pub(crate) fn from_wire(value: &Wire, column: WireColumn) -> Value<Postgres> {
 fn uuid_from_blob(blob: &[u8]) -> Value<Postgres> {
     <[u8; 16]>::try_from(blob).map_or_else(
         |_| Value::Bytes(blob.to_vec()),
-        |bytes| Value::Uuid(uuid::Uuid::from_bytes(bytes)),
+        |bytes| Value::Uuid(PgUuid::from(bytes)),
     )
 }
 
@@ -131,14 +132,14 @@ pub fn encode(values: &[Value<Postgres>]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::str::FromStr as _;
     use sqlparser::dialect::PostgreSqlDialect;
     use subql::ParserDB;
 
     /// How each column of a table holding one column of each mapping lifts,
     /// plus one ordinal past its last column.
     fn columns() -> Vec<WireColumn> {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, ref UUID, \
              amount NUMERIC(10,2), bare NUMERIC);",
         )
@@ -164,7 +165,7 @@ mod tests {
     /// from either spelling encodes to the same identity.
     #[test]
     fn wire_and_read_paths_agree() {
-        let id = uuid::Uuid::from_u128(0xab4a_f609_f3d2_5ebd_b482_fbe8_b7db_00c6);
+        let id = PgUuid::from(0xab4a_f609_f3d2_5ebd_b482_fbe8_b7db_00c6_u128.to_be_bytes());
         let wire = [
             Wire::Integer(7),
             Wire::Text("x".to_owned()),
@@ -176,7 +177,7 @@ mod tests {
             Value::<Postgres>::Int(7),
             Value::<Postgres>::String("x".to_owned()),
             Value::<Postgres>::Uuid(id),
-            Value::<Postgres>::Decimal(BigDecimal::from_str("12.50").expect("a decimal")),
+            Value::<Postgres>::Decimal(PgNumeric::parse("12.50").expect("a decimal")),
             Value::<Postgres>::String("3.125".to_owned()),
         ];
         let mapped: Vec<Value<Postgres>> = wire
@@ -194,11 +195,10 @@ mod tests {
     fn minor_units_lift_to_the_decimal_they_count() {
         let amount = columns()[3];
         for (units, decimal) in [(14, "0.14"), (700, "7.00"), (-350, "-3.50"), (0, "0.00")] {
-            assert_eq!(
-                from_wire(&Wire::Integer(units), amount),
-                Value::Decimal(BigDecimal::from_str(decimal).expect("a decimal")),
-                "{units} minor units"
-            );
+            let Value::Decimal(lifted) = from_wire(&Wire::Integer(units), amount) else {
+                panic!("{units} minor units lift to a decimal");
+            };
+            assert_eq!(lifted.to_string(), decimal, "{units} minor units");
         }
         assert_eq!(from_wire(&Wire::Null, amount), Value::<Postgres>::Null);
     }
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn a_blob_under_a_uuid_column_lifts_to_a_uuid() {
         let uuid = columns()[2];
-        let id = uuid::Uuid::from_u128(1);
+        let id = PgUuid::from(1_u128.to_be_bytes());
         assert_eq!(
             from_wire(&Wire::Blob(id.as_bytes().to_vec()), uuid),
             Value::<Postgres>::Uuid(id),

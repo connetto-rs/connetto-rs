@@ -382,9 +382,8 @@ async fn an_event_that_cannot_be_encoded_is_applied_without_a_patch() {
 
 #[test]
 fn grouped_seeds_preserve_uuid_and_invalid_utf8_bytes() {
-    let uuid = "00010203-0405-0607-0809-0a0b0c0d0e0f"
-        .parse()
-        .expect("uuid");
+    let uuid =
+        sql_values::postgres::PgUuid::parse("00010203-0405-0607-0809-0a0b0c0d0e0f").expect("uuid");
     for (column_type, groups, expected) in [
         (
             "UUID",

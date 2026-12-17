@@ -373,7 +373,7 @@ async fn a_lossy_promotion_resyncs_the_lost_rows_and_resumes_the_rest() {
             let connect = |resume: ResumePoint| {
                 let (manager, url, pool) = (Arc::clone(&manager), url.clone(), pool.clone());
                 async move {
-                    let catalog = ParserDB::parse::<PostgreSqlDialect>(PG_DDL)
+                    let catalog = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL)
                         .map_err(|err| format!("{err:?}"))?;
                     manager
                         .reconcile_before_stream(&url, &pool, SLOT)

@@ -692,7 +692,9 @@ macro_rules! connetto_audit_table {
                 values: &[subql::backend::Value<subql::backend::Postgres>],
             ) -> Option<Self::RowKey> {
                 match values {
-                    [subql::backend::Value::Uuid(id)] => Some(<$pk>::from(*id)),
+                    [subql::backend::Value::Uuid(id)] => {
+                        Some(<$pk>::from($crate::rosetta_uuid::Uuid::from(id.as_bytes())))
+                    }
                     _ => None,
                 }
             }

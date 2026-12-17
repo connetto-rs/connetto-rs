@@ -300,7 +300,7 @@ pub fn pg_write_target<D: ConnettoSchema>(
     pool: Pool<AsyncPgConnection>,
     pg_ddl: &str,
 ) -> Result<PgWriteTarget<D>, MaterializerError> {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(pg_ddl)
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, pg_ddl)
         .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
     Ok(PgWriteTarget {
         binding: BindingSettings::default(),

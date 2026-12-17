@@ -89,7 +89,7 @@ macro_rules! wide_policy_reach {
 }
 
 fn served_tables(catalog_sql: &str) -> std::sync::Arc<[subql::TableId]> {
-    let catalog = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(catalog_sql)
+    let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_sql)
         .expect("test catalog");
     connetto_test_harness::served_tables(&catalog)
 }

@@ -41,9 +41,9 @@ diesel = { workspace = true, features = ["postgres", "postgres_backend", "serde_
 # and diesel maps those to chrono rather than to `std::time::SystemTime`, which it
 # only offers for a zone-less timestamp. Already in the build through subql.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# subql's `Value::Decimal` holds a `BigDecimal`, which an uploaded `NUMERIC(p,s)`
-# cell lifts to from its minor units. Already in the build through subql.
-bigdecimal = { version = "0.4", default-features = false }
+# The Postgres values subql's `Value<Postgres>` holds, which an uploaded UUID blob
+# or `NUMERIC(p,s)` minor-unit cell lifts to. Already in the build through subql.
+sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false }
 # Naming the Postgres dialect when building subql's catalog and engine.
 # Version and rev follow subql via the root [patch] blocks.
 sqlparser = { version = "0.64", default-features = false }

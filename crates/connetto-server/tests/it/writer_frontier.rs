@@ -4923,7 +4923,7 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
             panic!("expected fresh apply");
         };
         assert_eq!(applied.client_seq, 1);
-        let catalog = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&catalog)
+        let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
             .expect("catalog");
         let configuration = subql::PgStreamingConfig::new(
             fixture.admin_url(),
@@ -5054,7 +5054,7 @@ async fn patchless_commit(published: &[&str]) {
             .await;
         author.upload(1, insert_changeset(2, "two", "t1")).await;
         expect_applied(&mut author, 1).await;
-        let catalog = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&catalog)
+        let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
             .expect("catalog");
         let configuration = subql::PgStreamingConfig::new(
             fixture.admin_url(),
@@ -5388,7 +5388,7 @@ async fn an_offline_provenance_writer_does_not_interrupt_another_sessions_live_p
             .await
             .expect("carrier task")
             .expect("carrier session");
-        let catalog = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&catalog)
+        let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
             .expect("catalog");
         let configuration = subql::PgStreamingConfig::new(
             fixture.admin_url(),

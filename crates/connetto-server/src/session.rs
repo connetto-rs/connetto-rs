@@ -11292,7 +11292,7 @@ where
         TermSeed {
             subscriber: principal
                 .identity()
-                .map(|identity| PgValue::Uuid(identity.user_id.into())),
+                .map(|identity| PgValue::Uuid(<[u8; 16]>::from(identity.user_id).into())),
             subjects: principal
                 .capabilities()
                 .iter()
@@ -11331,7 +11331,7 @@ where
         let subscriber = state
             .principal
             .identity()
-            .map(|identity| PgValue::Uuid(identity.user_id.into()));
+            .map(|identity| PgValue::Uuid(<[u8; 16]>::from(identity.user_id).into()));
         let subjects: Vec<PgValue<Postgres>> = state
             .principal
             .capabilities()
