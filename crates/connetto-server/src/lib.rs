@@ -10,7 +10,8 @@
 //!   collaborators a deployment hands over, [`ServerBuilder::build`] returns
 //!   the parts (the merged router, the sync routes and the HTTP routes
 //!   separately, the change-stream future, and the shutdown handle) and
-//!   [`ServerBuilder::serve`] owns the serving lifecycle. The parts serve
+//!   [`ServerParts::serve`] owns the serving lifecycle, which
+//!   [`ServerBuilder::serve`] runs right after the build. The parts serve
 //!   through one listener, the sync route at [`SYNC_PATH`] beside the login
 //!   endpoints and the file routes.
 //! * The assembled server authorizes rows through PostgreSQL.

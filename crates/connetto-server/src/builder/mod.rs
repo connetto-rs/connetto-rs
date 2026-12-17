@@ -2,8 +2,9 @@
 //!
 //! [`ServerBuilder`] holds the named collaborators a deployment hands over,
 //! [`ServerBuilder::build`] assembles them and returns the unbound
-//! [`ServerParts`], and [`ServerBuilder::serve`] owns the serving lifecycle
-//! until the shutdown signal or a terminal change-stream outcome. The library
+//! [`ServerParts`], and [`ServerParts::serve`] owns the serving lifecycle
+//! until the shutdown signal or a terminal change-stream outcome, which
+//! [`ServerBuilder::serve`] runs right after the build. The library
 //! never calls `std::process::exit`, installs no signal handlers, and
 //! initializes no logging.
 //!
@@ -667,7 +668,7 @@ pub enum StreamConnectError {
     Durable(#[source] SessionError),
 }
 
-/// Why [`ServerBuilder::serve`] stopped.
+/// Why [`ServerParts::serve`] or [`ServerBuilder::serve`] stopped.
 #[derive(Debug, Error)]
 pub enum ServeError {
     /// Building the server refused.
@@ -2257,8 +2258,32 @@ where
         ))
     }
 
-    /// Assemble the server and serve it on `listener` until the shutdown
-    /// signal or a terminal change-stream outcome.
+    /// Assemble the server and serve it on `listener` through
+    /// [`ServerParts::serve`].
+    ///
+    /// # Errors
+    ///
+    /// [`ServeError`] when the build refused, the change stream ended
+    /// terminally, or the HTTP listener failed.
+    pub async fn serve<S>(self, listener: TcpListener, shutdown: S) -> Result<(), ServeError>
+    where
+        S: Future<Output = ()> + Send + 'static,
+    {
+        // The build is boxed so a caller awaiting `serve` holds a pointer to
+        // it rather than its whole state.
+        Box::pin(self.build())
+            .await?
+            .serve(listener, shutdown)
+            .await
+    }
+}
+
+impl<D> ServerParts<D>
+where
+    D: ConnettoSchema,
+{
+    /// Serve the assembled server on `listener` until the shutdown signal or
+    /// a terminal change-stream outcome.
     ///
     /// The shutdown signal stops accepting, closes every session with
     /// `ServerShuttingDown`, a handshake still in flight told the same
@@ -2271,17 +2296,14 @@ where
     ///
     /// # Errors
     ///
-    /// [`ServeError`] when the build refused, the change stream ended
-    /// terminally, or the HTTP listener failed.
+    /// [`ServeError`] when the change stream ended terminally or the HTTP
+    /// listener failed.
     pub async fn serve<S>(self, listener: TcpListener, shutdown: S) -> Result<(), ServeError>
     where
         S: Future<Output = ()> + Send + 'static,
     {
-        // The build is boxed so a caller awaiting `serve` holds a pointer to
-        // it rather than its whole state.
-        let parts = Box::pin(self.build()).await?;
-        let router = parts.router;
-        let mut change_stream = tokio::spawn(parts.change_stream);
+        let router = self.router;
+        let mut change_stream = tokio::spawn(self.change_stream);
         let mut http = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -2298,7 +2320,7 @@ where
                     .flatten()
             }
             outcome = &mut http => {
-                let told = parts.handle.shutdown().await;
+                let told = self.handle.shutdown().await;
                 tracing::info!(closed = told, "shutting down");
                 change_stream.abort();
                 outcome
@@ -2309,7 +2331,7 @@ where
                 // Stop accepting before the drain, so no session registers
                 // into the registry the drain empties.
                 http.abort();
-                let told = parts.handle.shutdown().await;
+                let told = self.handle.shutdown().await;
                 tracing::info!(closed = told, "shutting down");
                 // A stream that ends while the shutdown waits is of interest
                 // only for its error, so give it the grace to end and log it.

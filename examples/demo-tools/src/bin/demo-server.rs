@@ -1,7 +1,8 @@
 //! The demo's sync server, a process around [`ServerBuilder`].
 //!
-//! It reads its settings through [`builder_from_env`], binds the one listener,
-//! and serves through the builder's own lifecycle. It owns what a process
+//! It reads its settings through [`builder_from_env`], builds the server,
+//! binds the one listener once the build is done, so an open port answers,
+//! and serves through the parts' own lifecycle. It owns what a process
 //! owns: the logging, the shutdown signal, and the exit code. It exits `1`
 //! when the change stream cannot answer what a row looked like before it
 //! changed, or gives up reconnecting, and returns its build or HTTP errors as
@@ -47,13 +48,13 @@ async fn main() -> Result<()> {
     // one line per ten seconds whether or not anything happened, and it
     // buries this server's own events. `RUST_LOG` brings it back.
     connetto_core::logging::init_stdout_with_default("info,pg_walstream=warn");
-    let builder = builder_from_env().await?;
+    let parts = Box::pin(builder_from_env().await?.build()).await?;
     let bind = var_or("CONNETTO_BIND", "127.0.0.1:8080");
     let listener = TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
     tracing::info!(bind = %bind, "serving the sync, login and file routes");
-    match builder.serve(listener, shutdown_signal()).await {
+    match parts.serve(listener, shutdown_signal()).await {
         Ok(()) => Ok(()),
         Err(err @ ServeError::ChangeStreamUnusable(_)) => {
             tracing::error!(error = %err, "the change stream cannot answer, refusing to serve");
