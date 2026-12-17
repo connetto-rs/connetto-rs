@@ -620,13 +620,15 @@ pub fn require_success(display: &str, status: std::process::ExitStatus) -> Resul
     }
 }
 
-/// Wait until `child` accepts on `bind`.
+/// Wait until `child` accepts on `bind`, which `demo-server` opens only once
+/// its build, the schema translation included, is done.
 ///
 /// # Errors
 ///
-/// When the child exits first or 30 seconds pass.
+/// When the child exits first or 120 seconds pass, the bound sized for a
+/// coverage-instrumented build.
 pub async fn wait_for_child_port(child: &mut Child, bind: &str, name: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if TcpStream::connect(bind).await.is_ok() {
             return Ok(());

@@ -57,8 +57,10 @@ impl Drop for ServerGuard {
     }
 }
 
+/// Wait until `child` accepts on `bind`, which `demo-server` opens only once
+/// its build is done, for as long as the harness's own wait allows.
 async fn wait_for_child_port(child: &mut Child, bind: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if TcpStream::connect(bind).await.is_ok() {
             return;
