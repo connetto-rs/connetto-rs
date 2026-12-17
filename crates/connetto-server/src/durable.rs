@@ -2192,3 +2192,30 @@ pub async fn read_capture(
         tables: copied,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ConnettoRetirementCause, Retirement};
+
+    /// Every cause an instance retires with reads back as itself from its stored column.
+    #[test]
+    fn every_retirement_cause_reads_back_from_its_column() {
+        for cause in [
+            Retirement::Context,
+            Retirement::FeedGap,
+            Retirement::Denied,
+            Retirement::Operator,
+            Retirement::Engine,
+            Retirement::TableRefused,
+            Retirement::PoliciesChanged,
+            Retirement::Released,
+            Retirement::Replaced,
+            Retirement::Kept,
+        ] {
+            assert_eq!(
+                Retirement::from(ConnettoRetirementCause::from(cause)),
+                cause
+            );
+        }
+    }
+}

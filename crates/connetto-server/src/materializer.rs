@@ -1094,7 +1094,7 @@ impl TranslatedQuery {
     ///
     /// A client binds a value in the shape its replica stores it, so a bind
     /// meeting a column the replica stores differently is read back: sixteen
-    /// bytes or UUID text for a `uuid`, an integer of minor units for a
+    /// bytes for a `uuid`, an integer of minor units for a
     /// `NUMERIC`. Every other bind keeps its wire type, and one that does not
     /// read back is left for the engine or the database to refuse.
     #[must_use]
@@ -1119,8 +1119,6 @@ fn pg_bind(bind: &SqliteValue, storage: Option<&ColumnStorage>) -> PgValue<Postg
     match (bind, storage) {
         (SqliteValue::Blob(bytes), Some(ColumnStorage::UuidBlob)) => uuid::Uuid::from_slice(bytes)
             .map_or_else(|_| PgValue::Bytes(bytes.clone()), PgValue::Uuid),
-        (SqliteValue::Text(text), Some(ColumnStorage::UuidText)) => uuid::Uuid::parse_str(text)
-            .map_or_else(|_| PgValue::String(text.clone()), PgValue::Uuid),
         (SqliteValue::Integer(units), Some(ColumnStorage::MinorUnits { scale })) => {
             PgValue::Decimal(bigdecimal::BigDecimal::new(
                 (*units).into(),
@@ -5285,6 +5283,27 @@ mod audit_privacy_tests {
         materializer
             .register_courier_receipt(2, 7, 8, ReadBudget::new(core::time::Duration::from_secs(5)))
             .expect("internal observation registers");
+    }
+
+    #[test]
+    fn sync_events_stay_unwritable_when_the_write_catalog_lists_them() {
+        let ddl = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY);",
+            false,
+        );
+        let materializer = Materializer::builder(&ddl)
+            .with_audit_schema::<ConnettoAudit>()
+            .with_write_catalog(
+                RuntimeWritableCatalog::builder()
+                    .writable("connetto_sync_events")
+                    .build(),
+            )
+            .build()
+            .expect("the catalog builds");
+        assert!(matches!(
+            materializer.write_target("connetto_sync_events"),
+            Err(MaterializerError::NotWritable(table)) if table == "connetto_sync_events"
+        ));
     }
 }
 

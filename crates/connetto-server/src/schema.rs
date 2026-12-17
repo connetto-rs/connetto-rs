@@ -140,24 +140,13 @@ pub trait ConnettoSchema: Send + Sync + 'static {
 #[must_use]
 pub fn standard_schema() -> &'static str {
     static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SQL.get_or_init(|| {
-        let mut sql = connetto_schema::SQL.trim_end().to_owned();
-        if !sql.ends_with(';') {
-            sql.push(';');
-        }
-        sql.push('\n');
-        sql.push_str(connetto_schema_sync::SQL);
-        sql
-    })
+    SQL.get_or_init(|| format!("{}\n{}", connetto_schema::SQL, connetto_schema_sync::SQL))
 }
 
 /// Composes the core, layer, application, registry, optional device enrolment and audit catalog.
 #[must_use]
 pub fn engine_ddl<D: ConnettoSchema>(pg_ddl: &str, devices: bool) -> String {
     let mut ddl = standard_schema().to_owned();
-    if !ddl.trim_end().ends_with(';') {
-        ddl.push(';');
-    }
     ddl.push('\n');
     ddl.push_str(&connetto_translate::with_device_enrolment(
         &connetto_translate::with_registry(pg_ddl),

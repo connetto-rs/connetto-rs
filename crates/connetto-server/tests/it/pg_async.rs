@@ -23,7 +23,7 @@ use connetto_schema_sync::connetto_oplog_entries;
 use connetto_schema_sync::public_connetto_change_op::ConnettoChangeOp;
 use connetto_server::{
     ChangeRecord, InMemoryOplog, ManagerBuilder, Materializer, Oplog, OplogConfig, PageSpec,
-    PgOplog, PgReadConnector, PgSnapshotSource, ReadBudget, RuntimeWritableCatalog,
+    PgOplog, PgReadConnector, PgSnapshotSource, ReadBudget, RuntimeWritableCatalog, SnapshotError,
     SnapshotEstimate, SnapshotPage, SnapshotSource, UnseenIds, loopback, pg_write_target,
     split_snapshot_cursor,
 };
@@ -1474,11 +1474,14 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
 
 /// A client binds a value in the shape its replica stores it, sixteen bytes
 /// for a `uuid` and minor units for a `NUMERIC`, so the snapshot has to
-/// compare each bind as the Postgres value it stands for.
+/// compare each bind as the Postgres value it stands for. A `NULL` bind and a
+/// `bytea` bind keep their own type, and a bind no client sends is refused
+/// before the read.
 #[tokio::test]
 async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
     use connetto_core::messages::SqliteValue;
-    const DDL: &str = "CREATE TABLE stored (id UUID PRIMARY KEY, amount NUMERIC(10,2) NOT NULL);";
+    const DDL: &str = "CREATE TABLE stored (id UUID PRIMARY KEY, amount NUMERIC(10,2) NOT NULL, \
+                       tag BYTEA NOT NULL);";
     let first = uuid::Uuid::from_u128(1);
     let second = uuid::Uuid::from_u128(2);
     let fixture = Fixture::acquire().await;
@@ -1495,7 +1498,7 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
             .await
             .expect("create table");
         sql_query(format!(
-            "INSERT INTO stored VALUES ('{first}', 19.99), ('{second}', 20.00)"
+            "INSERT INTO stored VALUES ('{first}', 19.99, '\\x01'), ('{second}', 20.00, '\\x02')"
         ))
         .execute(&mut *conn)
         .await
@@ -1514,43 +1517,68 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
         .build()
         .expect("the catalog parses");
     let source = PgSnapshotSource::from_ddl(pool, DDL).expect("build source");
-    for (sqlite_sql, bind) in [
+    let caller = connetto_core::Principal::<String>::unidentified(
+        connetto_core::SessionId::from_token_hash("test-user"),
+    );
+    let page = PageSpec {
+        after: None,
+        max_rows: 16,
+        timeout: std::time::Duration::from_secs(30),
+    };
+    for (sqlite_sql, bind, rows) in [
         (
             "SELECT * FROM stored WHERE id = ?",
             SqliteValue::Blob(second.as_bytes().to_vec()),
+            1,
         ),
         (
             "SELECT * FROM stored WHERE amount = ?",
             SqliteValue::Integer(1999),
+            1,
         ),
+        (
+            "SELECT * FROM stored WHERE tag = ?",
+            SqliteValue::Blob(vec![2]),
+            1,
+        ),
+        ("SELECT * FROM stored WHERE ? IS NULL", SqliteValue::Null, 2),
     ] {
         let translated = materializer
             .translate_subscription(sqlite_sql, None)
             .expect("the query translates");
-        let page = source
-            .snapshot_page(
-                &translated.sql,
-                &translated.binds(&[bind]),
-                &connetto_core::Principal::<String>::unidentified(
-                    connetto_core::SessionId::from_token_hash("test-user"),
-                ),
-                &PageSpec {
-                    after: None,
-                    max_rows: 16,
-                    timeout: std::time::Duration::from_secs(30),
-                },
-            )
+        let read = source
+            .snapshot_page(&translated.sql, &translated.binds(&[bind]), &caller, &page)
             .await
             .unwrap_or_else(|err| panic!("{sqlite_sql} has to read: {err}"));
-        let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&page.patchset) else {
+        let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&read.patchset) else {
             panic!("{sqlite_sql} has to answer a patchset");
         };
         assert_eq!(
             set.iter().count(),
-            1,
-            "{sqlite_sql} matches exactly the row its bind stands for"
+            rows,
+            "{sqlite_sql} matches exactly the rows its bind stands for"
         );
     }
+
+    let flag = [subql::backend::Value::Bool(true)];
+    let unbindable = |outcome: Result<_, SnapshotError>| {
+        matches!(outcome, Err(SnapshotError::Backend(message))
+            if message.contains("no Postgres parameter form"))
+    };
+    let sql = "SELECT * FROM stored WHERE id = $1";
+    assert!(
+        unbindable(
+            source
+                .snapshot_page(sql, &flag, &caller, &page)
+                .await
+                .map(drop)
+        ),
+        "a page refuses a bind with no parameter form"
+    );
+    assert!(
+        unbindable(source.estimate(sql, &flag, &caller).await.map(drop)),
+        "an estimate refuses a bind with no parameter form"
+    );
 }
 
 /// A page's cursor carries the fence of the snapshot it was read under, holding a transaction committed before it and missing one still running.

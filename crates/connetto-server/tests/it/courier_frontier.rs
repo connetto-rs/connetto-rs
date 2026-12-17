@@ -2216,6 +2216,43 @@ async fn a_refused_courier_restore_settles_the_unsettled_original() {
     assert_eq!(notes(fixture.admin()).await, [note(1, "hello", "t0")]);
 }
 
+/// A refused restored copy of an original that already settled answers with
+/// the original's outcome and settles the copy with it, so the refusal never
+/// overrides a write that applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_courier_restore_of_a_settled_original_keeps_its_outcome() {
+    let fixture = Fixture::acquire().await;
+    seed_notes(&fixture).await;
+    let store = Enrolments::new(&fixture).await;
+    let (k1, k1_id) = store.enrol("alice", tomorrow()).await;
+    let (k2, k2_id) = store.enrol("alice", tomorrow()).await;
+    let (_captured, manager) = courier_manager(&fixture, &store);
+
+    let original = chain(vec![plain(insert_changeset(2, "two", "t1"))]);
+    assert_eq!(
+        entries(deliver(&manager, &k1, k1_id, &original, 1).await),
+        vec![applied(1)]
+    );
+    let restored = chain(vec![copied(vec![0], device_origin(k1_id, 1))]);
+    assert_eq!(
+        entries(deliver(&manager, &k2, k2_id, &restored, 1).await),
+        vec![applied(1)],
+        "the original's outcome stands"
+    );
+    let copy_rows = settled_rows(
+        fixture.admin(),
+        writer_for_key(fixture.admin(), k2_id).await,
+    )
+    .await;
+    assert_eq!(copy_rows.len(), 1);
+    assert_eq!(copy_rows[0].outcome, SettledOutcome::Applied);
+    assert_eq!(copy_rows[0].path, SettlePath::Courier);
+    assert_eq!(
+        notes(fixture.admin()).await,
+        [note(1, "hello", "t0"), note(2, "two", "t1")]
+    );
+}
+
 async fn wait_for_transaction_barrier(pool: &Pool<AsyncPgConnection>) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
