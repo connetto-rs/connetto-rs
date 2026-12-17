@@ -255,7 +255,7 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
         let connect = |resume: ResumePoint| {
             let (url, catalog) = (url.clone(), ingest_catalog.clone());
             async move {
-                let catalog = ParserDB::parse::<PostgreSqlDialect>(&catalog)
+                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &catalog)
                     .map_err(|err| format!("{err:?}"))?;
                 let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
                 PgStreamingCdcSource::connect(config, catalog)

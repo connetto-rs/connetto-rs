@@ -149,7 +149,7 @@ async fn read_rules_for(
 }
 
 fn guard_catalog(ddl: &str) -> Result<ParserDB, GuardConnectError> {
-    ParserDB::parse::<PostgreSqlDialect>(ddl)
+    ParserDB::parse(&PostgreSqlDialect {}, ddl)
         .map_err(|error| GuardConnectError::Catalog(format!("{error:?}")))
 }
 
@@ -306,7 +306,7 @@ mod tests {
             "CREATE TABLE public.zebra (id INTEGER PRIMARY KEY); CREATE TABLE public.apple (id INTEGER PRIMARY KEY);",
             false,
         );
-        let original = ParserDB::parse::<PostgreSqlDialect>(&documents).expect("catalog");
+        let original = ParserDB::parse(&PostgreSqlDialect {}, &documents).expect("catalog");
         let guarded = guard_catalog(&documents).expect("guard catalog");
         for table in [
             "public.zebra",

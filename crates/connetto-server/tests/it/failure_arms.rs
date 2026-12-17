@@ -180,7 +180,7 @@ where
             let url = stream_url.clone();
             let ddl = ddl.clone();
             async move {
-                let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl)
+                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
                     .map_err(|err| format!("catalog: {err:?}"))?;
                 let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
                 PgStreamingCdcSource::connect(config, catalog)

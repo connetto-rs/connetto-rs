@@ -1557,7 +1557,6 @@ dependencies = [
  "base64 0.22.1",
  "btleplug",
  "chacha20poly1305",
- "chrono",
  "connetto-app-attest",
  "connetto-core",
  "connetto-exchange",
@@ -1602,6 +1601,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2",
+ "sql-values",
  "sqlite-diff-rs",
  "sqlite-wasm-rs",
  "sqlparser",
@@ -1979,7 +1979,6 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "bb8",
- "bigdecimal",
  "blake3",
  "bytes",
  "chrono",
@@ -2012,6 +2011,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sql-traits",
+ "sql-values",
  "sqlite-diff-rs",
  "sqlparser",
  "sqlparser-walk",
@@ -3916,12 +3916,11 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "3b0a5cff589680ff103df1735af675a35ebc6c8cf4e380414febcd1d08c7e26a"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -6108,7 +6107,7 @@ dependencies = [
  "cc",
  "openssl-sys",
  "pkg-config",
- "sqlcipher-src",
+ "sqlcipher-src 421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2",
  "sqlite-wasm-rs",
  "vcpkg",
 ]
@@ -7691,13 +7690,13 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c5e21b3b1c2823ae8a3c28d36d2d6fbc3a25708c"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#275541fa3f214dd02d6d423edb802a1ce8296b3b"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
  "recursive",
  "sql-traits",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
@@ -7709,17 +7708,17 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c5e21b3b1c2823ae8a3c28d36d2d6fbc3a25708c"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#275541fa3f214dd02d6d423edb802a1ce8296b3b"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
- "sql-values 0.9.0",
+ "sql-values",
 ]
 
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#383d2a8b6c803df9c263133fb602d709e84fef8a"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -7733,22 +7732,23 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#383d2a8b6c803df9c263133fb602d709e84fef8a"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
 dependencies = [
  "bigdecimal",
  "diesel",
  "ipnetwork",
  "sql-traits",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
+ "sqlparser-walk",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#383d2a8b6c803df9c263133fb602d709e84fef8a"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7758,7 +7758,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#383d2a8b6c803df9c263133fb602d709e84fef8a"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7768,7 +7768,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#383d2a8b6c803df9c263133fb602d709e84fef8a"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7778,7 +7778,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#383d2a8b6c803df9c263133fb602d709e84fef8a"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7788,7 +7788,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#383d2a8b6c803df9c263133fb602d709e84fef8a"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -8365,7 +8365,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.21+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
 ]
 
 [[package]]
@@ -9305,8 +9305,9 @@ dependencies = [
 [[package]]
 name = "rlsish"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rlsish?branch=main#c09d855d639ffd55214ea49b7ce159f3cbaa7209"
+source = "git+https://github.com/connetto-rs/rlsish?branch=main#3ea983c3da8ee5f5aad4d816e9b0523b67cd761c"
 dependencies = [
+ "sql-predicate-vm",
  "sql-traits",
  "sqlparser",
  "thiserror 2.0.21",
@@ -10449,7 +10450,7 @@ dependencies = [
 [[package]]
 name = "sql-predicate-vm"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#3932e8dc88b96448ed0e5443ceedc75164e7cafa"
+source = "git+https://github.com/connetto-rs/sql-predicate-vm?branch=main#dce7d7293c5b47413a72104afdf3ec69b892a291"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -10458,9 +10459,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sql-traits",
- "sql-values 0.3.1",
+ "sql-values",
  "sqlparser",
  "sqlparser-canonicalize",
+ "sqlparser-expr-eval",
+ "sqlstate",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -10468,14 +10471,14 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#cabae3d78bad33a979d2997e99b752cd425f112a"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#09b35ad00978d49cb7d857c7d70b277ba0073fb1"
 dependencies = [
  "geometric-traits",
  "once_cell",
  "recursive",
  "serde",
  "sha2 0.10.9",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-canonicalize",
  "sqlparser-expr-eval",
@@ -10491,22 +10494,12 @@ dependencies = [
 
 [[package]]
 name = "sql-values"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8bbf2d07684ce25780c030f5a27a0a99b21fc1e599ebac3096d9f1fcf0318a3"
+version = "0.9.0"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#57cd9f3c96c3b95a5c2189ec14e57b95e7a1b0c6"
 dependencies = [
  "bigdecimal",
- "chrono",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "sql-values"
-version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#563e0d11808db9aad59198e519d14af0a67ddad2"
-dependencies = [
  "jiff 0.2.46",
+ "serde",
  "sqlstate",
  "thiserror 2.0.21",
 ]
@@ -10516,6 +10509,12 @@ name = "sqlcipher-src"
 version = "421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dbcf02307df45f68565e0dcba007c21db0973d911f1fd5956b24a2cea3f3f899"
+
+[[package]]
+name = "sqlcipher-src"
+version = "422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bbd3cea1af3f188e6608fc3dee34d27b6b41758ffc2c1a4edea2ebbaebe2ca8"
 
 [[package]]
 name = "sqlite-diff-rs"
@@ -10535,23 +10534,23 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "041d3b724dec5e8a8d664028967a027b9a02b304101e83f4db79af17efc8d860"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "js-sys",
  "rsqlite-vfs",
- "sqlcipher-src",
+ "sqlcipher-src 422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2",
  "sqlite3mc-src",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "sqlite-wasm-vfs"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11859fbd5ce417c37e9e8c1993b55b9dc21ea7dd6452ba9097115f06e54a7e4a"
+checksum = "245c25c10b4800e40839d2c3b837344ce3461a7352a657310febe5b668a800f2"
 dependencies = [
  "futures-util",
  "js-sys",
@@ -10563,14 +10562,14 @@ dependencies = [
 
 [[package]]
 name = "sqlite3mc-src"
-version = "207.1.0+sqlite3mc-2.7.1-sqlite-3.54.1"
+version = "208.0.0+sqlite3mc-2.8.0-sqlite-3.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cd0a167580dee96e15ecb53f14ee555fa29ecb391042e7e3fca86af43d6ceaa"
+checksum = "f66b8c77e5e072e11de15aabd96ca0569f57dd0f405cb12a63460f7e695d503d"
 
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "log",
  "recursive",
@@ -10580,26 +10579,27 @@ dependencies = [
 
 [[package]]
 name = "sqlparser-canonicalize"
-version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#526e33209cdeae74926fde6c80fe211da01a97ac"
+version = "0.3.0"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#43091f4251e7c47e3e468f9224c2b563c93e31e9"
 dependencies = [
  "recursive",
  "seahash",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
+ "sqlparser-walk",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#c51722f3638f5b656bc81af8e672a6e65a8ae15c"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#ab4d8a027c63d5c7ecf2d835ece8051cd95941ff"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-walk",
  "sqlstate",
@@ -10608,9 +10608,10 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql?branch=main#6b1c998713848831ba2c85909d202601bc89dbe8"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql?branch=main#83a285db4bdbbc05bbf46d700431fd48c86acda0"
 dependencies = [
  "sqlparser",
+ "sqlparser-walk",
  "sqlstate",
  "thiserror 2.0.21",
 ]
@@ -10618,7 +10619,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#0e123a46428640beea8c3fe2a5a089692860e2b1"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#57db5fb071920092c0ff532e0ec534b1ce5c1db5"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
@@ -10639,7 +10640,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10802,7 +10803,7 @@ dependencies = [
 [[package]]
 name = "subql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/subql?branch=main#3932e8dc88b96448ed0e5443ceedc75164e7cafa"
+source = "git+https://github.com/connetto-rs/subql?branch=main#3c680c1ac79befa2fe398da213ef451d5dc572f1"
 dependencies = [
  "arc-swap",
  "async-lock",
@@ -10833,7 +10834,7 @@ dependencies = [
  "slab",
  "sql-predicate-vm",
  "sql-traits",
- "sql-values 0.3.1",
+ "sql-values",
  "sqlite-diff-rs",
  "sqlparser",
  "sqlparser-canonicalize",
@@ -11666,9 +11667,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.21+spec-1.1.0"
+version = "0.25.22+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
 dependencies = [
  "indexmap 2.15.0",
  "toml_datetime 1.1.3+spec-1.1.0",
@@ -12152,9 +12153,9 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
+checksum = "0d4a1f349e2ec5ca1ec3dcaa1baae4dac542a45b9d7ea1778f88ab1ed96e48c9"
 
 [[package]]
 name = "version_check"

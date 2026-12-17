@@ -32,7 +32,7 @@ use super::durable_store::{commit, declaration, fresh, owner, registrant};
 
 /// The rows of `items` at the boundary, one row `(1, 5)`.
 fn items() -> Vec<ReplayTable<Postgres>> {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ITEMS).expect("catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ITEMS).expect("catalog");
     vec![ReplayTable {
         table_id: catalog_helpers::table_id::<Postgres, _>(&catalog, "items").expect("items"),
         rows: vec![vec![Value::Int(1), Value::Int(5)]],
@@ -300,7 +300,7 @@ pub(super) async fn feed_with(
 ) {
     let (manager, oplog) = hosting_with(fixture, log, host).await;
     let ddl = format!("CREATE TABLE {log}_items (id INT PRIMARY KEY, cost INT);");
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("catalog");
     let mut source = PgStreamingCdcSource::connect(
         PgStreamingConfig::new(
             fixture.admin_url(),
@@ -627,7 +627,7 @@ fn costs_of(log: &str) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
 /// The id the manager's catalog gives `{log}_items`.
 pub(super) fn items_of(log: &str) -> subql::TableId {
     let ddl = format!("CREATE TABLE {log}_items (id INT PRIMARY KEY, cost INT);");
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("catalog");
     catalog_helpers::table_id::<Postgres, _>(&catalog, &format!("{log}_items")).expect("items")
 }
 

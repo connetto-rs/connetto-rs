@@ -274,7 +274,7 @@ mod pg {
             pool: Pool<AsyncPgConnection>,
             pg_ddl: &str,
         ) -> Result<Self, SnapshotError> {
-            let catalog = ParserDB::parse::<PostgreSqlDialect>(pg_ddl)
+            let catalog = ParserDB::parse(&PostgreSqlDialect {}, pg_ddl)
                 .map_err(|err| SnapshotError::Catalog(format!("{err:?}")))?;
             Self::new(pool, catalog)
         }

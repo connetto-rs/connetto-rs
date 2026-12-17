@@ -74,7 +74,8 @@ mod tests {
 
     #[test]
     fn array_columns_read_the_replica_text_as_typed_elements() {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE papers (id INT PRIMARY KEY, viewers TEXT[], scores INT[]);",
         )
         .expect("catalog");

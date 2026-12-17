@@ -500,7 +500,7 @@ pub(crate) fn validate(
     caller: &CallerMappings,
     serves_content: bool,
 ) -> Result<ValidatedList, BuildError> {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(engine_ddl)
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, engine_ddl)
         .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
     let mut replica = archive::Replica::open(replica.copy(CallerKind::Authenticated))
         .map_err(BuildError::PortabilityReplica)?;

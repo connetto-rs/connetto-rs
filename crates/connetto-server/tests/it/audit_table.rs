@@ -159,7 +159,7 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
     let fixture = Fixture::acquire().await;
     tokio::time::timeout(Duration::from_secs(30), async {
         start_replication_on(fixture.admin(), &["auth_events"]).await;
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(&engine_ddl(""))
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, &engine_ddl(""))
             .expect("parse the deployment catalog");
         let config = PgStreamingConfig::new(fixture.admin_url(), SLOT, PUBLICATION);
         let mut source = PgStreamingCdcSource::connect(config, catalog)
@@ -260,7 +260,7 @@ async fn a_mint_names_its_row_and_a_logout_does_not() {
                 Some(connetto_test_harness::ids::user("alice")),
                 AuthOp::CapabilityMinted,
             )
-            .about_row("orders", vec![Value::Uuid(shared_row)])
+            .about_row("orders", vec![Value::Uuid(shared_row.into_bytes().into())])
             .about_key("key:abc"),
         ),
         &mut conn,

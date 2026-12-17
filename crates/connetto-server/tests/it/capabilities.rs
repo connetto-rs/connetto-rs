@@ -528,7 +528,7 @@ async fn an_expired_capability_is_refused() {
 /// The catalog of the row sources below, whose rows no array column decodes
 /// against.
 static NO_TABLES: std::sync::LazyLock<subql::ParserDB> = std::sync::LazyLock::new(|| {
-    subql::ParserDB::parse::<PostgreSqlDialect>("").expect("the empty catalog parses")
+    subql::ParserDB::parse(&PostgreSqlDialect {}, "").expect("the empty catalog parses")
 });
 
 /// A row source that always finds the row, so the lifetime assertions need no

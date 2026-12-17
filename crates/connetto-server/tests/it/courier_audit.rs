@@ -184,7 +184,7 @@ impl<D: ConnettoSchema> Harness<D> {
                                     .await
                                     .expect("stream permit")
                                     .forget();
-                                let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl)
+                                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
                                     .map_err(|err| format!("{err:?}"))?;
                                 let source = PgStreamingCdcSource::connect(
                                     PgStreamingConfig::new(url, SLOT, PUBLICATION)

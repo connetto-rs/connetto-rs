@@ -2658,7 +2658,7 @@ fn is_loopback_origin(origin: &str) -> bool {
 
 /// Refuse catalogs that number a table differently.
 fn require_one_numbering(model: &ParserDB, engine_ddl: &str) -> Result<(), BuildError> {
-    let engine = ParserDB::parse::<PostgreSqlDialect>(engine_ddl)
+    let engine = ParserDB::parse(&PostgreSqlDialect {}, engine_ddl)
         .map_err(|err| SetupError::Catalog(format!("{err:?}")))?;
     for table in connetto_translate::schema_tables(engine_ddl)? {
         let in_model = subql::catalog_helpers::table_id::<Postgres, _>(model, &table);
@@ -3175,7 +3175,7 @@ mod tests {
         let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
         let engine_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
         let model =
-            ParserDB::parse::<PostgreSqlDialect>(&engine_ddl).expect("the model catalog parses");
+            ParserDB::parse(&PostgreSqlDialect {}, &engine_ddl).expect("the model catalog parses");
         require_one_numbering(&model, &engine_ddl).expect("one document numbers its tables once");
     }
 
@@ -3187,7 +3187,7 @@ mod tests {
         let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
         let model_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
         let model =
-            ParserDB::parse::<PostgreSqlDialect>(&model_ddl).expect("the model catalog parses");
+            ParserDB::parse(&PostgreSqlDialect {}, &model_ddl).expect("the model catalog parses");
         let refused =
             require_one_numbering(&model, NUMBERED).expect_err("the two catalogs disagree");
         assert!(

@@ -3037,10 +3037,10 @@ async fn live_value_decodes_a_temporal_aggregate() {
     // the bootstrap and a later CDC-driven push.
     const METRICS_PG_DDL: &str = "CREATE TABLE metrics (id INT PRIMARY KEY, seen TIMESTAMP);";
     let fixture = Fixture::acquire().await;
-    let seen = chrono::NaiveDate::from_ymd_opt(2020, 1, 2)
-        .expect("valid date")
-        .and_hms_opt(3, 4, 5)
-        .expect("valid time");
+    let seen = sql_values::postgres::PgDate::from_ymd(2020, 1, 2)
+        .zip(sql_values::postgres::PgTime::from_hms_micro(3, 4, 5, 0))
+        .and_then(|(date, time)| sql_values::postgres::PgTimestamp::new(date, time))
+        .expect("valid timestamp");
     let connector = QueuedConnector::with_scalars([PgValue::Timestamp(seen)]);
     let materializer = Materializer::builder(METRICS_PG_DDL)
         .with_write_catalog(RuntimeWritableCatalog::default())

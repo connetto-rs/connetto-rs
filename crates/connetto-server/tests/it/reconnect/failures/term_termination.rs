@@ -84,7 +84,7 @@ async fn term_manager(
         )
         .expect("membership rules");
     let catalog = format!("{ddl} {POLICIES} {}", connetto_test_harness::FIXTURE_ROLES);
-    let parsed = subql::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&catalog)
+    let parsed = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
         .expect("membership catalog");
     let watchers = connetto_server::WatcherContext::new(
         &parsed,

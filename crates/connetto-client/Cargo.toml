@@ -331,9 +331,9 @@ diesel-async = { version = "0.10", default-features = false, features = [
 ] }
 subql = { workspace = true, features = ["sqlite-cdc", "pg-sqlite-emu"] }
 tempfile = "3"
-# Building a NaiveDateTime the emulator connector returns as a re-executed
+# Building the timestamp the emulator connector returns as a re-executed
 # timestamp aggregate, so the typed live() path decodes a temporal scalar.
-chrono = "0.4"
+sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false }
 # Naming the sunset instants the sunset test configures on the manager, and
 # `now_utc` the instants it computes from.
 time = { version = "0.3", default-features = false, features = ["std"] }

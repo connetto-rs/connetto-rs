@@ -15,6 +15,7 @@ use core::fmt::Write as _;
 
 use connetto_core::quote_ident;
 use diesel::pg::Pg;
+use diesel::pg::data_types::{PgDate, PgTime, PgTimestamp};
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
 use diesel::sql_types::{BigInt, Binary, Bool, Date, Double, Text, Time, Timestamp, Timestamptz};
 use sql_traits::prelude::DataTypeLike as _;
@@ -50,10 +51,10 @@ enum KeyBind {
     Text(String),
     Bytes(Vec<u8>),
     Uuid(uuid::Uuid),
-    Date(chrono::NaiveDate),
-    Time(chrono::NaiveTime),
-    Timestamp(chrono::NaiveDateTime),
-    TimestampTz(chrono::DateTime<chrono::Utc>),
+    Date(PgDate),
+    Time(PgTime),
+    Timestamp(PgTimestamp),
+    TimestampTz(PgTimestamp),
 }
 
 /// One key column: its name, and the declared type its placeholder casts to
@@ -192,11 +193,11 @@ impl KeyFilter {
                 Value::String(value) => KeyBind::Text(value),
                 Value::Decimal(value) => KeyBind::Text(value.to_string()),
                 Value::Bytes(value) => KeyBind::Bytes(value),
-                Value::Uuid(value) => KeyBind::Uuid(value),
-                Value::Date(value) => KeyBind::Date(value),
-                Value::Time(value) => KeyBind::Time(value),
-                Value::Timestamp(value) => KeyBind::Timestamp(value),
-                Value::TimestampTz(value) => KeyBind::TimestampTz(value),
+                Value::Uuid(value) => KeyBind::Uuid(uuid::Uuid::from_bytes(*value.as_bytes())),
+                Value::Date(value) => KeyBind::Date(PgDate(value.pg_days())),
+                Value::Time(value) => KeyBind::Time(PgTime(value.micros())),
+                Value::Timestamp(value) => KeyBind::Timestamp(PgTimestamp(value.pg_micros())),
+                Value::TimestampTz(value) => KeyBind::TimestampTz(PgTimestamp(value.pg_micros())),
                 Value::Null | Value::Missing => return Ok(None),
                 other => {
                     return Err(KeyError::Unsupported {
