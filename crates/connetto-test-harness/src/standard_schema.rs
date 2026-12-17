@@ -1,30 +1,27 @@
 //! connetto-schema's core and connetto layer, which every fixture cluster
 //! holds before a fixture adds its own tables.
 
-use std::path::Path;
-
 use diesel::QueryDsl as _;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _};
 
 use crate::pg_roles;
 
-/// A file of the locked connetto-schema checkout.
-fn read(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .unwrap_or_else(|err| panic!("reading connetto-schema's {}: {err}", path.display()))
+/// A document of the locked connetto-schema checkout, as the build script
+/// embedded it.
+macro_rules! document {
+    ($name:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/", $name))
+    };
 }
 
 /// Core and layer in `tests/run.sh`'s order, the cluster roles, the core
 /// slices, the layer roles and the layer slices, leaving out the `CREATE
 /// ROLE` of every role `held` names, since roles outlive a cluster's
 /// databases.
-///
-/// # Panics
-/// Panics when the embedded core or layer schema is unavailable.
 #[must_use]
 pub fn sql(held: &[String]) -> String {
-    let roles = |document: String| {
+    let roles = |document: &str| {
         document
             .lines()
             .filter(|line| {
@@ -38,13 +35,11 @@ pub fn sql(held: &[String]) -> String {
                 out
             })
     };
-    let mut sql = roles(connetto_schema_source::bootstrap().expect("connetto-schema's roles"));
-    sql.push_str(&connetto_schema_source::slices().expect("connetto-schema's core slices"));
+    let mut sql = roles(document!("core_roles.sql"));
+    sql.push_str(document!("core_slices.sql"));
     sql.push('\n');
-    sql.push_str(&roles(
-        connetto_schema_source::layer_bootstrap().expect("connetto-schema's layer roles"),
-    ));
-    sql.push_str(&connetto_schema_source::layer_slices().expect("connetto-schema's layer slices"));
+    sql.push_str(&roles(document!("layer_roles.sql")));
+    sql.push_str(document!("layer_slices.sql"));
     sql
 }
 
@@ -154,7 +149,7 @@ impl Organization<'_> {
 /// `ON_ERROR_STOP`, which the substitution would pass on unread.
 #[must_use]
 pub fn install(publication: &str, major: u32) -> String {
-    let text = read(&connetto_schema_source::root().join("layers/connetto/privileged/install.sql"));
+    let text = document!("layer_install.sql");
     let mut sql = String::with_capacity(text.len() + 16);
     sql.push_str("BEGIN;\n");
     for line in text.lines() {
