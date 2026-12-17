@@ -50,10 +50,7 @@ pub(crate) fn from_wire(value: &Wire, column: WireColumn) -> Value<Postgres> {
         (WireValue::Blob(blob), Some(ScalarKind::Builtin(DeclaredType::Uuid)), _) => {
             uuid_from_blob(blob)
         }
-        (WireValue::Integer(units), _, Some(scale)) => Value::Decimal(
-            PgNumeric::parse(&format!("{units}e-{scale}"))
-                .expect("an i64 count of minor units at a catalog scale is a numeric"),
-        ),
+        (WireValue::Integer(units), _, Some(scale)) => decimal_from_minor_units(*units, scale),
         (WireValue::Null, ..) => Value::Null,
         (WireValue::Integer(int), ..) => Value::Int(*int),
         (WireValue::Real(real), ..) => Value::Float(*real),
@@ -65,10 +62,18 @@ pub(crate) fn from_wire(value: &Wire, column: WireColumn) -> Value<Postgres> {
 /// Lift a sixteen-byte blob to [`Value::Uuid`], matching the read path. A blob
 /// of any other length is not a UUID image, so it stays [`Value::Bytes`] rather
 /// than being forced into a shape it is not.
-fn uuid_from_blob(blob: &[u8]) -> Value<Postgres> {
+pub(crate) fn uuid_from_blob(blob: &[u8]) -> Value<Postgres> {
     <[u8; 16]>::try_from(blob).map_or_else(
         |_| Value::Bytes(blob.to_vec()),
         |bytes| Value::Uuid(PgUuid::from(bytes)),
+    )
+}
+
+/// The [`Value::Decimal`] that `units` minor units at `scale` count.
+pub(crate) fn decimal_from_minor_units(units: i64, scale: u32) -> Value<Postgres> {
+    Value::Decimal(
+        PgNumeric::parse(&format!("{units}e-{scale}"))
+            .expect("an i64 count of minor units at a catalog scale is a numeric"),
     )
 }
 

@@ -1640,6 +1640,7 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "bb8",
+ "bigdecimal",
  "blake3",
  "bytes",
  "chrono",

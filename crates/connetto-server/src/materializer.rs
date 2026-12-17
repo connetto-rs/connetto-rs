@@ -1117,13 +1117,11 @@ impl TranslatedQuery {
 /// `storage`.
 fn pg_bind(bind: &SqliteValue, storage: Option<&ColumnStorage>) -> PgValue<Postgres> {
     match (bind, storage) {
-        (SqliteValue::Blob(bytes), Some(ColumnStorage::UuidBlob)) => uuid::Uuid::from_slice(bytes)
-            .map_or_else(|_| PgValue::Bytes(bytes.clone()), PgValue::Uuid),
+        (SqliteValue::Blob(bytes), Some(ColumnStorage::UuidBlob)) => {
+            crate::pk::uuid_from_blob(bytes)
+        }
         (SqliteValue::Integer(units), Some(ColumnStorage::MinorUnits { scale })) => {
-            PgValue::Decimal(bigdecimal::BigDecimal::new(
-                (*units).into(),
-                i64::from(*scale),
-            ))
+            crate::pk::decimal_from_minor_units(*units, *scale)
         }
         (SqliteValue::Null, _) => PgValue::Null,
         (SqliteValue::Integer(value), _) => PgValue::Int(*value),

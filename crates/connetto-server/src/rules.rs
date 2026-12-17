@@ -416,9 +416,11 @@ mod tests {
 
     #[test]
     fn unchanged_rules_have_no_changed_tables() {
-        let catalog =
-            ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE items (id INTEGER PRIMARY KEY);")
-                .expect("catalog");
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+        )
+        .expect("catalog");
         assert_eq!(changed(&catalog, &catalog, &catalog), Vec::<String>::new());
     }
 
@@ -426,17 +428,22 @@ mod tests {
     fn policy_change_names_only_its_served_table() {
         let documents = "CREATE ROLE reader; CREATE TABLE items (id INTEGER PRIMARY KEY); CREATE TABLE other (id INTEGER PRIMARY KEY); ALTER TABLE items ENABLE ROW LEVEL SECURITY; CREATE POLICY visible ON items TO reader USING (id > 1);";
         let catalog = ParserDB::parse(&PostgreSqlDialect {}, documents).expect("catalog");
-        let live = ParserDB::parse(&PostgreSqlDialect {}, &documents.replace("id > 1", "id > 2"))
-            .expect("live catalog");
+        let live = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &documents.replace("id > 1", "id > 2"),
+        )
+        .expect("live catalog");
         assert_eq!(changed(&catalog, &catalog, &live), vec!["items"]);
         assert_eq!(changed(&catalog, &live, &live), Vec::<String>::new());
     }
 
     #[test]
     fn missing_live_table_is_changed() {
-        let catalog =
-            ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE items (id INTEGER PRIMARY KEY);")
-                .expect("catalog");
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+        )
+        .expect("catalog");
         let live = ParserDB::parse(&PostgreSqlDialect {}, "").expect("live catalog");
         assert_eq!(changed(&catalog, &catalog, &live), vec!["items"]);
     }

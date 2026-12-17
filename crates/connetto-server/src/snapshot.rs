@@ -621,8 +621,13 @@ mod pg {
                 Value::Float(value) => query.bind::<Double, _>(*value),
                 Value::String(value) => query.bind::<Text, _>(value.clone()),
                 Value::Bytes(value) => query.bind::<Binary, _>(value.clone()),
-                Value::Uuid(value) => query.bind::<diesel::sql_types::Uuid, _>(*value),
-                Value::Decimal(value) => query.bind::<Numeric, _>(value.clone()),
+                Value::Uuid(value) => query
+                    .bind::<diesel::sql_types::Uuid, _>(uuid::Uuid::from_bytes(*value.as_bytes())),
+                Value::Decimal(value) => {
+                    query.bind::<Numeric, _>(bigdecimal::BigDecimal::try_from(value).map_err(
+                        |error| diesel::result::Error::SerializationError(Box::new(error)),
+                    )?)
+                }
                 other => {
                     return Err(diesel::result::Error::SerializationError(
                         format!(
