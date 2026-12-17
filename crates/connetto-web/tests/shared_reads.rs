@@ -24,6 +24,8 @@ use connetto_core::traits::{IncomingFrame, ReplicaKeyStore, Transport};
 use connetto_web::MessageTransport;
 use connetto_web::storage::ReplicaStorage;
 use diesel::prelude::*;
+use futures_channel::oneshot;
+use futures_util::future::{AbortHandle, Abortable};
 use wasm_bindgen_futures::spawn_local;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 use web_sys::MessagePort;
@@ -238,17 +240,73 @@ fn join(tab: &mut ConnettoConnection<MessageTransport<MessagePort>>) -> Vec<(Str
         .expect("the join reads the tab's mirror")
 }
 
-/// A hub over `worker`, the tab end of a real message channel, and a signed-in
-/// tab client attached to it.
+/// The tab's join after pumping the tab until the join holds `rows` rows, for
+/// at most five seconds.
+async fn pumped_join(
+    tab: &mut ConnettoConnection<MessageTransport<MessagePort>>,
+    rows: usize,
+) -> Vec<(String, String)> {
+    let mut got = Vec::new();
+    for _ in 0..100 {
+        let _ = tab
+            .pump_one_or(connetto_web::workers::sleep(Duration::from_millis(50)))
+            .await
+            .ok();
+        got = join(tab);
+        if got.len() >= rows {
+            break;
+        }
+    }
+    got
+}
+
+/// The pump of a test's hub, which owns the worker and so its open files.
+///
+/// Dropping a hub handle leaves the pump running, so a test stops it before
+/// the next test reopens or deletes those files.
+struct ScopedPump {
+    abort: AbortHandle,
+    stopped: oneshot::Receiver<()>,
+}
+
+impl ScopedPump {
+    /// Abort the pump and wait until it has dropped the worker.
+    async fn stop(mut self) {
+        self.abort.abort();
+        let stopped = tokio::select! {
+            result = &mut self.stopped => result.is_ok(),
+            () = connetto_web::workers::sleep(Duration::from_secs(5)) => false,
+        };
+        assert!(
+            stopped,
+            "the hub pump stops within five seconds of its abort"
+        );
+    }
+}
+
+impl Drop for ScopedPump {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+/// A hub over `worker`, the tab end of a real message channel, a signed-in
+/// tab client attached to it, and the hub's pump.
 async fn hub_with_late_tab<U: Transport + 'static>(
     worker: connetto_client::ConnettoConnection<U>,
 ) -> (
     connetto_web::RelayHub,
     ConnettoConnection<MessageTransport<MessagePort>>,
+    ScopedPump,
 ) {
     let (hub, pump, _notices) = connetto_web::RelayHub::new(worker, ":memory:").expect("hub meta");
+    let (abort, registration) = AbortHandle::new_pair();
+    let (stopped_tx, stopped) = oneshot::channel();
     spawn_local(async move {
-        pump.await.expect("hub pump");
+        if let Ok(outcome) = Abortable::new(pump, registration).await {
+            outcome.expect("hub pump");
+        }
+        let _ = stopped_tx.send(());
     });
     let channel = web_sys::MessageChannel::new().expect("message channel");
     hub.attach(MessageTransport::<MessagePort>::new(channel.port1()));
@@ -261,7 +319,7 @@ async fn hub_with_late_tab<U: Transport + 'static>(
     .connect_driven()
     .await
     .expect("the tab connects");
-    (hub, tab)
+    (hub, tab, ScopedPump { abort, stopped })
 }
 
 /// Alice's run, which writes the shared rows to the one shared file.
@@ -363,7 +421,7 @@ async fn a_second_identitys_late_tab_reads_the_first_identitys_shared_rows() {
         "alice's presence outlives her run in the store bob opened"
     );
 
-    let (_hub, mut tab) = hub_with_late_tab(bob).await;
+    let (_hub, mut tab, hub_pump) = hub_with_late_tab(bob).await;
     tab.subscribe_spec("s1", SubscriptionSpec::new("SELECT id, label FROM orders"))
         .await
         .expect("the tab subscribes");
@@ -377,19 +435,9 @@ async fn a_second_identitys_late_tab_reads_the_first_identitys_shared_rows() {
         ("one".to_owned(), "alice".to_owned()),
         ("two".to_owned(), "second".to_owned()),
     ];
-    let mut got = Vec::new();
-    for _ in 0..100 {
-        let _ = tab
-            .pump_one_or(connetto_web::workers::sleep(Duration::from_millis(50)))
-            .await
-            .ok();
-        got = join(&mut tab);
-        if got.len() == expected.len() {
-            break;
-        }
-    }
     assert_eq!(
-        got, expected,
+        pumped_join(&mut tab, expected.len()).await,
+        expected,
         "the join lands private and shared rows together"
     );
     let (client, pump) = ConnettoClient::with_pump(tab);
@@ -403,6 +451,7 @@ async fn a_second_identitys_late_tab_reads_the_first_identitys_shared_rows() {
         Some(2),
         "the tab reads its worker's store, with both identities in it"
     );
+    hub_pump.stop().await;
 }
 
 /// With the shared store disabled the same names are ordinary replica tables
@@ -436,7 +485,7 @@ async fn a_disabled_shared_store_never_serves_store_rows() {
         .values((entries::id.eq(1), entries::author.eq("carol")))
         .execute(&mut *carol.conn())
         .expect("carol writes her entries");
-    let (_hub, mut tab) = hub_with_late_tab(carol).await;
+    let (_hub, mut tab, hub_pump) = hub_with_late_tab(carol).await;
     tab.subscribe_spec("s1", SubscriptionSpec::new("SELECT id, label FROM orders"))
         .await
         .expect("the tab subscribes");
@@ -446,22 +495,12 @@ async fn a_disabled_shared_store_never_serves_store_rows() {
     )
     .await
     .expect("the tab subscribes");
-    let mut got = Vec::new();
-    for _ in 0..100 {
-        let _ = tab
-            .pump_one_or(connetto_web::workers::sleep(Duration::from_millis(50)))
-            .await
-            .ok();
-        got = join(&mut tab);
-        if !got.is_empty() {
-            break;
-        }
-    }
     assert_eq!(
-        got,
+        pumped_join(&mut tab, 1).await,
         [("one".to_owned(), "carol".to_owned())],
         "the same names serve from the replica when the store is off"
     );
+    hub_pump.stop().await;
 }
 
 /// An upstream that accepts the handshake, stays open, and keeps every
@@ -523,7 +562,7 @@ async fn a_tabs_write_to_a_shared_table_goes_upstream_in_first_write_order() {
     )
     .await
     .expect("dave connects");
-    let (_hub, mut tab) = hub_with_late_tab(dave).await;
+    let (_hub, mut tab, hub_pump) = hub_with_late_tab(dave).await;
     tab.conn()
         .transaction::<_, diesel::result::Error, _>(|conn| {
             diesel::insert_into(entries::table)
@@ -544,6 +583,7 @@ async fn a_tabs_write_to_a_shared_table_goes_upstream_in_first_write_order() {
             .await
             .ok();
     }
+    hub_pump.stop().await;
     let sent = sent.borrow();
     assert_eq!(sent.len(), 1, "the worker uploads the tab's write once");
     let parsed = sqlite_diff_rs::ParsedDiffSet::parse(&sent[0]).expect("a changeset");
