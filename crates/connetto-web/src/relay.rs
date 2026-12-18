@@ -110,7 +110,9 @@ use diesel::sql_query;
 use diesel_sqlite_session::SqliteSessionExt;
 use futures_util::StreamExt;
 use sqlite_diff_rs::{ChangesetOp, ParsedDiffSet, Value};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{
+    UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
+};
 
 use crate::standalone::{ChangeAuthor, ColleagueRefused, StandaloneChange};
 
@@ -958,7 +960,7 @@ impl RelayHub {
             reason = "the gate takes an `Arc` on every target, and a hub stays on one wasm thread"
         )]
         let gate = Rc::new(GateController::new(Arc::new(HubGateSink {
-            events: events_tx.clone(),
+            events: events_tx.downgrade(),
         })));
         let (notices_tx, notices_rx) = unbounded_channel();
         let hub = Self {
@@ -6144,21 +6146,32 @@ fn forward_gate_state(state: &mut HubState, gate: GateState) {
 
 /// The gate's sink into the hub's event intake, which states each transition
 /// to the tabs the way the hub's own sync status is stated.
+///
+/// The pump owns the gate, so the sink holds the intake weakly and the intake
+/// closes once every handle and shovel is gone.
 struct HubGateSink {
-    events: UnboundedSender<HubEvent>,
+    events: WeakUnboundedSender<HubEvent>,
+}
+
+impl HubGateSink {
+    fn state(&self, gate: GateState) {
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(HubEvent::Gate(gate));
+        }
+    }
 }
 
 impl GateSink for HubGateSink {
     fn locked(&self) {
-        let _ = self.events.send(HubEvent::Gate(GateState::Locked));
+        self.state(GateState::Locked);
     }
 
     fn unlocked(&self) {
-        let _ = self.events.send(HubEvent::Gate(GateState::Unlocked));
+        self.state(GateState::Unlocked);
     }
 
     fn unlock_dismissed(&self) {
-        let _ = self.events.send(HubEvent::Gate(GateState::UnlockDismissed));
+        self.state(GateState::UnlockDismissed);
     }
 }
 
