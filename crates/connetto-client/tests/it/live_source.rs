@@ -7,8 +7,8 @@ use connetto_client::{
 use connetto_core::messages::{
     ControlMessage, DurableAlert, DurableAnswer, DurableBoundary, DurableCause, DurableDeclare,
     DurableListAnswer, DurableOutcome, DurableRefusal, DurableRetired, DurableState, Pong,
-    Retirement, SnapshotBegin, SnapshotEnd, SubscriptionSpec, TabDeclaration, TabDeclare,
-    TabDeclareAnswer, TabDeclareOutcome, TabRelease,
+    Retirement, SnapshotBegin, SnapshotEnd, SubscriptionSpec, TabDeclaration,
+    TabDeclarationConflict, TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabRelease,
 };
 use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::IncomingFrame;
@@ -1431,6 +1431,71 @@ async fn a_disconnected_release_remains_unlisted_and_is_sent_again_on_reconnect(
     )));
     answered_through(&mut worker, &resumed, 423).await;
     assert_eq!(worker.declaration_causes().expect("causes"), []);
+}
+
+/// The ids of the subscriptions the worker sent for its tabs' declarations.
+fn own_subscriptions(script: &Script) -> Vec<String> {
+    script.sent(|message| match message {
+        ControlMessage::Subscribe(subscribe) if subscribe.sub_id.starts_with("declared-") => {
+            Some(subscribe.sub_id.clone())
+        }
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_released_tab_declaration_ends_its_own_subscription_at_once() {
+    let (mut worker, script) = declared_worker().await;
+    let own = own_subscriptions(&script);
+    assert_eq!(own.len(), 1, "the declaration subscribes its own query");
+    assert_eq!(
+        worker.release_for_tab(tab_release()).await.outcome,
+        TabDeclareOutcome::Stored(Some(Retirement::Retired(DurableCause::Released)))
+    );
+    assert_eq!(
+        script.sent(|message| match message {
+            ControlMessage::Unsubscribe(unsubscribe) => Some(unsubscribe.sub_id.clone()),
+            _ => None,
+        }),
+        own
+    );
+}
+
+#[tokio::test]
+async fn a_disconnected_tab_release_never_subscribes_its_own_query_again() {
+    let (mut worker, script) = declared_worker().await;
+    script.hang_up();
+    worker.release_for_tab(tab_release()).await;
+    let resumed = durable_script();
+    worker.attach(resumed.clone()).await.expect("reattached");
+    answered_through(&mut worker, &resumed, 424).await;
+    assert_eq!(own_subscriptions(&resumed), [] as [String; 0]);
+}
+
+#[tokio::test]
+async fn a_relayed_declaration_conflict_reaches_the_tab() {
+    let (client, script, pump) = super::support::relay_tab_of(super::support::bundle(DDL)).await;
+    let mut events = client.events();
+    script.say(IncomingFrame::Control(
+        ControlMessage::TabDeclarationConflict(TabDeclarationConflict {
+            name: "all_items".to_owned(),
+            key: "null".to_owned(),
+            current: 91,
+        }),
+    ));
+    let raised = tokio::time::timeout(BOUND, async {
+        loop {
+            if let ClientEvent::DeclarationConflict { name, key, current } =
+                events.recv().await.expect("event")
+            {
+                break (name, key, current);
+            }
+        }
+    })
+    .await
+    .expect("conflict raised");
+    assert_eq!(raised, ("all_items".to_owned(), "null".to_owned(), 91));
+    pump.abort();
 }
 
 #[tokio::test]

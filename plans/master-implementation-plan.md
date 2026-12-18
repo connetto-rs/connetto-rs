@@ -477,7 +477,26 @@ The situations are Owed (a declaration is owed, with no live instance stored), S
 | The first coverage published after the list answer | nothing | nothing | `DurableAcknowledge` through the held boundary sent, the boundary dropped | nothing | nothing |
 | Process start | the subscriptions sent again at the first attach | not reachable | the same | the same | the same |
 
-An identical declaration keeps a Held cause, so an app that declares the same struct at every start sees the cause and sends nothing, and a changed query or alert, or a release followed by a declaration, declares again. The acknowledgement waits for the client's next published coverage, the moment every subscription sent at the attach has its snapshot in the replica, so the declaration's rows hold the answer the boundary reflects whether or not the app holds a handle yet. A browser tab's declare and release are tab requests to its hub, bounded like the share-key change, which the worker applies to its own rows and answers once stored, and the hub pushes each declaration's cause to every tab.
+An identical declaration keeps a Held cause, so an app that declares the same struct at every start sees the cause and sends nothing, and a changed query or alert, or a release followed by a declaration, declares again. The acknowledgement waits for the client's next published coverage, the moment every subscription sent at the attach has its snapshot in the replica, so the declaration's rows hold the answer the boundary reflects whether or not the app holds a handle yet.
+
+#### A browser tab's declarations, every event against every situation
+
+A browser tab's declare and release are tab requests to its hub, bounded like the share-key change, which the worker applies to its own rows and answers once stored. The worker holds a tab's declaration with a subscription of its own, `declared-{id}`, so a release ends that subscription at once, as the native release does. A declaration's name and key are the application's data, so the hub states them to a tab only while the gate is open, the way it states the worker's unsynced work, and states the whole set again when the gate opens. A tab keeps the list it last heard while locked, as its handles keep their last answer.
+
+The situations are the tab's, as the hub sees it. Handshaking (connected, no ack yet), Open (handshaken, the gate unlocked), and Locked (handshaken, the gate `Locked` or `UnlockDismissed`).
+
+| Event | Handshaking | Open | Locked |
+|---|---|---|---|
+| The tab's handshake is acked | a `TabDeclaration` for every standing declaration with its cause when the gate is open, nothing about declarations when it is not | not reachable | not reachable |
+| The worker states a declaration's cause | nothing, the handshake states it | `TabDeclaration` | nothing, the unlock states it |
+| The worker raises `DeclarationConflict` | nothing | `TabDeclarationConflict` | held by the hub until the unlock |
+| The gate locks | nothing | Locked, nothing sent | not reachable |
+| The gate unlocks | nothing | not reachable | a `TabDeclaration` for every standing declaration, then each held `TabDeclarationConflict`, the held conflicts dropped |
+| `TabDeclare` or `TabRelease` | not reachable, answered only after the ack | applied by the worker and answered, the cause reaching every tab as above | answered `Locked`, nothing written |
+| The worker stores a tab's release | its `declared-{id}` subscription unsubscribed at once, or ended while offline, its rows evictable once nothing else holds them | same | not reachable |
+| The tab goes | nothing | nothing | nothing |
+
+A tab receiving `TabDeclaration` adds or updates one entry, or drops it on `Released`, and raises `ClientEvent::Declaration`. Only a release removes a declaration, and the locked gate answers every release `Locked`, so a tab's list never holds one the unlock leaves unstated. `TabDeclarationConflict` raises `ClientEvent::DeclarationConflict` on the tab, which does not retry (design decision 8).
 
 ### Steps
 
