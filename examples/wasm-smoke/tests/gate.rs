@@ -247,9 +247,9 @@ fn post_visibility(tab: &str, visible: bool) {
 /// client.
 async fn connect_gate_tab(client_id: &str) -> ConnettoClient<MessageTransport<BroadcastChannel>> {
     let wire = format!("connetto-gate-wire-{client_id}");
-    announce_tab(&wire).await.expect("announce the tab");
+    let kind = announce_tab(&wire).await.expect("announce the tab");
     let transport = MessageTransport::<BroadcastChannel>::new(&wire).expect("wire channel");
-    let (running, pump) = ClientBuilder::new(demo_schema(), Once::new(transport))
+    let (running, pump) = ClientBuilder::new(demo_schema().acting_as(kind), Once::new(transport))
         .with_client_id(client_id.to_owned())
         .connect_with_pump()
         .await

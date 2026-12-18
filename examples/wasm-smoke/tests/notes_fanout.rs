@@ -105,13 +105,16 @@ fn glue_url() -> String {
 /// tab mirror holds both tiers in its main schema.
 async fn connect_tab(client_id: &str) -> ConnettoConnection<MessageTransport<BroadcastChannel>> {
     let wire = format!("connetto-wire-{client_id}");
-    announce_tab(&wire).await.expect("announce the tab");
+    let kind = announce_tab(&wire).await.expect("announce the tab");
     let transport = MessageTransport::<BroadcastChannel>::new(&wire).expect("wire channel");
-    ClientBuilder::new(demo_schema().relay_mirror(), Once::new(transport))
-        .with_client_id(client_id.to_owned())
-        .connect_driven()
-        .await
-        .expect("tab connect through the wire channel")
+    ClientBuilder::new(
+        demo_schema().acting_as(kind).relay_mirror(),
+        Once::new(transport),
+    )
+    .with_client_id(client_id.to_owned())
+    .connect_driven()
+    .await
+    .expect("tab connect through the wire channel")
 }
 
 /// Pump `conn` until an event matches `pred`, applying every frame in

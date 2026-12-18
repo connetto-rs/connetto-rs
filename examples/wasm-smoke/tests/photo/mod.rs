@@ -97,14 +97,17 @@ pub async fn connect_tab(
     ConnettoConnection<MessageTransport<BroadcastChannel>>,
 ) {
     let wire = format!("connetto-wire-{client_id}");
-    announce_tab(&wire).await.expect("announce the tab");
+    let kind = announce_tab(&wire).await.expect("announce the tab");
     let mut transport = MessageTransport::<BroadcastChannel>::new(&wire).expect("wire channel");
     let content = TabContent::new(&mut transport);
-    let conn = ClientBuilder::new(demo_schema().relay_mirror(), Once::new(transport))
-        .with_client_id(client_id.to_owned())
-        .connect_driven()
-        .await
-        .expect("tab connect through the wire channel");
+    let conn = ClientBuilder::new(
+        demo_schema().acting_as(kind).relay_mirror(),
+        Once::new(transport),
+    )
+    .with_client_id(client_id.to_owned())
+    .connect_driven()
+    .await
+    .expect("tab connect through the wire channel");
     (content, conn)
 }
 

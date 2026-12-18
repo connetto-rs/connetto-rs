@@ -9,6 +9,7 @@ use web_sys::{BroadcastChannel, MessageEvent};
 
 use connetto_client::SystemClock;
 use connetto_client::away::Clock as _;
+use connetto_core::CallerKind;
 use connetto_core::custody::{Custody, NoGate};
 
 use crate::RelayHub;
@@ -463,32 +464,44 @@ pub(super) async fn await_db_worker_ready_bounded(
     result
 }
 
-/// Page side: announce a tab's wire channel and wait for the worker's attachment ack.
+/// The worker's answer attaching `wire`, naming the kind its replica acts as.
+fn attached(kind: CallerKind, wire: &str) -> String {
+    format!("attached:{kind}:{wire}")
+}
+
+/// Page side: announce a tab's wire channel and wait for the worker's attachment ack,
+/// answering the kind the worker acts as, whose copy the tab's mirror opens.
 ///
 /// # Errors
 ///
 /// [`IntakeError::ChannelOpen`] when the hello channel cannot be opened, or
 /// [`IntakeError::Timeout`] when the worker does not acknowledge within the deadline.
-pub async fn announce_tab(wire: &str) -> Result<(), IntakeError> {
+pub async fn announce_tab(wire: &str) -> Result<CallerKind, IntakeError> {
     let channel =
         BroadcastChannel::new(super::HELLO_CHANNEL).map_err(|err| IntakeError::ChannelOpen {
             operation: "hello channel",
             detail: format!("{err:?}"),
         })?;
-    let expected = format!("attached:{wire}");
-    let attached = Rc::new(Cell::new(false));
+    let answers = CallerKind::ALL.map(|kind| (kind, attached(kind, wire)));
+    let worker_kind = Rc::new(Cell::new(None));
     let on_message = {
-        let attached = Rc::clone(&attached);
+        let worker_kind = Rc::clone(&worker_kind);
         Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-            if event.data().as_string().as_deref() == Some(expected.as_str()) {
-                attached.set(true);
+            let Some(message) = event.data().as_string() else {
+                return;
+            };
+            if let Some((kind, _)) = answers.iter().find(|(_, answer)| *answer == message) {
+                worker_kind.set(Some(*kind));
             }
         })
     };
     channel.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     let _ = channel.post_message(&JsValue::from_str(&format!("tab:{wire}")));
     let started = SystemClock.monotonic();
-    while !attached.get() {
+    let kind = loop {
+        if let Some(kind) = worker_kind.get() {
+            break kind;
+        }
         if SystemClock.monotonic().saturating_sub(started) >= HELLO_TIMEOUT {
             channel.set_onmessage(None);
             channel.close();
@@ -497,18 +510,19 @@ pub async fn announce_tab(wire: &str) -> Result<(), IntakeError> {
             });
         }
         sleep_ms(10).await;
-    }
+    };
     channel.set_onmessage(None);
     channel.close();
-    Ok(())
+    Ok(kind)
 }
 
-/// A transport factory for a reconnecting tab client.
+/// A transport factory for a reconnecting tab client whose mirror acts as `kind`.
 ///
 /// Every attempt waits for a ready DB worker, announces a fresh wire channel, and returns a
-/// transport watching the worker's alive lock.
+/// transport watching the worker's alive lock, refusing a worker acting as another kind.
 pub fn tab_wire_factory(
     client_id: String,
+    kind: CallerKind,
 ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = Result<TabWire, MessageTransportError>>>>
 {
     let mut attempt: u64 = 0;
@@ -522,9 +536,14 @@ pub fn tab_wire_factory(
             await_db_worker_ready(&[])
                 .await
                 .map_err(|err| MessageTransportError::Sink(err.to_string()))?;
-            announce_tab(&wire)
+            let worker_kind = announce_tab(&wire)
                 .await
                 .map_err(|err| MessageTransportError::Sink(err.to_string()))?;
+            if worker_kind != kind {
+                return Err(MessageTransportError::Sink(format!(
+                    "the worker acts as {worker_kind}, the tab's mirror as {kind}"
+                )));
+            }
             MessageTransport::<BroadcastChannel>::with_peer_liveness(&wire, super::DB_ALIVE_LOCK)
         })
     }
@@ -633,7 +652,7 @@ pub(super) async fn awaiting_user_on<F: Future>(
 }
 
 /// Open the hello channel and broadcast the initial `ready`.
-pub(super) fn install_hello_intake(hub: RelayHub) -> Result<(), IntakeError> {
+pub(super) fn install_hello_intake(hub: RelayHub, kind: CallerKind) -> Result<(), IntakeError> {
     let hello =
         BroadcastChannel::new(super::HELLO_CHANNEL).map_err(|err| IntakeError::ChannelOpen {
             operation: "hello channel",
@@ -663,7 +682,7 @@ pub(super) fn install_hello_intake(hub: RelayHub) -> Result<(), IntakeError> {
                 match MessageTransport::<BroadcastChannel>::new(wire) {
                     Ok(transport) => {
                         hub.attach_with_content(transport);
-                        let _ = hello.post_message(&JsValue::from_str(&format!("attached:{wire}")));
+                        let _ = hello.post_message(&JsValue::from_str(&attached(kind, wire)));
                     }
                     Err(err) => {
                         tracing::error!(wire = %wire, error = %err, "tab wire channel failed");

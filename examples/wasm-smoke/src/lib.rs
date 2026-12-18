@@ -661,13 +661,13 @@ pub mod workers {
         String,
     > {
         let wire = format!("connetto-wire-{client_id}");
-        announce_tab(&wire)
+        let kind = announce_tab(&wire)
             .await
             .map_err(|err| format!("{err:?}"))?;
         let transport = crate::MessageTransport::<web_sys::BroadcastChannel>::new(&wire)
             .map_err(|err| format!("{err:?}"))?;
         connetto_client::ClientBuilder::new(
-            demo_schema().relay_mirror(),
+            demo_schema().acting_as(kind).relay_mirror(),
             crate::build::Once::new(transport),
         )
         .with_client_id(client_id)
