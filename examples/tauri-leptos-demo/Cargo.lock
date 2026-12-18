@@ -442,7 +442,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1474,7 +1474,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3384,14 +3384,13 @@ dependencies = [
 [[package]]
 name = "libsqlite3-sys"
 version = "0.41.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+source = "git+https://github.com/rusqlite/rusqlite#bf5fe47850f3fab6f6f5cbdadf7c36dc2cb59817"
 dependencies = [
  "bindgen",
  "cc",
  "openssl-sys",
  "pkg-config",
- "sqlcipher-src 421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2",
+ "sqlcipher-src",
  "sqlite-wasm-rs",
  "vcpkg",
 ]
@@ -5874,12 +5873,6 @@ dependencies = [
 
 [[package]]
 name = "sqlcipher-src"
-version = "421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbcf02307df45f68565e0dcba007c21db0973d911f1fd5956b24a2cea3f3f899"
-
-[[package]]
-name = "sqlcipher-src"
 version = "422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bbd3cea1af3f188e6608fc3dee34d27b6b41758ffc2c1a4edea2ebbaebe2ca8"
@@ -5906,16 +5899,9 @@ dependencies = [
  "cc",
  "js-sys",
  "rsqlite-vfs",
- "sqlcipher-src 422.0.0+sqlcipher-4.22.0-sqlite-3.55.0-libtomcrypt-1.18.2",
- "sqlite3mc-src",
+ "sqlcipher-src",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "sqlite3mc-src"
-version = "208.0.0+sqlite3mc-2.8.0-sqlite-3.54.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f66b8c77e5e072e11de15aabd96ca0569f57dd0f405cb12a63460f7e695d503d"
 
 [[package]]
 name = "sqlparser"
@@ -6580,7 +6566,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

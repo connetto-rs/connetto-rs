@@ -119,6 +119,8 @@ serde = { version = "1", features = ["derive"] }
 # graph will not resolve. The sources and revisions must match the root ones
 # exactly. The demo lockfile pins the rest of the graph.
 [patch.crates-io]
+# Until a libsqlite3-sys release carries rusqlite/rusqlite#2033, the sqlcipher-src release sqlite-wasm-rs builds.
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite" }
 # diesel's `upstream/sqlite-table-function-registration` branch carries the SQLite table
 # functions pg2sqlite's helpers register through (#5441, #5445, #5448), until they merge.
 diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
