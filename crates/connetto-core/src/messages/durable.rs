@@ -100,8 +100,8 @@ pub enum DurableRefusal {
     Limit,
     /// The session is no longer live.
     Expired,
-    /// The query, or the read rule its caller reads it under, is one the
-    /// durable engine cannot hold.
+    /// The declaration's name or query, or the read rule its caller reads
+    /// it under, is one the durable engine cannot hold.
     Unsupported,
 }
 

@@ -1,10 +1,4 @@
-//! A person's data requests (R61): who asks, the queries a download runs, the
-//! archive it writes, the records a download and an erasure leave in
-//! `auth_events`, and the sign-out the erasure runs before it deletes the
-//! person's rows.
-//!
-//! Both records are written and awaited, never fired and forgotten, because
-//! they exist for disputes, so a request whose record cannot be written fails.
+//! Data downloads and erasures with awaited synchronization event records.
 
 mod archive;
 mod files;
@@ -15,12 +9,12 @@ pub(crate) use files::FileSource;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::audit::{AuditWriteError, AuthEvent, AuthOp};
+use crate::audit::{AuditWriteError, SyncEvent, SyncOp};
 use crate::authn::service::AuthError;
 use crate::builder::BuildError;
 use crate::capability::{BindingSettings, CallerBinding};
 use crate::key_filter::{KeyError, KeyFilter};
-use crate::materializer::{CallerMappings, MaterializerError, translate_select, wire_binds};
+use crate::materializer::{CallerMappings, MaterializerError, TranslatedQuery, translate_select};
 use crate::snapshot::{BinaryRows, attach_binds, page_sql};
 use crate::throttle::ReadLimits;
 use connetto_core::auth::{
@@ -54,17 +48,16 @@ const PAGE_ROWS: u32 = 1024;
 pub enum DataRequester {
     /// A signed-in session, which a download requires to be live.
     Session(SessionId),
-    /// Staff acting with no session behind them, as the application names
-    /// them, for example `staff:marco` or a ticket id.
-    Operator(String),
+    /// The account of an operator acting without a session.
+    Operator(rosetta_uuid::Uuid),
 }
 
 impl DataRequester {
     /// The audit event this requester leaves for `person`.
-    pub(crate) fn event(&self, person: rosetta_uuid::Uuid, op: AuthOp) -> AuthEvent {
+    pub(crate) fn event(&self, person: rosetta_uuid::Uuid, op: SyncOp) -> SyncEvent {
         match self {
-            Self::Session(session) => AuthEvent::new(*session, Some(person), op),
-            Self::Operator(acted_by) => AuthEvent::by_operator(Some(person), op, acted_by.clone()),
+            Self::Session(session) => SyncEvent::new(*session, Some(person), op),
+            Self::Operator(operator_id) => SyncEvent::by_operator(person, op, *operator_id),
         }
     }
 }
@@ -391,7 +384,8 @@ pub enum ReaderCheckError {
 /// One registered query, validated against the catalog.
 struct ValidQuery {
     sql: String,
-    pg_sql: String,
+    /// The query in Postgres, with what each of its placeholders takes.
+    translated: TranslatedQuery,
     description: String,
     binds: Vec<PortabilityBind>,
     read_as_owner: bool,
@@ -430,7 +424,7 @@ pub(crate) struct ValidatedList {
     deployment: String,
     queries: Vec<ValidQuery>,
     shapes: Arc<[TableShape]>,
-    query_list_hash: String,
+    query_list_hash: blake3::Hash,
     catalog: ParserDB,
 }
 
@@ -595,16 +589,25 @@ fn validate_query(
     caller: &CallerMappings,
     query: &PortabilityQuery,
 ) -> Result<ValidQuery, PortabilityError> {
-    let pg_sql = translate_select(catalog, Some(caller), &query.sql)
-        .map_err(PortabilityError::Translate)?
-        .to_string();
+    let pg2sqlite::reversed::ReversedStatement {
+        statement,
+        parameters,
+    } = translate_select(catalog, Some(caller), &query.sql).map_err(PortabilityError::Translate)?;
+    let translated = TranslatedQuery {
+        sql: statement.to_string(),
+        parameters,
+    };
     // Stand-ins only fix each placeholder's type for the compile, the read binds the real values.
-    let standins = wire_binds(&bind_values(&query.binds, &uuid::Uuid::nil().into()));
-    let compiled = subql::compiler::parser::parse_compile_normalize_and_prefilter_with_binds::<
-        Postgres,
-        _,
-    >(&pg_sql, &PostgreSqlDialect {}, catalog, &standins, None)
-    .map_err(PortabilityError::Compile)?;
+    let standins = translated.binds(&bind_values(&query.binds, &uuid::Uuid::nil().into()));
+    let compiled =
+        subql::compiler::parser::parse_compile_normalize_and_prefilter_with_binds::<Postgres, _>(
+            &translated.sql,
+            &PostgreSqlDialect {},
+            catalog,
+            &standins,
+            None,
+        )
+        .map_err(PortabilityError::Compile)?;
     let table_id = compiled.table_id;
     let table = catalog_helpers::table_name::<Postgres, _>(catalog, table_id)
         .ok_or(PortabilityError::Unnamed { table_id })?;
@@ -647,7 +650,7 @@ fn validate_query(
             .collect::<Result<_, _>>()?,
         key,
         sql: query.sql.clone(),
-        pg_sql,
+        translated,
         description: query.description.clone(),
         binds: query.binds.clone(),
         read_as_owner: query.read_as_owner,
@@ -657,9 +660,8 @@ fn validate_query(
     })
 }
 
-/// The hex BLAKE3 hash of the registered list, in order: each query's SQL,
-/// binds, description, owner flag and file columns.
-fn query_list_hash(queries: &[PortabilityQuery]) -> String {
+/// Hashes the registered queries and their bindings in order.
+fn query_list_hash(queries: &[PortabilityQuery]) -> blake3::Hash {
     #[derive(serde::Serialize)]
     struct Canonical<'a> {
         sql: &'a str,
@@ -689,7 +691,7 @@ fn query_list_hash(queries: &[PortabilityQuery]) -> String {
         })
         .collect();
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
-    blake3::hash(&bytes).to_hex().to_string()
+    blake3::hash(&bytes)
 }
 
 /// Whether the reader is a hot standby, whose snapshot the owner role on the
@@ -747,7 +749,7 @@ impl PortabilityState {
     }
 
     /// The hash naming the registered list.
-    pub(crate) fn query_list_hash(&self) -> &str {
+    pub(crate) const fn query_list_hash(&self) -> &blake3::Hash {
         &self.list.query_list_hash
     }
 
@@ -812,7 +814,7 @@ impl PortabilityState {
                             .and_then(|file| file.registered.name.as_deref()),
                     })
                     .collect(),
-                query_list_hash: &self.list.query_list_hash,
+                query_list_hash: &self.list.query_list_hash.to_hex(),
                 files: &placed,
                 missing_files: &missing,
             };
@@ -1035,7 +1037,7 @@ impl PortabilityState {
     ) -> Result<(), DataRequestError> {
         let query = &self.list.queries[index];
         let catalog = &self.list.catalog;
-        let binds = bind_values(&query.binds, person);
+        let binds = query.translated.binds(&bind_values(&query.binds, person));
         let mut after: Option<Vec<Value<Postgres>>> = None;
         loop {
             let resume = match &after {
@@ -1050,7 +1052,7 @@ impl PortabilityState {
                 None => None,
             };
             let sql = page_sql(
-                &query.pg_sql,
+                &query.translated.sql,
                 &query.key_names,
                 resume.as_ref().map(KeyFilter::predicate),
                 PAGE_ROWS + 1,
@@ -1059,8 +1061,8 @@ impl PortabilityState {
             // deployment's runtime registration, so no `table!` names them.
             let mut page = attach_binds(
                 diesel::sql_query(sql).into_boxed::<diesel::pg::Pg>(),
-                binds.clone(),
-            );
+                &binds,
+            )?;
             if let Some(resume) = &resume {
                 page = resume.bind(page);
             }

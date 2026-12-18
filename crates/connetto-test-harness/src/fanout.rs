@@ -70,7 +70,17 @@ const OWNER: &str = "fanout-owner";
 /// spelled the way the handshake's grant checker reads one.
 pub const SHARE_KEY: &str = "key:fanout-share";
 /// The team every row belongs to under [`PolicyShape::CrossTable`].
-const TEAM: i32 = 1;
+pub const TEAM: &str = "a18f0000-0000-4000-8000-000000000001";
+
+/// Must match the founder's owned namespace when seeding core.
+pub const TEAM_NAMESPACE: &str = "a18f0000-0000-4000-8000-000000000000";
+
+/// Founding requires its resource and active founder membership in the same transaction.
+pub const ORGANIZATION: crate::standard_schema::Organization<'static> =
+    crate::standard_schema::Organization {
+        namespace: TEAM_NAMESPACE,
+        id: "a18f0000-0000-4000-8000-000000000010",
+    };
 /// The key [`PolicyShape::KeyedShare`] grants paper 1 to, held by a caller with
 /// no identity at all, which is what a share link produces.
 pub const SHARE_KEY_A: &str = "key:r7-share-a";
@@ -123,43 +133,10 @@ impl PolicyShape {
                    OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')))"
                     .into(),
             ],
-            Self::CrossTable => vec![
-                "CREATE TABLE teams (id INT PRIMARY KEY)".into(),
-                format!("INSERT INTO teams (id) VALUES ({TEAM})"),
-                // `member` is declared first on purpose: the seed projects `team_id`,
-                // so a reader that took the first decoded cell instead of the
-                // projected one would pass on any table whose key came first.
-                "CREATE TABLE team_members (member UUID NOT NULL, \
-                   team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member))"
-                    .into(),
-                format!("INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{owner}')"),
-                "CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, \
-                   team_id INT NOT NULL REFERENCES teams(id), label TEXT)"
-                    .into(),
-                "ALTER TABLE items ENABLE ROW LEVEL SECURITY".into(),
-                "CREATE POLICY items_p ON items FOR SELECT USING (\
-                   EXISTS (SELECT 1 FROM team_members \
-                           WHERE team_members.team_id = items.team_id \
-                             AND team_members.member = current_setting('app.user_id', true)::uuid))"
-                    .into(),
-            ],
-            Self::OwnerOverTeams => vec![
-                "CREATE TABLE teams (id INT PRIMARY KEY)".into(),
-                format!("INSERT INTO teams (id) VALUES ({TEAM})"),
-                // `member` is declared first on purpose: the seed projects `team_id`,
-                // so a reader that took the first decoded cell instead of the
-                // projected one would pass on any table whose key came first.
-                "CREATE TABLE team_members (member UUID NOT NULL, \
-                   team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member))"
-                    .into(),
-                format!("INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{owner}')"),
-                "CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, \
-                   team_id INT NOT NULL REFERENCES teams(id), label TEXT)"
-                    .into(),
-                "ALTER TABLE items ENABLE ROW LEVEL SECURITY".into(),
-                "CREATE POLICY items_p ON items FOR SELECT USING (\
-                   owner = NULLIF(current_setting('app.user_id', true), '')::uuid)"
-                    .into(),
+            Self::CrossTable | Self::OwnerOverTeams => vec![
+                core_seed(&owner.to_string()),
+                CROSS_TABLE_PG_DDL.into(),
+                self.policies().into(),
             ],
             Self::KeyedShare => vec![
                 "CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT NOT NULL)".into(),
@@ -181,27 +158,13 @@ impl PolicyShape {
                 format!("INSERT INTO paper_shares (paper_id, viewer) VALUES (2, '{SHARE_KEY_B}')"),
             ],
             Self::SubjectSet => vec![
-                "CREATE TABLE teams (id INT PRIMARY KEY)".into(),
-                format!("INSERT INTO teams (id) VALUES ({TEAM})"),
-                // `member` is declared first on purpose: the seed projects `team_id`,
-                // so a reader that took the first decoded cell instead of the
-                // projected one would pass on any table whose key came first.
-                "CREATE TABLE team_members (member TEXT NOT NULL, \
-                   team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member))"
-                    .into(),
+                core_seed(&owner.to_string()),
+                SUBJECT_SET_PG_DDL.into(),
                 format!(
-                    "INSERT INTO team_members (team_id, member) VALUES ({TEAM}, '{SHARE_KEY}')"
+                    "INSERT INTO team_subjects (team_namespace_id, team_id, subject) \
+                     VALUES ('{TEAM_NAMESPACE}', '{TEAM}', '{SHARE_KEY}')"
                 ),
-                "CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, \
-                   team_id INT NOT NULL REFERENCES teams(id), label TEXT)"
-                    .into(),
-                "ALTER TABLE items ENABLE ROW LEVEL SECURITY".into(),
-                "CREATE POLICY items_p ON items FOR SELECT USING (\
-                   EXISTS (SELECT 1 FROM team_members \
-                           WHERE team_members.team_id = items.team_id \
-                             AND team_members.member = ANY(string_to_array(\
-                                 current_setting('app.subjects', true), ','))))"
-                    .into(),
+                SUBJECT_SET_PG_POLICIES.into(),
             ],
         }
     }
@@ -236,8 +199,8 @@ impl PolicyShape {
                 "INSERT INTO items (id, owner, label) VALUES ({n}, '{owner}', 'row-{n}{filler}')"
             ),
             Self::CrossTable | Self::OwnerOverTeams | Self::SubjectSet => format!(
-                "INSERT INTO items (id, owner, team_id, label) \
-                 VALUES ({n}, '{owner}', {TEAM}, 'row-{n}{filler}')"
+                "INSERT INTO items (id, owner, team_namespace_id, team_id, label) \
+                 VALUES ({n}, '{owner}', '{TEAM_NAMESPACE}', '{TEAM}', 'row-{n}{filler}')"
             ),
             Self::KeyedShare => {
                 format!("INSERT INTO papers (id, owner) VALUES ({n}, '{owner}{filler}')")
@@ -248,10 +211,8 @@ impl PolicyShape {
     /// The tables the publication carries.
     fn published(self) -> &'static [&'static str] {
         match self {
-            Self::Row => &["items"],
-            Self::CrossTable | Self::OwnerOverTeams | Self::SubjectSet => {
-                &["items", "team_members"]
-            }
+            Self::Row | Self::CrossTable | Self::OwnerOverTeams => &["items"],
+            Self::SubjectSet => &["items", "team_subjects"],
             Self::KeyedShare => &["papers", "paper_shares"],
         }
     }
@@ -259,10 +220,8 @@ impl PolicyShape {
     /// The tables this shape creates, in an order that drops cleanly.
     fn drop_order(self) -> &'static [&'static str] {
         match self {
-            Self::Row => &["items"],
-            Self::CrossTable | Self::OwnerOverTeams | Self::SubjectSet => {
-                &["items", "team_members", "teams"]
-            }
+            Self::Row | Self::CrossTable | Self::OwnerOverTeams => &["items"],
+            Self::SubjectSet => &["items", "team_subjects"],
             Self::KeyedShare => &["paper_shares", "papers"],
         }
     }
@@ -274,6 +233,21 @@ impl PolicyShape {
             Self::KeyedShare => "papers",
         }
     }
+}
+
+fn core_seed(owner: &str) -> String {
+    format!(
+        "DO $$ BEGIN \
+         IF NOT EXISTS (SELECT FROM users WHERE id = '{owner}') THEN {}; END IF; \
+         IF NOT EXISTS (SELECT FROM organizations WHERE namespace_id = '{TEAM_NAMESPACE}' AND id = '{}') THEN \
+         {}; {}; {}; \
+         END IF; END $$",
+        crate::standard_schema::user(owner, TEAM_NAMESPACE),
+        ORGANIZATION.id,
+        ORGANIZATION.founded_by(owner),
+        ORGANIZATION.team(TEAM),
+        ORGANIZATION.team_member(TEAM, owner),
+    )
 }
 
 /// How wide the rows a load run writes are, and so how large each event's
@@ -308,23 +282,21 @@ impl RowWidth {
 pub const WIDE_FILL: usize = 8192;
 
 /// The catalog the cross-table shape serves.
-pub const CROSS_TABLE_PG_DDL: &str = "CREATE TABLE teams (id INT PRIMARY KEY);
-CREATE TABLE team_members (member UUID NOT NULL, team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member));
-CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, team_id INT NOT NULL REFERENCES teams(id), label TEXT);";
+pub const CROSS_TABLE_PG_DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, team_namespace_id UUID NOT NULL, team_id UUID NOT NULL, label TEXT, FOREIGN KEY (team_namespace_id, team_id) REFERENCES teams (namespace_id, id));";
 
 /// The cross-table catalog with members named by subject, which a share key
 /// is as well as an account.
-pub const SUBJECT_SET_PG_DDL: &str = "CREATE TABLE teams (id INT PRIMARY KEY);
-CREATE TABLE team_members (member TEXT NOT NULL, team_id INT REFERENCES teams(id), PRIMARY KEY (team_id, member));
-CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, team_id INT NOT NULL REFERENCES teams(id), label TEXT);";
+pub const SUBJECT_SET_PG_DDL: &str = "CREATE TABLE team_subjects (team_namespace_id UUID NOT NULL, team_id UUID NOT NULL, subject TEXT NOT NULL, PRIMARY KEY (team_namespace_id, team_id, subject), FOREIGN KEY (team_namespace_id, team_id) REFERENCES teams (namespace_id, id));
+CREATE TABLE items (id INT PRIMARY KEY, owner UUID NOT NULL, team_namespace_id UUID NOT NULL, team_id UUID NOT NULL, label TEXT, FOREIGN KEY (team_namespace_id, team_id) REFERENCES teams (namespace_id, id));";
 
 /// The cross-table policy: membership of the row's team, which is not in the
 /// row.
 pub const CROSS_TABLE_PG_POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY items_p ON items FOR SELECT USING (
   EXISTS (SELECT 1 FROM team_members
-          WHERE team_members.team_id = items.team_id
-            AND team_members.member = current_setting('app.user_id', true)::uuid)
+          WHERE team_members.team_namespace_id = items.team_namespace_id
+            AND team_members.team_id = items.team_id
+            AND team_members.user_id = current_setting('app.user_id', true)::uuid)
 );";
 
 /// An owner-only policy over the cross-table catalog, for the intersection
@@ -355,9 +327,10 @@ CREATE POLICY papers_p ON papers FOR SELECT USING (
 /// identity, which is how a share key reaches rows nobody owns.
 pub const SUBJECT_SET_PG_POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY items_p ON items FOR SELECT USING (
-  EXISTS (SELECT 1 FROM team_members
-          WHERE team_members.team_id = items.team_id
-            AND team_members.member = ANY(string_to_array(current_setting('app.subjects', true), ',')))
+  EXISTS (SELECT 1 FROM team_subjects
+          WHERE team_subjects.team_namespace_id = items.team_namespace_id
+            AND team_subjects.team_id = items.team_id
+            AND team_subjects.subject = ANY(string_to_array(current_setting('app.subjects', true), ',')))
 );";
 /// How long one live patch may take to arrive before the run is declared hung.
 const LIVE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -417,7 +390,7 @@ async fn run_through(
     shape: PolicyShape,
     executor: Executor,
 ) -> FanoutRun {
-    let server = provision_with(fixture, shape, executor, None, None).await;
+    let server = provision_with(fixture, shape, executor, None, std::convert::identity).await;
     let mut clients = connect_subscribers(&server, subscribers).await;
     tokio::time::sleep(ROUTE_SETTLE).await;
 
@@ -646,7 +619,7 @@ pub async fn outage_fixture(fixture: &Fixture) -> (Server, Arc<AtomicBool>) {
         PolicyShape::Row,
         Executor::Reachable(Arc::clone(&reachable)),
         None,
-        None,
+        std::convert::identity,
     )
     .await;
     (server, reachable)
@@ -664,7 +637,7 @@ pub async fn keyed_share_fixture(fixture: &Fixture) -> Server {
         PolicyShape::KeyedShare,
         Executor::Shipped,
         None,
-        None,
+        std::convert::identity,
     )
     .await
 }
@@ -677,7 +650,14 @@ pub async fn keyed_share_fixture(fixture: &Fixture) -> Server {
 /// provisions the stack and writes nothing beyond the seed row, leaving the
 /// caller to own its rows and their owners.
 pub async fn visibility_fixture(fixture: &Fixture) -> Server {
-    provision_with(fixture, PolicyShape::Row, Executor::Shipped, None, None).await
+    provision_with(
+        fixture,
+        PolicyShape::Row,
+        Executor::Shipped,
+        None,
+        std::convert::identity,
+    )
+    .await
 }
 
 /// A server whose policy reads another table: `items` is visible to a member of
@@ -690,7 +670,7 @@ pub async fn cross_table_visibility_fixture(fixture: &Fixture) -> Server {
         PolicyShape::CrossTable,
         Executor::Shipped,
         None,
-        None,
+        std::convert::identity,
     )
     .await
 }
@@ -700,12 +680,21 @@ pub async fn cross_table_visibility_fixture(fixture: &Fixture) -> Server {
 /// pairing, and the snapshot source knows the publication, which is the
 /// binary's wiring exactly (R27).
 pub async fn membership_term_fixture(fixture: &Fixture) -> Server {
+    membership_term_fixture_with(fixture, SessionConfig::new()).await
+}
+
+/// [`membership_term_fixture`] whose sessions run under `session`.
+pub async fn membership_term_fixture_with(fixture: &Fixture, session: SessionConfig) -> Server {
     provision_with(
         fixture,
         PolicyShape::CrossTable,
         Executor::Shipped,
         Some(caller_mapping()),
-        None,
+        |config| {
+            config
+                .with_session(session)
+                .with_kind_roles(connetto_core::KindRoles::defaults().clone())
+        },
     )
     .await
 }
@@ -720,7 +709,7 @@ pub async fn subject_set_term_fixture_guarded(
         PolicyShape::SubjectSet,
         Executor::Shipped,
         Some(caller_mapping()),
-        Some(guard),
+        |config| config.with_guard(guard),
     )
     .await
 }
@@ -733,7 +722,7 @@ pub async fn subject_set_term_fixture(fixture: &Fixture) -> Server {
         PolicyShape::SubjectSet,
         Executor::Shipped,
         Some(caller_mapping()),
-        None,
+        std::convert::identity,
     )
     .await
 }
@@ -746,7 +735,7 @@ pub async fn term_over_owner_fixture(fixture: &Fixture) -> Server {
         PolicyShape::OwnerOverTeams,
         Executor::Shipped,
         Some(caller_mapping()),
-        None,
+        std::convert::identity,
     )
     .await
 }
@@ -768,7 +757,14 @@ pub fn caller_mapping() -> CallerMappings {
 }
 
 async fn provision(fixture: &Fixture, shape: PolicyShape) -> Server {
-    provision_with(fixture, shape, Executor::Shipped, None, None).await
+    provision_with(
+        fixture,
+        shape,
+        Executor::Shipped,
+        None,
+        std::convert::identity,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -783,7 +779,7 @@ async fn provision_with(
     shape: PolicyShape,
     executor: Executor,
     caller: Option<CallerMappings>,
-    guard: Option<Arc<RequestGuard>>,
+    configure: impl FnOnce(ServerConfig) -> ServerConfig,
 ) -> Server {
     let mut statements: Vec<String> = shape
         .drop_order()
@@ -802,13 +798,14 @@ async fn provision_with(
     let borrowed: Vec<&str> = statements.iter().map(String::as_str).collect();
     fixture.setup(&borrowed).await;
     fixture.setup_roles(crate::FIXTURE_ROLES).await;
-    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated TO r0_reader WITH INHERIT FALSE, SET TRUE").await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO r0_reader WITH INHERIT FALSE, SET TRUE").await;
     let reader_pool = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
     // Keep catalog table IDs aligned across the policy and materializer.
     let engine_ddl = crate::engine_ddl(shape.ddl());
     let snapshot = PgSnapshotSource::from_ddl(reader_pool.clone(), &engine_ddl)
         .expect("snapshot source")
-        .with_publication(PUBLICATION);
+        .with_publication(PUBLICATION)
+        .with_kind_roles(connetto_core::KindRoles::defaults().clone());
     let rules = Rules::of::<String, crate::ConnettoDefaults>(
         connetto_translate::Documents::new(
             shape.ddl(),
@@ -837,12 +834,8 @@ async fn provision_with(
         )
         .with_deployment(rules.deployment().clone(), Some(caller))
         .with_replication(shape.published().iter().copied());
-    let config = match guard {
-        Some(guard) => config.with_guard(guard),
-        None => config,
-    };
     spawn_server(
-        config,
+        configure(config),
         snapshot,
         auth,
         fixture.admin().clone(),

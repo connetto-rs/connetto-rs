@@ -5,7 +5,7 @@ use std::time::Duration;
 use connetto_core::messages::{BulkMessage, ControlMessage};
 use connetto_core::traits::IncomingFrame;
 use connetto_server::Position;
-use connetto_test_harness::fanout::membership_term_fixture;
+use connetto_test_harness::fanout::{ORGANIZATION, TEAM, TEAM_NAMESPACE, membership_term_fixture};
 use connetto_test_harness::{Client, Fixture, snapshot_rows};
 
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value as WireValue};
@@ -69,9 +69,16 @@ async fn a_withdrawn_grant_takes_the_row_off_the_device() {
     let fixture = Fixture::acquire().await;
     let server = membership_term_fixture(&fixture).await;
 
-    // alice is in team 1, which holds the fixture's row 0.
+    let alice_id = "f7d8be13-2a72-5104-bd02-7a5964737a91";
     fixture
-        .exec("INSERT INTO team_members (team_id, member) VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
+        .exec(&connetto_test_harness::standard_schema::user(
+            alice_id,
+            "a18f0000-0000-4000-8000-000000000011",
+        ))
+        .await;
+    fixture.exec(&ORGANIZATION.member(alice_id)).await;
+    fixture
+        .exec(&ORGANIZATION.team_member(TEAM, alice_id))
         .await;
 
     let mut alice = server.connect();
@@ -90,14 +97,14 @@ async fn a_withdrawn_grant_takes_the_row_off_the_device() {
     // the withdrawal, may still be on its way. A marker row settles it.
     let before = fixture.committed_position().await;
     fixture
-        .exec("INSERT INTO items (id, owner, team_id, label) VALUES (90, '515e93c6-3782-59db-96be-ad5b8cf872a5', 1, 'marker')")
+        .exec(&format!("INSERT INTO items (id, owner, team_namespace_id, team_id, label) VALUES (90, '515e93c6-3782-59db-96be-ad5b8cf872a5', '{TEAM_NAMESPACE}', '{TEAM}', 'marker')"))
         .await;
     settle_past(&mut alice, before).await;
 
     // The withdrawal, in the database, exactly as an application would write
     // it. Nothing tells the client directly.
     fixture
-        .exec("DELETE FROM team_members WHERE team_id = 1 AND member = 'f7d8be13-2a72-5104-bd02-7a5964737a91'")
+        .exec(&format!("DELETE FROM team_members WHERE team_namespace_id = '{TEAM_NAMESPACE}' AND team_id = '{TEAM}' AND user_id = '{alice_id}'"))
         .await;
 
     // The move takes the rows off live, and every row the device held is one

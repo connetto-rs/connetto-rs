@@ -1,17 +1,15 @@
-//! Needs Docker: the fixture starts its own Postgres.
-//!
-//! Exercises the [`ConnettoAuditSchema`] default `connetto_schema!`
-//! generates: that a deployment can create the documented table, that
-//! every `op` value survives a round trip through the Postgres enum, and that
-//! the row a share mint names and the provider a login names are preserved.
+//! PostgreSQL persistence for account and synchronization events.
 
 use std::time::Duration;
 
 use connetto_core::SessionId;
+use connetto_schema_sync::connetto_sync_events;
 use connetto_server::audit::{
-    AUTH_OP_TYPE, AuthEvent, AuthOp, ConnettoAuditSchema, pg_audit_hook, record_awaited,
+    AUTH_OP_TYPE, AuthEvent, AuthOp, ConnettoAuditSchema, SyncEvent, SyncOp, SyncStore,
+    pg_audit_hook,
 };
 use connetto_server::defaults::ConnettoDefaults;
+use connetto_server::writer_schema::SettlePath;
 use connetto_test_harness::{Fixture, PUBLICATION, SLOT, engine_ddl, start_replication_on};
 use diesel::prelude::*;
 use diesel::sql_query;
@@ -53,7 +51,7 @@ async fn reset_audit_table(pool: &Pool<AsyncPgConnection>) {
 /// fails on write, and one Postgres accepts but Rust cannot decode fails on
 /// read, so the round trip is the assertion that keeps the two in step.
 #[tokio::test]
-async fn every_auth_op_round_trips_through_postgres() {
+async fn every_audit_op_round_trips_through_postgres() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     reset_audit_table(fixture.admin()).await;
@@ -70,15 +68,8 @@ async fn every_auth_op_round_trips_through_postgres() {
         AuthOp::TokenReplayed,
         AuthOp::CapabilityMinted,
         AuthOp::PermissionChange,
-        AuthOp::ModelChange,
         AuthOp::Banned,
         AuthOp::BanLifted,
-        AuthOp::WriteForked,
-        AuthOp::WriteRedelivered,
-        AuthOp::WriteCouriered,
-        AuthOp::DataDownloaded,
-        AuthOp::DataErased,
-        AuthOp::ContentCarried,
     ];
     for op in all {
         let session = SessionId::from_uuid(uuid::Uuid::new_v4());
@@ -103,6 +94,46 @@ async fn every_auth_op_round_trips_through_postgres() {
         .unwrap_or_else(|err| panic!("read back {}: {err}", op.label()));
         assert_eq!(read, op, "{} did not round trip", op.label());
     }
+    for operation in [
+        SyncOp::WriteForked,
+        SyncOp::WriteRedelivered,
+        SyncOp::WriteCouriered,
+        SyncOp::DataDownloaded,
+        SyncOp::DataErased,
+        SyncOp::ContentCarried,
+    ] {
+        let session = SessionId::from_uuid(uuid::Uuid::new_v4());
+        let event = SyncEvent::new(
+            session,
+            Some(connetto_test_harness::ids::user("alice")),
+            operation,
+        );
+        let event = match operation {
+            SyncOp::WriteForked | SyncOp::WriteRedelivered => {
+                event.about_write(7, 1, SettlePath::Direct, SettlePath::Courier)
+            }
+            SyncOp::WriteCouriered => event
+                .about_write(7, 1, SettlePath::Courier, SettlePath::Courier)
+                .about_courier(connetto_test_harness::ids::user("bob")),
+            SyncOp::DataDownloaded => event.about_download([12; 32], 4096),
+            SyncOp::DataErased => event,
+            SyncOp::ContentCarried => event
+                .about_file(&[13; 32])
+                .about_courier(connetto_test_harness::ids::user("bob")),
+        };
+        SyncStore::record(fixture.admin(), event)
+            .await
+            .expect("insert sync event");
+        let read: SyncOp = connetto_sync_events::table
+            .filter(
+                connetto_sync_events::session_id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())),
+            )
+            .select(connetto_sync_events::operation)
+            .get_result(&mut conn)
+            .await
+            .expect("read sync operation");
+        assert_eq!(read, operation);
+    }
 }
 
 #[tokio::test]
@@ -115,38 +146,41 @@ async fn courier_receipts_are_visible_only_to_the_author_and_actual_courier() {
     let courier = connetto_test_harness::ids::user("bob");
     let unrelated = connetto_test_harness::ids::user("mallory");
     for (op, writer, seq) in [
-        (AuthOp::WriteCouriered, 7, 8),
-        (AuthOp::WriteCouriered, 7, 8),
-        (AuthOp::WriteCouriered, 7, 9),
-        (AuthOp::WriteCouriered, 7, 10),
-        (AuthOp::WriteCouriered, 17, 11),
-        (AuthOp::WriteRedelivered, 7, 12),
+        (SyncOp::WriteCouriered, 7, 8),
+        (SyncOp::WriteCouriered, 7, 8),
+        (SyncOp::WriteCouriered, 7, 9),
+        (SyncOp::WriteCouriered, 7, 10),
+        (SyncOp::WriteCouriered, 17, 11),
+        (SyncOp::WriteRedelivered, 7, 12),
     ] {
-        let mut event =
-            AuthEvent::new(SessionId::from_uuid(uuid::Uuid::new_v4()), Some(author), op)
-                .about_courier(courier);
-        event.writer = Some(writer);
-        event.seq = Some(seq);
-        diesel_async::RunQueryDsl::execute(ConnettoAudit::audit_insert(event), &mut conn)
+        let event = SyncEvent::new(SessionId::from_uuid(uuid::Uuid::new_v4()), Some(author), op);
+        let event = if op == SyncOp::WriteCouriered {
+            event
+                .about_write(writer, seq, SettlePath::Courier, SettlePath::Courier)
+                .about_courier(courier)
+        } else {
+            event.about_write(writer, seq, SettlePath::Direct, SettlePath::Courier)
+        };
+        SyncStore::record(fixture.admin(), event)
             .await
             .expect("insert audit event");
     }
     let requested = [8, 8, 9, 11, 12, 99];
     for viewer in [&author, &courier] {
-        let mut receipts = ConnettoAudit::courier_receipts(&mut conn, viewer, 7, &requested)
+        let mut receipts = SyncStore::courier_receipts(&mut conn, viewer, 7, &requested)
             .await
             .expect("read courier receipts");
         receipts.sort_unstable();
         assert_eq!(receipts, vec![8, 9]);
     }
     assert_eq!(
-        ConnettoAudit::courier_receipts(&mut conn, &author, 7, &[])
+        SyncStore::courier_receipts(&mut conn, &author, 7, &[])
             .await
             .expect("read empty request"),
         [] as [i64; 0]
     );
     assert_eq!(
-        ConnettoAudit::courier_receipts(&mut conn, &unrelated, 7, &requested)
+        SyncStore::courier_receipts(&mut conn, &unrelated, 7, &requested)
             .await
             .expect("read unrelated account"),
         [] as [i64; 0]
@@ -597,12 +631,12 @@ fn a_row_for_a_stopped_writer_is_logged_as_dropped() {
 #[tokio::test]
 async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
     type Row = (
-        Option<SessionId>,
         Option<rosetta_uuid::Uuid>,
-        AuthOp,
-        Option<String>,
+        Option<rosetta_uuid::Uuid>,
+        SyncOp,
+        Option<Vec<u8>>,
         Option<i64>,
-        Option<String>,
+        Option<rosetta_uuid::Uuid>,
     );
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
@@ -611,55 +645,55 @@ async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
 
     let session = SessionId::from_uuid(uuid::Uuid::new_v4());
     for event in [
-        AuthEvent::new(
+        SyncEvent::new(
             session,
             Some(connetto_test_harness::ids::user("anna")),
-            AuthOp::DataDownloaded,
+            SyncOp::DataDownloaded,
         )
-        .about_download("ab12", 4096),
-        AuthEvent::by_operator(
-            Some(connetto_test_harness::ids::user("anna")),
-            AuthOp::DataErased,
-            "staff:marco",
+        .about_download([12; 32], 4096),
+        SyncEvent::by_operator(
+            connetto_test_harness::ids::user("anna"),
+            SyncOp::DataErased,
+            connetto_test_harness::ids::user("marco"),
         ),
     ] {
-        diesel_async::RunQueryDsl::execute(ConnettoAudit::audit_insert(event), &mut conn)
+        SyncStore::record(fixture.admin(), event)
             .await
             .expect("insert");
     }
 
     let mut rows: Vec<Row> = diesel_async::RunQueryDsl::load(
-        auth_events::table.select((
-            auth_events::session,
-            auth_events::user_id,
-            auth_events::op,
-            auth_events::query_list_hash,
-            auth_events::archive_bytes,
-            auth_events::acted_by,
+        connetto_sync_events::table.select((
+            connetto_sync_events::session_id,
+            connetto_sync_events::user_id,
+            connetto_sync_events::operation,
+            connetto_sync_events::query_list_hash,
+            connetto_sync_events::archive_size,
+            connetto_sync_events::operator_id,
         )),
         &mut conn,
     )
     .await
     .expect("read rows");
-    rows.sort_by_key(|row| row.2.label());
+    rows.sort_by_key(|row| row.4.is_none());
     assert_eq!(
         rows,
         vec![
             (
-                Some(session),
+                Some(rosetta_uuid::Uuid::from(*session.as_uuid())),
                 Some(connetto_test_harness::ids::user("anna")),
-                AuthOp::DataDownloaded,
-                Some("ab12".to_owned()),
+                SyncOp::DataDownloaded,
+                Some(vec![12; 32]),
                 Some(4096),
                 None,
             ),
             (
                 None,
                 Some(connetto_test_harness::ids::user("anna")),
-                AuthOp::DataErased,
+                SyncOp::DataErased,
                 None,
                 None,
-                Some("staff:marco".to_owned()),
+                Some(connetto_test_harness::ids::user("marco")),
             ),
         ]
     );
@@ -672,24 +706,24 @@ async fn an_awaited_row_that_cannot_be_written_fails_the_caller() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     reset_audit_table(fixture.admin()).await;
-    let event = AuthEvent::by_operator(
-        Some(connetto_test_harness::ids::user("anna")),
-        AuthOp::DataErased,
-        "staff:marco",
-    );
+    let event = || {
+        SyncEvent::by_operator(
+            connetto_test_harness::ids::user("anna"),
+            SyncOp::DataErased,
+            connetto_test_harness::ids::user("marco"),
+        )
+    };
 
-    record_awaited::<ConnettoDefaults>(fixture.admin(), event.clone())
+    SyncStore::record(fixture.admin(), event())
         .await
         .expect("the row is written while the table exists");
     let mut conn = fixture.admin().get().await.expect("connection");
-    sql_query("DROP TABLE auth_events")
+    sql_query("DROP TABLE connetto_sync_events")
         .execute(&mut conn)
         .await
         .expect("drop");
     assert!(
-        record_awaited::<ConnettoDefaults>(fixture.admin(), event)
-            .await
-            .is_err(),
+        SyncStore::record(fixture.admin(), event()).await.is_err(),
         "a row that cannot be written is an error"
     );
 }

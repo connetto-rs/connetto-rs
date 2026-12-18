@@ -20,13 +20,13 @@ use super::support::SharedKeys;
 
 const SCHEMA: &str = "-- connetto:major 1
 CREATE TABLE tags (id INT PRIMARY KEY, label TEXT NOT NULL);
-CREATE TABLE team_members (id INT PRIMARY KEY, order_id INT);
+CREATE TABLE crew_members (id INT PRIMARY KEY, order_id INT);
 CREATE TABLE orders (id INT PRIMARY KEY, quantity INT);";
 const TAGS: &str = "SELECT * FROM tags";
 const ORDERS: &str = "SELECT * FROM orders";
 const TERM: &str =
-    "SELECT * FROM orders WHERE id IN (SELECT order_id FROM team_members WHERE id > 0)";
-const LABEL: &str = "connetto-membership:team_members";
+    "SELECT * FROM orders WHERE id IN (SELECT order_id FROM crew_members WHERE id > 0)";
+const LABEL: &str = "connetto-membership:crew_members";
 /// The holder of an identity's unsent writes.
 const UNSENT: &str = "connetto-unsent";
 
@@ -39,7 +39,7 @@ fn schema() -> SyncSchema {
                 connetto_test_harness::FIXTURE_ROLES,
                 connetto_test_harness::FIXTURE_READER,
             ),
-            &["tags", "team_members"],
+            &["tags", "crew_members"],
         )
         .expect("translate the shared tables"),
     )
@@ -319,18 +319,18 @@ async fn a_shared_membership_row_is_held_under_its_identitys_label() {
         .control(
             ControlMessage::MembershipOpened(MembershipOpened {
                 sub_id: LABEL.to_owned(),
-                member_table: "team_members".to_owned(),
+                member_table: "crew_members".to_owned(),
             }),
             "the membership notice",
             |event| matches!(event, ClientEvent::MembershipOpened { .. }),
         )
         .await;
     alice
-        .snapshot(LABEL, vec![inserts("team_members", &[10])])
+        .snapshot(LABEL, vec![inserts("crew_members", &[10])])
         .await;
     assert_eq!(
         store(&mut alice.conn),
-        stored(&[("alice", LABEL, "team_members", &[10])])
+        stored(&[("alice", LABEL, "crew_members", &[10])])
     );
     alice.conn.unsubscribe("t").await.unwrap();
     assert!(store(&mut alice.conn).is_empty());

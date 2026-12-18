@@ -18,7 +18,7 @@ use subql::{PgCommit, PgCommitPosition};
 
 use super::durable_boot::{ITEMS, SLOT, SYSTEM, compiler, earlier_process, live, retired};
 use super::durable_ingest::insert;
-use super::durable_store::{commit, fresh, owner};
+use super::durable_store::{commit, fresh, major_of, owner};
 
 /// Owners whose live set a test changes, or an authorization service that cannot answer while it is `None`.
 #[derive(Clone)]
@@ -52,7 +52,7 @@ async fn changed(fixture: &Fixture, log: &str) -> (PgDurableStore, DurableHost, 
     let owners = Owners(Arc::new(Mutex::new(None)));
     owners.set(Some(&[1, 2]));
     let mut host = DurableHost::new(
-        PgDurableStore::new(fixture.admin().clone(), log),
+        PgDurableStore::new(fixture.admin().clone(), major_of(log)),
         SLOT,
         Arc::new(owners.clone()),
     );
@@ -197,7 +197,7 @@ async fn a_call_after_a_revision_conflict_applies_to_the_stored_receipt() {
     owners.set(Some(&[1]));
     let mut hosts = [(); 2].map(|()| {
         DurableHost::new(
-            PgDurableStore::new(fixture.admin().clone(), log),
+            PgDurableStore::new(fixture.admin().clone(), major_of(log)),
             SLOT,
             Arc::new(owners.clone()),
         )

@@ -107,3 +107,11 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# Build scripts translate the deployments over connetto-schema's core, which
+# takes minutes unoptimised.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3

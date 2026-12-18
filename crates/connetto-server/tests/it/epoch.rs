@@ -1,14 +1,13 @@
 //! R70 decision 8: the recorded cluster against the one the database reports.
 
-use connetto_server::epoch::{EPOCH_DDL, Epoch, compare, record};
+use connetto_server::epoch::{Epoch, compare, record};
 use connetto_test_harness::{Fixture, exec};
 
 #[tokio::test]
 async fn a_changed_cluster_stays_changed_until_it_is_recorded() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin();
-    exec(pool, "DROP TABLE IF EXISTS connetto_epoch").await;
-    exec(pool, EPOCH_DDL).await;
+    exec(pool, "DELETE FROM connetto_epoch").await;
 
     assert_eq!(compare(pool, 7).await.expect("compare"), Epoch::First);
     assert_eq!(

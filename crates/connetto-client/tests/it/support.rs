@@ -586,6 +586,44 @@ CREATE POLICY notes_select ON notes
     USING (team_id IN (SELECT team_id FROM members));
 ";
 
+/// [`TEAM_NOTES`] with the `notes` policy reading `members` through a
+/// `SECURITY DEFINER` helper, which the replica runs as a statement of its
+/// own.
+pub const TEAM_NOTES_THROUGH_HELPER: &str = "-- connetto:major 1
+CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+
+CREATE TABLE members (
+    id BIGINT PRIMARY KEY,
+    team_id TEXT NOT NULL
+);
+
+ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY members_select ON members FOR SELECT USING (true);
+
+CREATE POLICY members_insert ON members FOR INSERT WITH CHECK (true);
+
+CREATE TABLE notes (
+    id BIGINT PRIMARY KEY,
+    team_id TEXT NOT NULL
+);
+
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION member_teams() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT m.team_id FROM public.members m
+$$;
+
+ALTER FUNCTION member_teams() OWNER TO helper_owner;
+
+GRANT SELECT ON members TO helper_owner;
+
+CREATE POLICY notes_select ON notes
+    FOR SELECT
+    USING (team_id IN (SELECT member_teams()));
+";
+
 /// The schema the translation of `document` builds.
 pub fn translated(document: &str) -> SyncSchema {
     SyncSchema::new(
@@ -612,6 +650,91 @@ pub fn team_row(table: &str, id: i64, team: &str) -> Insert<SimpleTable, String,
     .expect("set team_id")
 }
 
+/// The `notes` table of [`TEAM_NOTES`] as an application reads it.
+pub mod team {
+    diesel::table! {
+        notes (id) {
+            id -> BigInt,
+            team_id -> Text,
+        }
+    }
+}
+
+/// The whole-table subscription a replica of [`TEAM_NOTES`] sends for the
+/// table the `notes` policy reads.
+pub const MEMBERS: &str = r#"SELECT * FROM "members""#;
+
+/// The bound on awaiting a frame the client sends.
+const SENT_BOUND: Duration = Duration::from_secs(10);
+
+/// The `count`th subscription the client sent whose query `pick` accepts.
+pub async fn subscription_where(
+    script: &Script,
+    count: usize,
+    pick: impl Fn(&str) -> bool,
+) -> String {
+    tokio::time::timeout(
+        SENT_BOUND,
+        script.until_sent(count, |message| match message {
+            ControlMessage::Subscribe(subscribe) if pick(&subscribe.spec.query) => {
+                Some(subscribe.sub_id.clone())
+            }
+            _ => None,
+        }),
+    )
+    .await
+    .expect("the client sent the subscription in time")
+}
+
+/// The `count`th subscription of `query` the client sent.
+pub async fn subscription_of(script: &Script, query: &str, count: usize) -> String {
+    subscription_where(script, count, |sent| sent == query).await
+}
+
+/// Serve subscription `sub_id` a snapshot of `rows`.
+pub fn serve(
+    script: &Script,
+    sub_id: &str,
+    rows: impl IntoIterator<Item = Insert<SimpleTable, String, Vec<u8>>>,
+) {
+    use connetto_core::messages::{BulkMessage, SnapshotBegin, SnapshotEnd, SnapshotPatch};
+    let patchset = rows
+        .into_iter()
+        .fold(
+            PatchSet::<SimpleTable, String, Vec<u8>>::new(),
+            DiffOps::insert,
+        )
+        .build();
+    script.say(IncomingFrame::Control(ControlMessage::SnapshotBegin(
+        SnapshotBegin {
+            sub_id: sub_id.to_owned(),
+        },
+    )));
+    script.say(IncomingFrame::Bulk(BulkMessage::SnapshotPatch(
+        SnapshotPatch {
+            sub_id: sub_id.to_owned(),
+            patchset_zstd: zstd::encode_all(patchset.as_slice(), 3).expect("compress"),
+        },
+    )));
+    script.say(IncomingFrame::Control(ControlMessage::SnapshotEnd(
+        SnapshotEnd {
+            sub_id: sub_id.to_owned(),
+            cursor: connetto_core::Cursor::new(vec![1]),
+        },
+    )));
+}
+
+/// Serve a replica of [`TEAM_NOTES`] notes of teams `a` and `b`, then a
+/// membership of team `a` alone.
+pub fn serve_team(script: &Script, notes: &str, members: &str) {
+    serve(
+        script,
+        notes,
+        [team_row("notes", 1, "a"), team_row("notes", 2, "b")],
+    );
+    serve(script, members, [team_row("members", 1, "a")]);
+}
+
 /// A tab mirror of [`key_gated_notes`] attached to a scripted relay that has
 /// acknowledged it, its pump running.
 pub async fn relay_tab() -> (
@@ -631,16 +754,28 @@ pub async fn relay_tab_of(
     Script,
     tokio::task::JoinHandle<()>,
 ) {
+    scripted_client_of(schema.relay_mirror(), "tab").await
+}
+
+/// A client of `schema` named `client_id` attached to a scripted peer that
+/// has acknowledged it, its pump running.
+pub async fn scripted_client_of(
+    schema: SyncSchema,
+    client_id: &str,
+) -> (
+    connetto_client::ConnettoClient<Script>,
+    Script,
+    tokio::task::JoinHandle<()>,
+) {
     let script = Script::default();
     script.say(handshake_ack());
-    let mut conn =
-        connetto_client::ClientBuilder::new(schema.relay_mirror(), NeverDial::<Script>::default())
-            .with_client_id("tab")
-            .open_driven()
-            .expect("the mirror opens");
+    let mut conn = connetto_client::ClientBuilder::new(schema, NeverDial::<Script>::default())
+        .with_client_id(client_id)
+        .open_driven()
+        .expect("the replica opens");
     conn.attach(script.clone())
         .await
-        .expect("the relay acknowledges the tab");
+        .expect("the peer acknowledges the client");
     let (client, pump) = connetto_client::ConnettoClient::with_pump(conn);
     (client, script, tokio::spawn(pump))
 }

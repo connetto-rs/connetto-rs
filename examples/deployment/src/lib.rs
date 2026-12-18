@@ -29,9 +29,8 @@ pub const ROLES_SQL: &str = include_str!("../roles.sql");
 /// The role [`ROLES_SQL`] creates and the server logs in and acts as.
 pub const READER_ROLE: &str = "connetto_reader";
 
-/// The reader role's grants on connetto's own bookkeeping tables, applied
-/// after them and read by no translation.
-pub const BOOKKEEPING_SQL: &str = include_str!("../bookkeeping.sql");
+/// Apply after the reader role and audit table exist, outside translation.
+pub const SERVER_GRANTS_SQL: &str = include_str!("../server-grants.sql");
 
 /// The file server's deployment contracts, applied beside the roles.
 pub const CONTENT_SQL: &str = include_str!("../content.sql");

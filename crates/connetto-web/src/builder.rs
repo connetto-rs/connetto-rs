@@ -386,15 +386,15 @@ impl WebConfig {
         // whose tab it believes dead.
         let tab_lock = locks::hold_lock(&locks::tab_lock_name(&client_id)).await;
         let wire = format!("connetto-wire-{client_id}-boot");
-        announce_tab(&wire).await?;
+        let kind = announce_tab(&wire).await?;
         let mut first =
             MessageTransport::<BroadcastChannel>::with_peer_liveness(&wire, DB_ALIVE_LOCK)?;
         let content = self
             .content_namespace
             .map(|_| Rc::new(TabContent::new(&mut first)));
         let core = ClientBuilder::new(
-            self.schema.clone().relay_mirror(),
-            FirstThen::new(first, tab_wire_factory(client_id.clone())),
+            self.schema.clone().acting_as(kind).relay_mirror(),
+            FirstThen::new(first, tab_wire_factory(client_id.clone(), kind)),
         )
         .with_client_id(client_id.clone())
         .with_tuning(self.tuning)
@@ -441,10 +441,11 @@ macro_rules! tab_terminals {
             /// worker when this page wins the election, and start the tab's
             /// mirror of the worker's replica.
             ///
-            /// The worker states who it is signed in as and its gate to the tab,
-            /// so the mirror answers its policy views and refuses while locked as
-            /// the worker's replica does, and the tab reports its visibility to
-            /// the worker's away input.
+            /// The worker states the kind it acts as, who it is signed in as and
+            /// its gate to the tab, so the mirror opens that kind's copy, answers
+            /// its policy views and refuses while locked as the worker's replica
+            /// does, and the tab reports its visibility to the worker's away
+            /// input.
             ///
             /// # Errors
             ///

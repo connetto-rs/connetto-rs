@@ -69,7 +69,7 @@ fn rules() -> connetto_server::rules::Rules {
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ),
-        false,
+        true,
     )
     .expect("fixture rules")
 }
@@ -122,8 +122,9 @@ async fn setup(fixture: &Fixture) -> Pool<AsyncPgConnection> {
         "CREATE TABLE paper_shares (paper_id INT, viewer TEXT, PRIMARY KEY (paper_id, viewer))",
         "INSERT INTO papers VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'a'), (2, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'b'), (3, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'c')",
         "GRANT USAGE ON SCHEMA public TO app_reader",
-        "GRANT SELECT ON papers TO app_reader",
-        "GRANT SELECT, INSERT, DELETE ON paper_shares TO app_reader",
+        "GRANT SELECT ON papers TO app_reader, anon, authenticated, bot_installation, bot, delegated",
+        "GRANT SELECT, INSERT, DELETE ON paper_shares \
+         TO app_reader, anon, authenticated, bot_installation, bot, delegated",
     ];
     for statement in statements {
         AsyncRunQueryDsl::execute(sql_query(statement), &mut *conn)
@@ -253,7 +254,9 @@ async fn a_capability_grants_exactly_its_relations_and_nothing_else() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
     let auth = authorization(reader.clone());
-    let source = PgSnapshotSource::from_ddl(reader, CATALOG_DDL).expect("build snapshot source");
+    let source =
+        PgSnapshotSource::from_ddl(reader, &connetto_test_harness::engine_ddl(CATALOG_DDL))
+            .expect("build snapshot source");
 
     // No identity and no key: the deployment's policy shows a stranger nothing.
     let stranger = caller(None, &[]);
@@ -288,7 +291,9 @@ async fn a_signed_in_caller_holding_a_key_sees_exactly_the_union() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
     let auth = authorization(reader.clone());
-    let source = PgSnapshotSource::from_ddl(reader, CATALOG_DDL).expect("build snapshot source");
+    let source =
+        PgSnapshotSource::from_ddl(reader, &connetto_test_harness::engine_ddl(CATALOG_DDL))
+            .expect("build snapshot source");
 
     // Alice alone sees her own paper.
     let alone = caller(Some("alice"), &[]);
@@ -312,7 +317,11 @@ async fn deleting_the_relation_removes_the_access() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
     let auth = authorization(reader.clone());
-    let source = PgSnapshotSource::from_ddl(reader.clone(), CATALOG_DDL).expect("build source");
+    let source = PgSnapshotSource::from_ddl(
+        reader.clone(),
+        &connetto_test_harness::engine_ddl(CATALOG_DDL),
+    )
+    .expect("build source");
     let bearer = caller(None, &[SHARED_KEY]);
     assert_eq!(visible_on_change_path(&auth, &bearer).await, vec![2]);
 
@@ -345,8 +354,8 @@ async fn a_caller_cannot_mint_a_capability_over_a_resource_it_cannot_read() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
     let auth = Arc::new(authorization(reader.clone()));
-    let rows =
-        Arc::new(PgSnapshotSource::from_ddl(reader, CATALOG_DDL).expect("build snapshot source"));
+    let ddl = connetto_test_harness::engine_ddl(CATALOG_DDL);
+    let rows = Arc::new(PgSnapshotSource::from_ddl(reader, &ddl).expect("build snapshot source"));
     let authority = Arc::new(TokenAuthority::generate(&AuthConfig::default()).expect("keypair"));
     // Every successful mint is recorded, every refusal is not. The refusals
     // below are authorization denials, which go to the log by the split in

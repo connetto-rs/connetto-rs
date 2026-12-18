@@ -45,8 +45,9 @@ fn reverse_translates_a_dialect_divergent_function() {
     // SQLite `unicode(x)` reverse-translates to Postgres `ascii(x)`, proving the
     // translation actually fires and is dialect-aware rather than a passthrough.
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE unicode(name) > 65", None)
+        .translate_subscription("SELECT * FROM t WHERE unicode(name) > 65", None)
         .expect("translate")
+        .sql
         .to_lowercase();
     assert!(
         pg.contains("ascii"),
@@ -61,8 +62,9 @@ fn reverse_translates_a_dialect_divergent_function() {
 #[test]
 fn translates_plain_placeholders_to_numbered_parameters() {
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE amount > ? AND name = ?", None)
-        .expect("translate");
+        .translate_subscription("SELECT * FROM t WHERE amount > ? AND name = ?", None)
+        .expect("translate")
+        .sql;
     assert!(
         pg.contains("$1") && pg.contains("$2"),
         "bare placeholders number in textual order, got {pg}"
@@ -76,8 +78,9 @@ fn translates_plain_placeholders_to_numbered_parameters() {
 #[test]
 fn numbered_placeholders_keep_their_index_and_may_repeat() {
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE amount > ?1 AND id < ?1", None)
-        .expect("translate");
+        .translate_subscription("SELECT * FROM t WHERE amount > ?1 AND id < ?1", None)
+        .expect("translate")
+        .sql;
     assert_eq!(
         pg.matches("$1").count(),
         2,
@@ -90,8 +93,9 @@ fn mixed_placeholders_follow_the_sqlite_assignment_rule() {
     // A bare `?` takes one greater than the largest index assigned so far, so
     // `?` after `?2` becomes `$3`.
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE amount > ?2 AND id < ?", None)
-        .expect("translate");
+        .translate_subscription("SELECT * FROM t WHERE amount > ?2 AND id < ?", None)
+        .expect("translate")
+        .sql;
     assert!(
         pg.contains("$2") && pg.contains("$3"),
         "bare placeholder numbers past the explicit one, got {pg}",
@@ -101,8 +105,9 @@ fn mixed_placeholders_follow_the_sqlite_assignment_rule() {
 #[test]
 fn placeholder_inside_string_literal_is_not_a_bind() {
     let pg = materializer()
-        .translate_subscription_sql("SELECT * FROM t WHERE name = '?'", None)
-        .expect("translate");
+        .translate_subscription("SELECT * FROM t WHERE name = '?'", None)
+        .expect("translate")
+        .sql;
     assert!(
         pg.contains("'?'"),
         "a question mark inside a string literal is data, got {pg}",
@@ -194,6 +199,37 @@ fn register_sqlite_accepts_a_blob_bind() {
             ReadBudget::new(core::time::Duration::from_secs(5)),
         )
         .expect("a BLOB bind registers");
+    assert!(matches!(row.registration, Registration::Row(_)));
+}
+
+/// A replica stores a `uuid` as sixteen bytes, which is what the client binds,
+/// so the registration has to read the bind as the `uuid` it stands for.
+#[test]
+fn register_sqlite_reads_a_uuid_blob_bind_as_the_uuid() {
+    const DDL: &str = "CREATE TABLE u (id UUID PRIMARY KEY, name TEXT);";
+    let mut mat: Materializer<_, _, NoConnector> = Materializer::builder(DDL)
+        .with_write_catalog(RuntimeWritableCatalog::default())
+        .with_caller(
+            CallerMappings::of::<String>(
+                connetto_test_harness::FIXTURE_READER,
+                connetto_core::KindRoles::defaults(),
+                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+            )
+            .expect("the deployment description builds"),
+        )
+        .with_read_connector(NoConnector)
+        .build()
+        .expect("the catalog parses");
+    let id = uuid::Uuid::from_u128(7);
+    let row = mat
+        .register_sqlite(
+            1,
+            person(),
+            "SELECT * FROM u WHERE id = ?",
+            &[SqliteValue::Blob(id.as_bytes().to_vec())],
+            ReadBudget::new(core::time::Duration::from_secs(5)),
+        )
+        .expect("a uuid blob bind registers");
     assert!(matches!(row.registration, Registration::Row(_)));
 }
 
@@ -301,8 +337,9 @@ fn every_aggregate_survives_the_reverse_translation() {
     ] {
         let query = format!("SELECT {name}(amount) FROM t");
         let pg = mat
-            .translate_subscription_sql(&query, None)
-            .unwrap_or_else(|err| panic!("{name} has to survive the translation: {err}"));
+            .translate_subscription(&query, None)
+            .unwrap_or_else(|err| panic!("{name} has to survive the translation: {err}"))
+            .sql;
         assert!(
             pg.to_uppercase().contains(name),
             "{name} should reach Postgres under its own name, got {pg}"
@@ -337,8 +374,9 @@ fn the_subject_set_reach_reverses_to_the_membership_it_came_from() {
         .expect("the catalog parses");
     let reach = subject_set_reach("current_app_subjects", "member", ',');
     let pg = materializer
-        .translate_subscription_sql(&format!("SELECT * FROM members WHERE {reach}"), None)
-        .expect("the mirror's own spelling has to translate");
+        .translate_subscription(&format!("SELECT * FROM members WHERE {reach}"), None)
+        .expect("the mirror's own spelling has to translate")
+        .sql;
     assert!(
         pg.contains("member = ANY(string_to_array(current_setting('app.subjects'), ','))"),
         "the reach has to read back as the membership it stands for, got {pg}"

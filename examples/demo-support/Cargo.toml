@@ -24,7 +24,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # One strongly typed `rosetta_uuid::Uuid` that maps to SQLite BLOB and Postgres
 # uuid from a single schema, minted with the browser CSPRNG through getrandom's
 # wasm_js backend on wasm.
-rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite", "serde"], optional = true }
+rosetta-uuid = { version = "0.2.0", features = ["serde"] }
 thiserror = { version = "2", optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 # The nearby panel's offer drawn as a QR code (R76 decision 23).
@@ -41,11 +41,13 @@ client = [
   "dep:connetto-core",
   "dep:connetto-demo-deployment",
   "dep:connetto-file-core",
+  "dep:connetto-schema",
   "dep:connetto-translate",
   "dep:diesel",
   "dep:image",
   "dep:js-sys",
-  "dep:rosetta-uuid",
+  "rosetta-uuid/diesel",
+  "rosetta-uuid/sqlite",
   "dep:thiserror",
   "dep:tracing",
 ]
@@ -78,7 +80,7 @@ device-identity = [
 peer = ["client", "connetto-client/peer", "connetto-file-client?/peer", "dep:qrcode"]
 # The browser platform, meaning the transport, the leader election, the relay
 # hub and the DB worker, reached through its WebClientBuilder.
-web = ["client", "dep:connetto-web", "dep:serde_json", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+web = ["client", "dep:connetto-web", "dep:serde_json", "dep:uuid", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
 
 # The browser clock and random source the wasm client reads, and the browser
 # platform behind the `web` feature.
@@ -86,6 +88,9 @@ web = ["client", "dep:connetto-web", "dep:serde_json", "dep:wasm-bindgen", "dep:
 connetto-client = { path = "../../crates/connetto-client", default-features = false, optional = true }
 connetto-web = { path = "../../crates/connetto-web", optional = true }
 js-sys = { version = "0.3", optional = true }
+# The core rows the standalone browser build seeds into its own store.
+connetto-schema = { workspace = true, features = ["sqlite"], optional = true }
+uuid = { version = "1", default-features = false, features = ["v5"], optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 # `Blob` and `Url` back the export download, `BroadcastChannel` the
@@ -127,6 +132,9 @@ manganis = { version = "0.7.10", optional = true }
 # version they present at handshake.
 [build-dependencies]
 connetto-translate = { path = "../../crates/connetto-translate", optional = true }
+# connetto-schema's core SQL, which the replica holds beneath the deployment's
+# tables. Without the models, which the schema step never reads.
+connetto-schema = { git = "https://github.com/connetto-rs/connetto-schema", branch = "main", default-features = false, optional = true }
 
 [dev-dependencies]
 rmp-serde = "1.3"

@@ -231,6 +231,13 @@ impl SyncSchema {
         }
     }
 
+    /// The most arguments any function call in this copy's statements
+    /// passes, which the replica connection admits.
+    #[must_use]
+    pub fn function_args(&self) -> usize {
+        self.copy().function_args()
+    }
+
     /// Which caller settings the deployment's policies may find unset, which
     /// decides what an absent caller half renders as on the replica.
     #[must_use]
@@ -343,6 +350,11 @@ fn policy_tables_of(copy: &ReplicaCopy) -> PolicyTables {
         copy.policy_views().iter().cloned(),
     );
     tables.helper_tables = copy.helper_tables().to_vec();
+    tables.helpers = copy
+        .helper_functions()
+        .iter()
+        .map(|function| (function.name.clone(), function.body.clone()))
+        .collect();
     tables
 }
 

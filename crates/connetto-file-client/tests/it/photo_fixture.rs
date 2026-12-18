@@ -87,6 +87,7 @@ pub const DEPLOYMENT: &[&str] = &[
     "ALTER TABLE photos REPLICA IDENTITY FULL",
     "GRANT USAGE ON SCHEMA public TO app_writer",
     "GRANT USAGE ON SCHEMA public TO file_reader",
+    "GRANT connetto_sync_service TO app_writer, file_reader",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON photos TO app_writer",
     "GRANT SELECT, UPDATE ON photos TO file_reader",
     "GRANT SELECT ON _cfs_manifests TO file_reader",
@@ -104,10 +105,10 @@ pub const DEPLOYMENT: &[&str] = &[
        UPDATE public.photos SET content_state = p_new_state WHERE content_id = p_file_id; \
        RETURN p_file_id; END; $$",
     "GRANT EXECUTE ON FUNCTION connetto_set_content_state TO file_reader",
-    "CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA) \
-     RETURNS TEXT LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ \
-       SELECT CASE WHEN count(DISTINCT p.owner) = 1 THEN min(p.owner) END \
-       FROM public.photos p WHERE p.content_id = p_file_id \
+    "CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA) \
+     RETURNS UUID LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ \
+       SELECT CASE WHEN count(DISTINCT p.owner) = 1 THEN min(p.owner)::uuid END \
+       FROM public.photos p WHERE p.content_id = target \
      $$",
     "GRANT EXECUTE ON FUNCTION connetto_file_owner TO file_reader",
     "GRANT EXECUTE ON FUNCTION connetto_file_owner TO app_writer",
@@ -164,10 +165,7 @@ where
 /// contracts, and the roles each side connects as.
 pub async fn provision(fixture: &Fixture) {
     fixture
-        .setup(&[
-            "DROP TABLE IF EXISTS photos CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled CASCADE",
-        ])
+        .setup(&["DROP TABLE IF EXISTS photos CASCADE"])
         .await;
     for statement in split_statements(connetto_file_server::DEPLOYMENT_DDL) {
         fixture.exec(&statement).await;
@@ -175,13 +173,8 @@ pub async fn provision(fixture: &Fixture) {
     for statement in DEPLOYMENT {
         fixture.exec(statement).await;
     }
-    connetto_test_harness::provision_writers(fixture.admin()).await;
     fixture
-        .setup(&[
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers, _connetto_courier_notices TO app_writer",
-            "GRANT USAGE ON SEQUENCE _connetto_courier_notices_id_seq TO app_writer",
-        ])
+        .exec("GRANT connetto_sync_service TO app_writer")
         .await;
 }
 

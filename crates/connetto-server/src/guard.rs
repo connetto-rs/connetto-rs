@@ -185,6 +185,7 @@ pub struct RequestGuard {
     bans: Option<BanList>,
     enforcement: Option<Arc<dyn EnforcementPolicy>>,
     audit: OnceLock<AuditHook>,
+    sync: OnceLock<crate::audit::SyncHook>,
     close: OnceLock<PersonCloseHook>,
     banned: OnceLock<Arc<dyn BannedSessions>>,
     reader: Option<ReaderGate>,
@@ -229,6 +230,7 @@ impl RequestGuard {
             bans: None,
             enforcement: None,
             audit: OnceLock::new(),
+            sync: OnceLock::new(),
             close: OnceLock::new(),
             banned: OnceLock::new(),
             reader: None,
@@ -306,6 +308,17 @@ impl RequestGuard {
     pub(crate) fn record(&self, event: AuthEvent) {
         if let Some(audit) = self.audit.get() {
             audit(event);
+        }
+    }
+
+    /// Attaches the synchronization event sink once.
+    pub fn set_sync_hook(&self, hook: crate::audit::SyncHook) {
+        let _ = self.sync.set(hook);
+    }
+
+    pub(crate) fn record_sync(&self, event: crate::audit::SyncEvent) {
+        if let Some(sync) = self.sync.get() {
+            sync(event);
         }
     }
 

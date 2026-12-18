@@ -8380,7 +8380,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn the_snapshot_scratch_database_attaches_through_a_window() {
         let mut conn = seeded("under lockdown");
-        connetto_client::harden::harden_replica_connection(&mut conn).expect("harden");
+        connetto_client::harden::harden_replica_connection(&mut conn, 0).expect("harden");
         assert_eq!(
             conn.get_limit(diesel::sqlite::SqliteLimit::Attached),
             0,

@@ -3,9 +3,7 @@
 //! served with `trunk serve standalone.html` from `examples/leptos-demo`.
 
 use connetto_demo_support as support;
-use connetto_demo_support::standalone::{
-    LEADER_LOCK, TEAM, TEAMMATE, VISITOR, author_name, visitor_id,
-};
+use connetto_demo_support::standalone::{LEADER_LOCK, TEAMMATE, VISITOR, author_name, visitor_id};
 use connetto_leptos::use_live;
 use connetto_web::builder::{AttachedTab, TabTopology, WebClientBuilder};
 use connetto_web::workers::WorkerBootstrap;
@@ -53,7 +51,7 @@ fn StandalonePage(tab: AttachedTab) -> impl IntoView {
     let notes = use_live(
         &tab.client,
         support::TeamNotesFor {
-            team: TEAM.to_owned(),
+            team: support::standalone::team_identity(),
         },
         connetto_client::Lifetime::Element,
     );

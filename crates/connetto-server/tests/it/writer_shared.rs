@@ -5,10 +5,11 @@ use std::time::SystemTime;
 
 use connetto_core::SessionId;
 use connetto_core::device_cert::{AttestationLevel, KeyId};
-use connetto_server::defaults::{_connetto_writers, ConnettoDefaults};
+use connetto_schema_sync::connetto_writers;
+use connetto_server::defaults::ConnettoDefaults;
 use connetto_server::device_cert::{DeviceCertConfig, DeviceEnrolment, Enrolment, EnrolmentStore};
 use connetto_server::{AuthService, DefaultAuthHooks, RuntimeWritableCatalog};
-use connetto_test_harness::{Fixture, provision_writers};
+use connetto_test_harness::Fixture;
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
@@ -38,15 +39,11 @@ diesel::table! {
 pub(super) async fn seed_notes(fixture: &Fixture) {
     fixture
         .setup(&[
+            "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices RESTART IDENTITY CASCADE",
             "DROP TABLE IF EXISTS notes CASCADE",
-            "DROP TABLE IF EXISTS _connetto_settled",
-            "DROP TABLE IF EXISTS _connetto_session_writers",
-            "DROP TABLE IF EXISTS _connetto_courier_notices",
-            "DROP TABLE IF EXISTS _connetto_writers",
             "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT, edited_at TEXT)",
         ])
         .await;
-    provision_writers(fixture.admin()).await;
     let mut conn = fixture.admin().get().await.expect("admin connection");
     diesel::insert_into(notes::table)
         .values((
@@ -120,9 +117,9 @@ pub(super) fn update_changeset(
 /// The writer number a device key bound to.
 pub(super) async fn writer_for_key(pool: &Pool<AsyncPgConnection>, key_id: [u8; 32]) -> i64 {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(key_id.to_vec()))
-        .select(_connetto_writers::writer)
+    connetto_writers::table
+        .filter(connetto_writers::device_key.eq(key_id.to_vec()))
+        .select(connetto_writers::id)
         .get_result(&mut *conn)
         .await
         .expect("read the device writer")

@@ -20,9 +20,9 @@ use connetto_client::{
     WriterRef, provisional::ProvisionalState,
 };
 use connetto_core::exchange::Verdict;
-use connetto_server::audit::AuthOp;
+use connetto_schema_sync::{connetto_sync_events, connetto_writers};
+use connetto_server::audit::SyncOp;
 use connetto_server::authn::identity::deterministic_uuid;
-use connetto_server::defaults::{_connetto_writers, auth_events};
 use connetto_test_harness::stack::{
     DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, provision_enrolment_tables,
     spawn_server, wait_until_closed,
@@ -311,9 +311,12 @@ async fn run_restore() {
         .expect("admin connection");
     let couriered: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
         diesel_async::RunQueryDsl::load(
-            auth_events::table
-                .filter(auth_events::op.eq(AuthOp::WriteCouriered))
-                .select((auth_events::user_id, auth_events::courier_user_id)),
+            connetto_sync_events::table
+                .filter(connetto_sync_events::operation.eq(SyncOp::WriteCouriered))
+                .select((
+                    connetto_sync_events::user_id,
+                    connetto_sync_events::courier_user_id,
+                )),
             &mut *conn,
         )
         .await
@@ -481,17 +484,18 @@ async fn wait_pending_candidate(
 /// The server's notes are alice's two, each once.
 async fn assert_server_notes(fixture: &connetto_test_harness::Fixture, alice: &str) {
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let rows: Vec<(String, Vec<u8>, String)> = diesel_async::RunQueryDsl::load(
-        team_notes::table
-            .select((team_notes::team_id, team_notes::author_id, team_notes::body))
-            .order(team_notes::body.asc()),
-        &mut *conn,
-    )
-    .await
-    .expect("read the notes");
+    let rows: Vec<(rosetta_uuid::Uuid, rosetta_uuid::Uuid, String)> =
+        diesel_async::RunQueryDsl::load(
+            team_notes::table
+                .select((team_notes::team_id, team_notes::author_id, team_notes::body))
+                .order(team_notes::body.asc()),
+            &mut *conn,
+        )
+        .await
+        .expect("read the notes");
     let rows: Vec<(String, String, String)> = rows
         .into_iter()
-        .map(|(team, author, body)| (team, uuid_text(&author), body))
+        .map(|(team, author, body)| (team_label(team), author.to_string(), body))
         .collect();
     let expected: Vec<(String, String, String)> = NOTES
         .iter()
@@ -624,13 +628,13 @@ async fn run_retired() {
     let alice_id = deterministic_uuid(&issuer, "alice").to_string();
     let bob_id = deterministic_uuid(&issuer, "bob").to_string();
     seed_roster(&provisioned.fixture, &alice_id, &bob_id).await;
-    provisioned
-        .fixture
-        .exec(&format!(
-            "INSERT INTO teams (id) VALUES ('T3'); \
-             INSERT INTO team_members (team_id, member_id) VALUES ('T3', '{alice_id}')"
-        ))
-        .await;
+    connetto_test_harness::demo::seed_team_members(
+        provisioned.fixture.admin_url(),
+        "T3",
+        &[alice_id.parse().expect("alice UUID")],
+    )
+    .await
+    .expect("seed T3");
 
     prime_watches(
         addr,
@@ -748,12 +752,13 @@ async fn run_retired() {
     // server, so only bob's replica drops it, and she writes n3 to n5.
     relay.abort();
     let _ = relay.await;
-    provisioned
-        .fixture
-        .exec(&format!(
-            "DELETE FROM team_members WHERE team_id = 'T3' AND member_id = '{alice_id}'"
-        ))
-        .await;
+    connetto_test_harness::demo::remove_team_member(
+        provisioned.fixture.admin_url(),
+        "T3",
+        &alice_id.parse().expect("alice UUID"),
+    )
+    .await
+    .expect("remove alice from T3");
     assert!(
         wait_roster(&bob, &all[..4]).await,
         "bob's replica loses alice's T3 membership"
@@ -886,9 +891,12 @@ async fn run_retired() {
         .expect("admin connection");
     let couriered: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
         diesel_async::RunQueryDsl::load(
-            auth_events::table
-                .filter(auth_events::op.eq(AuthOp::WriteCouriered))
-                .select((auth_events::user_id, auth_events::courier_user_id)),
+            connetto_sync_events::table
+                .filter(connetto_sync_events::operation.eq(SyncOp::WriteCouriered))
+                .select((
+                    connetto_sync_events::user_id,
+                    connetto_sync_events::courier_user_id,
+                )),
             &mut *conn,
         )
         .await
@@ -1120,17 +1128,18 @@ async fn assert_retired_notes(
     let until = Instant::now() + BOUND;
     loop {
         let mut conn = fixture.admin().get().await.expect("admin connection");
-        let rows: Vec<(String, Vec<u8>, String)> = diesel_async::RunQueryDsl::load(
-            team_notes::table
-                .select((team_notes::team_id, team_notes::author_id, team_notes::body))
-                .order(team_notes::body.asc()),
-            &mut *conn,
-        )
-        .await
-        .expect("read the notes");
+        let rows: Vec<(rosetta_uuid::Uuid, rosetta_uuid::Uuid, String)> =
+            diesel_async::RunQueryDsl::load(
+                team_notes::table
+                    .select((team_notes::team_id, team_notes::author_id, team_notes::body))
+                    .order(team_notes::body.asc()),
+                &mut *conn,
+            )
+            .await
+            .expect("read the notes");
         let rows: Vec<(String, String, String)> = rows
             .into_iter()
-            .map(|(team, author, body)| (team, uuid_text(&author), body))
+            .map(|(team, author, body)| (team_label(team), author.to_string(), body))
             .collect();
         let mut expected: Vec<(String, String, String)> = notes
             .iter()
@@ -1191,11 +1200,11 @@ async fn writer_row(
 ) -> Vec<WriterFacts> {
     let mut conn = fixture.admin().get().await.expect("admin connection");
     diesel_async::RunQueryDsl::load(
-        _connetto_writers::table
-            .filter(_connetto_writers::device_key.eq(device_key.to_vec()))
+        connetto_writers::table
+            .filter(connetto_writers::device_key.eq(device_key))
             .select((
-                _connetto_writers::frontier,
-                _connetto_writers::retired_at.is_not_null(),
+                connetto_writers::frontier,
+                connetto_writers::retired_at.is_not_null(),
             )),
         &mut *conn,
     )

@@ -91,12 +91,12 @@ impl Drop for PendingRegistration<'_> {
 /// admin's. `set_config` threads that identity in just before the call, inside
 /// the same transaction so the setting stays in scope.
 mod visibility {
-    use diesel::sql_types::{Array, Bytea, Nullable, Text};
+    use diesel::sql_types::{Array, Bytea, Nullable};
     diesel::define_sql_function! {
         fn connetto_visible_files(file_ids: Array<Bytea>) -> Array<Bytea>;
     }
     diesel::define_sql_function! {
-        fn connetto_file_owner(file_id: Bytea) -> Nullable<Text>;
+        fn connetto_file_owner(file_id: Bytea) -> Nullable<rosetta_uuid::sql_types::Uuid>;
     }
 }
 
@@ -111,11 +111,10 @@ use subql::backend::Postgres;
 use subql::patchset::{ApplyError, PgAdapter, apply_diffset_bytes_async_with_catalog};
 use subql::{NoRefusals, ParserDB, catalog_helpers};
 
-use crate::audit::ConnettoAuditSchema;
-use crate::capability::{BindingSettings, CallerBinding};
+use crate::capability::{BindingSettings, CallerBinding, ServiceRole, act_as};
 use crate::schema::ConnettoSchema;
 use crate::writer_schema::{
-    ConnettoWriterSchema, SettlePath, SettledOutcome, SettledRow, WriterRow, writer_secret_hash,
+    self, SettlePath, SettledOutcome, SettledRow, WriterRow, writer_secret_hash,
 };
 use connetto_core::auth::CapabilityKey;
 
@@ -487,9 +486,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         secret: &WriterSecret,
     ) -> Result<(i64, i64), WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::issue(&mut conn, user_id, session_id, writer_secret_hash(secret))
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::issue(connection, user_id, session_id, writer_secret_hash(secret)).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// The number writer `writer` of the caller issued under `secret`, absent
@@ -507,9 +509,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     ) -> Result<Option<WriterRow>, WriteError> {
         let hash = writer_secret_hash(secret);
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::by_number(&mut conn, writer, user_id, session_id, &hash)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::by_number(connection, writer, user_id, session_id, &hash).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// The device writer `device_key`, absent when none exists.
@@ -518,9 +523,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         device_key: &[u8],
     ) -> Result<Option<WriterRow>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::by_key(&mut conn, device_key)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::by_key(connection, device_key).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// Read committed courier receipts visible to the authenticated viewer.
@@ -531,7 +539,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         sequences: &[i64],
     ) -> Result<Vec<i64>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Audit::courier_receipts(&mut conn, viewer, writer, sequences)
+        crate::audit::SyncStore::courier_receipts(&mut conn, viewer, writer, sequences)
             .await
             .map_err(WriteError::from)
     }
@@ -544,9 +552,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         device_key: &[u8],
     ) -> Result<Option<(i64, i64)>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::insert_key(&mut conn, user_id, device_key)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::insert_key(connection, user_id, device_key).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// The same insert opening the row retired, the retirement of a device key
@@ -557,9 +568,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         device_key: &[u8],
     ) -> Result<Option<i64>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::insert_retired_key(&mut conn, user_id, device_key)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::insert_retired_key(connection, user_id, device_key).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// Record that the identified session `session_id` bound `writer` at
@@ -572,9 +586,13 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         frontier: i64,
     ) -> Result<(), WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::bind_session(&mut conn, session_id, writer, frontier.saturating_add(1))
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::bind_session(connection, session_id, writer, frontier.saturating_add(1))
+                .await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// Retire the writer `writer`, reporting whether this call retired it.
@@ -584,9 +602,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         device_key: Option<&[u8]>,
     ) -> Result<bool, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::mark_retired(&mut conn, writer, device_key)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::mark_retired(connection, writer, device_key).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// The settled row of `(writer, seq)`, absent when pruned or never settled.
@@ -597,9 +618,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     ) -> Result<Option<SettledRow>, WriteError> {
         let seq = seq_storage(seq)?;
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::settled(&mut conn, writer, seq)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::settled(connection, writer, seq).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// The current row a re-answered settled conflict reads fresh, under the
@@ -634,9 +658,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     pub(crate) async fn prune_settled(&self, writer: i64, seq: u64) -> Result<(), WriteError> {
         let seq = seq_storage(seq)?;
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::prune(&mut conn, writer, seq)
-            .await
-            .map_err(WriteError::from)?;
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::prune(connection, writer, seq).await
+        })
+        .await
+        .map_err(WriteError::from)?;
         Ok(())
     }
 
@@ -649,26 +676,35 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         to: i64,
     ) -> Result<Vec<(i64, crate::writer_schema::SettledRow)>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::settled_range(&mut conn, writer, from, to)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::settled_range(connection, writer, from, to).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// Drop every settled row of `writer`.
     pub(crate) async fn prune_writer(&self, writer: i64) -> Result<(), WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::prune_all(&mut conn, writer)
-            .await
-            .map_err(WriteError::from)?;
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::prune_all(connection, writer).await
+        })
+        .await
+        .map_err(WriteError::from)?;
         Ok(())
     }
 
     /// Every device writer, the sweep's input.
     pub(crate) async fn device_writers(&self) -> Result<Vec<(i64, Option<Vec<u8>>)>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::device_writers(&mut conn)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::device_writers(connection).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// Probe conflicts, apply one upload, and settle its sequence in the same
@@ -699,14 +735,13 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
             .map_err(|err| WriteError::Backend(format!("decompress: {err}")))?;
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
         let binding = CallerBinding::of(caller, &self.binding);
-        let expected = plan.ops.len();
-        let catalog = &self.catalog;
         let mut registration = PendingRegistration::new(pending_writes);
         let pending = &mut registration;
         let outcome = conn
             .transaction::<WriteOutcome, CommitError, _>(async move |c| {
-                let applied = SettledOutcome::Applied.json();
-                let reserved = D::Writers::settle(
+                act_as(c, ServiceRole::Sync).await?;
+                let applied = SettledOutcome::Applied;
+                let reserved = writer_schema::settle(
                     c,
                     settle.writer,
                     seq,
@@ -717,7 +752,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                 )
                 .await?;
                 if !reserved {
-                    let row = D::Writers::settled(c, settle.writer, seq)
+                    let row = writer_schema::settled(c, settle.writer, seq)
                         .await?
                         .ok_or(diesel::result::Error::NotFound)?;
                     return Ok(WriteOutcome::Settled(Settlement {
@@ -727,12 +762,9 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                     }));
                 }
                 if let Some(row) = Self::reserve_original(c, original, &applied).await? {
-                    let text = std::str::from_utf8(&row.outcome).map_err(|err| {
-                        diesel::result::Error::DeserializationError(Box::new(err))
-                    })?;
-                    D::Writers::settle_outcome(c, settle.writer, seq, text).await?;
-                    Self::courier_notice(c, settle, seq, text).await?;
-                    if !D::Writers::advance(c, settle.writer, seq, &settle.entry_hash).await? {
+                    writer_schema::settle_outcome(c, settle.writer, seq, &row.outcome).await?;
+                    Self::courier_notice(c, settle, seq, &row.outcome).await?;
+                    if !writer_schema::advance(c, settle.writer, seq, &settle.entry_hash).await? {
                         return Err(CommitError::Frontier);
                     }
                     return Ok(WriteOutcome::Settled(Settlement {
@@ -742,7 +774,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                     }));
                 }
                 binding.apply(c).await?;
-                crate::capability::bind_writer::<D::Writers>(c, settle.writer, seq).await?;
+                crate::capability::bind_writer(c, settle.writer, seq).await?;
                 for op in &plan.ops {
                     let Some(conflict) = &op.conflict else {
                         continue;
@@ -761,29 +793,31 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                                 .map(crate::materializer::stored_value)
                                 .collect(),
                         };
-                        let text = outcome.json();
-                        // connetto's bookkeeping is the reader's, never a kind's.
                         crate::capability::reset_role(c).await?;
-                        D::Writers::settle_outcome(c, settle.writer, seq, &text).await?;
+                        act_as(c, ServiceRole::Sync).await?;
+                        writer_schema::settle_outcome(c, settle.writer, seq, &outcome).await?;
                         if let Some((writer, oseq, _, _)) = original {
-                            D::Writers::settle_outcome(c, writer, oseq, &text).await?;
+                            writer_schema::settle_outcome(c, writer, oseq, &outcome).await?;
                         }
                         Self::advance_original(c, original).await?;
-                        Self::courier_notice(c, settle, seq, &text).await?;
-                        if !D::Writers::advance(c, settle.writer, seq, &settle.entry_hash).await? {
+                        Self::courier_notice(c, settle, seq, &outcome).await?;
+                        if !writer_schema::advance(c, settle.writer, seq, &settle.entry_hash)
+                            .await?
+                        {
                             return Err(CommitError::Frontier);
                         }
                         return Ok(conflict_outcome(conflict, row));
                     }
                 }
-                let affected = apply_upload(catalog, plan, &bytes, c).await?;
-                if affected < expected {
+                let affected = apply_upload(&self.catalog, plan, &bytes, c).await?;
+                if affected < plan.ops.len() {
                     return Err(CommitError::Denied);
                 }
                 crate::capability::reset_role(c).await?;
+                act_as(c, ServiceRole::Sync).await?;
                 Self::advance_original(c, original).await?;
                 Self::courier_notice(c, settle, seq, &applied).await?;
-                if !D::Writers::advance(c, settle.writer, seq, &settle.entry_hash).await? {
+                if !writer_schema::advance(c, settle.writer, seq, &settle.entry_hash).await? {
                     return Err(CommitError::Frontier);
                 }
                 pending.register(c, settle).await?;
@@ -797,12 +831,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     async fn reserve_original(
         conn: &mut AsyncPgConnection,
         original: Option<(i64, i64, [u8; 32], [u8; 32])>,
-        outcome: &str,
+        outcome: &SettledOutcome,
     ) -> Result<Option<SettledRow>, CommitError> {
         let Some((writer, seq, hash, previous)) = original else {
             return Ok(None);
         };
-        if D::Writers::settle(
+        if writer_schema::settle(
             conn,
             writer,
             seq,
@@ -816,7 +850,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
             return Ok(None);
         }
         Ok(Some(
-            D::Writers::settled(conn, writer, seq)
+            writer_schema::settled(conn, writer, seq)
                 .await?
                 .ok_or(diesel::result::Error::NotFound)?,
         ))
@@ -827,7 +861,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         original: Option<(i64, i64, [u8; 32], [u8; 32])>,
     ) -> Result<(), CommitError> {
         if let Some((writer, seq, hash, _)) = original
-            && !D::Writers::advance(conn, writer, seq, &hash).await?
+            && !writer_schema::advance(conn, writer, seq, &hash).await?
         {
             return Err(CommitError::Frontier);
         }
@@ -841,12 +875,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         conn: &mut AsyncPgConnection,
         settle: &SettleSpec,
         seq: i64,
-        outcome: &str,
+        outcome: &SettledOutcome,
     ) -> Result<(), CommitError> {
         let Some(courier) = settle.courier.as_ref() else {
             return Ok(());
         };
-        D::Writers::courier_notice_insert(
+        writer_schema::courier_notice_insert(
             conn,
             &courier.author,
             &courier.user_id,
@@ -874,19 +908,19 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
             .transpose()?;
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
         conn.transaction::<Settlement, CommitError, _>(async move |c| {
-            let text = outcome.json();
-            let won = D::Writers::settle(
+            act_as(c, ServiceRole::Sync).await?;
+            let won = writer_schema::settle(
                 c,
                 settle.writer,
                 seq,
                 &settle.entry_hash,
                 &settle.previous_hash,
-                &text,
+                outcome,
                 settle.path,
             )
             .await?;
             if !won {
-                let row = D::Writers::settled(c, settle.writer, seq)
+                let row = writer_schema::settled(c, settle.writer, seq)
                     .await?
                     .ok_or(diesel::result::Error::NotFound)?;
                 return Ok(Settlement {
@@ -895,11 +929,9 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                     fresh: false,
                 });
             }
-            let result = if let Some(row) = Self::reserve_original(c, original, &text).await? {
-                let stored = std::str::from_utf8(&row.outcome)
-                    .map_err(|err| diesel::result::Error::DeserializationError(Box::new(err)))?;
-                D::Writers::settle_outcome(c, settle.writer, seq, stored).await?;
-                Self::courier_notice(c, settle, seq, stored).await?;
+            let result = if let Some(row) = Self::reserve_original(c, original, outcome).await? {
+                writer_schema::settle_outcome(c, settle.writer, seq, &row.outcome).await?;
+                Self::courier_notice(c, settle, seq, &row.outcome).await?;
                 Settlement {
                     row,
                     forked: false,
@@ -907,19 +939,19 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                 }
             } else {
                 Self::advance_original(c, original).await?;
-                Self::courier_notice(c, settle, seq, &text).await?;
+                Self::courier_notice(c, settle, seq, outcome).await?;
                 Settlement {
                     row: SettledRow {
                         entry_hash: settle.entry_hash.to_vec(),
                         previous_hash: settle.previous_hash.to_vec(),
-                        outcome: text.into_bytes(),
+                        outcome: outcome.clone(),
                         path: settle.path,
                     },
                     forked: false,
                     fresh: true,
                 }
             };
-            if !D::Writers::advance(c, settle.writer, seq, &settle.entry_hash).await? {
+            if !writer_schema::advance(c, settle.writer, seq, &settle.entry_hash).await? {
                 return Err(CommitError::Frontier);
             }
             Ok(result)
@@ -934,21 +966,27 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     pub(crate) async fn courier_notices(
         &self,
         user_id: &rosetta_uuid::Uuid,
-    ) -> Result<Vec<(i64, rosetta_uuid::Uuid, Vec<u8>, i64, String)>, WriteError> {
+    ) -> Result<Vec<writer_schema::CourierNoticeRow>, WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::courier_notices(&mut conn, user_id)
-            .await
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::courier_notices(connection, user_id).await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 
     /// Delete the notice rows an acked frame carried, whatever still stands,
     /// so a second session's ack of the same ids deletes nothing.
     pub(crate) async fn delete_courier_notices(&self, ids: Vec<i64>) -> Result<(), WriteError> {
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        D::Writers::courier_notices_delete(&mut conn, ids)
-            .await
-            .map(|_| ())
-            .map_err(WriteError::from)
+        conn.transaction(async move |connection| {
+            act_as(connection, ServiceRole::Sync).await?;
+            writer_schema::courier_notices_delete(connection, ids).await
+        })
+        .await
+        .map(|_| ())
+        .map_err(WriteError::from)
     }
 
     /// Whether `caller` may see `file_id` per the deployment's
@@ -984,7 +1022,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
 
     /// The account the deployment's `connetto_file_owner` answers for
     /// `file_id` as `caller`'s own rights read it, `None` when it answers
-    /// nobody or a share-key subject, which no account is (R79 decision 17).
+    /// nobody (R79 decision 17).
     ///
     /// Bound and pooled as [`Self::file_visible_to_caller`] is, so the
     /// function, `SECURITY INVOKER`, never names the owner of a row the
@@ -997,16 +1035,14 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         use visibility::connetto_file_owner;
         let binding = CallerBinding::of(caller, &self.binding);
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
-        let owner = conn
-            .transaction::<Option<String>, diesel::result::Error, _>(async move |c| {
-                binding.apply(c).await?;
-                diesel::select(connetto_file_owner(file_id.to_vec()))
-                    .get_result(c)
-                    .await
-            })
-            .await
-            .map_err(WriteError::from)?;
-        Ok(owner.and_then(|owner| owner.parse().ok()))
+        conn.transaction::<Option<rosetta_uuid::Uuid>, diesel::result::Error, _>(async move |c| {
+            binding.apply(c).await?;
+            diesel::select(connetto_file_owner(file_id.to_vec()))
+                .get_result(c)
+                .await
+        })
+        .await
+        .map_err(WriteError::from)
     }
 }
 

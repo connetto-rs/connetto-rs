@@ -8,7 +8,7 @@ use connetto_server::rules::{Rules, SetupError};
 use connetto_server::{DefaultAuthHooks, Materializer, OidcProviderConfig};
 use connetto_test_harness::{
     FIXTURE_READER, FIXTURE_ROLES, Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET,
-    MOCK_OAUTH_PROVIDER, MockOauth, OPLOG_TABLE, PUBLICATION, SLOT, isolated_session_keyring,
+    MOCK_OAUTH_PROVIDER, MockOauth, PUBLICATION, SLOT, isolated_session_keyring,
 };
 use tempfile::TempDir;
 
@@ -48,11 +48,7 @@ fn an_audit_declaration_without_a_final_delimiter_registers_receipts() {
         .build()
         .expect("the catalog builds");
     materializer
-        .register(
-            1,
-            "SELECT writer, seq FROM auth_events \
-             WHERE op = 'write_couriered' AND writer = 7 AND seq = 8",
-        )
+        .register_courier_receipt(1, 7, 8, connetto_server::reexec::ReadBudget::new(BOUND))
         .expect("the private receipt query registers");
     Rules::of::<String, unterminated::Deployment>(schema.documents(), false)
         .expect("authorization accepts the same audit declaration");
@@ -105,7 +101,6 @@ async fn refusal_builder(fixture: &Fixture, policies: &str) -> (ServerBuilder, M
     )
     .slot(SLOT)
     .publication(PUBLICATION)
-    .oplog_table(OPLOG_TABLE)
     .oidc_providers(vec![provider]);
     (builder, idp)
 }
@@ -144,10 +139,10 @@ async fn malformed_policies_refuse_server_startup() {
         .expect("the build answers")
         .err()
         .expect("malformed policies refuse startup");
-    assert!(matches!(
-        refused,
-        BuildError::Authorization(SetupError::Catalog(_))
-    ));
+    assert!(
+        matches!(refused, BuildError::Authorization(SetupError::Catalog(_))),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]

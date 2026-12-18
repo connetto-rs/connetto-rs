@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use super::durable_boot::{SLOT, SYSTEM};
 use super::durable_register::{FeedManager, feed_with, items_of, unhosted};
-use super::durable_store::commit;
+use super::durable_store::{commit, major_of};
 
 /// How long a session waits at most for a frame it was promised.
 const BOUND: Duration = Duration::from_secs(30);
@@ -240,6 +240,7 @@ async fn a_feed_gap_reaches_the_attached_owner() {
 async fn a_retirement_the_store_failed_completes_when_the_refusal_is_handled_again() {
     let fixture = Fixture::acquire().await;
     let log = "r101_wire_refused";
+    let major = major_of(log);
     let (manager, ingest, _oplog, _retries) = feed_with(&fixture, log, |store| {
         DurableHost::new(store, SLOT, Arc::new(Anyone))
     })
@@ -264,7 +265,7 @@ async fn a_retirement_the_store_failed_completes_when_the_refusal_is_handled_aga
             ),
             &format!(
                 "CREATE TRIGGER {log}_kept BEFORE UPDATE ON connetto_durable_instances \
-                 FOR EACH ROW WHEN (OLD.log = '{log}') EXECUTE FUNCTION {log}_kept()"
+                 FOR EACH ROW WHEN (OLD.major = {major}) EXECUTE FUNCTION {log}_kept()"
             ),
         ])
         .await;

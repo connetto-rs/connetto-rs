@@ -6,13 +6,7 @@
 //! left a caller's reach from one the caller was never allowed to see, so the
 //! server refuses to start and names the tables to fix.
 //!
-//! **The scope is the second thing proved here, and it is the reason connetto
-//! writes its own query instead of using the database-wide audit subql ships.**
-//! connetto keeps its own bookkeeping tables in the same database and replicates
-//! none of them, so the database-wide reading refuses a deployment that is
-//! configured correctly.
-//!
-//! Needs Docker: the fixture starts its own Postgres.
+//! The previous-image check applies only to published tables.
 
 use connetto_server::{Artifact, PreflightError, preflight};
 use connetto_test_harness::Fixture;
@@ -101,6 +95,8 @@ async fn the_database_wide_audit_would_refuse_a_correct_deployment() {
         .setup(&[
             &format!("DROP PUBLICATION IF EXISTS {PUBLICATION}"),
             "DROP TABLE IF EXISTS r6_full CASCADE",
+            "DROP TABLE IF EXISTS r6_unpublished CASCADE",
+            "CREATE TABLE r6_unpublished (id INT PRIMARY KEY)",
             "CREATE TABLE r6_full (id INT PRIMARY KEY, owner TEXT)",
             "ALTER TABLE r6_full REPLICA IDENTITY FULL",
             &format!("CREATE PUBLICATION {PUBLICATION} FOR TABLE r6_full"),
@@ -126,9 +122,8 @@ async fn the_database_wide_audit_would_refuse_a_correct_deployment() {
     .expect("the database-wide audit runs");
     let flagged: Vec<String> = flagged.into_iter().map(|row| row.name).collect();
     assert!(
-        flagged.iter().any(|name| name == "_connetto_writers"),
-        "the database-wide reading reports connetto's own bookkeeping, which \
-         nothing replicates and which no deployment can usefully change: {flagged:?}"
+        flagged.iter().any(|name| name == "r6_unpublished"),
+        "the database-wide audit reports the unpublished table {flagged:?}"
     );
     assert!(
         !flagged.iter().any(|name| name == "r6_full"),
@@ -140,6 +135,9 @@ async fn the_database_wide_audit_would_refuse_a_correct_deployment() {
         .exec(&format!("DROP PUBLICATION IF EXISTS {PUBLICATION}"))
         .await;
     fixture.exec("DROP TABLE IF EXISTS r6_full CASCADE").await;
+    fixture
+        .exec("DROP TABLE IF EXISTS r6_unpublished CASCADE")
+        .await;
 }
 
 #[tokio::test]

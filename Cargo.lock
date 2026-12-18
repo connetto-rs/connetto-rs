@@ -1563,6 +1563,8 @@ dependencies = [
  "connetto-peer",
  "connetto-peer-android",
  "connetto-peer-apple",
+ "connetto-schema",
+ "connetto-schema-sync",
  "connetto-server",
  "connetto-test-harness",
  "connetto-translate",
@@ -1590,7 +1592,7 @@ dependencies = [
  "ring",
  "rmp",
  "rmp-serde",
- "rosetta-utc",
+ "rosetta-utc 0.2.0",
  "rosetta-uuid",
  "rustix",
  "rustls",
@@ -1673,6 +1675,7 @@ dependencies = [
  "connetto-file-core",
  "connetto-file-server",
  "connetto-peer-apple",
+ "connetto-schema",
  "connetto-server",
  "connetto-test-harness",
  "diesel",
@@ -1701,6 +1704,7 @@ dependencies = [
  "connetto-demo-deployment",
  "connetto-file-client",
  "connetto-file-core",
+ "connetto-schema",
  "connetto-translate",
  "connetto-web",
  "diesel",
@@ -1731,6 +1735,7 @@ dependencies = [
  "connetto-client",
  "connetto-core",
  "connetto-file-server",
+ "connetto-schema",
  "connetto-server",
  "connetto-test-harness",
  "connetto-translate",
@@ -1966,9 +1971,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "connetto-schema"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#33749cdbbe12a6ed3699304580d738a1e92ffee0"
+dependencies = [
+ "diesel",
+ "diesel-builders",
+ "regex",
+ "rosetta-utc 0.3.0",
+ "rosetta-uuid",
+ "serde",
+ "serde_json",
+ "validation-errors",
+]
+
+[[package]]
 name = "connetto-schema-source"
 version = "0.0.0"
 source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#33749cdbbe12a6ed3699304580d738a1e92ffee0"
+
+[[package]]
+name = "connetto-schema-sync"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#33749cdbbe12a6ed3699304580d738a1e92ffee0"
+dependencies = [
+ "connetto-schema",
+ "diesel",
+ "diesel-builders",
+ "regex",
+ "rosetta-time",
+ "rosetta-utc 0.3.0",
+ "rosetta-uuid",
+ "serde",
+ "serde_json",
+ "validation-errors",
+]
 
 [[package]]
 name = "connetto-server"
@@ -1979,6 +2016,7 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "bb8",
+ "bigdecimal",
  "blake3",
  "bytes",
  "chrono",
@@ -1987,6 +2025,8 @@ dependencies = [
  "connetto-core",
  "connetto-file-core",
  "connetto-file-server",
+ "connetto-schema",
+ "connetto-schema-sync",
  "connetto-test-harness",
  "connetto-translate",
  "diesel",
@@ -2005,6 +2045,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rmp-serde",
+ "rosetta-utc 0.3.0",
  "rosetta-uuid",
  "serde",
  "serde_bytes",
@@ -2063,6 +2104,9 @@ dependencies = [
  "connetto-demo-support",
  "connetto-file-client",
  "connetto-peer-apple",
+ "connetto-schema",
+ "connetto-schema-source",
+ "connetto-schema-sync",
  "connetto-server",
  "connetto-translate",
  "diesel",
@@ -2077,7 +2121,7 @@ dependencies = [
  "pg2sqlite",
  "reqwest 0.13.5",
  "ring",
- "rosetta-utc",
+ "rosetta-utc 0.2.0",
  "rosetta-uuid",
  "rustls",
  "serde",
@@ -2110,6 +2154,7 @@ dependencies = [
  "serde",
  "sql-traits",
  "sqlparser",
+ "sqlparser-walk",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.2",
@@ -2932,6 +2977,31 @@ dependencies = [
  "pin-project-lite",
  "tokio",
  "tokio-postgres",
+]
+
+[[package]]
+name = "diesel-builders"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8541277fc620438780844c5d2787c8a2b00518e46761a489675e1f1ecc400725"
+dependencies = [
+ "diesel",
+ "diesel-builders-derive",
+ "serde",
+ "thiserror 2.0.21",
+ "tuplities",
+ "typenum",
+]
+
+[[package]]
+name = "diesel-builders-derive"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50a8b4038f7e3b15146b4db7ec5aabf4523cdf6d405e2e366220924d936e4a2c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9343,10 +9413,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rosetta-time"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cdef0e3a93aa3f7f3a41220fa7ccba8f88483bd6eb620ee1bdcfe4c425ca9e"
+dependencies = [
+ "diesel",
+ "jiff 1.1.1",
+ "serde",
+]
+
+[[package]]
 name = "rosetta-utc"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21d3a3bfb186b64a244feab9ec4852932a0d90fbec28822f822879d394164c5c"
+dependencies = [
+ "diesel",
+ "jiff 1.1.1",
+ "serde",
+]
+
+[[package]]
+name = "rosetta-utc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5364f256e2b3564853a65c79d99084fc5c7ab4365a926193ef5255ed1121ad82"
 dependencies = [
  "diesel",
  "jiff 1.1.1",
@@ -11928,6 +12020,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuplities"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "858331f5e5080803f141b9611438da74c75722175807425dc287e61910ea9e24"
+dependencies = [
+ "typenum",
+]
+
+[[package]]
 name = "typed-builder"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12137,6 +12238,17 @@ dependencies = [
  "aligned-vec",
  "num-traits",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "validation-errors"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38cb71208f92e719bc7afce4a9eb058b9601e2e31cca79d9e91236c668759738"
+dependencies = [
+ "diesel",
+ "diesel-builders",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

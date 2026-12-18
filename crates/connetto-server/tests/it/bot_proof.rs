@@ -125,7 +125,7 @@ async fn stack(fixture: &Fixture) -> (Server, Pool<AsyncPgConnection>) {
              RETURNS BYTEA[] LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ \
              SELECT ARRAY(SELECT f FROM UNNEST(p_file_ids) AS f \
              WHERE EXISTS (SELECT 1 FROM public.t p WHERE p.file_id = f)) $$",
-            "GRANT EXECUTE ON FUNCTION connetto_visible_files(BYTEA[]) TO bp_reader",
+            "GRANT EXECUTE ON FUNCTION connetto_visible_files(BYTEA[]) TO bp_reader, anon, authenticated, bot_installation, bot, delegated",
             &format!(
                 "INSERT INTO t (id, file_id, label) VALUES \
              (1, '\\x{file_id}'::bytea, 'one'), (2, NULL, 'two')"
@@ -138,7 +138,7 @@ async fn stack(fixture: &Fixture) -> (Server, Pool<AsyncPgConnection>) {
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
     fixture
-        .exec("GRANT anon, authenticated, bot_installation, bot, delegated TO bp_reader WITH INHERIT FALSE, SET TRUE")
+        .exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO bp_reader WITH INHERIT FALSE, SET TRUE")
         .await;
     let reader = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
     let engine_ddl = connetto_test_harness::engine_ddl(PG_DDL);

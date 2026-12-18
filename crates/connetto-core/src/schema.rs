@@ -301,6 +301,7 @@ pub struct ReplicaCopy {
     before_commit: String,
     helper_functions: Vec<HelperFunction<String>>,
     helper_tables: Vec<(String, String)>,
+    function_args: usize,
 }
 
 /// The generated structural step of one local-tier boundary, from the major
@@ -682,6 +683,7 @@ impl ReplicaCopy {
             before_commit: String::new(),
             helper_functions: Vec::new(),
             helper_tables: Vec::new(),
+            function_args: 0,
         }
     }
 
@@ -829,6 +831,22 @@ impl ReplicaCopy {
     #[must_use]
     pub fn before_commit(&self) -> &str {
         &self.before_commit
+    }
+
+    /// The most arguments any function call in this copy's statements
+    /// passes, which a replica connection must admit to run them.
+    #[must_use]
+    pub const fn function_args(&self) -> usize {
+        self.function_args
+    }
+
+    /// The same copy admitting function calls of `args` arguments, beside
+    /// the widest it already admits. The version is unaffected, since the
+    /// statements it hashes already make those calls.
+    #[must_use]
+    pub fn with_function_args(mut self, args: usize) -> Self {
+        self.function_args = self.function_args.max(args);
+        self
     }
 
     /// The helpers every replica connection registers before it runs any of

@@ -12,6 +12,8 @@
 //! - `CONNETTO_ROLES_SQL` or `CONNETTO_ROLES_SQL_FILE`: the roles document the
 //!   server reads beside the other two (required), and `CONNETTO_READER_ROLE`,
 //!   the reader role it creates (required).
+//! - `CONNETTO_CORE` (default `off`): `on` translates connetto-schema's core
+//!   tables beneath the schema, as a server started with the same switch does.
 //! - `CONNETTO_TOKEN`: the login grant (default none, so no identity).
 //! - `CONNETTO_USER`: the user id `CONNETTO_TOKEN` stands for, which the
 //!   replica's policy views compare against (required with a token).
@@ -210,12 +212,19 @@ async fn run() -> Result<()> {
     let policies_sql = read_ddl("CONNETTO_POLICIES_SQL").unwrap_or_default();
     let roles_sql = read_ddl("CONNETTO_ROLES_SQL").context("set CONNETTO_ROLES_SQL")?;
     let reader_role = std::env::var("CONNETTO_READER_ROLE").context("set CONNETTO_READER_ROLE")?;
-    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
-        &schema_sql,
-        &policies_sql,
-        &roles_sql,
-        &reader_role,
-    ))
+    let core = match std::env::var("CONNETTO_CORE").as_deref() {
+        Err(_) | Ok("" | "off") => "",
+        Ok("on") => connetto_schema::SQL,
+        Ok(other) => {
+            return Err(anyhow!(
+                "unknown CONNETTO_CORE {other:?}, expected on or off"
+            ));
+        }
+    };
+    let bundle = connetto_translate::translate::<String>(
+        connetto_translate::Documents::new(&schema_sql, &policies_sql, &roles_sql, &reader_role)
+            .with_core(core),
+    )
     .map_err(|err| anyhow!("translating CONNETTO_SCHEMA_SQL: {err}"))?;
 
     let mut client = connect(SyncSchema::new(bundle), server).await?;

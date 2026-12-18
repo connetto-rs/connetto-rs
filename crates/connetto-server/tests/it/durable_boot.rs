@@ -21,7 +21,7 @@ use subql::{
     PgLsn, ReplayTable, SubscriptionEngine, SubscriptionRequest, catalog_helpers,
 };
 
-use super::durable_store::{commit, fresh, owner};
+use super::durable_store::{commit, fresh, major_of, owner};
 
 pub(super) const SYSTEM: u64 = 7_301_234_567_890_123_456;
 pub(super) const SLOT: &str = "r101_boot_slot";
@@ -136,7 +136,7 @@ async fn a_first_boot_installs_an_empty_engine_at_the_commit_row() {
     let start = commit(1_000, 700);
     let (_oplog, store) = fresh(&fixture, "r101_boot_first", start).await;
     let mut host = host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_first"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_first")),
         Some(&[]),
     );
 
@@ -194,7 +194,10 @@ async fn a_lost_receipt_fails_the_settle() {
     let (_oplog, store) = fresh(&fixture, "r101_boot_lost", start).await;
     earlier_process(&store, start.position(), &[]).await;
     fixture
-        .exec("DELETE FROM connetto_durable_receipts WHERE log = 'r101_boot_lost'")
+        .exec(&format!(
+            "DELETE FROM connetto_durable_receipts WHERE major = {}",
+            major_of("r101_boot_lost")
+        ))
         .await;
 
     let refused = host(store, Some(&[]))
@@ -214,7 +217,7 @@ async fn a_receipt_from_another_cluster_retires_every_instance() {
     let (_oplog, store) = fresh(&fixture, "r101_boot_context", start).await;
     earlier_process(&store, start.position(), &[1]).await;
     let mut host = host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_context"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_context")),
         Some(&[1]),
     );
 
@@ -246,7 +249,7 @@ async fn a_commit_row_past_the_receipt_retires_every_instance() {
     oplog.record_commit(resumed).await.expect("record the gap");
 
     let settled = host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_gap"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_gap")),
         Some(&[1]),
     )
     .settle(SYSTEM, resumed.position(), || compiler(ITEMS))
@@ -271,7 +274,7 @@ async fn a_receipt_past_the_commit_row_fails_the_settle() {
     earlier_process(&store, ahead, &[1]).await;
 
     let refused = host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_ahead"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_ahead")),
         Some(&[1]),
     )
     .settle(SYSTEM, start.position(), || compiler(ITEMS))
@@ -292,7 +295,7 @@ async fn a_restore_retires_dead_owners_and_unverified_operators() {
     let (_oplog, store) = fresh(&fixture, "r101_boot_restore", start).await;
     earlier_process(&store, start.position(), &[1, 2]).await;
     let mut host = host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_restore"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_restore")),
         Some(&[1]),
     );
 
@@ -317,7 +320,7 @@ async fn a_restore_retires_dead_owners_and_unverified_operators() {
     // A later process whose catalog no longer has the selected column.
     let narrow = || compiler("CREATE TABLE items (id INT PRIMARY KEY);");
     let mut later = self::host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_restore"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_restore")),
         Some(&[1]),
     );
     let settled = later
@@ -344,7 +347,7 @@ async fn a_restore_retires_dead_owners_and_unverified_operators() {
 
     // The process after it finds both retired in the store, so it retires nothing again.
     let mut next = self::host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_restore"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_restore")),
         Some(&[1]),
     );
     let settled = next
@@ -371,7 +374,7 @@ async fn an_unanswerable_owner_check_fails_the_settle() {
     earlier_process(&store, start.position(), &[1]).await;
 
     let refused = host(
-        PgDurableStore::new(fixture.admin().clone(), "r101_boot_owners"),
+        PgDurableStore::new(fixture.admin().clone(), major_of("r101_boot_owners")),
         None,
     )
     .settle(SYSTEM, start.position(), || compiler(ITEMS))

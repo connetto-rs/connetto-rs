@@ -28,7 +28,7 @@ use connetto_core::messages::{
 use connetto_core::schema::SchemaVersion;
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport as _};
-use connetto_server::defaults::_connetto_settled;
+use connetto_schema_sync::connetto_settlements;
 use connetto_server::writer_schema::{SettlePath, SettledOutcome};
 use connetto_server::{
     AbuseConfig, Artifact, LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec,
@@ -65,7 +65,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -81,7 +81,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -206,23 +206,28 @@ fn start_ingest(
 /// it, so a test settles a sequence the write path would not reach.
 async fn settle(pool: &Pool<AsyncPgConnection>, writer: i64, seq: i64, outcome: SettledOutcome) {
     let mut conn = pool.get().await.expect("admin connection");
-    diesel::insert_into(_connetto_settled::table)
+    let (outcome, detail) = outcome.to_columns().expect("settlement columns");
+    diesel::insert_into(connetto_settlements::table)
         .values((
-            _connetto_settled::writer.eq(writer),
-            _connetto_settled::seq.eq(seq),
-            _connetto_settled::entry_hash.eq(vec![0; 32]),
-            _connetto_settled::previous_hash.eq(vec![0; 32]),
-            _connetto_settled::outcome.eq(outcome.json()),
-            _connetto_settled::path.eq(SettlePath::Direct),
+            connetto_settlements::writer_id.eq(writer),
+            connetto_settlements::seq.eq(seq),
+            connetto_settlements::entry_hash.eq(vec![0; 32]),
+            connetto_settlements::previous_hash.eq(vec![0; 32]),
+            connetto_settlements::outcome.eq(outcome),
+            connetto_settlements::detail.eq(detail),
+            connetto_settlements::path.eq(SettlePath::Direct),
         ))
         .execute(&mut *conn)
         .await
         .expect("insert the settled row");
     diesel::update(
-        connetto_server::defaults::_connetto_writers::table
-            .filter(connetto_server::defaults::_connetto_writers::writer.eq(writer)),
+        connetto_schema_sync::connetto_writers::table
+            .filter(connetto_schema_sync::connetto_writers::id.eq(writer)),
     )
-    .set(connetto_server::defaults::_connetto_writers::frontier.eq(seq))
+    .set((
+        connetto_schema_sync::connetto_writers::frontier.eq(seq),
+        connetto_schema_sync::connetto_writers::head.eq(vec![0_u8; 32]),
+    ))
     .execute(&mut *conn)
     .await
     .expect("advance the frontier");
@@ -231,9 +236,9 @@ async fn settle(pool: &Pool<AsyncPgConnection>, writer: i64, seq: i64, outcome: 
 /// The writer number a device key bound to.
 async fn writer_number(pool: &Pool<AsyncPgConnection>, key: [u8; 32]) -> i64 {
     let mut conn = pool.get().await.expect("admin connection");
-    connetto_server::defaults::_connetto_writers::table
-        .filter(connetto_server::defaults::_connetto_writers::device_key.eq(key.to_vec()))
-        .select(connetto_server::defaults::_connetto_writers::writer)
+    connetto_schema_sync::connetto_writers::table
+        .filter(connetto_schema_sync::connetto_writers::device_key.eq(key.to_vec()))
+        .select(connetto_schema_sync::connetto_writers::id)
         .first::<i64>(&mut *conn)
         .await
         .expect("read the writer number")
@@ -511,10 +516,13 @@ async fn bind_dave(
 async fn advance_frontier(pool: &Pool<AsyncPgConnection>, writer: i64, seq: i64) {
     let mut conn = pool.get().await.expect("admin connection");
     diesel::update(
-        connetto_server::defaults::_connetto_writers::table
-            .filter(connetto_server::defaults::_connetto_writers::writer.eq(writer)),
+        connetto_schema_sync::connetto_writers::table
+            .filter(connetto_schema_sync::connetto_writers::id.eq(writer)),
     )
-    .set(connetto_server::defaults::_connetto_writers::frontier.eq(seq))
+    .set((
+        connetto_schema_sync::connetto_writers::frontier.eq(seq),
+        connetto_schema_sync::connetto_writers::head.eq(Some([0_u8; 32].as_slice())),
+    ))
     .execute(&mut *conn)
     .await
     .expect("advance the frontier");
@@ -622,10 +630,13 @@ async fn a_retired_writer_pushes_abandoned_to_the_open_ask() {
     // The writer retires, and the change stream pushes abandoned.
     let mut conn = fixture.admin().get().await.expect("admin connection");
     diesel::update(
-        connetto_server::defaults::_connetto_writers::table
-            .filter(connetto_server::defaults::_connetto_writers::writer.eq(writer)),
+        connetto_schema_sync::connetto_writers::table
+            .filter(connetto_schema_sync::connetto_writers::id.eq(writer)),
     )
-    .set(connetto_server::defaults::_connetto_writers::retired_at.eq(Some(chrono::Utc::now())))
+    .set(
+        connetto_schema_sync::connetto_writers::retired_at
+            .eq(Some(rosetta_utc::TimestampUTC::now())),
+    )
     .execute(&mut *conn)
     .await
     .expect("retire the writer");
@@ -780,8 +791,8 @@ async fn a_writers_subscription_is_refused() {
     a_bookkeeping_subscription_is_refused(
         manager,
         &fixture,
-        "_connetto_writers",
-        "INSERT INTO _connetto_writers (user_id) VALUES ('a607245e-317e-5648-8e89-b723009e7433')",
+        "connetto_writers",
+        "INSERT INTO connetto_writers (user_id) VALUES ('a607245e-317e-5648-8e89-b723009e7433')",
     )
     .await;
 }
@@ -797,9 +808,10 @@ async fn a_settled_subscription_is_refused() {
     a_bookkeeping_subscription_is_refused(
         manager,
         &fixture,
-        "_connetto_settled",
-        "INSERT INTO _connetto_settled (writer, seq, entry_hash, previous_hash, outcome, path) \
-         VALUES (1, 1, '\\x01', '\\x01', 'applied', 'direct')",
+        "connetto_settlements",
+        "WITH writer AS (INSERT INTO connetto_writers DEFAULT VALUES RETURNING id) \
+         INSERT INTO connetto_settlements (writer_id, seq, entry_hash, previous_hash, outcome, path) \
+         SELECT id, 1, decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'), 'applied', 'direct' FROM writer",
     )
     .await;
 }
@@ -1032,7 +1044,6 @@ async fn preflight_refuses_a_publication_without_the_bookkeeping_tables() {
         .setup(&[
             "DROP TABLE IF EXISTS notes CASCADE",
             "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT, edited_at TEXT)",
-            connetto_test_harness::WRITERS_DDL,
             connetto_test_harness::stack::ENROLMENT_DDL[0],
             "ALTER TABLE notes REPLICA IDENTITY FULL",
             &format!("CREATE PUBLICATION {PUBLICATION} FOR TABLE notes"),
@@ -1043,7 +1054,7 @@ async fn preflight_refuses_a_publication_without_the_bookkeeping_tables() {
         fixture.admin(),
         &[Artifact::PublishedTable {
             publication: PUBLICATION,
-            table: connetto_translate::BOOKKEEPING_TABLES[0],
+            table: "connetto_writers",
         }],
     )
     .await
@@ -1052,10 +1063,13 @@ async fn preflight_refuses_a_publication_without_the_bookkeeping_tables() {
         panic!("expected the missing replicated table, got {missing:?}");
     };
     assert_eq!(*noun, "replicated table");
-    assert_eq!(*name, connetto_translate::BOOKKEEPING_TABLES[0]);
+    assert_eq!(*name, "connetto_writers");
 
-    // The deployment adds the tables, and the same check passes.
-    for table in connetto_translate::BOOKKEEPING_TABLES {
+    for table in [
+        "connetto_writers",
+        "connetto_settlements",
+        "connetto_device_enrolments",
+    ] {
         fixture
             .exec(&format!(
                 "ALTER PUBLICATION {PUBLICATION} ADD TABLE {table}"
@@ -1070,15 +1084,15 @@ async fn preflight_refuses_a_publication_without_the_bookkeeping_tables() {
         &[
             Artifact::PublishedTable {
                 publication: PUBLICATION,
-                table: connetto_translate::BOOKKEEPING_TABLES[0],
+                table: "connetto_writers",
             },
             Artifact::PublishedTable {
                 publication: PUBLICATION,
-                table: connetto_translate::BOOKKEEPING_TABLES[1],
+                table: "connetto_settlements",
             },
             Artifact::PublishedTable {
                 publication: PUBLICATION,
-                table: connetto_translate::BOOKKEEPING_TABLES[2],
+                table: "connetto_device_enrolments",
             },
             Artifact::PreviousImages {
                 publication: PUBLICATION,

@@ -24,9 +24,9 @@ use std::time::{Duration, SystemTime};
 use connetto_client::live::{ConnettoClient, LiveQuery};
 use connetto_client::{ClientEvent, Lifetime, NativeClient, NativeTransport};
 use connetto_file_client::{ContentClient, ContentEvent, FileId, FsStore, MimeClass, ReqwestHttp};
-use connetto_server::audit::AuthOp;
+use connetto_schema_sync::connetto_sync_events;
+use connetto_server::audit::SyncOp;
 use connetto_server::authn::identity::deterministic_uuid;
-use connetto_server::defaults::auth_events;
 use connetto_test_harness::stack::{
     DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, provision_enrolment_tables,
     spawn_server, wait_until_closed,
@@ -163,7 +163,8 @@ async fn take_photo(content: &Content, order_id: Vec<u8>, owner: &str, bytes: &[
                     photos::order_id.eq(order_id),
                     photos::owner_id.eq(owner),
                     photos::content_id.eq(file_id.as_bytes().to_vec()),
-                    photos::team_id.eq(Some(TEAM)),
+                    photos::team_namespace_id.eq(Some(team_namespace())),
+                    photos::team_id.eq(Some(team_id(TEAM))),
                 ))
                 .execute(conn)
                 .map(|_| ())
@@ -344,12 +345,13 @@ async fn run_loss() {
     let dave_id = deterministic_uuid(&issuer, "dave").to_string();
     seed_roster(&provisioned.fixture, &alice_id, &bob_id).await;
     for teammate in [&carl_id, &dave_id] {
-        provisioned
-            .fixture
-            .exec(&format!(
-                "INSERT INTO team_members (team_id, member_id) VALUES ('{TEAM}', '{teammate}')"
-            ))
-            .await;
+        connetto_test_harness::demo::seed_team_members(
+            provisioned.fixture.admin_url(),
+            TEAM,
+            &[teammate.parse().expect("teammate UUID")],
+        )
+        .await
+        .expect("seed the photo teammate");
     }
 
     let devices = [
@@ -548,9 +550,12 @@ async fn run_loss() {
     );
     let carried: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
         diesel_async::RunQueryDsl::load(
-            auth_events::table
-                .filter(auth_events::op.eq(AuthOp::ContentCarried))
-                .select((auth_events::user_id, auth_events::courier_user_id)),
+            connetto_sync_events::table
+                .filter(connetto_sync_events::operation.eq(SyncOp::ContentCarried))
+                .select((
+                    connetto_sync_events::user_id,
+                    connetto_sync_events::courier_user_id,
+                )),
             &mut *conn,
         )
         .await

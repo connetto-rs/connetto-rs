@@ -11,8 +11,8 @@ use connetto_core::messages::{
 use connetto_core::traits::Transport as _;
 use connetto_server::defaults::connetto_sessions;
 use connetto_server::durable::{PgDurableStore, Retirement};
-use connetto_test_harness::server_fixture::{OWNED_POLICIES, PG_SERIAL, mint_tokens};
-use connetto_test_harness::{Fixture, OPLOG_TABLE};
+use connetto_test_harness::Fixture;
+use connetto_test_harness::server_fixture::{OWNED_POLICIES, PG_SERIAL, mint_tokens, served_major};
 use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::{AsyncConnection as _, RunQueryDsl as _, SimpleAsyncConnection as _};
 use tokio::net::TcpListener;
@@ -35,11 +35,11 @@ const SHARED_DDL: &str = "-- connetto:major 1\n\
     CREATE TABLE owned (id INT PRIMARY KEY, owner UUID, body TEXT);\n\
     CREATE TABLE shares (row_id INT NOT NULL, member UUID NOT NULL, PRIMARY KEY (row_id, member));";
 
-/// [`SHARED_DDL`] with a column of `shares` drift can be shown dropping, and `grants`, a second membership table.
+/// [`SHARED_DDL`] with a column of `shares` drift can be shown dropping, and `row_grants`, a second membership table.
 const WIDE_DDL: &str = "-- connetto:major 1\n\
     CREATE TABLE owned (id INT PRIMARY KEY, owner UUID, body TEXT);\n\
     CREATE TABLE shares (row_id INT NOT NULL, member UUID NOT NULL, note TEXT, PRIMARY KEY (row_id, member));\n\
-    CREATE TABLE grants (row_id INT NOT NULL, member UUID NOT NULL, PRIMARY KEY (row_id, member));";
+    CREATE TABLE row_grants (row_id INT NOT NULL, member UUID NOT NULL, PRIMARY KEY (row_id, member));";
 
 #[derive(diesel::QueryableByName)]
 struct Position {
@@ -159,7 +159,7 @@ struct Scene {
 
 impl Scene {
     async fn over(served: &Served) -> Self {
-        let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+        let store = PgDurableStore::new(served.pool.clone(), served_major().get());
         let (grant, berlin, _refresh) = mint_tokens(&served.base, "berlin").await;
         let (_grant, paris, _refresh) = mint_tokens(&served.base, "paris").await;
         let (mut client, _) = attach(served, &grant, None).await;
@@ -468,7 +468,7 @@ async fn an_edit_supersedes_the_declaration_in_flight() {
     let (grant, _berlin, _refresh) = mint_tokens(&served.base, "berlin").await;
     let (_grant, paris, _refresh) = mint_tokens(&served.base, "paris").await;
     let (mut client, _) = attach(&served, &grant, None).await;
-    let store = PgDurableStore::new(served.pool.clone(), OPLOG_TABLE);
+    let store = PgDurableStore::new(served.pool.clone(), served_major().get());
 
     let mut open = holding_captures(&served).await;
     client
@@ -711,6 +711,7 @@ async fn a_follow_receipt_the_store_refuses_for_a_while_lands_once_it_answers() 
         &served,
         &format!(
             "CREATE SEQUENCE follow_writes; \
+             GRANT USAGE ON SEQUENCE follow_writes TO connetto_log_service; \
              CREATE FUNCTION follow_refused() RETURNS trigger AS $$ BEGIN \
                  IF nextval('follow_writes') <= 2 THEN \
                      RAISE EXCEPTION 'serialization' USING ERRCODE = '40001'; \
@@ -719,8 +720,9 @@ async fn a_follow_receipt_the_store_refuses_for_a_while_lands_once_it_answers() 
              END $$ LANGUAGE plpgsql; \
              CREATE TRIGGER follow_refused BEFORE UPDATE ON connetto_durable_receipts \
                  FOR EACH ROW \
-                 WHEN (NEW.log = '{OPLOG_TABLE}' AND NEW.operation = '\"Follow\"'::jsonb) \
-                 EXECUTE FUNCTION follow_refused()"
+                 WHEN (NEW.major = {major} AND NEW.operation = '\"Follow\"'::jsonb) \
+                 EXECUTE FUNCTION follow_refused()",
+            major = served_major().get(),
         ),
     )
     .await;
@@ -780,7 +782,13 @@ async fn a_capture_whose_connection_drops_is_taken_again() {
 async fn a_second_edit_reading_a_table_the_capture_lacks_captures_it() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    let served = served_schema(&fixture, WIDE_DDL, OWNED_POLICIES, &["shares", "grants"]).await;
+    let served = served_schema(
+        &fixture,
+        WIDE_DDL,
+        OWNED_POLICIES,
+        &["shares", "row_grants"],
+    )
+    .await;
     let scene = Scene::over(&served).await;
 
     let mut open = holding_captures(&served).await;
@@ -789,8 +797,8 @@ async fn a_second_edit_reading_a_table_the_capture_lacks_captures_it() {
     edit(
         &served,
         &format!(
-            "owner = {UID} OR EXISTS (SELECT 1 FROM grants \
-             WHERE grants.row_id = owned.id AND grants.member = {UID})"
+            "owner = {UID} OR EXISTS (SELECT 1 FROM row_grants \
+             WHERE row_grants.row_id = owned.id AND row_grants.member = {UID})"
         ),
         "",
     )
@@ -808,7 +816,7 @@ async fn a_second_edit_reading_a_table_the_capture_lacks_captures_it() {
     let granted = committed(
         &served,
         &format!(
-            "INSERT INTO grants (row_id, member) VALUES (1, '{}')",
+            "INSERT INTO row_grants (row_id, member) VALUES (1, '{}')",
             scene.berlin
         ),
     )
@@ -827,7 +835,13 @@ async fn a_second_edit_reading_a_table_the_capture_lacks_captures_it() {
 async fn an_edit_reading_a_refused_table_retires_its_readers() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    let served = served_schema(&fixture, WIDE_DDL, OWNED_POLICIES, &["shares", "grants"]).await;
+    let served = served_schema(
+        &fixture,
+        WIDE_DDL,
+        OWNED_POLICIES,
+        &["shares", "row_grants"],
+    )
+    .await;
     let mut scene = Scene::over(&served).await;
     // The `Relation` message ahead of the insert carries the shape drift refuses.
     let refused = committed(
@@ -904,7 +918,13 @@ async fn a_commit_the_superseded_declaration_deferred_folds_before_the_follow() 
 async fn a_follow_beside_an_unread_refused_table_keeps_the_waking_queries() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    let served = served_schema(&fixture, WIDE_DDL, OWNED_POLICIES, &["shares", "grants"]).await;
+    let served = served_schema(
+        &fixture,
+        WIDE_DDL,
+        OWNED_POLICIES,
+        &["shares", "row_grants"],
+    )
+    .await;
     let scene = Scene::over(&served).await;
     // The `Relation` message ahead of the insert carries the shape drift refuses.
     let refused = committed(
@@ -937,7 +957,8 @@ async fn publish_later(served: &Served) {
         &format!(
             "DROP TABLE IF EXISTS published; \
              CREATE TABLE published AS SELECT * FROM connetto_durable_receipts \
-             WHERE log = '{OPLOG_TABLE}'"
+             WHERE major = {major}",
+            major = served_major().get(),
         ),
     )
     .await;
@@ -950,7 +971,7 @@ async fn as_published(served: &Served) {
         "UPDATE connetto_durable_receipts AS stored SET revision = published.revision, \
              commit_lsn = published.commit_lsn, xid = published.xid, \
              checkpoint = published.checkpoint, operation = published.operation \
-         FROM published WHERE stored.log = published.log",
+         FROM published WHERE stored.major = published.major",
     )
     .await;
 }

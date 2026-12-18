@@ -340,6 +340,7 @@ async fn a_change_committed_during_a_snapshot_read_survives_a_resume_from_its_cu
                END IF; \
                RETURN true; \
              END $$; \
+             GRANT EXECUTE ON FUNCTION slow_snapshot_read() TO anon, authenticated, bot_installation, bot, delegated; \
              CREATE POLICY slow_snapshot ON items AS RESTRICTIVE USING (slow_snapshot_read())",
         )
         .await;

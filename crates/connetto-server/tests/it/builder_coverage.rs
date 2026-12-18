@@ -32,7 +32,7 @@ use connetto_server::{
 };
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET, MOCK_OAUTH_PROVIDER, MockOauth,
-    OPLOG_TABLE, PUBLICATION, SLOT, drop_slot, isolated_session_keyring, provision_cap_policies,
+    OPLOG_MAJOR, PUBLICATION, SLOT, drop_slot, isolated_session_keyring, provision_cap_policies,
 };
 use diesel::{ExpressionMethods, QueryDsl, QueryableByName};
 use diesel_async::pooled_connection::bb8::Pool;
@@ -60,21 +60,9 @@ use connetto_test_harness::server_fixture::{
 /// line the build's translation reads from it.
 const T_DDL: &str = "-- connetto:major 1\nCREATE TABLE t (id INT PRIMARY KEY);";
 
-diesel::table! {
-    connetto_oplog (commit_lsn, xid, ordinal) {
-        commit_lsn -> BigInt,
-        xid -> BigInt,
-        ordinal -> BigInt,
-    }
-}
-
-diesel::table! {
-    connetto_oplog_commit (commit_lsn, xid) {
-        commit_lsn -> BigInt,
-        xid -> BigInt,
-        end_lsn -> BigInt,
-    }
-}
+use connetto_schema_sync::{
+    connetto_oplog_commits as connetto_oplog_commit, connetto_oplog_entries as connetto_oplog,
+};
 
 diesel::table! {
     connetto_bans (user_id) {
@@ -171,7 +159,6 @@ fn builder_with(
     ServerBuilder::new(Database::new(url, reader), schema, token)
         .slot(SLOT)
         .publication(PUBLICATION)
-        .oplog_table(OPLOG_TABLE)
         .oidc_providers(vec![provider])
         .writable(RuntimeWritableCatalog::builder().writable(writable).build())
 }
@@ -186,8 +173,7 @@ async fn seed_owned_rls(pool: &Pool<AsyncPgConnection>, fixture: &Fixture, user_
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON owned TO app_reader",
         "GRANT SELECT ON auth_events TO app_reader",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
+        "GRANT connetto_sync_service TO app_reader",
     ] {
         exec(pool, stmt).await;
     }
@@ -1076,6 +1062,7 @@ async fn the_oplog_config_bounds_the_reconnect_log() {
     }
     let mut conn = pool.get().await.expect("a connection");
     let kept: i64 = connetto_oplog::table
+        .filter(connetto_oplog::major.eq(i64::from(OPLOG_MAJOR)))
         .count()
         .get_result(&mut *conn)
         .await
@@ -1253,8 +1240,7 @@ async fn seed_no_rls_orders(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON orders TO app_reader",
         "GRANT SELECT ON auth_events TO app_reader",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
+        "GRANT connetto_sync_service TO app_reader",
     ] {
         exec(pool, stmt).await;
     }
@@ -1344,8 +1330,8 @@ async fn an_erasure_record_names_who_asked() {
         user_id: Option<rosetta_uuid::Uuid>,
         #[diesel(sql_type = diesel::sql_types::Text)]
         op: String,
-        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-        acted_by: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<rosetta_uuid::sql_types::Uuid>)]
+        operator_id: Option<rosetta_uuid::Uuid>,
     }
     let _keyring = isolated_session_keyring();
     let _serial = PG_SERIAL.lock().await;
@@ -1369,18 +1355,18 @@ async fn an_erasure_record_names_who_asked() {
         .handle
         .record_erasure(
             connetto_test_harness::ids::user("bruno"),
-            &DataRequester::Operator("staff:marco".to_owned()),
+            &DataRequester::Operator(connetto_test_harness::ids::user("marco")),
         )
         .await
         .expect("a staff erasure is recorded");
     let mut conn = pool.get().await.expect("connection");
     let rows: Vec<Row> = diesel::sql_query(
-        "SELECT session, user_id, CAST(op AS TEXT) AS op, acted_by \
-         FROM auth_events ORDER BY user_id",
+        "SELECT session_id AS session, user_id, CAST(operation AS TEXT) AS op, operator_id \
+         FROM connetto_sync_events ORDER BY user_id",
     )
     .get_results(&mut conn)
     .await
-    .expect("read auth_events");
+    .expect("read connetto_sync_events");
     assert_eq!(
         rows,
         vec![
@@ -1388,13 +1374,13 @@ async fn an_erasure_record_names_who_asked() {
                 session: Some(*session.as_uuid()),
                 user_id: Some(connetto_test_harness::ids::user("anna")),
                 op: "data_erased".to_owned(),
-                acted_by: None,
+                operator_id: None,
             },
             Row {
                 session: None,
                 user_id: Some(connetto_test_harness::ids::user("bruno")),
                 op: "data_erased".to_owned(),
-                acted_by: Some("staff:marco".to_owned()),
+                operator_id: Some(connetto_test_harness::ids::user("marco")),
             },
         ]
     );
@@ -1572,6 +1558,7 @@ async fn a_slot_recreated_past_the_log_trims_the_log_at_boot() {
     let last: i64 = {
         let mut conn = pool.get().await.expect("a connection");
         connetto_oplog_commit::table
+            .filter(connetto_oplog_commit::major.eq(i64::from(OPLOG_MAJOR)))
             .select(diesel::dsl::max(connetto_oplog_commit::end_lsn))
             .first::<Option<i64>>(&mut *conn)
             .await
@@ -1607,12 +1594,14 @@ async fn a_slot_recreated_past_the_log_trims_the_log_at_boot() {
     );
     let mut conn = pool.get().await.expect("a connection");
     let kept: i64 = connetto_oplog::table
+        .filter(connetto_oplog::major.eq(i64::from(OPLOG_MAJOR)))
         .count()
         .get_result(&mut *conn)
         .await
         .expect("count the trimmed log");
     assert_eq!(kept, 0, "the log is trimmed to the resume point");
     let boundary: Option<i64> = connetto_oplog_commit::table
+        .filter(connetto_oplog_commit::major.eq(i64::from(OPLOG_MAJOR)))
         .select(diesel::dsl::max(connetto_oplog_commit::end_lsn))
         .first(&mut *conn)
         .await
@@ -2000,10 +1989,10 @@ async fn a_missing_schema_table_refuses_naming_it() {
         }
     }
 
-    exec(&pool, "DROP TABLE _connetto_writers").await;
+    exec(&pool, "DROP TABLE connetto_writers CASCADE").await;
     let writers = missing(&fixture, |builder| builder).await;
     assert!(
-        writers.starts_with("table _connetto_writers does not exist"),
+        writers.starts_with("table connetto_writers does not exist"),
         "{writers}"
     );
 
@@ -2074,8 +2063,7 @@ async fn a_table_a_policy_reads_outside_the_publication_refuses_startup() {
     for stmt in [
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON owned, members, auth_events TO app_reader",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
+        "GRANT connetto_sync_service TO app_reader",
     ] {
         exec(&pool, stmt).await;
     }
@@ -2115,14 +2103,14 @@ async fn a_settled_table_outside_the_publication_refuses_startup() {
     fixture.provision_auth_tables().await;
     exec(
         &pool,
-        &format!("ALTER PUBLICATION {PUBLICATION} DROP TABLE _connetto_settled"),
+        &format!("ALTER PUBLICATION {PUBLICATION} DROP TABLE connetto_settlements"),
     )
     .await;
     let (builder, _idp, _keys) = builder_over(&fixture, 0).await;
     match refused(builder.build().await, "settled changes must be published") {
         BuildError::Preflight(PreflightError::Missing { noun, name }) => {
             assert_eq!(noun, "replicated table");
-            assert_eq!(name, "_connetto_settled");
+            assert_eq!(name, "connetto_settlements");
         }
         other => panic!("unexpected startup result {other:?}"),
     }
@@ -2917,8 +2905,8 @@ pub(super) async fn apply_content_deployment(pool: &Pool<AsyncPgConnection>) {
          LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' \
          AS $$ BEGIN UPDATE public.photos SET content_state = p_new_state \
          WHERE content_id = p_file_id; RETURN p_file_id; END; $$",
-        "CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA) RETURNS TEXT \
-         LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT NULL::text $$",
+        "CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA) RETURNS UUID \
+         LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT NULL::uuid $$",
     ];
     for stmt in [
         "DROP TABLE IF EXISTS photos CASCADE",
@@ -2949,6 +2937,8 @@ pub(super) async fn apply_content_deployment(pool: &Pool<AsyncPgConnection>) {
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON photos TO app_reader, anon, authenticated, bot_installation, bot, delegated",
         "GRANT SELECT ON _cfs_chunk_registry, _cfs_manifests, _cfs_manifest_chunks \
+         TO app_reader, anon, authenticated, bot_installation, bot, delegated",
+        "GRANT EXECUTE ON FUNCTION connetto_visible_files(BYTEA[]), connetto_file_owner(BYTEA) \
          TO app_reader, anon, authenticated, bot_installation, bot, delegated",
     ] {
         exec(pool, stmt).await;

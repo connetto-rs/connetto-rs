@@ -706,7 +706,7 @@ pub async fn stage_photo(
     blob: &web_sys::Blob,
     mime: connetto_file_core::MimeClass,
     identity: &rosetta_uuid::Uuid,
-    team: Option<&str>,
+    team: Option<&crate::TeamIdentity>,
 ) -> Result<
     (connetto_file_core::FileId, rosetta_uuid::Uuid),
     connetto_web::TabStageError<diesel::result::Error>,

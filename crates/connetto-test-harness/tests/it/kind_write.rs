@@ -24,22 +24,15 @@ async fn a_write_applies_as_the_callers_kind_role() {
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS kind_notes CASCADE",
-            "DROP TABLE IF EXISTS _connetto_writers, _connetto_settled, \
-             _connetto_session_writers, _connetto_courier_notices CASCADE",
+            "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices",
             PG_DDL,
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') \
              THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
         ])
         .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
     fixture.setup_roles(FIXTURE_ROLES).await;
     fixture
-        .setup(&[
-            "REVOKE ALL ON kind_notes FROM app_reader",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-             _connetto_session_writers, _connetto_courier_notices TO app_reader",
-            "GRANT USAGE ON SEQUENCE _connetto_courier_notices_id_seq TO app_reader",
-        ])
+        .setup(&["REVOKE ALL ON kind_notes FROM app_reader"])
         .await;
 
     let admin = fixture.admin().clone();

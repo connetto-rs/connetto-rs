@@ -29,6 +29,8 @@ diesel = { workspace = true, features = ["returning_clauses_for_sqlite_3_35"] }
 libsqlite3-sys = { version = ">=0.41, <0.42", features = ["bundled"] }
 # View names and policy reads are read off the AST, resolved by the root patch blocks.
 sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
+# The widest call a script makes, walked through the traversal compiled once in sqlparser-walk.
+sqlparser-walk = { git = "https://github.com/connetto-rs/sqlparser-walk", branch = "main" }
 thiserror.workspace = true
 # The boundary declaration files a tier history ships beside its exports.
 toml = "0.8"

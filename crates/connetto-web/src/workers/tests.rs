@@ -405,9 +405,10 @@ async fn await_db_worker_ready_reports_failure_for_announced_identity() {
     channel.close();
 }
 
-/// A mock worker that acknowledges the wire causes `announce_tab` to return `Ok(())`.
+/// A mock worker that acknowledges the wire causes `announce_tab` to return the kind
+/// the acknowledgement names.
 ///
-/// The typed `Result<(), IntakeError>` return makes this success case matchable; before
+/// The typed `Result<CallerKind, IntakeError>` return makes this success case matchable; before
 /// the fix the return was `Result<(), JsValue>`, so the caller had to treat errors as
 /// opaque strings.
 #[wasm_bindgen_test]
@@ -418,14 +419,19 @@ async fn announce_tab_returns_ok_when_worker_acknowledges() {
     let on_message = {
         Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             if event.data().as_string().as_deref() == Some(&format!("tab:{wire}")) {
-                let _ = replier.post_message(&JsValue::from_str(&format!("attached:{wire}")));
+                let _ = replier.post_message(&JsValue::from_str(&format!(
+                    "attached:bot_installation:{wire}"
+                )));
             }
         })
     };
     channel.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-    announce_tab(wire)
-        .await
-        .expect("mock worker acknowledged the tab wire");
+    assert_eq!(
+        announce_tab(wire)
+            .await
+            .expect("mock worker acknowledged the tab wire"),
+        connetto_core::CallerKind::BotInstallation
+    );
     channel.set_onmessage(None);
     channel.close();
     drop(on_message);

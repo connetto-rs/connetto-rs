@@ -144,7 +144,7 @@ The replica runs server-derived trigger writes between calls of [`connetto_core:
 
 - [`connetto_core::messages::WritesSettled`] carries `writer`, `through_seq`, and `before_patch`. The client inverts that writer's held private changesets through `through_seq` newest first, deletes its overlay rows through the same sequence, and records the dropped mark in one transaction. A mark at or below the recorded one is a no-op
 - The server registers every fresh apply's writer, sequence, and transaction before commit. Each live session bound to that writer receives the mark in the ordered queue directly ahead of the transaction's first `LivePatch` with `before_patch`, or at commit without `before_patch` when no row reaches it
-- The publication includes `_connetto_settled`, consumed without fan-out, so a settled write produces a commit item even when it changes no published application table
+- The publication includes `connetto_settlements`, consumed without fan-out, so a settled write produces a commit item even when it changes no published application table
 - With `before_patch`, the client drops inside the next patch's transaction before its rows. Without it, the client drops on the frame
 - Each catch-up or resnapshot batch is preceded by its writer's mark with `before_patch`. The frontier is read after the batch's rows, or in the same repeatable-read transaction, never before them
 - At attach, the frontier from `WriterGrant` or the `BindDevice` answer drops provisional changes before subscriptions are re-declared

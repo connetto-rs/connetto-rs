@@ -23,11 +23,11 @@ use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use super::share_key_clock::ExpiryClock;
 
 const DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, team_id INT NOT NULL, label TEXT); \
-    CREATE TABLE team_members (team_id INT NOT NULL, member TEXT NOT NULL, \
+    CREATE TABLE crew_members (team_id INT NOT NULL, member TEXT NOT NULL, \
     PRIMARY KEY (team_id, member));";
 const POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
     CREATE POLICY items_p ON items USING (team_id IN \
-    (SELECT team_id FROM team_members WHERE member = ANY(string_to_array(\
+    (SELECT team_id FROM crew_members WHERE member = ANY(string_to_array(\
     current_setting('app.subjects', true), ','))));";
 const PUBLICATION: &str = "share_key_terms_pub";
 const LABEL: &str = "member-items";
@@ -45,8 +45,8 @@ async fn manager_reading(fixture: &Fixture, clock: &ExpiryClock, reads: TierLimi
             DDL,
             POLICIES,
             "INSERT INTO items VALUES (11, 1, 'expires'), (22, 2, 'retained')",
-            "INSERT INTO team_members VALUES (1, 'key:a'), (2, 'key:b')",
-            "CREATE PUBLICATION share_key_terms_pub FOR TABLE items, team_members",
+            "INSERT INTO crew_members VALUES (1, 'key:a'), (2, 'key:b')",
+            "CREATE PUBLICATION share_key_terms_pub FOR TABLE items, crew_members",
         ])
         .await;
     fixture
@@ -140,7 +140,7 @@ async fn subscribe(client: &mut LoopbackTransport, label: &str, query: &str) {
 
 fn membership_query() -> String {
     let reach = subject_set_reach("current_app_subjects", "member", ',');
-    format!("SELECT * FROM items WHERE team_id IN (SELECT team_id FROM team_members WHERE {reach})")
+    format!("SELECT * FROM items WHERE team_id IN (SELECT team_id FROM crew_members WHERE {reach})")
 }
 
 fn inserted_ids(bytes: &[u8]) -> Vec<i64> {
@@ -306,7 +306,7 @@ async fn a_failed_membership_reseed_refuses_the_subscription_and_removes_its_rou
     .expect("expiry refuses the unseedable membership");
     assert_eq!(refusal.detail, SUBSCRIPTION_REFUSED);
     fixture
-        .exec("CREATE PUBLICATION share_key_terms_pub FOR TABLE items, team_members")
+        .exec("CREATE PUBLICATION share_key_terms_pub FOR TABLE items, crew_members")
         .await;
     subscribe(&mut client, "still-open", "SELECT * FROM items").await;
     // The policy's membership rule admits only 22.
@@ -316,7 +316,7 @@ async fn a_failed_membership_reseed_refuses_the_subscription_and_removes_its_rou
         .iter()
         .find_map(|frame| match frame {
             IncomingFrame::Control(ControlMessage::MembershipOpened(opened)) => {
-                assert_eq!(opened.member_table, "team_members");
+                assert_eq!(opened.member_table, "crew_members");
                 Some(opened.sub_id.clone())
             }
             _ => None,
@@ -325,7 +325,7 @@ async fn a_failed_membership_reseed_refuses_the_subscription_and_removes_its_rou
     dispatch(
         &manager,
         &[
-            "INSERT INTO team_members VALUES (3, 'key:b')",
+            "INSERT INTO crew_members VALUES (3, 'key:b')",
             "INSERT INTO items VALUES (32, 2, 'late')",
         ],
     )
@@ -356,7 +356,7 @@ async fn a_move_wider_than_a_page_replaces_the_subscription() {
     let manager =
         manager_reading(&fixture, &clock, TierLimits::anonymous().with_page_bytes(1)).await;
     fixture.exec("DELETE FROM items").await;
-    fixture.exec("DELETE FROM team_members").await;
+    fixture.exec("DELETE FROM crew_members").await;
     let mut client = connect(&manager, &clock).await;
     subscribe(&mut client, LABEL, &membership_query()).await;
     assert_eq!(snapshot_ids(&mut client, LABEL).await, Vec::<i64>::new());
@@ -365,9 +365,9 @@ async fn a_move_wider_than_a_page_replaces_the_subscription() {
         .exec("INSERT INTO items VALUES (41, 3, 'first'), (42, 3, 'second')")
         .await;
     fixture
-        .exec("INSERT INTO team_members VALUES (3, 'key:b')")
+        .exec("INSERT INTO crew_members VALUES (3, 'key:b')")
         .await;
-    dispatch(&manager, &["INSERT INTO team_members VALUES (3, 'key:b')"]).await;
+    dispatch(&manager, &["INSERT INTO crew_members VALUES (3, 'key:b')"]).await;
 
     let mut notified = false;
     let mut replacement = Vec::new();

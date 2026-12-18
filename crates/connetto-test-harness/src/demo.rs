@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use diesel::{ExpressionMethods as _, QueryDsl as _};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
 use tokio::time::{Instant, sleep};
 
-use crate::pool_for;
+use crate::{ids::user, pool_for, standard_schema};
 
 diesel::table! {
     /// The demo's orders, as far as the proofs count them.
@@ -24,20 +24,18 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The demo's teams, the rows a membership names.
-    teams (id) {
-        /// The team's name.
-        id -> diesel::sql_types::Text,
-    }
-}
-
-diesel::table! {
-    /// The demo's team membership, as far as the R77 walk seeds and reads it.
-    team_members (team_id, member_id) {
-        /// The team the account belongs to.
-        team_id -> diesel::sql_types::Text,
-        /// The account id, the deterministic UUID the `team_notes` policy compares.
-        member_id -> rosetta_uuid::sql_types::Uuid,
+    /// Core's team membership, as far as the R77 walk seeds and reads it.
+    team_members (organization_namespace_id, organization_id, team_namespace_id, team_id, user_id) {
+        /// Namespace of the team.
+        team_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// The team within its namespace.
+        team_id -> rosetta_uuid::sql_types::Uuid,
+        /// Namespace of the organization.
+        organization_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// The organization within its namespace.
+        organization_id -> rosetta_uuid::sql_types::Uuid,
+        /// The member.
+        user_id -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
@@ -90,18 +88,16 @@ pub async fn remove_team_member(
     let pool = pool_for(pg_url).await;
     let mut conn = pool.get().await.context("a Postgres connection")?;
     diesel::delete(team_members::table)
-        .filter(team_members::team_id.eq(team))
-        .filter(team_members::member_id.eq(member))
+        .filter(team_members::team_namespace_id.eq(user("demo-organization-namespace")))
+        .filter(team_members::team_id.eq(user(team)))
+        .filter(team_members::user_id.eq(member))
         .execute(&mut conn)
         .await
         .context("removing the account from the team")?;
     Ok(())
 }
 
-/// Seed the R77 walk's one team, every account a member, the `member_id`s
-/// being the deterministic UUIDs the `team_notes` policy compares against
-/// `app.user_id`. The team row goes first, since every membership names it. A
-/// row an earlier run left already stands, so a rerun seeds no duplicate.
+/// Seed a named demo team and its active organization members.
 ///
 /// # Errors
 ///
@@ -113,24 +109,42 @@ pub async fn seed_team_members(
     members: &[rosetta_uuid::Uuid],
 ) -> Result<()> {
     let pool = pool_for(pg_url).await;
-    let mut conn = pool.get().await.context("a Postgres connection")?;
-    diesel::insert_into(teams::table)
-        .values(teams::id.eq(team))
-        .on_conflict_do_nothing()
-        .execute(&mut conn)
-        .await
-        .context("seeding the team's row")?;
+    let mut connection = pool.get().await.context("a Postgres connection")?;
+    let namespace = user("demo-organization-namespace").to_string();
+    let organization_id = user("demo-organization").to_string();
+    let founder = user("demo-organization-founder").to_string();
+    let team_id = user(team).to_string();
+    let organization = standard_schema::Organization {
+        namespace: &namespace,
+        id: &organization_id,
+    };
+    let once = |statement: String| {
+        format!(
+            "{} ON CONFLICT DO NOTHING;\n",
+            statement.replace(';', " ON CONFLICT DO NOTHING;")
+        )
+    };
+    let mut sql = String::from("BEGIN;\n");
+    sql.push_str(&once(standard_schema::user(&founder, &namespace)));
+    sql.push_str(&once(organization.founded_by(&founder)));
+    sql.push_str(&once(organization.team(&team_id)));
+    sql.push_str(&once(format!(
+        "INSERT INTO team_names (team_namespace_id, team_id, name) \
+         VALUES ('{namespace}', '{team_id}', '{}')",
+        team.replace('\'', "''")
+    )));
     for member in members {
-        diesel::insert_into(team_members::table)
-            .values((
-                team_members::team_id.eq(team),
-                team_members::member_id.eq(member),
-            ))
-            .on_conflict_do_nothing()
-            .execute(&mut conn)
-            .await
-            .context("seeding the team's membership rows")?;
+        let member = member.to_string();
+        let owned_namespace = user(&format!("namespace:{member}")).to_string();
+        sql.push_str(&once(standard_schema::user(&member, &owned_namespace)));
+        sql.push_str(&once(organization.member(&member)));
+        sql.push_str(&once(organization.team_member(&team_id, &member)));
     }
+    sql.push_str("COMMIT;\n");
+    connection
+        .batch_execute(&sql)
+        .await
+        .context("seeding the team and its members")?;
     Ok(())
 }
 
@@ -148,9 +162,10 @@ mod tests {
     async fn members_of(fixture: &Fixture, team: &str) -> Vec<rosetta_uuid::Uuid> {
         let mut conn = fixture.admin().get().await.expect("an admin connection");
         team_members::table
-            .filter(team_members::team_id.eq(team))
-            .select(team_members::member_id)
-            .order(team_members::member_id)
+            .filter(team_members::team_namespace_id.eq(user("demo-organization-namespace")))
+            .filter(team_members::team_id.eq(user(team)))
+            .select(team_members::user_id)
+            .order(team_members::user_id)
             .load(&mut conn)
             .await
             .expect("the team's membership rows")

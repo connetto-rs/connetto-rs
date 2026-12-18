@@ -57,8 +57,10 @@ impl Drop for ServerGuard {
     }
 }
 
+/// Wait until `child` accepts on `bind`, which `demo-server` opens only once
+/// its build is done, for as long as the harness's own wait allows.
 async fn wait_for_child_port(child: &mut Child, bind: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if TcpStream::connect(bind).await.is_ok() {
             return;
@@ -79,6 +81,7 @@ async fn maybe_spawn_server() -> Option<ServerGuard> {
         .env("CONNETTO_BIND", &bind)
         .env("CONNETTO_AUTH", "database")
         .env("CONNETTO_WRITABLE", "orders,photos,team_notes")
+        .env("CONNETTO_CORE", "on")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     if let Ok(path) = std::env::var("CONNETTO_TEST_PG_DDL_FILE") {
@@ -121,12 +124,10 @@ fn upstream_bundle() -> connetto_core::schema::SchemaBundle {
         ),
     );
     let demo = connetto_test_harness::stack::DEMO_DEPLOYMENT;
-    connetto_translate::translate::<String>(connetto_translate::Documents::new(
-        &ddl,
-        &policies,
-        demo.roles,
-        demo.reader_role,
-    ))
+    connetto_translate::translate::<String>(
+        connetto_translate::Documents::new(&ddl, &policies, demo.roles, demo.reader_role)
+            .with_core(connetto_schema::SQL),
+    )
     .unwrap_or_else(|err| panic!("translating the upstream schema: {err}"))
 }
 
@@ -246,7 +247,10 @@ async fn log_in() -> String {
 
 /// Connect presenting `token` as the only grant, and report the run handle the
 /// server put on the ack.
-async fn handshake_with(token: &str) -> Result<String, ClientError> {
+async fn handshake_with(
+    bundle: &connetto_core::schema::SchemaBundle,
+    token: &str,
+) -> Result<String, ClientError> {
     let url = ws_url();
     let authority = url
         .strip_prefix("ws://")
@@ -265,7 +269,7 @@ async fn handshake_with(token: &str) -> Result<String, ClientError> {
     .expect("a held credential serializes its id");
     let key_store = super::support::key_store(&credential).await;
     let mut conn = ClientBuilder::new(
-        SyncSchema::new(upstream_bundle()),
+        SyncSchema::new(bundle.clone()),
         super::support::NeverDial::<WebSocketTransport<TcpStream>>::default(),
     )
     .signed_in(credential)
@@ -293,6 +297,9 @@ async fn handshake_with(token: &str) -> Result<String, ClientError> {
 #[ignore = "requires connetto-browser-stack or equivalent server environment"]
 async fn the_server_verifies_the_tokens_it_mints_and_the_rest_identify_nobody() {
     let _server = maybe_spawn_server().await;
+    // Translated once, before any step's deadline starts, since it is the
+    // same for every handshake and costs seconds.
+    let bundle = upstream_bundle();
 
     // A token this server minted, for a session it stored, is accepted, and the
     // run it opens is the one the store already knows: presenting the same
@@ -300,11 +307,11 @@ async fn the_server_verifies_the_tokens_it_mints_and_the_rest_identify_nobody() 
     let token = timeout(Duration::from_secs(15), log_in())
         .await
         .expect("the login flow completes");
-    let first = timeout(Duration::from_secs(15), handshake_with(&token))
+    let first = timeout(Duration::from_secs(15), handshake_with(&bundle, &token))
         .await
         .expect("the first verified handshake returns")
         .expect("a token this server minted is accepted at its own handshake");
-    let again = timeout(Duration::from_secs(15), handshake_with(&token))
+    let again = timeout(Duration::from_secs(15), handshake_with(&bundle, &token))
         .await
         .expect("the repeated verified handshake returns")
         .expect("the same token opens the same run");
@@ -319,14 +326,20 @@ async fn the_server_verifies_the_tokens_it_mints_and_the_rest_identify_nobody() 
     // handshake gets a freshly minted run of its own instead of the login's.
     // This is what proves the checking is real. The trusting default would have
     // put the forged caller on a run derived from what it claimed to be.
-    let forged = timeout(Duration::from_secs(15), handshake_with("not-a-token"))
-        .await
-        .expect("the first refused handshake returns")
-        .expect("a refused grant does not close the connection");
-    let forged_again = timeout(Duration::from_secs(15), handshake_with("not-a-token"))
-        .await
-        .expect("the second refused handshake returns")
-        .expect("a refused grant does not close the connection");
+    let forged = timeout(
+        Duration::from_secs(15),
+        handshake_with(&bundle, "not-a-token"),
+    )
+    .await
+    .expect("the first refused handshake returns")
+    .expect("a refused grant does not close the connection");
+    let forged_again = timeout(
+        Duration::from_secs(15),
+        handshake_with(&bundle, "not-a-token"),
+    )
+    .await
+    .expect("the second refused handshake returns")
+    .expect("a refused grant does not close the connection");
     assert_ne!(
         forged, first,
         "a forged token must not land on the login's run"
@@ -341,7 +354,7 @@ async fn the_server_verifies_the_tokens_it_mints_and_the_rest_identify_nobody() 
     // merely against the shape.
     let tampered = timeout(
         Duration::from_secs(15),
-        handshake_with(&format!("{token}tampered")),
+        handshake_with(&bundle, &format!("{token}tampered")),
     )
     .await
     .expect("the tampered handshake returns")

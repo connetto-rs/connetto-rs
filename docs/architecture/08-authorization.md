@@ -65,7 +65,7 @@ A snapshot is a set filter that row-level security answers in one query using th
 
 The server builds the live database's policies, reached helpers and table and column grants at boot and whenever the drift guard reports a change. A rules follow constructs `PostgresPolicy::following` and swaps the policy, its reach index and the engine's access rules under the dispatch gate. Subscriptions reading affected tables receive `FullResyncReason::AuthorizationChange` and a replacement snapshot under the new rules.
 
-The guard reads rules at every connection, relation message, reconciliation interval and published marker event. Helper migrations mark their transaction through `connetto_policy_changes`, with the optional event trigger described in [chapter 20](20-deployment.md#live-authorization-migrations). A returning client whose cursor predates a followed change receives the same authorization replacement.
+The guard reads rules at every connection, relation message and published marker event, and at each reconciliation interval when one is set. A migration reloads the rules by calling `connetto_mark_policy_changes()`, as described in [chapter 20](20-deployment.md#live-authorization-migrations). A returning client whose cursor predates a followed change receives the same authorization replacement.
 
 Each rules change records its affected tables in the major's reconnect log, and returning clients with cursors predating that record receive `AuthorizationChange`. Per-table fingerprints hash `subql::drift::TableRules`, the same rules compared by change detection. A boot compares the live fingerprints with the stored ones, using the schema documents for a table without a stored fingerprint.
 
@@ -120,7 +120,7 @@ A withdrawal is a plain unmarked delete carrying the key alone, never the event'
 
 `PostgresPolicy` judges the supplied row image through `rlsish`, so the previous-version question remains answerable after a deletion.
 
-The previous version comes from the change log, which requires `REPLICA IDENTITY FULL` on the tables the publication carries, because `DEFAULT` records only the primary key columns and nothing at all when a table has no primary key. The preflight artifact `PreviousImages` checks it at startup and names every table to fix, scoped to the publication rather than the database, because connetto keeps its own bookkeeping tables in the same database and replicates none of them.
+The change log requires `REPLICA IDENTITY FULL` on every published table for previous row images. The preflight artifact `PreviousImages` checks the publication's tables at startup, including the layer's writer and settlement tables.
 
 A table whose replica identity is weakened after startup is refused, and every other table keeps serving. The drift guard reports the change, so the table's events never reach the change path, its subscriptions and every subscription whose policy reads it are closed, and a write to it is answered `SchemaMismatch`. The table stays refused until the process restarts, and the restart meets the startup refusal naming the table.
 
@@ -196,21 +196,23 @@ Snapshots use the reader pool too, so a database outage can prevent snapshot rea
 
 ## Audit
 
-High-volume denials, connection events and per-row visibility questions go to structured logging. Permission changes, session invalidations and rules changes are persisted to `auth_events`. A rejected grant is logged because the wire discloses no failed grant.
+High-volume denials, connection events and per-row visibility questions go to structured logging. Account events, including permission changes and session invalidations, are persisted to `auth_events`.
 
 A refused subscription goes the same way. Every refusal carries the one fixed detail [`connetto_core::messages::error::SUBSCRIPTION_REFUSED`], on the server and through the relay, and no frame precedes it, because a frame sequence that varied with the cause would disclose what the fixed text stops disclosing. The cause is logged at `warn` inside the connection context. The kind privilege refusal under [Read authorization](#read-authorization) is the one exception.
 
 The table is a deployment-facing schema contract. [`connetto_server::audit::ConnettoAuditSchema`] supplies its typed operations and `CATALOG_DDL`, and the deployment's `ConnettoSchema::Audit` names that implementation. `connetto_schema!` requires an `audit_ddl` expression describing the deployment's actual audit tables. Their declarations belong only to the server catalog, outside application cap policies and client schema generation.
 
-The event kinds form a closed set, a Postgres enum on the deployment's side and a Rust enum [`connetto_server::audit::AuthOp`] on connetto's, so a value outside the set cannot be written by either end. The set covers session life, authorization, abuse (the ban and its lifting, in [11-authentication.md](11-authentication.md)), the writer frontier's two non-error outcomes, the couriered settle `write_couriered`, a file uploaded for its owner `content_carried`, and a person's data requests, the download and the erasure, which are the two rows on which the session column may be empty. Staff answering a request with no session behind them leave the session empty and name themselves in `acted_by`.
+`AuthOp` covers account operations stored in `auth_events`. `SyncOp` covers `write_forked`, `write_redelivered`, `write_couriered`, `data_downloaded`, `data_erased` and `content_carried`, stored through `SyncStore` in the layer's `connetto_sync_events`. Each synchronization store transaction uses `connetto_sync_service` on the owner pool.
 
-`user_id` is the deployment's own identity type and nullable, because a caller may have no identity. `courier_user_id` is nullable and names the courier's account beside the author's `user_id` on a `write_couriered` row, so the row says whose entries landed and who carried them, and the carrier's account beside the owner's on a `content_carried` row, whose `subject` holds the file id in lowercase hex. `table_name` and `pk` name the shared row for a mint and the grant row that moved for a permission change, with `pk` holding the key as the application's [`connetto_server::audit::ConnettoAuditSchema::row_key`] reads it, so it is readable and joinable. A mint's row names the key it issued in `subject`, which is the string the application's grant row names.
+Both event tables use nullable `UUID` account identifiers. Account events name shared rows through `table_name` and `pk`, and minted keys through `subject`. Synchronization events name writers through `writer_id` and `seq`, deliveries through `path` and `other_path`, and couriers through `courier_user_id`.
+
+`file_id` and `query_list_hash` are 32-byte values, and `archive_size` counts downloaded bytes. Data requests record either `session_id` or `operator_id`, never both. `DataRequester::Operator` takes the operator's `rosetta_uuid::Uuid`.
 
 Recording is always on. Ending a person's sessions answers the share keys those sessions minted, read back from their `capability_minted` rows, so a deployment without the table could miss an intruder's keys without anyone noticing. The reference binary has no switch for it and the mint takes its audit hook, so no mint goes unrecorded.
 
-The sink is off the synchronous hot path. The hook fires synchronously and the supplied implementation only queues the event, so a slow or failing sink never delays the caller and never fails the logout, revocation or mint that produced it. One writer task drains the queue, so the rows land in the order the server emitted them, and an insert that fails is logged and dropped. The two data-request rows are the exception. They are written and awaited rather than spawned, and a request whose row cannot be written fails, because the row exists for disputes.
+The account and synchronization hooks each queue events for an ordered writer task. Failures are logged without failing the originating operation. Downloads and erasures await their synchronization records and fail when those records cannot be written.
 
-`ConnettoAuditSchema::courier_receipts` returns distinct requested sequences whose `write_couriered` rows name the authenticated viewer as author or actual courier. Its private subscription filter observes the writer and sequence through `subql`. Ordinary client subscriptions to audit tables are refused. Every audit table must be published with `REPLICA IDENTITY FULL`, and the owner and computed-reader roles require unfiltered read access, including `SELECT` and schema `USAGE`.
+`SyncStore::courier_receipts` returns distinct requested sequences whose `write_couriered` rows name the authenticated viewer as author or courier. Its private subscription observes `writer_id` and `seq` through `subql`. Client subscriptions to account and synchronization event tables are refused. The layer publishes synchronization events with `REPLICA IDENTITY FULL`, while deployments publish their account audit tables and grant their computed-reader role unfiltered access.
 
 ## Cost on the change path
 

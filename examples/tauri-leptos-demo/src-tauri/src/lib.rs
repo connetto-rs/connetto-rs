@@ -747,7 +747,11 @@ async fn free_up_space(core: &Arc<Core>) -> Result<(), CommandError> {
 }
 
 /// Write a note into the team selected by the page.
-async fn add_team_note(core: &Arc<Core>, team: String, body: String) -> Result<(), CommandError> {
+async fn add_team_note(
+    core: &Arc<Core>,
+    team: support::TeamIdentity,
+    body: String,
+) -> Result<(), CommandError> {
     let session = core.session().ok_or(CommandError::NotReady)?;
     let client = session.native.client().clone();
     let author = user_id(&session).ok_or(CommandError::NotReady)?;

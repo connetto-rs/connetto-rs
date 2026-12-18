@@ -38,10 +38,12 @@ diesel::table! {
     team_notes (id) {
         /// Primary key the replica mints when the insert omits it.
         id -> Binary,
+        /// The team's namespace.
+        team_namespace_id -> rosetta_uuid::sql_types::Uuid,
         /// The team the note settles against.
-        team_id -> Text,
+        team_id -> rosetta_uuid::sql_types::Uuid,
         /// Who wrote the note.
-        author_id -> Binary,
+        author_id -> rosetta_uuid::sql_types::Uuid,
         /// The note's body.
         body -> Text,
     }
@@ -63,23 +65,46 @@ diesel::table! {
 
 diesel::table! {
     /// The team's membership rows, synced to every replica of the demo.
-    team_members (team_id, member_id) {
-        /// The team the membership sits in.
-        team_id -> Text,
-        /// The account the membership names.
-        member_id -> Binary,
+    team_members (organization_namespace_id, organization_id, team_namespace_id, team_id, user_id) {
+        team_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        team_id -> rosetta_uuid::sql_types::Uuid,
+        organization_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        organization_id -> rosetta_uuid::sql_types::Uuid,
+        user_id -> rosetta_uuid::sql_types::Uuid,
     }
+}
+
+/// The shared demo team namespace.
+pub fn team_namespace() -> rosetta_uuid::Uuid {
+    connetto_test_harness::ids::user("demo-organization-namespace")
+}
+
+/// The deterministic id of a team label.
+pub fn team_id(label: &str) -> rosetta_uuid::Uuid {
+    connetto_test_harness::ids::user(label)
+}
+
+/// The label of a team used by these scenarios.
+pub fn team_label(id: rosetta_uuid::Uuid) -> String {
+    ["T1", "T2", "T3"]
+        .into_iter()
+        .find(|label| team_id(label) == id)
+        .expect("a scenario team")
+        .to_owned()
 }
 
 /// The translated bundle the builds present.
 pub fn bundle() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
-            DEMO_DEPLOYMENT.schema,
-            DEMO_DEPLOYMENT.policies,
-            DEMO_DEPLOYMENT.roles,
-            DEMO_DEPLOYMENT.reader_role,
-        ))
+        connetto_translate::translate::<String>(
+            connetto_translate::Documents::new(
+                DEMO_DEPLOYMENT.schema,
+                DEMO_DEPLOYMENT.policies,
+                DEMO_DEPLOYMENT.roles,
+                DEMO_DEPLOYMENT.reader_role,
+            )
+            .with_core(connetto_schema::SQL),
+        )
         .expect("the deployment translates"),
     )
 }
@@ -251,20 +276,24 @@ pub fn uuid_bytes(text: &str) -> Vec<u8> {
 
 /// The replica's membership rows in order.
 pub async fn roster<C>(client: &NativeClient<NativeTransport, C>) -> Vec<(String, String)> {
-    let rows: Vec<(String, Vec<u8>)> = client
+    let rows: Vec<(rosetta_uuid::Uuid, rosetta_uuid::Uuid)> = client
         .client()
         .with_conn(|conn| {
             team_members::table
-                .select((team_members::team_id, team_members::member_id))
-                .order((team_members::team_id.asc(), team_members::member_id.asc()))
+                .filter(team_members::team_namespace_id.eq(team_namespace()))
+                .select((team_members::team_id, team_members::user_id))
+                .order((team_members::team_id.asc(), team_members::user_id.asc()))
                 .load(conn.conn())
                 .expect("read the roster")
         })
         .await
         .expect("the read runs");
-    rows.into_iter()
-        .map(|(team, member)| (team, uuid_text(&member)))
-        .collect()
+    let mut rows: Vec<_> = rows
+        .into_iter()
+        .map(|(team, member)| (team_label(team), member.to_string()))
+        .collect();
+    rows.sort();
+    rows
 }
 
 /// The live handles one replica holds for the roster and the notes, kept
@@ -274,8 +303,8 @@ pub async fn roster<C>(client: &NativeClient<NativeTransport, C>) -> Vec<(String
     reason = "the fields are the live handles, held to keep the subscriptions declared"
 )]
 pub struct Watches {
-    roster: LiveQuery<(String, Vec<u8>)>,
-    notes: LiveQuery<(String, Vec<u8>, String)>,
+    roster: LiveQuery<(rosetta_uuid::Uuid, rosetta_uuid::Uuid)>,
+    notes: LiveQuery<(rosetta_uuid::Uuid, rosetta_uuid::Uuid, String)>,
 }
 
 /// The team's membership rows in key order.
@@ -284,7 +313,7 @@ pub struct Roster;
 
 impl LiveSpec for Roster {
     const NAME: &'static str = "roster";
-    type Row = (String, Vec<u8>);
+    type Row = (rosetta_uuid::Uuid, rosetta_uuid::Uuid);
     type Handle = LiveQuery<Self::Row>;
 
     fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
@@ -293,8 +322,9 @@ impl LiveSpec for Roster {
         T::Error: core::fmt::Display,
     {
         team_members::table
-            .select((team_members::team_id, team_members::member_id))
-            .order((team_members::team_id.asc(), team_members::member_id.asc()))
+            .filter(team_members::team_namespace_id.eq(team_namespace()))
+            .select((team_members::team_id, team_members::user_id))
+            .order((team_members::team_id.asc(), team_members::user_id.asc()))
     }
 }
 
@@ -304,7 +334,7 @@ pub struct Notes;
 
 impl LiveSpec for Notes {
     const NAME: &'static str = "notes";
-    type Row = (String, Vec<u8>, String);
+    type Row = (rosetta_uuid::Uuid, rosetta_uuid::Uuid, String);
     type Handle = LiveQuery<Self::Row>;
 
     fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
@@ -407,8 +437,10 @@ pub async fn write_note<C>(
         .with_conn(|conn| {
             diesel::insert_into(team_notes::table)
                 .values((
-                    team_notes::team_id.eq(team),
-                    team_notes::author_id.eq(uuid_bytes(author)),
+                    team_notes::team_namespace_id.eq(team_namespace()),
+                    team_notes::team_id.eq(team_id(team)),
+                    team_notes::author_id
+                        .eq(author.parse::<rosetta_uuid::Uuid>().expect("author UUID")),
                     team_notes::body.eq(body),
                 ))
                 .execute(conn.conn())
@@ -428,7 +460,8 @@ pub async fn read_note_id<C>(
         .with_conn(|conn| {
             team_notes::table
                 .select(team_notes::id)
-                .filter(team_notes::team_id.eq(team))
+                .filter(team_notes::team_namespace_id.eq(team_namespace()))
+                .filter(team_notes::team_id.eq(team_id(team)))
                 .filter(team_notes::body.eq(body))
                 .first(conn.conn())
                 .expect("the note is read")
@@ -562,15 +595,22 @@ pub async fn wait_session<C>(client: &NativeClient<NativeTransport, C>) -> Strin
 /// Insert the two teams and the two-account roster the membership rows hold,
 /// under the server-minted ids the policies compare.
 pub async fn seed_roster(fixture: &connetto_test_harness::Fixture, alice: &str, bob: &str) {
-    fixture
-        .exec("INSERT INTO teams (id) VALUES ('T1'), ('T2')")
-        .await;
-    for row in [("T1", alice), ("T1", bob), ("T2", alice), ("T2", bob)] {
-        fixture
-            .exec(&format!(
-                "INSERT INTO team_members (team_id, member_id) VALUES ('{}', '{}')",
-                row.0, row.1
-            ))
-            .await;
+    let mut connection = fixture.admin().get().await.expect("admin connection");
+    diesel_async::RunQueryDsl::execute(
+        diesel::delete(team_members::table)
+            .filter(team_members::team_namespace_id.eq(team_namespace())),
+        &mut *connection,
+    )
+    .await
+    .expect("clear the seeded roster");
+    drop(connection);
+    let members = [
+        alice.parse().expect("alice UUID"),
+        bob.parse().expect("bob UUID"),
+    ];
+    for team in ["T1", "T2"] {
+        connetto_test_harness::demo::seed_team_members(fixture.admin_url(), team, &members)
+            .await
+            .expect("seed the roster");
     }
 }

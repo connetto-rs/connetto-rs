@@ -28,6 +28,7 @@ use connetto_core::messages::{EnrolRefusal, WriterAnswer, WriterOutcome, WriterR
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::ReplicaKeyStore as _;
 use connetto_core::traits::{HandshakeAuthority, RefreshTokenStore};
+use connetto_schema_sync::{connetto_settlements, connetto_writers};
 use connetto_server::device_cert::{DeviceCertConfig, DeviceEnrolment, EnrolmentStore};
 use connetto_server::{
     AbuseConfig, AuthConfig, AuthHooks, AuthService, DbAuthStore, DefaultAuthHooks, DeviceEnrolled,
@@ -642,28 +643,6 @@ async fn wait_for_device_row(
     }
 }
 
-diesel::table! {
-    _connetto_writers (writer) {
-        /// The server-issued writer number.
-        writer -> diesel::sql_types::BigInt,
-        /// The device key's id, absent for a number writer.
-        device_key -> diesel::sql_types::Nullable<diesel::sql_types::Bytea>,
-        /// The highest settled sequence, 0 when nothing settled.
-        frontier -> diesel::sql_types::BigInt,
-        /// When the writer retired.
-        retired_at -> diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
-    }
-}
-
-diesel::table! {
-    _connetto_settled (writer, seq) {
-        /// The writer the entry settled under.
-        writer -> diesel::sql_types::BigInt,
-        /// The entry's sequence for that writer.
-        seq -> diesel::sql_types::BigInt,
-    }
-}
-
 /// Poll `unsynced` until it names at least one entry, bounded by `deadline`.
 async fn wait_for_unsynced(
     client: &NativeClient<connetto_client::NativeTransport>,
@@ -707,9 +686,9 @@ fn key_id(client: &NativeClient<connetto_client::NativeTransport>) -> KeyId {
 /// The applied frontier of the device writer `key`, or `None` when absent.
 async fn device_frontier(fixture: &Fixture, key: &[u8; 32]) -> Option<i64> {
     let mut conn = fixture.admin().get().await.expect("an admin connection");
-    let query = _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(Some(key.to_vec())))
-        .select(_connetto_writers::frontier);
+    let query = connetto_writers::table
+        .filter(connetto_writers::device_key.eq(Some(key.to_vec())))
+        .select(connetto_writers::frontier);
     diesel_async::RunQueryDsl::first::<i64>(query, &mut *conn)
         .await
         .ok()
@@ -718,9 +697,9 @@ async fn device_frontier(fixture: &Fixture, key: &[u8; 32]) -> Option<i64> {
 /// The writer number the server issued for the device writer `key`.
 async fn device_writer_number(fixture: &Fixture, key: &[u8; 32]) -> Option<i64> {
     let mut conn = fixture.admin().get().await.expect("an admin connection");
-    let query = _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(Some(key.to_vec())))
-        .select(_connetto_writers::writer);
+    let query = connetto_writers::table
+        .filter(connetto_writers::device_key.eq(Some(key.to_vec())))
+        .select(connetto_writers::id);
     diesel_async::RunQueryDsl::first::<i64>(query, &mut *conn)
         .await
         .ok()
@@ -729,10 +708,10 @@ async fn device_writer_number(fixture: &Fixture, key: &[u8; 32]) -> Option<i64> 
 /// Whether the device writer `key` is marked retired.
 async fn device_retired(fixture: &Fixture, key: &[u8; 32]) -> bool {
     let mut conn = fixture.admin().get().await.expect("an admin connection");
-    let query = _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(Some(key.to_vec())))
-        .filter(_connetto_writers::retired_at.is_not_null())
-        .select(_connetto_writers::writer);
+    let query = connetto_writers::table
+        .filter(connetto_writers::device_key.eq(Some(key.to_vec())))
+        .filter(connetto_writers::retired_at.is_not_null())
+        .select(connetto_writers::id);
     diesel_async::RunQueryDsl::first::<i64>(query, &mut *conn)
         .await
         .is_ok()
@@ -741,9 +720,9 @@ async fn device_retired(fixture: &Fixture, key: &[u8; 32]) -> bool {
 /// The settled sequences of the writer numbered `number`.
 async fn settled_seqs(fixture: &Fixture, number: i64) -> Vec<i64> {
     let mut conn = fixture.admin().get().await.expect("an admin connection");
-    let query = _connetto_settled::table
-        .filter(_connetto_settled::writer.eq(number))
-        .select(_connetto_settled::seq);
+    let query = connetto_settlements::table
+        .filter(connetto_settlements::writer_id.eq(number))
+        .select(connetto_settlements::seq);
     diesel_async::RunQueryDsl::load::<i64>(query, &mut *conn)
         .await
         .expect("read the settled rows")

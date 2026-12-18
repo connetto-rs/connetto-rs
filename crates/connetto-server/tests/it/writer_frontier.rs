@@ -41,10 +41,10 @@ use connetto_core::messages::{
 use connetto_core::schema::{ReplicaCopy, SchemaBundle};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport as _};
-use connetto_server::audit::{AuditHook, AuthEvent, AuthOp};
-use connetto_server::defaults::{_connetto_session_writers, _connetto_settled, _connetto_writers};
+use connetto_schema_sync::{connetto_session_writers, connetto_settlements, connetto_writers};
+use connetto_server::audit::{SyncEvent, SyncHook, SyncOp};
 use connetto_server::device_cert::{DeviceEnrolment, Enrolment};
-use connetto_server::writer_schema::SettlePath;
+use connetto_server::writer_schema::{SettlePath, SettledOutcome};
 use connetto_server::{
     AbuseConfig, LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec,
     RequestGuard, RuntimeWritableCatalog, SessionConfig, SessionManager, SnapshotEstimate,
@@ -86,7 +86,7 @@ impl SnapshotSource for NoSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
     ) -> Result<SnapshotEstimate, Self::Error> {
         Ok(SnapshotEstimate {
@@ -102,7 +102,7 @@ impl SnapshotSource for NoSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _auth: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
@@ -176,12 +176,12 @@ struct WriterFacts {
 
 async fn writer_facts(pool: &Pool<AsyncPgConnection>, writer: i64) -> WriterFacts {
     let mut conn = pool.get().await.expect("admin connection");
-    let (frontier, head, retired) = _connetto_writers::table
-        .filter(_connetto_writers::writer.eq(writer))
+    let (frontier, head, retired) = connetto_writers::table
+        .filter(connetto_writers::id.eq(writer))
         .select((
-            _connetto_writers::frontier,
-            _connetto_writers::head,
-            _connetto_writers::retired_at.is_not_null(),
+            connetto_writers::frontier,
+            connetto_writers::head,
+            connetto_writers::retired_at.is_not_null(),
         ))
         .get_result::<(i64, Option<Vec<u8>>, bool)>(&mut *conn)
         .await
@@ -197,29 +197,36 @@ async fn writer_facts(pool: &Pool<AsyncPgConnection>, writer: i64) -> WriterFact
 struct SettledFacts {
     seq: i64,
     entry_hash: Vec<u8>,
-    outcome: String,
+    outcome: SettledOutcome,
     path: SettlePath,
 }
 
 async fn settled_rows(pool: &Pool<AsyncPgConnection>, writer: i64) -> Vec<SettledFacts> {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_settled::table
-        .filter(_connetto_settled::writer.eq(writer))
+    connetto_settlements::table
+        .filter(connetto_settlements::writer_id.eq(writer))
         .select((
-            _connetto_settled::seq,
-            _connetto_settled::entry_hash,
-            _connetto_settled::outcome,
-            _connetto_settled::path,
+            connetto_settlements::seq,
+            connetto_settlements::entry_hash,
+            connetto_settlements::outcome,
+            connetto_settlements::detail,
+            connetto_settlements::path,
         ))
-        .order(_connetto_settled::seq.asc())
-        .load::<(i64, Vec<u8>, String, SettlePath)>(&mut *conn)
+        .order(connetto_settlements::seq.asc())
+        .load::<(
+            i64,
+            Vec<u8>,
+            connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome,
+            Option<serde_json::Value>,
+            SettlePath,
+        )>(&mut *conn)
         .await
         .expect("read the settled rows")
         .into_iter()
-        .map(|(seq, entry_hash, outcome, path)| SettledFacts {
+        .map(|(seq, entry_hash, outcome, detail, path)| SettledFacts {
             seq,
             entry_hash,
-            outcome,
+            outcome: SettledOutcome::from_columns(outcome, detail).expect("stored outcome"),
             path,
         })
         .collect()
@@ -227,11 +234,11 @@ async fn settled_rows(pool: &Pool<AsyncPgConnection>, writer: i64) -> Vec<Settle
 
 /// Collects the audit events the guard emits, in order.
 #[derive(Default)]
-struct Captured(Arc<Mutex<Vec<AuthEvent>>>);
+struct Captured(Arc<Mutex<Vec<SyncEvent>>>);
 
 impl Captured {
     /// A fresh sink with its audit hook.
-    fn new() -> (Self, AuditHook) {
+    fn new() -> (Self, SyncHook) {
         let captured = Self::default();
         let sink = Arc::clone(&captured.0);
         let hook = Arc::new(move |event| sink.lock().push(event));
@@ -239,11 +246,11 @@ impl Captured {
     }
 
     /// The writer-state events, `write_forked` and `write_redelivered`.
-    fn write_events(&self) -> Vec<AuthEvent> {
+    fn write_events(&self) -> Vec<SyncEvent> {
         self.0
             .lock()
             .iter()
-            .filter(|event| matches!(event.op, AuthOp::WriteForked | AuthOp::WriteRedelivered))
+            .filter(|event| matches!(event.op, SyncOp::WriteForked | SyncOp::WriteRedelivered))
             .cloned()
             .collect()
     }
@@ -460,7 +467,7 @@ async fn an_unknown_number_at_the_handshake_closes_writer_unknown() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -478,7 +485,7 @@ async fn an_unknown_number_at_the_handshake_closes_writer_unknown() {
         fatal.reason
     );
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let count: i64 = _connetto_writers::table
+    let count: i64 = connetto_writers::table
         .count()
         .get_result(&mut *conn)
         .await
@@ -498,7 +505,7 @@ async fn a_retired_number_at_the_handshake_closes_writer_retired() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -570,7 +577,7 @@ async fn a_foreign_accounts_number_at_the_handshake_closes_writer_unknown() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -730,12 +737,12 @@ async fn a_number_issued_again_never_binds_the_replica_that_held_it_before() {
     let number_sql = i64::try_from(number).expect("number fits");
     fixture
         .exec(&format!(
-            "DELETE FROM _connetto_writers WHERE writer = {number_sql}"
+            "DELETE FROM connetto_writers WHERE id = {number_sql}"
         ))
         .await;
     fixture
         .exec(&format!(
-            "ALTER TABLE _connetto_writers ALTER COLUMN writer RESTART WITH {number_sql}"
+            "ALTER TABLE connetto_writers ALTER COLUMN id RESTART WITH {number_sql}"
         ))
         .await;
     let (server_transport, client) = loopback();
@@ -968,7 +975,7 @@ async fn a_good_bind_binds_a_live_enrolment_and_rebinds_at_its_frontier() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let device = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -1102,16 +1109,19 @@ async fn a_good_bind_binds_a_live_enrolment_and_rebinds_at_its_frontier() {
 /// The `(session, first sequence)` pairs recorded on `writer`, in bind order.
 async fn session_binds(pool: &Pool<AsyncPgConnection>, writer: i64) -> Vec<(uuid::Uuid, i64)> {
     let mut conn = pool.get().await.expect("admin connection");
-    _connetto_session_writers::table
-        .filter(_connetto_session_writers::writer.eq(writer))
-        .order(_connetto_session_writers::bound_at)
+    connetto_session_writers::table
+        .filter(connetto_session_writers::writer_id.eq(writer))
+        .order(connetto_session_writers::bound_at)
         .select((
-            _connetto_session_writers::session_id,
-            _connetto_session_writers::first_seq,
+            connetto_session_writers::session_id,
+            connetto_session_writers::first_seq,
         ))
-        .load(&mut *conn)
+        .load::<(rosetta_uuid::Uuid, i64)>(&mut *conn)
         .await
         .expect("read the session binds")
+        .into_iter()
+        .map(|(session, sequence)| (uuid::Uuid::from_bytes(*session.as_bytes()), sequence))
+        .collect()
 }
 
 /// A device bind records the session it ran under with the first sequence
@@ -1246,7 +1256,7 @@ async fn a_bind_with_a_bad_signature_is_not_enrolled() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let device = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -1284,8 +1294,8 @@ async fn a_bind_with_a_bad_signature_is_not_enrolled() {
         "the signature names the connection, so a foreign nonce fails here"
     );
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let count: i64 = _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(device.1.to_vec()))
+    let count: i64 = connetto_writers::table
+        .filter(connetto_writers::device_key.eq(device.1.to_vec()))
         .count()
         .get_result(&mut *conn)
         .await
@@ -1312,7 +1322,7 @@ async fn a_bind_without_a_live_enrolment_is_not_enrolled() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let manager = writing_manager(
         fixture.admin(),
@@ -1347,7 +1357,7 @@ async fn a_bind_without_a_live_enrolment_is_not_enrolled() {
     assert_eq!(answer.outcome, WriterOutcome::NotEnrolled);
 
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let count: i64 = _connetto_writers::table
+    let count: i64 = connetto_writers::table
         .count()
         .get_result(&mut *conn)
         .await
@@ -1368,7 +1378,7 @@ async fn a_bind_of_a_retired_writer_is_retired() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let device = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -1470,7 +1480,7 @@ async fn a_bind_of_a_revoked_key_closes_device_revoked() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let device = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -1540,7 +1550,7 @@ async fn a_bind_of_a_revoked_key_closes_device_revoked() {
         }
     }
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let count: i64 = _connetto_writers::table
+    let count: i64 = connetto_writers::table
         .count()
         .get_result(&mut *conn)
         .await
@@ -1562,7 +1572,7 @@ async fn settled_through_prunes_the_rows_and_the_pruned_record_answers_by_sequen
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -1646,7 +1656,7 @@ async fn an_indeterminate_answer_settles_nothing_and_the_retry_settles_once() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let pool = single_connection_pool(&fixture).await;
     let manager = writing_manager(
         &pool,
@@ -1693,7 +1703,7 @@ async fn an_indeterminate_answer_settles_nothing_and_the_retry_settles_once() {
     assert_eq!(rows.len(), 1, "the recovered write settled one row");
     assert_eq!(rows[0].seq, 1);
     assert_eq!(rows[0].path, SettlePath::Direct);
-    assert_eq!(rows[0].outcome, "\"applied\"");
+    assert_eq!(rows[0].outcome, SettledOutcome::Applied);
     assert_eq!(
         notes(fixture.admin()).await,
         vec![note(1, "hello", "t0"), note(2, "two", "t1")],
@@ -1715,7 +1725,7 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked_and_audited(
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
 
     // alice settles one entry under her number.
@@ -1762,7 +1772,7 @@ async fn a_forged_changeset_at_a_settled_sequence_is_refused_forked_and_audited(
     let events = captured.write_events();
     assert_eq!(events.len(), 1, "the fork audits once");
     let event = &events[0];
-    assert_eq!(event.op, AuthOp::WriteForked);
+    assert_eq!(event.op, SyncOp::WriteForked);
     assert_eq!(
         event.user_id,
         Some(connetto_test_harness::ids::user("alice"))
@@ -1806,7 +1816,7 @@ async fn a_provenance_write_of_a_settled_original_settles_the_new_sequence_with_
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
 
     // alice's number A settles an applied entry and a refused one.
@@ -1884,11 +1894,11 @@ async fn a_provenance_write_of_a_settled_original_settles_the_new_sequence_with_
     let rows_b = settled_rows(fixture.admin(), i64::try_from(b).expect("number fits")).await;
     assert_eq!(rows_b.len(), 2);
     assert_eq!(rows_b[0].seq, 1);
-    assert_eq!(rows_b[0].outcome, "\"applied\"");
+    assert_eq!(rows_b[0].outcome, SettledOutcome::Applied);
     assert_eq!(rows_b[0].path, SettlePath::Direct);
     assert_eq!(rows_b[1].seq, 2);
     assert!(
-        rows_b[1].outcome.contains("rejected"),
+        matches!(rows_b[1].outcome, SettledOutcome::Rejected(_)),
         "the stored refusal stands"
     );
 
@@ -1917,7 +1927,7 @@ async fn a_provenance_write_at_the_originals_frontier_plus_one_applies_and_settl
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -2010,7 +2020,7 @@ async fn a_provenance_write_past_the_originals_frontier_closes_with_sequence_gap
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -2096,7 +2106,7 @@ async fn a_provenance_write_naming_an_enrolled_key_that_never_bound_stands_its_r
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let key = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -2170,7 +2180,7 @@ async fn a_provenance_write_naming_a_foreign_writer_applies_plainly() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let bob_key = store
         .enrol_signer("bob", SystemTime::now() + Duration::from_hours(24))
@@ -2310,7 +2320,7 @@ async fn retiring_a_bound_writer_closes_its_live_connection() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let device = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -2392,7 +2402,7 @@ async fn retiring_a_writer_the_account_does_not_hold_is_unknown() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let manager = writing_manager(
         fixture.admin(),
@@ -2457,8 +2467,8 @@ async fn retiring_a_writer_the_account_does_not_hold_is_unknown() {
         .retired
     );
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    let count: i64 = _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(stranger_id.to_vec()))
+    let count: i64 = connetto_writers::table
+        .filter(connetto_writers::device_key.eq(stranger_id.to_vec()))
         .count()
         .get_result(&mut *conn)
         .await
@@ -2478,7 +2488,7 @@ async fn retiring_an_enrolled_device_key_that_never_bound_creates_its_row_retire
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let device = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -2555,7 +2565,7 @@ async fn a_forged_changeset_at_a_device_sequence_is_refused_forked_and_audited()
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let device = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -2624,7 +2634,7 @@ async fn a_forged_changeset_at_a_device_sequence_is_refused_forked_and_audited()
     let events = captured.write_events();
     assert_eq!(events.len(), 1, "the fork audits once");
     let event = &events[0];
-    assert_eq!(event.op, AuthOp::WriteForked);
+    assert_eq!(event.op, SyncOp::WriteForked);
     assert_eq!(
         event.user_id,
         Some(connetto_test_harness::ids::user("alice"))
@@ -2661,7 +2671,7 @@ async fn a_restore_then_reupload_is_answered_from_the_record_and_audited() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
 
     // A and B stand fresh.
@@ -2735,7 +2745,7 @@ async fn a_restore_then_reupload_is_answered_from_the_record_and_audited() {
     let events = captured.write_events();
     assert_eq!(events.len(), 1, "the cross-path redelivery audits once");
     let event = &events[0];
-    assert_eq!(event.op, AuthOp::WriteRedelivered);
+    assert_eq!(event.op, SyncOp::WriteRedelivered);
     assert_eq!(
         event.user_id,
         Some(connetto_test_harness::ids::user("alice"))
@@ -2747,7 +2757,7 @@ async fn a_restore_then_reupload_is_answered_from_the_record_and_audited() {
     let rows_b = settled_rows(fixture.admin(), writer_b).await;
     assert_eq!(rows_b.len(), 2);
     assert_eq!(rows_b[1].seq, 2);
-    assert_eq!(rows_b[1].outcome, "\"applied\"");
+    assert_eq!(rows_b[1].outcome, SettledOutcome::Applied);
     assert_eq!(rows_b[1].path, SettlePath::Direct);
     assert_eq!(
         notes(fixture.admin()).await,
@@ -2770,7 +2780,7 @@ async fn a_device_restore_then_reupload_is_answered_from_the_record_and_audited(
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let store = Enrolments::new(&fixture).await;
     let k = store
         .enrol_signer("alice", SystemTime::now() + Duration::from_hours(24))
@@ -2854,7 +2864,7 @@ async fn a_device_restore_then_reupload_is_answered_from_the_record_and_audited(
     let events = captured.write_events();
     assert_eq!(events.len(), 1, "the cross-path redelivery audits once");
     let event = &events[0];
-    assert_eq!(event.op, AuthOp::WriteRedelivered);
+    assert_eq!(event.op, SyncOp::WriteRedelivered);
     assert_eq!(
         event.user_id,
         Some(connetto_test_harness::ids::user("alice"))
@@ -2865,7 +2875,7 @@ async fn a_device_restore_then_reupload_is_answered_from_the_record_and_audited(
     assert_eq!(event.other_path, Some(SettlePath::Direct));
     let rows_k2 = settled_rows(fixture.admin(), writer_k2).await;
     assert_eq!(rows_k2.len(), 2);
-    assert_eq!(rows_k2[1].outcome, "\"applied\"");
+    assert_eq!(rows_k2[1].outcome, SettledOutcome::Applied);
     assert_eq!(
         notes(fixture.admin()).await,
         vec![note(1, "hello", "t0"), note(2, "two", "t1")],
@@ -2976,7 +2986,7 @@ async fn two_connections_racing_one_sequence_are_answered_from_the_record() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
 
     // Both connections bind the frontier before either writes. B is the same
@@ -3055,21 +3065,15 @@ async fn two_connections_racing_one_sequence_are_answered_from_the_record() {
 async fn a_conflict_re_answer_reads_the_current_row_fresh() {
     let fixture = Fixture::acquire().await;
     fixture
-        .setup(&[
-            "DROP TABLE IF EXISTS multi CASCADE",
-            MULTI_DDL,
-            "DROP TABLE IF EXISTS _connetto_settled",
-            "DROP TABLE IF EXISTS _connetto_writers",
-        ])
+        .setup(&["DROP TABLE IF EXISTS multi CASCADE", MULTI_DDL])
         .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
     seed_multi(&fixture).await;
     let (captured, hook) = Captured::new();
     let guard = Arc::new(RequestGuard::new(
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let _ = captured;
     let manager = ManagerBuilder::new(
         Materializer::builder(MULTI_DDL)
@@ -3146,7 +3150,7 @@ async fn a_write_past_a_deferred_gap_is_answered_indeterminate() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let pool = single_connection_pool(&fixture).await;
     let manager = writing_manager(
         &pool,
@@ -3197,7 +3201,7 @@ async fn a_patch_that_does_not_decompress_closes_the_session_and_resends_applied
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -3270,7 +3274,7 @@ async fn a_patch_over_the_byte_window_is_refused_and_settled() {
         ThrottleConfig::new().with_mutation_bytes_per_identity(1, Duration::from_secs(60)),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -3298,11 +3302,7 @@ async fn a_patch_over_the_byte_window_is_refused_and_settled() {
     // takes it.
     let rows = settled_rows(fixture.admin(), writer).await;
     assert_eq!(rows.len(), 1, "the refusal settled the sequence");
-    assert!(
-        rows[0].outcome.contains("exceeds"),
-        "the stored refusal names the window, got {}",
-        rows[0].outcome
-    );
+    assert_eq!(rows[0].outcome, SettledOutcome::Rejected(reject.reason));
     assert_eq!(
         writer_facts(fixture.admin(), writer).await.frontier,
         1,
@@ -3338,7 +3338,7 @@ async fn a_declared_refusal_settles_without_applying_and_redelivers_from_the_rec
         ThrottleConfig::new(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
 
     let (server_transport, client) = loopback();
@@ -3391,12 +3391,15 @@ async fn a_declared_refusal_settles_without_applying_and_redelivers_from_the_rec
     );
     let rows = settled_rows(fixture.admin(), writer).await;
     assert_eq!(rows.len(), 2, "both declared entries settled");
-    assert!(
-        rows[0].outcome.contains("Unauthorized"),
-        "got {}",
-        rows[0].outcome
+    assert_eq!(
+        rows[0].outcome,
+        SettledOutcome::Rejected(MutationRejectReason::Unauthorized)
     );
-    assert!(rows[1].outcome.contains("notes"), "got {}", rows[1].outcome);
+    assert!(
+        matches!(&rows[1].outcome, SettledOutcome::Conflict { table, .. } if table == "notes"),
+        "got {:?}",
+        rows[1].outcome
+    );
     assert_eq!(writer_facts(fixture.admin(), writer).await.frontier, 2);
 
     // A plain redelivery of the same bytes is answered from the record.
@@ -3426,7 +3429,7 @@ async fn a_write_before_a_device_writer_binds_closes_the_session() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -3476,7 +3479,7 @@ async fn a_redelivery_behind_a_pruned_chain_reanswers_the_retained_record() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -3551,7 +3554,7 @@ async fn a_redelivery_behind_a_pruned_chain_reanswers_the_stored_refusal() {
         ThrottleConfig::new().with_mutation_bytes_per_identity(1, Duration::from_secs(60)),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -3628,7 +3631,7 @@ async fn a_redelivery_with_forged_bytes_behind_a_pruned_chain_is_refused_forked(
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
 
     // alice settles two entries.
@@ -3691,10 +3694,9 @@ async fn a_redelivery_with_forged_bytes_behind_a_pruned_chain_is_refused_forked(
     );
 }
 
-/// A settled record whose entry hash is not a chain hash is not trusted, so
-/// the redelivery closes the session with the write target error.
+/// An invalid hash cannot overwrite a settled entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_settled_entry_hash_of_the_wrong_length_closes_the_session() {
+async fn a_settled_entry_hash_rejects_the_wrong_length() {
     let fixture = Fixture::acquire().await;
     seed_notes(&fixture).await;
     let (captured, hook) = Captured::new();
@@ -3702,7 +3704,7 @@ async fn a_settled_entry_hash_of_the_wrong_length_closes_the_session() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -3722,20 +3724,18 @@ async fn a_settled_entry_hash_of_the_wrong_length_closes_the_session() {
     client.close().await;
     server.await.expect("join 1").expect("session ok");
 
-    // Corrupt the record the way a torn write would leave it, a hash the
-    // chain never produced.
     let writer = i64::try_from(number).expect("number fits");
     {
         let mut conn = fixture.admin().get().await.expect("admin connection");
-        diesel::update(_connetto_settled::table)
-            .filter(_connetto_settled::writer.eq(writer))
-            .set(_connetto_settled::entry_hash.eq(b"broken"))
+        diesel::update(connetto_settlements::table)
+            .filter(connetto_settlements::writer_id.eq(writer))
+            .set(connetto_settlements::entry_hash.eq(b"broken"))
             .execute(&mut *conn)
             .await
-            .expect("corrupt the record");
+            .expect_err("the layer rejects a malformed hash");
     }
 
-    // The redelivery cannot verify the chain.
+    // The retained entry still answers its redelivery.
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
@@ -3752,19 +3752,14 @@ async fn a_settled_entry_hash_of_the_wrong_length_closes_the_session() {
         )
         .await;
     client.upload(1, cs1).await;
-    assert!(
-        client.recv().await.is_none(),
-        "the session closes rather than re-answer over a bad hash"
-    );
+    expect_applied(&mut client, 1).await;
     client.close().await;
-    let outcome = server.await.expect("join 2");
-    assert!(outcome.is_err(), "the session fails closed");
+    server.await.expect("join 2").expect("session ok");
 }
 
-/// A retained record whose predecessor hash a torn write corrupted cannot be
-/// trusted, so the redelivery closes the session with the write target error.
+/// An invalid predecessor cannot overwrite a settled entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retained_predecessor_hash_of_the_wrong_length_closes_the_session() {
+async fn a_retained_predecessor_hash_rejects_the_wrong_length() {
     let fixture = Fixture::acquire().await;
     seed_notes(&fixture).await;
     let (captured, hook) = Captured::new();
@@ -3772,7 +3767,7 @@ async fn a_retained_predecessor_hash_of_the_wrong_length_closes_the_session() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
     let _ = captured;
 
@@ -3792,19 +3787,18 @@ async fn a_retained_predecessor_hash_of_the_wrong_length_closes_the_session() {
     client.close().await;
     server.await.expect("join 1").expect("session ok");
 
-    // Corrupt the predecessor evidence the way a torn write would leave it.
     let writer = i64::try_from(number).expect("number fits");
     {
         let mut conn = fixture.admin().get().await.expect("admin connection");
-        diesel::update(_connetto_settled::table)
-            .filter(_connetto_settled::writer.eq(writer))
-            .set(_connetto_settled::previous_hash.eq(b"broken"))
+        diesel::update(connetto_settlements::table)
+            .filter(connetto_settlements::writer_id.eq(writer))
+            .set(connetto_settlements::previous_hash.eq(b"broken"))
             .execute(&mut *conn)
             .await
-            .expect("corrupt the record");
+            .expect_err("the layer rejects a malformed predecessor");
     }
 
-    // The redelivery cannot verify the entry against its own evidence.
+    // The retained entry still answers its redelivery.
     let (server_transport, client) = loopback();
     let server = tokio::spawn(manager.clone().serve(server_transport));
     let mut client = Client::new(client);
@@ -3821,13 +3815,9 @@ async fn a_retained_predecessor_hash_of_the_wrong_length_closes_the_session() {
         )
         .await;
     client.upload(1, cs1).await;
-    assert!(
-        client.recv().await.is_none(),
-        "the session closes rather than re-answer over a bad predecessor hash"
-    );
+    expect_applied(&mut client, 1).await;
     client.close().await;
-    let outcome = server.await.expect("join 2");
-    assert!(outcome.is_err(), "the session fails closed");
+    server.await.expect("join 2").expect("session ok");
 }
 
 /// A settled row the deployment wrote over the restore or courier path reads
@@ -3835,41 +3825,44 @@ async fn a_retained_predecessor_hash_of_the_wrong_length_closes_the_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settled_row_reads_its_settle_path_back() {
     let fixture = Fixture::acquire().await;
-    fixture
-        .setup(&[
-            "DROP TABLE IF EXISTS _connetto_settled",
-            "DROP TABLE IF EXISTS _connetto_writers",
-        ])
-        .await;
-    connetto_test_harness::provision_writers(fixture.admin()).await;
 
     let mut conn = fixture.admin().get().await.expect("admin connection");
-    diesel::insert_into(_connetto_settled::table)
+    let writer: i64 = diesel::insert_into(connetto_writers::table)
+        .default_values()
+        .returning(connetto_writers::id)
+        .get_result(&mut *conn)
+        .await
+        .expect("writer row");
+    diesel::insert_into(connetto_settlements::table)
         .values((
-            _connetto_settled::writer.eq(1_i64),
-            _connetto_settled::seq.eq(1_i64),
-            _connetto_settled::entry_hash.eq([0u8; 32]),
-            _connetto_settled::previous_hash.eq([0u8; 32]),
-            _connetto_settled::outcome.eq(r#""applied""#),
-            _connetto_settled::path.eq(SettlePath::Restore),
+            connetto_settlements::writer_id.eq(writer),
+            connetto_settlements::seq.eq(1_i64),
+            connetto_settlements::entry_hash.eq([0u8; 32]),
+            connetto_settlements::previous_hash.eq([0u8; 32]),
+            connetto_settlements::outcome.eq(
+                connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome::Applied,
+            ),
+            connetto_settlements::path.eq(SettlePath::Restore),
         ))
         .execute(&mut *conn)
         .await
         .expect("restore row");
-    diesel::insert_into(_connetto_settled::table)
+    diesel::insert_into(connetto_settlements::table)
         .values((
-            _connetto_settled::writer.eq(1_i64),
-            _connetto_settled::seq.eq(2_i64),
-            _connetto_settled::entry_hash.eq([0u8; 32]),
-            _connetto_settled::previous_hash.eq([0u8; 32]),
-            _connetto_settled::outcome.eq(r#""applied""#),
-            _connetto_settled::path.eq(SettlePath::Courier),
+            connetto_settlements::writer_id.eq(writer),
+            connetto_settlements::seq.eq(2_i64),
+            connetto_settlements::entry_hash.eq([0u8; 32]),
+            connetto_settlements::previous_hash.eq([0u8; 32]),
+            connetto_settlements::outcome.eq(
+                connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome::Applied,
+            ),
+            connetto_settlements::path.eq(SettlePath::Courier),
         ))
         .execute(&mut *conn)
         .await
         .expect("courier row");
 
-    let rows = settled_rows(fixture.admin(), 1).await;
+    let rows = settled_rows(fixture.admin(), writer).await;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].path, SettlePath::Restore);
     assert_eq!(rows[1].path, SettlePath::Courier);
@@ -3878,9 +3871,9 @@ async fn a_settled_row_reads_its_settle_path_back() {
 /// Whether no writer row stands for the device key, read as admin.
 async fn device_row_absent(pool: &Pool<AsyncPgConnection>, key_id: [u8; 32]) -> bool {
     let mut conn = pool.get().await.expect("admin connection");
-    let found: Option<i64> = _connetto_writers::table
-        .filter(_connetto_writers::device_key.eq(key_id.to_vec()))
-        .select(_connetto_writers::writer)
+    let found: Option<i64> = connetto_writers::table
+        .filter(connetto_writers::device_key.eq(key_id.to_vec()))
+        .select(connetto_writers::id)
         .first(&mut *conn)
         .await
         .optional()
@@ -3900,7 +3893,7 @@ async fn a_restore_path_entry_reuploaded_at_its_sequence_audits_redelivered() {
         ThrottleConfig::default(),
         AbuseConfig::default(),
     ));
-    guard.set_audit_hook(hook);
+    guard.set_sync_hook(hook);
     let manager = writing_manager(fixture.admin(), guard, None, SessionConfig::default());
 
     // A stands fresh.
@@ -3977,7 +3970,7 @@ async fn a_restore_path_entry_reuploaded_at_its_sequence_audits_redelivered() {
     let events = captured.write_events();
     assert_eq!(events.len(), 1, "the cross-path redelivery audits once");
     let event = &events[0];
-    assert_eq!(event.op, AuthOp::WriteRedelivered);
+    assert_eq!(event.op, SyncOp::WriteRedelivered);
     assert_eq!(
         event.user_id,
         Some(connetto_test_harness::ids::user("alice"))
@@ -5026,7 +5019,7 @@ async fn a_fresh_commit_without_a_subscription_sends_a_patchless_marker() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unpublished_write_settles_through_the_published_settled_row() {
-    patchless_commit(&["_connetto_settled"]).await;
+    patchless_commit(&["connetto_settlements"]).await;
 }
 
 async fn patchless_commit(published: &[&str]) {

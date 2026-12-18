@@ -28,11 +28,11 @@ pub fn user(name: &str) -> rosetta_uuid::Uuid {
 /// The owner function every fixture installs: the account of the metadata
 /// row naming the file, as the caller's own rights read it, `NULL` when
 /// those rows name none or more than one (R79 decision 17).
-pub const OWNER_FN: &str = "CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA)
-     RETURNS TEXT LANGUAGE sql SECURITY INVOKER
+pub const OWNER_FN: &str = "CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA)
+     RETURNS UUID LANGUAGE sql SECURITY INVOKER
          SET search_path TO '' AS $$
-         SELECT CASE WHEN count(DISTINCT m.uploaded_by) = 1 THEN min(m.uploaded_by) END
-         FROM public.test_file_metadata m WHERE m.file_id = p_file_id
+         SELECT CASE WHEN count(DISTINCT m.uploaded_by) = 1 THEN min(m.uploaded_by)::uuid END
+         FROM public.test_file_metadata m WHERE m.file_id = target
      $$";
 
 /// The reader's grant on [`OWNER_FN`].

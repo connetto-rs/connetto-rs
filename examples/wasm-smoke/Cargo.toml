@@ -57,6 +57,8 @@ web-sys = { version = "0.3", features = [
 # presents at handshake.
 [build-dependencies]
 connetto-translate = { path = "../../crates/connetto-translate" }
+# connetto-schema's core SQL, which the demo's policies read beneath its tables.
+connetto-schema = { git = "https://github.com/connetto-rs/connetto-schema", branch = "main", default-features = false }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -101,3 +103,11 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# Build scripts translate the deployments over connetto-schema's core, which
+# takes minutes unoptimised.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3

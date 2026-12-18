@@ -213,15 +213,15 @@ async fn worker_failover_resumes_replica_and_reconnects_the_tab() {
     let client_id = rosetta_uuid::Uuid::new_v4().to_string();
     let tab_lock = locks::hold_lock(&locks::tab_lock_name(&client_id)).await;
     let wire = format!("connetto-wire-{client_id}-boot");
-    announce_tab(&wire).await.expect("announce the tab");
+    let kind = announce_tab(&wire).await.expect("announce the tab");
     let transport = MessageTransport::<BroadcastChannel>::with_peer_liveness(&wire, DB_ALIVE_LOCK)
         .expect("boot wire");
     let policy = ReconnectPolicy::new()
         .with_initial_backoff(Duration::from_millis(50))
         .with_max_backoff(Duration::from_millis(500));
     let (running, pump) = ClientBuilder::new(
-        demo_schema().relay_mirror(),
-        FirstThen::new(transport, tab_wire_factory(client_id.clone())),
+        demo_schema().acting_as(kind).relay_mirror(),
+        FirstThen::new(transport, tab_wire_factory(client_id.clone(), kind)),
     )
     .with_client_id(client_id.clone())
     .with_reconnect(policy)

@@ -53,7 +53,7 @@ use connetto_core::messages::HeldWork;
 use connetto_core::schema::SchemaBundle;
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::{MAJOR_DIRECTIVE, Major, SchemaVersion, TierBoundary, TierHistory};
-use connetto_server::defaults::{_connetto_settled, _connetto_writers};
+use connetto_schema_sync::{connetto_settlements, connetto_writers};
 use connetto_server::{
     ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource, RuntimeWritableCatalog,
     SessionConfig, SessionManager, WebSocketTransport, pg_write_target,
@@ -757,13 +757,13 @@ fn client_pending(
 async fn settled_entries(fixture: &Fixture) -> Vec<(i64, i64, Vec<u8>)> {
     let mut conn = fixture.admin().get().await.expect("admin connection");
     diesel_async::RunQueryDsl::load(
-        _connetto_settled::table
+        connetto_settlements::table
             .select((
-                _connetto_settled::writer,
-                _connetto_settled::seq,
-                _connetto_settled::entry_hash,
+                connetto_settlements::writer_id,
+                connetto_settlements::seq,
+                connetto_settlements::entry_hash,
             ))
-            .order(_connetto_settled::seq.asc()),
+            .order(connetto_settlements::seq.asc()),
         &mut *conn,
     )
     .await
@@ -880,9 +880,9 @@ async fn a_drained_write_settles_with_the_hash_the_client_stored() {
     );
     let mut conn = fixture.admin().get().await.expect("admin connection");
     let held_head = diesel_async::RunQueryDsl::get_result::<Option<Vec<u8>>>(
-        _connetto_writers::table
-            .filter(_connetto_writers::writer.eq(writer))
-            .select(_connetto_writers::head),
+        connetto_writers::table
+            .filter(connetto_writers::id.eq(writer))
+            .select(connetto_writers::head),
         &mut *conn,
     )
     .await

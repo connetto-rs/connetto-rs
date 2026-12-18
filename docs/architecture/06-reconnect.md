@@ -23,7 +23,7 @@ A caller with no identity has an in-memory local copy ([`connetto_client::Replic
 
 ## Server-Side Oplog
 
-The server maintains an **oplog**, an ordered log of [`connetto_server::oplog::ChangeRecord`] entries, one per committed change, that it replays to reconnecting clients. [`connetto_server::oplog::Oplog`] has two implementations, the in-memory log and the Postgres table, and the production target is the Postgres table, which a promoted standby carries with every other table (see Failover). The table is created by `PgOplog::ensure_schema` in [oplog.rs](../../crates/connetto-server/src/oplog.rs), together with the refused registry, named as the log with `_refused` appended, which keeps every table a drift refusal left refused across a restart, and the rules registry, named as the log with `_rules` appended, which keeps each table's fingerprint of its translated authorization rules. The log also holds one `refused` record per table served again after a refusal, which Case 2 describes, and one `rules` record per table whose authorization rules the server followed, which [chapter 8](08-authorization.md#following-live-rules) describes.
+The server replays committed changes from an ordered log of `ChangeRecord` entries. The PostgreSQL implementation uses connetto-schema's `connetto_oplog_entries`, `connetto_oplog_commits`, `connetto_oplog_xids`, `connetto_oplog_refusals` and `connetto_oplog_rules`, partitioned by schema major. Refusal and rules records retain drift decisions and authorization fingerprints across restarts.
 
 ### Keyed by commit position
 

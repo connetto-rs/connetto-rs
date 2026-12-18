@@ -7,7 +7,7 @@ use std::time::Duration;
 use connetto_core::SessionId;
 use connetto_core::auth::CapabilityKey;
 use connetto_core::messages::{
-    ControlMessage, CourierAuditAnswer, CourierAuditOutcome, CourierAuditRequest, SqliteValue,
+    ControlMessage, CourierAuditAnswer, CourierAuditOutcome, CourierAuditRequest,
 };
 use connetto_core::traits::ContentTicketSigner;
 use subql::SubscriptionId;
@@ -20,7 +20,6 @@ use super::{
     FailedAuthorization, Outbound, OutboundTx, SessionError, SessionManager, SessionState,
     SnapshotSource,
 };
-use crate::audit::ConnettoAuditSchema;
 use crate::materializer::ReadConnector;
 use crate::oplog::Oplog;
 use crate::reexec::{FailedRead, ReadBudget};
@@ -435,18 +434,7 @@ where
                     .min(question.deadline.saturating_duration_since(Instant::now())),
             );
             let registration = materializer
-                .register_translated(
-                    consumer,
-                    None,
-                    D::Audit::COURIER_RECEIPT_FILTER_SQL,
-                    &[
-                        SqliteValue::Integer(question.writer),
-                        SqliteValue::Integer(*sequence),
-                    ],
-                    None,
-                    budget,
-                    None,
-                )
+                .register_courier_receipt(consumer, question.writer, *sequence, budget)
                 .map_err(|_| failure)?;
             let subscription = registration.subscription_id();
             entry.insert(Filter {

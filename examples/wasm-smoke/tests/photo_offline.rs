@@ -129,15 +129,18 @@ async fn connect_tab(
 ) {
     let wire = format!("connetto-wire-{client_id}");
     harness::stage("announcing tab");
-    announce_tab(&wire).await.expect("announce the tab");
+    let kind = announce_tab(&wire).await.expect("announce the tab");
     harness::stage("tab announced");
     let mut transport = MessageTransport::<BroadcastChannel>::new(&wire).expect("wire channel");
     let content = TabContent::new(&mut transport);
-    let conn = ClientBuilder::new(demo_schema().relay_mirror(), Once::new(transport))
-        .with_client_id(client_id.to_owned())
-        .connect_driven()
-        .await
-        .expect("tab connect through the wire channel");
+    let conn = ClientBuilder::new(
+        demo_schema().acting_as(kind).relay_mirror(),
+        Once::new(transport),
+    )
+    .with_client_id(client_id.to_owned())
+    .connect_driven()
+    .await
+    .expect("tab connect through the wire channel");
     harness::stage("tab connected");
     (content, conn)
 }

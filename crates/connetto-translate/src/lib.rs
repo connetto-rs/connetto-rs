@@ -34,6 +34,7 @@
 //! the current export is missing or stale, the gate a CI run adds to keep a
 //! history fresh.
 
+use core::ops::ControlFlow;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -63,7 +64,8 @@ use pg2sqlite::script::{FreshFiles, Script};
 use sql_traits::errors::DeploymentError;
 use sql_traits::prelude::{Deployment, RowField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::{
-    AlterTable, AlterTableOperation, CreateTable, CreateView, DataType, ObjectNamePart, Statement,
+    AlterTable, AlterTableOperation, CreateTable, CreateView, DataType, Expr, FunctionArguments,
+    ObjectName, ObjectNamePart, ObjectType, Statement,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -326,62 +328,53 @@ pub fn with_registry(schema_sql: &str) -> String {
     out
 }
 
-/// Append the bookkeeping tables to a schema document the way [`with_registry`]
-/// appends the bot registry, the writer and settled records always and the
-/// device enrolment only with device identity (R77 decision 11).
+/// `roles` without the `CREATE ROLE` statements of roles `base` creates
+/// already, the way a deployment's roles migration skips a role its cluster
+/// holds.
 ///
-/// A publication row for a table outside the catalog wedges the change stream,
-/// so the server's catalog carries them, and the deployment adds them to its
-/// publication with `REPLICA IDENTITY FULL`, which preflight already requires
-/// of every published table. The enrolment table stands only with device
-/// identity, so a deployment without it would otherwise carry the table in the
-/// catalog and be refused at preflight, where the read-in-full probe finds it
-/// absent.
+/// # Errors
 ///
-/// User columns carry UUIDs and the settle-path enum matches the server's labels.
+/// When `roles` does not parse.
+pub fn roles_beside(base: &str, roles: &str) -> Result<String, SchemaError> {
+    let created: Vec<&str> = base
+        .lines()
+        .filter_map(|line| {
+            line.trim_start()
+                .strip_prefix("CREATE ROLE ")
+                .and_then(|rest| rest.split([' ', ';']).next())
+        })
+        .collect();
+    let mut kept = String::with_capacity(roles.len());
+    for statement in parse(roles, "the roles document")? {
+        if let Statement::CreateRole(create) = &statement
+            && create.names.iter().all(|name| {
+                name.0
+                    .last()
+                    .and_then(ObjectNamePart::as_ident)
+                    .is_some_and(|ident| created.contains(&ident.value.as_str()))
+            })
+        {
+            continue;
+        }
+        kept.push_str(&statement.to_string());
+        kept.push_str(";\n");
+    }
+    Ok(kept)
+}
+
+/// Appends the device enrolment table when device identity is enabled.
 #[must_use]
-pub fn with_bookkeeping(schema_sql: &str, devices: bool) -> String {
+pub fn with_device_enrolment(schema_sql: &str, devices: bool) -> String {
     let mut out = schema_sql.trim_end().to_owned();
     if !out.ends_with(';') {
         out.push(';');
     }
-    out.push('\n');
-    out.push_str(bookkeeping_ddl());
     if devices {
-        out.push_str(";\n");
+        out.push('\n');
         out.push_str(enrolment_ddl());
-    }
-    // The enrolment and settled statements carry no terminator of their own,
-    // so end the document with one; a caller that appends a policy document
-    // after this needs the boundary.
-    if !out.ends_with(';') {
         out.push(';');
     }
     out
-}
-
-/// The settle-path enum and writer bookkeeping schema.
-#[must_use]
-pub fn bookkeeping_ddl() -> &'static str {
-    "CREATE TYPE connetto_settle_path AS ENUM ('direct', 'restore', 'courier'); \
-         CREATE TABLE _connetto_writers \
-         (writer BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, \
-          user_id UUID, \
-          session_id UUID, \
-          device_key BYTEA UNIQUE, \
-          frontier BIGINT NOT NULL DEFAULT 0, \
-          head BYTEA, \
-          retired_at TIMESTAMPTZ, \
-          secret_hash BYTEA); \
-         CREATE TABLE _connetto_settled \
-         (writer BIGINT NOT NULL, \
-          seq BIGINT NOT NULL, \
-          entry_hash BYTEA NOT NULL, \
-          previous_hash BYTEA NOT NULL, \
-          outcome TEXT NOT NULL, \
-          path connetto_settle_path NOT NULL, \
-          settled_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
-          PRIMARY KEY (writer, seq))"
 }
 
 /// The device enrolment schema.
@@ -398,14 +391,6 @@ pub fn enrolment_ddl() -> &'static str {
           attestation TEXT NOT NULL, \
           bot_list TEXT)"
 }
-
-/// The bookkeeping tables' names, in the order [`bookkeeping_ddl`] creates
-/// them.
-pub const BOOKKEEPING_TABLES: &[&str] = &[
-    "_connetto_writers",
-    "_connetto_settled",
-    "connetto_device_enrolments",
-];
 
 /// The listed tables, as the schema declares them, that a device may store
 /// once for every account.
@@ -527,12 +512,14 @@ pub fn deployment<K: CapabilityKey>(
 /// as, the role each kind of caller acts as, all of which the roles document
 /// creates, and which caller settings a request may leave unset.
 ///
-/// The roles document holds the deployment's `CREATE ROLE` statements and
-/// its grants on the tables the schema declares, and both translators read
-/// it beside the other two. connetto's own bookkeeping tables are granted to
-/// the reader role in a document of their own, which no translator reads.
+/// Both translators read grants on the declared tables, while server-only grants stay in a separate document.
+///
+/// A deployment whose policies read connetto-schema's core tables names the
+/// core SQL with [`Documents::with_core`], and the replica holds those tables
+/// beside its own.
 #[derive(Debug, Clone, Copy)]
 pub struct Documents<'a> {
+    core: &'a str,
     schema: &'a str,
     policies: &'a str,
     roles: &'a str,
@@ -548,6 +535,7 @@ impl<'a> Documents<'a> {
     #[must_use]
     pub fn new(schema: &'a str, policies: &'a str, roles: &'a str, reader_role: &'a str) -> Self {
         Self {
+            core: "",
             schema,
             policies,
             roles,
@@ -571,6 +559,23 @@ impl<'a> Documents<'a> {
     pub const fn with_unset_settings(mut self, unset_settings: UnsetSettings) -> Self {
         self.unset_settings = unset_settings;
         self
+    }
+
+    /// The same documents over `core`, connetto-schema's core SQL with its
+    /// roles, which the replica translates before the schema document and
+    /// the version covers. The roles document's `CREATE ROLE` statements for
+    /// roles `core` creates are skipped.
+    #[must_use]
+    pub const fn with_core(mut self, core: &'a str) -> Self {
+        self.core = core;
+        self
+    }
+
+    /// The core SQL the replica holds beneath the schema document, empty
+    /// when the deployment reads no core table.
+    #[must_use]
+    pub const fn core(&self) -> &'a str {
+        self.core
     }
 
     /// The schema document.
@@ -697,35 +702,75 @@ fn translated<K: CapabilityKey>(
     shared: &[String],
     tier: Option<&TranslatedTier>,
 ) -> Result<TranslationReport, SchemaError> {
-    let schema_sql = with_registry(documents.schema);
+    let own_sql = with_registry(documents.schema);
     let policies_sql = documents.policies;
+    // The core carries its own policies, so the cap covers the deployment's
+    // tables alone, as the server's catalog does.
+    let cap = cap_policies_inner(&own_sql, policies_sql)?;
+    let (schema_sql, roles) = if documents.core.trim().is_empty() {
+        (own_sql, std::borrow::Cow::Borrowed(documents.roles))
+    } else {
+        let mut sql = documents.core.trim_end().to_owned();
+        if !sql.ends_with(';') {
+            sql.push(';');
+        }
+        sql.push('\n');
+        sql.push_str(&own_sql);
+        (
+            sql,
+            std::borrow::Cow::Owned(roles_beside(documents.core, documents.roles)?),
+        )
+    };
     let mut translator = parsed_documents(&schema_sql, "")?;
-    let cap = cap_policies_inner(&schema_sql, policies_sql)?;
     // In the order a migration applies them: a role exists before a policy
     // names it, and a grant follows the tables it names.
-    for document in [documents.roles, policies_sql, cap.as_str()] {
+    for document in [roles.as_ref(), policies_sql, cap.as_str()] {
         if !document.trim().is_empty() {
             translator = translator
                 .sql(document)
                 .map_err(|err| SchemaError::Translate(err.to_string()))?;
         }
     }
+    let options = copy_options::<K>(
+        documents.reader_role,
+        documents.kind_roles,
+        documents.unset_settings,
+    )?;
+    let roles = CallerKind::ALL.map(|kind| documents.kind_roles.role(kind));
+    let translations = translator
+        .translate_with_manifest_as(&options, roles)
+        .map_err(|err| SchemaError::Translate(err.to_string()))?;
+    let mut shared_translations = if shared.is_empty() {
+        None
+    } else {
+        let shared_options =
+            options.with_attached_tables("connetto_shared", shared.iter().cloned());
+        Some(
+            translator
+                .translate_with_manifest_as(&shared_options, roles)
+                .map_err(|err| SchemaError::Translate(err.to_string()))?
+                .into_iter(),
+        )
+    };
     let mut distinct: Vec<std::sync::Arc<ReplicaCopy>> = Vec::with_capacity(CallerKind::ALL.len());
     let mut held = Vec::with_capacity(CallerKind::ALL.len());
     let mut warnings: Vec<TranslationWarning> = Vec::new();
     let tier_helpers = tier.map_or(&[][..], |tier| tier.helpers.as_slice());
-    for kind in CallerKind::ALL {
+    for (kind, translation) in CallerKind::ALL.into_iter().zip(translations) {
+        let shared_translation = shared_translations.as_mut().and_then(Iterator::next);
         let (copy, kind_warnings) =
-            kind_copy::<K>(&translator, documents, kind, shared, tier_helpers)?;
+            kind_copy(translation, shared_translation, shared, tier_helpers)?;
         for warning in kind_warnings {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
         }
-        let copy = copy.with_helper_functions(
-            tier.into_iter()
-                .flat_map(|tier| tier.functions.iter().cloned()),
-        );
+        let copy = copy
+            .with_helper_functions(
+                tier.into_iter()
+                    .flat_map(|tier| tier.functions.iter().cloned()),
+            )
+            .with_function_args(tier.map_or(0, |tier| tier.function_args));
         let copy = if let Some(seen) = distinct.iter().find(|seen| ***seen == copy) {
             std::sync::Arc::clone(seen)
         } else {
@@ -745,25 +790,22 @@ fn translated<K: CapabilityKey>(
     })
 }
 
-/// The copy a caller of `kind` opens, translated as the role that kind acts
-/// as, with its shared store layout when `shared` is non-empty, and the
+/// One acting role's translation and its manifest.
+type Translation = (
+    pg2sqlite::warnings::TranslationReport,
+    pg2sqlite::manifest::TranslationManifest,
+);
+
+/// The copy one caller kind opens from its `translation`, with its shared
+/// store layout from `shared_translation` when `shared` is non-empty, and the
 /// warnings its translation raised.
-fn kind_copy<K: CapabilityKey>(
-    translator: &Pg2Sqlite,
-    documents: Documents<'_>,
-    kind: CallerKind,
+fn kind_copy(
+    translation: Translation,
+    shared_translation: Option<Translation>,
     shared: &[String],
     tier_helpers: &[(String, String)],
 ) -> Result<(ReplicaCopy, Vec<TranslationWarning>), SchemaError> {
-    let options = kind_options::<K>(
-        documents.reader_role,
-        documents.kind_roles,
-        documents.unset_settings,
-        kind,
-    )?;
-    let (report, manifest) = translator
-        .translate_with_manifest(&options)
-        .map_err(|err| SchemaError::Translate(err.to_string()))?;
+    let (report, manifest) = translation;
     let replica_ddl = statements_to_ddl(report.script.iter());
     let functions = helper_functions(&report.script);
     validate(&replica_ddl, "replica", &functions)?;
@@ -783,13 +825,9 @@ fn kind_copy<K: CapabilityKey>(
         .with_connection_ddl(connection_ddl)
         .with_before_commit(before_commit(&report.script))
         .with_helper_functions(functions)
+        .with_function_args(widest_call(&report.script))
         .with_shared_tables(shared.iter().cloned());
-    if !shared.is_empty() {
-        let shared_options =
-            options.with_attached_tables("connetto_shared", shared.iter().cloned());
-        let (shared_report, manifest) = translator
-            .translate_with_manifest(&shared_options)
-            .map_err(|err| SchemaError::Translate(err.to_string()))?;
+    if let Some((shared_report, manifest)) = shared_translation {
         let overlays = manifest.tables.into_iter().filter_map(|entry| {
             entry
                 .overlay
@@ -807,7 +845,8 @@ fn kind_copy<K: CapabilityKey>(
         copy = copy
             .with_shared_layout(layout)
             .with_before_commit(before_commit(&shared_report.script))
-            .with_helper_functions(functions);
+            .with_helper_functions(functions)
+            .with_function_args(widest_call(&shared_report.script));
     }
     Ok((copy, report.warnings))
 }
@@ -927,6 +966,7 @@ struct TranslatedTier {
     before_commit: String,
     functions: Vec<HelperFunction<String>>,
     helpers: Vec<(String, String)>,
+    function_args: usize,
 }
 
 /// The translated local tier one source document holds, validated against a
@@ -950,7 +990,29 @@ fn translate_tier(tier_sql: &str) -> Result<TranslatedTier, SchemaError> {
         before_commit: before_commit(&report.script),
         functions,
         helpers: helper_tables(manifest.helpers, "connetto_local").collect(),
+        function_args: widest_call(&report.script),
     })
+}
+
+/// The most arguments any function call in `script` passes, across every
+/// statement a replica connection runs and every helper body.
+fn widest_call(script: &Script) -> usize {
+    let mut widest = 0;
+    let statements = script
+        .iter()
+        .chain(script.connection.iter().flatten())
+        .chain(script.functions.iter().map(|function| &function.body));
+    for statement in statements {
+        let _ = sqlparser_walk::walk_expressions(statement, |expression| {
+            if let Expr::Function(function) = expression
+                && let FunctionArguments::List(list) = &function.args
+            {
+                widest = widest.max(list.args.len());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    widest
 }
 
 /// The helpers `script` calls as table-valued functions, as a bundle carries them.
@@ -995,7 +1057,9 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
 /// The build-script entry point.
 ///
 /// Reads the three Postgres source documents, `sources` holding the schema,
-/// the policies and the roles documents in that order, translates the synced
+/// the policies and the roles documents in that order, over `core` as
+/// [`Documents::with_core`] takes it, empty for a deployment reading no core
+/// table, translates the synced
 /// tier once per kind as the role `kind_roles` names for it, with
 /// `reader_role` the role connetto logs in as and,
 /// when a [`TierSource`] is given, the deployment's own local tier as a
@@ -1033,8 +1097,13 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
 /// [`SchemaError::Sqlite`] for a refused local tier, the tier history errors
 /// for a build with a tier, and [`SchemaError::TierHistory`] when the history
 /// does not reach the bundle's major.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each input is a separate document or declaration of the deployment's build."
+)]
 pub fn emit<K: CapabilityKey>(
     sources: [&Path; 3],
+    core: &str,
     reader_role: &str,
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
@@ -1045,6 +1114,7 @@ pub fn emit<K: CapabilityKey>(
     let out_dir = std::env::var("OUT_DIR").map_err(|_| SchemaError::MissingOutDir)?;
     emit_to::<K>(
         sources,
+        core,
         reader_role,
         kind_roles,
         unset_settings,
@@ -1067,6 +1137,7 @@ pub fn emit<K: CapabilityKey>(
 )]
 pub(crate) fn emit_to<K: CapabilityKey>(
     sources: [&Path; 3],
+    core: &str,
     reader_role: &str,
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
@@ -1098,6 +1169,7 @@ pub(crate) fn emit_to<K: CapabilityKey>(
     };
     let report = translated::<K>(
         Documents::new(&schema_sql, &policies_sql, &roles_sql, reader_role)
+            .with_core(core)
             .with_kind_roles(kind_roles)
             .with_unset_settings(unset_settings),
         &shared,
@@ -1180,9 +1252,9 @@ pub fn query_options<K: CapabilityKey>(
         }))
 }
 
-/// The [`query_options`] the build translates `kind`'s copy under, acting
-/// as the role `kind` acts as, with every write the server derives from a
-/// client's write marked by [`DERIVED_WRITE_FUNCTION`].
+/// The [`query_options`] the build translates every kind's copy under, with
+/// every write the server derives from a client's write marked by
+/// [`DERIVED_WRITE_FUNCTION`], each copy then acting as its kind's role.
 ///
 /// Acting as the kind's role settles every policy's `TO` clause the way
 /// PostgreSQL settles it for the server's `SET ROLE` to that role, and holds
@@ -1196,14 +1268,12 @@ pub fn query_options<K: CapabilityKey>(
 /// # Errors
 ///
 /// As [`deployment`].
-fn kind_options<K: CapabilityKey>(
+fn copy_options<K: CapabilityKey>(
     reader_role: &str,
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
-    kind: CallerKind,
 ) -> Result<Pg2SqliteOptions, SchemaError> {
     Ok(query_options::<K>(reader_role, kind_roles, unset_settings)?
-        .with_acting_role(kind_roles.role(kind))
         .with_server_derived_write_function(DERIVED_WRITE_FUNCTION)
         .with_seed_rows_omitted())
 }
@@ -1362,20 +1432,36 @@ fn register_helper_functions(
     })
 }
 
-/// The views a translation creates, read off the `CREATE VIEW` statements it
-/// emits, so a server without SQLite can compute them.
+/// The views a translation leaves in the catalogue, in the order SQLite lists
+/// them, read off the `CREATE VIEW` and `DROP VIEW` statements it emits, so a
+/// server without SQLite can compute them.
 fn view_names<'a>(statements: impl Iterator<Item = &'a Statement>) -> Vec<String> {
-    statements
-        .filter_map(|statement| match statement {
-            Statement::CreateView(CreateView { name, .. }) => name
-                .0
-                .iter()
-                .filter_map(ObjectNamePart::as_ident)
-                .next_back()
-                .map(|ident| ident.value.clone()),
-            _ => None,
-        })
-        .collect()
+    fn last_part(name: &ObjectName) -> Option<&str> {
+        name.0
+            .iter()
+            .filter_map(ObjectNamePart::as_ident)
+            .next_back()
+            .map(|ident| ident.value.as_str())
+    }
+    let mut views: Vec<String> = Vec::new();
+    for statement in statements {
+        match statement {
+            Statement::CreateView(CreateView { name, .. }) => {
+                views.extend(last_part(name).map(str::to_owned));
+            }
+            Statement::Drop {
+                object_type: ObjectType::View,
+                names,
+                ..
+            } => views.retain(|view| {
+                !names
+                    .iter()
+                    .any(|name| last_part(name) == Some(view.as_str()))
+            }),
+            _ => {}
+        }
+    }
+    views
 }
 
 /// The program a connection to an existing replica runs, the statements that
@@ -1593,6 +1679,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
          .with_helper_tables([{}])\n\
          .with_connection_ddl({})\n\
          .with_before_commit({})\n\
+         .with_function_args({})\n\
          .with_helper_functions(HELPER_FUNCTIONS.iter().map(\n\
              |&(name, parameters, columns, body)| connetto_core::HelperFunction {{\n\
                  name: name.to_owned(),\n\
@@ -1610,6 +1697,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
         helper_table_literals(copy.helper_tables()),
         raw_literal(copy.connection_ddl()),
         raw_literal(copy.before_commit()),
+        copy.function_args(),
     )
 }
 
@@ -1728,9 +1816,11 @@ mod tests {
     }
 
     /// The views a translated tier's own catalogue reports after the DDL is
-    /// applied, the ground truth the derivation is pinned against.
-    fn sqlite_views(ddl: &str) -> Vec<String> {
-        let mut probe = SqliteConnection::establish(":memory:").expect("open the probe");
+    /// applied on a probe holding connetto's functions and the script's
+    /// helpers, the ground truth the derivation is pinned against.
+    fn sqlite_views(ddl: &str, functions: &[HelperFunction<String>]) -> Vec<String> {
+        let mut probe = probe("replica").expect("open the probe");
+        register_helper_functions(&mut probe, "replica", functions).expect("register the helpers");
         probe.batch_execute(ddl).expect("apply the translated DDL");
         sqlite_catalog::table
             .select(sqlite_catalog::name)
@@ -2023,33 +2113,93 @@ mod tests {
         assert_eq!(derived, 1, "the replica writes the derived row");
     }
 
+    /// A replica connection admitting exactly the counted width runs a
+    /// translated trigger that builds a twelve-argument JSON object.
+    #[test]
+    fn the_counted_function_width_admits_a_wide_trigger_call() {
+        let schema = majored(
+            "CREATE TABLE notes (id INT PRIMARY KEY, a TEXT, b TEXT, c TEXT, d TEXT, e TEXT); \
+             CREATE TABLE note_log (id INT PRIMARY KEY, body JSONB NOT NULL); \
+             CREATE FUNCTION log_note() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+               BEGIN INSERT INTO note_log (id, body) VALUES (NEW.id, jsonb_build_object( \
+                 'id', NEW.id, 'a', NEW.a, 'b', NEW.b, 'c', NEW.c, 'd', NEW.d, 'e', NEW.e)); \
+               RETURN NEW; END $$; \
+             ALTER FUNCTION log_note() OWNER TO trigger_owner; \
+             CREATE TRIGGER notes_log AFTER INSERT ON notes \
+               FOR EACH ROW EXECUTE FUNCTION log_note();",
+        );
+        let roles = "CREATE ROLE app_reader LOGIN;\n\
+                     CREATE ROLE anon NOLOGIN;\n\
+                     CREATE ROLE authenticated NOLOGIN;\n\
+                     CREATE ROLE bot_installation NOLOGIN;\n\
+                     CREATE ROLE bot NOLOGIN;\n\
+                     CREATE ROLE delegated NOLOGIN;\n\
+                     GRANT anon, authenticated, bot_installation, bot, delegated TO app_reader \
+                       WITH INHERIT FALSE, SET TRUE;\n\
+                     CREATE ROLE trigger_owner BYPASSRLS;\n\
+                     GRANT USAGE ON SCHEMA public TO trigger_owner;\n\
+                     GRANT INSERT ON note_log TO trigger_owner;\n\
+                     GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
+                     GRANT SELECT, INSERT ON notes TO anon, authenticated, bot_installation, bot, delegated;\n\
+                     GRANT SELECT ON note_log TO anon, authenticated, bot_installation, bot, delegated;";
+        let bundle = translate::<String>(Documents::new(&schema, "", roles, READER))
+            .expect("a wide derived write translates");
+        let copy = bundle.copy(CallerKind::Authenticated);
+        let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
+        conn.set_limit(
+            diesel::sqlite::SqliteLimit::FunctionArg,
+            u32::try_from(copy.function_args()).expect("the width fits"),
+        )
+        .expect("the ceiling sets");
+        let exemption = register_replica_functions(
+            &mut conn,
+            "f7d8be13-2a72-5104-bd02-7a5964737a91",
+            BOT_LIST_WILDCARD,
+        );
+        conn.batch_execute(copy.replica_ddl())
+            .expect("the replica DDL applies under the counted width");
+        exemption.store(false, std::sync::atomic::Ordering::Relaxed);
+        conn.batch_execute(
+            "INSERT INTO notes (id, a, b, c, d, e) VALUES (1, 'a', 'b', 'c', 'd', 'e')",
+        )
+        .expect("the trigger's wide call runs under the counted width");
+        let logged = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+            "(SELECT json_extract(body, '$.e') FROM note_log)",
+        ))
+        .get_result::<String>(&mut conn)
+        .expect("the log reads");
+        assert_eq!(logged, "e", "the trigger built the whole object");
+    }
+
     /// The derivation and the database agree on the views over the
     /// deployment's own schema and policies.
     #[test]
     fn the_derived_views_are_the_views_sqlite_builds() {
-        let options = kind_options::<String>(
+        let options = copy_options::<String>(
             connetto_demo_deployment::READER_ROLE,
             KindRoles::defaults(),
             UnsetSettings::ALWAYS_BOUND,
-            CallerKind::Authenticated,
         )
-        .expect("the demo deployment's description holds");
-        let translator = parsed_documents(
-            connetto_demo_deployment::SCHEMA_SQL,
-            connetto_demo_deployment::POLICIES_SQL,
-        )
-        .and_then(|translator| {
-            translator
-                .sql(connetto_demo_deployment::ROLES_SQL)
-                .map_err(|err| SchemaError::Translate(err.to_string()))
-        })
-        .expect("parse the deployment documents");
+        .expect("the demo deployment's description holds")
+        .with_acting_role(KindRoles::defaults().role(CallerKind::Authenticated));
+        // The demo's policies read core's `team_members`.
+        let core = connetto_schema_source::schema().expect("connetto-schema's core");
+        let schema = format!("{core}\n{}", connetto_demo_deployment::SCHEMA_SQL);
+        let roles =
+            roles_beside(&core, connetto_demo_deployment::ROLES_SQL).expect("the demo roles parse");
+        let translator = parsed_documents(&schema, connetto_demo_deployment::POLICIES_SQL)
+            .and_then(|translator| {
+                translator
+                    .sql(&roles)
+                    .map_err(|err| SchemaError::Translate(err.to_string()))
+            })
+            .expect("parse the deployment documents");
         let report = translator
             .translate_with_report(&options)
             .expect("translate the deployment");
         let ddl = statements_to_ddl(report.script.iter());
         let derived = view_names(report.script.iter());
-        let built = sqlite_views(&ddl);
+        let built = sqlite_views(&ddl, &helper_functions(&report.script));
         assert!(!derived.is_empty(), "the deployment's policies build views");
         assert_eq!(
             derived, built,
@@ -2526,6 +2676,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("the output directory writes");
         emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -2575,6 +2726,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("the output directory writes");
         emit_to::<String>(
             [schema.as_path(), policies.as_path(), roles.as_path()],
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -2633,6 +2785,7 @@ mod tests {
         let source = TierSource::new(&tier, &history);
         emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -2680,6 +2833,7 @@ mod tests {
         std::fs::create_dir_all(&output).expect("create output");
         emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -2721,6 +2875,7 @@ mod tests {
         let source = TierSource::new(&tier, dir.path().join("absent"));
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -2756,6 +2911,7 @@ mod tests {
         let source = TierSource::new(&tier, &history);
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -2786,6 +2942,7 @@ mod tests {
         let source = TierSource::new(&tier, &history);
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -2819,6 +2976,7 @@ mod tests {
         let source = TierSource::new(&tier, &history);
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3011,6 +3169,7 @@ mod tests {
         std::fs::remove_file(&tier).expect("the source deletes");
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3024,6 +3183,7 @@ mod tests {
         std::fs::write(&tier, "not a Postgres document").expect("the source writes");
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3076,6 +3236,7 @@ mod tests {
         std::fs::write(&sources[2], "CREATE ROLE someone_else LOGIN;").expect("the roles write");
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3089,6 +3250,7 @@ mod tests {
         std::fs::remove_file(&sources[2]).expect("the roles source deletes");
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3120,6 +3282,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let result = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3149,6 +3312,7 @@ mod tests {
         );
         let err = emit::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3170,6 +3334,7 @@ mod tests {
             .expect("the blocking directory writes");
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3186,6 +3351,7 @@ mod tests {
             .expect("the blocking directory writes");
         let err = emit_to::<String>(
             paths(&sources),
+            "",
             READER,
             KindRoles::defaults(),
             ALWAYS,
@@ -3215,6 +3381,7 @@ mod tests {
         let emitted = |acknowledged: &Acknowledgements| {
             emit_to::<String>(
                 paths(&sources),
+                "",
                 READER,
                 KindRoles::defaults(),
                 ALWAYS,

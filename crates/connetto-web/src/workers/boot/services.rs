@@ -251,7 +251,7 @@ pub(super) async fn start_boot_services(
         spec.active_account.as_deref(),
         key_store,
     )?;
-    super::super::intake::install_hello_intake(hub.clone())?;
+    super::super::intake::install_hello_intake(hub.clone(), config.schema.kind())?;
     Ok((hub, content_persistent))
 }
 

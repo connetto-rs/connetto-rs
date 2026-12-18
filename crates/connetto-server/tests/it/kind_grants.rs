@@ -15,7 +15,6 @@ use connetto_core::messages::{
     SUBSCRIPTION_REFUSED, Subscribe, SubscriptionNotGranted, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport as _};
-use connetto_server::epoch::POLICY_CHANGES_TRIGGER_DDL;
 use connetto_test_harness::server_fixture::PG_SERIAL;
 use connetto_test_harness::{FIXTURE_ROLES, Fixture, RowValue, insert_changeset};
 use diesel_async::RunQueryDsl as _;
@@ -24,8 +23,8 @@ use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 use super::failure_arms::patch_ops;
 use super::lifecycle::{admin_pool, next_control};
 use super::live_rules::{
-    Client, NEVER, Running, next_live_bytes, next_live_patch, next_live_payload, replacement,
-    setup, snapshot, snapshot_patches, subscribe,
+    Client, Running, next_live_bytes, next_live_patch, next_live_payload, replacement, setup,
+    snapshot, snapshot_patches, subscribe,
 };
 
 /// Leave `anon` reading `orders` and nothing on `keep`, while `authenticated`
@@ -134,7 +133,7 @@ async fn a_kind_is_refused_a_subscription_to_a_table_it_cannot_read() {
     for statement in ANON_READS_ORDERS_ONLY {
         fixture.exec(statement).await;
     }
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("anonymous-reader").await;
     subscribe(&mut anonymous, "keep", "keep").await;
@@ -168,7 +167,7 @@ async fn a_caller_with_no_login_follows_a_policy_showing_everybody() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("public-reader").await;
     subscribe(&mut anonymous, "orders", "orders").await;
@@ -211,7 +210,7 @@ async fn a_kind_is_refused_a_write_it_cannot_make_before_the_database() {
     for statement in ANON_READS_ORDERS_ONLY {
         fixture.exec(statement).await;
     }
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("anonymous-writer").await;
     let ControlMessage::MutationReject(reject) =
@@ -249,7 +248,7 @@ async fn a_write_to_a_table_no_kind_may_read_keeps_the_plain_refusal() {
     fixture
         .exec("REVOKE ALL ON orders FROM anon, authenticated, bot_installation, bot, delegated")
         .await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("hidden-writer").await;
     let ControlMessage::MutationReject(reject) =
@@ -278,7 +277,7 @@ async fn a_null_in_a_column_the_kind_may_not_insert_is_left_to_its_default() {
     ] {
         fixture.exec(statement).await;
     }
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut leaving = server.connect_signed_in("leaves-status-out").await;
     let settled = insert_order(&mut leaving, 102, None).await;
@@ -318,7 +317,7 @@ async fn a_column_the_kind_cannot_read_refuses_a_query_naming_it() {
     ] {
         fixture.exec(statement).await;
     }
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("column-reader").await;
     subscribe_to(&mut anonymous, "every-column", "SELECT * FROM orders").await;
@@ -339,7 +338,7 @@ async fn a_table_no_kind_may_read_keeps_the_fixed_refusal() {
     fixture
         .exec("REVOKE ALL ON keep FROM anon, authenticated, bot_installation, bot, delegated")
         .await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("hidden-table").await;
     subscribe(&mut anonymous, "keep", "keep").await;
@@ -358,8 +357,7 @@ async fn a_revoke_at_the_marker_ends_only_that_kinds_subscriptions() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    fixture.exec(POLICY_CHANGES_TRIGGER_DDL).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("revoked-reader").await;
     subscribe(&mut anonymous, "keep", "keep").await;
@@ -374,7 +372,12 @@ async fn a_revoke_at_the_marker_ends_only_that_kinds_subscriptions() {
         BTreeSet::from([1])
     );
 
-    fixture.exec("REVOKE SELECT ON keep FROM anon").await;
+    fixture
+        .exec(
+            "BEGIN; REVOKE SELECT ON keep FROM anon; \
+             SELECT public.connetto_mark_policy_changes(); COMMIT;",
+        )
+        .await;
     assert_eq!(
         next_control(&mut anonymous).await,
         not_granted("keep", "keep", CallerKind::Anon),
@@ -393,9 +396,6 @@ async fn a_revoke_at_the_marker_ends_only_that_kinds_subscriptions() {
     );
     drop((anonymous, signed_in));
     server.stop().await;
-    fixture
-        .exec("DROP EVENT TRIGGER connetto_policy_changes_trigger")
-        .await;
 }
 
 /// A `REVOKE` the marker row carries ends that kind's live aggregate on the
@@ -408,8 +408,7 @@ async fn a_revoke_at_the_marker_ends_that_kinds_aggregate() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     setup(&fixture, false).await;
-    fixture.exec(POLICY_CHANGES_TRIGGER_DDL).await;
-    let server = Running::start(&fixture, NEVER, false).await;
+    let server = Running::start(&fixture, None, false).await;
 
     let mut signed_in = server.connect_signed_in("revoked-counter").await;
     subscribe_to(&mut signed_in, "count", "SELECT COUNT(*) FROM keep").await;
@@ -425,7 +424,10 @@ async fn a_revoke_at_the_marker_ends_that_kinds_aggregate() {
     );
 
     fixture
-        .exec("REVOKE SELECT ON keep FROM authenticated")
+        .exec(
+            "BEGIN; REVOKE SELECT ON keep FROM authenticated; \
+             SELECT public.connetto_mark_policy_changes(); COMMIT;",
+        )
         .await;
     let refusal = loop {
         match next_control(&mut signed_in).await {
@@ -440,9 +442,6 @@ async fn a_revoke_at_the_marker_ends_that_kinds_aggregate() {
     );
     drop(signed_in);
     server.stop().await;
-    fixture
-        .exec("DROP EVENT TRIGGER connetto_policy_changes_trigger")
-        .await;
 }
 
 const SIGNED_IN_READS_KEY_AND_QUANTITY: [&str; 2] = [

@@ -119,6 +119,35 @@ impl NativeCluster {
         unreachable!("the last attempt returns or panics")
     }
 
+    /// Stop the server cleanly and copy its data directory to `target`,
+    /// replacing whatever stood there.
+    ///
+    /// # Panics
+    ///
+    /// When the server does not stop or the copy fails.
+    pub(crate) async fn stop_into(self, target: &Path) {
+        let status = Command::new(&self.pg_ctl)
+            .arg("-D")
+            .arg(&self.data)
+            .args(["-m", "fast", "-w", "stop"])
+            .stdout(Stdio::null())
+            .status()
+            .await
+            .unwrap_or_else(|err| panic!("stopping {}: {err}", self.pg_ctl.display()));
+        assert!(status.success(), "the priming cluster did not stop");
+        let from = self.data.clone();
+        let to = target.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if to.exists() {
+                fs::remove_dir_all(&to)?;
+            }
+            copy_tree(&from, &to)
+        })
+        .await
+        .expect("the copy task")
+        .unwrap_or_else(|err| panic!("copying the primed cluster: {err}"));
+    }
+
     /// The superuser conninfo, which trust authentication admits.
     pub(crate) fn admin_url(&self) -> String {
         format!(
@@ -148,6 +177,59 @@ impl NativeCluster {
             .env("DUMP_DIR", &self.dir.path);
         command
     }
+}
+
+/// `template` holding connetto-schema's core and layer, primed once per schema
+/// text in a sibling directory, so every fixture copies a cluster that holds
+/// them already.
+///
+/// The first process to need a priming takes a file lock beside it, applies
+/// the schema on a copy, stops it cleanly and moves it into place, and every
+/// other process waits on the lock and finds it there.
+///
+/// # Panics
+///
+/// When the lock, the copy, the server or a statement fails, all setup
+/// failures.
+pub(crate) async fn primed_template(bin: &Path, template: &Path) -> PathBuf {
+    let sql = crate::standard_schema::sql(&[]);
+    let digest = ring::digest::digest(&ring::digest::SHA256, sql.as_bytes());
+    let tag = digest.as_ref()[..8]
+        .iter()
+        .fold(String::with_capacity(16), |mut tag, byte| {
+            use core::fmt::Write as _;
+            write!(tag, "{byte:02x}").expect("writing to a string");
+            tag
+        });
+    let name = template
+        .file_name()
+        .expect("the template directory has a name")
+        .to_string_lossy();
+    let primed = template.with_file_name(format!("{name}-connetto-schema-{tag}"));
+    if primed.join("PG_VERSION").exists() {
+        return primed;
+    }
+    let lock_path = template.with_file_name(format!("{name}-connetto-schema-{tag}.lock"));
+    let lock = tokio::task::spawn_blocking(move || {
+        let lock = fs::File::create(&lock_path)?;
+        lock.lock()?;
+        Ok::<_, io::Error>(lock)
+    })
+    .await
+    .expect("the lock task")
+    .unwrap_or_else(|err| panic!("locking the template priming: {err}"));
+    if !primed.join("PG_VERSION").exists() {
+        let cluster = NativeCluster::start(bin, template).await;
+        let admin = crate::pool_when_ready(&cluster.admin_url()).await;
+        crate::standard_schema::provision(&admin).await;
+        drop(admin);
+        let staging = template.with_file_name(format!("{name}-connetto-schema-{tag}.staging"));
+        cluster.stop_into(&staging).await;
+        fs::rename(&staging, &primed)
+            .unwrap_or_else(|err| panic!("moving the primed template into place: {err}"));
+    }
+    drop(lock);
+    primed
 }
 
 impl Drop for NativeCluster {
@@ -199,7 +281,7 @@ mod tests {
     use super::{NativePrograms, POSTGRES_BIN_VAR, POSTGRES_TEMPLATE_VAR};
     use crate::Fixture;
     use crate::stack::TempDir;
-    use connetto_server::defaults::_connetto_writers;
+    use connetto_schema_sync::connetto_writers;
 
     /// The directory of the `pg_ctl` on `PATH`, else the newest server
     /// programs of the Debian and Ubuntu layout, which the CI runners ship.
@@ -290,7 +372,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(wal_level, "logical");
-        let writers: i64 = _connetto_writers::table
+        let writers: i64 = connetto_writers::table
             .count()
             .get_result(&mut conn)
             .await

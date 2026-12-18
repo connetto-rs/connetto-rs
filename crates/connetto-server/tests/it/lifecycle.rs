@@ -18,7 +18,7 @@ use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSche
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET, MOCK_OAUTH_PROVIDER, MockOauth,
-    OPLOG_TABLE, PUBLICATION, SLOT, provision_cap_policies,
+    PUBLICATION, SLOT, provision_cap_policies,
 };
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -73,7 +73,6 @@ pub(super) async fn builder_over(
     )
     .slot(SLOT)
     .publication(PUBLICATION)
-    .oplog_table(OPLOG_TABLE)
     .oidc_providers(vec![provider])
     .writable(RuntimeWritableCatalog::builder().writable("orders").build());
     (builder, idp, keys)
@@ -126,7 +125,6 @@ pub(super) async fn builder_over_schema(
     )
     .slot(SLOT)
     .publication(PUBLICATION)
-    .oplog_table(OPLOG_TABLE)
     .oidc_providers(vec![provider])
     .writable(RuntimeWritableCatalog::builder().writable("owned").build());
     (builder, idp, keys)
@@ -433,8 +431,6 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
     // with a shape and the store's diff reads its previous image.
     for stmt in [
         "DROP TABLE IF EXISTS owned CASCADE",
-        "DROP TABLE IF EXISTS _connetto_settled",
-        "DROP TABLE IF EXISTS _connetto_writers",
         OWNED_PG_DDL,
         "ALTER TABLE owned ENABLE ROW LEVEL SECURITY",
         "CREATE POLICY owned_p ON owned USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid)",
@@ -446,13 +442,7 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
     ] {
         exec(&pool, stmt).await;
     }
-    connetto_test_harness::provision_writers(&pool).await;
-    exec(
-        &pool,
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON _connetto_writers, _connetto_settled, \
-         _connetto_session_writers TO app_reader",
-    )
-    .await;
+    exec(&pool, "GRANT connetto_sync_service TO app_reader").await;
     provision_cap_policies(&pool, OWNED_PG_DDL, OWNED_POLICIES).await;
     exec(
         &pool,

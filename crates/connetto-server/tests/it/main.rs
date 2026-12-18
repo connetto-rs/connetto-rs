@@ -177,6 +177,8 @@ mod session_surfaces;
 
 mod epoch;
 
+mod grant_move_fence;
+
 mod grants;
 
 mod grouped_wire;

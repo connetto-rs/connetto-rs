@@ -125,7 +125,7 @@ pub enum PreflightError {
     /// `connetto_set_content_state(bytea, text, text)` is absent.
     #[error("function connetto_set_content_state(bytea, text, text) is missing")]
     MissingSetterFunction,
-    /// `connetto_file_owner(bytea) RETURNS text` is absent.
+    /// `connetto_file_owner(bytea) RETURNS uuid` is absent.
     #[error("function connetto_file_owner(bytea) is missing")]
     MissingOwnerFunction,
     /// An index the sweep's anti-join depends on is absent.
@@ -553,7 +553,7 @@ async fn check_setter_fn(conn: &mut AsyncPgConnection) -> Result<(), PreflightEr
 
 /// Checks `connetto_file_owner`:
 /// - argument: `bytea`
-/// - return: `text`
+/// - return: `uuid`
 /// - security: SECURITY INVOKER (prosecdef = false)
 /// - `search_path`: must be pinned in proconfig
 ///
@@ -571,7 +571,7 @@ async fn check_owner_fn(conn: &mut AsyncPgConnection) -> Result<(), PreflightErr
         });
     }
     check_arg_type(&row, "connetto_file_owner", 0, "bytea")?;
-    check_return_type(&row, "connetto_file_owner", "text")?;
+    check_return_type(&row, "connetto_file_owner", "uuid")?;
     if !row.has_search_path {
         return Err(PreflightError::UnpinnedSearchPath {
             function: "connetto_file_owner",

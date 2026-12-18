@@ -65,6 +65,7 @@ pub mod roster;
 pub mod router;
 pub mod server_fixture;
 pub mod stack;
+pub mod standard_schema;
 pub mod standby;
 pub mod star;
 pub mod wire_tables;
@@ -91,8 +92,10 @@ pub const FIXTURE_ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
      CREATE ROLE bot_installation NOLOGIN;\n\
      CREATE ROLE bot NOLOGIN;\n\
      CREATE ROLE delegated NOLOGIN;\n\
+     CREATE ROLE connetto_sync_service NOLOGIN;\n\
      GRANT anon, authenticated, bot_installation, bot, delegated TO app_reader \
        WITH INHERIT FALSE, SET TRUE;\n\
+     GRANT connetto_sync_service TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
        TO anon, authenticated, bot_installation, bot, delegated;";
@@ -126,9 +129,13 @@ pub const PUBLICATION: &str = "connetto_pub";
 /// while the server runs into the [`Fixture::shell`]'s `DUMP_DIR`.
 const DUMP: &str = "pg_dumpall --globals-only -f \"$DUMP_DIR/globals.sql\" && \
                     pg_dump -Fc -d postgres -f \"$DUMP_DIR/db.dump\"";
-/// The dump restored over the cluster it came from, the slot dropped by the
-/// caller and recreated with the publication checked after.
-const RESTORE_INTO_SAME: &str = "pg_restore --clean --if-exists -d postgres \"$DUMP_DIR/db.dump\"";
+/// The dump restored over the cluster it came from into the database
+/// recreated empty, the slot dropped by the caller and recreated with the
+/// publication checked after. `pg_restore --clean` cannot drop a partition's
+/// inherited key on its own, so the database is recreated instead.
+const RESTORE_INTO_SAME: &str = "dropdb --force --maintenance-db=template1 postgres && \
+     createdb --maintenance-db=template1 --template=template0 postgres && \
+     pg_restore -d postgres \"$DUMP_DIR/db.dump\"";
 
 /// The secret the harness client issues every number writer under, so a test
 /// presents its number again with [`number_writer`].
@@ -770,56 +777,7 @@ pub async fn drop_slot(pool: &Pool<AsyncPgConnection>) {
     panic!("replication slot {SLOT} could not be dropped");
 }
 
-/// Reference DDL for the server's writer tables, the exactly-once frontier
-/// keyed on the writer (R75). connetto emits no DDL, so the harness owns the
-/// shape and keeps it matching the default schema's writers member.
-pub const WRITERS_DDL: &str = "DO $$ BEGIN \
-    CREATE TYPE connetto_settle_path AS ENUM ('direct', 'restore', 'courier'); \
-    EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
-    CREATE TABLE IF NOT EXISTS _connetto_writers \
-    (writer BIGINT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, \
-     user_id UUID, \
-     session_id UUID, \
-     device_key BYTEA UNIQUE, \
-     frontier BIGINT NOT NULL DEFAULT 0, \
-     head BYTEA, \
-     retired_at TIMESTAMPTZ, \
-     secret_hash BYTEA); \
-    CREATE TABLE IF NOT EXISTS _connetto_settled \
-    (writer BIGINT NOT NULL, \
-     seq BIGINT NOT NULL, \
-     entry_hash BYTEA NOT NULL, \
-     previous_hash BYTEA NOT NULL, \
-     outcome TEXT NOT NULL, \
-     path connetto_settle_path NOT NULL, \
-     settled_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
-     PRIMARY KEY (writer, seq)); \
-    CREATE TABLE IF NOT EXISTS _connetto_session_writers \
-    (session_id UUID NOT NULL, \
-     writer BIGINT NOT NULL, \
-     first_seq BIGINT NOT NULL, \
-     bound_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
-     PRIMARY KEY (session_id, writer)); \
-    CREATE TABLE IF NOT EXISTS _connetto_courier_notices \
-    (id BIGSERIAL PRIMARY KEY, \
-     user_id UUID NOT NULL, \
-     courier_user_id UUID NOT NULL, \
-     device_key BYTEA NOT NULL, \
-     seq BIGINT NOT NULL, \
-     outcome TEXT NOT NULL)";
-
-/// Create the reference settle-path enum and writer tables if missing, as
-/// admin. A restricted writer role needs `SELECT, INSERT, UPDATE, DELETE` on
-/// all four tables and `USAGE` on the notices table's id sequence, granted
-/// separately.
-pub async fn provision_writers(pool: &Pool<AsyncPgConnection>) {
-    exec(pool, WRITERS_DDL).await;
-}
-
-/// Reference DDL for the audit table every server records access changes in
-/// (R105 decision 5), matching `docs/architecture/08-authorization.md` and the
-/// default schema's audit member, created only where missing. It names the
-/// settle-path enum, so [`WRITERS_DDL`] runs first.
+/// Apply after connetto-schema's layer declares `connetto_settle_path`.
 pub const AUDIT_DDL: &str = connetto_server::connetto_audit_ddl!(provision, "UUID");
 
 /// Create the reference audit enum and table if missing, as admin.
@@ -916,37 +874,69 @@ pub fn committed_at(event: PgChangeEvent, at: (PgLsn, PgXid)) -> PgChangeEvent {
     PgChangeEvent::new(event.into_change(), position)
 }
 
-/// The oplog table name the server binary defaults to.
-pub const OPLOG_TABLE: &str = "connetto_oplog";
+/// Must match the fixture schema's major version.
+pub const OPLOG_MAJOR: u32 = 1;
 
-/// Create the reference oplog table and its enum if missing, as admin.
-///
-/// The server refuses to start without the table, because a reconnect log that
-/// does not survive the process tells every resuming client it is already
-/// current and sends it nothing (R32). Bringing up a scratch database is the
-/// one job `PgOplog::ensure_schema` exists for, so this calls it rather than
-/// keeping a second copy of the shape that could drift from it.
+/// Provision the fixture's oplog partitions.
 ///
 /// # Panics
 ///
-/// Panics when `PgOplog::ensure_schema` fails to create or verify the oplog schema, which is a test setup failure.
+/// Panics when partition provisioning fails.
 pub async fn provision_oplog(pool: &Pool<AsyncPgConnection>) {
     connetto_server::PgOplog::new(
         pool.clone(),
-        OPLOG_TABLE,
+        OPLOG_MAJOR,
         connetto_server::OplogConfig::default(),
     )
-    .ensure_schema()
+    .provision_major()
     .await
-    .expect("provisioning the oplog table");
+    .expect("provisioning the oplog partitions");
+}
+
+/// Apply a deployment's roles document as admin over `pool`, skipping a
+/// `CREATE ROLE` whose role the cluster already holds.
+///
+/// # Panics
+///
+/// Panics when the document does not parse, when the admin connection is
+/// unavailable, or when a statement fails.
+pub async fn setup_roles(pool: &Pool<AsyncPgConnection>, roles: &str) {
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+    let statements = sqlparser::parser::Parser::parse_sql(&PostgreSqlDialect {}, roles)
+        .expect("the roles document parses");
+    let mut conn = pool.get().await.expect("admin connection");
+    for statement in statements {
+        if let sqlparser::ast::Statement::CreateRole(create) = &statement {
+            let mut held = false;
+            for name in &create.names {
+                let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
+                    panic!("role name {name} is no identifier");
+                };
+                let stored =
+                    sql_traits::utils::identifier_resolution::stored_ident_name(ident).into_owned();
+                held |= diesel::select(diesel::dsl::exists(
+                    pg_roles::table.filter(pg_roles::rolname.eq(stored)),
+                ))
+                .get_result::<bool>(&mut *conn)
+                .await
+                .expect("read the cluster's roles");
+            }
+            if held {
+                continue;
+            }
+        }
+        conn.batch_execute(&statement.to_string())
+            .await
+            .unwrap_or_else(|err| panic!("apply {statement}: {err}"));
+    }
 }
 
 /// Set up the publication, slot, and oplog table for logical replication.
 ///
-/// The publication carries `tables`, connetto's bot registry tables, and the
-/// three bookkeeping tables the server settles writes into, since the
-/// deployment's publication must carry all of them and preflight refuses to
-/// boot while the publication lacks one (R77 decision 11).
+/// The publication is connetto-schema's, core and layer as `install.sql`
+/// creates it, carrying `tables`, connetto's bot registry tables, and the
+/// bookkeeping tables the server settles writes into, since preflight refuses
+/// to boot while the publication lacks one (R77 decision 11).
 ///
 /// # Panics
 ///
@@ -966,26 +956,21 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
           bot_list TEXT)",
     )
     .await;
-    provision_writers(pool).await;
-    exec(pool, connetto_server::epoch::POLICY_CHANGES_DDL).await;
-    let mut published: Vec<&str> = tables.to_vec();
-    if !published.contains(&connetto_server::epoch::POLICY_CHANGES_TABLE) {
-        published.push(connetto_server::epoch::POLICY_CHANGES_TABLE);
-    }
-    for registry in connetto_core::bots::REGISTRY_TABLES {
-        if !published.contains(registry) {
-            published.push(registry);
-        }
-    }
-    for table in connetto_translate::BOOKKEEPING_TABLES {
-        if !published.contains(table) {
-            published.push(table);
-        }
-    }
-    for table in <connetto_server::defaults::ConnettoAudit as
-        connetto_server::audit::ConnettoAuditSchema>::TABLES
+    exec(pool, &standard_schema::install(PUBLICATION, 1)).await;
+    let mut published: Vec<&str> = Vec::with_capacity(tables.len());
+    for table in tables
+        .iter()
+        .copied()
+        .chain(connetto_core::bots::REGISTRY_TABLES.iter().copied())
+        .chain(std::iter::once("connetto_device_enrolments"))
+        .chain(
+            <connetto_server::defaults::ConnettoAudit as
+                connetto_server::audit::ConnettoAuditSchema>::TABLES
+                .iter()
+                .copied(),
+        )
     {
-        if !published.contains(table) {
+        if table != connetto_server::epoch::POLICY_CHANGES_TABLE && !published.contains(&table) {
             published.push(table);
         }
     }
@@ -993,11 +978,20 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
         exec(pool, &format!("ALTER TABLE {table} REPLICA IDENTITY FULL")).await;
     }
     provision_oplog(pool).await;
+    let added: Vec<&str> = published
+        .iter()
+        .copied()
+        .filter(|table| {
+            !connetto_schema_sync::PUBLISHED_TABLES
+                .iter()
+                .any(|name| name.strip_prefix("public.") == Some(*table))
+        })
+        .collect();
     exec(
         pool,
         &format!(
-            "CREATE PUBLICATION {PUBLICATION} FOR TABLE {}",
-            published.join(", ")
+            "ALTER PUBLICATION {PUBLICATION} ADD TABLE {}",
+            added.join(", ")
         ),
     )
     .await;
@@ -1152,7 +1146,8 @@ impl Fixture {
         shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
         exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
     ) -> Self {
-        let cluster = NativeCluster::start(&programs.bin, &programs.template).await;
+        let template = native::primed_template(&programs.bin, &programs.template).await;
+        let cluster = NativeCluster::start(&programs.bin, &template).await;
         Self::provisioned(
             cluster.admin_url(),
             Cluster::Native { cluster },
@@ -1163,8 +1158,7 @@ impl Fixture {
         .await
     }
 
-    /// This fixture once its cluster at `admin_url` answers, with the writer
-    /// and epoch tables created.
+    /// Builds a fixture on a ready cluster with connetto-schema's core and layer.
     async fn provisioned(
         admin_url: String,
         postgres: Cluster,
@@ -1173,12 +1167,9 @@ impl Fixture {
         exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
     ) -> Self {
         let admin = pool_when_ready(&admin_url).await;
-        provision_writers(&admin).await;
+        standard_schema::provision(&admin).await;
         provision_audit(&admin).await;
         provision_bot_tables(&admin).await;
-        exec(&admin, connetto_server::epoch::EPOCH_DDL).await;
-        exec(&admin, connetto_server::durable::DURABLE_DDL).await;
-        exec(&admin, connetto_server::epoch::POLICY_CHANGES_DDL).await;
         Self {
             admin_url,
             admin,
@@ -1376,34 +1367,7 @@ impl Fixture {
     /// Panics when the document does not parse, when the admin connection is
     /// unavailable, or when a statement fails.
     pub async fn setup_roles(&self, roles: &str) {
-        use diesel::{ExpressionMethods as _, QueryDsl as _};
-        let statements = sqlparser::parser::Parser::parse_sql(&PostgreSqlDialect {}, roles)
-            .expect("the roles document parses");
-        let mut conn = self.admin.get().await.expect("admin connection");
-        for statement in statements {
-            if let sqlparser::ast::Statement::CreateRole(create) = &statement {
-                let mut held = false;
-                for name in &create.names {
-                    let Some(ident) = name.0.last().and_then(|part| part.as_ident()) else {
-                        panic!("role name {name} is no identifier");
-                    };
-                    let stored = sql_traits::utils::identifier_resolution::stored_ident_name(ident)
-                        .into_owned();
-                    held |= diesel::select(diesel::dsl::exists(
-                        pg_roles::table.filter(pg_roles::rolname.eq(stored)),
-                    ))
-                    .get_result::<bool>(&mut *conn)
-                    .await
-                    .expect("read the cluster's roles");
-                }
-                if held {
-                    continue;
-                }
-            }
-            conn.batch_execute(&statement.to_string())
-                .await
-                .unwrap_or_else(|err| panic!("apply {statement}: {err}"));
-        }
+        setup_roles(&self.admin, roles).await;
     }
 
     /// Create the database auth store's tables in the reference shape
@@ -1833,8 +1797,9 @@ pub struct ServerConfig {
     replication_tables: Vec<String>,
     /// The signer the session loop calls when a client requests a content ticket.
     signer: BoxSigner,
-    /// How often the drift guard re-reads every table's live shape.
-    drift_reconciliation: Duration,
+    /// How often the drift guard re-reads every table's live shape, `None`
+    /// running no timed reconciliation.
+    drift_reconciliation: Option<Duration>,
     /// The role each kind of caller acts as on the write target, for a
     /// deployment whose roles document grants its tables to the kind roles.
     /// `None` writes as the write pool's own role.
@@ -1858,7 +1823,7 @@ impl ServerConfig {
             caller: None,
             replication_tables: Vec::new(),
             signer: BoxSigner::noop(),
-            drift_reconciliation: Duration::from_secs(60),
+            drift_reconciliation: None,
             kind_roles: None,
         }
     }
@@ -1918,11 +1883,11 @@ impl ServerConfig {
         self
     }
 
-    /// How often the drift guard re-reads every table's live shape, so a test
-    /// can see a change no row has carried yet without waiting a minute.
+    /// Turn on the drift guard's timed reconciliation every `every`, so a test
+    /// can see a change no row and no marker call has carried.
     #[must_use]
     pub fn with_drift_reconciliation(mut self, every: Duration) -> Self {
-        self.drift_reconciliation = every;
+        self.drift_reconciliation = Some(every);
         self
     }
 
@@ -2133,20 +2098,23 @@ fn spawn_ingest_task(
     pg_ddl: &str,
     manager: Arc<HarnessManager>,
     restarts: Arc<AtomicU64>,
-    drift_reconciliation: Duration,
+    drift_reconciliation: Option<Duration>,
 ) -> JoinHandle<()> {
-    let catalog_ddl = engine_ddl(pg_ddl);
+    let guard = Arc::new(connetto_server::drift::GuardCatalog::parse(&engine_ddl(
+        pg_ddl,
+    )));
     tokio::spawn(async move {
         let connect = |resume: connetto_server::ResumePoint| {
-            let (url, ddl, manager) =
-                (admin_url.clone(), catalog_ddl.clone(), Arc::clone(&manager));
+            let (url, guard, manager) =
+                (admin_url.clone(), Arc::clone(&guard), Arc::clone(&manager));
             Box::pin(async move {
+                let guard = guard.as_ref().as_ref().map_err(ToString::to_string)?;
                 let config =
                     PgStreamingConfig::new(url.clone(), SLOT.to_owned(), PUBLICATION.to_owned())
                         .start(resume.get());
                 let source = connetto_server::drift::connect_guarded(
                     config,
-                    &ddl,
+                    guard,
                     &url,
                     PUBLICATION,
                     drift_reconciliation,
@@ -2154,7 +2122,7 @@ fn spawn_ingest_task(
                 .await
                 .map_err(|err| err.to_string())?;
                 manager
-                    .follow_live_rules(Arc::clone(source.rules().database()))
+                    .follow_live_rules(source.rules())
                     .await
                     .map_err(|error| error.to_string())?;
                 let source = Box::pin(source.start())
@@ -2912,7 +2880,7 @@ impl connetto_server::SnapshotSource for SeedSnapshot {
     async fn estimate(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
     ) -> Result<connetto_server::SnapshotEstimate, Self::Error> {
         Ok(connetto_server::SnapshotEstimate {
@@ -2928,7 +2896,7 @@ impl connetto_server::SnapshotSource for SeedSnapshot {
     async fn snapshot_page(
         &self,
         _select_sql: &str,
-        _binds: &[connetto_core::messages::SqliteValue],
+        _binds: &[subql::backend::Value<subql::backend::Postgres>],
         _caller: &Principal,
         _page: &connetto_server::PageSpec,
     ) -> Result<connetto_server::SnapshotPage, Self::Error> {
@@ -3280,7 +3248,7 @@ mod running_services_tests {
     use diesel_async::RunQueryDsl as _;
 
     use super::Fixture;
-    use connetto_server::defaults::_connetto_writers;
+    use connetto_schema_sync::connetto_writers;
 
     /// An existing cluster receives the fixture's writer tables.
     #[tokio::test]
@@ -3300,7 +3268,7 @@ mod running_services_tests {
             .get()
             .await
             .expect("a connection to elsewhere");
-        let writers: i64 = _connetto_writers::table
+        let writers: i64 = connetto_writers::table
             .count()
             .get_result(&mut conn)
             .await

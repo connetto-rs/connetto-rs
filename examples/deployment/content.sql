@@ -1,11 +1,4 @@
--- The three contracts the file server asks of this deployment, with the grants
--- its reader role and the caller kinds need. Apply after this file and after
--- roles.sql:
---
---   schema.sql, connetto_file_server::DEPLOYMENT_DDL,
---   connetto_server::epoch::EPOCH_DDL, roles.sql,
---   content.sql, policies.sql
---
+-- Apply after connetto-schema core and layer, schema.sql, file-server DDL and roles.sql.
 -- connetto_visible_files is SECURITY INVOKER with a pinned search_path so row
 -- level security answers from the caller's own identity and kind role, which
 -- is what both the mint and the serving check consult. It admits a file that
@@ -25,7 +18,7 @@
 -- device uploading a file another account owns is credited to that owner.
 CREATE OR REPLACE FUNCTION connetto_visible_files(p_file_ids BYTEA[]) RETURNS BYTEA[] LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT ARRAY(SELECT f FROM UNNEST(p_file_ids) AS f WHERE EXISTS (SELECT 1 FROM public.photos p WHERE p.content_id = f OR p.thumb_id = f)) $$;
 CREATE OR REPLACE FUNCTION connetto_set_content_state(p_file_id BYTEA, p_new_state TEXT, p_caller TEXT) RETURNS BYTEA LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$ BEGIN UPDATE public.photos SET content_state = p_new_state WHERE content_id = p_file_id; UPDATE public.photos SET thumb_state = p_new_state WHERE thumb_id = p_file_id; RETURN p_file_id; END; $$;
-CREATE OR REPLACE FUNCTION connetto_file_owner(p_file_id BYTEA) RETURNS TEXT LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT CASE WHEN count(DISTINCT p.owner_id) = 1 THEN min(p.owner_id::text) END FROM public.photos p WHERE p.content_id = p_file_id OR p.thumb_id = p_file_id $$;
+CREATE OR REPLACE FUNCTION connetto_file_owner(target BYTEA) RETURNS UUID LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ SELECT CASE WHEN count(DISTINCT p.owner_id) = 1 THEN min(p.owner_id::text)::uuid END FROM public.photos p WHERE p.content_id = target OR p.thumb_id = target $$;
 GRANT SELECT ON _cfs_manifests TO connetto_reader;
 GRANT SELECT ON _cfs_manifest_chunks TO connetto_reader;
 GRANT EXECUTE ON FUNCTION connetto_visible_files

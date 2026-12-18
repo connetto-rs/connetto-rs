@@ -208,7 +208,8 @@ pub(crate) fn needed(recorded: u32, plan: &TierPlan) -> Result<Needed, ClientErr
 }
 
 /// Migrate the tier at `path` from `from` to the build's major, on a
-/// connection of its own that is closed before this returns.
+/// connection of its own that is closed before this returns, admitting
+/// function calls of `function_args` arguments.
 ///
 /// # Errors
 ///
@@ -220,13 +221,14 @@ pub(crate) fn migrate_alone(
     functions: &SqlFunctions,
     plan: &TierPlan,
     from: Major,
+    function_args: usize,
 ) -> Result<(), ClientError> {
     let mut tier =
         SqliteConnection::establish(path).map_err(|e| ClientError::Connect(e.to_string()))?;
     if let Some(key) = key {
         cipher::unlock(&mut tier, key)?;
     }
-    harden::harden_replica_connection(&mut tier)?;
+    harden::harden_replica_connection(&mut tier, function_args)?;
     // A column DEFAULT calling an application function fires on the rows a
     // table rebuild copies, so the functions exist before the first step.
     functions
@@ -388,6 +390,7 @@ mod tests {
             &SqlFunctions::new(),
             &plan(major(1), major(2), TIER_V2, ADD_PINNED),
             major(1),
+            0,
         )
         .expect("an unkeyed tier migrates");
         assert_eq!(tier_major(&path), 2);
@@ -404,6 +407,7 @@ mod tests {
             &SqlFunctions::new(),
             &plan(major(1), major(2), TIER_V2, ADD_PINNED),
             major(1),
+            0,
         ) {
             Err(ClientError::Connect(_)) => {}
             other => panic!("expected the open refusal, got {other:?}"),
@@ -438,6 +442,7 @@ mod tests {
             &SqlFunctions::new(),
             &plan(major(1), major(2), TIER_V2, ADD_PINNED),
             major(1),
+            0,
         ) {
             Err(ClientError::ReplicaUndecryptable(_)) => {}
             other => panic!("expected the wrong key refusal, got {other:?}"),
@@ -459,6 +464,7 @@ mod tests {
             &functions,
             &plan(major(1), major(2), TIER_V2, ADD_PINNED),
             major(1),
+            0,
         ) {
             Err(ClientError::Session(message)) => {
                 assert!(message.contains("syntax"), "{message}");
@@ -490,6 +496,7 @@ mod tests {
             &SqlFunctions::new(),
             &plan,
             major(1),
+            0,
         ) {
             Err(ClientError::Session(message)) => {
                 assert!(message.contains("no successor"), "{message}");

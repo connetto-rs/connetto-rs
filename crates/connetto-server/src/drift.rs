@@ -7,17 +7,20 @@
 //! refused across reconnects until the process ends, and the policy readers a
 //! weakened identity refuses with the table (R107 decision 10).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use diesel::Connection as _;
+use sqlparser::ast::Statement;
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
 use subql::backend::Postgres;
 use subql::drift::PgLiveCatalog;
 use subql::{
-    BlockingLiveReader, DriftGuard, DriftGuardError, DriftSignal, Incompatibility, ParserDB,
-    PgRelation, PgStreamingCdcSource, PgStreamingConfig, RefusalView, RefusedTables, TokioTimer,
+    BlockingLiveReader, DatabaseLike, DriftGuard, DriftGuardError, DriftSignal, Incompatibility,
+    ParserDB, PgRelation, PgStreamingCdcSource, PgStreamingConfig, RefusalView, RefusedTables,
+    TableId, TokioTimer,
 };
 use thiserror::Error;
 
@@ -44,6 +47,31 @@ pub enum GuardConnectError {
     Guard(String),
 }
 
+/// The engine catalog every guard of a server judges, parsed once.
+pub struct GuardCatalog {
+    catalog: ParserDB,
+    judged: BTreeSet<TableId>,
+}
+
+impl GuardCatalog {
+    /// Parse the engine catalog `ddl`.
+    ///
+    /// # Errors
+    ///
+    /// [`GuardConnectError::Catalog`] when `ddl` does not parse.
+    pub fn parse(ddl: &str) -> Result<Self, GuardConnectError> {
+        let catalog = guard_catalog(ddl)?;
+        let judged = judged_tables(&catalog);
+        Ok(Self { catalog, judged })
+    }
+
+    /// The parsed catalog.
+    #[must_use]
+    pub const fn catalog(&self) -> &ParserDB {
+        &self.catalog
+    }
+}
+
 /// Open a stream and read its live rules before constructing its drift guard.
 ///
 /// # Errors
@@ -51,19 +79,19 @@ pub enum GuardConnectError {
 /// [`GuardConnectError`] naming the step that failed.
 pub async fn connect_guarded(
     config: PgStreamingConfig,
-    ddl: &str,
+    guard: &GuardCatalog,
     database_url: &str,
     publication: &str,
-    interval: Duration,
+    interval: Option<Duration>,
 ) -> Result<PendingGuard, GuardConnectError> {
-    let catalog = guard_catalog(ddl)?;
-    let inner = PgStreamingCdcSource::connect(config, catalog.clone())
+    let inner = PgStreamingCdcSource::connect(config, guard.catalog.clone())
         .await
         .map_err(|err| GuardConnectError::Open(err.to_string()))?;
-    let (reader, rules) = read_rules_for(&catalog, database_url, publication).await?;
+    let (reader, rules) = read_rules_for(&guard.catalog, database_url, publication).await?;
     Ok(PendingGuard {
         inner,
-        catalog,
+        catalog: guard.catalog.clone(),
+        judged: guard.judged.clone(),
         reader,
         rules,
         interval,
@@ -74,9 +102,10 @@ pub async fn connect_guarded(
 pub struct PendingGuard {
     inner: PgStreamingCdcSource,
     catalog: ParserDB,
+    judged: BTreeSet<TableId>,
     reader: BlockingLiveReader<PgLiveCatalog>,
     rules: subql::LiveRules<LiveDatabase>,
-    interval: Duration,
+    interval: Option<Duration>,
 }
 
 impl PendingGuard {
@@ -99,9 +128,9 @@ impl PendingGuard {
         DriftGuard::new(
             self.inner,
             self.catalog,
-            None,
+            Some(self.judged),
             self.reader,
-            Some(self.interval),
+            self.interval,
             TokioTimer::new(),
             Some(subql::RulesFollowing::new(self.rules, Some(marker))),
         )
@@ -115,12 +144,11 @@ impl PendingGuard {
 }
 
 pub(crate) async fn read_rules(
-    ddl: &str,
+    guard: &GuardCatalog,
     database_url: &str,
     publication: &str,
 ) -> Result<subql::LiveRules<LiveDatabase>, GuardConnectError> {
-    let catalog = guard_catalog(ddl)?;
-    read_rules_for(&catalog, database_url, publication)
+    read_rules_for(&guard.catalog, database_url, publication)
         .await
         .map(|(_, rules)| rules)
 }
@@ -151,6 +179,41 @@ async fn read_rules_for(
 fn guard_catalog(ddl: &str) -> Result<ParserDB, GuardConnectError> {
     ParserDB::parse(&PostgreSqlDialect {}, ddl)
         .map_err(|error| GuardConnectError::Catalog(format!("{error:?}")))
+}
+
+/// Every catalog table but the connetto-schema tables its publication leaves
+/// out on purpose, which the server writes and never streams.
+fn judged_tables(catalog: &ParserDB) -> BTreeSet<TableId> {
+    let id = |name: &str| subql::catalog_helpers::table_id::<Postgres, _>(catalog, name);
+    let published: BTreeSet<TableId> = connetto_schema_sync::PUBLISHED_TABLES
+        .iter()
+        .filter_map(|name| id(name))
+        .collect();
+    let unpublished: BTreeSet<TableId> = schema_table_names()
+        .iter()
+        .filter_map(|name| id(name))
+        .filter(|table| !published.contains(table))
+        .collect();
+    (0..)
+        .zip(catalog.tables())
+        .map(|(table, _)| table)
+        .filter(|table| !unpublished.contains(table))
+        .collect()
+}
+
+/// The tables connetto-schema's SQL creates, as it names them.
+fn schema_table_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        Parser::parse_sql(&PostgreSqlDialect {}, crate::schema::standard_schema())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|statement| match statement {
+                Statement::CreateTable(table) => Some(table.name.to_string()),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 /// A schema item a change source yields in place of row changes.
@@ -274,7 +337,7 @@ pub fn weakens_identity(reasons: &[Incompatibility]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::guard_catalog;
+    use super::{guard_catalog, judged_tables};
     use sqlparser::dialect::PostgreSqlDialect;
     use subql::ParserDB;
     use subql::backend::Postgres;
@@ -287,7 +350,7 @@ mod tests {
             false,
         );
         let guarded = guard_catalog(&documents).expect("guard catalog");
-        assert!(table_id::<Postgres, _>(&guarded, "_connetto_settled").is_some());
+        assert!(table_id::<Postgres, _>(&guarded, "connetto_settlements").is_some());
     }
 
     #[test]
@@ -298,6 +361,27 @@ mod tests {
         );
         let guarded = guard_catalog(&documents).expect("guard catalog");
         assert!(table_id::<Postgres, _>(&guarded, "writer_drift.app_settled").is_some());
+    }
+
+    #[test]
+    fn the_guard_judges_published_and_deployment_tables_only() {
+        let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
+            "CREATE TABLE public.documents (id INTEGER PRIMARY KEY);",
+            false,
+        );
+        let catalog = guard_catalog(&documents).expect("guard catalog");
+        let judged = judged_tables(&catalog);
+        let id = |name: &str| table_id::<Postgres, _>(&catalog, name).expect(name);
+        for table in ["public.documents", "connetto_writers", "app_installations"] {
+            assert!(judged.contains(&id(table)), "{table} is published");
+        }
+        for table in [
+            "connetto_epoch",
+            "connetto_oplog_entries",
+            "connetto_session_writers",
+        ] {
+            assert!(!judged.contains(&id(table)), "{table} is never published");
+        }
     }
 
     #[test]

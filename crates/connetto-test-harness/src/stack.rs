@@ -28,8 +28,8 @@ pub struct Deployment {
     pub roles: &'static str,
     /// The role `roles` creates, served as `CONNETTO_READER_ROLE`.
     pub reader_role: &'static str,
-    /// The reader role's grants on connetto's bookkeeping tables.
-    pub bookkeeping: &'static str,
+    /// Grants applied after the server tables and reader role exist.
+    pub server_grants: &'static str,
     /// The content columns and triggers the file server reads.
     pub content: &'static str,
     /// The row policies, also served as `CONNETTO_PG_POLICIES`.
@@ -43,6 +43,9 @@ pub struct Deployment {
     /// Whether the schema holds the `users` table the demo server registers
     /// each account in at sign-in, served as `CONNETTO_USERS=database`.
     pub users: bool,
+    /// Whether its policies read connetto-schema's core, whose tables every
+    /// replica then holds, served as `CONNETTO_CORE=on`.
+    pub core: bool,
 }
 
 /// The demo deployment in `examples/deployment`, which the demo stacks serve
@@ -51,7 +54,7 @@ pub const DEMO_DEPLOYMENT: Deployment = Deployment {
     schema: include_str!("../../../examples/deployment/schema.sql"),
     roles: include_str!("../../../examples/deployment/roles.sql"),
     reader_role: "connetto_reader",
-    bookkeeping: include_str!("../../../examples/deployment/bookkeeping.sql"),
+    server_grants: include_str!("../../../examples/deployment/server-grants.sql"),
     content: include_str!("../../../examples/deployment/content.sql"),
     policies: include_str!("../../../examples/deployment/policies.sql"),
     seed: include_str!("../../../examples/deployment/seed.sql"),
@@ -60,6 +63,8 @@ pub const DEMO_DEPLOYMENT: Deployment = Deployment {
         "order_lines",
         "photos",
         "products",
+        "profiles",
+        "team_names",
         "teams",
         "team_members",
         "team_notes",
@@ -67,6 +72,7 @@ pub const DEMO_DEPLOYMENT: Deployment = Deployment {
     ],
     writable: "orders,photos,team_notes",
     users: true,
+    core: true,
 };
 
 /// A temporary directory removed on drop.
@@ -141,18 +147,12 @@ pub async fn provision(
         Some(services) => Fixture::on_cluster(&services.postgres).await,
         None => Fixture::acquire().await,
     };
+    crate::standard_schema::provision(fixture.admin()).await;
     fixture.setup(&[deployment.schema]).await;
     fixture.setup(&[DEPLOYMENT_SQL]).await;
-    fixture
-        .setup(&[
-            connetto_server::epoch::EPOCH_DDL,
-            connetto_server::durable::DURABLE_DDL,
-            connetto_server::epoch::POLICY_CHANGES_DDL,
-        ])
-        .await;
     provision_auth_tables(&fixture).await;
     fixture.setup_roles(deployment.roles).await;
-    fixture.setup(&[deployment.bookkeeping]).await;
+    fixture.setup(&[deployment.server_grants]).await;
     fixture.setup(&[deployment.content]).await;
     fixture.setup(&[deployment.policies]).await;
     // The server's startup check requires the cap on every synced table.
@@ -214,9 +214,11 @@ impl Provisioned {
         let users = deployment
             .users
             .then(|| ("CONNETTO_USERS", "database".to_owned()));
+        let core = deployment.core.then(|| ("CONNETTO_CORE", "on".to_owned()));
         pairs
             .into_iter()
             .chain(users)
+            .chain(core)
             .map(|(key, value)| (key.to_owned(), value))
             .collect()
     }
@@ -618,13 +620,15 @@ pub fn require_success(display: &str, status: std::process::ExitStatus) -> Resul
     }
 }
 
-/// Wait until `child` accepts on `bind`.
+/// Wait until `child` accepts on `bind`, which `demo-server` opens only once
+/// its build, the schema translation included, is done.
 ///
 /// # Errors
 ///
-/// When the child exits first or 30 seconds pass.
+/// When the child exits first or 120 seconds pass, the bound sized for a
+/// coverage-instrumented build.
 pub async fn wait_for_child_port(child: &mut Child, bind: &str, name: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if TcpStream::connect(bind).await.is_ok() {
             return Ok(());
