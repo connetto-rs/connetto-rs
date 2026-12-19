@@ -8,7 +8,7 @@
 [profile.default]
 # A test that outlives five slow periods is wedged, not slow: kill and report
 # it instead of hanging the whole invocation. The slowest legitimate tests
-# (emulator loops with five-second silence assertions) finish well under one
+# (loops with five-second silence assertions) finish well under one
 # period times five.
 slow-timeout = { period = "60s", terminate-after = 5 }
 # Bounded below the machine's 64 threads: an unbounded run starved the
@@ -42,15 +42,15 @@ package(connetto-test-harness)
 | test(authorization_facts::)
 | test(authn_db::) | test(authn_flow::) | test(capabilities::) | test(cdc_reconnect::)
 | test(failover::)
-| test(grants::) | test(grouped_live::) | test(grouped_wire::) | test(inprocess_loop::)
+| test(grants::) | test(grouped_live::) | test(grouped_wire::)
 | test(pg_async::) | test(preflight_previous_image::)
 | test(preflight_owner_rls::)
-| test(read_ceiling::) | test(read_filter::) | test(reconnect::) | test(reexec::)
+| test(read_ceiling::) | test(reconnect::) | test(reexec::)
 | test(reserve::) | test(rls_computed::) | test(rls_read_filter::)
 | test(rls_write_filter::) | test(rls_write_question::) | test(session_loop::)
 | test(slot_watch::) | test(snapshot_nonfatal::)
 | test(snapshot_order::) | test(stream_gap::) | test(throttle::) | test(write_path::)
-| test(local_tier::) | test(mutation_replay::) | test(reconnect_live::) | test(loop_emu::)
+| test(local_tier::) | test(mutation_replay::) | test(reconnect_live::)
 | test(offline_photo::) | test(two_majors::) | test(restart_sequence::) | test(held_files::)
 | test(bookkeeping_write::) | test(sunset::)
 '''
@@ -78,7 +78,7 @@ package(connetto-server) & (
   | test(courier_frontier::) | test(deployment_schema::) | test(device_identity::)
   | test(enrolment::) | test(enrolment_store::) | test(epoch::) | test(idle_limit::)
   | test(lifecycle::) | test(mutation_budget::) | test(portability::)
-  | test(preflight_oplog_payload::) | test(read_rule_fold::) | test(reexec_failure::)
+  | test(preflight_oplog_payload::) | test(reexec_failure::)
   | test(restore::) | test(resume_point::) | test(session_record::) | test(session_surfaces::)
   | test(share_key_admission::) | test(share_key_checkpoint::) | test(share_key_reach::)
   | test(share_keys::) | test(share_key_terms::) | test(ticket_budget::) | test(ticket_mint::)

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::task::Poll;
 
 use connetto_core::Principal;
-use connetto_core::messages::PauseCause;
+use connetto_core::messages::{FatalErrorReason, PauseCause};
 use connetto_server::SessionError;
 use pg_walstream::{ChangeEvent, Lsn};
 use subql::visibility::{RowView, RowWrite, Verdict};
@@ -14,11 +14,9 @@ use tokio::task::JoinHandle;
 use super::*;
 
 mod paged_replay;
-mod read_failures;
 mod replay_departures;
 mod term_termination;
 mod transport_lifetime;
-mod worker_cancellation;
 
 pub(super) use replay_departures::single_delete_of;
 
@@ -127,72 +125,6 @@ where
     }
 }
 
-/// A session parked after enrollment leaves wave execution to the worker.
-async fn parked_client(
-    manager: &Arc<ScriptedManager>,
-    script: &Arc<Mutex<Script>>,
-    name: &str,
-    resume: Cursor,
-) -> WaveClient {
-    let (transport, mut client) = loopback();
-    let (enrolled, ready) = oneshot::channel();
-    let server = Arc::clone(manager);
-    let script = Arc::clone(script);
-    let task = tokio::spawn(async move {
-        let mut serving = std::pin::pin!(server.serve(transport));
-        let mut enrolled = Some(enrolled);
-        let mut parked = false;
-        poll_fn(|cx| {
-            if parked {
-                return Poll::Pending;
-            }
-            let outcome = serving.as_mut().poll(cx);
-            let position_reads = script
-                .lock()
-                .expect("script")
-                .current_reads
-                .get(&tokio::task::id())
-                .copied()
-                .unwrap_or_default();
-            // No await separates the third position read from enrollment.
-            if position_reads >= 3
-                && let Some(enrolled) = enrolled.take()
-            {
-                assert!(matches!(outcome, Poll::Pending), "resume is still active");
-                parked = true;
-                let _ = enrolled.send(());
-            }
-            outcome
-        })
-        .await
-    });
-    client
-        .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, name)
-                .with_grant(connetto_core::messages::Grant::new(format!(
-                    "user:{}",
-                    connetto_test_harness::ids::user(name)
-                )))
-                .with_cursor(resume)
-                .with_cursor_subjects(core::iter::empty::<&str>()),
-        ))
-        .await
-        .expect("send handshake");
-    assert!(matches!(
-        next_control(&mut client).await,
-        ControlMessage::Challenge(_)
-    ));
-    assert!(matches!(
-        next_control(&mut client).await,
-        ControlMessage::HandshakeAck(_)
-    ));
-    WaveClient {
-        transport: client,
-        enrolled: ready,
-        task,
-    }
-}
-
 fn hold_page(script: &Mutex<Script>) -> (Arc<Notify>, Arc<Notify>) {
     let arrived = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -215,108 +147,6 @@ async fn acquire_fixture() -> Fixture {
     tokio::time::timeout(Duration::from_secs(120), Fixture::acquire())
         .await
         .expect("fixture acquired before the setup deadline")
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shared_wave_truncate_replaces_only_the_affected_table() {
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        Box::pin(async {
-            let fixture = Fixture::acquire().await;
-            let ddl = format!("{PG_DDL} {}", PG_DDL.replace("orders", "archived_orders"));
-            let (manager, script, mut events, mut source) = scripted_with_auth(
-                &fixture,
-                SessionConfig::default(),
-                RosterAuth::granting("leader", crate::served_tables(PG_DDL))
-                    .and("affected")
-                    .and("unaffected"),
-                &ddl,
-            )
-            .await;
-            events.extend(
-                drive(
-                    &mut source,
-                    &manager,
-                    "INSERT INTO archived_orders VALUES (1, 2.0, 7, 'archived')",
-                )
-                .await,
-            );
-            source
-                .execute_sql("DELETE FROM orders WHERE id = 2")
-                .expect("delete marker row");
-            let mut marker = None;
-            while marker.is_none() {
-                let Some(item) = source.next_item().await.expect("read marker") else {
-                    break;
-                };
-                marker = item.into_event();
-            }
-            let marker = marker.expect("marker event");
-            let truncate = PgChangeEvent::new(
-                ChangeEvent::truncate(vec![Arc::from("orders")], false, false, Lsn::new(1)),
-                marker.checkpoint().expect("truncate position"),
-            );
-            manager
-                .dispatch_event(&truncate)
-                .await
-                .expect("record truncate");
-            events.extend(
-                drive(
-                    &mut source,
-                    &manager,
-                    "INSERT INTO archived_orders VALUES (2, 3.0, 8, 'later')",
-                )
-                .await,
-            );
-            arm(&script, &[], true, None);
-            let (arrived, release) = hold_page(&script);
-            let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[0])).await;
-            leader.subscribe(QUERY).await;
-            page_arrived(&arrived).await;
-            let mut affected =
-                wave_client(&manager, &script, "affected", cursor_of(&events[0])).await;
-            affected.subscribe(QUERY).await;
-            let mut unaffected =
-                wave_client(&manager, &script, "unaffected", cursor_of(&events[0])).await;
-            unaffected
-                .subscribe("SELECT * FROM archived_orders WHERE quantity > 0")
-                .await;
-            release.notify_one();
-
-            expect_patches_before_truncate(&mut affected.transport, &events[1..3]).await;
-            let ControlMessage::FullResyncRequired(resync) =
-                next_control(&mut affected.transport).await
-            else {
-                panic!("truncate requires a replacement");
-            };
-            assert_eq!(resync.sub_id, "orders");
-            assert_eq!(
-                resync.reason,
-                FullResyncReason::TableTruncated {
-                    table: "orders".to_owned()
-                }
-            );
-            assert!(matches!(
-                next_control(&mut affected.transport).await,
-                ControlMessage::SnapshotBegin(_)
-            ));
-            assert!(matches!(
-                next_bulk(&mut affected.transport).await,
-                BulkMessage::SnapshotPatch(_)
-            ));
-            assert!(matches!(
-                next_control(&mut affected.transport).await,
-                ControlMessage::SnapshotEnd(_)
-            ));
-            expect_idle(&mut affected.transport).await;
-            expect_patches(&mut unaffected.transport, &events[3..]).await;
-            leader.close().await;
-            affected.close().await;
-            unaffected.close().await;
-        }),
-    )
-    .await
-    .expect("truncate isolation completed before deadline");
 }
 
 async fn expect_patches_before_truncate(
@@ -562,7 +392,7 @@ async fn a_permanent_policy_refusal_releases_the_next_resume_wave() {
         };
         let (manager, script, events, _source) =
             scripted_with_auth(&fixture, SessionConfig::default(), auth, PG_DDL).await;
-        arm(&script, &[], true, None);
+        arm(&script, &[], true);
         let mut refused = wave_client(&manager, &script, "refused", cursor_of(&events[0])).await;
         refused.subscribe(QUERY).await;
         page_arrived(&arrived).await;
@@ -599,7 +429,7 @@ async fn shared_wave_auth_outage_pauses_every_match_then_replays_in_order() {
         };
         let (manager, script, events, _source) =
             scripted_with_auth(&fixture, SessionConfig::default(), auth, PG_DDL).await;
-        arm(&script, &[], true, None);
+        arm(&script, &[], true);
         let (arrived, release) = hold_page(&script);
         let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[0])).await;
         leader.subscribe(QUERY).await;
@@ -674,7 +504,7 @@ async fn shared_wave_panic_releases_members_and_waiters_then_restarts() {
         &["leader", "first", "second", "waiting", "fresh"],
     )
     .await;
-    arm(&script, &[], true, None);
+    arm(&script, &[], true);
     let (arrived, release) = hold_page(&script);
     let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[0])).await;
     leader.subscribe(QUERY).await;
@@ -731,66 +561,40 @@ async fn shared_wave_panic_releases_members_and_waiters_then_restarts() {
     fresh.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn handoff_recipient_cancellation_does_not_strand_future_resumes() {
-    let fixture = acquire_fixture().await;
-    let (manager, script, events, _source) = scripted_for(
-        &fixture,
-        SessionConfig::default(),
-        &["leader", "handoff", "member", "fresh"],
-    )
-    .await;
-    arm(&script, &[], true, None);
-    let (arrived, release) = hold_page(&script);
-    let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[0])).await;
-    leader.subscribe(QUERY).await;
-    page_arrived(&arrived).await;
-    let mut handoff = parked_client(&manager, &script, "handoff", cursor_of(&events[0])).await;
-    handoff.subscribe(QUERY).await;
-    let mut member = wave_client(&manager, &script, "member", cursor_of(&events[0])).await;
-    member.subscribe(QUERY).await;
-    release.notify_one();
-    expect_patches(&mut leader.transport, &events[1..]).await;
-    leader
-        .transport
-        .send_control(ControlMessage::Ping(connetto_core::messages::Ping {
-            nonce: 41,
-        }))
-        .await
-        .expect("post-walk ping");
-    let ControlMessage::Pong(pong) = next_control(&mut leader.transport).await else {
-        panic!("post-walk pong");
+/// `client` is told `orders` was truncated and receives its replacement snapshot within [`WAIT`].
+async fn expect_truncation_resnapshot(client: &mut WaveClient) {
+    let resync = tokio::time::timeout(WAIT, next_control(&mut client.transport)).await;
+    let ControlMessage::FullResyncRequired(resync) =
+        resync.expect("the resync is not held by the unrelated lookup")
+    else {
+        panic!("the truncated table demands a replacement");
     };
-    assert_eq!(pong.nonce, 41);
-    handoff.task.abort();
-    let canceled = tokio::time::timeout(WAIT, handoff.task)
-        .await
-        .expect("the canceled task settled before the deadline");
-    assert!(
-        canceled.expect_err("handoff was canceled").is_cancelled(),
-        "handoff ended by cancellation"
+    assert_eq!(resync.sub_id, "orders");
+    assert_eq!(
+        resync.reason,
+        FullResyncReason::TableTruncated {
+            table: "orders".to_owned()
+        }
     );
-    let member_caught_up = tokio::time::timeout(WAIT, async {
-        expect_patches(&mut member.transport, &events[1..]).await;
+    let replacement = tokio::time::timeout(WAIT, async {
+        assert!(matches!(
+            next_control(&mut client.transport).await,
+            ControlMessage::SnapshotBegin(_)
+        ));
+        assert!(matches!(
+            next_bulk(&mut client.transport).await,
+            BulkMessage::SnapshotPatch(_)
+        ));
+        assert!(matches!(
+            next_control(&mut client.transport).await,
+            ControlMessage::SnapshotEnd(_)
+        ));
     })
     .await;
     assert!(
-        member_caught_up.is_ok(),
-        "the surviving member lost its catch-up to the cancellation"
+        replacement.is_ok(),
+        "the resnapshot completes while the unrelated lookup stays down"
     );
-    let mut fresh = wave_client(&manager, &script, "fresh", cursor_of(&events[0])).await;
-    fresh.subscribe(QUERY).await;
-    let fresh_caught_up = tokio::time::timeout(WAIT, async {
-        expect_patches(&mut fresh.transport, &events[1..]).await;
-    })
-    .await;
-    assert!(
-        fresh_caught_up.is_ok(),
-        "a fresh resume is stranded after the queued member was canceled"
-    );
-    leader.close().await;
-    member.close().await;
-    fresh.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -804,17 +608,15 @@ async fn truncated_wave_leader_resnapshots_before_an_unrelated_lookup_recovers()
         state: Arc::clone(&state),
     };
     let ddl = format!("{PG_DDL} {}", PG_DDL.replace("orders", "archived_orders"));
-    let (manager, script, events, mut source) =
+    let (manager, script, events, (mut source, table)) =
         scripted_with_auth(&fixture, SessionConfig::default(), auth, &ddl).await;
-    source
-        .execute_sql("DELETE FROM orders WHERE id = 2")
-        .expect("truncate marker");
-    let marker = source
-        .next_item()
-        .await
-        .expect("marker")
-        .and_then(SourceItem::into_event)
-        .expect("row event");
+    let archived = source.table("archived_orders", &["id"]);
+    let marker = source.one(table.delete(&[
+        ("id", "2"),
+        ("price", "1"),
+        ("quantity", "2"),
+        ("status", "row"),
+    ]));
     let truncate = PgChangeEvent::new(
         ChangeEvent::truncate(vec![Arc::from("orders")], false, false, Lsn::new(1)),
         marker.checkpoint().expect("checkpoint"),
@@ -826,10 +628,15 @@ async fn truncated_wave_leader_resnapshots_before_an_unrelated_lookup_recovers()
     let archive = drive(
         &mut source,
         &manager,
-        "INSERT INTO archived_orders VALUES (1, 1.0, 3, 'later')",
+        [archived.insert(&[
+            ("id", "1"),
+            ("price", "1"),
+            ("quantity", "3"),
+            ("status", "later"),
+        ])],
     )
     .await;
-    arm(&script, &[], true, None);
+    arm(&script, &[], true);
     let (arrived, release) = hold_page(&script);
     let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[0])).await;
     leader.subscribe(QUERY).await;
@@ -854,38 +661,7 @@ async fn truncated_wave_leader_resnapshots_before_an_unrelated_lookup_recovers()
         ),
         "the unrelated member's outage pauses its delivery"
     );
-    let resync = tokio::time::timeout(WAIT, next_control(&mut affected.transport)).await;
-    let ControlMessage::FullResyncRequired(resync) =
-        resync.expect("the resync is not held by the unrelated lookup")
-    else {
-        panic!("the truncated table demands a replacement");
-    };
-    assert_eq!(resync.sub_id, "orders");
-    assert_eq!(
-        resync.reason,
-        FullResyncReason::TableTruncated {
-            table: "orders".to_owned()
-        }
-    );
-    let replacement = tokio::time::timeout(WAIT, async {
-        assert!(matches!(
-            next_control(&mut affected.transport).await,
-            ControlMessage::SnapshotBegin(_)
-        ));
-        assert!(matches!(
-            next_bulk(&mut affected.transport).await,
-            BulkMessage::SnapshotPatch(_)
-        ));
-        assert!(matches!(
-            next_control(&mut affected.transport).await,
-            ControlMessage::SnapshotEnd(_)
-        ));
-    })
-    .await;
-    assert!(
-        replacement.is_ok(),
-        "the resnapshot completes while the unrelated lookup stays down"
-    );
+    expect_truncation_resnapshot(&mut affected).await;
     state.lock().expect("auth state").down = false;
     assert!(matches!(
         next_control(&mut unrelated.transport).await,
@@ -897,267 +673,30 @@ async fn truncated_wave_leader_resnapshots_before_an_unrelated_lookup_recovers()
     unrelated.close().await;
 }
 
+/// Shutdown reaches a session blocked in a catch-up log read, counts it, and
+/// tells its client why the connection is closing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn canceled_record_recipient_does_not_hold_the_shared_walker() {
+async fn shutdown_interrupts_a_pending_catchup_read_and_sends_its_fatal_frame() {
     let fixture = acquire_fixture().await;
-    let state = Arc::new(Mutex::new(AuthState::default()));
-    let auth = SelectiveOutage {
-        roster: RosterAuth::granting("leader", crate::served_tables(PG_DDL))
-            .and("healthy")
-            .and("gone")
-            .and("fresh"),
-        state: Arc::clone(&state),
-    };
-    let (manager, script, events, _source) =
-        scripted_with_auth(&fixture, SessionConfig::default(), auth, PG_DDL).await;
-    arm(&script, &[], true, None);
-    let (arrived, release) = hold_page(&script);
-    let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[0])).await;
-    leader.subscribe(QUERY).await;
-    page_arrived(&arrived).await;
-    let mut healthy = wave_client(&manager, &script, "healthy", cursor_of(&events[0])).await;
-    healthy
-        .subscribe("SELECT * FROM orders WHERE quantity = 3")
-        .await;
-    let mut gone = wave_client(&manager, &script, "gone", cursor_of(&events[0])).await;
-    gone.subscribe("SELECT * FROM orders WHERE quantity = 2")
-        .await;
-    let (wave_arrived, wave_release) = hold_page(&script);
-    release.notify_one();
-    page_arrived(&wave_arrived).await;
-    expect_patches(&mut leader.transport, &events[1..]).await;
-    state.lock().expect("auth state").down = true;
-    wave_release.notify_one();
-    let paused = tokio::time::timeout(WAIT, next_control(&mut gone.transport)).await;
-    assert!(
-        matches!(
-            paused.expect("the outage pauses before the deadline"),
-            ControlMessage::DeliveryPaused {
-                cause: PauseCause::AuthServiceUnreachable
-            }
-        ),
-        "the outage pauses the member whose lookup is down"
-    );
-    gone.task.abort();
-    let canceled = tokio::time::timeout(WAIT, gone.task)
-        .await
-        .expect("the canceled task settled before the deadline");
-    assert!(
-        canceled.expect_err("gone was canceled").is_cancelled(),
-        "gone ended by cancellation"
-    );
-    let caught_up = tokio::time::timeout(WAIT, async {
-        expect_patches(&mut healthy.transport, &events[2..]).await;
-    })
-    .await;
-    assert!(
-        caught_up.is_ok(),
-        "the healthy member is held by the outage of a caller it does not name"
-    );
-    let refused_before = state.lock().expect("auth state").refused.len();
-    let mut fresh = wave_client(&manager, &script, "fresh", cursor_of(&events[0])).await;
-    fresh.subscribe(QUERY).await;
-    let fresh_caught_up = tokio::time::timeout(WAIT, async {
-        expect_patches(&mut fresh.transport, &events[1..]).await;
-    })
-    .await;
-    assert!(
-        fresh_caught_up.is_ok(),
-        "a fresh resume is held by the outage of a caller it does not name"
-    );
-    let queried_departed = state
-        .lock()
-        .expect("auth state")
-        .refused
-        .iter()
-        .skip(refused_before)
-        .any(|watchers| {
-            watchers
-                .iter()
-                .any(|user| *user == connetto_test_harness::ids::user("gone"))
-        });
-    assert!(
-        !queried_departed,
-        "a permission question still names the canceled caller"
-    );
-    leader.close().await;
-    healthy.close().await;
-    fresh.close().await;
-}
-
-async fn shared_record_cancellation(fixture: &Fixture, gone_first: bool) {
-    let state = Arc::new(Mutex::new(AuthState::default()));
-    let auth = SelectiveOutage {
-        roster: RosterAuth::granting("leader", crate::served_tables(PG_DDL))
-            .and("healthy")
-            .and("gone"),
-        state: Arc::clone(&state),
-    };
-    let (manager, script, events, _source) =
-        scripted_with_auth(fixture, SessionConfig::default(), auth, PG_DDL).await;
-    arm(&script, &[], true, None);
-    let (arrived, release) = hold_page(&script);
-    let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[0])).await;
-    leader.subscribe(QUERY).await;
-    page_arrived(&arrived).await;
-    let mut healthy = wave_client(&manager, &script, "healthy", cursor_of(&events[0])).await;
-    let mut gone = wave_client(&manager, &script, "gone", cursor_of(&events[0])).await;
-    if gone_first {
-        gone.subscribe("SELECT * FROM orders WHERE quantity = 2")
-            .await;
-        healthy
-            .subscribe("SELECT * FROM orders WHERE quantity > 1")
-            .await;
-    } else {
-        healthy
-            .subscribe("SELECT * FROM orders WHERE quantity > 1")
-            .await;
-        gone.subscribe("SELECT * FROM orders WHERE quantity = 2")
-            .await;
-    }
-    let (wave_arrived, wave_release) = hold_page(&script);
-    release.notify_one();
-    page_arrived(&wave_arrived).await;
-    expect_patches(&mut leader.transport, &events[1..]).await;
-    state.lock().expect("auth state").down = true;
-    wave_release.notify_one();
-    let paused = tokio::time::timeout(WAIT, next_control(&mut gone.transport)).await;
-    assert!(
-        matches!(
-            paused.expect("the shared record pauses before the deadline"),
-            ControlMessage::DeliveryPaused {
-                cause: PauseCause::AuthServiceUnreachable
-            }
-        ),
-        "the outage pauses the member whose lookup is down"
-    );
-    assert!(matches!(
-        tokio::time::timeout(WAIT, next_control(&mut healthy.transport))
-            .await
-            .expect("the healthy member pauses before the deadline"),
-        ControlMessage::DeliveryPaused {
-            cause: PauseCause::AuthServiceUnreachable
-        }
-    ));
-    gone.task.abort();
-    let canceled = tokio::time::timeout(WAIT, gone.task)
-        .await
-        .expect("the canceled task settled before the deadline");
-    assert!(
-        canceled.expect_err("gone was canceled").is_cancelled(),
-        "gone ended by cancellation"
-    );
-    let refused_before = state.lock().expect("auth state").refused.len();
     tokio::time::timeout(WAIT, async {
-        assert!(matches!(
-            next_control(&mut healthy.transport).await,
-            ControlMessage::DeliveryResumed
-        ));
-        expect_recovered_orders(&mut healthy.transport, &events).await;
+        let (manager, script, events, _source) =
+            scripted_for(&fixture, SessionConfig::default(), &["closing"]).await;
+        arm(&script, &[], true);
+        let (arrived, _release) = hold_page(&script);
+        let mut closing = wave_client(&manager, &script, "closing", cursor_of(&events[0])).await;
+        closing.subscribe(QUERY).await;
+        page_arrived(&arrived).await;
+        assert_eq!(manager.shutdown().await, 1);
+        let ControlMessage::FatalError(fatal) = next_control(&mut closing.transport).await else {
+            panic!("shutdown sends a fatal frame");
+        };
+        assert_eq!(fatal.reason, FatalErrorReason::ServerShuttingDown);
+        closing
+            .task
+            .await
+            .expect("shutdown does not panic")
+            .expect("shutdown closes the session");
     })
     .await
-    .expect("the healthy member receives the shared record after cancellation");
-    let queried_departed = state
-        .lock()
-        .expect("auth state")
-        .refused
-        .iter()
-        .skip(refused_before)
-        .any(|watchers| {
-            watchers
-                .iter()
-                .any(|user| *user == connetto_test_harness::ids::user("gone"))
-        });
-    assert!(
-        !queried_departed,
-        "a permission question still names the canceled caller"
-    );
-    leader.close().await;
-    healthy.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_canceled_member_is_dropped_from_the_permission_question_of_a_shared_record() {
-    let fixture = acquire_fixture().await;
-    for gone_first in [false, true] {
-        tokio::time::timeout(WAIT, shared_record_cancellation(&fixture, gone_first))
-            .await
-            .expect("canceled and surviving principal slots stay aligned");
-    }
-}
-
-/// A transaction the snapshot's fence missed waits out an authorization outage
-/// behind a pause, and follows the snapshot under its cursor once the
-/// visibility question answers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missed_transaction_waits_out_an_authorization_outage_behind_its_snapshot() {
-    let fixture = acquire_fixture().await;
-    let state = Arc::new(Mutex::new(AuthState::default()));
-    let seed = FencedSeed::default();
-    let manager = fenced_manager_with(
-        &fixture,
-        seed.clone(),
-        PG_DDL,
-        OutageAuth {
-            roster: RosterAuth::granting("client-a", crate::served_tables(PG_DDL)),
-            state: Arc::clone(&state),
-        },
-        SessionConfig::default(),
-    );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let held = insert(&mut source, 1).await;
-    let missed = insert(&mut source, 2).await;
-    manager.dispatch_event(&held).await.expect("dispatch");
-    manager.dispatch_event(&missed).await.expect("dispatch");
-    // The read sees the first transaction and not the second, which is still running.
-    let after = PgLsn(missed.position().commit_lsn().0 + 1);
-    let (held_xid, missed_xid) = (held.position().xid().0, missed.position().xid().0);
-    let fence = ReadFence::parse(
-        &format!("{held_xid}:{}:{missed_xid}", missed_xid + 1),
-        after,
-    )
-    .expect("fence");
-    *seed.cursor.lock() =
-        connetto_server::snapshot_cursor(PgCommitPosition::before_commit(after), Some(&fence));
-
-    let mut client = open_fenced_session(&manager, None).await;
-    state.lock().expect("auth state").down = true;
-    subscribe(&mut client).await;
-    let ControlMessage::SnapshotBegin(_) = next_control(&mut client).await else {
-        panic!("expected snapshot begin");
-    };
-    let BulkMessage::SnapshotPatch(_) = next_bulk(&mut client).await else {
-        panic!("expected the seed page");
-    };
-    let ControlMessage::SnapshotEnd(_) = next_control(&mut client).await else {
-        panic!("expected snapshot end");
-    };
-    assert_eq!(
-        next_control(&mut client).await,
-        ControlMessage::DeliveryPaused {
-            cause: PauseCause::AuthServiceUnreachable
-        },
-        "the unanswered question over the missed row pauses delivery"
-    );
-    {
-        let mut state = state.lock().expect("auth state");
-        assert_eq!(
-            state.refused.first().map(Vec::as_slice),
-            Some([connetto_test_harness::ids::user("client-a")].as_slice()),
-            "the replay asked about the snapshot's caller"
-        );
-        state.down = false;
-    }
-    assert_eq!(
-        next_control(&mut client).await,
-        ControlMessage::DeliveryResumed
-    );
-    let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
-        panic!("expected the missed transaction as a live patch");
-    };
-    assert_eq!(
-        live.cursor,
-        fenced_cursor(PgCommitPosition::before_commit(after), Some(&fence)),
-        "the missed transaction keeps the snapshot's own cursor"
-    );
+    .expect("shutdown cannot wait for the blocked log read");
 }

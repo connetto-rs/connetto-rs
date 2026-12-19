@@ -22,9 +22,9 @@ use connetto_server::{
     SnapshotPage, SnapshotSource, ThrottleConfig, TierLimits, TimelineHistory, loopback,
     pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use subql::backend::CdcEvent;
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tracing::Instrument;
 
 use super::share_key_clock::ExpiryClock;
@@ -463,23 +463,15 @@ async fn queued_frames_of_an_expired_key_never_follow_the_resend() {
 
 /// A cursor at the first change the oplog holds, so a resume catches up.
 async fn resumable(manager: &Manager) -> Cursor {
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    source
-        .execute_sql("INSERT INTO items (id, label) VALUES (1, 'one')")
-        .expect("execute dml");
-    let mut first = None;
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager.dispatch_event(&event).await.expect("dispatch");
-        first = first.or_else(|| event.checkpoint());
-    }
+    let mut feed = ChangeFeed::default();
+    let items = feed.table("items", &["id"]);
+    let event = feed.one(items.insert(&[("id", "1"), ("label", "one")]));
+    manager.dispatch_event(&event).await.expect("dispatch");
     Cursor::new(
         Position {
             system: TimelineHistory::default().system(),
             timeline: 1,
-            at: first.expect("one event"),
+            at: event.checkpoint().expect("one event"),
         }
         .to_cursor_bytes(),
     )

@@ -28,13 +28,14 @@ use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::{
-    CatchupDecision, ChangeRecord, InMemoryOplog, ManagerBuilder, Materializer, Oplog, OplogConfig,
-    PageSpec, PgOplog, SnapshotEstimate, SnapshotPage, SnapshotSource, catchup_decision, loopback,
+    CatchupDecision, ChangeRecord, ManagerBuilder, Materializer, Oplog, OplogConfig, PageSpec,
+    PgOplog, SnapshotEstimate, SnapshotPage, SnapshotSource, catchup_decision, loopback,
     pg_write_target, slot,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::ids;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
-use subql::{PgCommit, PgCommitPosition, PgLsn, PgSqliteEmuSource, SourceItem};
+use subql::{PgCommit, PgCommitPosition};
 
 /// Its own slot and table names, so this never contends with the shared fixture
 /// slot the end-to-end suites create and drop.
@@ -43,40 +44,35 @@ const OPLOG: u32 = 13;
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
 
-/// Three real change records and the commit after each, built the way the ingest
-/// loop builds them: driven through the emulator and turned into records by the
-/// materializer, so their positions are the shape the log actually stores
-/// rather than numbers a test invented.
 fn records() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
-    let mat = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let mut out = Vec::new();
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
+    let mut records = Vec::new();
     let mut commits = Vec::new();
-    for id in 1..=3 {
-        source
-            .execute_sql(&format!(
-                "INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, 1, 'seed')"
-            ))
-            .expect("insert");
-        for item in source.drain().expect("poll source") {
-            match item {
-                SourceItem::Event(event) => {
-                    out.push(
-                        mat.oplog_record(&event)
-                            .expect("encode the event's patch")
-                            .expect("build oplog record"),
-                    );
-                }
-                SourceItem::Relation(_) => {}
-                SourceItem::Commit(commit) => commits.push(commit),
-            }
+    for identifier in 1..=3 {
+        let identifier = identifier.to_string();
+        let (events, commit) = feed.commit([orders.insert(&[
+            ("id", &identifier),
+            ("price", "1"),
+            ("quantity", "1"),
+            ("status", "seed"),
+        ])]);
+        for event in events {
+            records.push(
+                materializer
+                    .oplog_record(&event)
+                    .expect("encode the event's patch")
+                    .expect("build oplog record"),
+            );
         }
+        commits.push(commit);
     }
-    assert_eq!(out.len(), 3, "one record per statement");
+    assert_eq!(records.len(), 3, "one record per statement");
     assert_eq!(commits.len(), 3, "one commit per statement");
-    (out, commits)
+    (records, commits)
 }
 
 /// A snapshot source serving nothing. This suite never reads a snapshot; it
@@ -123,47 +119,6 @@ impl SnapshotSource for NoSnapshot {
             bytes: 0,
         })
     }
-}
-
-#[tokio::test]
-async fn forgetting_through_the_gap_makes_the_catchup_question_honest() {
-    let (records, _) = records();
-    let (first, last) = (records[0].position(), records[2].position());
-    let oplog = InMemoryOplog::new(OplogConfig::default());
-    for record in records {
-        oplog.append(&record).await.expect("append");
-    }
-    assert_eq!(
-        catchup_decision(
-            first,
-            oplog.min_position().await.expect("min"),
-            oplog.current_position().await.expect("current"),
-        ),
-        CatchupDecision::Catchup,
-        "with no hole, a client inside the window catches up",
-    );
-
-    // A hole ending past everything the log holds, which is what a recreated slot looks like.
-    let boundary = PgCommitPosition::before_commit(PgLsn(last.commit_lsn().0 + 1_000));
-    oplog.forget_through(boundary).await.expect("forget");
-    assert!(
-        oplog
-            .entries_since(PgCommitPosition::before_commit(PgLsn(0)))
-            .await
-            .expect("entries")
-            .is_empty(),
-        "nothing at or below the boundary survives",
-    );
-    assert_eq!(
-        catchup_decision(
-            first,
-            oplog.min_position().await.expect("min"),
-            oplog.current_position().await.expect("current"),
-        ),
-        CatchupDecision::FullResync,
-        "and a client whose position predates the resume point can no longer be \
-         told it is only missing what the log still holds",
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -264,6 +219,22 @@ async fn a_recreated_slot_resumes_past_what_was_delivered() {
         .await;
 }
 
+/// Provision `probe`'s major and log [`records`], returning the first and last record positions and the commits.
+async fn seed(probe: &PgOplog) -> (PgCommitPosition, PgCommitPosition, Vec<PgCommit>) {
+    probe.provision_major().await.expect("provision the oplog");
+    let (records, commits) = records();
+    let first = records[0].position();
+    let last = records[2].position();
+    for record in records {
+        probe.append(&record).await.expect("append");
+    }
+    // The ingest records each commit before acknowledging it, and the slot then resumes exactly at its end.
+    for commit in &commits {
+        probe.record_commit(*commit).await.expect("record commit");
+    }
+    (first, last, commits)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     let fixture = Fixture::acquire().await;
@@ -274,16 +245,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     // Two handles over one table: the manager owns its own, and the probe is
     // how the test sees what the manager did to it.
     let probe = PgOplog::new(admin.clone(), OPLOG, OplogConfig::default());
-    probe.provision_major().await.expect("provision the oplog");
-    let (records, commits) = records();
-    let last = records[2].position();
-    for record in records {
-        probe.append(&record).await.expect("append");
-    }
-    // The ingest records each commit before acknowledging it, and the slot then resumes exactly at its end.
-    for commit in &commits {
-        probe.record_commit(*commit).await.expect("record commit");
-    }
+    let (first, last, commits) = seed(&probe).await;
     let acknowledged = commits[2].end_lsn().0;
     assert!(
         acknowledged > last.commit_lsn().0,
@@ -307,22 +269,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     let (server_end, mut client) = loopback();
     let serve = manager.clone();
     let session = tokio::spawn(async move { serve.serve(server_end).await });
-    client
-        .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "gap-client").with_grant(
-                connetto_core::messages::Grant::new(format!("user:{}", ids::user("gap-client"))),
-            ),
-        ))
-        .await
-        .expect("send handshake");
-    // The server leads every connection with a challenge a person ignores (R91).
-    let IncomingFrame::Control(ControlMessage::Challenge(_)) = next_frame(&mut client).await else {
-        panic!("expected the leading challenge");
-    };
-    let IncomingFrame::Control(ControlMessage::HandshakeAck(_)) = next_frame(&mut client).await
-    else {
-        panic!("expected a handshake ack");
-    };
+    handshake(&mut client).await;
 
     // An ordinary reconnect resumes at or behind what was delivered, and must
     // not be mistaken for a hole.
@@ -339,6 +286,16 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
         "so nothing was forgotten",
     );
 
+    assert_eq!(
+        catchup_decision(
+            first,
+            probe.min_position().await.expect("min"),
+            probe.current_position().await.expect("current"),
+        ),
+        CatchupDecision::Catchup,
+        "with no hole, a client inside the window catches up",
+    );
+
     let boundary = acknowledged + 1;
     assert_eq!(
         manager.reconcile_stream(boundary).await.expect("reconcile"),
@@ -349,6 +306,15 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
         probe.current_position().await.expect("current"),
         None,
         "the log forgot everything through the boundary",
+    );
+    assert_eq!(
+        catchup_decision(
+            first,
+            probe.min_position().await.expect("min"),
+            probe.current_position().await.expect("current"),
+        ),
+        CatchupDecision::FullResync,
+        "a cursor preceding the gap requires a replacement snapshot",
     );
     assert_eq!(
         manager.reconcile_stream(boundary).await.expect("reconcile"),
@@ -371,6 +337,25 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     fixture
         .setup(&[&format!("SELECT connetto_oplog_drop_major({OPLOG})")])
         .await;
+}
+
+/// Handshake as `gap-client` and read the server's challenge and acknowledgement.
+async fn handshake<T: Transport>(client: &mut T) {
+    client
+        .send_control(ControlMessage::Handshake(
+            Handshake::new(PROTOCOL_VERSION, "gap-client").with_grant(
+                connetto_core::messages::Grant::new(format!("user:{}", ids::user("gap-client"))),
+            ),
+        ))
+        .await
+        .expect("send handshake");
+    // The server leads every connection with a challenge a person ignores (R91).
+    let IncomingFrame::Control(ControlMessage::Challenge(_)) = next_frame(client).await else {
+        panic!("expected the leading challenge");
+    };
+    let IncomingFrame::Control(ControlMessage::HandshakeAck(_)) = next_frame(client).await else {
+        panic!("expected a handshake ack");
+    };
 }
 
 /// The next frame, whichever plane it came in on.

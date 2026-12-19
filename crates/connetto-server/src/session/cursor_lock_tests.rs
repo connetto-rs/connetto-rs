@@ -7,8 +7,8 @@ use connetto_core::loopback;
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::transport::LoopbackTransport;
 use connetto_test_harness::Fixture;
+use connetto_test_harness::change_feed::ChangeFeed;
 use subql::visibility::{RowView, RowWrite, VisibilityPolicy};
-use subql::{PgSqliteEmuSource, SourceItem};
 
 use super::tests::SessionPolicy;
 use super::*;
@@ -218,18 +218,19 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
                 .expect("write target"),
         )
         .build();
-        let mut source = PgSqliteEmuSource::open_in_memory(DDL).expect("emulated source");
-        source
-            .execute_sql("INSERT INTO orders VALUES (1, 1), (2, 2), (3, 3)")
-            .expect("seed orders");
+        let mut feed = ChangeFeed::default();
+        let orders = feed.table("orders", &["id"]);
+        let (events, _) = feed.commit([
+            orders.insert(&[("id", "1"), ("quantity", "1")]),
+            orders.insert(&[("id", "2"), ("quantity", "2")]),
+            orders.insert(&[("id", "3"), ("quantity", "3")]),
+        ]);
         let mut from = None;
-        while let Some(item) = source.next_item().await.expect("source event") {
-            if let SourceItem::Event(event) = item {
-                from.get_or_insert(event.position());
-                Box::pin(manager.dispatch_event(&event))
-                    .await
-                    .expect("dispatch event");
-            }
+        for event in events {
+            from.get_or_insert(event.position());
+            Box::pin(manager.dispatch_event(&event))
+                .await
+                .expect("dispatch event");
         }
         let (server, mut client) = loopback();
         let progress = Arc::new(ReceiveProgress::default());

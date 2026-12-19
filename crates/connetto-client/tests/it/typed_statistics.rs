@@ -18,26 +18,22 @@ use connetto_client::{
     ClientBuilder, ConnettoClient, DataDir, Grant, LiveGroups, LiveQuery, LiveValue,
     MemoryRefreshStore, ReconnectPolicy,
 };
-use connetto_core::test_support::TestGrantChecker;
 use connetto_server::{
-    LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource,
-    RuntimeWritableCatalog, SessionManager, loopback, pg_write_target,
+    InMemoryOplog, LoopbackTransport, Materializer, PgReadConnector, PgSnapshotSource,
+    SessionManager, loopback,
 };
-use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, committed_at};
+use connetto_test_harness::{
+    BoxSigner, ConnettoDefaults, Fixture, HarnessAuth, RosterAuth, ServerConfig, spawn_server,
+};
 use diesel::prelude::*;
 use diesel::sql_types::{Binary, Integer, Text};
 use rosetta_utc::TimestampUTC;
 use rosetta_uuid::Uuid;
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 const PG_DDL: &str = "-- connetto:major 1\nCREATE TABLE readings (id INT PRIMARY KEY, sensor UUID \
                       NOT NULL, tag BYTEA NOT NULL, observed TIMESTAMPTZ NOT NULL);";
-// The emulator refuses a `UUID` column without a chosen representation, and
-// a `BYTEA` one carries the same sixteen bytes on the change stream.
-const EMU_DDL: &str = "-- connetto:major 1\nCREATE TABLE readings (id INT PRIMARY KEY, sensor \
-                       BYTEA NOT NULL, tag BYTEA NOT NULL, observed TIMESTAMPTZ NOT NULL);";
 const SQLITE_DDL: &str = "CREATE TABLE IF NOT EXISTS readings (id INTEGER PRIMARY KEY, sensor \
                           BLOB NOT NULL, tag BLOB NOT NULL, observed TEXT NOT NULL);";
 
@@ -79,27 +75,15 @@ struct QueryId {
     id: i32,
 }
 
-/// A manager whose computed subscriptions read through connetto's connector.
-type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, PgReadConnector>;
-
-fn manager(fixture: &Fixture) -> Arc<Manager> {
-    let pool = fixture.admin().clone();
-    let materializer = Materializer::builder(PG_DDL)
-        .with_write_catalog(RuntimeWritableCatalog::default())
-        .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
-        .build()
-        .expect("build materializer");
-    let tables = connetto_test_harness::served_tables(materializer.catalog());
-    ManagerBuilder::new(
-        materializer,
-        PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
-        RosterAuth::granting("token", tables),
-        Arc::new(TestGrantChecker),
-        PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<ConnettoDefaults>(pool, PG_DDL).expect("build write target"),
-    )
-    .build()
-}
+type Manager = SessionManager<
+    PgSnapshotSource,
+    HarnessAuth,
+    ConnettoDefaults,
+    PgReadConnector,
+    InMemoryOplog,
+    String,
+    BoxSigner,
+>;
 
 /// The latest serve task, so the test can end the live session.
 type ServeSlot = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
@@ -131,82 +115,44 @@ fn session_factory(
     }
 }
 
-/// Run the statement `statement` writes in Postgres's spelling on the
-/// fixture and in the emulator's on the emulated source, then dispatch every
-/// event the source produced, so a later re-read and the change stream agree.
-async fn apply(
-    fixture: &Fixture,
-    source: &mut PgSqliteEmuSource,
-    manager: &Arc<Manager>,
-    statement: fn(&Spelling) -> String,
-) {
-    fixture.exec(&statement(&POSTGRES)).await;
-    source
-        .execute_sql(&statement(&EMULATOR))
-        .expect("execute dml");
-    let at = fixture.commit_now().await;
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&committed_at(event, at))
-            .await
-            .expect("dispatch");
-    }
+async fn insert_late_reading(fixture: &Fixture, manager: &Manager) {
+    let mut commits = manager.ingested_commits();
+    fixture
+        .exec(&format!(
+            "INSERT INTO readings VALUES \
+             (4, '{SECOND_SENSOR}', '\\x81', '2026-09-24 08:00:00+00')"
+        ))
+        .await;
+    let transaction_id: i64 = {
+        let mut connection = fixture.admin().get().await.expect("admin connection");
+        diesel_async::RunQueryDsl::get_result(
+            diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "(SELECT xmin::text::bigint FROM readings WHERE id = 4)",
+            )),
+            &mut *connection,
+        )
+        .await
+        .expect("read inserted transaction")
+    };
+    let transaction_id = u32::try_from(transaction_id).expect("transaction fits u32");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let commit = commits.recv().await.expect("ingestion notification");
+            if commit.position().xid().0 == transaction_id {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the inserted transaction is ingested");
 }
 
-/// How one engine spells a sensor and a tag literal.
-struct Spelling {
-    sensor: fn(&str) -> String,
-    tag: fn(&str) -> String,
-}
-
-/// The fixture's `uuid` and `bytea` literals.
-const POSTGRES: Spelling = Spelling {
-    sensor: postgres_sensor,
-    tag: postgres_tag,
-};
-
-/// The emulator's schema declares the sensor `bytea`, so its literal carries
-/// the uuid's sixteen bytes in `bytea` hex.
-const EMULATOR: Spelling = Spelling {
-    sensor: emulator_sensor,
-    tag: postgres_tag,
-};
-
-fn postgres_sensor(uuid: &str) -> String {
-    format!("'{uuid}'")
-}
-
-fn postgres_tag(hex: &str) -> String {
-    format!("'\\x{hex}'")
-}
-
-fn emulator_sensor(uuid: &str) -> String {
-    postgres_tag(&uuid.replace('-', ""))
-}
-
-/// The three seeded readings.
-fn seed(spelling: &Spelling) -> String {
-    let first = (spelling.sensor)(FIRST_SENSOR);
-    let second = (spelling.sensor)(SECOND_SENSOR);
-    let low = (spelling.tag)("80");
-    let high = (spelling.tag)("81");
+fn seed() -> String {
     format!(
         "INSERT INTO readings VALUES \
-         (1, {first}, {low}, '2026-09-23 15:42:07.957522+02'), \
-         (2, {first}, {high}, '2026-09-22 13:42:07.957522+00'), \
-         (3, {second}, {low}, '2026-09-21 00:00:00+00')"
-    )
-}
-
-/// The reading that lands while the client is offline.
-fn late_reading(spelling: &Spelling) -> String {
-    format!(
-        "INSERT INTO readings VALUES (4, {}, {}, '2026-09-24 08:00:00+00')",
-        (spelling.sensor)(SECOND_SENSOR),
-        (spelling.tag)("81"),
+         (1, '{FIRST_SENSOR}', '\\x80', '2026-09-23 15:42:07.957522+02'), \
+         (2, '{FIRST_SENSOR}', '\\x81', '2026-09-22 13:42:07.957522+00'), \
+         (3, '{SECOND_SENSOR}', '\\x80', '2026-09-21 00:00:00+00')"
     )
 }
 
@@ -380,12 +326,8 @@ async fn typed_statistics_decode_on_subscribe_reconnect_and_restart() {
              observed TIMESTAMPTZ NOT NULL)",
         )
         .await;
-    fixture.exec(&seed(&POSTGRES)).await;
-    let mut source = PgSqliteEmuSource::open_in_memory(EMU_DDL).expect("open emu source");
-    source
-        .execute_sql(&seed(&EMULATOR))
-        .expect("seed emu source");
-    source.drain().expect("drain emu source");
+    fixture.exec(&seed()).await;
+    fixture.start_replication(&["readings"]).await;
 
     let first: Uuid = FIRST_SENSOR.parse().expect("first sensor");
     let second: Uuid = SECOND_SENSOR.parse().expect("second sensor");
@@ -397,7 +339,19 @@ async fn typed_statistics_decode_on_subscribe_reconnect_and_restart() {
         rows: 3,
     };
 
-    let manager = manager(&fixture);
+    let materializer = Materializer::builder(PG_DDL)
+        .build()
+        .expect("build materializer");
+    let tables = connetto_test_harness::served_tables(materializer.catalog());
+    let server = spawn_server(
+        ServerConfig::new(PG_DDL, fixture.admin_url()),
+        PgSnapshotSource::from_ddl(fixture.admin().clone(), PG_DDL).expect("snapshot source"),
+        HarnessAuth::roster(RosterAuth::granting("token", tables)),
+        fixture.admin().clone(),
+        fixture.admin().clone(),
+    )
+    .await;
+    let manager = Arc::clone(server.manager());
     let slot: ServeSlot = Arc::new(Mutex::new(None));
     let offline = Arc::new(AtomicBool::new(false));
     let dir = tempfile::tempdir().expect("temp dir");
@@ -444,7 +398,7 @@ async fn typed_statistics_decode_on_subscribe_reconnect_and_restart() {
     // The session ends, and a reading lands while the client cannot dial.
     offline.store(true, Ordering::Relaxed);
     end_session(&slot).await;
-    apply(&fixture, &mut source, &manager, late_reading).await;
+    insert_late_reading(&fixture, &manager).await;
     offline.store(false, Ordering::Relaxed);
 
     let reconnected = Expected {

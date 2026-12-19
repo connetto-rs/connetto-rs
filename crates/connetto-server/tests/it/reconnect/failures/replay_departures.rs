@@ -108,34 +108,51 @@ async fn update_frame(
     second.patchset_zstd
 }
 
+/// `client` receives row 5's insert and then a marked notice taking the row off its replica.
+async fn expect_departure(
+    client: &mut WaveClient,
+    insert: &PgChangeEvent,
+    update: &PgChangeEvent,
+    applier: &Materializer,
+) {
+    let mut replica = client_replica();
+    let notice = update_frame(client, 5, insert, update, applier, &mut replica).await;
+    single_delete_of(&notice, 5, true);
+    applier
+        .apply_diffset(&notice, &mut replica)
+        .expect("apply the departure");
+    assert!(
+        orders(&mut replica).is_empty(),
+        "the client no longer holds the row"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_replay_departure_is_one_marked_notice_for_every_window_left() {
     let fixture = acquire_fixture().await;
     tokio::time::timeout(
         Duration::from_secs(90),
         Box::pin(async {
-            let (manager, script, mut events, mut source) = scripted_for(
+            let (manager, script, mut events, (mut source, table)) = scripted_for(
                 &fixture,
                 SessionConfig::default(),
                 &["leader", "left", "also", "keeper"],
             )
             .await;
-            events.extend(
-                drive(
-                    &mut source,
-                    &manager,
-                    "INSERT INTO orders (id, price, quantity, status) VALUES (5, 10.0, 30, 'row')",
-                )
-                .await,
-            );
-            events.extend(
-                drive(
-                    &mut source,
-                    &manager,
-                    "UPDATE orders SET quantity = 60 WHERE id = 5",
-                )
-                .await,
-            );
+            let before = [
+                ("id", "5"),
+                ("price", "10"),
+                ("quantity", "30"),
+                ("status", "row"),
+            ];
+            let after = [
+                ("id", "5"),
+                ("price", "10"),
+                ("quantity", "60"),
+                ("status", "row"),
+            ];
+            events.extend(drive(&mut source, &manager, [table.insert(&before)]).await);
+            events.extend(drive(&mut source, &manager, [table.update(&before, &after)]).await);
             let (insert5, update5) = (&events[3], &events[4]);
 
             let applier = Materializer::builder(PG_DDL)
@@ -143,7 +160,7 @@ async fn shared_replay_departure_is_one_marked_notice_for_every_window_left() {
                 .expect("build the applier");
             let resume = cursor_of(&events[2]);
 
-            arm(&script, &[], true, None);
+            arm(&script, &[], true);
             let (arrived, release) = hold_page(&script);
             let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[3])).await;
             leader.subscribe(QUERY).await;
@@ -161,29 +178,8 @@ async fn shared_replay_departure_is_one_marked_notice_for_every_window_left() {
             release.notify_one();
             expect_patches(&mut leader.transport, &events[4..]).await;
 
-            let mut replica_left = client_replica();
-            let notice_left =
-                update_frame(&mut left, 5, insert5, update5, &applier, &mut replica_left).await;
-            single_delete_of(&notice_left, 5, true);
-            applier
-                .apply_diffset(&notice_left, &mut replica_left)
-                .expect("apply the departure");
-            assert!(
-                orders(&mut replica_left).is_empty(),
-                "left no longer holds the row"
-            );
-
-            let mut replica_also = client_replica();
-            let notice_also =
-                update_frame(&mut also, 5, insert5, update5, &applier, &mut replica_also).await;
-            single_delete_of(&notice_also, 5, true);
-            applier
-                .apply_diffset(&notice_also, &mut replica_also)
-                .expect("apply the departure");
-            assert!(
-                orders(&mut replica_also).is_empty(),
-                "also no longer holds the row"
-            );
+            expect_departure(&mut left, insert5, update5, &applier).await;
+            expect_departure(&mut also, insert5, update5, &applier).await;
 
             let mut replica_keeper = client_replica();
             let plain = update_frame(
@@ -222,14 +218,19 @@ async fn a_replayed_update_crossing_the_policy_ceiling_withdraws_unmarked() {
     tokio::time::timeout(
         Duration::from_secs(90),
         Box::pin(async {
-            let (manager, script, mut events, mut source) =
+            let (manager, script, mut events, (mut source, table)) =
                 scripted_with_auth(&fixture, SessionConfig::default(), QuantityCeiling, PG_DDL)
                     .await;
             events.extend(
                 drive(
                     &mut source,
                     &manager,
-                    "INSERT INTO orders (id, price, quantity, status) VALUES (6, 10.0, 30, 'row')",
+                    [table.insert(&[
+                        ("id", "6"),
+                        ("price", "10"),
+                        ("quantity", "30"),
+                        ("status", "row"),
+                    ])],
                 )
                 .await,
             );
@@ -237,7 +238,20 @@ async fn a_replayed_update_crossing_the_policy_ceiling_withdraws_unmarked() {
                 drive(
                     &mut source,
                     &manager,
-                    "UPDATE orders SET quantity = 60 WHERE id = 6",
+                    [table.update(
+                        &[
+                            ("id", "6"),
+                            ("price", "10"),
+                            ("quantity", "30"),
+                            ("status", "row"),
+                        ],
+                        &[
+                            ("id", "6"),
+                            ("price", "10"),
+                            ("quantity", "60"),
+                            ("status", "row"),
+                        ],
+                    )],
                 )
                 .await,
             );
@@ -248,7 +262,7 @@ async fn a_replayed_update_crossing_the_policy_ceiling_withdraws_unmarked() {
                 .expect("build the applier");
             let resume = cursor_of(&events[2]);
 
-            arm(&script, &[], true, None);
+            arm(&script, &[], true);
             let (arrived, release) = hold_page(&script);
             let mut leader = wave_client(&manager, &script, "leader", cursor_of(&events[3])).await;
             leader.subscribe(QUERY).await;

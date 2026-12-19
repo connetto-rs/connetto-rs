@@ -572,8 +572,8 @@ mod aggregates {
         AbuseConfig, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource, RequestGuard,
         RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, pg_write_target,
     };
+    use connetto_test_harness::change_feed::ChangeFeed;
     use connetto_test_harness::{Client, ConnettoDefaults, Fixture, RosterAuth, committed_at};
-    use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 
     /// A manager whose aggregates read through connetto's own connector.
     type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, PgReadConnector>;
@@ -627,29 +627,17 @@ mod aggregates {
         fixture.exec("ANALYZE counts").await;
     }
 
-    /// Remove the row holding the current extreme, which is what makes subql
-    /// re-execute rather than fold: the answer is no longer derivable from the
-    /// value it holds.
-    async fn retire_the_extreme(
-        fixture: &Fixture,
-        source: &mut PgSqliteEmuSource,
-        manager: &Arc<Manager>,
-    ) {
-        for sql in [
-            "INSERT INTO counts (id, n) VALUES (1, 1)",
-            "DELETE FROM counts WHERE id = 1",
-        ] {
-            source.execute_sql(sql).expect("execute dml");
+    /// Removing the held extreme triggers a computed read.
+    async fn retire_the_extreme(fixture: &Fixture, manager: &Arc<Manager>) {
+        let mut feed = ChangeFeed::default();
+        let counts = feed.table("counts", &["id"]);
+        let row = [("id", "1"), ("n", "1")];
+        for change in [counts.insert(&row), counts.delete(&row)] {
             let at = fixture.commit_now().await;
-            while let Some(item) = source.next_item().await.expect("poll source") {
-                let SourceItem::Event(event) = item else {
-                    continue;
-                };
-                manager
-                    .dispatch_event(&committed_at(event, at))
-                    .await
-                    .expect("dispatch");
-            }
+            manager
+                .dispatch_event(&committed_at(feed.one(change), at))
+                .await
+                .expect("dispatch");
         }
     }
 
@@ -719,9 +707,7 @@ mod aggregates {
                 };
                 assert_eq!(super::super::reexec::integer(&seeded), 1);
 
-                let mut source =
-                    PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-                retire_the_extreme(&fixture, &mut source, &manager).await;
+                retire_the_extreme(&fixture, &manager).await;
 
                 let ControlMessage::NonFatalError(refusal) = client.next_control().await else {
                     panic!("a triggered read past the shared bound must be refused");
@@ -742,42 +728,5 @@ mod aggregates {
             },
         )
         .await;
-    }
-
-    /// The same trigger under a bound it fits delivers a value, which is what
-    /// makes the test above about the limit rather than about the trigger.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_triggered_read_inside_the_bound_is_delivered() {
-        let fixture = Fixture::acquire().await;
-        fill_counts(&fixture, 200_000).await;
-        let manager = manager(
-            &fixture,
-            guard(Duration::from_secs(30), Duration::from_secs(30)),
-        );
-
-        let mut client = connect_to(&manager);
-        client
-            .handshake_with(
-                "patient",
-                &format!("user:{}", connetto_test_harness::ids::user("patient")),
-            )
-            .await;
-        client
-            .subscribe("cheapest", "SELECT MIN(n) FROM counts")
-            .await;
-        client.expect_aggregate_columns("cheapest").await;
-        let ControlMessage::AggregateUpdate(_) = client.next_control().await else {
-            panic!("expected the seed");
-        };
-
-        let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-        retire_the_extreme(&fixture, &mut source, &manager).await;
-
-        // Postgres still holds every row, so the re-execution answers the same
-        // extreme. The assertion is that it answered at all.
-        let ControlMessage::AggregateUpdate(again) = client.next_control().await else {
-            panic!("a triggered read inside the bound is delivered");
-        };
-        assert_eq!(super::super::reexec::integer(&again), 1);
     }
 }

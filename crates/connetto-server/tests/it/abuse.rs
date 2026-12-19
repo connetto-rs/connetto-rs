@@ -45,6 +45,7 @@ use connetto_server::{
     SnapshotPage, SnapshotSource, ThrottleConfig, TierLimits, loopback, pg_ban_store,
     pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::wire_tables::orders_table;
 use connetto_test_harness::{
     ConnettoDefaults, Fixture, RosterAuth, RowValue, WITHHELD_ID, insert_changeset,
@@ -56,7 +57,6 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::backend::Postgres as PgBackend;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::sync::watch;
 
 // The default schema is over `Id = String`, which is what `TestGrantChecker`
@@ -837,24 +837,38 @@ async fn filtered_reads_drive_no_counter() {
         );
     }
 
-    // Four row changes, every one of them withheld from this reader.
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    for sql in [
-        "INSERT INTO orders (id, price, quantity, status) VALUES (1, 9.5, 3, 'a')",
-        "INSERT INTO orders (id, price, quantity, status) VALUES (2, 4.0, 5, 'b')",
-        "UPDATE orders SET status = 'c' WHERE id = 1",
-        "DELETE FROM orders WHERE id = 2",
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
+    let first = &[
+        ("id", "1"),
+        ("price", "9.5"),
+        ("quantity", "3"),
+        ("status", "a"),
+    ];
+    let second = &[
+        ("id", "2"),
+        ("price", "4"),
+        ("quantity", "5"),
+        ("status", "b"),
+    ];
+    for change in [
+        orders.insert(first),
+        orders.insert(second),
+        orders.update(
+            first,
+            &[
+                ("id", "1"),
+                ("price", "9.5"),
+                ("quantity", "3"),
+                ("status", "c"),
+            ],
+        ),
+        orders.delete(second),
     ] {
-        source.execute_sql(sql).expect("execute dml");
-        while let Some(item) = source.next_item().await.expect("poll source") {
-            let SourceItem::Event(event) = item else {
-                continue;
-            };
-            manager
-                .dispatch_event(&event)
-                .await
-                .expect("dispatch event");
-        }
+        manager
+            .dispatch_event(&feed.one(change))
+            .await
+            .expect("dispatch event");
     }
 
     // A ping orders the assertion after every frame the changes produced.

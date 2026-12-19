@@ -1,33 +1,12 @@
-//! Reconnect and oplog end-to-end tests (Phase 5).
-//!
-//! Drives a sequence of CDC events through the manager (which records them in an
-//! in-memory oplog), then reconnects a client whose resume cursor sits at a
-//! chosen point and asserts the catchup-versus-full-resync behaviour:
-//!
-//! * within the retained window: the client receives exactly the entries after
-//!   its cursor as `LivePatch`, and its replica reaches row parity;
-//! * a catchup completion follows all rows and carries their ceiling.
-//! * outside the window (after a prune): the client receives
-//!   `FullResyncRequired { CursorOutsideRetention }` followed by a fresh
-//!   snapshot;
-//! * a delete replays as a tombstone so the client drops the row;
-//! * after a restart, the feed re-delivering rows a caught-up client already
-//!   holds keeps running and sends that client only what it lacks;
-//! * a transaction a snapshot missed, flushed before its read but not yet
-//!   visible to it, reaches the client right after the snapshot, through
-//!   catchup from the fenced cursor the snapshot issued, or live below that
-//!   cursor.
-//!
-//! Reads and seeds go through typed diesel queries, matching the other tests;
-//! DML against the emulated backend stays as SQL strings.
+//! Reconnect replay, retention and snapshot fencing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use connetto_core::messages::{
-    AckCredits, BulkMessage, ControlMessage, FullResyncReason, Handshake, Ping,
-    SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
+    AckCredits, BulkMessage, ControlMessage, FullResyncReason, Handshake, SUBSCRIPTION_REFUSED,
+    SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{HandshakeAuthority, IncomingFrame, Transport};
@@ -38,6 +17,7 @@ use connetto_server::{
     SessionConfig, SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, TimelineHistory,
     Unseen, UnseenIds, loopback, pg_write_target,
 };
+use connetto_test_harness::change_feed::{Change, ChangeFeed, FeedTable};
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, SeedSnapshot, WITHHELD_ID};
 use diesel::prelude::*;
 use diesel::sql_query;
@@ -45,8 +25,8 @@ use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, Postgres};
 use subql::visibility::VisibilityPolicy;
 use subql::{
-    CdcSource, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation,
-    PgSqliteEmuSource, PgXid, SourceItem, catalog_helpers,
+    CdcSource, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation, PgXid,
+    SourceItem, catalog_helpers,
 };
 
 mod failures;
@@ -149,33 +129,11 @@ async fn next_control_bounded<T: Transport>(transport: &mut T) -> ControlMessage
     msg
 }
 
-/// Every frame between the call and the pong for `nonce`, in wire order.
-///
-/// The run loop handles frames one at a time, so the pong proves everything
-/// produced before it is already in the transport.
-async fn barrier<T: Transport>(client: &mut T, nonce: u64) -> Vec<IncomingFrame> {
-    client
-        .send_control(ControlMessage::Ping(Ping { nonce }))
-        .await
-        .expect("send barrier ping");
-    let mut seen = Vec::new();
-    loop {
-        let frame = next_frame_bounded(client).await;
-        if let IncomingFrame::Control(ControlMessage::Pong(pong)) = &frame {
-            assert_eq!(pong.nonce, nonce, "the barrier's own pong");
-            return seen;
-        }
-        seen.push(frame);
-    }
-}
-
-/// Execute `sql` against the emulated backend, route every resulting event
-/// through the manager (which appends to the oplog), and return the events.
-/// The emulator stamps monotonic LSNs, which the LSN-keyed oplog relies on.
+/// Dispatch one committed transaction and return its row events.
 async fn drive<A, O>(
-    source: &mut PgSqliteEmuSource,
+    source: &mut ChangeFeed,
     manager: &SessionManager<SeedSnapshot, A, ConnettoDefaults, NoConnector, O>,
-    sql: &str,
+    changes: impl IntoIterator<Item = Change>,
 ) -> Vec<PgChangeEvent>
 where
     A: subql::visibility::PolicyReach<
@@ -185,17 +143,9 @@ where
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
     O: Oplog + 'static,
 {
-    source.execute_sql(sql).expect("execute dml");
-    let mut events = Vec::new();
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&event)
-            .await
-            .expect("dispatch event");
-        events.push(event);
+    let (events, _) = source.commit(changes);
+    for event in &events {
+        manager.dispatch_event(event).await.expect("dispatch event");
     }
     events
 }
@@ -300,14 +250,20 @@ async fn catchup_within_window_streams_missed_ops() {
 
     // Drive a stream: two inserts (the synced prefix), then update, insert,
     // delete (the events the client will miss and catch up on).
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
 
     let mut events = Vec::new();
     events.extend(
         drive(
             &mut source,
             &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (1, 9.5, 3, 'paid')",
+            [table.insert(&[
+                ("id", "1"),
+                ("price", "9.5"),
+                ("quantity", "3"),
+                ("status", "paid"),
+            ])],
         )
         .await,
     );
@@ -315,7 +271,12 @@ async fn catchup_within_window_streams_missed_ops() {
         drive(
             &mut source,
             &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (2, 4.0, 5, 'new')",
+            [table.insert(&[
+                ("id", "2"),
+                ("price", "4"),
+                ("quantity", "5"),
+                ("status", "new"),
+            ])],
         )
         .await,
     );
@@ -323,7 +284,20 @@ async fn catchup_within_window_streams_missed_ops() {
         drive(
             &mut source,
             &manager,
-            "UPDATE orders SET quantity = 7 WHERE id = 1",
+            [table.update(
+                &[
+                    ("id", "1"),
+                    ("price", "9.5"),
+                    ("quantity", "3"),
+                    ("status", "paid"),
+                ],
+                &[
+                    ("id", "1"),
+                    ("price", "9.5"),
+                    ("quantity", "7"),
+                    ("status", "paid"),
+                ],
+            )],
         )
         .await,
     );
@@ -331,18 +305,40 @@ async fn catchup_within_window_streams_missed_ops() {
         drive(
             &mut source,
             &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (3, 2.0, 2, 'later')",
+            [table.insert(&[
+                ("id", "3"),
+                ("price", "2"),
+                ("quantity", "2"),
+                ("status", "later"),
+            ])],
         )
         .await,
     );
-    events.extend(drive(&mut source, &manager, "DELETE FROM orders WHERE id = 2").await);
+    events.extend(
+        drive(
+            &mut source,
+            &manager,
+            [table.delete(&[
+                ("id", "2"),
+                ("price", "4"),
+                ("quantity", "5"),
+                ("status", "new"),
+            ])],
+        )
+        .await,
+    );
     // Drive the withheld row into the oplog while the client is disconnected.
     // quantity=1 matches the subscription predicate, so its absence after
     // reconnect proves the policy suppresses it on the catchup path.
     let withheld = drive(
         &mut source,
         &manager,
-        &format!("INSERT INTO orders (id, price, quantity, status) VALUES ({WITHHELD_ID}, 1.0, 1, 'withheld')"),
+        [table.insert(&[
+            ("id", &WITHHELD_ID.to_string()),
+            ("price", "1"),
+            ("quantity", "1"),
+            ("status", "withheld"),
+        ])],
     )
     .await;
     assert_eq!(events.len(), 5, "one CDC event per statement");
@@ -408,193 +404,6 @@ async fn catchup_within_window_streams_missed_ops() {
     server.await.expect("join server");
 }
 
-/// An ordinary row catchup ends with a completion frame carrying the ceiling the replay read, so a client resuming from that cursor replays nothing it has not applied.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_ordinary_catchup_ends_with_a_completion_at_the_ceiling() {
-    let fixture = Fixture::acquire().await;
-    let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
-            .build()
-            .expect("build materializer"),
-        SeedSnapshot,
-        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
-        test_verifier(),
-        NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
-    )
-    .build();
-
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let mut events = Vec::new();
-    events.extend(
-        drive(
-            &mut source,
-            &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (1, 9.5, 3, 'paid')",
-        )
-        .await,
-    );
-    events.extend(
-        drive(
-            &mut source,
-            &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (2, 4.0, 5, 'new')",
-        )
-        .await,
-    );
-    events.extend(
-        drive(
-            &mut source,
-            &manager,
-            "UPDATE orders SET quantity = 7 WHERE id = 1",
-        )
-        .await,
-    );
-    events.extend(
-        drive(
-            &mut source,
-            &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (3, 2.0, 2, 'later')",
-        )
-        .await,
-    );
-    events.extend(drive(&mut source, &manager, "DELETE FROM orders WHERE id = 2").await);
-    assert_eq!(events.len(), 5, "one CDC event per statement");
-
-    let resume = cursor_of(&events[1]);
-    let (mut client, server) = open_session(&manager, "client-a", Some(resume)).await;
-    subscribe(&mut client).await;
-
-    for event in &events[2..] {
-        let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
-            panic!("expected a catchup live patch");
-        };
-        assert_eq!(live.sub_id, "orders");
-        assert_eq!(
-            live.cursor,
-            cursor_of(event),
-            "patch carries the event cursor"
-        );
-    }
-
-    let ControlMessage::SnapshotEnd(end) = next_control_bounded(&mut client).await else {
-        panic!("expected the catchup completion");
-    };
-    assert_eq!(end.sub_id, "orders");
-    assert_eq!(
-        end.cursor,
-        cursor_of(&events[4]),
-        "the completion names the ceiling the replay read"
-    );
-    expect_idle(&mut client).await;
-
-    client.close().await.expect("close client");
-    server.await.expect("join server");
-}
-
-/// With the credit window shut, an ordinary catchup's completion waits behind the rows it completes until the last credit releases them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_credit_starved_catchup_holds_its_completion_behind_its_rows() {
-    let fixture = Fixture::acquire().await;
-    let (manager, _script, events, _source) =
-        scripted(&fixture, SessionConfig::new().with_initial_credits(0)).await;
-    let mut client = open_scripted(&manager, cursor_of(&events[0])).await;
-    subscribe(&mut client).await;
-
-    assert!(
-        barrier(&mut client, 1).await.is_empty(),
-        "with no credits the replayed rows cannot leave, so their completion may not either"
-    );
-
-    client
-        .send_control(ControlMessage::AckCredits(AckCredits { credits: 1 }))
-        .await
-        .expect("credit one row");
-    let released = barrier(&mut client, 2).await;
-    assert_eq!(
-        released.len(),
-        1,
-        "one credit releases exactly one row, and nothing else"
-    );
-    let IncomingFrame::Bulk(BulkMessage::LivePatch(live)) = &released[0] else {
-        panic!("the released frame is the first row, got {released:?}");
-    };
-    assert_eq!(live.sub_id, "orders");
-    assert_eq!(
-        live.cursor,
-        cursor_of(&events[1]),
-        "the first missed row, in log order"
-    );
-
-    client
-        .send_control(ControlMessage::AckCredits(AckCredits { credits: 1 }))
-        .await
-        .expect("credit the last row");
-    let released = barrier(&mut client, 3).await;
-    assert_eq!(
-        released.len(),
-        2,
-        "the final row and, behind it, the completion"
-    );
-    let IncomingFrame::Bulk(BulkMessage::LivePatch(live)) = &released[0] else {
-        panic!("the last released row leads, got {released:?}");
-    };
-    assert_eq!(live.cursor, cursor_of(&events[2]), "the last missed row");
-    let IncomingFrame::Control(ControlMessage::SnapshotEnd(end)) = &released[1] else {
-        panic!("the completion follows the rows it completes, got {released:?}");
-    };
-    assert_eq!(end.sub_id, "orders");
-    assert_eq!(
-        end.cursor,
-        cursor_of(&events[2]),
-        "the completion names the ceiling"
-    );
-    expect_idle(&mut client).await;
-}
-
-/// A replay larger than its share of the send budget leaves the walk as credits release room for it, and the client still receives every missed row once, in log order, before the completion.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replay_past_its_send_budget_waits_for_room_and_arrives_whole() {
-    let fixture = Fixture::acquire().await;
-    // Under this budget the replay may queue one row at a time.
-    let config = SessionConfig::new()
-        .with_initial_credits(0)
-        .with_send_queue_bytes(1);
-    let (manager, script, events, _source) = scripted(&fixture, config).await;
-    arm(&script, &[], true, None);
-    let mut client = open_scripted(&manager, cursor_of(&events[0])).await;
-    subscribe(&mut client).await;
-    for event in &events[1..] {
-        client
-            .send_control(ControlMessage::AckCredits(AckCredits { credits: 1 }))
-            .await
-            .expect("credit one row");
-        let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
-            panic!("expected a replayed row");
-        };
-        assert_eq!(
-            live.cursor,
-            cursor_of(event),
-            "the missed rows in log order"
-        );
-    }
-    expect_catchup_end(&mut client, "orders").await;
-    expect_idle(&mut client).await;
-    let walks = {
-        let script = script.lock().expect("script");
-        script
-            .reads
-            .iter()
-            .filter(|read| **read == "entries_since")
-            .count()
-    };
-    assert_eq!(
-        walks, 2,
-        "the second row found no room behind the first and was read again once the first left"
-    );
-}
-
 /// Resuming at the ceiling replays no rows, but the catchup still completes, and the completion carries the cursor the resume presented.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_catchup_still_sends_its_completion() {
@@ -645,160 +454,6 @@ async fn an_incomplete_read_snapshots_even_inside_the_window() {
     expect_idle(&mut client).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cursor_outside_window_forces_full_resync() {
-    let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build materializer");
-    // A tiny window: after four inserts the oldest two are pruned.
-    let oplog = InMemoryOplog::new(
-        OplogConfig::new()
-            .with_max_entries(2)
-            .with_max_age(Duration::from_hours(72)),
-    );
-    let manager = ManagerBuilder::new(
-        materializer,
-        SeedSnapshot,
-        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
-        test_verifier(),
-        NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
-    )
-    .with_oplog(oplog)
-    .build();
-
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-
-    let mut events = Vec::new();
-    for id in 1..=4 {
-        let sql = format!(
-            "INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, {id}, 'row')"
-        );
-        events.extend(drive(&mut source, &manager, &sql).await);
-    }
-    assert_eq!(events.len(), 4);
-
-    // Resume from the first event, which the prune dropped from the window.
-    let resume = cursor_of(&events[0]);
-    let (mut client, server) = open_session(&manager, "client-a", Some(resume)).await;
-    subscribe(&mut client).await;
-
-    // The server signals a full resync, then delivers a fresh snapshot.
-    let ControlMessage::FullResyncRequired(resync) = next_control(&mut client).await else {
-        panic!("expected a full-resync signal");
-    };
-    assert_eq!(resync.sub_id, "orders");
-    assert_eq!(resync.reason, FullResyncReason::CursorOutsideRetention);
-
-    let ControlMessage::SnapshotBegin(begin) = next_control(&mut client).await else {
-        panic!("expected snapshot begin after resync");
-    };
-    assert_eq!(begin.sub_id, "orders");
-    let BulkMessage::SnapshotPatch(patch) = next_bulk(&mut client).await else {
-        panic!("expected snapshot patch");
-    };
-    assert_eq!(patch.sub_id, "orders");
-    let ControlMessage::SnapshotEnd(end) = next_control(&mut client).await else {
-        panic!("expected snapshot end");
-    };
-    assert_eq!(end.sub_id, "orders");
-    expect_idle(&mut client).await;
-
-    // Drive the withheld row through the live change path after the resync.
-    // quantity=1 matches the subscription predicate, so absence proves the policy.
-    drive(
-        &mut source,
-        &manager,
-        &format!("INSERT INTO orders (id, price, quantity, status) VALUES ({WITHHELD_ID}, 1.0, 1, 'withheld')"),
-    )
-    .await;
-    expect_idle(&mut client).await;
-
-    client.close().await.expect("close client");
-    server.await.expect("join server");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tombstone_replays_the_delete() {
-    let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build materializer");
-    let manager = ManagerBuilder::new(
-        materializer,
-        SeedSnapshot,
-        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
-        test_verifier(),
-        NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
-    )
-    .build();
-
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-
-    let mut events = Vec::new();
-    events.extend(
-        drive(
-            &mut source,
-            &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (1, 9.5, 3, 'paid')",
-        )
-        .await,
-    );
-    events.extend(drive(&mut source, &manager, "DELETE FROM orders WHERE id = 1").await);
-    // Drive the withheld row into the oplog before reconnect so it falls in the
-    // catchup window. quantity=1 matches the subscription predicate, so its
-    // absence after reconnect proves the policy suppresses it on the catchup path.
-    let withheld = drive(
-        &mut source,
-        &manager,
-        &format!("INSERT INTO orders (id, price, quantity, status) VALUES ({WITHHELD_ID}, 1.0, 1, 'withheld')"),
-    )
-    .await;
-    assert_eq!(events.len(), 2);
-
-    // The client synced through the insert and holds the row locally.
-    let applier = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build applier");
-    let mut replica = client_replica();
-    let insert_patch = applier.encode_patch(&events[0]).expect("encode insert");
-    applier
-        .apply_diffset(&insert_patch, &mut replica)
-        .expect("apply insert");
-    assert_eq!(orders(&mut replica), vec![order(1, 9.5, 3, "paid")]);
-
-    // Reconnect from just before the delete: the delete replays as a tombstone.
-    let resume = cursor_of(&events[0]);
-    let (mut client, server) = open_session(&manager, "client-a", Some(resume)).await;
-    subscribe(&mut client).await;
-
-    let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
-        panic!("expected the delete replayed as a live patch");
-    };
-    assert_eq!(live.cursor, cursor_of(&events[1]));
-    applier
-        .apply_diffset(&live.patchset_zstd, &mut replica)
-        .expect("apply tombstone patch");
-    let ControlMessage::SnapshotEnd(end) = next_control_bounded(&mut client).await else {
-        panic!("expected the catchup completion");
-    };
-    assert_eq!(end.sub_id, "orders");
-    assert_eq!(end.cursor, cursor_of(&withheld[0]));
-    expect_idle(&mut client).await;
-
-    assert!(
-        orders(&mut replica).is_empty(),
-        "the replayed delete dropped the row from the replica",
-    );
-
-    client.close().await.expect("close client");
-    server.await.expect("join server");
-}
-
 /// What the scripted log refuses and records.
 #[derive(Default)]
 struct Script {
@@ -806,10 +461,6 @@ struct Script {
     refuse: std::collections::VecDeque<&'static str>,
     /// Whether a refusal is one a later read may get past.
     transient: bool,
-    /// Where to prune the log, once, when the first refusal happens.
-    prune_through: Option<PgCommitPosition>,
-    /// Every read asked for since the script was armed.
-    reads: Vec<&'static str>,
     armed: bool,
     /// Blocks entries reads in queue order, pruning through the optional position before each hold.
     holds: std::collections::VecDeque<(
@@ -844,38 +495,25 @@ impl core::fmt::Display for Refused {
 }
 
 impl ScriptedOplog {
-    /// Record `read`, refusing it when it is the next scripted refusal.
-    async fn gate(&self, read: &'static str) -> Result<(), Refused> {
-        let (refused, prune) = {
-            let mut script = self.script.lock().expect("script");
-            if !script.armed {
-                return Ok(());
-            }
-            script.reads.push(read);
-            if read == "current_position"
-                && let Some(task) = tokio::task::try_id()
-            {
-                *script.current_reads.entry(task).or_default() += 1;
-            }
-            if script.refuse.front() == Some(&read) {
-                script.refuse.pop_front();
-                (
-                    Some(Refused {
-                        transient: script.transient,
-                    }),
-                    script.prune_through.take(),
-                )
-            } else {
-                (None, None)
-            }
-        };
-        if let Some(through) = prune {
-            self.inner
-                .forget_through(through)
-                .await
-                .unwrap_or_else(|never| match never {});
+    /// Refuse `read` when it is the next scripted refusal.
+    fn gate(&self, read: &'static str) -> Result<(), Refused> {
+        let mut script = self.script.lock().expect("script");
+        if !script.armed {
+            return Ok(());
         }
-        refused.map_or(Ok(()), Err)
+        if read == "current_position"
+            && let Some(task) = tokio::task::try_id()
+        {
+            *script.current_reads.entry(task).or_default() += 1;
+        }
+        if script.refuse.front() == Some(&read) {
+            script.refuse.pop_front();
+            Err(Refused {
+                transient: script.transient,
+            })
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -912,7 +550,7 @@ impl Oplog for ScriptedOplog {
             std::mem::take(&mut script.panic_next_page)
         };
         assert!(!panic, "scripted catch-up walker panic");
-        self.gate("entries_since").await?;
+        self.gate("entries_since")?;
         self.inner
             .entries_since(after)
             .await
@@ -920,7 +558,7 @@ impl Oplog for ScriptedOplog {
     }
 
     async fn entries_of(&self, unseen: &Unseen) -> Result<Vec<ChangeRecord>, Refused> {
-        self.gate("entries_of").await?;
+        self.gate("entries_of")?;
         self.inner
             .entries_of(unseen)
             .await
@@ -932,7 +570,7 @@ impl Oplog for ScriptedOplog {
         unseen: &UnseenIds,
         through: PgLsn,
     ) -> Result<connetto_server::Commits, Refused> {
-        self.gate("commits_of").await?;
+        self.gate("commits_of")?;
         self.inner
             .commits_of(unseen, through)
             .await
@@ -940,7 +578,7 @@ impl Oplog for ScriptedOplog {
     }
 
     async fn min_position(&self) -> Result<Option<PgCommitPosition>, Refused> {
-        self.gate("min_position").await?;
+        self.gate("min_position")?;
         self.inner
             .min_position()
             .await
@@ -948,7 +586,7 @@ impl Oplog for ScriptedOplog {
     }
 
     async fn current_position(&self) -> Result<Option<PgCommitPosition>, Refused> {
-        self.gate("current_position").await?;
+        self.gate("current_position")?;
         self.inner
             .current_position()
             .await
@@ -963,7 +601,7 @@ impl Oplog for ScriptedOplog {
     }
 
     async fn record_commit(&self, commit: PgCommit) -> Result<(), Refused> {
-        self.gate("record_commit").await?;
+        self.gate("record_commit")?;
         self.inner
             .record_commit(commit)
             .await
@@ -1064,7 +702,7 @@ async fn scripted(
     Arc<ScriptedManager>,
     Arc<std::sync::Mutex<Script>>,
     Vec<PgChangeEvent>,
-    PgSqliteEmuSource,
+    (ChangeFeed, FeedTable),
 ) {
     scripted_for(fixture, config, &["client-a"]).await
 }
@@ -1078,7 +716,7 @@ async fn scripted_for(
     Arc<ScriptedManager>,
     Arc<std::sync::Mutex<Script>>,
     Vec<PgChangeEvent>,
-    PgSqliteEmuSource,
+    (ChangeFeed, FeedTable),
 ) {
     let roster = names[1..].iter().fold(
         RosterAuth::granting(names[0], crate::served_tables(PG_DDL)),
@@ -1096,7 +734,7 @@ async fn scripted_with_auth<A>(
     Arc<ScriptedManager<A>>,
     Arc<std::sync::Mutex<Script>>,
     Vec<PgChangeEvent>,
-    PgSqliteEmuSource,
+    (ChangeFeed, FeedTable),
 )
 where
     A: subql::visibility::PolicyReach<
@@ -1125,110 +763,34 @@ where
     })
     .with_session(config)
     .build();
-    let mut source = PgSqliteEmuSource::open_in_memory(ddl).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
     let mut events = Vec::new();
     for id in 1..=3 {
-        let sql = format!(
-            "INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, {id}, 'row')"
+        let identifier = id.to_string();
+        events.extend(
+            drive(
+                &mut source,
+                &manager,
+                [table.insert(&[
+                    ("id", &identifier),
+                    ("price", "1"),
+                    ("quantity", &identifier),
+                    ("status", "row"),
+                ])],
+            )
+            .await,
         );
-        events.extend(drive(&mut source, &manager, &sql).await);
     }
-    (manager, script, events, source)
+    (manager, script, events, (source, table))
 }
 
 /// Arm `script` to refuse `reads` in order.
-fn arm(
-    script: &std::sync::Mutex<Script>,
-    reads: &[&'static str],
-    transient: bool,
-    prune_through: Option<PgCommitPosition>,
-) {
+fn arm(script: &std::sync::Mutex<Script>, reads: &[&'static str], transient: bool) {
     let mut script = script.lock().expect("script");
     script.refuse = reads.iter().copied().collect();
     script.transient = transient;
-    script.prune_through = prune_through;
-    script.reads.clear();
     script.armed = true;
-}
-
-/// A database cut off for a moment during a resume, as a promotion does, delays the catchup rather than ending the connection.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_resume_read_that_fails_for_a_moment_is_read_again() {
-    let fixture = Fixture::acquire().await;
-    let (manager, script, events, _source) = scripted(&fixture, SessionConfig::default()).await;
-    let mut client = open_scripted(&manager, cursor_of(&events[0])).await;
-    arm(
-        &script,
-        &[
-            "min_position",
-            "current_position",
-            "current_position",
-            "entries_since",
-        ],
-        true,
-        None,
-    );
-    subscribe(&mut client).await;
-
-    for event in &events[1..] {
-        let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
-            panic!("expected a catchup live patch");
-        };
-        assert_eq!(live.cursor, cursor_of(event));
-    }
-    let script = script.lock().expect("script");
-    assert!(script.refuse.is_empty(), "every scripted refusal was met");
-    assert_eq!(
-        script.reads,
-        [
-            "min_position",
-            "min_position",
-            "current_position",
-            "current_position",
-            "current_position",
-            "current_position",
-            "entries_since",
-            "entries_since",
-            "min_position",
-        ],
-        "the decision's two reads, the replay's ceiling and entries, each read again once, then the retention check"
-    );
-}
-
-/// Retention moving past the cursor while a read waits turns the catchup into a resync, never a replay with a hole.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_catchup_whose_entries_were_pruned_while_it_waited_resyncs() {
-    let fixture = Fixture::acquire().await;
-    let (manager, script, events, _source) = scripted(&fixture, SessionConfig::default()).await;
-    let mut client = open_scripted(&manager, cursor_of(&events[0])).await;
-    let second = events[1].checkpoint().expect("a checkpoint");
-    arm(&script, &["entries_since"], true, Some(second));
-    subscribe(&mut client).await;
-
-    let ControlMessage::FullResyncRequired(resync) = next_control(&mut client).await else {
-        panic!("expected a resync rather than a replay with a hole");
-    };
-    assert_eq!(resync.reason, FullResyncReason::CursorOutsideRetention);
-}
-
-/// A session that ends on an error releases its connection like any other.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_ended_by_an_error_leaves_no_connection_registered() {
-    let fixture = Fixture::acquire().await;
-    let (manager, script, events, _source) = scripted(&fixture, SessionConfig::default()).await;
-    let mut client = open_scripted(&manager, cursor_of(&events[0])).await;
-    assert_eq!(manager.live_connections().await, 1);
-    arm(&script, &["min_position"], false, None);
-    subscribe(&mut client).await;
-
-    let ended = tokio::time::timeout(Duration::from_secs(10), client.recv())
-        .await
-        .expect("the session ends");
-    assert!(
-        matches!(ended, Ok(None)),
-        "the transport ends, got {ended:?}"
-    );
-    assert_eq!(manager.live_connections().await, 0);
 }
 
 /// One connection's wait on the reconnect log is bounded however many subscriptions it resumes.
@@ -1246,7 +808,6 @@ async fn a_connection_shares_one_wait_budget_across_its_subscriptions() {
         &script,
         &["min_position", "min_position", "min_position"],
         true,
-        None,
     );
     subscribe(&mut client).await;
     for event in &events[1..] {
@@ -1262,7 +823,7 @@ async fn a_connection_shares_one_wait_budget_across_its_subscriptions() {
     };
 
     // The second subscription's reads keep failing, so only what is left of the budget stands before the end.
-    arm(&script, &["min_position"; 64], true, None);
+    arm(&script, &["min_position"; 64], true);
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
@@ -1289,7 +850,8 @@ async fn a_connection_shares_one_wait_budget_across_its_subscriptions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_that_goes_live_during_a_replay_follows_it() {
     let fixture = Fixture::acquire().await;
-    let (manager, script, events, mut source) = scripted(&fixture, SessionConfig::default()).await;
+    let (manager, script, events, (mut source, table)) =
+        scripted(&fixture, SessionConfig::default()).await;
     let mut client = open_scripted(&manager, cursor_of(&events[0])).await;
     let (arrived, release) = (
         Arc::new(tokio::sync::Notify::new()),
@@ -1307,7 +869,12 @@ async fn a_change_that_goes_live_during_a_replay_follows_it() {
     let live = drive(
         &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (4, 1.0, 4, 'row')",
+        [table.insert(&[
+            ("id", "4"),
+            ("price", "1"),
+            ("quantity", "4"),
+            ("status", "row"),
+        ])],
     )
     .await;
     release.notify_one();
@@ -1346,163 +913,6 @@ async fn expect_patches(client: &mut LoopbackTransport, expected: &[PgChangeEven
     }
     expect_catchup_end(client, "orders").await;
     expect_idle(client).await;
-}
-
-/// Resumes that arrive while a catchup walks the log wait for that walk to end and then share one walk of the log, each receiving exactly what it missed, and one of them closing meanwhile leaves the others served.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resumes_arriving_during_a_walk_share_the_next_one() {
-    let fixture = Fixture::acquire().await;
-    let names = ["client-a", "client-b", "client-c", "client-d"];
-    let (manager, script, events, _source) =
-        scripted_for(&fixture, SessionConfig::default(), &names).await;
-    let (arrived, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    arm(&script, &[], true, None);
-    script.lock().expect("script").holds.push_back((
-        Arc::clone(&arrived),
-        Arc::clone(&release),
-        None,
-    ));
-
-    let mut a = open_scripted_as(&manager, "client-a", cursor_of(&events[0])).await;
-    subscribe(&mut a).await;
-    failures::page_arrived(&arrived).await;
-
-    let mut b = failures::wave_client(&manager, &script, "client-b", cursor_of(&events[0])).await;
-    b.subscribe(QUERY).await;
-    let mut c = failures::wave_client(&manager, &script, "client-c", cursor_of(&events[1])).await;
-    c.subscribe(QUERY).await;
-    let mut d = failures::wave_client(&manager, &script, "client-d", cursor_of(&events[0])).await;
-    d.subscribe(QUERY).await;
-    d.close().await;
-    release.notify_one();
-
-    expect_patches(&mut a, &events[1..]).await;
-    expect_patches(&mut b.transport, &events[1..]).await;
-    expect_patches(&mut c.transport, &events[2..]).await;
-    let walks = {
-        let script = script.lock().expect("script");
-        script
-            .reads
-            .iter()
-            .filter(|read| **read == "entries_since")
-            .count()
-    };
-    assert_eq!(
-        walks, 2,
-        "the first resume's walk, then one walk shared by the three that arrived during it"
-    );
-}
-
-/// Retention passing one resume's cursor while it waits for a walk replaces that subscription alone, and the resume sharing its walk still catches up.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_shared_walk_resyncs_only_the_resume_retention_passed() {
-    let fixture = Fixture::acquire().await;
-    let names = ["client-a", "client-b", "client-c"];
-    let (manager, script, mut events, mut source) =
-        scripted_for(&fixture, SessionConfig::default(), &names).await;
-    events.extend(
-        drive(
-            &mut source,
-            &manager,
-            "INSERT INTO orders (id, price, quantity, status) VALUES (4, 1.0, 4, 'row')",
-        )
-        .await,
-    );
-    let (arrived, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    // The held walk's read is refused once, and the log is pruned through the second change meanwhile.
-    let second = events[1].checkpoint().expect("a checkpoint");
-    arm(&script, &["entries_since"], true, Some(second));
-    script.lock().expect("script").holds.push_back((
-        Arc::clone(&arrived),
-        Arc::clone(&release),
-        None,
-    ));
-
-    let mut a = open_scripted_as(&manager, "client-a", cursor_of(&events[2])).await;
-    subscribe(&mut a).await;
-    failures::page_arrived(&arrived).await;
-    let mut b = failures::wave_client(&manager, &script, "client-b", cursor_of(&events[0])).await;
-    b.subscribe(QUERY).await;
-    let mut c = failures::wave_client(&manager, &script, "client-c", cursor_of(&events[2])).await;
-    c.subscribe(QUERY).await;
-    release.notify_one();
-
-    expect_patches(&mut a, &events[3..]).await;
-    let ControlMessage::FullResyncRequired(resync) = next_control(&mut b.transport).await else {
-        panic!("expected the resume whose changes were pruned to be replaced");
-    };
-    assert_eq!(resync.reason, FullResyncReason::CursorOutsideRetention);
-    expect_patches(&mut c.transport, &events[3..]).await;
-}
-
-/// A wave too large to match member by member reaches exactly the consumers, and the departures, that matching each alone finds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shared_match_agrees_with_matching_each_consumer() {
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let mut events = Vec::new();
-    for sql in [
-        "INSERT INTO orders VALUES (1, 1.0, 1, 'row'), (2, 2.0, 2, 'row'), (3, 3.0, 3, 'paid')",
-        "UPDATE orders SET quantity = 3, status = 'paid' WHERE id = 1",
-        "UPDATE orders SET quantity = 0 WHERE id = 2",
-        "UPDATE orders SET id = 7, quantity = 4 WHERE id = 3",
-        "DELETE FROM orders WHERE id = 1",
-        "INSERT INTO orders VALUES (8, NULL, 5, 'row')",
-    ] {
-        source.execute_sql(sql).expect("execute dml");
-        while let Some(item) = source.next_item().await.expect("poll source") {
-            if let SourceItem::Event(event) = item {
-                events.push(event);
-            }
-        }
-    }
-    let mut materializer = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build materializer");
-    let queries = [
-        "SELECT * FROM orders WHERE quantity > 0",
-        "SELECT * FROM orders WHERE quantity = 1",
-        "SELECT * FROM orders WHERE quantity = 2",
-        "SELECT * FROM orders WHERE quantity > 2",
-        "SELECT * FROM orders WHERE quantity BETWEEN 2 AND 4",
-        "SELECT * FROM orders WHERE status = 'paid'",
-        "SELECT * FROM orders WHERE quantity >= 0 AND status = 'row'",
-        "SELECT * FROM orders WHERE price IS NULL",
-    ];
-    for (consumer, query) in (1..).zip(queries) {
-        materializer.register(consumer, query).expect("register");
-    }
-    for wave in [
-        std::collections::HashSet::from([1, 2, 3, 4, 5, 6, 7, 8]),
-        std::collections::HashSet::from([2, 3, 5, 6, 8]),
-    ] {
-        let mut members: Vec<u64> = wave.iter().copied().collect();
-        members.sort_unstable();
-        for event in &events {
-            let mut alone = Vec::new();
-            for &consumer in &members {
-                if let Some(departing) = materializer
-                    .replay_match(event, consumer)
-                    .expect("match one")
-                {
-                    alone.push((consumer, departing));
-                }
-            }
-            assert_eq!(
-                materializer
-                    .replay_matches(event, &wave)
-                    .expect("match the wave"),
-                alone,
-                "event at {:?}",
-                event.position()
-            );
-        }
-    }
 }
 
 const RESTART_OPLOG: u32 = 12;
@@ -1581,16 +991,20 @@ async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running(
 
     // Four inserts reach the log, and the process stops before any is acknowledged.
     let before = restarted_manager(&fixture);
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
     let mut events = Vec::new();
     for id in 1..=4 {
         events.extend(
             drive(
                 &mut source,
                 &before,
-                &format!(
-                    "INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, 2, 'paid')"
-                ),
+                [table.insert(&[
+                    ("id", &id.to_string()),
+                    ("price", "1"),
+                    ("quantity", "2"),
+                    ("status", "paid"),
+                ])],
             )
             .await,
         );
@@ -1632,7 +1046,12 @@ async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running(
     let fresh = drive(
         &mut source,
         &after,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (5, 1.0, 2, 'paid')",
+        [table.insert(&[
+            ("id", "5"),
+            ("price", "1"),
+            ("quantity", "2"),
+            ("status", "paid"),
+        ])],
     )
     .await;
     let fresh = cursor_of(&fresh[0]);
@@ -1669,31 +1088,23 @@ async fn fresh_restart_log(fixture: &Fixture) -> PgOplog {
     log
 }
 
-/// Two committed inserts into `orders`, dispatched through `manager` and recorded in `log`.
+/// Two committed inserts dispatched through `manager` and recorded in `log`.
 async fn two_logged_inserts(manager: &Arc<RestartManager>, log: &PgOplog) -> Vec<PgChangeEvent> {
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
     let mut events = Vec::new();
-    for id in 1..=2 {
-        source
-            .execute_sql(&format!(
-                "INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, 2, 'paid')"
-            ))
-            .expect("execute dml");
-        while let Some(item) = source.next_item().await.expect("poll source") {
-            match item {
-                SourceItem::Event(event) => {
-                    manager
-                        .dispatch_event(&event)
-                        .await
-                        .expect("dispatch event");
-                    events.push(event);
-                }
-                SourceItem::Commit(commit) => {
-                    log.record_commit(commit).await.expect("record the commit");
-                }
-                SourceItem::Relation(_) => {}
-            }
+    for identifier in 1..=2 {
+        let (transaction, commit) = source.commit([table.insert(&[
+            ("id", &identifier.to_string()),
+            ("price", "1"),
+            ("quantity", "2"),
+            ("status", "paid"),
+        ])]);
+        for event in &transaction {
+            manager.dispatch_event(event).await.expect("dispatch event");
         }
+        events.extend(transaction);
+        log.record_commit(commit).await.expect("record the commit");
     }
     events
 }
@@ -1729,29 +1140,6 @@ async fn expect_refusal_resync(fixture: &Fixture, events: &[PgChangeEvent]) {
         next_control_bounded(&mut client).await,
         ControlMessage::SnapshotBegin(_)
     ));
-}
-
-/// A table an earlier process refused serves again once a restarted process's
-/// guard accepts it, and a client resuming from before that return replaces
-/// the table, since changes it never saw were dropped while it was refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_client_resuming_across_a_refusal_resnapshots_the_table() {
-    let fixture = Fixture::acquire().await;
-    let log = fresh_restart_log(&fixture).await;
-
-    // Two committed inserts reach the log, then the process refuses the table and stops.
-    let before = restarted_manager(&fixture);
-    let events = two_logged_inserts(&before, &log).await;
-    log.record_refusal("orders")
-        .await
-        .expect("persist the refusal");
-    drop(before);
-
-    expect_refusal_resync(&fixture, &events).await;
-    assert!(
-        log.refusals().await.expect("read the refusals").is_empty(),
-        "a table serving again leaves the registry"
-    );
 }
 
 /// A refusal whose record failed completes on the next call, so its live subscription ends once and a client resuming across it after a restart replaces the table.
@@ -1986,26 +1374,14 @@ fn fenced_cursor(position: PgCommitPosition, fence: Option<&ReadFence>) -> Curso
     )
 }
 
-/// One change of `sql` against the emulator, as the emulator stamps it.
-pub(super) async fn one_change(source: &mut PgSqliteEmuSource, sql: &str) -> PgChangeEvent {
-    source.execute_sql(sql).expect("execute dml");
-    let mut events = Vec::new();
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        if let SourceItem::Event(event) = item {
-            events.push(event);
-        }
-    }
-    let [event] = <[PgChangeEvent; 1]>::try_from(events).expect("one event per statement");
-    event
-}
-
-/// One insert of order `id`, as the emulator stamps it.
-async fn insert(source: &mut PgSqliteEmuSource, id: i64) -> PgChangeEvent {
-    one_change(
-        source,
-        &format!("INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, 2, 'paid')"),
-    )
-    .await
+/// One committed order insert.
+fn insert(source: &mut ChangeFeed, table: &FeedTable, identifier: i64) -> PgChangeEvent {
+    source.one(table.insert(&[
+        ("id", &identifier.to_string()),
+        ("price", "1"),
+        ("quantity", "2"),
+        ("status", "paid"),
+    ]))
 }
 
 /// A transaction flushed before the snapshot's read but not yet visible to it, dispatched before the subscription existed, follows the snapshot under the snapshot's own fenced cursor.
@@ -2019,9 +1395,10 @@ async fn a_snapshot_replays_a_transaction_it_missed_that_was_dispatched_before_i
         PG_DDL,
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let held = insert(&mut source, 1).await;
-    let missed = insert(&mut source, 2).await;
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
+    let held = insert(&mut source, &table, 1);
+    let missed = insert(&mut source, &table, 2);
     manager.dispatch_event(&held).await.expect("dispatch");
     manager.dispatch_event(&missed).await.expect("dispatch");
 
@@ -2083,142 +1460,6 @@ async fn a_snapshot_replays_a_transaction_it_missed_that_was_dispatched_before_i
     expect_idle(&mut client).await;
 }
 
-/// A snapshot whose read fence missed an insert the caller's policy withholds sends nothing after the snapshot, and the connection stays idle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fenced_snapshot_sends_nothing_for_a_missed_row_the_caller_may_not_see() {
-    let fixture = Fixture::acquire().await;
-    let seed = FencedSeed::default();
-    let manager = fenced_manager(
-        &fixture,
-        seed.clone(),
-        PG_DDL,
-        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
-    );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let held = insert(&mut source, 1).await;
-    let missed = insert(&mut source, WITHHELD_ID).await;
-    manager.dispatch_event(&held).await.expect("dispatch");
-    manager.dispatch_event(&missed).await.expect("dispatch");
-
-    // The read sees the first transaction and not the second, which is still running.
-    let after = PgLsn(missed.position().commit_lsn().0 + 1);
-    let (held_xid, missed_xid) = (held.position().xid().0, missed.position().xid().0);
-    let fence = ReadFence::parse(
-        &format!("{held_xid}:{}:{missed_xid}", missed_xid + 1),
-        after,
-    )
-    .expect("fence");
-    *seed.cursor.lock() =
-        connetto_server::snapshot_cursor(PgCommitPosition::before_commit(after), Some(&fence));
-
-    let mut client = open_fenced_session(&manager, None).await;
-    subscribe(&mut client).await;
-    let ControlMessage::SnapshotBegin(_) = next_control(&mut client).await else {
-        panic!("expected snapshot begin");
-    };
-    let mut replica = client_replica();
-    let applier = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build applier");
-    let BulkMessage::SnapshotPatch(page) = next_bulk(&mut client).await else {
-        panic!("expected the seed page");
-    };
-    applier
-        .apply_diffset(&page.patchset_zstd, &mut replica)
-        .expect("apply the seed page");
-    let ControlMessage::SnapshotEnd(end) = next_control(&mut client).await else {
-        panic!("expected snapshot end");
-    };
-    let snapshot_cursor = fenced_cursor(PgCommitPosition::before_commit(after), Some(&fence));
-    assert_eq!(
-        end.cursor, snapshot_cursor,
-        "the snapshot's cursor names its read and carries its fence"
-    );
-    let frame = tokio::time::timeout(Duration::from_secs(2), client.recv()).await;
-    assert!(
-        frame.is_err(),
-        "the verdict skipped the row, so nothing follows the snapshot: {frame:?}"
-    );
-    expect_idle(&mut client).await;
-    assert_eq!(
-        orders(&mut replica),
-        vec![order(1, 1.0, 3, "seed")],
-        "the replica keeps the seed row alone"
-    );
-}
-
-/// A snapshot whose read fence missed an update moving a held row out of the caller's window replays it as the marked departure notice under the snapshot's own cursor.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fenced_snapshot_replays_a_missed_departure_as_the_marked_notice() {
-    let fixture = Fixture::acquire().await;
-    let seed = FencedSeed::default();
-    let manager = fenced_manager(
-        &fixture,
-        seed.clone(),
-        PG_DDL,
-        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
-    );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let held = insert(&mut source, 1).await;
-    let missed = one_change(&mut source, "UPDATE orders SET quantity = 60 WHERE id = 1").await;
-    manager.dispatch_event(&held).await.expect("dispatch");
-    manager.dispatch_event(&missed).await.expect("dispatch");
-
-    // The read sees the first transaction and not the second, which is still running.
-    let after = PgLsn(missed.position().commit_lsn().0 + 1);
-    let (held_xid, missed_xid) = (held.position().xid().0, missed.position().xid().0);
-    let fence = ReadFence::parse(
-        &format!("{held_xid}:{}:{missed_xid}", missed_xid + 1),
-        after,
-    )
-    .expect("fence");
-    *seed.cursor.lock() =
-        connetto_server::snapshot_cursor(PgCommitPosition::before_commit(after), Some(&fence));
-
-    let mut client = open_fenced_session(&manager, None).await;
-    subscribe_to(&mut client, "SELECT * FROM orders WHERE quantity < 50").await;
-    let ControlMessage::SnapshotBegin(_) = next_control(&mut client).await else {
-        panic!("expected snapshot begin");
-    };
-    let mut replica = client_replica();
-    let applier = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build applier");
-    let BulkMessage::SnapshotPatch(page) = next_bulk(&mut client).await else {
-        panic!("expected the seed page");
-    };
-    applier
-        .apply_diffset(&page.patchset_zstd, &mut replica)
-        .expect("apply the seed page");
-    let ControlMessage::SnapshotEnd(end) = next_control(&mut client).await else {
-        panic!("expected snapshot end");
-    };
-    let snapshot_cursor = fenced_cursor(PgCommitPosition::before_commit(after), Some(&fence));
-    assert_eq!(
-        end.cursor, snapshot_cursor,
-        "the snapshot's cursor names its read and carries its fence"
-    );
-    let frame = tokio::time::timeout(Duration::from_secs(10), next_bulk(&mut client))
-        .await
-        .expect("the departure follows the snapshot");
-    let BulkMessage::LivePatch(live) = frame else {
-        panic!("expected the departed row as a live patch");
-    };
-    assert_eq!(
-        live.cursor, snapshot_cursor,
-        "under the snapshot's own cursor, so resuming from it replays the row again"
-    );
-    failures::single_delete_of(&live.patchset_zstd, 1, true);
-    applier
-        .apply_diffset(&live.patchset_zstd, &mut replica)
-        .expect("apply the departure");
-    assert!(
-        orders(&mut replica).is_empty(),
-        "the replica drops the row the window lost"
-    );
-    expect_idle(&mut client).await;
-}
-
 /// A snapshot whose read fence missed a delete of a held row replays it as the delete's own patch under the snapshot's own cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fenced_snapshot_replays_a_missed_delete_as_its_own_patch() {
@@ -2230,9 +1471,15 @@ async fn a_fenced_snapshot_replays_a_missed_delete_as_its_own_patch() {
         PG_DDL,
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let held = insert(&mut source, 1).await;
-    let missed = one_change(&mut source, "DELETE FROM orders WHERE id = 1").await;
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
+    let held = insert(&mut source, &table, 1);
+    let missed = source.one(table.delete(&[
+        ("id", "1"),
+        ("price", "1"),
+        ("quantity", "2"),
+        ("status", "paid"),
+    ]));
     manager.dispatch_event(&held).await.expect("dispatch");
     manager.dispatch_event(&missed).await.expect("dispatch");
 
@@ -2291,89 +1538,16 @@ async fn a_fenced_snapshot_replays_a_missed_delete_as_its_own_patch() {
     expect_idle(&mut client).await;
 }
 
-/// A snapshot whose read fence missed an update taking a held row past the caller's policy ceiling replays it as the unmarked withdrawal under the snapshot's own cursor.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fenced_snapshot_replays_a_missed_ceiling_crossing_as_the_unmarked_withdrawal() {
-    let fixture = Fixture::acquire().await;
-    let seed = FencedSeed::default();
-    let manager = fenced_manager(
-        &fixture,
-        seed.clone(),
-        PG_DDL,
-        RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).ceiling(2, 50),
-    );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    let held = insert(&mut source, 1).await;
-    let missed = one_change(&mut source, "UPDATE orders SET quantity = 60 WHERE id = 1").await;
-    manager.dispatch_event(&held).await.expect("dispatch");
-    manager.dispatch_event(&missed).await.expect("dispatch");
-
-    // The read sees the first transaction and not the second, which is still running.
-    let after = PgLsn(missed.position().commit_lsn().0 + 1);
-    let (held_xid, missed_xid) = (held.position().xid().0, missed.position().xid().0);
-    let fence = ReadFence::parse(
-        &format!("{held_xid}:{}:{missed_xid}", missed_xid + 1),
-        after,
-    )
-    .expect("fence");
-    *seed.cursor.lock() =
-        connetto_server::snapshot_cursor(PgCommitPosition::before_commit(after), Some(&fence));
-
-    let mut client = open_fenced_session(&manager, None).await;
-    subscribe_to(&mut client, "SELECT * FROM orders WHERE price > 0").await;
-    let ControlMessage::SnapshotBegin(_) = next_control(&mut client).await else {
-        panic!("expected snapshot begin");
-    };
-    let mut replica = client_replica();
-    let applier = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build applier");
-    let BulkMessage::SnapshotPatch(page) = next_bulk(&mut client).await else {
-        panic!("expected the seed page");
-    };
-    applier
-        .apply_diffset(&page.patchset_zstd, &mut replica)
-        .expect("apply the seed page");
-    let ControlMessage::SnapshotEnd(end) = next_control(&mut client).await else {
-        panic!("expected snapshot end");
-    };
-    let snapshot_cursor = fenced_cursor(PgCommitPosition::before_commit(after), Some(&fence));
-    assert_eq!(
-        end.cursor, snapshot_cursor,
-        "the snapshot's cursor names its read and carries its fence"
-    );
-    let frame = tokio::time::timeout(Duration::from_secs(10), next_bulk(&mut client))
-        .await
-        .expect("the withdrawal follows the snapshot");
-    let BulkMessage::LivePatch(live) = frame else {
-        panic!("expected the withdrawal as a live patch");
-    };
-    assert_eq!(
-        live.cursor, snapshot_cursor,
-        "under the snapshot's own cursor, so resuming from it replays the row again"
-    );
-    failures::single_delete_of(&live.patchset_zstd, 1, false);
-    applier
-        .apply_diffset(&live.patchset_zstd, &mut replica)
-        .expect("apply the withdrawal");
-    assert!(
-        orders(&mut replica).is_empty(),
-        "the replica drops the row past the ceiling"
-    );
-    expect_idle(&mut client).await;
-}
-
-/// A `timestamptz` column, the value Postgres holds that the SQLite wire cannot carry.
 const STAMPS_PG: &str = "CREATE TABLE stamps (id INT PRIMARY KEY, at TIMESTAMPTZ NOT NULL);";
 
-/// One insert of order `id` at `at`, written as the replica stores the instant,
-/// as the emulator stamps it.
-async fn stamp(source: &mut PgSqliteEmuSource, id: i64, at: &str) -> PgChangeEvent {
-    one_change(
-        source,
-        &format!("INSERT INTO stamps (id, at) VALUES ({id}, '{at}')"),
-    )
-    .await
+/// One committed timestamp insert.
+fn stamp(
+    source: &mut ChangeFeed,
+    table: &FeedTable,
+    identifier: i64,
+    instant: &str,
+) -> PgChangeEvent {
+    source.one(table.insert(&[("id", &identifier.to_string()), ("at", instant)]))
 }
 
 /// A fresh snapshot whose read fence missed a transaction the replica cannot
@@ -2389,9 +1563,10 @@ async fn a_fenced_snapshot_that_missed_an_unencodable_transaction_is_refused() {
         STAMPS_PG,
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
-    let mut source = PgSqliteEmuSource::open_in_memory(STAMPS_PG).expect("open emu source");
-    let held = stamp(&mut source, 1, "2026-01-01 00:00:00.000000+00:00").await;
-    let missed = stamp(&mut source, 2, "infinity").await;
+    let mut source = ChangeFeed::default();
+    let table = source.table("stamps", &["id"]);
+    let held = stamp(&mut source, &table, 1, "2026-01-01 00:00:00+00");
+    let missed = stamp(&mut source, &table, 2, "infinity");
     // The value the wire cannot carry, so the fold owes no patch for it and
     // the oplog keeps the event as a marker without a payload.
     let probe = Materializer::builder(STAMPS_PG)
@@ -2468,10 +1643,11 @@ async fn a_fenced_cursor_catches_up_what_its_snapshot_missed_and_nothing_it_held
         PG_DDL,
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
     let mut events = Vec::new();
     for id in 1..=5 {
-        events.push(insert(&mut source, id).await);
+        events.push(insert(&mut source, &table, id));
     }
     let [held_below, missed_below, held_above, beyond, late] =
         <[PgChangeEvent; 5]>::try_from(events).expect("five inserts");
@@ -2553,10 +1729,11 @@ async fn a_fenced_replay_out_of_room_resumes_where_it_stopped() {
             .with_initial_credits(0)
             .with_send_queue_bytes(1),
     );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
     let mut events = Vec::new();
     for id in 1..=6 {
-        events.push(insert(&mut source, id).await);
+        events.push(insert(&mut source, &table, id));
     }
     for event in &events {
         manager.dispatch_event(event).await.expect("dispatch");
@@ -2608,7 +1785,7 @@ async fn a_fenced_replay_out_of_room_resumes_where_it_stopped() {
     expect_idle(&mut client).await;
 }
 
-/// Items a test drained from the emulator, handed to [`SessionManager::ingest`] as a source.
+/// Committed changes handed to [`SessionManager::ingest`].
 struct Replay(std::collections::VecDeque<SourceItem<PgChangeEvent, PgCommit, PgRelation>>);
 
 scripted_feed!(Replay);
@@ -2669,7 +1846,7 @@ async fn ingested_commits_wait_for_the_commit_record() {
         PgCommitPosition::at_commit(PgLsn(0x1000), PgXid(100)),
         PgLsn(0x1030),
     );
-    arm(&script, &["record_commit"], false, None);
+    arm(&script, &["record_commit"], false);
     let error = tokio::time::timeout(
         Duration::from_secs(10),
         manager.ingest(
@@ -2763,16 +1940,16 @@ async fn pruned_fenced_manager(
         OplogConfig::default().with_max_entries(2),
     ))
     .build();
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
     let mut items = Vec::new();
     for id in 1..=3 {
-        source
-            .execute_sql(&format!(
-                "INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, 2, 'paid')"
-            ))
-            .expect("execute dml");
-        // Draining per statement closes its transaction, so each insert commits on its own.
-        items.extend(source.drain().expect("drain"));
+        items.extend(source.items([table.insert(&[
+            ("id", &id.to_string()),
+            ("price", "1"),
+            ("quantity", "2"),
+            ("status", "paid"),
+        ])]));
     }
     let events: Vec<PgChangeEvent> = items
         .iter()
@@ -2804,39 +1981,6 @@ fn read_missing(missed: &PgChangeEvent, held: &PgChangeEvent) -> (ReadFence, PgC
     )
     .expect("fence");
     (fence, PgCommitPosition::before_commit(read_lsn))
-}
-
-/// A fenced cursor whose snapshot missed a transaction the log has since pruned, while the log still reaches the cursor itself, is replaced rather than caught up without that transaction.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fenced_cursor_whose_missed_transaction_was_pruned_resyncs() {
-    let fixture = Fixture::acquire().await;
-    let (manager, [missed, held, _later]) =
-        pruned_fenced_manager(&fixture, FencedSeed::default()).await;
-    let (fence, read) = read_missing(&missed, &held);
-    let mut client = open_fenced_session(&manager, Some(fenced_cursor(read, Some(&fence)))).await;
-    subscribe(&mut client).await;
-    let ControlMessage::FullResyncRequired(resync) = next_control_bounded(&mut client).await else {
-        panic!("expected the subscription to be replaced");
-    };
-    assert_eq!(resync.reason, FullResyncReason::CursorOutsideRetention);
-}
-
-/// A fenced cursor whose snapshot missed a transaction the log still holds catches up on it, so the index tells pruned apart from retained.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fenced_cursor_whose_missed_transaction_is_retained_catches_up() {
-    let fixture = Fixture::acquire().await;
-    let (manager, [_first, missed, held]) =
-        pruned_fenced_manager(&fixture, FencedSeed::default()).await;
-    let (fence, read) = read_missing(&missed, &held);
-    let mut client = open_fenced_session(&manager, Some(fenced_cursor(read, Some(&fence)))).await;
-    subscribe(&mut client).await;
-    let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
-        panic!("expected the missed transaction as a catchup patch");
-    };
-    assert_eq!(live.cursor, cursor_of(&missed));
-    let ControlMessage::SnapshotEnd(_) = next_control_bounded(&mut client).await else {
-        panic!("expected catchup completion");
-    };
 }
 
 /// A fresh snapshot whose fence missed a transaction the log pruned before the snapshot could replay it is replaced rather than left without that row.

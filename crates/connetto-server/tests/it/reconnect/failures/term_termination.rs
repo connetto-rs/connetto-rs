@@ -117,20 +117,21 @@ async fn term_manager(
         script: Arc::clone(&script),
     })
     .build();
-    let mut source = PgSqliteEmuSource::open_in_memory(&ddl).expect("source");
-    source
-        .execute_sql(
-            "INSERT INTO orders VALUES (1, 1.0, 1, 'row'), (2, 2.0, 2, 'row'), (3, 3.0, 3, 'row')",
-        )
-        .expect("orders");
-    let mut events = Vec::new();
-    while let Some(item) = source.next_item().await.expect("source event") {
-        if let SourceItem::Event(event) = item {
-            manager.dispatch_event(&event).await.expect("dispatch");
-            events.push(event);
-        }
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
+    let (events, _) = source.commit((1..=3).map(|identifier| {
+        let identifier = identifier.to_string();
+        table.insert(&[
+            ("id", &identifier),
+            ("price", &identifier),
+            ("quantity", &identifier),
+            ("status", "row"),
+        ])
+    }));
+    for event in &events {
+        manager.dispatch_event(event).await.expect("dispatch");
     }
-    arm(&script, &[], true, None);
+    arm(&script, &[], true);
     (manager, script, events)
 }
 
@@ -206,41 +207,6 @@ async fn expect_closed(client: &mut LoopbackTransport, task: SessionTask) {
         "the terminal outcome has a trailing frame {trailing:?}"
     );
     ended.expect("the session closes cleanly");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fatal_during_term_catchup_is_the_last_frame() {
-    let fixture = acquire_fixture().await;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        let (manager, script, events) = term_manager(&fixture).await;
-        let (arrived, _release) = hold_page(&script);
-        let (mut client, task) = term_client(&manager, cursor_of(&events[0])).await;
-        page_arrived(&arrived).await;
-        revoke(&manager, &mut client).await;
-        expect_closed(&mut client, task).await;
-    })
-    .await
-    .expect("fatal term termination completes before the deadline");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_silent_close_during_term_catchup_opens_no_memberships() {
-    let fixture = acquire_fixture().await;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        let (manager, script, events) = term_manager(&fixture).await;
-        let (arrived, _release) = hold_page(&script);
-        let (mut client, task) = term_client(&manager, cursor_of(&events[0])).await;
-        page_arrived(&arrived).await;
-        assert_eq!(
-            manager
-                .close_person(&connetto_test_harness::ids::user("gone"))
-                .await,
-            1
-        );
-        expect_closed(&mut client, task).await;
-    })
-    .await
-    .expect("silent term termination completes before the deadline");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

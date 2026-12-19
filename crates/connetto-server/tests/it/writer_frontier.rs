@@ -5222,7 +5222,7 @@ async fn snapshot_frontier(device_writer: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catchup_marks_the_writer_frontier_before_replayed_rows() {
-    use subql::CdcSource as _;
+    use connetto_test_harness::change_feed::ChangeFeed;
     use subql::backend::CdcEvent as _;
 
     tokio::time::timeout(Duration::from_secs(90), async {
@@ -5234,31 +5234,28 @@ async fn catchup_marks_the_writer_frontier_before_replayed_rows() {
             None,
             SessionConfig::default(),
         );
-        let mut source = subql::PgSqliteEmuSource::open_in_memory(PG_DDL).expect("event source");
+        let mut feed = ChangeFeed::default();
+        let notes = feed.table("notes", &["id"]);
         let mut resume = None;
-        for identifier in [10, 11] {
-            source
-                .execute_sql(&format!(
-                    "INSERT INTO notes VALUES ({identifier}, 'replayed', 't1')"
-                ))
-                .expect("insert event");
-            while let Some(item) = source.next_item().await.expect("source item") {
-                if let subql::SourceItem::Event(event) = item {
-                    manager
-                        .dispatch_event(&event)
-                        .await
-                        .expect("dispatch event");
-                    if identifier == 10 {
-                        resume = Some(connetto_core::Cursor::new(
-                            connetto_server::Position {
-                                system: connetto_server::TimelineHistory::default().system(),
-                                timeline: 1,
-                                at: event.checkpoint().expect("checkpoint"),
-                            }
-                            .to_cursor_bytes(),
-                        ));
+        for identifier in ["10", "11"] {
+            let event = feed.one(notes.insert(&[
+                ("id", identifier),
+                ("body", "replayed"),
+                ("edited_at", "t1"),
+            ]));
+            manager
+                .dispatch_event(&event)
+                .await
+                .expect("dispatch event");
+            if identifier == "10" {
+                resume = Some(connetto_core::Cursor::new(
+                    connetto_server::Position {
+                        system: connetto_server::TimelineHistory::default().system(),
+                        timeline: 1,
+                        at: event.checkpoint().expect("checkpoint"),
                     }
-                }
+                    .to_cursor_bytes(),
+                ));
             }
         }
         let (transport, mut client) = loopback();

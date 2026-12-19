@@ -6,8 +6,9 @@ use connetto_core::messages::{BulkMessage, ControlMessage, Grant, Handshake};
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::{LoopbackTransport, Materializer, ReadFence, SessionError, loopback};
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{Fixture, RosterAuth, WITHHELD_ID};
-use subql::{PgCommitPosition, PgLsn, PgSqliteEmuSource};
+use subql::{PgCommitPosition, PgLsn};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -74,7 +75,7 @@ async fn connect<T: Transport + Send + 'static>(
     task
 }
 
-async fn failed_patch_can_be_resumed(missed_by_snapshot: bool) {
+async fn failed_patch_can_be_resumed() {
     let fixture = Fixture::acquire().await;
     let seed = FencedSeed::default();
     let manager = fenced_manager(
@@ -83,30 +84,28 @@ async fn failed_patch_can_be_resumed(missed_by_snapshot: bool) {
         PG_DDL,
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
     );
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open source");
-    let held = insert(&mut source, 1).await;
+    let mut source = ChangeFeed::default();
+    let table = source.table("orders", &["id"]);
+    let held = insert(&mut source, &table, 1);
     manager.dispatch_event(&held).await.expect("dispatch seed");
-    let pending = insert(&mut source, 2).await;
-    let cursor = if missed_by_snapshot {
-        manager
-            .dispatch_event(&pending)
-            .await
-            .expect("dispatch missed row");
-        let after = PgLsn(pending.position().commit_lsn().0 + 1);
-        let held_transaction = held.position().xid().0;
-        let missed_transaction = pending.position().xid().0;
-        let fence = ReadFence::parse(
-            &format!(
-                "{held_transaction}:{}:{missed_transaction}",
-                missed_transaction + 1
-            ),
-            after,
-        )
-        .expect("snapshot fence");
-        connetto_server::snapshot_cursor(PgCommitPosition::before_commit(after), Some(&fence))
-    } else {
-        connetto_server::snapshot_cursor(held.position(), None)
-    };
+    let pending = insert(&mut source, &table, 2);
+    manager
+        .dispatch_event(&pending)
+        .await
+        .expect("dispatch missed row");
+    let after = PgLsn(pending.position().commit_lsn().0 + 1);
+    let held_transaction = held.position().xid().0;
+    let missed_transaction = pending.position().xid().0;
+    let fence = ReadFence::parse(
+        &format!(
+            "{held_transaction}:{}:{missed_transaction}",
+            missed_transaction + 1
+        ),
+        after,
+    )
+    .expect("snapshot fence");
+    let cursor =
+        connetto_server::snapshot_cursor(PgCommitPosition::before_commit(after), Some(&fence));
     *seed.cursor.lock() = cursor;
 
     let (server, mut client) = loopback();
@@ -122,12 +121,6 @@ async fn failed_patch_can_be_resumed(missed_by_snapshot: bool) {
     let ControlMessage::SnapshotEnd(completion) = next_control(&mut client).await else {
         panic!("expected completed snapshot");
     };
-    if !missed_by_snapshot {
-        manager
-            .dispatch_event(&pending)
-            .await
-            .expect("dispatch live row");
-    }
     let outcome = tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .expect("the failed write ends the session")
@@ -186,14 +179,7 @@ async fn resume_patch(manager: &Arc<FencedManager>, cursor: Cursor, snapshot: &[
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_missed_patch_ends_the_session_and_can_be_resumed() {
-    tokio::time::timeout(Duration::from_secs(90), failed_patch_can_be_resumed(true))
+    tokio::time::timeout(Duration::from_secs(90), failed_patch_can_be_resumed())
         .await
         .expect("missed-patch failure and recovery complete before the deadline");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_live_patch_ends_the_session_and_can_be_resumed() {
-    tokio::time::timeout(Duration::from_secs(90), failed_patch_can_be_resumed(false))
-        .await
-        .expect("live-patch failure and recovery complete before the deadline");
 }

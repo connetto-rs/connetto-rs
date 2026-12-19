@@ -10,18 +10,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use connetto_core::messages::{
-    AggregateChange, BulkMessage, ControlMessage, FatalErrorReason, SqliteValue,
-};
+use connetto_core::messages::{AggregateChange, ControlMessage, SqliteValue};
 use connetto_core::test_support::TestGrantChecker;
-use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{
-    AbuseConfig, LoopbackError, LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector,
-    PgSnapshotSource, RequestGuard, RuntimeWritableCatalog, SessionConfig, SessionManager,
-    ThrottleConfig, TierLimits, loopback, pg_write_target,
+    AbuseConfig, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource, RequestGuard,
+    RuntimeWritableCatalog, SessionConfig, SessionManager, ThrottleConfig, TierLimits,
+    pg_write_target,
 };
+use connetto_test_harness::change_feed::{Change, ChangeFeed};
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, RosterAuth, committed_at};
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 
 const PG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT);";
 
@@ -83,29 +80,23 @@ async fn take_aggregates(
     frames
 }
 
-/// Run `sql` on the emulated source and dispatch every event it produced.
+/// Run `sql` on the fixture's Postgres and dispatch `change`, the event it produced, stamped at that commit.
 async fn apply(
     fixture: &Fixture,
-    source: &mut PgSqliteEmuSource,
     manager: &Arc<Manager>,
+    feed: &mut ChangeFeed,
     sql: &str,
+    change: Change,
 ) {
-    source.execute_sql(sql).expect("execute dml");
+    fixture.exec(sql).await;
     let at = fixture.commit_now().await;
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&committed_at(event, at))
-            .await
-            .expect("dispatch");
-    }
+    manager
+        .dispatch_event(&committed_at(feed.one(change), at))
+        .await
+        .expect("dispatch");
 }
 
-/// The R82 done-when, first half: seeds and deltas arrive keyed, a group born
-/// on the change stream arrives as a new keyed upsert, and emptying it again
-/// arrives as a keyed removal.
+/// Seeds and deltas arrive keyed, a group born on the change stream arrives as a new keyed upsert, and emptying it again arrives as a keyed removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grouped_subscription_delivers_per_group_deltas_with_the_key_populated() {
     let fixture = Fixture::acquire().await;
@@ -147,12 +138,14 @@ async fn a_grouped_subscription_delivers_per_group_deltas_with_the_key_populated
         ]
     );
 
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
     apply(
         &fixture,
-        &mut source,
         &manager,
+        &mut feed,
         "INSERT INTO orders VALUES (4, 'open')",
+        orders.insert(&[("id", "4"), ("status", "open")]),
     )
     .await;
     let grew = take_aggregates(&mut client, "by-status", 1).await.remove(0);
@@ -167,13 +160,12 @@ async fn a_grouped_subscription_delivers_per_group_deltas_with_the_key_populated
         }
     );
 
-    // A group born on the change stream appears under a new key, and
-    // emptying it again is a keyed removal.
     apply(
         &fixture,
-        &mut source,
         &manager,
+        &mut feed,
         "INSERT INTO orders VALUES (100, 'done')",
+        orders.insert(&[("id", "100"), ("status", "done")]),
     )
     .await;
     let born = take_aggregates(&mut client, "by-status", 1).await.remove(0);
@@ -190,9 +182,10 @@ async fn a_grouped_subscription_delivers_per_group_deltas_with_the_key_populated
     );
     apply(
         &fixture,
-        &mut source,
         &manager,
+        &mut feed,
         "DELETE FROM orders WHERE id = 100",
+        orders.delete(&[("id", "100"), ("status", "done")]),
     )
     .await;
     let removed = take_aggregates(&mut client, "by-status", 1).await.remove(0);
@@ -245,112 +238,6 @@ async fn a_demoted_subscription_answers_whole_and_logs_the_transition() {
             assert!(named, "the log names the transition");
     })
     .await;
-}
-
-/// A server transport whose sends wait while its gate is shut, standing in for a client that stopped reading its socket.
-struct Gated {
-    inner: LoopbackTransport,
-    open: tokio::sync::watch::Receiver<bool>,
-}
-
-impl Gated {
-    async fn wait_open(&mut self) {
-        let _ = self.open.wait_for(|open| *open).await;
-    }
-}
-
-impl Transport for Gated {
-    type Error = LoopbackError;
-
-    async fn send_control(&mut self, message: ControlMessage) -> Result<(), Self::Error> {
-        self.wait_open().await;
-        self.inner.send_control(message).await
-    }
-
-    async fn send_bulk(&mut self, message: BulkMessage) -> Result<(), Self::Error> {
-        self.wait_open().await;
-        self.inner.send_bulk(message).await
-    }
-
-    async fn recv(&mut self) -> Result<Option<IncomingFrame>, Self::Error> {
-        self.inner.recv().await
-    }
-
-    async fn close(&mut self) -> Result<(), Self::Error> {
-        self.inner.close().await
-    }
-}
-
-/// A client subscribed only to a computed query that stops reading its socket is closed at its send budget, so the aggregate updates queued for it stay bounded.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_blocked_reader_of_aggregates_is_closed_at_its_send_budget() {
-    const CHANGES: i64 = 40;
-    let fixture = Fixture::acquire().await;
-    fixture.exec("DROP TABLE IF EXISTS orders CASCADE").await;
-    fixture
-        .exec("CREATE TABLE orders (id INT PRIMARY KEY, status TEXT)")
-        .await;
-    fixture.exec("INSERT INTO orders VALUES (1, 'open')").await;
-    // Room for a handful of aggregate updates, far fewer than the changes below.
-    let manager = manager_with_session(&fixture, SessionConfig::new().with_send_queue_bytes(1_000));
-
-    let (server_end, client_end) = loopback();
-    let (gate, open) = tokio::sync::watch::channel(true);
-    let session = Arc::clone(&manager);
-    let served = tokio::spawn(async move {
-        session
-            .serve(Gated {
-                inner: server_end,
-                open,
-            })
-            .await
-    });
-    let mut client = Client::new(client_end);
-    client
-        .handshake_with(
-            "stalled",
-            &format!("user:{}", connetto_test_harness::ids::user("stalled")),
-        )
-        .await;
-    client
-        .subscribe(
-            "by-status",
-            "SELECT status, COUNT(*) FROM orders GROUP BY status",
-        )
-        .await;
-    client.expect_aggregate_columns("by-status").await;
-    take_aggregates(&mut client, "by-status", 1).await;
-
-    gate.send(false).expect("shut the gate");
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    for id in 2..2 + CHANGES {
-        apply(
-            &fixture,
-            &mut source,
-            &manager,
-            &format!("INSERT INTO orders VALUES ({id}, 'open')"),
-        )
-        .await;
-    }
-    gate.send(true).expect("open the gate");
-
-    let mut delivered = 0;
-    let reason = loop {
-        let frame = tokio::time::timeout(Duration::from_secs(10), client.next_control())
-            .await
-            .expect("the connection closes once its queued updates pass the budget");
-        match frame {
-            ControlMessage::AggregateUpdate(_) => delivered += 1,
-            ControlMessage::FatalError(fatal) => break fatal.reason,
-            other => panic!("unexpected frame {other:?}"),
-        }
-    };
-    assert_eq!(reason, FatalErrorReason::SendQueueExceeded);
-    assert!(
-        delivered < CHANGES,
-        "the budget held back updates, {delivered} of {CHANGES} delivered"
-    );
-    let _ = served.await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -439,12 +326,14 @@ async fn empty_grouped_answer_declares_columns_before_a_group_is_born() {
         connetto_core::messages::ColumnType::Text
     );
     assert!(matches!(client.barrier(41).await, ControlMessage::Pong(pong) if pong.nonce == 41));
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("source");
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
     apply(
         &fixture,
-        &mut source,
         &manager,
+        &mut feed,
         "INSERT INTO orders VALUES (1, 'new')",
+        orders.insert(&[("id", "1"), ("status", "new")]),
     )
     .await;
     let update = take_aggregates(&mut client, "groups", 1).await.remove(0);

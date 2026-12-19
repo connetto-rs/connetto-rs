@@ -15,8 +15,8 @@ use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec, SessionManager,
     SnapshotEstimate, SnapshotPage, SnapshotSource, loopback, pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture};
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tracing::Instrument;
 
 use super::share_key_clock::ExpiryClock;
@@ -217,18 +217,12 @@ async fn an_expired_key_reaches_only_the_tables_the_model_gates() {
         }
     }
 
-    let mut source = PgSqliteEmuSource::open_in_memory(DDL).expect("open change source");
-    source
-        .execute_sql("INSERT INTO plain VALUES (91, 'dispatch-fence')")
-        .expect("insert fence row");
-    while let Some(item) = source.next_item().await.expect("read change") {
-        if let SourceItem::Event(event) = item {
-            manager
-                .dispatch_event(&event)
-                .await
-                .expect("dispatch fence");
-        }
-    }
+    let mut feed = ChangeFeed::default();
+    let plain = feed.table("plain", &["id"]);
+    manager
+        .dispatch_event(&feed.one(plain.insert(&[("id", "91"), ("label", "dispatch-fence")])))
+        .await
+        .expect("dispatch fence");
     loop {
         let frame = next_frame(&mut client).await;
         if let IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) = &frame {

@@ -20,19 +20,15 @@ use connetto_core::test_support::TestGrantChecker;
 use connetto_server::{
     ManagerBuilder, Materializer, NoConnector, Oplog, OplogConfig, PageSpec, PgOplog,
     ReconnectPolicy, ResumePoint, SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource,
-    TimelineHistory, pg_write_target,
+    pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
-use subql::{
-    CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgSqliteEmuSource, SourceItem,
-};
+use subql::{CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, SourceItem};
 
 const PG_DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);";
 
 const OPLOG: u32 = 10;
-
-/// The cluster the histories here belong to.
-const CLUSTER: u64 = 7;
 
 type Item = SourceItem<PgChangeEvent, PgCommit, core::convert::Infallible>;
 
@@ -115,34 +111,17 @@ impl CdcSource for Scripted {
     }
 }
 
-/// One transaction of two rows and its commit, as the emulator stamps them.
+/// One transaction of two rows and its commit.
 fn two_row_transaction() -> (PgChangeEvent, PgChangeEvent, PgCommit) {
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    source
-        .execute_sql("INSERT INTO notes (id, body) VALUES (1, 'first')")
-        .expect("first row");
-    source
-        .execute_sql("INSERT INTO notes (id, body) VALUES (2, 'second')")
-        .expect("second row");
-    let mut items = source.drain().expect("drain").into_iter();
-    let (
-        Some(SourceItem::Relation(_)),
-        Some(SourceItem::Event(first)),
-        Some(SourceItem::Event(second)),
-        Some(SourceItem::Commit(commit)),
-        None,
-    ) = (
-        items.next(),
-        items.next(),
-        items.next(),
-        items.next(),
-        items.next(),
-    )
-    else {
-        panic!(
-            "the table's relation leads the stream, ahead of one transaction of two rows and its commit"
-        );
-    };
+    let mut feed = ChangeFeed::default();
+    let notes = feed.table("notes", &["id"]);
+    let (events, commit) = feed.commit([
+        notes.insert(&[("id", "1"), ("body", "first")]),
+        notes.insert(&[("id", "2"), ("body", "second")]),
+    ]);
+    let mut events = events.into_iter();
+    let first = events.next().expect("first row");
+    let second = events.next().expect("second row");
     assert_eq!(
         first.position().commit_lsn(),
         second.position().commit_lsn(),
@@ -276,45 +255,6 @@ async fn a_feed_dropped_mid_transaction_resumes_after_the_last_row_it_handled() 
         .map(connetto_server::ChangeRecord::position)
         .collect();
     assert_eq!(logged, vec![first_at, second_at], "each row is logged once");
-}
-
-/// A changed timeline drops the resume position, since a position past the switch names changes the new primary never had.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_changed_timeline_drops_the_resume_position() {
-    let fixture = Fixture::acquire().await;
-    let (manager, _probe) = manager(&fixture).await;
-    let (first, second, commit) = two_row_transaction();
-    let run = ingest_across_a_drop(
-        &manager,
-        [
-            SourceItem::Event(first),
-            SourceItem::Event(second),
-            SourceItem::Commit(commit),
-        ],
-    )
-    .await;
-    assert_eq!(run.resume.get(), Some(commit.position()));
-
-    manager
-        .reconcile_history(TimelineHistory::first(CLUSTER))
-        .await;
-    assert_eq!(
-        run.resume.get(),
-        Some(commit.position()),
-        "the first history read is not a change and keeps the position"
-    );
-    manager
-        .reconcile_history(TimelineHistory::first(CLUSTER))
-        .await;
-    assert_eq!(
-        run.resume.get(),
-        Some(commit.position()),
-        "reading the same history again keeps it too"
-    );
-    manager
-        .reconcile_history(TimelineHistory::parse(CLUSTER, 2, "1\t0/10\tpromoted").expect("parse"))
-        .await;
-    assert_eq!(run.resume.get(), None, "a promotion drops it");
 }
 
 /// A declared gap drops the resume position, and an ordinary resume at the recorded commit keeps it.

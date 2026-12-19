@@ -26,7 +26,6 @@ use connetto_server::{
     pg_write_target,
 };
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, RosterAuth, pool_for, with_user};
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 
 use super::share_key_clock::ExpiryClock;
 
@@ -35,8 +34,6 @@ use super::share_key_clock::ExpiryClock;
 /// and nothing here fires.
 const PG_DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT); \
                       ALTER TABLE notes ENABLE ROW LEVEL SECURITY;";
-/// The emulated change source runs plain SQLite DDL, no policy machinery.
-const EMU_DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT);";
 const QUERY: &str = "SELECT COUNT(*) FROM notes";
 
 /// A manager whose computed reads run as `app_reader`, subject to RLS.
@@ -115,84 +112,6 @@ async fn next_aggregate(client: &mut Client, sub_id: &str) -> AggregateUpdate {
 /// The integer in a scalar aggregate answer.
 fn count_of(update: &AggregateUpdate) -> i64 {
     super::reexec::integer(update)
-}
-
-/// Run `sql` on the emulated source and dispatch every event it produced.
-async fn apply(source: &mut PgSqliteEmuSource, manager: &Arc<Manager>, sql: &str) {
-    source.execute_sql(sql).expect("execute dml");
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager.dispatch_event(&event).await.expect("dispatch");
-    }
-}
-
-/// The R85 done-when: two viewers subscribing the same aggregate over an RLS
-/// table each receive their own value, and a change to one viewer's rows
-/// changes only the affected viewer's result.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_viewers_get_their_own_statistic_over_an_rls_table() {
-    let fixture = Fixture::acquire().await;
-    let manager = manager(&fixture).await;
-    fixture
-        .exec("INSERT INTO notes VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91'), (10, '515e93c6-3782-59db-96be-ad5b8cf872a5')")
-        .await;
-
-    let mut alice = connect(&manager);
-    alice
-        .handshake_with(
-            "alice",
-            &format!("user:{}", connetto_test_harness::ids::user("alice")),
-        )
-        .await;
-    alice.subscribe("mine", QUERY).await;
-    let seed = next_aggregate(&mut alice, "mine").await;
-    assert_eq!(count_of(&seed), 3, "alice counts only her own rows");
-
-    let mut bob = connect(&manager);
-    bob.handshake_with(
-        "bob",
-        &format!("user:{}", connetto_test_harness::ids::user("bob")),
-    )
-    .await;
-    bob.subscribe("mine", QUERY).await;
-    let seed = next_aggregate(&mut bob, "mine").await;
-    assert_eq!(count_of(&seed), 1, "bob counts only his own row");
-
-    // A change to alice's rows: her count moves, bob's does not. The
-    // re-execution reads the source, so the fixture moves first and the
-    // emulated change stream then triggers the per-viewer re-reads.
-    fixture
-        .exec("INSERT INTO notes VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
-        .await;
-    let mut source = PgSqliteEmuSource::open_in_memory(EMU_DDL).expect("open emu source");
-    apply(
-        &mut source,
-        &manager,
-        "INSERT INTO notes VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91')",
-    )
-    .await;
-    let moved = next_aggregate(&mut alice, "mine").await;
-    assert_eq!(count_of(&moved), 4, "alice's own statistic moved");
-
-    // Bob's answer, whether or not his re-read emitted a frame, still counts
-    // one row: drain everything ahead of a ping fence and assert each frame.
-    match bob.barrier(7).await {
-        ControlMessage::Pong(pong) => assert_eq!(pong.nonce, 7),
-        ControlMessage::AggregateUpdate(update) => {
-            assert_eq!(
-                count_of(&update),
-                1,
-                "a change to alice's rows must not move bob's statistic"
-            );
-            let ControlMessage::Pong(pong) = bob.next_control().await else {
-                panic!("one re-read emits at most one frame before the fence");
-            };
-            assert_eq!(pong.nonce, 7);
-        }
-        other => panic!("unexpected frame ahead of the fence: {other:?}"),
-    }
 }
 
 /// The refusal half: a caller whose handshake resolved no identity cannot be

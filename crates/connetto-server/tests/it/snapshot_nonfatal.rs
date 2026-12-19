@@ -25,9 +25,9 @@ use connetto_server::{
     Position, SnapshotEstimate, SnapshotPage, SnapshotSource, TimelineHistory, loopback,
     pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use subql::backend::CdcEvent;
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tracing::Instrument;
 
 const PG_DDL: &str =
@@ -402,24 +402,23 @@ async fn a_resuming_refusal_is_as_bare_as_a_fresh_one() {
     .with_oplog(oplog)
     .build();
 
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
     let mut first_lsn = None;
-    for id in 1..=4 {
-        let sql = format!(
-            "INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 1.0, {id}, 'row')"
-        );
-        source.execute_sql(&sql).expect("execute dml");
-        while let Some(item) = source.next_item().await.expect("poll source") {
-            let SourceItem::Event(event) = item else {
-                continue;
-            };
-            manager
-                .dispatch_event(&event)
-                .await
-                .expect("dispatch event");
-            if first_lsn.is_none() {
-                first_lsn = event.checkpoint();
-            }
+    for identifier in 1..=4 {
+        let identifier = identifier.to_string();
+        let event = feed.one(orders.insert(&[
+            ("id", &identifier),
+            ("price", "1"),
+            ("quantity", &identifier),
+            ("status", "row"),
+        ]));
+        manager
+            .dispatch_event(&event)
+            .await
+            .expect("dispatch event");
+        if first_lsn.is_none() {
+            first_lsn = event.checkpoint();
         }
     }
     let resume = Cursor::new(

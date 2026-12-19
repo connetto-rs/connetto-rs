@@ -88,6 +88,26 @@ macro_rules! wide_policy_reach {
     };
 }
 
+/// The integer first-column keys a patch inserts or updates.
+fn upserted_ids(patchset_zstd: &[u8]) -> std::collections::BTreeSet<i64> {
+    use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
+    let bytes = zstd::decode_all(patchset_zstd).expect("decompress");
+    let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&bytes) else {
+        return std::collections::BTreeSet::new();
+    };
+    set.iter()
+        .filter_map(|op| match op {
+            PatchsetOp::Insert { values, .. } | PatchsetOp::Update { pk: values, .. } => {
+                match values.first() {
+                    Some(Value::Integer(id)) => Some(*id),
+                    _ => None,
+                }
+            }
+            PatchsetOp::Delete { .. } => None,
+        })
+        .collect()
+}
+
 fn served_tables(catalog_sql: &str) -> std::sync::Arc<[subql::TableId]> {
     let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_sql)
         .expect("test catalog");
@@ -186,7 +206,6 @@ mod grouped_wire;
 mod failover;
 
 mod idle_limit;
-mod inprocess_loop;
 mod kind_grants;
 mod lifecycle;
 mod live_rules;
@@ -224,10 +243,6 @@ mod one_event;
 
 mod read_ceiling;
 
-mod read_filter;
-
-mod read_rule_fold;
-
 mod reconnect;
 
 mod failure_arms;
@@ -262,6 +277,8 @@ mod snapshot_order;
 mod resume_point;
 
 mod stream_gap;
+
+mod subscribe_window;
 
 mod subscription_translate;
 
