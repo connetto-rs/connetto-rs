@@ -15,10 +15,10 @@ use connetto_server::{
     RequestGuard, RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, loopback,
     pg_write_target, subject_set_reach,
 };
+use connetto_test_harness::change_feed::{Change, ChangeFeed};
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{ConnettoDefaults, Fixture};
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 
 use super::share_key_clock::ExpiryClock;
 
@@ -199,18 +199,16 @@ async fn through_pong(client: &mut LoopbackTransport, nonce: u64) -> Vec<Incomin
     }
 }
 
-async fn dispatch(manager: &Manager, statements: &[&str]) {
-    let mut source = PgSqliteEmuSource::open_in_memory(DDL).expect("open change source");
-    for statement in statements {
-        source.execute_sql(statement).expect("execute change");
-        while let Some(item) = source.next_item().await.expect("read changes") {
-            if let SourceItem::Event(event) = item {
-                manager
-                    .dispatch_event(&event)
-                    .await
-                    .expect("dispatch change");
-            }
-        }
+async fn dispatch(
+    manager: &Manager,
+    feed: &mut ChangeFeed,
+    changes: impl IntoIterator<Item = Change>,
+) {
+    for change in changes {
+        manager
+            .dispatch_event(&feed.one(change))
+            .await
+            .expect("dispatch change");
     }
 }
 
@@ -260,11 +258,14 @@ async fn an_expired_subject_loses_its_membership_snapshot_and_live_rows() {
     }
     assert_eq!(replacement, [22]);
 
+    let mut feed = ChangeFeed::default();
+    let items = feed.table("items", &["id"]);
     dispatch(
         &manager,
-        &[
-            "INSERT INTO items VALUES (31, 1, 'expired-late')",
-            "INSERT INTO items VALUES (32, 2, 'retained-late')",
+        &mut feed,
+        [
+            items.insert(&[("id", "31"), ("team_id", "1"), ("label", "expired-late")]),
+            items.insert(&[("id", "32"), ("team_id", "2"), ("label", "retained-late")]),
         ],
     )
     .await;
@@ -322,11 +323,15 @@ async fn a_failed_membership_reseed_refuses_the_subscription_and_removes_its_rou
             _ => None,
         })
         .expect("the surviving policy opens its membership mirror");
+    let mut feed = ChangeFeed::default();
+    let members = feed.table("crew_members", &["team_id", "member"]);
+    let items = feed.table("items", &["id"]);
     dispatch(
         &manager,
-        &[
-            "INSERT INTO crew_members VALUES (3, 'key:b')",
-            "INSERT INTO items VALUES (32, 2, 'late')",
+        &mut feed,
+        [
+            members.insert(&[("team_id", "3"), ("member", "key:b")]),
+            items.insert(&[("id", "32"), ("team_id", "2"), ("label", "late")]),
         ],
     )
     .await;
@@ -367,7 +372,14 @@ async fn a_move_wider_than_a_page_replaces_the_subscription() {
     fixture
         .exec("INSERT INTO crew_members VALUES (3, 'key:b')")
         .await;
-    dispatch(&manager, &["INSERT INTO crew_members VALUES (3, 'key:b')"]).await;
+    let mut feed = ChangeFeed::default();
+    let members = feed.table("crew_members", &["team_id", "member"]);
+    dispatch(
+        &manager,
+        &mut feed,
+        [members.insert(&[("team_id", "3"), ("member", "key:b")])],
+    )
+    .await;
 
     let mut notified = false;
     let mut replacement = Vec::new();

@@ -23,10 +23,10 @@ use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, NoConnector, RuntimeWritableCatalog,
     SessionConfig, SessionManager, loopback, pg_write_target,
 };
+use connetto_test_harness::change_feed::{Change, ChangeFeed, FeedTable};
 use connetto_test_harness::events::await_event;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, SeedSnapshot, WITHHELD_ID};
 use diesel::prelude::*;
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::sync::Mutex;
 
 const PG_DDL: &str =
@@ -109,31 +109,23 @@ async fn target_rows(fixture: &Fixture, id: i64) -> Vec<Order> {
         .collect()
 }
 
-/// Execute `sql` against the emulated backend and route every resulting CDC
-/// event through the manager, which appends it to the oplog and fans it out
-/// to whatever sessions are alive.
-async fn drive(source: &mut PgSqliteEmuSource, manager: &Manager, sql: &str) {
-    source.execute_sql(sql).expect("execute dml");
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&event)
-            .await
-            .expect("dispatch event");
-    }
+async fn drive(feed: &mut ChangeFeed, manager: &Manager, change: Change) {
+    manager
+        .dispatch_event(&feed.one(change))
+        .await
+        .expect("dispatch event");
 }
 
-/// Drive the one row the policy withholds, so a test can assert it never
-/// arrives (R9).
-async fn drive_withheld(source: &mut PgSqliteEmuSource, manager: &Manager) {
+async fn drive_withheld(feed: &mut ChangeFeed, orders: &FeedTable, manager: &Manager) {
     drive(
-        source,
+        feed,
         manager,
-        &format!(
-            "INSERT INTO orders (id, price, quantity, status) VALUES ({WITHHELD_ID}, 1.0, 1, 'withheld')"
-        ),
+        orders.insert(&[
+            ("id", &WITHHELD_ID.to_string()),
+            ("price", "1"),
+            ("quantity", "1"),
+            ("status", "withheld"),
+        ]),
     )
     .await;
 }
@@ -223,7 +215,8 @@ async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
             .expect("build write target"),
     )
     .build();
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let orders = source.table("orders", &["id"]);
     let slot: ServeSlot = Arc::new(Mutex::new(None));
     let offline = Arc::new(AtomicBool::new(false));
 
@@ -255,7 +248,12 @@ async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
     drive(
         &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (10, 1.0, 5, 'before')",
+        orders.insert(&[
+            ("id", "10"),
+            ("price", "1"),
+            ("quantity", "5"),
+            ("status", "before"),
+        ]),
     )
     .await;
     while !live.rows().iter().any(|row| row.id == 10) {
@@ -269,7 +267,12 @@ async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
     drive(
         &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (20, 2.0, 7, 'during')",
+        orders.insert(&[
+            ("id", "20"),
+            ("price", "2"),
+            ("quantity", "7"),
+            ("status", "during"),
+        ]),
     )
     .await;
     offline.store(false, Ordering::Relaxed);
@@ -282,7 +285,7 @@ async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
 
     // Drive the withheld row: whole-table subscription, no predicate, so
     // it would arrive if the policy allowed it.
-    drive_withheld(&mut source, &manager).await;
+    drive_withheld(&mut source, &orders, &manager).await;
     fence(client, 2).await;
     assert!(
         !live.rows().iter().any(|row| row.id == WITHHELD_ID),
@@ -549,7 +552,8 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
             .expect("build write target"),
     )
     .build();
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let orders = source.table("orders", &["id"]);
     let slot: ServeSlot = Arc::new(Mutex::new(None));
 
     // First run: a file-backed replica, one live query, one synced row. The
@@ -580,7 +584,12 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
     drive(
         &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (40, 4.0, 4, 'first-run')",
+        orders.insert(&[
+            ("id", "40"),
+            ("price", "4"),
+            ("quantity", "4"),
+            ("status", "first-run"),
+        ]),
     )
     .await;
     while !live.rows().iter().any(|row| row.id == 40) {
@@ -598,7 +607,12 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
     drive(
         &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (50, 5.0, 6, 'while-down')",
+        orders.insert(&[
+            ("id", "50"),
+            ("price", "5"),
+            ("quantity", "6"),
+            ("status", "while-down"),
+        ]),
     )
     .await;
 
@@ -640,7 +654,7 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
 
     // Drive the withheld row: whole-table subscription, no predicate, so
     // it would arrive if the policy allowed it.
-    drive_withheld(&mut source, &manager).await;
+    drive_withheld(&mut source, &orders, &manager).await;
     fence(&client, 2).await;
     assert!(
         !live.rows().iter().any(|row| row.id == WITHHELD_ID),

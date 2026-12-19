@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use connetto_server::Oplog;
 use connetto_server::durable::{DurableHost, DurableHostError, Folded, PgDurableStore, Settled};
 use connetto_test_harness::Fixture;
+use connetto_test_harness::change_feed::ChangeFeed;
 use subql::{
     DurableError, DurableFailure, DurableFailureCause, PgChangeEvent, PgCommit, PgCommitPosition,
     PgLsn, PgXid,
@@ -17,17 +18,11 @@ use super::durable_store::{commit, fresh, major_of};
 
 /// An insert into `items` of `(id, cost)` at `ordinal` of the transaction `commit` closes.
 pub(super) fn insert(commit: PgCommit, ordinal: u64, id: i32, cost: i32) -> PgChangeEvent {
-    let mut data = pg_walstream::RowData::with_capacity(2);
-    data.push(
-        std::sync::Arc::from("id"),
-        pg_walstream::ColumnValue::text(&id.to_string()),
-    );
-    data.push(
-        std::sync::Arc::from("cost"),
-        pg_walstream::ColumnValue::text(&cost.to_string()),
-    );
-    let change =
-        pg_walstream::ChangeEvent::insert("public", "items", 0, data, pg_walstream::Lsn::new(1));
+    let mut feed = ChangeFeed::default();
+    let items = feed.table("items", &["id"]);
+    let change = feed
+        .one(items.insert(&[("id", &id.to_string()), ("cost", &cost.to_string())]))
+        .into_change();
     let at = commit.position();
     PgChangeEvent::new(
         change,

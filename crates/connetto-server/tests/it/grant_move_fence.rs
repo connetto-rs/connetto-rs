@@ -15,11 +15,10 @@ use connetto_server::{
     SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, TermSeedRead, loopback,
     pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{ConnettoDefaults, Fixture};
-use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgSqliteEmuSource};
-
-use super::reconnect::one_change;
+use subql::{PgChangeEvent, PgCommitPosition, PgLsn};
 
 const DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, team INT, label TEXT); \
     CREATE TABLE members (id INT PRIMARY KEY, team INT, subject TEXT); \
@@ -206,17 +205,11 @@ fn cursor_around(grant: &PgChangeEvent, held: bool) -> Vec<u8> {
 /// The subscriptions told of a permission change, with its reason, when `grant` is dispatched after their snapshots, read up to the live patch of a later change to the plain table.
 async fn resends_after_grant(held: bool) -> Vec<(String, FullResyncReason)> {
     let fixture = Fixture::acquire().await;
-    let mut source = PgSqliteEmuSource::open_in_memory(DDL).expect("open change source");
-    let grant = one_change(
-        &mut source,
-        "INSERT INTO item_grants VALUES (1, 7, 'key:a')",
-    )
-    .await;
-    let later = one_change(
-        &mut source,
-        "INSERT INTO plain VALUES (91, 'dispatch-fence')",
-    )
-    .await;
+    let mut feed = ChangeFeed::default();
+    let grants = feed.table("item_grants", &["id"]);
+    let plain = feed.table("plain", &["id"]);
+    let grant = feed.one(grants.insert(&[("id", "1"), ("team", "7"), ("subject", "key:a")]));
+    let later = feed.one(plain.insert(&[("id", "91"), ("label", "dispatch-fence")]));
     let manager = manager(
         &fixture,
         FencedPage {

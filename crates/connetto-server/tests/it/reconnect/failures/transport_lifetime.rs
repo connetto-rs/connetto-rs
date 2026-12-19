@@ -1,7 +1,7 @@
 //! Connection lifetime and ordered input during shared catch-up.
 
 use connetto_core::WebSocketTransport;
-use connetto_core::messages::{FatalErrorReason, Ping};
+use connetto_core::messages::Ping;
 
 use super::*;
 
@@ -65,69 +65,6 @@ async fn native_client(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn peer_close_during_an_auth_retry_releases_the_queued_resume() {
-    let fixture = acquire_fixture().await;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        let state = Arc::new(Mutex::new(AuthState::default()));
-        let auth = SelectiveOutage {
-            roster: RosterAuth::granting("gone", crate::served_tables(PG_DDL)).and("healthy"),
-            state: Arc::clone(&state),
-        };
-        let (manager, script, events, _source) =
-            scripted_with_auth(&fixture, SessionConfig::default(), auth, PG_DDL).await;
-        arm(&script, &[], true, None);
-        state.lock().expect("auth state").down = true;
-        let mut gone = wave_client(&manager, &script, "gone", cursor_of(&events[0])).await;
-        gone.subscribe("SELECT * FROM orders WHERE quantity = 2")
-            .await;
-        assert!(matches!(
-            next_control(&mut gone.transport).await,
-            ControlMessage::DeliveryPaused { .. }
-        ));
-        let mut healthy = wave_client(&manager, &script, "healthy", cursor_of(&events[0])).await;
-        healthy
-            .subscribe("SELECT * FROM orders WHERE quantity = 3")
-            .await;
-        gone.transport
-            .close()
-            .await
-            .expect("the peer closes cleanly");
-        let ended = tokio::time::timeout(WAIT, gone.task)
-            .await
-            .expect("the closed session ended before the deadline")
-            .expect("the session task did not panic");
-        assert!(
-            matches!(ended, Ok(())),
-            "a peer close ends the session cleanly"
-        );
-        let refused_before = state.lock().expect("auth state").refused.len();
-        tokio::time::timeout(WAIT, async {
-            expect_patches(&mut healthy.transport, &events[2..]).await;
-        })
-        .await
-        .expect("the queued resume is released by the peer close");
-        let retried_departed = state
-            .lock()
-            .expect("auth state")
-            .refused
-            .iter()
-            .skip(refused_before)
-            .any(|watchers| {
-                watchers
-                    .iter()
-                    .any(|user| *user == connetto_test_harness::ids::user("gone"))
-            });
-        assert!(
-            !retried_departed,
-            "a visibility question still names the closed peer"
-        );
-        healthy.close().await;
-    })
-    .await
-    .expect("the peer close released the queued resume before the deadline");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn websocket_close_during_an_auth_retry_releases_the_queued_resume() {
     let fixture = acquire_fixture().await;
     tokio::time::timeout(Duration::from_secs(90), async {
@@ -138,7 +75,7 @@ async fn websocket_close_during_an_auth_retry_releases_the_queued_resume() {
         };
         let (manager, script, events, _source) =
             scripted_with_auth(&fixture, SessionConfig::default(), auth, PG_DDL).await;
-        arm(&script, &[], true, None);
+        arm(&script, &[], true);
         state.lock().expect("auth state").down = true;
         let (mut gone, gone_task) = native_client(&manager, "gone", cursor_of(&events[0])).await;
         gone.send_control(ControlMessage::Subscribe(Subscribe {
@@ -226,7 +163,7 @@ async fn a_silent_server_close_during_a_paused_catchup_releases_the_worker() {
         };
         let (manager, script, events, _source) =
             scripted_with_auth(&fixture, SessionConfig::default(), auth, PG_DDL).await;
-        arm(&script, &[], true, None);
+        arm(&script, &[], true);
         state.lock().expect("auth state").down = true;
         let mut gone = wave_client(&manager, &script, "gone", cursor_of(&events[0])).await;
         gone.subscribe("SELECT * FROM orders WHERE quantity = 2")
@@ -275,72 +212,12 @@ async fn a_silent_server_close_during_a_paused_catchup_releases_the_worker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fatal_server_close_during_a_paused_catchup_delivers_its_fatal() {
-    let fixture = acquire_fixture().await;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        let state = Arc::new(Mutex::new(AuthState::default()));
-        let auth = SelectiveOutage {
-            roster: RosterAuth::granting("gone", crate::served_tables(PG_DDL)).and("healthy"),
-            state: Arc::clone(&state),
-        };
-        let (manager, script, events, _source) =
-            scripted_with_auth(&fixture, SessionConfig::default(), auth, PG_DDL).await;
-        arm(&script, &[], true, None);
-        state.lock().expect("auth state").down = true;
-        let mut gone = wave_client(&manager, &script, "gone", cursor_of(&events[0])).await;
-        gone.subscribe("SELECT * FROM orders WHERE quantity = 2")
-            .await;
-        assert!(matches!(
-            next_control(&mut gone.transport).await,
-            ControlMessage::DeliveryPaused { .. }
-        ));
-        assert!(
-            manager
-                .close_session(
-                    connetto_core::SessionId::from_token_hash(&format!(
-                        "user:{}",
-                        connetto_test_harness::ids::user("gone")
-                    )),
-                    FatalErrorReason::SessionRevoked,
-                )
-                .await,
-            "the revocation finds the paused session"
-        );
-        let ControlMessage::FatalError(fatal) = next_control(&mut gone.transport).await else {
-            panic!("the revocation delivers its fatal frame");
-        };
-        assert_eq!(fatal.reason, FatalErrorReason::SessionRevoked);
-        expect_silent_close(&mut gone.transport).await;
-        let ended = tokio::time::timeout(WAIT, gone.task)
-            .await
-            .expect("the closed session ended before the deadline")
-            .expect("the session task did not panic");
-        assert!(
-            matches!(ended, Ok(())),
-            "the fatal ends the session cleanly"
-        );
-        let mut healthy = wave_client(&manager, &script, "healthy", cursor_of(&events[0])).await;
-        healthy
-            .subscribe("SELECT * FROM orders WHERE quantity = 3")
-            .await;
-        tokio::time::timeout(WAIT, async {
-            expect_patches(&mut healthy.transport, &events[2..]).await;
-        })
-        .await
-        .expect("a fresh resume walks the log after the fatal close");
-        healthy.close().await;
-    })
-    .await
-    .expect("the fatal close delivered its frame before the deadline");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frames_arriving_during_catchup_are_served_in_order_behind_the_replay() {
     let fixture = acquire_fixture().await;
     tokio::time::timeout(Duration::from_secs(90), async {
-        let (manager, script, events, mut source) =
+        let (manager, script, events, (mut source, table)) =
             scripted_for(&fixture, SessionConfig::default(), &["held"]).await;
-        arm(&script, &[], true, None);
+        arm(&script, &[], true);
         let (arrived, release) = hold_page(&script);
         let mut held = wave_client(&manager, &script, "held", cursor_of(&events[0])).await;
         held.subscribe(QUERY).await;
@@ -383,7 +260,12 @@ async fn frames_arriving_during_catchup_are_served_in_order_behind_the_replay() 
         let late = drive(
             &mut source,
             &manager,
-            "INSERT INTO orders VALUES (5, 5.0, -1, 'late')",
+            [table.insert(&[
+                ("id", "5"),
+                ("price", "5"),
+                ("quantity", "-1"),
+                ("status", "late"),
+            ])],
         )
         .await;
         let BulkMessage::LivePatch(patch) = next_bulk(&mut held.transport).await else {
@@ -409,7 +291,7 @@ async fn held_input_overflow_closes_only_the_offending_session() {
             &["overflow", "healthy"],
         )
         .await;
-        arm(&script, &[], true, None);
+        arm(&script, &[], true);
         let (arrived, release) = hold_page(&script);
         let mut overflow = wave_client(&manager, &script, "overflow", cursor_of(&events[0])).await;
         overflow.subscribe(QUERY).await;

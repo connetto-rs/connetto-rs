@@ -48,6 +48,8 @@ subql = { workspace = true, features = [
 pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", default-features = false, features = [
   "std",
 ] }
+# Row events of the change feed tests build in place of a replication stream.
+pg_walstream = "0.11"
 anyhow.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "io-std"] }

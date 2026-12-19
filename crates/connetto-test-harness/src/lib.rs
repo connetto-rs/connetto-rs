@@ -49,6 +49,7 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::task::JoinHandle;
 
 pub mod android_phone;
+pub mod change_feed;
 pub mod demo;
 pub mod events;
 pub mod fanout;
@@ -866,7 +867,7 @@ fn uuid_like() -> String {
 
 /// `event` re-stamped as a change of the transaction `at` names, keeping its place in that transaction.
 ///
-/// The emulated source counts positions and transaction ids from zero, which no real read can place, so a test that reads the fixture's Postgres stamps each emulated transaction with [`Fixture::commit_now`].
+/// A [`change_feed::ChangeFeed`] counts positions and transaction ids from zero, which no real read can place, so a test that reads the fixture's Postgres stamps each built transaction with [`Fixture::commit_now`].
 #[must_use]
 pub fn committed_at(event: PgChangeEvent, at: (PgLsn, PgXid)) -> PgChangeEvent {
     let (commit_lsn, xid) = at;

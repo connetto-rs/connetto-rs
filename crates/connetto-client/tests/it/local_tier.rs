@@ -69,8 +69,8 @@ super::support::live_spec!(
         .select((orders::id, notes::body))
         .order(orders::id)
 );
+use connetto_test_harness::change_feed::ChangeFeed;
 use sqlite_diff_rs::{PatchSet, SimpleTable};
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::net::{TcpListener, TcpStream};
 
 const PG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT);";
@@ -719,16 +719,12 @@ async fn mixed_row_query_subscribes_synced_tables_whole() {
 
     // A server-side orders row arrives as a live patch through the
     // whole-table subscription and completes the join.
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    source
-        .execute_sql("INSERT INTO orders (id, quantity) VALUES (1, 5)")
-        .expect("emu insert");
-    while let Some(item) = source.next_item().await.expect("poll event") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager.dispatch_event(&event).await.expect("dispatch");
-    }
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
+    manager
+        .dispatch_event(&feed.one(orders.insert(&[("id", "1"), ("quantity", "5")])))
+        .await
+        .expect("dispatch");
     loop {
         if joined.rows() == vec![(1_i64, "attached".to_owned())] {
             break;
@@ -765,17 +761,12 @@ async fn mixed_row_query_subscribes_synced_tables_whole() {
         .await
         .expect("gate not locked")
         .expect("seed withheld note");
-    source
-        .execute_sql(&format!(
-            "INSERT INTO orders (id, quantity) VALUES ({WITHHELD_ID}, 1)"
-        ))
-        .expect("withheld emu insert");
-    while let Some(item) = source.next_item().await.expect("poll event") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager.dispatch_event(&event).await.expect("dispatch");
-    }
+    manager
+        .dispatch_event(
+            &feed.one(orders.insert(&[("id", &WITHHELD_ID.to_string()), ("quantity", "1")])),
+        )
+        .await
+        .expect("dispatch");
     client.ping(9).await.expect("ping");
     wait_broadcast_strict(&mut events, |e| matches!(e, ClientEvent::Pong { nonce: 9 })).await;
     assert!(

@@ -18,12 +18,13 @@ use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{
     ConnettoReadSetup, ManagerBuilder, Materializer, PageSpec, RuntimeWritableCatalog,
-    SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, loopback, pg_write_target,
+    SnapshotEstimate, SnapshotPage, SnapshotSource, loopback, pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use subql::backend::{Postgres, ScalarFamily, Value as PgValue};
 use subql::reexec::{AsyncConnector, FailureClass, ReadQuery, RowPage, Snapshot as ConnectorRead};
-use subql::{CdcSource, PgCommitPosition, PgLsn, PgSnapshotFence, PgSqliteEmuSource, SourceItem};
+use subql::{PgCommitPosition, PgLsn, PgSnapshotFence};
 
 const PG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);";
 
@@ -37,12 +38,12 @@ struct QueuedConnector {
 /// A canned answer and the fence of the moment it stands for.
 type Canned<V> = (V, Option<PgSnapshotFence>);
 
-/// A read taken before every emulated change, whose commits all start past WAL position 1.
+/// A read preceding every transaction in the change feed.
 fn before_every_change() -> Option<PgSnapshotFence> {
     PgSnapshotFence::parse("1:1:", PgLsn(1))
 }
 
-/// A read taken after every emulated change: it sees the emulator's small transaction ids and ends past its positions.
+/// A read covering every transaction in the change feed.
 fn after_every_change() -> Option<PgSnapshotFence> {
     PgSnapshotFence::parse("1000000:1000000:", PgLsn(1 << 40))
 }
@@ -141,8 +142,6 @@ impl SnapshotSource for NoSnapshot {
     }
 }
 
-type Manager = SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults, QueuedConnector>;
-
 async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
     match transport.recv().await.expect("recv frame") {
         Some(IncomingFrame::Control(msg)) => msg,
@@ -170,19 +169,6 @@ fn aggregate_value(msg: ControlMessage) -> i64 {
             integer(&update)
         }
         other => panic!("expected aggregate update, got {other:?}"),
-    }
-}
-
-async fn drive(source: &mut PgSqliteEmuSource, manager: &Manager, sql: &str) {
-    source.execute_sql(sql).expect("execute dml");
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&event)
-            .await
-            .expect("dispatch event");
     }
 }
 
@@ -247,19 +233,19 @@ async fn reexec_bootstraps_folds_and_retriggers() {
     assert_eq!(columns.columns.len(), 1);
     assert_eq!(aggregate_value(next_control(&mut client).await), 10);
 
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-
-    // A lower value folds in-process: the connector is not consulted.
-    drive(
-        &mut source,
-        &manager,
-        "INSERT INTO orders (id, amount) VALUES (1, 5)",
-    )
-    .await;
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
+    manager
+        .dispatch_event(&feed.one(orders.insert(&[("id", "1"), ("amount", "5")])))
+        .await
+        .expect("dispatch insert");
     assert_eq!(aggregate_value(next_control(&mut client).await), 5);
 
     // Deleting the current extreme forces a re-execution through the connector.
-    drive(&mut source, &manager, "DELETE FROM orders WHERE id = 1").await;
+    manager
+        .dispatch_event(&feed.one(orders.delete(&[("id", "1"), ("amount", "5")])))
+        .await
+        .expect("dispatch delete");
     assert_eq!(aggregate_value(next_control(&mut client).await), 20);
 
     client.close().await.expect("close client");
@@ -270,8 +256,6 @@ async fn reexec_bootstraps_folds_and_retriggers() {
 async fn maximum_timestamptz_uses_replica_text() {
     const DDL: &str = "CREATE TABLE aggregate_stamps (id INT PRIMARY KEY, observed TIMESTAMPTZ);";
     const SEED: &str = "INSERT INTO aggregate_stamps VALUES (1, '2026-09-23 15:42:07.957522+02'), (2, '2026-09-22 13:42:07.957522+00')";
-    // The same rows in the text the replica stores an instant as.
-    const REPLICA_SEED: &str = "INSERT INTO aggregate_stamps VALUES (1, '2026-09-23 13:42:07.957522+00:00'), (2, '2026-09-22 13:42:07.957522+00:00')";
     let fixture = Fixture::acquire().await;
     fixture
         .exec("DROP TABLE IF EXISTS aggregate_stamps CASCADE")
@@ -322,25 +306,22 @@ async fn maximum_timestamptz_uses_replica_text() {
             )]],
         }
     );
-    let mut source = PgSqliteEmuSource::open_in_memory(DDL).expect("source");
-    source.execute_sql(REPLICA_SEED).expect("seed source");
-    source.drain().expect("drain source");
+    let mut feed = ChangeFeed::default();
+    let stamps = feed.table("aggregate_stamps", &["id"]);
+    feed.commit([
+        stamps.insert(&[("id", "1"), ("observed", "2026-09-23 13:42:07.957522+00")]),
+        stamps.insert(&[("id", "2"), ("observed", "2026-09-22 13:42:07.957522+00")]),
+    ]);
     fixture
         .exec("DELETE FROM aggregate_stamps WHERE id = 1")
         .await;
-    source
-        .execute_sql("DELETE FROM aggregate_stamps WHERE id = 1")
-        .expect("delete extreme");
     let committed = fixture.commit_now().await;
-    while let Some(item) = source.next_item().await.expect("source item") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&connetto_test_harness::committed_at(event, committed))
-            .await
-            .expect("dispatch");
-    }
+    let event =
+        feed.one(stamps.delete(&[("id", "1"), ("observed", "2026-09-23 13:42:07.957522+00")]));
+    manager
+        .dispatch_event(&connetto_test_harness::committed_at(event, committed))
+        .await
+        .expect("dispatch");
     let ControlMessage::AggregateUpdate(answer) = client.next_control().await else {
         panic!("expected reexecuted timestamp");
     };

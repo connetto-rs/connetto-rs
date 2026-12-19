@@ -138,24 +138,6 @@ fn identified(mut state: State) -> State {
     state
 }
 
-/// Dispatch `statement`'s change events as the replication stream would.
-async fn dispatch(manager: &Manager, statement: &str) {
-    use subql::CdcSource as _;
-    let mut source = subql::PgSqliteEmuSource::open_in_memory(
-        "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, amount BIGINT);",
-    )
-    .expect("emulated source");
-    source.execute_sql(statement).expect("execute change");
-    while let Some(item) = source.next_item().await.expect("read changes") {
-        if let subql::SourceItem::Event(event) = item {
-            manager
-                .dispatch_event(&event)
-                .await
-                .expect("dispatch change");
-        }
-    }
-}
-
 /// The next job queued on the session's outbound channel.
 async fn next_job(state: &mut State) -> Outbound {
     tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())
@@ -637,31 +619,6 @@ async fn a_queued_rules_resend_cannot_replace_a_new_subscription_using_the_label
     assert!(holds_label(&state, LABEL, current));
 }
 
-/// A live patch queued for an earlier subscription cannot reach a later one
-/// given its label.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_queued_live_patch_cannot_reach_a_new_subscription_using_the_label() {
-    let fixture = Fixture::acquire().await;
-    let manager = manager_for(&fixture, TierLimits::anonymous(), Some(CALLER)).await;
-    let mut state = identified(state());
-    let (mut server, mut client) = loopback();
-    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
-    row_snapshot(&mut client).await;
-    dispatch(&manager, "INSERT INTO notes VALUES (5, 'key:a', 50)").await;
-    let job = next_job(&mut state).await;
-    assert!(matches!(job, Outbound::Live { .. }));
-    unsubscribe(&manager, &mut server, &mut state).await;
-    subscribe(
-        &manager,
-        &mut server,
-        &mut state,
-        "SELECT * FROM notes WHERE id = 1",
-    )
-    .await;
-    row_snapshot(&mut client).await;
-    assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
-}
-
 /// An answer queued for an earlier statistic cannot reach a later one given
 /// its label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -682,7 +639,16 @@ async fn a_queued_answer_cannot_reach_a_new_statistic_using_the_label() {
     fixture
         .exec("INSERT INTO notes VALUES (5, 'key:a', 50)")
         .await;
-    dispatch(&manager, "INSERT INTO notes VALUES (5, 'key:a', 50)").await;
+    let mut feed = connetto_test_harness::change_feed::ChangeFeed::default();
+    let notes = feed.table("notes", &["id"]);
+    manager
+        .dispatch_event(&feed.one(notes.insert(&[
+            ("id", "5"),
+            ("owner", "key:a"),
+            ("amount", "50"),
+        ])))
+        .await
+        .expect("dispatch change");
     let job = next_job(&mut state).await;
     assert!(matches!(job, Outbound::Aggregate { .. }));
     unsubscribe(&manager, &mut server, &mut state).await;

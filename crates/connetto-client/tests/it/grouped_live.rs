@@ -14,6 +14,7 @@ use connetto_server::{
     RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, WebSocketTransport,
     pg_write_target,
 };
+use connetto_test_harness::change_feed::{Change, ChangeFeed};
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, committed_at};
 use diesel::prelude::*;
 
@@ -42,7 +43,6 @@ super::support::live_spec!(
             .select((orders::id, orders::status))
     )
 );
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 use tokio::net::{TcpListener, TcpStream};
 
 const PG_DDL: &str = "-- connetto:major 1\nCREATE TABLE orders (id INT PRIMARY KEY, status TEXT);";
@@ -146,24 +146,12 @@ fn by_status() -> impl diesel::query_builder::Query<
         .select((orders::status, diesel::dsl::count_star()))
 }
 
-/// Run `sql` on the emulated source and dispatch every event it produced.
-async fn apply(
-    fixture: &Fixture,
-    source: &mut PgSqliteEmuSource,
-    manager: &Arc<Manager>,
-    sql: &str,
-) {
-    source.execute_sql(sql).expect("execute dml");
+async fn apply(fixture: &Fixture, feed: &mut ChangeFeed, manager: &Arc<Manager>, change: Change) {
     let at = fixture.commit_now().await;
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&committed_at(event, at))
-            .await
-            .expect("dispatch");
-    }
+    manager
+        .dispatch_event(&committed_at(feed.one(change), at))
+        .await
+        .expect("dispatch");
 }
 
 /// Await the next map change, bounded so a wedged path fails, not hangs.
@@ -225,12 +213,13 @@ async fn a_grouped_watch_maintains_one_entry_per_group() {
     assert!(groups.as_of_secs().is_some(), "the map carries its as-of");
 
     // A fold delta moves the existing entry.
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let orders = source.table("orders", &["id"]);
     apply(
         &fixture,
         &mut source,
         &manager,
-        "INSERT INTO orders VALUES (4, 'open')",
+        orders.insert(&[("id", "4"), ("status", "open")]),
     )
     .await;
     next_change(&mut groups).await;
@@ -241,7 +230,7 @@ async fn a_grouped_watch_maintains_one_entry_per_group() {
         &fixture,
         &mut source,
         &manager,
-        "INSERT INTO orders VALUES (100, 'done')",
+        orders.insert(&[("id", "100"), ("status", "done")]),
     )
     .await;
     next_change(&mut groups).await;
@@ -255,7 +244,7 @@ async fn a_grouped_watch_maintains_one_entry_per_group() {
         &fixture,
         &mut source,
         &manager,
-        "DELETE FROM orders WHERE id = 100",
+        orders.delete(&[("id", "100"), ("status", "done")]),
     )
     .await;
     next_change(&mut groups).await;
@@ -403,12 +392,13 @@ async fn a_row_shaped_watch_replaces_the_answer_whole() {
     // against the fixture, whose data moved the same way, and the answer is
     // replaced whole.
     fixture.exec("INSERT INTO orders VALUES (100, 'z')").await;
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut source = ChangeFeed::default();
+    let orders = source.table("orders", &["id"]);
     apply(
         &fixture,
         &mut source,
         &manager,
-        "INSERT INTO orders VALUES (100, 'z')",
+        orders.insert(&[("id", "100"), ("status", "z")]),
     )
     .await;
     tokio::time::timeout(Duration::from_secs(5), top.changed())

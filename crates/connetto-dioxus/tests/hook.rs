@@ -24,6 +24,7 @@ use connetto_server::{
     ConnettoReadSetup, ManagerBuilder, Materializer, PageSpec, RuntimeWritableCatalog,
     SnapshotEstimate, SnapshotPage, SnapshotSource, WebSocketTransport, pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::*;
 use dioxus::prelude::*;
@@ -31,7 +32,7 @@ use subql::backend::{Postgres, ScalarFamily, Value as PgValue};
 use subql::reexec::{
     AsyncConnector, FailureClass, ReadQuery, RowPage, ScalarRowError, Snapshot as ConnectorRead,
 };
-use subql::{CdcSource, PgCommitPosition, PgLsn, PgSnapshotFence, PgSqliteEmuSource, SourceItem};
+use subql::{PgCommitPosition, PgLsn, PgSnapshotFence};
 use tokio::net::TcpListener;
 
 fn test_verifier() -> Arc<dyn HandshakeAuthority> {
@@ -356,20 +357,16 @@ async fn use_live_renders_and_follows_cdc() {
     // aggregate without asking the policy at all (session.rs, delta aggregates are
     // global by construction since subql refuses an aggregator on a policy-bearing
     // table).
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    source
-        .execute_sql("INSERT INTO orders (id, quantity) VALUES (1, 5)")
-        .expect("emu insert");
-    source
-        .execute_sql(&format!(
-            "INSERT INTO orders (id, quantity) VALUES ({WITHHELD_ID}, 1)",
-        ))
-        .expect("emu insert withheld");
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager.dispatch_event(&event).await.expect("dispatch");
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
+    for change in [
+        orders.insert(&[("id", "1"), ("quantity", "5")]),
+        orders.insert(&[("id", &WITHHELD_ID.to_string()), ("quantity", "1")]),
+    ] {
+        manager
+            .dispatch_event(&feed.one(change))
+            .await
+            .expect("dispatch");
     }
     render_until(&mut vdom, |html| {
         html.contains("rows:1") && html.contains("count:Some(2)")

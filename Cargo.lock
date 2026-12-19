@@ -1603,7 +1603,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2",
- "sql-values",
  "sqlite-diff-rs",
  "sqlite-wasm-rs",
  "sqlparser",
@@ -2119,6 +2118,7 @@ dependencies = [
  "openidconnect",
  "parking_lot 0.12.5",
  "pg2sqlite",
+ "pg_walstream",
  "reqwest 0.13.5",
  "ring",
  "rosetta-utc 0.2.0",
@@ -7762,7 +7762,6 @@ name = "pg2sqlite"
 version = "0.1.0"
 source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#275541fa3f214dd02d6d423edb802a1ce8296b3b"
 dependencies = [
- "diesel",
  "pg2sqlite-runtime",
  "recursive",
  "sql-traits",
@@ -10906,14 +10905,12 @@ dependencies = [
  "ciborium-io",
  "diesel",
  "diesel-async",
- "diesel-dynamic-schema",
  "diesel-sqlite-session",
  "futures-util",
  "hashbrown 0.16.1",
  "lz4",
  "maxwell-cdc",
  "parking_lot 0.12.5",
- "pg2sqlite",
  "pg_diesel",
  "pg_walstream",
  "postcard",

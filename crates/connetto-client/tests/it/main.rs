@@ -81,8 +81,6 @@ mod local_import;
 
 mod local_tier;
 
-mod loop_emu;
-
 mod mismatch_recovery;
 
 mod mutation_replay;

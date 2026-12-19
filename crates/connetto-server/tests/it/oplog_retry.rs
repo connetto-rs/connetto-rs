@@ -23,16 +23,14 @@ use connetto_server::{
     RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, Unseen, UnseenIds,
     pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::ids;
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, RosterAuth, committed_at};
 use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
-use subql::{
-    CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgSqliteEmuSource, PgXid,
-    SourceItem,
-};
+use subql::{CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgXid, SourceItem};
 
 const DDL: &str = "CREATE TABLE counts (id INT PRIMARY KEY, n INT)";
 const SQLITE_DDL: &str = "CREATE TABLE counts (id INTEGER PRIMARY KEY, n INTEGER);";
@@ -256,15 +254,27 @@ impl CdcSource for Replay {
     }
 }
 
-/// The insert event the emulator stamps for `sql`.
-fn emu_event(source: &mut PgSqliteEmuSource, sql: &str) -> PgChangeEvent {
-    source.execute_sql(sql).expect("execute dml");
-    source
-        .drain()
-        .expect("drain emu")
-        .into_iter()
-        .find_map(SourceItem::into_event)
-        .expect("the event")
+/// A client holding the seeded count of `counts` and one holding its rows, both settled.
+async fn subscribers(manager: &Arc<Manager>) -> (Client, Client) {
+    let mut computed = connect_to(manager);
+    computed
+        .handshake_with("computed", &format!("user:{}", ids::user("reader")))
+        .await;
+    computed
+        .subscribe("total", "SELECT COUNT(*) FROM counts")
+        .await;
+    computed.expect_aggregate_columns("total").await;
+    let ControlMessage::AggregateUpdate(seed) = computed.next_control().await else {
+        panic!("expected the count seed");
+    };
+    assert_eq!(super::reexec::integer(&seed), 0);
+
+    let mut rows = connect_to(manager);
+    rows.handshake_with("rows", &format!("user:{}", ids::user("watcher")))
+        .await;
+    rows.subscribe("live", "SELECT * FROM counts").await;
+    rows.expect_snapshot("live").await;
+    (computed, rows)
 }
 
 /// Nothing more reaches a client for half a second.
@@ -324,21 +334,7 @@ async fn a_refused_append_is_retried_with_the_held_record() {
                 pool,
             );
 
-            let mut computed = connect_to(&manager);
-            computed.handshake_with("computed", &format!("user:{}", ids::user("reader"))).await;
-            computed
-                .subscribe("total", "SELECT COUNT(*) FROM counts")
-                .await;
-            computed.expect_aggregate_columns("total").await;
-            let ControlMessage::AggregateUpdate(seed) = computed.next_control().await else {
-                panic!("expected the count seed");
-            };
-            assert_eq!(super::reexec::integer(&seed), 0);
-
-            let mut rows = connect_to(&manager);
-            rows.handshake_with("rows", &format!("user:{}", ids::user("watcher"))).await;
-            rows.subscribe("live", "SELECT * FROM counts").await;
-            rows.expect_snapshot("live").await;
+            let (mut computed, mut rows) = subscribers(&manager).await;
 
             // The row commits before the stream plays it, so the re-read and the seed
             // agree on what the database holds.
@@ -346,9 +342,10 @@ async fn a_refused_append_is_retried_with_the_held_record() {
                 .exec("INSERT INTO counts (id, n) VALUES (10, 10)")
                 .await;
             let at = fixture.commit_now().await;
-            let mut source = PgSqliteEmuSource::open_in_memory(DDL).expect("open emu source");
+            let mut feed = ChangeFeed::default();
+            let counts = feed.table("counts", &["id"]);
             let event = committed_at(
-                emu_event(&mut source, "INSERT INTO counts (id, n) VALUES (10, 10)"),
+                feed.one(counts.insert(&[("id", "10"), ("n", "10")])),
                 at,
             );
 
@@ -425,33 +422,18 @@ async fn a_stream_that_resumes_past_a_held_event_drops_what_it_owed() {
         pool.clone(),
     );
 
-    let reader = format!("user:{}", ids::user("reader"));
-    let mut computed = connect_to(&manager);
-    computed.handshake_with("computed", &reader).await;
-    computed
-        .subscribe("total", "SELECT COUNT(*) FROM counts")
-        .await;
-    computed.expect_aggregate_columns("total").await;
-    let ControlMessage::AggregateUpdate(seed) = computed.next_control().await else {
-        panic!("expected the count seed");
-    };
-    assert_eq!(super::reexec::integer(&seed), 0);
-
-    let mut rows = connect_to(&manager);
-    rows.handshake_with("rows", &format!("user:{}", ids::user("watcher")))
-        .await;
-    rows.subscribe("live", "SELECT * FROM counts").await;
-    rows.expect_snapshot("live").await;
+    let (mut computed, mut rows) = subscribers(&manager).await;
 
     // The first event's row is not in Postgres, but its fold still lands in the
     // engine's store. Only its row patch and oplog record are owed and dropped.
     let at_first = fixture.commit_now().await;
-    let mut source = PgSqliteEmuSource::open_in_memory(DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let counts = feed.table("counts", &["id"]);
     let first = committed_at(
-        emu_event(&mut source, "INSERT INTO counts (id, n) VALUES (10, 10)"),
+        feed.one(counts.insert(&[("id", "10"), ("n", "10")])),
         at_first,
     );
-    let second = emu_event(&mut source, "INSERT INTO counts (id, n) VALUES (20, 20)");
+    let second = feed.one(counts.insert(&[("id", "20"), ("n", "20")]));
     // The resumed attempt stamps its event after the second row commits, so the
     // log assertion reads the position from the drive.
     let second_position: Arc<Mutex<Option<PgCommitPosition>>> = Arc::new(Mutex::new(None));

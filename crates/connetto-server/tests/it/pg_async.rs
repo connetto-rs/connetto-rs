@@ -27,6 +27,7 @@ use connetto_server::{
     SnapshotEstimate, SnapshotPage, SnapshotSource, UnseenIds, loopback, pg_write_target,
     split_snapshot_cursor,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::{ExpressionMethods, QueryDsl, Queryable, Selectable, SelectableHelper};
 use diesel::{Connection, SqliteConnection, sql_query};
@@ -34,9 +35,7 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
-use subql::{
-    CdcSource, PgCommit, PgCommitPosition, PgLsn, PgSqliteEmuSource, PgXid, Seen, SourceItem,
-};
+use subql::{PgCommit, PgCommitPosition, PgLsn, PgXid, Seen};
 
 use super::writer_shared::{PG_DDL, insert_changeset};
 
@@ -475,36 +474,41 @@ async fn pg_oplog_appends_and_reads_back() {
     let oplog = PgOplog::new(pool.clone(), 2, OplogConfig::default());
     oplog.provision_major().await.expect("provision major");
 
-    // Turn insert, update, and delete events from the emulator into oplog
-    // records and append each. The emulator now stamps monotonic LSNs, so no
-    // test-side stamping is needed.
     let mat = Materializer::builder(ORDERS_PG_DDL)
         .build()
         .expect("build materializer");
-    let mut source = PgSqliteEmuSource::open_in_memory(ORDERS_PG_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
+    let initial = [
+        ("id", "1"),
+        ("price", "9.5"),
+        ("quantity", "3"),
+        ("status", "paid"),
+    ];
+    let updated = [
+        ("id", "1"),
+        ("price", "9.5"),
+        ("quantity", "7"),
+        ("status", "paid"),
+    ];
     let mut expected: Vec<(PgCommitPosition, String, bool, Vec<u8>)> = Vec::new();
-    for sql in [
-        "INSERT INTO orders (id, price, quantity, status) VALUES (1, 9.5, 3, 'paid')",
-        "UPDATE orders SET quantity = 7 WHERE id = 1",
-        "DELETE FROM orders WHERE id = 1",
+    for change in [
+        orders.insert(&initial),
+        orders.update(&initial, &updated),
+        orders.delete(&updated),
     ] {
-        source.execute_sql(sql).expect("execute dml");
-        while let Some(item) = source.next_item().await.expect("poll source") {
-            let SourceItem::Event(event) = item else {
-                continue;
-            };
-            let record = mat
-                .oplog_record(&event)
-                .expect("encode the event's patch")
-                .expect("build oplog record");
-            expected.push((
-                record.position(),
-                record.table().to_owned(),
-                record.is_tombstone(),
-                record.pk().to_vec(),
-            ));
-            oplog.append(&record).await.expect("append record");
-        }
+        let event = feed.one(change);
+        let record = mat
+            .oplog_record(&event)
+            .expect("encode the event's patch")
+            .expect("build oplog record");
+        expected.push((
+            record.position(),
+            record.table().to_owned(),
+            record.is_tombstone(),
+            record.pk().to_vec(),
+        ));
+        oplog.append(&record).await.expect("append record");
     }
     assert_eq!(expected.len(), 3, "one record per statement");
     let first_position = expected[0].0;
@@ -645,28 +649,21 @@ async fn pg_oplog_round_trips_a_composite_key() {
     let mat = Materializer::builder(PAIRS_DDL)
         .build()
         .expect("build materializer");
-    let mut source = PgSqliteEmuSource::open_in_memory(PAIRS_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let pairs = feed.table("pairs", &["tenant", "id"]);
     let mut appended: Vec<Vec<u8>> = Vec::new();
-    for sql in [
-        "INSERT INTO pairs (tenant, id, note) VALUES ('acme', 1, 'first')",
-        // Same second column, different first: the encoding must not collapse
-        // them, which a key carrying only one column would.
-        "INSERT INTO pairs (tenant, id, note) VALUES ('other', 1, 'second')",
-        // Same first column, different second.
-        "INSERT INTO pairs (tenant, id, note) VALUES ('acme', 2, 'third')",
+    for row in [
+        [("tenant", "acme"), ("id", "1"), ("note", "first")],
+        [("tenant", "other"), ("id", "1"), ("note", "second")],
+        [("tenant", "acme"), ("id", "2"), ("note", "third")],
     ] {
-        source.execute_sql(sql).expect("execute dml");
-        while let Some(item) = source.next_item().await.expect("poll source") {
-            let SourceItem::Event(event) = item else {
-                continue;
-            };
-            let record = mat
-                .oplog_record(&event)
-                .expect("encode the event's patch")
-                .expect("build oplog record");
-            appended.push(record.pk().to_vec());
-            oplog.append(&record).await.expect("append record");
-        }
+        let event = feed.one(pairs.insert(&row));
+        let record = mat
+            .oplog_record(&event)
+            .expect("encode the event's patch")
+            .expect("build oplog record");
+        appended.push(record.pk().to_vec());
+        oplog.append(&record).await.expect("append record");
     }
     assert_eq!(appended.len(), 3, "one record per insert");
 
@@ -777,37 +774,45 @@ async fn each_bound_names_itself_when_it_takes_over_pruning() {
     assert_eq!(named, ["age", "entries", "bytes"]);
 }
 
-/// Two transactions as the emulator stamps them, the first of two rows and the second of one, with their records and commits.
+/// Two transactions with their row records and commits.
 fn two_transactions() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
     let mat = Materializer::builder(ORDERS_PG_DDL)
         .build()
         .expect("build materializer");
-    let mut source = PgSqliteEmuSource::open_in_memory(ORDERS_PG_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
     let mut records = Vec::new();
     let mut commits = Vec::new();
-    for statements in [
-        &[
-            "INSERT INTO orders (id, price, quantity, status) VALUES (1, 1.0, 1, 'a')",
-            "INSERT INTO orders (id, price, quantity, status) VALUES (2, 2.0, 2, 'b')",
-        ][..],
-        &["INSERT INTO orders (id, price, quantity, status) VALUES (3, 3.0, 3, 'c')"][..],
+    for (events, commit) in [
+        feed.commit([
+            orders.insert(&[
+                ("id", "1"),
+                ("price", "1"),
+                ("quantity", "1"),
+                ("status", "a"),
+            ]),
+            orders.insert(&[
+                ("id", "2"),
+                ("price", "2"),
+                ("quantity", "2"),
+                ("status", "b"),
+            ]),
+        ]),
+        feed.commit([orders.insert(&[
+            ("id", "3"),
+            ("price", "3"),
+            ("quantity", "3"),
+            ("status", "c"),
+        ])]),
     ] {
-        for sql in statements {
-            source.execute_sql(sql).expect("execute dml");
+        for event in events {
+            records.push(
+                mat.oplog_record(&event)
+                    .expect("encode the event's patch")
+                    .expect("build oplog record"),
+            );
         }
-        for item in source.drain().expect("drain") {
-            match item {
-                SourceItem::Event(event) => {
-                    records.push(
-                        mat.oplog_record(&event)
-                            .expect("encode the event's patch")
-                            .expect("build oplog record"),
-                    );
-                }
-                SourceItem::Relation(_) => {}
-                SourceItem::Commit(commit) => commits.push(commit),
-            }
-        }
+        commits.push(commit);
     }
     assert_eq!(records.len(), 3);
     assert_eq!(commits.len(), 2);
@@ -1247,11 +1252,7 @@ async fn bootstrap_agg<T: Transport>(
 
 #[tokio::test]
 async fn async_pg_delta_aggregate_bootstraps_family() {
-    // The delta aggregate family seeds through the real connector's
-    // multi-column `execute_scalar_row`, which the SQLite-emulator tests cannot
-    // exercise. It pins the Postgres decode: `SUM` over a `BIGINT` column comes
-    // back as `NUMERIC` and must decode to a double, and the two- and
-    // three-column seeds (`AVG`, `VAR_POP`) must line up with the accumulator.
+    // `SUM` over a `BIGINT` column decodes from `NUMERIC` to a double, and the `AVG` and `VAR_POP` seeds line up with the accumulator.
     let fixture = Fixture::acquire().await;
     let url = fixture.admin_url();
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);

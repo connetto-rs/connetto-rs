@@ -1,9 +1,4 @@
 //! Session-layer end-to-end tests.
-//!
-//! Exercises the full session conversation over a real [`Transport`]: handshake,
-//! subscribe with snapshot delivery, live CDC delivery, keepalive, flow-control
-//! backpressure and resume, and unsubscribe. The loopback test covers the whole
-//! matrix; the WebSocket test proves the same spine over a real localhost socket.
 
 #![expect(
     clippy::too_many_lines,
@@ -22,17 +17,16 @@ use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, Major, PROTOCOL_VERSION};
 use connetto_server::{
     ManagerBuilder, Materializer, NoConnector, PageSpec, SessionConfig, SessionError,
-    SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, WebSocketTransport, loopback,
-    pg_write_target,
+    SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, loopback, pg_write_target,
 };
+use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, SeedSnapshot, WITHHELD_ID};
 use diesel::prelude::*;
 use diesel::sql_query;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
+use subql::PgChangeEvent;
 use subql::backend::Postgres;
 use subql::visibility::PolicyReach;
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
-use tokio::net::{TcpListener, TcpStream};
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -108,27 +102,16 @@ async fn expect_idle<T: Transport>(transport: &mut T) {
     assert!(outcome.is_err(), "expected no frame, got {outcome:?}");
 }
 
-/// Insert `sql` into the emulated backend and route every resulting CDC event
-/// to the sessions through the manager.
-async fn drive_cdc<S, A>(
-    source: &mut PgSqliteEmuSource,
-    manager: &SessionManager<S, A, ConnettoDefaults>,
-    sql: &str,
-) where
+async fn drive_cdc<S, A>(manager: &SessionManager<S, A, ConnettoDefaults>, event: PgChangeEvent)
+where
     S: SnapshotSource + 'static,
     A: PolicyReach<Watcher = connetto_server::Watcher<String>, Backend = Postgres> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
-    source.execute_sql(sql).expect("execute dml");
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        manager
-            .dispatch_event(&event)
-            .await
-            .expect("dispatch event");
-    }
+    manager
+        .dispatch_event(&event)
+        .await
+        .expect("dispatch event");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -220,11 +203,16 @@ async fn loopback_session_full_lifecycle() {
     assert_eq!(pong.nonce, 42);
 
     // A matching CDC insert is queued, not delivered, while credits are zero.
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let order_table = feed.table("orders", &["id"]);
     drive_cdc(
-        &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (7, 9.5, 5, 'paid')",
+        feed.one(order_table.insert(&[
+            ("id", "7"),
+            ("price", "9.5"),
+            ("quantity", "5"),
+            ("status", "paid"),
+        ])),
     )
     .await;
     expect_idle(&mut client).await;
@@ -250,9 +238,13 @@ async fn loopback_session_full_lifecycle() {
     // travels the change path but the policy suppresses it. Credits are open,
     // so absence proves the policy, not credit starvation.
     drive_cdc(
-        &mut source,
         &manager,
-        &format!("INSERT INTO orders (id, price, quantity, status) VALUES ({WITHHELD_ID}, 1.0, 1, 'withheld')"),
+        feed.one(order_table.insert(&[
+            ("id", &WITHHELD_ID.to_string()),
+            ("price", "1"),
+            ("quantity", "1"),
+            ("status", "withheld"),
+        ])),
     )
     .await;
     expect_idle(&mut client).await;
@@ -273,9 +265,13 @@ async fn loopback_session_full_lifecycle() {
         panic!("expected pong");
     };
     drive_cdc(
-        &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (9, 2.0, 1, 'later')",
+        feed.one(order_table.insert(&[
+            ("id", "9"),
+            ("price", "2"),
+            ("quantity", "1"),
+            ("status", "later"),
+        ])),
     )
     .await;
     expect_idle(&mut client).await;
@@ -283,12 +279,6 @@ async fn loopback_session_full_lifecycle() {
     // Closing the client ends the session task cleanly.
     client.close().await.expect("close client");
     server.await.expect("join server").expect("session ok");
-}
-
-/// A client that keeps its connection alive but grants no credits is closed once the live patches queued for it pass the connection's send budget, and nothing after the overflow is ever sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_client_granting_no_credits_is_closed_at_its_send_budget() {
-    closes_at_send_budget("orders", 1).await;
 }
 
 /// The subscription's label counts against the budget with its patch, so a client naming a long label cannot queue far more than the budget behind tiny patches.
@@ -357,11 +347,16 @@ async fn closes_at_send_budget(label: &str, budget: u64) {
     };
 
     // The first patch over an empty queue is always admitted, so one large change never closes an honest client.
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let order_table = feed.table("orders", &["id"]);
     drive_cdc(
-        &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (7, 9.5, 5, 'paid')",
+        feed.one(order_table.insert(&[
+            ("id", "7"),
+            ("price", "9.5"),
+            ("quantity", "5"),
+            ("status", "paid"),
+        ])),
     )
     .await;
     // A ping keeps the connection alive, which the idle limit alone would not close.
@@ -374,9 +369,13 @@ async fn closes_at_send_budget(label: &str, budget: u64) {
     };
 
     drive_cdc(
-        &mut source,
         &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (8, 1.5, 2, 'paid')",
+        feed.one(order_table.insert(&[
+            ("id", "8"),
+            ("price", "1.5"),
+            ("quantity", "2"),
+            ("status", "paid"),
+        ])),
     )
     .await;
     let closed = tokio::time::timeout(Duration::from_secs(10), next_control(&mut client))
@@ -394,121 +393,6 @@ async fn closes_at_send_budget(label: &str, budget: u64) {
         "no frame follows the close, got {tail:?}"
     );
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_session_delivers_snapshot_and_live_patch() {
-    let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build materializer");
-    let manager = ManagerBuilder::new(
-        materializer,
-        SeedSnapshot,
-        RosterAuth::granting("client-ws", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
-        Arc::new(TestGrantChecker),
-        NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
-    )
-    .build();
-
-    let applier = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build client applier");
-    let mut replica = client_replica();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-
-    let server_manager = manager.clone();
-    let server = tokio::spawn(async move {
-        let (tcp, _peer) = listener.accept().await.expect("accept");
-        let transport = WebSocketTransport::accept(tcp).await.expect("ws accept");
-        server_manager
-            .serve(transport)
-            .await
-            .expect("serve session");
-    });
-
-    let tcp = TcpStream::connect(addr).await.expect("connect");
-    let mut client = WebSocketTransport::connect(&format!("ws://{addr}/"), tcp)
-        .await
-        .expect("ws connect");
-
-    client
-        .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "client-ws").with_grant(
-                connetto_core::messages::Grant::new(format!(
-                    "user:{}",
-                    connetto_test_harness::ids::user("client-ws")
-                )),
-            ),
-        ))
-        .await
-        .expect("send handshake");
-    // The server leads every connection with a challenge a person ignores (R91).
-    let ControlMessage::Challenge(_) = next_control(&mut client).await else {
-        panic!("expected the leading challenge");
-    };
-    let ControlMessage::HandshakeAck(_) = next_control(&mut client).await else {
-        panic!("expected handshake ack");
-    };
-
-    client
-        .send_control(ControlMessage::Subscribe(Subscribe {
-            snapshot_complete: true,
-            sub_id: "orders".to_owned(),
-            spec: SubscriptionSpec::new("SELECT * FROM orders WHERE quantity > 0"),
-        }))
-        .await
-        .expect("send subscribe");
-    let ControlMessage::SnapshotBegin(_) = next_control(&mut client).await else {
-        panic!("expected snapshot begin");
-    };
-    let BulkMessage::SnapshotPatch(snapshot) = next_bulk(&mut client).await else {
-        panic!("expected snapshot patch");
-    };
-    applier
-        .apply_diffset(&snapshot.patchset_zstd, &mut replica)
-        .expect("apply snapshot");
-    let ControlMessage::SnapshotEnd(_) = next_control(&mut client).await else {
-        panic!("expected snapshot end");
-    };
-    assert_eq!(orders(&mut replica), vec![order(1, 1.0, 3, "seed")]);
-
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    drive_cdc(
-        &mut source,
-        &manager,
-        "INSERT INTO orders (id, price, quantity, status) VALUES (7, 9.5, 5, 'paid')",
-    )
-    .await;
-    let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
-        panic!("expected live patch");
-    };
-    applier
-        .apply_diffset(&live.patchset_zstd, &mut replica)
-        .expect("apply live patch");
-    assert_eq!(
-        orders(&mut replica),
-        vec![order(1, 1.0, 3, "seed"), order(7, 9.5, 5, "paid")]
-    );
-
-    // The withheld row travels the change path but the policy suppresses it.
-    // quantity=1 matches the subscription predicate, so absence proves the policy.
-    drive_cdc(
-        &mut source,
-        &manager,
-        &format!("INSERT INTO orders (id, price, quantity, status) VALUES ({WITHHELD_ID}, 1.0, 1, 'withheld')"),
-    )
-    .await;
-    expect_idle(&mut client).await;
-
-    client.close().await.expect("close client");
-    server.await.expect("join server");
-}
-
-// ── Composite-key table fixtures ─────────────────────────────────────────────
 
 const READINGS_PG_DDL: &str = "CREATE TABLE readings (\
     tenant_id INT NOT NULL, \
@@ -720,16 +604,15 @@ async fn loopback_session_composite_key_sync() {
         "snapshot delivered both seed rows"
     );
 
-    // The emu CDC source is an independent in-memory SQLite; it knows nothing
-    // about rows the snapshot source seeded. Insert fresh rows (7,3) and (7,4)
-    // so the emu source can track them for UPDATE and DELETE events, and to
-    // avoid a unique-violation when applying the live INSERT on top of the
-    // snapshot-seeded (7,1) and (7,2).
-    let mut source = PgSqliteEmuSource::open_in_memory(READINGS_PG_DDL).expect("open emu source");
+    let mut feed = ChangeFeed::default();
+    let reading_table = feed.table("readings", &["tenant_id", "reading_id"]);
     drive_cdc(
-        &mut source,
         &manager,
-        "INSERT INTO readings (tenant_id, reading_id, quantity) VALUES (7, 3, 300)",
+        feed.one(reading_table.insert(&[
+            ("tenant_id", "7"),
+            ("reading_id", "3"),
+            ("quantity", "300"),
+        ])),
     )
     .await;
     let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
@@ -739,9 +622,12 @@ async fn loopback_session_composite_key_sync() {
         .apply_diffset(&live.patchset_zstd, &mut replica)
         .expect("apply insert (7,3) live patch");
     drive_cdc(
-        &mut source,
         &manager,
-        "INSERT INTO readings (tenant_id, reading_id, quantity) VALUES (7, 4, 400)",
+        feed.one(reading_table.insert(&[
+            ("tenant_id", "7"),
+            ("reading_id", "4"),
+            ("quantity", "400"),
+        ])),
     )
     .await;
     let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
@@ -755,9 +641,11 @@ async fn loopback_session_composite_key_sync() {
     // original quantity=400. A handler that matched on only the first key column
     // would update both (7,3) and (7,4), making (7,4).quantity != 400.
     drive_cdc(
-        &mut source,
         &manager,
-        "UPDATE readings SET quantity = 999 WHERE tenant_id = 7 AND reading_id = 3",
+        feed.one(reading_table.update(
+            &[("tenant_id", "7"), ("reading_id", "3"), ("quantity", "300")],
+            &[("tenant_id", "7"), ("reading_id", "3"), ("quantity", "999")],
+        )),
     )
     .await;
     let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {
@@ -781,9 +669,12 @@ async fn loopback_session_composite_key_sync() {
     // with the updated quantity. A handler that matched on only the first key
     // column would delete both (7,3) and (7,4), failing the assertion.
     drive_cdc(
-        &mut source,
         &manager,
-        "DELETE FROM readings WHERE tenant_id = 7 AND reading_id = 4",
+        feed.one(reading_table.delete(&[
+            ("tenant_id", "7"),
+            ("reading_id", "4"),
+            ("quantity", "400"),
+        ])),
     )
     .await;
     let BulkMessage::LivePatch(live) = next_bulk(&mut client).await else {

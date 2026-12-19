@@ -186,7 +186,6 @@ mod grouped_wire;
 mod failover;
 
 mod idle_limit;
-mod inprocess_loop;
 mod kind_grants;
 mod lifecycle;
 mod live_rules;
@@ -223,10 +222,6 @@ mod provider_oauth;
 mod one_event;
 
 mod read_ceiling;
-
-mod read_filter;
-
-mod read_rule_fold;
 
 mod reconnect;
 

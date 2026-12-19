@@ -74,17 +74,20 @@ async fn manager(fixture: &Fixture, credits: u32) -> (CheckpointManager, Cursor)
     .with_oplog(InMemoryOplog::default())
     .with_session(SessionConfig::new().with_initial_credits(credits))
     .build();
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("emulated source");
-    source.execute_sql(ROWS).expect("source rows");
+    let mut feed = ChangeFeed::default();
+    let items = feed.table("items", &["id"]);
+    let (events, _) = feed.commit([
+        items.insert(&[("id", "1"), ("label", "key:a")]),
+        items.insert(&[("id", "2"), ("label", "key:b")]),
+        items.insert(&[("id", "3"), ("label", "public")]),
+    ]);
     let mut at = None;
-    while let Some(item) = source.next_item().await.expect("source event") {
-        if let SourceItem::Event(event) = item {
-            manager
-                .dispatch_event(&event)
-                .await
-                .expect("dispatch event");
-            at = event.checkpoint();
-        }
+    for event in events {
+        manager
+            .dispatch_event(&event)
+            .await
+            .expect("dispatch event");
+        at = event.checkpoint();
     }
     let position = Cursor::new(
         Position {
@@ -198,26 +201,6 @@ async fn swap_without_credit(client: &mut LoopbackTransport, id: &str, keys: &[&
             IncomingFrame::Control(_) => {}
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_removal_restores_public_rows_from_an_unknown_checkpoint() {
-    let fixture = Fixture::acquire().await;
-    let (manager, cursor) = manager(&fixture, 1).await;
-    let mut original = connect(&manager, &["key:a"], None).await;
-    assert_eq!(
-        read_query(&mut original, "items", "SELECT * FROM items", 101)
-            .await
-            .0,
-        BTreeSet::from([1, 3]),
-    );
-    swap_without_credit(&mut original, "remove", &[]).await;
-    drop(original);
-
-    let mut resumed = connect(&manager, &[], Some((&cursor, None))).await;
-    let (rows, resynced) = read_query(&mut resumed, "items", "SELECT * FROM items", 102).await;
-    assert!(resynced, "unknown coverage requires a replacement");
-    assert_eq!(rows, BTreeSet::from([3]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

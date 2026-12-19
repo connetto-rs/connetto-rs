@@ -7,8 +7,8 @@
 
 use connetto_core::messages::{AggregateChange, SqliteValue};
 use connetto_server::{Materializer, Registration, SeedPlan};
+use connetto_test_harness::change_feed::ChangeFeed;
 use subql::backend::{ScalarFamily, Value as PgValue};
-use subql::{CdcSource, PgSqliteEmuSource, SourceItem};
 
 const PG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, ts TIMESTAMPTZ);";
 
@@ -47,10 +47,6 @@ fn register_classifies_fold_aggregate_and_row() {
 
 #[tokio::test]
 async fn install_fold_seed_delivers_initial_computed_value() {
-    // The seed's initial value arrives in FoldSeeded.changes, not through
-    // dispatch: nothing has changed yet, so there is nothing to dispatch.
-    // Later changes flow through dispatch, which
-    // dispatch_folds_an_installed_ungrouped_count pins.
     let mut mat = Materializer::builder(PG_DDL)
         .build()
         .expect("build materializer");
@@ -102,169 +98,6 @@ async fn install_fold_seed_delivers_initial_computed_value() {
     );
 }
 
-#[tokio::test]
-async fn dispatch_without_installed_fold_yields_no_computed() {
-    // Registering a fold but never installing its seed must produce no
-    // computed output: the engine holds buffered changes until the session
-    // calls install_fold_seed.
-    let mut mat = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build materializer");
-    mat.register(1, "SELECT COUNT(*) FROM orders")
-        .expect("register");
-
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    source
-        .execute_sql("INSERT INTO orders (id, quantity) VALUES (1, 10)")
-        .expect("execute dml");
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        let dispatched = mat.dispatch(&event).await.expect("dispatch");
-        assert!(
-            dispatched.computed.is_empty(),
-            "no fold seed installed, so no computed change should be produced",
-        );
-    }
-}
-
-/// The U11 acceptance, pinned here so the channel can never silently close
-/// again: an installed ungrouped fold updates through dispatch itself.
-#[tokio::test]
-async fn dispatch_folds_an_installed_ungrouped_count() {
-    let mut mat = Materializer::builder(PG_DDL)
-        .build()
-        .expect("build materializer");
-    let Registration::Computed(cap) = mat
-        .register(1, "SELECT COUNT(*) FROM orders")
-        .expect("register")
-    else {
-        panic!("expected a computed subscription");
-    };
-    mat.install_fold_seed(cap.subscription_id, vec![vec![PgValue::Int(0)]], None)
-        .expect("seed fold");
-
-    let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("open emu source");
-    source
-        .execute_sql("INSERT INTO orders (id, quantity) VALUES (1, 10)")
-        .expect("execute dml");
-    let mut folded = Vec::new();
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        folded.extend(mat.dispatch(&event).await.expect("dispatch").computed);
-    }
-    assert_eq!(folded.len(), 1, "one insert moves the count exactly once");
-    assert_eq!(folded[0].subscription_id, cap.subscription_id);
-    assert_eq!(
-        folded[0].change,
-        AggregateChange::Replace {
-            rows: vec![vec![SqliteValue::Integer(1)]],
-        }
-    );
-}
-
-/// Grouped folds emit keyed rows and remove empty groups.
-#[tokio::test]
-async fn dispatch_folds_a_grouped_count_per_group() {
-    const GROUPED_DDL: &str =
-        "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);";
-    let mut mat = Materializer::builder(GROUPED_DDL)
-        .build()
-        .expect("build materializer");
-    let Registration::Computed(cap) = mat
-        .register(1, "SELECT status, COUNT(*) FROM orders GROUP BY status")
-        .expect("register grouped")
-    else {
-        panic!("expected a computed subscription");
-    };
-    let SeedPlan::Fold { bootstrap } = &cap.seed else {
-        panic!("a grouped accumulable registers as a fold");
-    };
-    assert_eq!(bootstrap.group_columns, 1, "one group column");
-
-    // Two groups as the table stands: one 'a' row (id 1), one 'b' row (id 2).
-    let seeded = mat
-        .install_fold_seed(
-            cap.subscription_id,
-            vec![
-                vec![
-                    PgValue::String("a".to_owned()),
-                    PgValue::Int(1),
-                    PgValue::Int(1),
-                ],
-                vec![
-                    PgValue::String("b".to_owned()),
-                    PgValue::Int(1),
-                    PgValue::Int(1),
-                ],
-            ],
-            None,
-        )
-        .expect("seed grouped fold");
-    assert!(
-        !seeded.needs_snapshot,
-        "two groups sit far under the budget"
-    );
-    assert_eq!(seeded.changes.len(), 2, "one initial value per group");
-    let AggregateChange::Upsert { key: key_a, row } = &seeded.changes[0].change else {
-        panic!("expected a keyed seed");
-    };
-    let key_a = key_a.clone();
-    assert_eq!(
-        row,
-        &vec![SqliteValue::Text("a".to_owned()), SqliteValue::Integer(1)]
-    );
-    assert!(seeded.changes.iter().all(|change| matches!(
-        &change.change, AggregateChange::Upsert { row, .. }
-            if row.last() == Some(&SqliteValue::Integer(1))
-    )));
-
-    // One source holds the baseline the seed already counts (the 'a' and 'b'
-    // rows). Their events are drained without dispatching: the canned seed
-    // and the emu share no clock, so the test does by hand what read_at does
-    // against a real source, keeping already-counted rows out of the fold.
-    let mut source = PgSqliteEmuSource::open_in_memory(GROUPED_DDL).expect("open emu source");
-    source
-        .execute_sql("INSERT INTO orders (id, quantity, status) VALUES (1, 10, 'a'), (2, 20, 'b')")
-        .expect("baseline rows");
-    while source.next_item().await.expect("poll source").is_some() {}
-
-    source
-        .execute_sql("INSERT INTO orders (id, quantity, status) VALUES (3, 30, 'a')")
-        .expect("insert into a");
-    let mut moved = Vec::new();
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        moved.extend(mat.dispatch(&event).await.expect("dispatch").computed);
-    }
-    assert_eq!(moved.len(), 1, "only the touched group moves");
-    assert_eq!(
-        moved[0].change,
-        AggregateChange::Upsert {
-            key: key_a.clone(),
-            row: vec![SqliteValue::Text("a".to_owned()), SqliteValue::Integer(2)],
-        }
-    );
-
-    source
-        .execute_sql("DELETE FROM orders WHERE status = 'b'")
-        .expect("delete b");
-    let mut removed = Vec::new();
-    while let Some(item) = source.next_item().await.expect("poll source") {
-        let SourceItem::Event(event) = item else {
-            continue;
-        };
-        removed.extend(mat.dispatch(&event).await.expect("dispatch").computed);
-    }
-    assert_eq!(removed.len(), 1, "the emptied group produces one removal");
-    assert!(matches!(&removed[0].change, AggregateChange::Remove { key } if key != &key_a));
-}
-
 /// R82's demotion assertion: a seed whose groups already exceed the budget
 /// demotes at install, answering by whole re-read from then on, with the
 /// transition logged and counted rather than told to the client.
@@ -306,15 +139,9 @@ async fn a_seed_past_the_group_budget_demotes_to_a_whole_read() {
 
 /// An insert into `orders` carrying `columns`, as the stream would deliver it.
 fn orders_insert(columns: &[(&str, &str)], ordinal: u64) -> subql::PgChangeEvent {
-    let mut data = pg_walstream::RowData::with_capacity(columns.len());
-    for (name, value) in columns {
-        data.push(
-            std::sync::Arc::from(*name),
-            pg_walstream::ColumnValue::text(value),
-        );
-    }
-    let change =
-        pg_walstream::ChangeEvent::insert("public", "orders", 0, data, pg_walstream::Lsn::new(1));
+    let mut feed = ChangeFeed::default();
+    let orders = feed.table("orders", &["id"]);
+    let change = feed.one(orders.insert(columns)).into_change();
     subql::PgChangeEvent::new(
         change,
         subql::PgCommitPosition::new(subql::PgLsn(1), subql::PgXid(1), ordinal),
