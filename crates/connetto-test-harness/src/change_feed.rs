@@ -174,21 +174,6 @@ impl FeedTable {
 }
 
 impl Change {
-    /// The change with SQL `NULL` in `column` of each row image it carries.
-    #[must_use]
-    pub fn null(mut self, column: &str) -> Self {
-        match &mut self.kind {
-            ChangeKind::Insert(row) | ChangeKind::Delete(row) => {
-                row.push(std::sync::Arc::from(column), ColumnValue::Null);
-            }
-            ChangeKind::Update(rows) => {
-                rows.0.push(std::sync::Arc::from(column), ColumnValue::Null);
-                rows.1.push(std::sync::Arc::from(column), ColumnValue::Null);
-            }
-        }
-        self
-    }
-
     fn into_event(self, lsn: Lsn) -> ChangeEvent {
         let FeedTable { oid, name, key } = self.table;
         match self.kind {

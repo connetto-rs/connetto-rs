@@ -258,6 +258,8 @@ mod resume_point;
 
 mod stream_gap;
 
+mod subscribe_window;
+
 mod subscription_translate;
 
 mod throttle;

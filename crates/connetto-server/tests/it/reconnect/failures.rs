@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::task::Poll;
 
 use connetto_core::Principal;
-use connetto_core::messages::PauseCause;
+use connetto_core::messages::{FatalErrorReason, PauseCause};
 use connetto_server::SessionError;
 use pg_walstream::{ChangeEvent, Lsn};
 use subql::visibility::{RowView, RowWrite, Verdict};
@@ -671,4 +671,32 @@ async fn truncated_wave_leader_resnapshots_before_an_unrelated_lookup_recovers()
     leader.close().await;
     affected.close().await;
     unrelated.close().await;
+}
+
+/// Shutdown reaches a session blocked in a catch-up log read, counts it, and
+/// tells its client why the connection is closing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_interrupts_a_pending_catchup_read_and_sends_its_fatal_frame() {
+    let fixture = acquire_fixture().await;
+    tokio::time::timeout(WAIT, async {
+        let (manager, script, events, _source) =
+            scripted_for(&fixture, SessionConfig::default(), &["closing"]).await;
+        arm(&script, &[], true);
+        let (arrived, _release) = hold_page(&script);
+        let mut closing = wave_client(&manager, &script, "closing", cursor_of(&events[0])).await;
+        closing.subscribe(QUERY).await;
+        page_arrived(&arrived).await;
+        assert_eq!(manager.shutdown().await, 1);
+        let ControlMessage::FatalError(fatal) = next_control(&mut closing.transport).await else {
+            panic!("shutdown sends a fatal frame");
+        };
+        assert_eq!(fatal.reason, FatalErrorReason::ServerShuttingDown);
+        closing
+            .task
+            .await
+            .expect("shutdown does not panic")
+            .expect("shutdown closes the session");
+    })
+    .await
+    .expect("shutdown cannot wait for the blocked log read");
 }
