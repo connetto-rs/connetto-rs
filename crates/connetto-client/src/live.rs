@@ -5120,6 +5120,70 @@ mod tests {
         assert_eq!(binds, vec![SqliteValue::Integer(5)]);
     }
 
+    // Blob, real and null binds keep their SQLite storage class on the wire.
+    #[test]
+    fn render_query_keeps_blob_real_and_null_binds() {
+        use diesel::sql_types::{BigInt, Binary, Double, Nullable};
+        let query = diesel::select((
+            vec![1_u8, 2].into_sql::<Binary>(),
+            1.5_f64.into_sql::<Double>(),
+            None::<i64>.into_sql::<Nullable<BigInt>>(),
+        ));
+        let (_, binds) = render_query(&query).expect("render");
+        assert_eq!(
+            binds,
+            vec![
+                SqliteValue::Blob(vec![1, 2]),
+                SqliteValue::Real(1.5),
+                SqliteValue::Null,
+            ]
+        );
+    }
+
+    // A fragment diesel cannot render and a value it cannot serialize both
+    // surface as a session error carrying diesel's message.
+    #[test]
+    fn render_query_reports_render_and_bind_failures() {
+        use diesel::query_builder::AstPass;
+        use diesel::serialize::{Output, ToSql};
+        use diesel::sql_types::Text;
+
+        struct Unrenderable;
+
+        impl QueryFragment<Sqlite> for Unrenderable {
+            fn walk_ast<'b>(&'b self, _pass: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+                Err(diesel::result::Error::QueryBuilderError(
+                    "unrenderable fragment".into(),
+                ))
+            }
+        }
+
+        #[derive(Debug, diesel::expression::AsExpression)]
+        #[diesel(sql_type = Text)]
+        struct Unserializable;
+
+        impl ToSql<Text, Sqlite> for Unserializable {
+            fn to_sql<'b>(
+                &'b self,
+                _out: &mut Output<'b, '_, Sqlite>,
+            ) -> diesel::serialize::Result {
+                Err("unserializable value".into())
+            }
+        }
+
+        let render = render_query(&Unrenderable).expect_err("rendering fails");
+        assert!(
+            matches!(&render, ClientError::Session(message) if message.contains("unrenderable fragment")),
+            "got {render:?}"
+        );
+        let bind = render_query(&diesel::select(Unserializable.into_sql::<Text>()))
+            .expect_err("bind collection fails");
+        assert!(
+            matches!(&bind, ClientError::Session(message) if message.contains("unserializable value")),
+            "got {bind:?}"
+        );
+    }
+
     // Table extraction yields the bare name whatever the quote style, so it
     // intersects the change tracker's plain table names.
     #[test]
