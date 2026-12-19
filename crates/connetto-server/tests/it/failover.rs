@@ -33,7 +33,6 @@ use connetto_test_harness::{
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::{ParserDB, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig};
 
@@ -66,25 +65,6 @@ async fn next_frame(client: &mut LoopbackTransport, what: &str) -> IncomingFrame
         tracing::debug!(what, ?control, "failover control received");
     }
     frame
-}
-
-/// The order ids a patch inserts or updates.
-fn ids(patchset_zstd: &[u8]) -> BTreeSet<i64> {
-    let bytes = zstd::decode_all(patchset_zstd).expect("decompress");
-    let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&bytes) else {
-        return BTreeSet::new();
-    };
-    set.iter()
-        .filter_map(|op| match op {
-            PatchsetOp::Insert { values, .. } | PatchsetOp::Update { pk: values, .. } => {
-                match values.first() {
-                    Some(Value::Integer(id)) => Some(*id),
-                    _ => None,
-                }
-            }
-            PatchsetOp::Delete { .. } => None,
-        })
-        .collect()
 }
 
 /// Open a session presenting `cursor` and subscribe to every order.
@@ -143,7 +123,7 @@ async fn snapshot(client: &mut LoopbackTransport) -> (Option<FullResyncReason>, 
                 reason = Some(resync.reason);
             }
             IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) => {
-                rows.extend(ids(&patch.patchset_zstd));
+                rows.extend(crate::upserted_ids(&patch.patchset_zstd));
             }
             IncomingFrame::Control(ControlMessage::SnapshotEnd(_)) => return (reason, rows),
             IncomingFrame::Control(_) => {}
@@ -157,7 +137,7 @@ async fn live(client: &mut LoopbackTransport, id: i64) -> Cursor {
     loop {
         match next_frame(client, &format!("the live patch for order {id}")).await {
             IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
-                let rows = ids(&patch.patchset_zstd);
+                let rows = crate::upserted_ids(&patch.patchset_zstd);
                 tracing::debug!(?rows, cursor = ?patch.cursor, "failover live patch received");
                 if rows.contains(&id) {
                     return patch.cursor;

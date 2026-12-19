@@ -20,7 +20,7 @@ use connetto_server::{
 use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::wire_tables::orders_table;
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, RosterAuth};
-use sqlite_diff_rs::{DiffOps, Insert, ParsedDiffSet, PatchSet, PatchsetOp, SimpleTable, Value};
+use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::backend::{Postgres, ScalarFamily, Value as PgValue};
 use subql::reexec::{
     AsyncConnector, FailureClass, ReadQuery, RowPage, ScalarRowError, Snapshot as ConnectorRead,
@@ -169,25 +169,6 @@ impl AsyncConnector for GatedSeed {
     }
 }
 
-/// The order ids a patch inserts or updates.
-fn ids(patchset_zstd: &[u8]) -> BTreeSet<i64> {
-    let bytes = zstd::decode_all(patchset_zstd).expect("decompress");
-    let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&bytes) else {
-        return BTreeSet::new();
-    };
-    set.iter()
-        .filter_map(|op| match op {
-            PatchsetOp::Insert { values, .. } | PatchsetOp::Update { pk: values, .. } => {
-                match values.first() {
-                    Some(Value::Integer(id)) => Some(*id),
-                    _ => None,
-                }
-            }
-            PatchsetOp::Delete { .. } => None,
-        })
-        .collect()
-}
-
 /// The next frame the client is owed.
 async fn owed(client: &mut Client, what: &str) -> IncomingFrame {
     tokio::time::timeout(WAIT, client.recv())
@@ -263,10 +244,10 @@ async fn a_change_committed_during_the_snapshot_reaches_the_subscriber() {
     while !(ended && replica.contains(&7)) {
         match owed(&mut client, "the row committed during the snapshot").await {
             IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) if patch.sub_id == "orders" => {
-                replica.extend(ids(&patch.patchset_zstd));
+                replica.extend(crate::upserted_ids(&patch.patchset_zstd));
             }
             IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) if patch.sub_id == "orders" => {
-                replica.extend(ids(&patch.patchset_zstd));
+                replica.extend(crate::upserted_ids(&patch.patchset_zstd));
             }
             IncomingFrame::Control(ControlMessage::SnapshotEnd(end)) if end.sub_id == "orders" => {
                 ended = true;

@@ -88,6 +88,26 @@ macro_rules! wide_policy_reach {
     };
 }
 
+/// The integer first-column keys a patch inserts or updates.
+fn upserted_ids(patchset_zstd: &[u8]) -> std::collections::BTreeSet<i64> {
+    use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
+    let bytes = zstd::decode_all(patchset_zstd).expect("decompress");
+    let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&bytes) else {
+        return std::collections::BTreeSet::new();
+    };
+    set.iter()
+        .filter_map(|op| match op {
+            PatchsetOp::Insert { values, .. } | PatchsetOp::Update { pk: values, .. } => {
+                match values.first() {
+                    Some(Value::Integer(id)) => Some(*id),
+                    _ => None,
+                }
+            }
+            PatchsetOp::Delete { .. } => None,
+        })
+        .collect()
+}
+
 fn served_tables(catalog_sql: &str) -> std::sync::Arc<[subql::TableId]> {
     let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_sql)
         .expect("test catalog");
