@@ -41,19 +41,19 @@ use diesel::deserialize::{FromSqlRow, StaticallySizedRow};
 use diesel::dsl::Find;
 use diesel::expression::{QueryMetadata, TypedExpressionType};
 use diesel::query_builder::{
-    AsChangeset, AsQuery, InsertStatement, IntoUpdateTarget, Query, QueryFragment, UpdateStatement,
+    AsChangeset, AsQuery, InsertStatement, IntoUpdateTarget, MoveableBindCollector, Query,
+    QueryBuilder, QueryFragment, UpdateStatement,
 };
 use diesel::query_dsl::methods::{FindDsl, LoadQuery};
 use diesel::query_dsl::{CompatibleType, RunQueryDsl};
 use diesel::result::QueryResult;
 use diesel::sql_types::SqlType;
-use diesel::sqlite::Sqlite;
+use diesel::sqlite::{OwnedSqliteBindValue, Sqlite, SqliteBindCollector, SqliteQueryBuilder};
 use diesel::{Insertable, SqliteConnection};
 use sqlparser::ast::{Expr, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use sqlparser_walk::walk_relations;
-use subql::backend::Value as SubqlValue;
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 use crate::away::{
@@ -70,32 +70,35 @@ use crate::{
 /// Render a typed diesel query to its SQLite SQL (with `?` placeholders) and
 /// the bind values the placeholders stand for, in placeholder order.
 ///
-/// Rendering rides `subql`'s diesel-typed API, the same machinery the
-/// engine's own typed registration uses, so the SQL skeleton and bind
-/// decoding stay identical on both ends of the wire.
-///
 /// # Errors
 ///
-/// [`ClientError::Session`] when diesel cannot render the query or a bind
-/// uses a type outside the wire's scalar set.
+/// [`ClientError::Session`] when diesel cannot render the query or collect
+/// its binds.
 pub fn render_query<Q: QueryFragment<Sqlite>>(
     query: &Q,
 ) -> Result<(String, Vec<SqliteValue>), ClientError> {
-    let (sql, values) = subql::diesel_api::render_typed::<subql::backend::SQLite, Sqlite, _>(query)
-        .map_err(|e| ClientError::Session(e.to_string()))?;
-    let binds = values
-        .into_iter()
-        .map(|value| match value {
-            SubqlValue::Null => Ok(SqliteValue::Null),
-            SubqlValue::Int(i) => Ok(SqliteValue::Integer(i)),
-            SubqlValue::Float(f) => Ok(SqliteValue::Real(f)),
-            SubqlValue::String(s) => Ok(SqliteValue::Text(s)),
-            SubqlValue::Bytes(b) => Ok(SqliteValue::Blob(b)),
-            other => Err(ClientError::Session(format!(
-                "unsupported bind value shape {other:?}"
-            ))),
+    let mut builder = SqliteQueryBuilder::new();
+    query
+        .to_sql(&mut builder, &Sqlite)
+        .map_err(|error| ClientError::Session(error.to_string()))?;
+    let sql = builder.finish();
+
+    let mut collector = SqliteBindCollector::new();
+    query
+        .collect_binds(&mut collector, &mut (), &Sqlite)
+        .map_err(|error| ClientError::Session(error.to_string()))?;
+    let binds = collector
+        .moveable()
+        .binds()
+        .map(|(value, _)| match value {
+            OwnedSqliteBindValue::String(text) => SqliteValue::Text(text.to_string()),
+            OwnedSqliteBindValue::Binary(bytes) => SqliteValue::Blob(bytes.to_vec()),
+            OwnedSqliteBindValue::I32(integer) => SqliteValue::Integer(i64::from(*integer)),
+            OwnedSqliteBindValue::I64(integer) => SqliteValue::Integer(*integer),
+            OwnedSqliteBindValue::F64(real) => SqliteValue::Real(*real),
+            OwnedSqliteBindValue::Null => SqliteValue::Null,
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
     Ok((sql, binds))
 }
 

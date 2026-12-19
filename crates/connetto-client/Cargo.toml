@@ -109,10 +109,6 @@ zstd = "0.13"
 # subql via the root [patch] blocks.
 sqlparser = { version = "0.64", default-features = false }
 sqlparser-walk = { git = "https://github.com/connetto-rs/sqlparser-walk", branch = "main" }
-# Rendering typed diesel queries to placeholder SQL plus bind values through
-# subql's diesel-typed API, the same machinery the engine's typed registration
-# uses server-side.
-subql = { workspace = true, features = ["diesel-typed-sqlite"] }
 # Decoding server-pushed aggregate values (JSON scalars) into the app's typed
 # LiveValue.
 serde.workspace = true
