@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Sets one member's CI share, then sizes every member's heavy and light slots and GARM's caps from the shares.
+# Sets CI's share of emi as GARM's heavy and light caps, sized to fit beside the phone and hands-on VMs.
 #
-# Run as: sudo bash ci-share.sh MEMBER MEMORY_GIB VMS CPUS [HEAVY]   (on emi_machine)
-#         sudo bash ci-share.sh commons 0 0 0                        (commons gives CI nothing)
-# Lowering a share stops new runner VMs there, and the VMs already there finish their jobs.
+# Run as: sudo bash ci-share.sh MEMORY_GIB VMS CPUS [HEAVY]   (on emi_machine)
+#         sudo bash ci-share.sh 0 0 0                        (CI gets no runners)
+# Lowering the share stops new runner VMs, and the VMs already running finish their jobs.
 set -euo pipefail
 
 PROJECT=ci
 RUNNER_USER=ci-runner
 GARM_CLI=/srv/ci-runner/garm/bin/garm-cli
+PHONE_PROFILE=ci-android
+HANDS_ON_PROFILE=ci-hands-on
 
-usage() { echo "usage: sudo bash ci-share.sh MEMBER MEMORY_GIB VMS CPUS [HEAVY]" >&2; exit 1; }
+usage() { echo "usage: sudo bash ci-share.sh MEMORY_GIB VMS CPUS [HEAVY]" >&2; exit 1; }
 fail() { echo "$*" >&2; exit 1; }
 number() { [[ $1 =~ ^(0|[1-9][0-9]*)$ ]]; }
 min() { echo $(($1 < $2 ? $1 : $2)); }
 garm() { sudo -u "$RUNNER_USER" -H "$GARM_CLI" "$@"; }
-# incus cluster get fails on a key that was never set, and a member without a share is normal.
-member_key() { incus query "/1.0/cluster/members/$1" | jq -r --arg key "user.ci.$2" '.config[$key] // ""'; }
 flavor() {
   local memory cpus
   memory=$(incus profile get "$1" limits.memory --project "$PROJECT")
@@ -25,25 +25,29 @@ flavor() {
   [[ $cpus =~ ^[1-9][0-9]*$ ]] || fail "profile $1 has limits.cpu $cpus, expected a CPU count"
   echo "${memory%GiB} $cpus"
 }
+# host-setup.sh sets the project's limits to the most of emi CI may take.
+ceiling() {
+  local value
+  value=$(incus project get "$PROJECT" "$1")
+  value=${value%GiB}
+  number "$value" || fail "project $PROJECT has $1 $value, expected a whole number: run host-setup.sh"
+  echo "$value"
+}
 
-{ [ $# -eq 4 ] || [ $# -eq 5 ]; } || usage
-member=$1 memory=$2 vms=$3 cpus=$4 wanted=${5-}
-{ number "$memory" && number "$vms" && number "$cpus" && { [ -z "$wanted" ] || number "$wanted"; }; } || usage
+{ [ $# -eq 3 ] || [ $# -eq 4 ]; } || usage
+memory=$1 vms=$2 cpus=$3 heavy=${4-}
+{ number "$memory" && number "$vms" && number "$cpus" && { [ -z "$heavy" ] || number "$heavy"; }; } || usage
 [ "$(id -u)" -eq 0 ] || fail "run this with sudo"
 { [ "$memory" -eq 0 ] && [ "$vms" -eq 0 ] && [ "$cpus" -eq 0 ]; } \
   || { [ "$memory" -gt 0 ] && [ "$vms" -gt 0 ] && [ "$cpus" -gt 0 ]; } \
   || fail "MEMORY_GIB, VMS and CPUS are all 0 or all above 0"
-{ [ -z "$wanted" ] || [ "$memory" -gt 0 ]; } || fail "HEAVY needs a share above 0"
+{ [ -z "$heavy" ] || [ "$memory" -gt 0 ]; } || fail "HEAVY needs a share above 0"
 
-members=$(incus cluster list --format csv --columns n)
-grep -qx "$member" <<<"$members" || fail "$member is not a cluster member: $(echo "$members" | paste -sd' ')"
-ceiling_memory=$(member_key "$member" ceiling_memory_gib)
-ceiling_vms=$(member_key "$member" ceiling_vms)
-ceiling_cpus=$(member_key "$member" ceiling_cpus)
-{ number "$ceiling_memory" && number "$ceiling_vms" && number "$ceiling_cpus"; } \
-  || fail "$member has no CI ceiling yet: run host-setup.sh emi"
+ceiling_memory=$(ceiling limits.memory)
+ceiling_vms=$(ceiling limits.virtual-machines)
+ceiling_cpus=$(ceiling limits.cpu)
 { [ "$memory" -le "$ceiling_memory" ] && [ "$vms" -le "$ceiling_vms" ] && [ "$cpus" -le "$ceiling_cpus" ]; } \
-  || fail "$member may give CI at most ${ceiling_memory} GiB, $ceiling_vms VMs and $ceiling_cpus CPUs"
+  || fail "CI may take at most ${ceiling_memory} GiB, $ceiling_vms VMs and $ceiling_cpus CPUs of emi"
 
 read -r light_gib light_cpus <<<"$(flavor ci-light)"
 read -r heavy_gib heavy_cpus <<<"$(flavor ci-heavy)"
@@ -57,67 +61,29 @@ scale_set_of() {
 light_set=$(scale_set_of ci-light)
 heavy_set=$(scale_set_of ci-heavy)
 
-# Without a HEAVY count, half a member's memory and CPUs go to heavy VMs.
-slots_of() {
-  local memory=$1 vms=$2 cpus=$3 heavy=$4 light
+light=0 kept=""
+if [ "$memory" -gt 0 ]; then
+  # Runners leave room for the phone VM and the hands-on VM, which are not GARM's.
+  read -r phone_gib phone_cpus <<<"$(flavor "$PHONE_PROFILE")"
+  read -r hands_on_gib hands_on_cpus <<<"$(flavor "$HANDS_ON_PROFILE")"
+  reserved_memory=$((phone_gib + hands_on_gib)) reserved_cpus=$((phone_cpus + hands_on_cpus)) reserved_vms=2
+  { [ "$reserved_memory" -le "$memory" ] && [ "$reserved_vms" -lt "$vms" ] && [ "$reserved_cpus" -le "$cpus" ]; } \
+    || fail "the phone and hands-on VMs take ${reserved_memory} GiB, $reserved_vms VMs and $reserved_cpus CPUs, which leaves no room for a runner in the share"
+  memory=$((memory - reserved_memory)) vms=$((vms - reserved_vms)) cpus=$((cpus - reserved_cpus))
+  # Without a HEAVY count, half the memory and CPUs go to heavy VMs.
   if [ -z "$heavy" ]; then
     heavy=$(min $((memory / 2 / heavy_gib)) $((cpus / 2 / heavy_cpus)))
     heavy=$(min "$heavy" "$vms")
   elif [ $((heavy * heavy_gib)) -gt "$memory" ] || [ $((heavy * heavy_cpus)) -gt "$cpus" ] || [ "$heavy" -gt "$vms" ]; then
-    fail "$heavy heavy runners need $((heavy * heavy_gib)) GiB, $((heavy * heavy_cpus)) CPUs and $heavy VMs, more than the ${memory} GiB, $cpus CPUs and $vms VMs left after the reserve"
+    fail "$heavy heavy runners need $((heavy * heavy_gib)) GiB, $((heavy * heavy_cpus)) CPUs and $heavy VMs, more than the ${memory} GiB, $cpus CPUs and $vms VMs left after the phone and hands-on VMs"
   fi
   light=$(min $(((memory - heavy * heavy_gib) / light_gib)) $(((cpus - heavy * heavy_cpus) / light_cpus)))
   light=$(min "$light" $((vms - heavy)))
-  echo "$heavy $light"
-}
-
-# Prints a member's heavy and light slots and its reserve, for a share given or read from its keys.
-member_slots() {
-  local name=$1 share_memory=$2 share_vms=$3 share_cpus=$4 wanted=$5 slots
-  local reserved_memory=0 reserved_vms=0 reserved_cpus=0
-  if [ "$share_memory" -gt 0 ]; then
-    reserved_memory=$(member_key "$name" reserved_memory_gib)
-    reserved_vms=$(member_key "$name" reserved_vms)
-    reserved_cpus=$(member_key "$name" reserved_cpus)
-    reserved_memory=${reserved_memory:-0} reserved_vms=${reserved_vms:-0} reserved_cpus=${reserved_cpus:-0}
-    { number "$reserved_memory" && number "$reserved_vms" && number "$reserved_cpus"; } \
-      || fail "$name has a malformed user.ci.reserved_* key: run host-setup.sh emi"
-    { [ "$reserved_memory" -le "$share_memory" ] && [ "$reserved_vms" -lt "$share_vms" ] && [ "$reserved_cpus" -le "$share_cpus" ]; } \
-      || fail "$name reserves ${reserved_memory} GiB, $reserved_vms VMs and $reserved_cpus CPUs for its phone VMs, which leaves no room for a runner in its share"
-  fi
-  slots=$(slots_of $((share_memory - reserved_memory)) $((share_vms - reserved_vms)) $((share_cpus - reserved_cpus)) "$wanted") || exit 1
-  echo "$slots $reserved_memory $reserved_vms $reserved_cpus"
-}
-
-# Checked before any key is set, so a HEAVY count that does not fit changes nothing.
-slots=$(member_slots "$member" "$memory" "$vms" "$cpus" "$wanted")
-
-incus cluster set "$member" user.ci.memory_gib="$memory"
-incus cluster set "$member" user.ci.vms="$vms"
-incus cluster set "$member" user.ci.cpus="$cpus"
-if [ -n "$wanted" ]; then
-  incus cluster set "$member" user.ci.heavy_wanted="$wanted"
-elif [ -n "$(member_key "$member" heavy_wanted)" ]; then
-  incus cluster unset "$member" user.ci.heavy_wanted
+  kept=" beside ${reserved_memory} GiB, $reserved_vms VMs and $reserved_cpus CPUs for the phone and hands-on VMs"
+else
+  heavy=0
 fi
-
-heavy=0 light=0
-while read -r name; do
-  share_memory=$(member_key "$name" memory_gib)
-  share_vms=$(member_key "$name" vms)
-  share_cpus=$(member_key "$name" cpus)
-  { number "$share_memory" && number "$share_vms" && number "$share_cpus"; } || continue
-  slots=$(member_slots "$name" "$share_memory" "$share_vms" "$share_cpus" "$(member_key "$name" heavy_wanted)")
-  read -r member_heavy member_light reserved_memory reserved_vms reserved_cpus <<<"$slots"
-  incus cluster set "$name" user.ci.heavy_slots="$member_heavy"
-  incus cluster set "$name" user.ci.light_slots="$member_light"
-  kept=""
-  [ "$reserved_vms" -gt 0 ] && kept=", keeping ${reserved_memory} GiB, $reserved_vms VMs and $reserved_cpus CPUs for the phone and hands-on VMs"
-  echo "$name: ${share_memory} GiB, $share_vms VMs, $share_cpus CPUs$kept, room for $member_heavy heavy and $member_light light runners"
-  heavy=$((heavy + member_heavy))
-  light=$((light + member_light))
-done <<<"$members"
 
 garm scaleset update "$light_set" --max-runners "$light" >/dev/null
 garm scaleset update "$heavy_set" --max-runners "$heavy" >/dev/null
-echo "GARM: scale set $light_set ci-light at most $light runners, scale set $heavy_set ci-heavy at most $heavy"
+echo "GARM: scale set $heavy_set ci-heavy at most $heavy runners and scale set $light_set ci-light at most $light$kept"
