@@ -41,19 +41,19 @@ use diesel::deserialize::{FromSqlRow, StaticallySizedRow};
 use diesel::dsl::Find;
 use diesel::expression::{QueryMetadata, TypedExpressionType};
 use diesel::query_builder::{
-    AsChangeset, AsQuery, InsertStatement, IntoUpdateTarget, Query, QueryFragment, UpdateStatement,
+    AsChangeset, AsQuery, InsertStatement, IntoUpdateTarget, MoveableBindCollector, Query,
+    QueryBuilder, QueryFragment, UpdateStatement,
 };
 use diesel::query_dsl::methods::{FindDsl, LoadQuery};
 use diesel::query_dsl::{CompatibleType, RunQueryDsl};
 use diesel::result::QueryResult;
 use diesel::sql_types::SqlType;
-use diesel::sqlite::Sqlite;
+use diesel::sqlite::{OwnedSqliteBindValue, Sqlite, SqliteBindCollector, SqliteQueryBuilder};
 use diesel::{Insertable, SqliteConnection};
 use sqlparser::ast::{Expr, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use sqlparser_walk::walk_relations;
-use subql::backend::Value as SubqlValue;
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 use crate::away::{
@@ -70,32 +70,35 @@ use crate::{
 /// Render a typed diesel query to its SQLite SQL (with `?` placeholders) and
 /// the bind values the placeholders stand for, in placeholder order.
 ///
-/// Rendering rides `subql`'s diesel-typed API, the same machinery the
-/// engine's own typed registration uses, so the SQL skeleton and bind
-/// decoding stay identical on both ends of the wire.
-///
 /// # Errors
 ///
-/// [`ClientError::Session`] when diesel cannot render the query or a bind
-/// uses a type outside the wire's scalar set.
+/// [`ClientError::Session`] when diesel cannot render the query or collect
+/// its binds.
 pub fn render_query<Q: QueryFragment<Sqlite>>(
     query: &Q,
 ) -> Result<(String, Vec<SqliteValue>), ClientError> {
-    let (sql, values) = subql::diesel_api::render_typed::<subql::backend::SQLite, Sqlite, _>(query)
-        .map_err(|e| ClientError::Session(e.to_string()))?;
-    let binds = values
-        .into_iter()
-        .map(|value| match value {
-            SubqlValue::Null => Ok(SqliteValue::Null),
-            SubqlValue::Int(i) => Ok(SqliteValue::Integer(i)),
-            SubqlValue::Float(f) => Ok(SqliteValue::Real(f)),
-            SubqlValue::String(s) => Ok(SqliteValue::Text(s)),
-            SubqlValue::Bytes(b) => Ok(SqliteValue::Blob(b)),
-            other => Err(ClientError::Session(format!(
-                "unsupported bind value shape {other:?}"
-            ))),
+    let mut builder = SqliteQueryBuilder::new();
+    query
+        .to_sql(&mut builder, &Sqlite)
+        .map_err(|error| ClientError::Session(error.to_string()))?;
+    let sql = builder.finish();
+
+    let mut collector = SqliteBindCollector::new();
+    query
+        .collect_binds(&mut collector, &mut (), &Sqlite)
+        .map_err(|error| ClientError::Session(error.to_string()))?;
+    let binds = collector
+        .moveable()
+        .binds()
+        .map(|(value, _)| match value {
+            OwnedSqliteBindValue::String(text) => SqliteValue::Text(text.to_string()),
+            OwnedSqliteBindValue::Binary(bytes) => SqliteValue::Blob(bytes.to_vec()),
+            OwnedSqliteBindValue::I32(integer) => SqliteValue::Integer(i64::from(*integer)),
+            OwnedSqliteBindValue::I64(integer) => SqliteValue::Integer(*integer),
+            OwnedSqliteBindValue::F64(real) => SqliteValue::Real(*real),
+            OwnedSqliteBindValue::Null => SqliteValue::Null,
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
     Ok((sql, binds))
 }
 
@@ -5115,6 +5118,70 @@ mod tests {
         );
         assert!(!sql.contains('5'), "the value must not inline, got {sql}");
         assert_eq!(binds, vec![SqliteValue::Integer(5)]);
+    }
+
+    // Blob, real and null binds keep their SQLite storage class on the wire.
+    #[test]
+    fn render_query_keeps_blob_real_and_null_binds() {
+        use diesel::sql_types::{BigInt, Binary, Double, Nullable};
+        let query = diesel::select((
+            vec![1_u8, 2].into_sql::<Binary>(),
+            1.5_f64.into_sql::<Double>(),
+            None::<i64>.into_sql::<Nullable<BigInt>>(),
+        ));
+        let (_, binds) = render_query(&query).expect("render");
+        assert_eq!(
+            binds,
+            vec![
+                SqliteValue::Blob(vec![1, 2]),
+                SqliteValue::Real(1.5),
+                SqliteValue::Null,
+            ]
+        );
+    }
+
+    // A fragment diesel cannot render and a value it cannot serialize both
+    // surface as a session error carrying diesel's message.
+    #[test]
+    fn render_query_reports_render_and_bind_failures() {
+        use diesel::query_builder::AstPass;
+        use diesel::serialize::{Output, ToSql};
+        use diesel::sql_types::Text;
+
+        struct Unrenderable;
+
+        impl QueryFragment<Sqlite> for Unrenderable {
+            fn walk_ast<'b>(&'b self, _pass: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+                Err(diesel::result::Error::QueryBuilderError(
+                    "unrenderable fragment".into(),
+                ))
+            }
+        }
+
+        #[derive(Debug, diesel::expression::AsExpression)]
+        #[diesel(sql_type = Text)]
+        struct Unserializable;
+
+        impl ToSql<Text, Sqlite> for Unserializable {
+            fn to_sql<'b>(
+                &'b self,
+                _out: &mut Output<'b, '_, Sqlite>,
+            ) -> diesel::serialize::Result {
+                Err("unserializable value".into())
+            }
+        }
+
+        let render = render_query(&Unrenderable).expect_err("rendering fails");
+        assert!(
+            matches!(&render, ClientError::Session(message) if message.contains("unrenderable fragment")),
+            "got {render:?}"
+        );
+        let bind = render_query(&diesel::select(Unserializable.into_sql::<Text>()))
+            .expect_err("bind collection fails");
+        assert!(
+            matches!(&bind, ClientError::Session(message) if message.contains("unserializable value")),
+            "got {bind:?}"
+        );
     }
 
     // Table extraction yields the bare name whatever the quote style, so it
