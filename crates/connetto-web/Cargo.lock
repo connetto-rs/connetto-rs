@@ -314,7 +314,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2325,7 +2325,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#275541fa3f214dd02d6d423edb802a1ce8296b3b"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#8c699aeb306e61e16222a1ff04e08bf7490fad4c"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -3375,7 +3375,7 @@ checksum = "f66b8c77e5e072e11de15aabd96ca0569f57dd0f405cb12a63460f7e695d503d"
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#300fd4574b719b9e097d688ed236a29c7bd7b5d0"
 dependencies = [
  "log",
  "sqlparser_derive",
@@ -3392,7 +3392,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#300fd4574b719b9e097d688ed236a29c7bd7b5d0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3471,7 +3471,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
