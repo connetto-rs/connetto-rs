@@ -87,7 +87,7 @@ pub const DEPLOYMENT: &[&str] = &[
     "ALTER TABLE photos REPLICA IDENTITY FULL",
     "GRANT USAGE ON SCHEMA public TO app_writer",
     "GRANT USAGE ON SCHEMA public TO file_reader",
-    "GRANT connetto_sync_service TO app_writer, file_reader",
+    "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer, file_reader",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON photos TO app_writer",
     "GRANT SELECT, UPDATE ON photos TO file_reader",
     "GRANT SELECT ON _cfs_manifests TO file_reader",
@@ -174,7 +174,7 @@ pub async fn provision(fixture: &Fixture) {
         fixture.exec(statement).await;
     }
     fixture
-        .exec("GRANT connetto_sync_service TO app_writer")
+        .exec("GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer")
         .await;
 }
 

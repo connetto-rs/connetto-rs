@@ -464,15 +464,9 @@ async fn pg_oplog_appends_and_reads_back() {
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
     let pool = Pool::builder().build(manager).await.expect("build pool");
 
-    {
-        let mut conn = pool.get().await.expect("get connection");
-        sql_query("SELECT connetto_oplog_drop_major(2)")
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
-    }
+    connetto_test_harness::standard_schema::drop_major(&pool, 2).await;
+    connetto_test_harness::standard_schema::add_major(&pool, 2).await;
     let oplog = PgOplog::new(pool.clone(), 2, OplogConfig::default());
-    oplog.provision_major().await.expect("provision major");
 
     let mat = Materializer::builder(ORDERS_PG_DDL)
         .build()
@@ -613,10 +607,7 @@ async fn pg_oplog_appends_and_reads_back() {
         "a verb outside the set is refused, which is what the enum buys over text",
     );
 
-    sql_query("SELECT connetto_oplog_drop_major(2)")
-        .execute(&mut *conn)
-        .await
-        .expect("drop oplog major");
+    connetto_test_harness::standard_schema::drop_major(&pool, 2).await;
 }
 
 /// A two-column key survives the oplog, and two rows differing only in the
@@ -636,15 +627,9 @@ async fn pg_oplog_round_trips_a_composite_key() {
     let url = fixture.admin_url();
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
     let pool = Pool::builder().build(manager).await.expect("build pool");
-    {
-        let mut conn = pool.get().await.expect("get connection");
-        sql_query("SELECT connetto_oplog_drop_major(3)")
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
-    }
+    connetto_test_harness::standard_schema::drop_major(&pool, 3).await;
+    connetto_test_harness::standard_schema::add_major(&pool, 3).await;
     let oplog = PgOplog::new(pool.clone(), 3, OplogConfig::default());
-    oplog.provision_major().await.expect("provision major");
 
     let mat = Materializer::builder(PAIRS_DDL)
         .build()
@@ -684,11 +669,7 @@ async fn pg_oplog_round_trips_a_composite_key() {
         "three different key pairs must encode to three different keys, got {read_back:?}"
     );
 
-    let mut conn = pool.get().await.expect("get connection");
-    sql_query("SELECT connetto_oplog_drop_major(3)")
-        .execute(&mut *conn)
-        .await
-        .expect("drop oplog major");
+    connetto_test_harness::standard_schema::drop_major(&pool, 3).await;
 }
 
 /// Postgres counts an entry's bytes exactly as `ChangeRecord::stored_bytes` does, so a budget of the two newest rows keeps both and one byte less keeps only the newest, as the in-memory log would.
@@ -826,16 +807,9 @@ fn two_transactions() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
 
 /// A fresh `PgOplog` for `major`, retaining what `config` allows.
 async fn fresh_oplog(pool: &Pool<AsyncPgConnection>, major: u32, config: OplogConfig) -> PgOplog {
-    let mut connection = pool.get().await.expect("get connection");
-    // Partition removal is a deployment function.
-    sql_query("SELECT connetto_oplog_drop_major($1)")
-        .bind::<diesel::sql_types::BigInt, _>(i64::from(major))
-        .execute(&mut *connection)
-        .await
-        .expect("drop oplog major");
-    let oplog = PgOplog::new(pool.clone(), major, config);
-    oplog.provision_major().await.expect("provision major");
-    oplog
+    connetto_test_harness::standard_schema::drop_major(pool, major).await;
+    connetto_test_harness::standard_schema::add_major(pool, major).await;
+    PgOplog::new(pool.clone(), major, config)
 }
 
 /// Rows of one transaction share its commit LSN in Postgres too, so every read, trim and prune orders by the commit and then the ordinal.
@@ -943,13 +917,8 @@ async fn pg_oplog_orders_the_rows_of_one_transaction_by_their_ordinal() {
         "forgetting one major preserves the other major's entries"
     );
 
-    let mut conn = pool.get().await.expect("get connection");
     for major in [5, 6] {
-        sql_query("SELECT connetto_oplog_drop_major($1)")
-            .bind::<diesel::sql_types::BigInt, _>(major)
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
+        connetto_test_harness::standard_schema::drop_major(&pool, major).await;
     }
 }
 
@@ -978,11 +947,7 @@ async fn pg_oplog_keeps_the_later_of_two_recorded_commits() {
         "an older commit recorded after a newer one leaves the newer in place"
     );
 
-    let mut conn = pool.get().await.expect("get connection");
-    sql_query("SELECT connetto_oplog_drop_major(7)")
-        .execute(&mut *conn)
-        .await
-        .expect("drop oplog major");
+    connetto_test_harness::standard_schema::drop_major(&pool, 7).await;
 }
 
 /// Rules records land where the change stream resumes, carrying their own verb,
@@ -1103,12 +1068,8 @@ async fn pg_oplog_records_rules_at_the_resume_position_and_upserts_fingerprints(
         other.refusals().await.expect("read the other refusals"),
         ["orders"]
     );
-    for major in [i64::from(MAJOR), 14] {
-        sql_query("SELECT connetto_oplog_drop_major($1)")
-            .bind::<diesel::sql_types::BigInt, _>(major)
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
+    for major in [MAJOR, 14] {
+        connetto_test_harness::standard_schema::drop_major(&pool, major).await;
     }
 }
 

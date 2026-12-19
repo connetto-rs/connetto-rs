@@ -268,7 +268,6 @@ async fn a_withdrawal_after_a_primary_key_change_uses_the_old_key() {
 
     let pool = fixture.admin().clone();
     let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
-    oplog.provision_major().await.expect("provision the oplog");
     let manager = full_manager(
         pool.clone(),
         PG,
@@ -385,7 +384,6 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
 
     let pool = fixture.admin().clone();
     let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
-    oplog.provision_major().await.expect("provision the oplog");
     let manager = full_manager(
         pool.clone(),
         INSTANTS_PG,
@@ -548,7 +546,6 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
 
     let pool = fixture.admin().clone();
     let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
-    oplog.provision_major().await.expect("provision the oplog");
     let manager = full_manager(
         pool.clone(),
         INSTANTS_PG,
@@ -804,7 +801,6 @@ async fn flip_stack(fixture: &Fixture) -> Server {
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ),
-        true,
     )
     .expect("membership rules");
     let authorization =

@@ -33,10 +33,9 @@
 //! `user_id` selects the cookie by exact name, and a rotated pair naming a
 //! different account revokes the presented session before the generic `401`.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -52,7 +51,6 @@ use crate::authn::provider::{
     AuthCodes, IssuedAuthCode, PendingLogin, PendingLogins, ProviderError, ProviderRegistry,
 };
 use crate::authn::service::{AuthError, AuthService, TokenPair};
-use crate::authn::sign_in::LoginRequest;
 use crate::authn::store::{SessionOrigin, split_refresh};
 use crate::schema::ConnettoSchema;
 
@@ -322,7 +320,6 @@ impl IntoResponse for AuthApiError {
                     | crate::authn::store::AuthStoreError::Hook(_),
                 )
                 | AuthError::Token(_)
-                | AuthError::Undescribed
                 | AuthError::BanList(_),
             ) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Service(AuthError::Store(_) | AuthError::Banned) | Self::InvalidCredential => {
@@ -516,8 +513,6 @@ async fn login_start<D: ConnettoSchema>(
 async fn callback<D: ConnettoSchema>(
     State(state): State<AuthState<D>>,
     Query(query): Query<CallbackQuery>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
 ) -> Result<Response, AuthApiError> {
     let pending = state
         .pending
@@ -531,26 +526,12 @@ async fn callback<D: ConnettoSchema>(
         .complete_login(&query.code, &pending.pkce_verifier, &pending.nonce)
         .await
         .map_err(AuthApiError::Provider)?;
-    // The application describes the sign-in from the request the server saw,
-    // its address among it, and the session keeps only the description.
-    let description = state
-        .service
-        .describe(LoginRequest {
-            provider: pending.provider.clone(),
-            headers,
-            peer: extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(peer)| *peer),
-        })
-        .await
-        .map_err(AuthApiError::Service)?;
     let pair = state
         .service
         .login_with_provider(
             &verified,
             SessionOrigin {
                 provider: pending.provider,
-                description,
             },
         )
         .await

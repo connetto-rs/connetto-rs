@@ -99,15 +99,12 @@ impl Judge {
     async fn new(fixture: &Fixture) -> Self {
         fixture.setup(&[CATALOG_DDL, POLICIES]).await;
         fixture.setup_roles(FIXTURE_ROLES).await;
-        let rules = Rules::of::<String, ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                CATALOG_DDL,
-                POLICIES,
-                FIXTURE_ROLES,
-                FIXTURE_READER,
-            ),
-            true,
-        )
+        let rules = Rules::of::<String, ConnettoDefaults>(connetto_translate::Documents::new(
+            CATALOG_DDL,
+            POLICIES,
+            FIXTURE_ROLES,
+            FIXTURE_READER,
+        ))
         .expect("fixture rules");
         let watchers = WatcherContext::new(
             rules.catalog_arc().as_ref(),

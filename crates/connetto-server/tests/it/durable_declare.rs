@@ -10,7 +10,7 @@ use connetto_core::messages::{
     Grant, Handshake, HandshakeAck, SqliteValue, SubscriptionSpec,
 };
 use connetto_core::traits::Transport;
-use connetto_server::defaults::connetto_sessions;
+use connetto_schema::login_sessions;
 use connetto_server::durable::{PgDurableStore, Retirement};
 use connetto_server::{ServerBuilder, ServerParts, ThrottleConfig, TierLimits, WebSocketTransport};
 use connetto_test_harness::server_fixture::{
@@ -144,7 +144,7 @@ pub(super) async fn served_schema_with(
     for table in beside {
         exec(&pool, &format!("GRANT SELECT ON {table} TO app_reader")).await;
     }
-    exec(&pool, "GRANT connetto_sync_service TO app_reader").await;
+    exec(&pool, "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader").await;
     provision_cap_policies(&pool, ddl, policies).await;
     let published: Vec<&str> = core::iter::once("owned")
         .chain(beside.iter().copied())
@@ -599,8 +599,8 @@ async fn a_revoked_session_may_not_declare() {
     let (mut client, _) = attach(&served, &grant, None).await;
 
     let mut conn = served.pool.get().await.expect("admin connection");
-    diesel::update(connetto_sessions::table.filter(connetto_sessions::user_id.eq(account)))
-        .set(connetto_sessions::revoked.eq(true))
+    diesel::update(login_sessions::table.filter(login_sessions::user_id.eq(account)))
+        .set(login_sessions::revoked_at.eq(rosetta_utc::TimestampUTC::now()))
         .execute(&mut conn)
         .await
         .expect("revoke");

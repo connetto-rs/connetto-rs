@@ -254,9 +254,9 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -500,7 +500,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#33749cdbbe12a6ed3699304580d738a1e92ffee0"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e22f434183e505bfe6f6ee31beda3991a24ede2"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -939,7 +939,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1925,9 +1925,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -2285,18 +2285,18 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "openssl-src"
-version = "300.6.1+3.6.3"
+version = "400.1.0+4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+checksum = "beb32669a3bd9a4c093f25e7a91a39e6ccc8cf66f60e5acc3c6e1dbd5140ee0e"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.118"
+version = "0.9.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
 dependencies = [
  "cc",
  "libc",
@@ -2343,7 +2343,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#012d78968613e0881df77410e51accac223d3287"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#4ad01214d274b0e251634f9be2723b7826f4b394"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2360,7 +2360,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#012d78968613e0881df77410e51accac223d3287"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#4ad01214d274b0e251634f9be2723b7826f4b394"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -2620,7 +2620,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2949,15 +2949,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3015,7 +3015,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3298,9 +3298,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"
@@ -3315,7 +3315,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#390c0edf7cb4995d08307f3ed9e87f659091e6b6"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#2b4a2fca89ad5dbf2d2b44c8b7fcf233835e7392"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3338,7 +3338,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#57cd9f3c96c3b95a5c2189ec14e57b95e7a1b0c6"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#7f566cbb8c671e0db582d0d5087812d17df9fcd8"
 dependencies = [
  "jiff 0.2.46",
  "sqlstate",
@@ -3404,7 +3404,7 @@ checksum = "f66b8c77e5e072e11de15aabd96ca0569f57dd0f405cb12a63460f7e695d503d"
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#b4ee4a409f23bcf09323be29a8e56f3c11f94189"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
 dependencies = [
  "log",
  "recursive",
@@ -3414,7 +3414,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.3.0"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#9f01ade34be76ac8e22bb440837dc9d1d1c2254c"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#d4ab31154b27485d7b27263c688a20d27ff58b70"
 dependencies = [
  "recursive",
  "seahash",
@@ -3428,7 +3428,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#89eb3757d4b79d2a823703349b556cd80a279f48"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#fad4391131aba18a682d990c83e1d821b159b053"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3453,7 +3453,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#57db5fb071920092c0ff532e0ec534b1ce5c1db5"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#17698a453385a29972426e051766e976f301b1af"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
@@ -3474,7 +3474,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#b4ee4a409f23bcf09323be29a8e56f3c11f94189"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3672,9 +3672,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -3682,7 +3682,7 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -4262,7 +4262,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4319,6 +4319,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-result"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4352,6 +4358,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -4615,9 +4630,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
+version = "9.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
@@ -4627,7 +4642,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

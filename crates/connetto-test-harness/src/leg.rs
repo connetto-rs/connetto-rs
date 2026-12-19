@@ -123,7 +123,7 @@ const LEG_EXECUTABLE: &str = "ConnettoProofLeg";
 /// The account the leg signs in as, beside the phone's own.
 const LEG_USER: &str = "bob";
 /// The provider name the demo stack registers.
-const PROVIDER: &str = "dev-idp";
+const PROVIDER: &str = "dev_idp";
 
 /// The proof's side of the leg, which is the child process, its command
 /// stream and the waits the walk drives over it.

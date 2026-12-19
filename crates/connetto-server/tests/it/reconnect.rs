@@ -969,19 +969,8 @@ async fn open_restarted_session(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running() {
     let fixture = Fixture::acquire().await;
-    fixture
-        .setup(&[&format!(
-            "SELECT connetto_oplog_drop_major({RESTART_OPLOG})"
-        )])
-        .await;
-    PgOplog::new(
-        fixture.admin().clone(),
-        RESTART_OPLOG,
-        OplogConfig::default(),
-    )
-    .provision_major()
-    .await
-    .expect("provision the log");
+    connetto_test_harness::standard_schema::drop_major(fixture.admin(), RESTART_OPLOG).await;
+    connetto_test_harness::standard_schema::add_major(fixture.admin(), RESTART_OPLOG).await;
 
     // Four inserts reach the log, and the process stops before any is acknowledged.
     let before = restarted_manager(&fixture);
@@ -1068,18 +1057,13 @@ async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running(
 
 /// An empty restart log, with no refusal recorded.
 async fn fresh_restart_log(fixture: &Fixture) -> PgOplog {
-    fixture
-        .setup(&[&format!(
-            "SELECT connetto_oplog_drop_major({RESTART_OPLOG})"
-        )])
-        .await;
-    let log = PgOplog::new(
+    connetto_test_harness::standard_schema::drop_major(fixture.admin(), RESTART_OPLOG).await;
+    connetto_test_harness::standard_schema::add_major(fixture.admin(), RESTART_OPLOG).await;
+    PgOplog::new(
         fixture.admin().clone(),
         RESTART_OPLOG,
         OplogConfig::default(),
-    );
-    log.provision_major().await.expect("provision the log");
-    log
+    )
 }
 
 /// Two committed inserts dispatched through `manager` and recorded in `log`.

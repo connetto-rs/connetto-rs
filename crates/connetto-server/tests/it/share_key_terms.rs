@@ -57,11 +57,9 @@ async fn manager_reading(fixture: &Fixture, clock: &ExpiryClock, reads: TierLimi
         POLICIES,
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
-    )
-    .with_devices(true);
-    let rules =
-        connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents(), true)
-            .expect("membership rules");
+    );
+    let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents())
+        .expect("membership rules");
     let catalog = schema.catalog::<ConnettoDefaults>().expect("catalog");
     let watchers = connetto_server::WatcherContext::new(
         rules.catalog_arc().as_ref(),

@@ -199,7 +199,6 @@ impl Device {
         let (enroller, handle) = Enroller::new(
             Arc::new(RunKeys { der: der.clone() }),
             Some(HOUR),
-            Vec::new(),
             vec![authority.root.clone()],
             Some(held),
             Vec::new(),

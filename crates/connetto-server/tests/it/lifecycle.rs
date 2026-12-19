@@ -61,7 +61,7 @@ pub(super) async fn builder_over(
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
     );
-    let builder = ServerBuilder::new(
+    let mut builder = ServerBuilder::new(
         Database::new(url, reader),
         ServerSchema::new(
             PG_DDL,
@@ -71,10 +71,14 @@ pub(super) async fn builder_over(
         ),
         token,
     )
+    .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
     .slot(SLOT)
     .publication(PUBLICATION)
     .oidc_providers(vec![provider])
     .writable(RuntimeWritableCatalog::builder().writable("orders").build());
+    if let Some(certificate) = idp.root_certificate() {
+        builder = builder.identity_provider_root_certificate(certificate.to_vec());
+    }
     (builder, idp, keys)
 }
 
@@ -113,7 +117,7 @@ pub(super) async fn builder_over_schema(
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
     );
-    let builder = ServerBuilder::new(
+    let mut builder = ServerBuilder::new(
         Database::new(url, reader),
         ServerSchema::new(
             ddl,
@@ -123,10 +127,14 @@ pub(super) async fn builder_over_schema(
         ),
         token,
     )
+    .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
     .slot(SLOT)
     .publication(PUBLICATION)
     .oidc_providers(vec![provider])
     .writable(RuntimeWritableCatalog::builder().writable("owned").build());
+    if let Some(certificate) = idp.root_certificate() {
+        builder = builder.identity_provider_root_certificate(certificate.to_vec());
+    }
     (builder, idp, keys)
 }
 
@@ -442,7 +450,7 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
     ] {
         exec(&pool, stmt).await;
     }
-    exec(&pool, "GRANT connetto_sync_service TO app_reader").await;
+    exec(&pool, "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader").await;
     provision_cap_policies(&pool, OWNED_PG_DDL, OWNED_POLICIES).await;
     exec(
         &pool,

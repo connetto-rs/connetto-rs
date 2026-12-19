@@ -91,12 +91,12 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
         ])
         .await;
     fixture
-        .exec("GRANT connetto_sync_service TO app_writer")
+        .exec("GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer")
         .await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
-    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO app_writer WITH INHERIT FALSE, SET TRUE").await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer WITH INHERIT FALSE, SET TRUE").await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())

@@ -76,7 +76,7 @@ async fn server(fixture: &Fixture) -> Server {
             PG_DDL,
             POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
-            "GRANT connetto_sync_service TO app_writer",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
             "GRANT SELECT ON notes, pages TO app_writer",
         ])
         .await;

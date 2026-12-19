@@ -182,7 +182,7 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
              THEN CREATE ROLE app_writer LOGIN PASSWORD 'app_writer'; END IF; END $$",
             PG_DDL,
             "GRANT USAGE ON SCHEMA public TO app_writer",
-            "GRANT connetto_sync_service TO app_writer",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_writer",
         ])
         .await;
@@ -251,7 +251,7 @@ async fn builder_held_credential_reads_the_callers_own_row() {
             PG_DDL,
             POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
-            "GRANT connetto_sync_service TO app_writer",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_writer",
         ])
         .await;

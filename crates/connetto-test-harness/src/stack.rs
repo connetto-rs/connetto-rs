@@ -138,6 +138,10 @@ pub struct Provisioned {
 /// # Errors
 ///
 /// When key generation or the content directory fails.
+///
+/// # Panics
+///
+/// When the deployment schema declares no major or provisioning fails.
 pub async fn provision(
     deployment: &Deployment,
     label: &str,
@@ -159,6 +163,9 @@ pub async fn provision(
     provision_cap_policies(fixture.admin(), deployment.schema, deployment.policies).await;
     fixture.setup(&[deployment.seed]).await;
     fixture.start_replication(deployment.published).await;
+    let major = connetto_core::Major::declared_in(deployment.schema)
+        .expect("the deployment schema declares its major");
+    crate::standard_schema::add_major(fixture.admin(), major.get()).await;
     let keys = generate_keys(&format!("{label}-keys")).await?;
     let content_store = TempDir::create(&format!("{label}-content")).await?;
     Ok(Provisioned {
@@ -224,51 +231,9 @@ impl Provisioned {
     }
 }
 
-/// Create the session and provider token tables `CONNETTO_AUTH=database`
-/// stores its sessions in.
+/// Provision core's account services.
 pub async fn provision_auth_tables(fixture: &Fixture) {
-    fixture
-        .exec(
-            "CREATE TABLE connetto_sessions (\
-             session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
-             current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
-             absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
-             created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \
-             provider TEXT NOT NULL, issuer TEXT NOT NULL)",
-        )
-        .await;
-    fixture
-        .exec(
-            "CREATE TABLE connetto_provider_tokens (\
-             session_id UUID PRIMARY KEY REFERENCES connetto_sessions (session_id) ON DELETE CASCADE, \
-             issuer TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT, \
-             expires_at TIMESTAMPTZ)",
-        )
-        .await;
-}
-
-/// The default deployment's enrolment tables, whose descriptor is `()` and so
-/// has no columns of its own (R74). The statements are idempotent, since
-/// `start_replication_on` already creates the base table before the demo
-/// stack provisions the rest.
-pub const ENROLMENT_DDL: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS connetto_device_enrolments (\
-     key_id BYTEA PRIMARY KEY, user_id UUID NOT NULL, session_id UUID NOT NULL, \
-     enrolled_at TIMESTAMPTZ NOT NULL, last_seen TIMESTAMPTZ NOT NULL, \
-     revoked_at TIMESTAMPTZ, public_key BYTEA NOT NULL, attestation TEXT NOT NULL, \
-     bot_list TEXT)",
-    "CREATE TABLE connetto_device_certificates (\
-     serial BYTEA PRIMARY KEY, \
-     key_id BYTEA NOT NULL REFERENCES connetto_device_enrolments (key_id), \
-     issuer BYTEA NOT NULL, expires_at TIMESTAMPTZ NOT NULL)",
-    "CREATE TABLE connetto_device_lists (issuer BYTEA PRIMARY KEY, last_number BIGINT NOT NULL)",
-];
-
-/// Create [`ENROLMENT_DDL`]'s tables.
-pub async fn provision_enrolment_tables(fixture: &Fixture) {
-    for statement in ENROLMENT_DDL {
-        fixture.exec(statement).await;
-    }
+    fixture.provision_auth_tables().await;
 }
 
 /// The demo's device certificate authority, a root and its current issuer as

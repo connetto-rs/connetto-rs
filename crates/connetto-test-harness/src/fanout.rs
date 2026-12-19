@@ -798,7 +798,7 @@ async fn provision_with(
     let borrowed: Vec<&str> = statements.iter().map(String::as_str).collect();
     fixture.setup(&borrowed).await;
     fixture.setup_roles(crate::FIXTURE_ROLES).await;
-    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO r0_reader WITH INHERIT FALSE, SET TRUE").await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO r0_reader WITH INHERIT FALSE, SET TRUE").await;
     let reader_pool = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
     // Keep catalog table IDs aligned across the policy and materializer.
     let engine_ddl = crate::engine_ddl(shape.ddl());
@@ -806,15 +806,12 @@ async fn provision_with(
         .expect("snapshot source")
         .with_publication(PUBLICATION)
         .with_kind_roles(connetto_core::KindRoles::defaults().clone());
-    let rules = Rules::of::<String, crate::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            shape.ddl(),
-            shape.policies(),
-            crate::FIXTURE_ROLES,
-            crate::FIXTURE_READER,
-        ),
-        true,
-    )
+    let rules = Rules::of::<String, crate::ConnettoDefaults>(connetto_translate::Documents::new(
+        shape.ddl(),
+        shape.policies(),
+        crate::FIXTURE_ROLES,
+        crate::FIXTURE_READER,
+    ))
     .expect("fixture policy rules");
     let policy_pool = authorization_pool(&with_user(fixture.admin_url(), READER, READER)).await;
     let policy = Authorization::new(&rules, policy_pool).expect("fixture authorization");

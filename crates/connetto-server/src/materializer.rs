@@ -786,10 +786,14 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         {
             private_tables.push((marker, crate::epoch::POLICY_CHANGES_TABLE));
         }
-        if let Some(sync_events) =
-            catalog_helpers::table_id::<Postgres, _>(&catalog, "connetto_sync_events")
-        {
-            private_tables.push((sync_events, "connetto_sync_events"));
+        for name in [
+            "connetto_sync_events",
+            "connetto_sync_event_writes",
+            "connetto_sync_event_downloads",
+        ] {
+            if let Some(identity) = catalog_helpers::table_id::<Postgres, _>(&catalog, name) {
+                private_tables.push((identity, name));
+            }
         }
         let mut engine = SubscriptionEngine::new(catalog.clone());
         if let Some(deployment) = &deployment {
@@ -2670,7 +2674,12 @@ where
             self.audit_tables.iter().any(|(private, name)| {
                 *private == identity
                     && (*name == crate::epoch::POLICY_CHANGES_TABLE
-                        || *name == "connetto_sync_events")
+                        || matches!(
+                            *name,
+                            "connetto_sync_events"
+                                | "connetto_sync_event_writes"
+                                | "connetto_sync_event_downloads"
+                        ))
             })
         }) {
             return Err(MaterializerError::NotWritable(table.to_owned()));
@@ -3286,7 +3295,7 @@ fn private_relations<DB: DatabaseLike>(
         if let Some(table) = crate::writer_schema::TABLES
             .iter()
             .copied()
-            .chain(std::iter::once("connetto_device_enrolments"))
+            .chain(std::iter::once("device_enrolments"))
             .find(|table| ident.value.eq_ignore_ascii_case(table))
         {
             return core::ops::ControlFlow::Break(MaterializerError::BookkeepingRead(
@@ -4862,7 +4871,7 @@ mod membership_term_tests {
     fn own_materializer() -> Materializer {
         let documents = connetto_translate::Documents::new(OWN_DDL, OWN_POLICIES, ROLES, READER);
         let deployment = deployment();
-        let catalog = crate::schema::catalog::<crate::defaults::ConnettoDefaults>(documents, true)
+        let catalog = crate::schema::catalog::<crate::defaults::ConnettoDefaults>(documents)
             .expect("the cap generates");
         Materializer::builder(&catalog)
             .with_deployment(deployment)
@@ -5261,13 +5270,12 @@ mod audit_privacy_tests {
     fn default_audit_observations_are_internal_only() {
         let ddl = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE TABLE docs (id BIGINT PRIMARY KEY);",
-            false,
         );
         let mut materializer = Materializer::builder(&ddl)
             .with_audit_schema::<ConnettoAudit>()
             .build()
             .expect("the catalog builds");
-        let sql = "SELECT writer_id, seq FROM connetto_sync_events \
+        let sql = "SELECT writer_id, seq FROM connetto_sync_event_writes \
                    WHERE operation = 'write_couriered' AND writer_id = 7 AND seq = 8";
         assert!(matches!(
             materializer.register_sqlite(
@@ -5277,7 +5285,7 @@ mod audit_privacy_tests {
                 &[],
                 ReadBudget::new(core::time::Duration::from_secs(5)),
             ),
-            Err(MaterializerError::AuditRead(table)) if table == "connetto_sync_events"
+            Err(MaterializerError::AuditRead(table)) if table == "connetto_sync_event_writes"
         ));
         materializer
             .register_courier_receipt(2, 7, 8, ReadBudget::new(core::time::Duration::from_secs(5)))
@@ -5288,7 +5296,6 @@ mod audit_privacy_tests {
     fn sync_events_stay_unwritable_when_the_write_catalog_lists_them() {
         let ddl = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE TABLE docs (id BIGINT PRIMARY KEY);",
-            false,
         );
         let materializer = Materializer::builder(&ddl)
             .with_audit_schema::<ConnettoAudit>()

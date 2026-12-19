@@ -1,6 +1,8 @@
 use connetto_core::SessionId;
-use connetto_schema_sync::connetto_sync_events;
 pub use connetto_schema_sync::public_connetto_sync_operation::ConnettoSyncOperation as SyncOp;
+use connetto_schema_sync::{
+    connetto_sync_event_downloads, connetto_sync_event_writes, connetto_sync_events,
+};
 use diesel::prelude::*;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
@@ -124,7 +126,7 @@ pub struct SyncStore;
 
 impl SyncStore {
     /// Callers must bind the writer before its sequence.
-    pub const COURIER_RECEIPT_FILTER_SQL: &'static str = "SELECT writer_id, seq FROM connetto_sync_events WHERE operation = 'write_couriered' AND writer_id = $1 AND seq = $2";
+    pub const COURIER_RECEIPT_FILTER_SQL: &'static str = "SELECT writer_id, seq FROM connetto_sync_event_writes WHERE operation = 'write_couriered' AND writer_id = $1 AND seq = $2";
 
     /// Appends an event before completing the request.
     ///
@@ -148,7 +150,24 @@ impl SyncStore {
         connection
             .transaction(async |connection| {
                 crate::capability::act_as(connection, crate::capability::ServiceRole::Sync).await?;
-                diesel::insert_into(connetto_sync_events::table)
+                let is_write = matches!(
+                    event.op,
+                    SyncOp::WriteForked | SyncOp::WriteRedelivered | SyncOp::WriteCouriered
+                );
+                let is_download = event.op == SyncOp::DataDownloaded;
+                if event.writer.is_some() != is_write
+                    || event.seq.is_some() != is_write
+                    || event.path.is_some() != is_write
+                    || event.other_path.is_some() != is_write
+                    || event.query_list_hash.is_some() != is_download
+                    || event.archive_size.is_some() != is_download
+                {
+                    return Err(diesel::result::Error::DatabaseError(
+                        diesel::result::DatabaseErrorKind::CheckViolation,
+                        Box::new("sync event details do not match its operation".to_owned()),
+                    ));
+                }
+                let identifier = diesel::insert_into(connetto_sync_events::table)
                     .values((
                         connetto_sync_events::operation.eq(event.op),
                         connetto_sync_events::session_id.eq(event
@@ -156,20 +175,42 @@ impl SyncStore {
                             .map(|session| rosetta_uuid::Uuid::from(*session.as_uuid()))),
                         connetto_sync_events::user_id.eq(event.user_id),
                         connetto_sync_events::operator_id.eq(event.operator_id),
-                        connetto_sync_events::writer_id.eq(event.writer),
-                        connetto_sync_events::seq.eq(event.seq),
-                        connetto_sync_events::path.eq(event.path),
-                        connetto_sync_events::other_path.eq(event.other_path),
                         connetto_sync_events::courier_user_id.eq(event.courier_user_id),
                         connetto_sync_events::file_id
                             .eq(event.file_id.as_ref().map(<[u8; 32]>::as_slice)),
-                        connetto_sync_events::query_list_hash
-                            .eq(event.query_list_hash.as_ref().map(<[u8; 32]>::as_slice)),
-                        connetto_sync_events::archive_size.eq(event.archive_size),
                     ))
-                    .execute(connection)
-                    .await
-                    .map(drop)
+                    .returning(connetto_sync_events::id)
+                    .get_result::<i64>(connection)
+                    .await?;
+                if let (Some(writer), Some(sequence), Some(path), Some(other_path)) =
+                    (event.writer, event.seq, event.path, event.other_path)
+                {
+                    diesel::insert_into(connetto_sync_event_writes::table)
+                        .values((
+                            connetto_sync_event_writes::id.eq(identifier),
+                            connetto_sync_event_writes::operation.eq(event.op),
+                            connetto_sync_event_writes::writer_id.eq(writer),
+                            connetto_sync_event_writes::seq.eq(sequence),
+                            connetto_sync_event_writes::path.eq(path),
+                            connetto_sync_event_writes::other_path.eq(other_path),
+                        ))
+                        .execute(connection)
+                        .await?;
+                }
+                if let (Some(query_list_hash), Some(archive_size)) =
+                    (event.query_list_hash, event.archive_size)
+                {
+                    diesel::insert_into(connetto_sync_event_downloads::table)
+                        .values((
+                            connetto_sync_event_downloads::id.eq(identifier),
+                            connetto_sync_event_downloads::query_list_hash
+                                .eq(query_list_hash.as_slice()),
+                            connetto_sync_event_downloads::archive_size.eq(archive_size),
+                        ))
+                        .execute(connection)
+                        .await?;
+                }
+                Ok(())
             })
             .await
     }
@@ -188,15 +229,19 @@ impl SyncStore {
             .transaction(async |connection| {
                 crate::capability::act_as(connection, crate::capability::ServiceRole::Sync).await?;
                 connetto_sync_events::table
+                    .inner_join(
+                        connetto_sync_event_writes::table
+                            .on(connetto_sync_event_writes::id.eq(connetto_sync_events::id)),
+                    )
                     .filter(connetto_sync_events::operation.eq(SyncOp::WriteCouriered))
-                    .filter(connetto_sync_events::writer_id.eq(writer))
-                    .filter(connetto_sync_events::seq.eq_any(sequences))
+                    .filter(connetto_sync_event_writes::writer_id.eq(writer))
+                    .filter(connetto_sync_event_writes::seq.eq_any(sequences))
                     .filter(
                         connetto_sync_events::user_id
                             .eq(viewer)
                             .or(connetto_sync_events::courier_user_id.eq(viewer)),
                     )
-                    .select(connetto_sync_events::seq.assume_not_null())
+                    .select(connetto_sync_event_writes::seq)
                     .distinct()
                     .load(connection)
                     .await

@@ -7,7 +7,6 @@ use diesel::QueryableByName;
 use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use openidconnect::reqwest;
 use tempfile::TempDir;
 
 use crate::{Fixture, MOCK_OAUTH_PROVIDER, provision_cap_policies};
@@ -184,10 +183,7 @@ pub fn signing_keys(dir: &TempDir) -> (String, String) {
 ///
 /// When any step of the dance fails or answers other than a redirect.
 pub async fn token_body(auth_base: &str, subject: &str) -> serde_json::Value {
-    let agent = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build token-mint HTTP client");
+    let agent = crate::mock_oauth_http_client();
 
     let login = agent
         .get(format!("{auth_base}/auth/login"))

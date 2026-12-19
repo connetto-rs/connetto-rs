@@ -72,17 +72,16 @@ async fn term_manager(
     fixture: &Fixture,
 ) -> (Arc<TermManager>, Arc<Mutex<Script>>, Vec<PgChangeEvent>) {
     let ddl = format!("{PG_DDL} {MEMBER_DDL}");
-    let rules =
-        connetto_server::rules::Rules::of::<String, connetto_server::defaults::ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                &ddl,
-                POLICIES,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            true,
-        )
-        .expect("membership rules");
+    let rules = connetto_server::rules::Rules::of::<
+        String,
+        connetto_server::defaults::ConnettoDefaults,
+    >(connetto_translate::Documents::new(
+        &ddl,
+        POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
+    .expect("membership rules");
     let catalog = format!("{ddl} {POLICIES} {}", connetto_test_harness::FIXTURE_ROLES);
     let parsed = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
         .expect("membership catalog");

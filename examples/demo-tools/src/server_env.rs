@@ -73,6 +73,7 @@
 //!   cross-origin deployment): the session cookie's same-site policy.
 //! - `CONNETTO_AUTH_REDIRECT_ALLOWLIST`: a comma-separated list of exact
 //!   redirect URIs the deployment serves beyond the providers'.
+//! - `CONNETTO_IDENTITY_PROVIDER_ROOT_CERTIFICATE` adds a PEM or DER root file to system trust.
 //! - `CONNETTO_AUTH_CORS_ORIGINS`: a comma-separated list of origins whose
 //!   login requests carry credentials.
 //! - `CONNETTO_CONTENT_URL` (unset serving no files): the address the file
@@ -229,7 +230,7 @@ fn parse_switch(key: &str, text: Option<&str>) -> Result<bool> {
 
 /// The environment prefix a provider's settings live under: the name upper-cased
 /// with everything outside `A-Z0-9` turned into an underscore, so a name like
-/// `dev-idp` reads `CONNETTO_OIDC_DEV_IDP_*`.
+/// `dev_idp` reads `CONNETTO_OIDC_DEV_IDP_*`.
 fn env_prefix(name: &str) -> String {
     name.chars()
         .map(|ch| {
@@ -347,9 +348,9 @@ const PROVIDER_KINDS: &str = "google, microsoft, generic, oauth or github";
 
 /// The identity providers `CONNETTO_OIDC_PROVIDERS` names, each from its own
 /// `CONNETTO_OIDC_<NAME>_*` settings, the OIDC ones as configurations the
-/// build discovers and the plain OAuth ones built here, since they publish
-/// nothing to discover.
-fn identity_providers() -> Result<(Vec<OidcProvider>, Vec<OAuthProvider>)> {
+/// build discovers and the plain OAuth ones built here trusting `roots`, since
+/// they publish nothing to discover.
+fn identity_providers(roots: &[Vec<u8>]) -> Result<(Vec<OidcProvider>, Vec<OAuthProvider>)> {
     let names = comma_list(&var_or("CONNETTO_OIDC_PROVIDERS", ""));
     if names.is_empty() {
         return Err(anyhow!(
@@ -374,8 +375,14 @@ fn identity_providers() -> Result<(Vec<OidcProvider>, Vec<OAuthProvider>)> {
             "google" => discovered.push(OidcProvider::Google(settings.oidc(&config))),
             "microsoft" => discovered.push(OidcProvider::Microsoft(settings.oidc(&config))),
             "generic" => discovered.push(OidcProvider::Generic(settings.oidc(&config))),
-            "oauth" => built.push(OAuthProvider::new(settings.oauth()?)?),
-            "github" => built.push(OAuthProvider::new(settings.github())?),
+            "oauth" => built.push(OAuthProvider::new_with_root_certificates(
+                settings.oauth()?,
+                roots,
+            )?),
+            "github" => built.push(OAuthProvider::new_with_root_certificates(
+                settings.github(),
+                roots,
+            )?),
             "" => {
                 return Err(anyhow!(
                     "set CONNETTO_OIDC_{prefix}_KIND for provider {name:?} to {PROVIDER_KINDS}"
@@ -662,7 +669,11 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
     } else {
         schema
     };
-    let (discovered, built) = identity_providers()?;
+    let roots = match var_nonempty("CONNETTO_IDENTITY_PROVIDER_ROOT_CERTIFICATE") {
+        Some(path) => vec![std::fs::read(&path).with_context(|| format!("reading {path}"))?],
+        None => Vec::new(),
+    };
+    let (discovered, built) = identity_providers(&roots)?;
     let keys = jwt_keys()?;
     let content = content_settings().await?;
     let device_identity = device_certs()?;
@@ -700,6 +711,9 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
     let builder = built.into_iter().fold(builder, |builder, provider| {
         builder.identity_provider(Arc::new(provider))
     });
+    let builder = roots
+        .into_iter()
+        .fold(builder, ServerBuilder::identity_provider_root_certificate);
     Ok(if users {
         builder.auth_hooks(Arc::new(DemoHooks))
     } else {

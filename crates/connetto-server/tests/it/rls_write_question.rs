@@ -92,10 +92,12 @@ async fn issuer(fixture: &Fixture) -> Issuer {
         .await
         .expect("seed the ledger");
     drop(connection);
-    let rules = Rules::of::<String, ConnettoDefaults>(
-        connetto_translate::Documents::new(CATALOG_DDL, POLICIES, FIXTURE_ROLES, FIXTURE_READER),
-        true,
-    )
+    let rules = Rules::of::<String, ConnettoDefaults>(connetto_translate::Documents::new(
+        CATALOG_DDL,
+        POLICIES,
+        FIXTURE_ROLES,
+        FIXTURE_READER,
+    ))
     .expect("fixture rules");
     let watchers = WatcherContext::new(
         rules.catalog_arc().as_ref(),

@@ -16,8 +16,8 @@ use connetto_core::clock::DEVICE_SKEW;
 #[cfg(feature = "peer")]
 use connetto_core::device_cert::DeviceIdentity;
 use connetto_core::device_cert::{
-    CertificateRequest, CertificateSigner, DeviceCertificate, DeviceDescriptor, DeviceKey, KeyHome,
-    KeyId, RevocationList, certificate_key_id, certificate_serial, key_id, verify_chain,
+    CertificateRequest, CertificateSigner, DeviceCertificate, DeviceKey, KeyHome, KeyId,
+    RevocationList, certificate_key_id, certificate_serial, key_id, verify_chain,
 };
 #[cfg(feature = "peer")]
 use connetto_core::exchange::{Frontier, ManifestRow, Offer, SignedOffer};
@@ -242,7 +242,7 @@ pub(crate) trait Link: Clone + Send + Sync + 'static {
 
 /// One enrolled device of the account, as the lost-device list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceEntry<D> {
+pub struct DeviceEntry {
     /// The device key, which its certificate's identity names.
     pub key: KeyId,
     /// When the key first enrolled.
@@ -251,12 +251,9 @@ pub struct DeviceEntry<D> {
     pub last_seen: SystemTime,
     /// When the key was reported lost.
     pub revoked_at: Option<SystemTime>,
-    /// What the device described itself as, `None` when it sent nothing this
-    /// build's descriptor type reads.
-    pub descriptor: Option<D>,
 }
 
-impl<D: DeviceDescriptor> DeviceEntry<D> {
+impl DeviceEntry {
     fn of(summary: &DeviceSummary) -> Self {
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         Self {
@@ -264,7 +261,6 @@ impl<D: DeviceDescriptor> DeviceEntry<D> {
             enrolled_at: at(summary.enrolled_at_secs),
             last_seen: at(summary.last_seen_secs),
             revoked_at: summary.revoked_at_secs.map(at),
-            descriptor: rmp_serde::from_slice(&summary.descriptor).ok(),
         }
     }
 }
@@ -386,7 +382,6 @@ pub(crate) struct Enroller {
     kept: Vec<KeptList>,
     lists: super::ListInbox,
     lifetime: Option<Duration>,
-    descriptor: Vec<u8>,
     commands: mpsc::UnboundedReceiver<Command>,
     published: watch::Sender<Option<DeviceCertificate>>,
     decisions: watch::Sender<Option<EnrolmentDecision>>,
@@ -440,22 +435,17 @@ pub(crate) struct EnrolHandle {
 }
 
 impl Enroller {
-    /// A task enrolling `keys` at `lifetime`, the server's default when
-    /// `None`, sending `descriptor`, verifying against `roots`, starting
-    /// from the certificate `held` and the lists `kept` the replica holds and
-    /// taking pushed `lists`, steering the peer node `peer` (R76), and the
-    /// handle that steers it.
+    /// Creates the enrolment task and its handle.
     #[cfg_attr(
         feature = "peer",
         expect(
             clippy::too_many_arguments,
-            reason = "the peer node and its hotspot and Bluetooth channels join the seven enrolment inputs and a config struct would hide the same arity behind another type"
+            reason = "the peer node and its hotspot and Bluetooth channels join the enrolment inputs and a config struct would hide the same arity behind another type"
         )
     )]
     pub(crate) fn new(
         keys: Arc<dyn DeviceKeys>,
         lifetime: Option<Duration>,
-        descriptor: Vec<u8>,
         roots: Vec<Vec<u8>>,
         held: Option<Held>,
         kept: Vec<KeptList>,
@@ -484,7 +474,6 @@ impl Enroller {
                 kept,
                 lists,
                 lifetime,
-                descriptor,
                 commands,
                 published,
                 decisions,
@@ -540,9 +529,7 @@ impl EnrolHandle {
     }
 
     /// The account's devices.
-    pub(crate) async fn devices<D: DeviceDescriptor>(
-        &self,
-    ) -> Result<Vec<DeviceEntry<D>>, CertificateError> {
+    pub(crate) async fn devices(&self) -> Result<Vec<DeviceEntry>, CertificateError> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Devices { reply })
@@ -1024,7 +1011,6 @@ impl<L: Link> Run<L> {
                     request_id: id,
                     csr,
                     lifetime_secs: lifetime.map(|lifetime| lifetime.as_secs()),
-                    descriptor: self.enroller.descriptor.clone(),
                     attestation,
                 }),
             )

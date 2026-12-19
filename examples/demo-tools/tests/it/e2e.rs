@@ -18,9 +18,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use connetto_schema::account_events;
+use connetto_schema::authz_account_operation::AccountOperation;
 use diesel::sql_query;
 use diesel::sqlite::SqliteConnection;
 use diesel::{Connection, QueryableByName};
+use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
@@ -791,7 +794,7 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
     ] {
         exec(&admin, stmt).await;
     }
-    exec(&admin, "GRANT connetto_sync_service TO app_reader").await;
+    exec(&admin, "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader").await;
     provision_cap_policies(&admin, OWNED_PG_DDL, OWNED_POLICIES).await;
     fixture.start_replication(&["owned"]).await;
     fixture.provision_auth_tables().await;
@@ -1698,8 +1701,8 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
         .expect("POST /auth/logout");
     assert!(logout.status().is_success(), "logout: {}", logout.status());
 
-    // The writes are queued, so they land shortly after the response and in
-    // the order they were emitted, the login before the logout.
+    // The logout row is queued, so it lands shortly after the response. Core
+    // records the sign-in in its own `account_events` transaction.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut ops = audit_ops(&pool).await;
     while !ops.iter().any(|op| op == "logged_out") && Instant::now() < deadline {
@@ -1708,9 +1711,17 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
     }
     assert_eq!(
         ops,
-        vec!["logged_in".to_owned(), "logged_out".to_owned()],
-        "a sign-in and its logout leave one row each, the login first"
+        vec!["logged_out".to_owned()],
+        "the logout leaves one row"
     );
+    let mut connection = pool.get().await.expect("owner connection");
+    let sign_ins: i64 = account_events::table
+        .filter(account_events::operation.eq(AccountOperation::LoggedIn))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("count core's sign-ins");
+    assert_eq!(sign_ins, 1, "core records the sign-in once");
 }
 
 /// Removes every artifact the content tests create, so each run starts from

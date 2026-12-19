@@ -172,9 +172,8 @@ async fn provision(pool: &Pool<AsyncPgConnection>) -> PgOplog {
     connetto_test_harness::standard_schema::provision(pool).await;
     exec(pool, PG_DDL).await;
     exec(pool, "ALTER TABLE orders REPLICA IDENTITY FULL").await;
-    let oplog = PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default());
-    oplog.provision_major().await.expect("provision the oplog");
-    oplog
+    connetto_test_harness::standard_schema::add_major(pool, OPLOG_MAJOR).await;
+    PgOplog::new(pool.clone(), OPLOG_MAJOR, OplogConfig::default())
 }
 
 fn manager_on(pool: &Pool<AsyncPgConnection>, oplog: PgOplog) -> Arc<Manager> {

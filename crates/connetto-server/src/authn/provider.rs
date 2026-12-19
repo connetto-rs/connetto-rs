@@ -20,6 +20,22 @@ use crate::authn::store::ResolvedIdentity;
 /// A boxed, `Send` future, for the object-safe async provider methods.
 pub type BoxFuture<'a, T> = core::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Adds deployment roots while retaining system trust and refusing plaintext requests.
+pub(crate) fn with_provider_roots(
+    mut builder: openidconnect::reqwest::ClientBuilder,
+    roots: &[Vec<u8>],
+) -> Result<openidconnect::reqwest::ClientBuilder, ProviderError> {
+    for root in roots {
+        let certificate = openidconnect::reqwest::Certificate::from_pem(root)
+            .or_else(|_| openidconnect::reqwest::Certificate::from_der(root))
+            .map_err(|error| ProviderError::Config(error.to_string()))?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    Ok(builder
+        .https_only(true)
+        .redirect(openidconnect::reqwest::redirect::Policy::none()))
+}
+
 /// Failure of a provider operation.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {

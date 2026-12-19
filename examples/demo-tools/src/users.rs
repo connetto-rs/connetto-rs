@@ -1,8 +1,8 @@
 //! Account and profile rows written inside each sign-in transaction.
 
-use connetto_schema::users;
 use connetto_server::{
     AuthHooks, ConnettoSchema, HookError, HookFuture, VerifiedClaims, deterministic_uuid,
+    provision_user,
 };
 use diesel::ExpressionMethods as _;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _};
@@ -17,7 +17,8 @@ diesel::table! {
     }
 }
 
-/// Registers the core account and its demo profile in the login transaction.
+/// Provisions the core account as [`connetto_server::DefaultAuthHooks`] does
+/// and registers its demo profile in the login transaction.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DemoHooks;
 
@@ -29,23 +30,7 @@ impl<D: ConnettoSchema> AuthHooks<D> for DemoHooks {
     ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         Box::pin(async move {
             let user_id = deterministic_uuid(&claims.issuer, &claims.subject);
-            // Namespace UUIDs are stable across sign-ins and disjoint from account ids.
-            let namespace = rosetta_uuid::Uuid::from(uuid::Uuid::new_v5(
-                &uuid::Uuid::NAMESPACE_OID,
-                format!("namespace:{user_id}").as_bytes(),
-            ));
-            diesel::insert_into(users::table)
-                .values((
-                    users::id.eq(&user_id),
-                    users::owned_namespace_id.eq(namespace),
-                ))
-                .on_conflict(users::id)
-                .do_nothing()
-                .execute(transaction)
-                .await
-                .map_err(|error| {
-                    HookError::Backend(format!("Registering account failed ({error})"))
-                })?;
+            provision_user(transaction, &user_id).await?;
             diesel::insert_into(profiles::table)
                 .values((
                     profiles::user_id.eq(&user_id),

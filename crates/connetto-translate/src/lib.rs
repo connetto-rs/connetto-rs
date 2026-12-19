@@ -362,36 +362,6 @@ pub fn roles_beside(base: &str, roles: &str) -> Result<String, SchemaError> {
     Ok(kept)
 }
 
-/// Appends the device enrolment table when device identity is enabled.
-#[must_use]
-pub fn with_device_enrolment(schema_sql: &str, devices: bool) -> String {
-    let mut out = schema_sql.trim_end().to_owned();
-    if !out.ends_with(';') {
-        out.push(';');
-    }
-    if devices {
-        out.push('\n');
-        out.push_str(enrolment_ddl());
-        out.push(';');
-    }
-    out
-}
-
-/// The device enrolment schema.
-#[must_use]
-pub fn enrolment_ddl() -> &'static str {
-    "CREATE TABLE connetto_device_enrolments \
-         (key_id BYTEA PRIMARY KEY, \
-          user_id UUID NOT NULL, \
-          session_id UUID NOT NULL, \
-          enrolled_at TIMESTAMPTZ NOT NULL, \
-          last_seen TIMESTAMPTZ NOT NULL, \
-          revoked_at TIMESTAMPTZ, \
-          public_key BYTEA NOT NULL, \
-          attestation TEXT NOT NULL, \
-          bot_list TEXT)"
-}
-
 /// The listed tables, as the schema declares them, that a device may store
 /// once for every account.
 ///

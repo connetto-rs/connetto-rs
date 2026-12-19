@@ -115,7 +115,7 @@ async fn setup(fixture: &Fixture, snail_secs: f64) -> Pool<AsyncPgConnection> {
             "CREATE POLICY slow_p ON slow_rows FOR SELECT USING (reserve_snail())",
             "GRANT USAGE ON SCHEMA public TO app_reserve",
             "GRANT SELECT ON slow_rows, fast_rows TO app_reserve",
-            "GRANT connetto_sync_service TO app_reserve",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reserve",
         ])
         .await;
     let mut conn = fixture.admin().get().await.expect("admin connection");

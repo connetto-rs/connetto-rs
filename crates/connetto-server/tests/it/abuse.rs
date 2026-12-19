@@ -8,14 +8,14 @@
 //! * the application's answer decides the outcome, and one that answers nothing
 //!   gets connetto's proposal, which is permanent;
 //! * an expiry that passes stops applying with nothing having run, and leaves no
-//!   record, while a lift leaves one;
+//!   record, while a lift leaves core's `ban_lifted` event;
 //! * **reads drive no counter**, which is the assertion standing between this
 //!   feature and banning every honest user;
 //! * an unidentified caller has its connection closed and the application is
 //!   **not** asked, since a verdict about a caller nobody can ban would mean
 //!   nothing;
-//! * the ban applies with row-level security enabled on the ban table and no
-//!   policy admitting anyone, because the check reads on the owner pool;
+//! * the ban applies while row-level security hides the block from a reader,
+//!   because the check reads through core's service function;
 //! * **a person's tally survives signing out and back in**, and two connections
 //!   of one person accumulate once, which is why the tally names the person
 //!   rather than the handle;
@@ -36,8 +36,10 @@ use connetto_core::messages::{
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
+use connetto_schema::authz_account_operation::AccountOperation;
+use connetto_schema::{account_events, platform_user_blocks};
 use connetto_server::audit::{AUTH_OP_TYPE, AuthOp, pg_audit_hook};
-use connetto_server::ban::Instant;
+use connetto_server::defaults::auth_events;
 use connetto_server::{
     AbuseConfig, AbuseLimits, BanFuture, BannedSessions, ConnectionLimits, Crossing, Enforcement,
     EnforcementFuture, EnforcementPolicy, LoopbackTransport, ManagerBuilder, Materializer, NewBan,
@@ -58,10 +60,6 @@ use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::backend::Pg18;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 use tokio::sync::watch;
-
-// The default schema is over `Id = String`, which is what `TestGrantChecker`
-// resolves a `user:` grant to.
-use connetto_server::defaults::{auth_events, connetto_bans};
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -230,21 +228,11 @@ fn limits(person: u32, connection: u32) -> AbuseConfig {
         .expect("the thresholds a test names are valid")
 }
 
-/// Create the deployment-owned ban and audit tables. connetto emits no DDL, so
-/// the test owns them, and the SQL mirrors the module documentation of
-/// `connetto_server::ban` and `docs/architecture/08-authorization.md`.
+/// Create the deployment-owned audit table, which connetto emits no DDL for.
 async fn reset_tables(fixture: &Fixture) {
     for statement in [
-        "DROP TABLE IF EXISTS connetto_bans".to_owned(),
         "DROP TABLE IF EXISTS auth_events".to_owned(),
         format!("DROP TYPE IF EXISTS {AUTH_OP_TYPE}"),
-        "CREATE TABLE connetto_bans (\
-            user_id UUID PRIMARY KEY, \
-            session UUID NOT NULL, \
-            reason TEXT NOT NULL, \
-            banned_at TIMESTAMPTZ NOT NULL, \
-            expires_at TIMESTAMPTZ)"
-            .to_owned(),
         connetto_test_harness::AUDIT_DDL.to_owned(),
     ] {
         fixture.exec(&statement).await;
@@ -268,8 +256,8 @@ fn throttled_guard(
     abuse: AbuseConfig,
     policy: Option<Arc<dyn EnforcementPolicy>>,
 ) -> Arc<RequestGuard> {
-    let mut built = RequestGuard::new(*throttle, abuse)
-        .with_bans(fixture.admin().clone(), pg_ban_store::<ConnettoDefaults>());
+    let mut built =
+        RequestGuard::new(*throttle, abuse).with_bans(fixture.admin().clone(), pg_ban_store());
     if let Some(policy) = policy {
         built = built.with_enforcement(policy);
     }
@@ -453,21 +441,27 @@ fn silent_policy() -> RosterAuth {
     RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID)
 }
 
-/// The ban on `user`, read with the owner's connection.
-async fn ban_row(pool: &Pool<AsyncPgConnection>, user: &str) -> Option<(String, Option<Instant>)> {
+/// A block's reason and expiry.
+type BlockRow = (String, Option<rosetta_utc::TimestampUTC>);
+
+/// The block on `user`, read with the owner's connection.
+async fn ban_row(pool: &Pool<AsyncPgConnection>, user: &str) -> Option<BlockRow> {
     let user = connetto_test_harness::ids::user(user);
     let mut conn = pool.get().await.expect("owner connection");
-    connetto_bans::table
-        .filter(connetto_bans::user_id.eq(user))
-        .select((connetto_bans::reason, connetto_bans::expires_at))
-        .first::<(String, Option<Instant>)>(&mut conn)
+    platform_user_blocks::table
+        .filter(platform_user_blocks::id.eq(user))
+        .select((
+            platform_user_blocks::reason,
+            platform_user_blocks::expires_at,
+        ))
+        .first::<BlockRow>(&mut conn)
         .await
         .optional()
         .expect("read the ban list")
 }
 
 /// Wait for the ban on `user` to land, since the write rides a spawned task.
-async fn await_ban(pool: &Pool<AsyncPgConnection>, user: &str) -> (String, Option<Instant>) {
+async fn await_ban(pool: &Pool<AsyncPgConnection>, user: &str) -> BlockRow {
     let deadline = tokio::time::Instant::now() + SETTLE;
     loop {
         if let Some(row) = ban_row(pool, user).await {
@@ -481,28 +475,39 @@ async fn await_ban(pool: &Pool<AsyncPgConnection>, user: &str) -> (String, Optio
     }
 }
 
-/// How many `auth_events` rows carry `op`.
-async fn recorded(pool: &Pool<AsyncPgConnection>, op: AuthOp) -> i64 {
+/// How many `account_events` rows carry `operation`.
+async fn recorded(pool: &Pool<AsyncPgConnection>, operation: AccountOperation) -> i64 {
     let mut conn = pool.get().await.expect("owner connection");
-    auth_events::table
-        .filter(auth_events::op.eq(op))
+    account_events::table
+        .filter(account_events::operation.eq(operation))
         .count()
         .get_result(&mut conn)
         .await
         .expect("count the recorded events")
 }
 
-/// Wait for one `auth_events` row carrying `op`, since the write is spawned.
-async fn await_recorded(pool: &Pool<AsyncPgConnection>, op: AuthOp) {
+/// How many `auth_events` rows connetto itself recorded carrying `op`.
+async fn recorded_by_connetto(pool: &Pool<AsyncPgConnection>, op: AuthOp) -> i64 {
+    let mut conn = pool.get().await.expect("owner connection");
+    auth_events::table
+        .filter(auth_events::op.eq(op))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .expect("count connetto's events")
+}
+
+/// Wait for one `account_events` row carrying `operation`, since the write is
+/// spawned.
+async fn await_recorded(pool: &Pool<AsyncPgConnection>, operation: AccountOperation) {
     let deadline = tokio::time::Instant::now() + SETTLE;
     loop {
-        if recorded(pool, op).await > 0 {
+        if recorded(pool, operation).await > 0 {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "no {} row was recorded",
-            op.label()
+            "no {operation:?} row was recorded"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -552,7 +557,7 @@ async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
         expires_at.is_none(),
         "connetto proposes a permanent ban and nothing overrode it"
     );
-    await_recorded(fixture.admin(), AuthOp::Banned).await;
+    await_recorded(fixture.admin(), AccountOperation::Banned).await;
 
     // The live connection ends, telling the caller nothing that distinguishes a
     // ban from any other close.
@@ -582,6 +587,11 @@ async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
         .await,
         "a ban names one identity and no one else"
     );
+    assert_eq!(
+        recorded_by_connetto(fixture.admin(), AuthOp::Banned).await,
+        0,
+        "core's block records the ban, so connetto does not record it twice"
+    );
 }
 
 /// Banned sessions that end none and send each banned identity to the test
@@ -589,12 +599,21 @@ async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
 struct TellingBans(tokio::sync::mpsc::UnboundedSender<rosetta_uuid::Uuid>);
 
 impl BannedSessions for TellingBans {
-    fn end<'a>(
+    fn live<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
         _user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Vec<SessionId>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn end<'a>(
+        &'a self,
+        _transaction: &'a mut AsyncPgConnection,
+        _user_id: &'a rosetta_uuid::Uuid,
+        _sessions: &'a [SessionId],
+    ) -> BanFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     fn ended(&self, user_id: &rosetta_uuid::Uuid, _sessions: &[SessionId]) {
@@ -712,7 +731,7 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
-    let bans = pg_ban_store::<ConnettoDefaults>();
+    let bans = pg_ban_store();
     let session = connetto_core::SessionId::from_uuid(uuid::Uuid::new_v4());
     let mut owner = fixture.admin().get().await.expect("owner connection");
 
@@ -731,9 +750,9 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     // expression is SQL the typed DSL cannot express, the documented exception.
     let mut conn = fixture.admin().get().await.expect("owner connection");
     sql_query(
-        "INSERT INTO connetto_bans (user_id, session, reason, banned_at, expires_at) \
+        "INSERT INTO platform_user_blocks (id, session_id, reason, expires_at) \
          VALUES ('45102624-386b-5704-b18d-c5a8bd5eff88', $1, 'unresolvable_subscription 2 per 300s', \
-                 now() - interval '2 hours', now() - interval '1 hour')",
+                 now() - interval '1 hour')",
     )
     .bind::<diesel::sql_types::Uuid, _>(session.as_uuid())
     .execute(&mut conn)
@@ -769,7 +788,7 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
         "the lapsed row stays until something clears it"
     );
     assert_eq!(
-        recorded(fixture.admin(), AuthOp::BanLifted).await,
+        recorded(fixture.admin(), AccountOperation::BanLifted).await,
         0,
         "an expiry that merely lapses appears nowhere"
     );
@@ -785,7 +804,7 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
         ban_row(fixture.admin(), "frank").await.is_none(),
         "the lift removed the row"
     );
-    await_recorded(fixture.admin(), AuthOp::BanLifted).await;
+    await_recorded(fixture.admin(), AccountOperation::BanLifted).await;
     assert!(
         !guard
             .lift_ban(&connetto_test_harness::ids::user("frank"))
@@ -794,9 +813,14 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
         "a second lift finds nothing and records nothing"
     );
     assert_eq!(
-        recorded(fixture.admin(), AuthOp::BanLifted).await,
+        recorded(fixture.admin(), AccountOperation::BanLifted).await,
         1,
         "one lift, one record"
+    );
+    assert_eq!(
+        recorded_by_connetto(fixture.admin(), AuthOp::BanLifted).await,
+        0,
+        "core's block records the lift, so connetto does not record it twice"
     );
 }
 
@@ -923,8 +947,8 @@ async fn an_unidentified_caller_is_closed_and_the_application_is_not_asked() {
     expect_dropped(again).await;
 }
 
-/// The ban applies with row-level security on the ban table and no policy
-/// admitting anyone, because the check reads on the owner pool.
+/// The ban applies while row-level security hides the block from a role no
+/// policy admits, because the check reads through core's service function.
 ///
 /// The reader half is the assertion that matters: on that pool the row is not an
 /// error but zero rows, so a regression here fails silently.
@@ -937,16 +961,13 @@ async fn a_ban_applies_under_row_level_security_with_no_policy_admitting_anyone(
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'ban_reader') \
              THEN CREATE ROLE ban_reader LOGIN PASSWORD 'ban_reader'; END IF; END $$",
             "GRANT USAGE ON SCHEMA public TO ban_reader",
-            "GRANT SELECT ON connetto_bans TO ban_reader",
-            "ALTER TABLE connetto_bans ENABLE ROW LEVEL SECURITY",
-            "DROP POLICY IF EXISTS bans_admit_nobody ON connetto_bans",
-            "CREATE POLICY bans_admit_nobody ON connetto_bans FOR SELECT USING (false)",
+            "GRANT SELECT ON platform_user_blocks TO ban_reader",
         ])
         .await;
 
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
-    let bans = pg_ban_store::<ConnettoDefaults>();
+    let bans = pg_ban_store();
     let mut owner = fixture.admin().get().await.expect("owner connection");
     bans.impose(
         &mut owner,
@@ -967,7 +988,7 @@ async fn a_ban_applies_under_row_level_security_with_no_policy_admitting_anyone(
     ))
     .await;
     let mut reader_conn = reader.get().await.expect("reader connection");
-    let visible: i64 = connetto_bans::table
+    let visible: i64 = platform_user_blocks::table
         .count()
         .get_result(&mut reader_conn)
         .await
@@ -987,14 +1008,11 @@ async fn a_ban_applies_under_row_level_security_with_no_policy_admitting_anyone(
             )]
         )
         .await,
-        "the check reads on the owner pool, so the ban applies regardless"
+        "the check reads through core's service function, so the ban applies regardless"
     );
 
     fixture
-        .setup(&[
-            "DROP POLICY IF EXISTS bans_admit_nobody ON connetto_bans",
-            "ALTER TABLE connetto_bans DISABLE ROW LEVEL SECURITY",
-        ])
+        .setup(&["REVOKE SELECT ON platform_user_blocks FROM ban_reader"])
         .await;
 }
 

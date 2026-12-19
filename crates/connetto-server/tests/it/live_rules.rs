@@ -91,7 +91,7 @@ impl Running {
         let keys = TempDir::new().expect("key directory");
         let (private, public) = signing_keys(&keys);
         let policies = policies(helper);
-        let builder = ServerBuilder::new(
+        let mut builder = ServerBuilder::new(
             Database::new(
                 owner_url.to_owned(),
                 with_user_url(fixture.admin_url(), "app_reader", "app_reader"),
@@ -107,6 +107,7 @@ impl Running {
                 std::fs::read(public).expect("public key"),
             ),
         )
+        .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
         .slot(SLOT)
         .publication(PUBLICATION)
         .writable(RuntimeWritableCatalog::builder().writable("orders").build())
@@ -119,6 +120,9 @@ impl Running {
             )
             .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
         )]);
+        if let Some(certificate) = identity_provider.root_certificate() {
+            builder = builder.identity_provider_root_certificate(certificate.to_vec());
+        }
         let builder = match interval {
             Some(every) => builder.drift_reconciliation(every),
             None => builder,

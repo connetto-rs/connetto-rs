@@ -1219,26 +1219,6 @@ mod pg {
             }
         }
 
-        /// Create this major's partitions through the layer's provisioning function.
-        ///
-        /// # Errors
-        ///
-        /// Returns an error when the pool or provisioning fails.
-        pub async fn provision_major(&self) -> Result<(), PgOplogError> {
-            let mut connection = self.pool.get().await.map_err(pool_err)?;
-            connection
-                .transaction::<_, PgOplogError, _>(async |connection| {
-                    act_as(connection, ServiceRole::Log).await?;
-                    // The provisioning function returns PostgreSQL `VOID`.
-                    sql_query("SELECT connetto_oplog_add_major($1)")
-                        .bind::<BigInt, _>(self.major)
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-                .await
-        }
-
         /// Advance the transaction horizon and discard older indexed transactions atomically.
         async fn truncate_xids(&self) -> Result<(), PgOplogError> {
             let mut connection = self.pool.get().await.map_err(pool_err)?;

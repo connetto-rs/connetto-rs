@@ -37,7 +37,7 @@ fn ws_url() -> String {
 
 /// The provider name `dev_idp` registers.
 fn provider() -> String {
-    std::env::var("CONNETTO_TEST_PROVIDER").unwrap_or_else(|_| "dev-idp".to_owned())
+    std::env::var("CONNETTO_TEST_PROVIDER").unwrap_or_else(|_| "dev_idp".to_owned())
 }
 
 fn bind_from_ws(url: &str) -> String {
@@ -173,10 +173,7 @@ async fn log_in() -> String {
     let state = random_token();
 
     let redirect = "http://127.0.0.1:1/cb";
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build the HTTP client");
+    let http = connetto_test_harness::mock_oauth_http_client();
     let login = format!(
         "{}/auth/login?provider={}&redirect_uri={}&code_challenge={challenge}&state={state}",
         auth_base(),

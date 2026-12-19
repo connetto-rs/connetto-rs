@@ -133,6 +133,10 @@ fn verdict(warning: &TranslationWarning) -> Verdict {
             location: DowngradeLocation::Script,
             ..
         } if construct == "FOREIGN KEY" => Verdict::Shown,
+        // The replica index keys the same columns and reads the included ones from the table.
+        TranslationWarning::LossyDowngrade { construct, .. } if construct == "index INCLUDE" => {
+            Verdict::Shown
+        }
         TranslationWarning::LossyDowngrade { location, .. } => Verdict::Refuses(match location {
             DowngradeLocation::Column { table, column } => {
                 Some(WarningPlace::column(table, column))
@@ -328,6 +332,26 @@ mod tests {
         none.check(std::slice::from_ref(&warning))
             .expect("shown, never refused");
         assert_eq!(none.reason_for(&warning), None);
+    }
+
+    #[test]
+    fn an_index_include_downgrade_is_shown_only() {
+        let warning = TranslationWarning::LossyDowngrade {
+            construct: "index INCLUDE".to_owned(),
+            from: "covering index".to_owned(),
+            to: "ordinary index".to_owned(),
+            location: DowngradeLocation::Object(DeclaredObject::Index {
+                table: "notes".to_owned(),
+                name: "notes_created".to_owned(),
+            }),
+            reason: "included columns are read from the table".to_owned(),
+        };
+        let acknowledgements = Acknowledgements::new();
+        acknowledgements
+            .check(std::slice::from_ref(&warning))
+            .expect("shown, never refused");
+        assert!(matches!(verdict(&warning), Verdict::Shown));
+        assert_eq!(acknowledgements.reason_for(&warning), None);
     }
 
     /// A text-to-timestamp cast held by `object`, `None` for a top-level query.

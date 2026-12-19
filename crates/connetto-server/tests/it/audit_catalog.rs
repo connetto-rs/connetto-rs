@@ -50,7 +50,7 @@ fn an_audit_declaration_without_a_final_delimiter_registers_receipts() {
     materializer
         .register_courier_receipt(1, 7, 8, connetto_server::reexec::ReadBudget::new(BOUND))
         .expect("the private receipt query registers");
-    Rules::of::<String, unterminated::Deployment>(schema.documents(), false)
+    Rules::of::<String, unterminated::Deployment>(schema.documents())
         .expect("authorization accepts the same audit declaration");
 }
 
@@ -66,7 +66,7 @@ fn malformed_documents_refuse_catalog_and_authorization_translation() {
             Err(connetto_translate::SchemaError::Translate(_))
         ));
         assert!(matches!(
-            Rules::of::<String, ConnettoDefaults>(schema.documents(), false),
+            Rules::of::<String, ConnettoDefaults>(schema.documents()),
             Err(SetupError::Catalog(_))
         ));
     }
@@ -91,7 +91,7 @@ async fn refusal_builder(fixture: &Fixture, policies: &str) -> (ServerBuilder, M
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
     );
-    let builder = ServerBuilder::new(
+    let mut builder = ServerBuilder::new(
         Database::new(
             fixture.admin_url(),
             with_user_url(fixture.admin_url(), "app_reader", "app_reader"),
@@ -102,6 +102,9 @@ async fn refusal_builder(fixture: &Fixture, policies: &str) -> (ServerBuilder, M
     .slot(SLOT)
     .publication(PUBLICATION)
     .oidc_providers(vec![provider]);
+    if let Some(certificate) = idp.root_certificate() {
+        builder = builder.identity_provider_root_certificate(certificate.to_vec());
+    }
     (builder, idp)
 }
 

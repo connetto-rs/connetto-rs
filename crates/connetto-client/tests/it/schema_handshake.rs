@@ -49,7 +49,7 @@ async fn the_handshake_gate_hashes_the_same_bundle_on_both_sides() {
             PG_DDL,
             POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
-            "GRANT connetto_sync_service TO app_writer",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_writer",
         ])
         .await;

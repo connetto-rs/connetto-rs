@@ -93,11 +93,9 @@ fn manager(fixture: &Fixture, clock: &ExpiryClock) -> Manager {
         POLICIES,
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
-    )
-    .with_devices(true);
-    let rules =
-        connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents(), true)
-            .expect("policy rules");
+    );
+    let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents())
+        .expect("policy rules");
     let catalog = schema.catalog::<ConnettoDefaults>().expect("catalog");
     let watchers = connetto_server::WatcherContext::new(
         rules.catalog_arc().as_ref(),

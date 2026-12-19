@@ -264,35 +264,21 @@ impl Enrolments {
         (Signer(key), key_id)
     }
 
-    /// Enrol `user` under the fixed key `key_id`, with the public key as
-    /// stored, for the cases where the stored public key is not the key that
-    /// signs.
-    async fn enrol_with(
-        &self,
-        user: &str,
-        key_id: [u8; 32],
-        public_key: Vec<u8>,
-        expires_at: SystemTime,
-    ) -> KeyId {
-        let key = KeyId::from_bytes(key_id);
+    /// Enrols the supplied public-key bytes.
+    async fn enrol_with(&self, user: &str, public_key: Vec<u8>, expires_at: SystemTime) -> KeyId {
+        let key = KeyId::of_public_key(&public_key);
         let record = Enrolment {
             user: connetto_test_harness::ids::user(user),
             key,
             serial: *uuid::Uuid::new_v4().as_bytes(),
             issuer: KeyId::from_bytes([9; 32]),
-            issued_at: SystemTime::now(),
             expires_at,
             session: SessionId::from_uuid(uuid::Uuid::new_v4()),
             public_key,
-            descriptor: vec![0xc0],
             attestation: AttestationLevel::Unproven,
             bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
         };
-        let mut connection = self.pool.get().await.expect("admin connection");
-        self.store
-            .record(&mut connection, record)
-            .await
-            .expect("record the certificate");
+        self.record(record).await;
         key
     }
 }
@@ -385,7 +371,6 @@ fn streaming_writer_catalog() -> String {
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     )
-    .with_devices(true)
     .catalog::<ConnettoDefaults>()
     .expect("streaming catalog")
 }
@@ -4147,8 +4132,7 @@ async fn a_bind_of_a_key_with_an_unreadable_public_key_is_not_enrolled() {
     let key_id = enrolments
         .enrol_with(
             "alice",
-            [41; 32],
-            Vec::new(),
+            vec![0],
             SystemTime::now() + Duration::from_hours(24),
         )
         .await

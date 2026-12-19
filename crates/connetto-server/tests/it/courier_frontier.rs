@@ -264,19 +264,13 @@ impl Enrolments {
             key: KeyId::from_bytes(key_id),
             serial: *uuid::Uuid::new_v4().as_bytes(),
             issuer: KeyId::from_bytes([9; 32]),
-            issued_at: SystemTime::now(),
             expires_at,
             session: SessionId::from_uuid(uuid::Uuid::new_v4()),
             public_key: key.subject_public_key_info().clone(),
-            descriptor: vec![0xc0],
             attestation: AttestationLevel::Unproven,
             bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
         };
-        let mut connection = self.pool.get().await.expect("admin connection");
-        self.store
-            .record(&mut connection, record)
-            .await
-            .expect("record the renewal");
+        self.record(record).await;
     }
 }
 
@@ -723,9 +717,8 @@ impl BanStore for Bans {
         let answer = match self {
             Self::Refusing(banned) => Ok((*user_id == connetto_test_harness::ids::user(banned))
                 .then(|| Ban {
-                    session: SessionId::from_uuid(uuid::Uuid::nil()),
+                    session: Some(SessionId::from_uuid(uuid::Uuid::nil())),
                     reason: "test".to_owned(),
-                    banned_at: SystemTime::now().into(),
                     expires_at: None,
                     applies: true,
                 })),
@@ -1506,8 +1499,7 @@ async fn a_banned_authors_range_is_refused_unsettled() {
 }
 
 /// A couriered entry runs under the bot list the author's certificate
-/// carries, the wildcard for a person, and a list that does not parse binds
-/// the empty list, which sees and writes nothing.
+/// carries, and the wildcard for a person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_couriered_entry_binds_the_authors_certificate_bot_list() {
     let fixture = Fixture::acquire().await;
@@ -1526,14 +1518,9 @@ async fn a_couriered_entry_binds_the_authors_certificate_bot_list() {
         .enrol_listing("alice", tomorrow(), "notes:read,notes:insert")
         .await;
     let (person, person_id) = store.enrol("alice", tomorrow()).await;
-    let (unreadable, unreadable_id) = store.enrol_listing("alice", tomorrow(), "notes:drop").await;
     let (_captured, manager) = courier_manager(&fixture, &store);
 
-    for (key, key_id, id) in [
-        (&bot, bot_id, 2),
-        (&person, person_id, 3),
-        (&unreadable, unreadable_id, 4),
-    ] {
+    for (key, key_id, id) in [(&bot, bot_id, 2), (&person, person_id, 3)] {
         let range = chain(vec![plain(insert_changeset(id, "unstamped", "t1"))]);
         assert_eq!(
             entries(deliver(&manager, key, key_id, &range, 1).await),
@@ -1544,9 +1531,8 @@ async fn a_couriered_entry_binds_the_authors_certificate_bot_list() {
         notes(fixture.admin()).await,
         vec![
             note(1, "hello", "t0"),
-            note(2, "notes:read,notes:insert", "t1"),
+            note(2, "notes:insert,notes:read", "t1"),
             note(3, "*", "t1"),
-            note(4, "", "t1"),
         ]
     );
 }

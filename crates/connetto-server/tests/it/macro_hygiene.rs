@@ -7,6 +7,7 @@
 //! and the caller's named one both offer `filter`, so the call was ambiguous.
 
 mod colliding {
+    use connetto_schema::login_sessions;
     use diesel::query_dsl::methods::{FilterDsl, SelectDsl};
 
     connetto_server::connetto_schema! {
@@ -22,26 +23,10 @@ mod colliding {
     {
         SelectDsl::select(
             FilterDsl::filter(
-                connetto_sessions::table,
-                diesel::ExpressionMethods::eq(connetto_sessions::revoked, true),
+                login_sessions::table,
+                diesel::ExpressionMethods::is_not_null(login_sessions::revoked_at),
             ),
-            connetto_sessions::session_id,
-        )
-    }
-
-    /// A query the caller builds through its own named imports.
-    pub fn one_bans_reason()
-    -> impl diesel::query_builder::QueryFragment<diesel::pg::Pg> + diesel::query_builder::QueryId
-    {
-        SelectDsl::select(
-            FilterDsl::filter(
-                connetto_bans::table,
-                diesel::ExpressionMethods::eq(
-                    connetto_bans::user_id,
-                    connetto_test_harness::ids::user("alice"),
-                ),
-            ),
-            connetto_bans::reason,
+            login_sessions::id,
         )
     }
 }
@@ -53,16 +38,9 @@ where
     diesel::debug_query::<diesel::pg::Pg, _>(query).to_string()
 }
 
-/// The caller's own query builds beside the session macro's expansion.
+/// A core session query builds beside the deployment macro.
 #[test]
-fn the_auth_macro_survives_a_colliding_import() {
+fn the_schema_macro_survives_a_colliding_import() {
     let caller = sql_of(&colliding::revoked_session_ids());
-    assert!(caller.contains("connetto_sessions"), "{caller}");
-}
-
-/// The caller's own query builds beside the ban macro's expansion.
-#[test]
-fn the_ban_macro_survives_a_colliding_import() {
-    let caller = sql_of(&colliding::one_bans_reason());
-    assert!(caller.contains("connetto_bans"), "{caller}");
+    assert!(caller.contains("login_sessions"), "{caller}");
 }

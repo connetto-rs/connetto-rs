@@ -114,7 +114,6 @@ async fn stack(fixture: &Fixture) -> Server {
                 connetto_test_harness::FIXTURE_ROLES,
                 connetto_test_harness::FIXTURE_READER,
             ),
-            true,
         )
         .expect("fixture rules");
     let auth = HarnessAuth::shipped(

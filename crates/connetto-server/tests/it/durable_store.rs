@@ -67,12 +67,10 @@ pub(super) async fn fresh(
     start: PgCommit,
 ) -> (PgOplog, PgDurableStore) {
     let major = major_of(log);
-    fixture
-        .exec(&format!("SELECT connetto_oplog_drop_major({major})"))
-        .await;
+    connetto_test_harness::standard_schema::drop_major(fixture.admin(), major).await;
+    connetto_test_harness::standard_schema::add_major(fixture.admin(), major).await;
     let pool: Pool<AsyncPgConnection> = fixture.admin().clone();
     let oplog = PgOplog::new(pool.clone(), major, OplogConfig::default());
-    oplog.provision_major().await.expect("provision the major");
     oplog.record_commit(start).await.expect("record start");
     (oplog, PgDurableStore::new(pool, major))
 }

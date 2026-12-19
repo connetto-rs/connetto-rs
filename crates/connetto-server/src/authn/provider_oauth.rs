@@ -23,7 +23,6 @@ use oauth2::{
 };
 use serde_json::Value;
 
-use crate::authn::http::is_loopback_host;
 use crate::authn::provider::{
     BoxFuture, IdentityProvider, LoginRedirect, ProviderError, RetainedProviderToken, VerifiedLogin,
 };
@@ -244,10 +243,22 @@ impl OAuthProvider {
     /// # Errors
     ///
     /// [`ProviderError::Config`] if the issuer label is empty, an endpoint
-    /// or the redirect URL does not parse, an endpoint is plain `http` on a
-    /// host other than loopback, a pointer does not start with `/`, or the
+    /// or the redirect URL does not parse, an endpoint is not HTTPS,
+    /// a pointer does not start with `/`, or the
     /// HTTP client cannot be built.
     pub fn new(config: OAuthProviderConfig) -> Result<Self, ProviderError> {
+        Self::new_with_root_certificates(config, &[])
+    }
+
+    /// Builds a provider trusting these PEM or DER roots alongside system roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::Config`] for invalid configuration or certificates.
+    pub fn new_with_root_certificates(
+        config: OAuthProviderConfig,
+        roots: &[Vec<u8>],
+    ) -> Result<Self, ProviderError> {
         if config.issuer.is_empty() {
             return Err(ProviderError::Config(format!(
                 "provider {} has an empty issuer label",
@@ -272,14 +283,10 @@ impl OAuthProvider {
         let config_error = |err: &dyn fmt::Display| {
             ProviderError::Config(format!("provider {}: {err}", config.name))
         };
-        // The identity is only as trustworthy as the connections the code and
-        // the access token travel over, so every endpoint is TLS, loopback
-        // aside for a provider on the same machine.
         let endpoint = |text: &str| {
             let parsed = url::Url::parse(text).map_err(|err| config_error(&err))?;
             match parsed.scheme() {
                 "https" => Ok(parsed),
-                "http" if is_loopback_host(&parsed) => Ok(parsed),
                 _ => Err(config_error(&format_args!(
                     "the endpoint {text} is not https"
                 ))),
@@ -307,13 +314,15 @@ impl OAuthProvider {
         // A provider endpoint that redirects is refused rather than followed,
         // so the access token is never shown to a host the deployment did
         // not name.
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(CALL_BUDGET)
-            .connect_timeout(CALL_BUDGET)
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|err| config_error(&err))?;
+        let http = crate::authn::provider::with_provider_roots(
+            reqwest::Client::builder()
+                .timeout(CALL_BUDGET)
+                .connect_timeout(CALL_BUDGET)
+                .user_agent(USER_AGENT),
+            roots,
+        )?
+        .build()
+        .map_err(|err| config_error(&err))?;
         Ok(Self {
             name: config.name,
             issuer: config.issuer,
@@ -629,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_http_endpoint_is_refused_off_loopback() {
+    fn a_plain_http_endpoint_is_refused() {
         let with_user_url = |user_url: &str| {
             OAuthProvider::new(OAuthProviderConfig::new(
                 "idp",
@@ -652,8 +661,8 @@ mod tests {
         );
         for loopback in ["http://127.0.0.1:8080/user", "http://localhost:8080/user"] {
             assert!(
-                with_user_url(loopback).is_ok(),
-                "{loopback} never leaves the machine"
+                with_user_url(loopback).is_err(),
+                "{loopback} requires HTTPS"
             );
         }
     }

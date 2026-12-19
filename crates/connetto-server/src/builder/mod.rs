@@ -32,13 +32,10 @@ use crate::audit::{
     AuthOp, ConnettoAuditSchema, MintedKey, SyncOp, SyncStore, pg_audit_hook, pg_sync_hook,
 };
 use crate::auth::{Authorization, WatcherContext};
-use crate::authn::schema::{ConnettoStoreSchema, Desc};
-use crate::ban::ConnettoBanSchema;
+
 use crate::bots::{ConnettoBotSchema, InstalledApp, pg_bot_registry};
 use crate::defaults::ConnettoDefaults;
-use crate::device_cert::{
-    ConnettoEnrolmentSchema, Device, DeviceCertConfig, DeviceEnrolment, EnrolmentError, StatusList,
-};
+use crate::device_cert::{Device, DeviceCertConfig, DeviceEnrolment, EnrolmentError, StatusList};
 use crate::manager_builder::ManagerBuilder;
 use crate::materializer::Materializer;
 use crate::oplog::{OplogConfig, PgOplog};
@@ -70,11 +67,10 @@ use tokio::io::AsyncWrite;
 use crate::{
     AbuseConfig, Artifact, AuthConfig, AuthHooks, AuthService, AuthStoreError, BanError, BanFuture,
     BannedSessions, CallerMappings, CommittedNotice, CookieSameSite, DbAuthStore, DefaultAuthHooks,
-    EndCause, GenericOidcProvider, IdentityProvider, LivenessError, LoginRequest,
-    OidcProviderConfig, PgReadConnector, PgSnapshotSource, PgWriteTarget, ProviderRegistry,
-    RedirectPolicy, RequestGuard, RuntimeWritableCatalog, SessionDescriber, SessionId,
-    SessionRecord, TokenAuthority, VerifiedSession, auth_router, is_loopback_host, pg_ban_store,
-    pg_write_target, preflight,
+    EndCause, GenericOidcProvider, IdentityProvider, LivenessError, OidcProviderConfig,
+    PgReadConnector, PgSnapshotSource, PgWriteTarget, ProviderRegistry, RedirectPolicy,
+    RequestGuard, RuntimeWritableCatalog, SessionId, SessionRecord, TokenAuthority,
+    VerifiedSession, auth_router, is_loopback_host, pg_ban_store, pg_write_target, preflight,
 };
 
 /// The path the sync route answers on.
@@ -358,7 +354,6 @@ pub struct ServerSchema {
     pg_roles: String,
     reader_role: String,
     kind_roles: connetto_core::KindRoles,
-    devices: bool,
     unset: connetto_core::auth::UnsetSettings,
 }
 
@@ -381,7 +376,6 @@ impl ServerSchema {
             pg_roles: pg_roles.into(),
             reader_role: reader_role.into(),
             kind_roles: connetto_core::KindRoles::default(),
-            devices: false,
             unset: connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
         }
     }
@@ -409,14 +403,6 @@ impl ServerSchema {
         self
     }
 
-    /// Hold the device enrolment table in the catalog, the device identity
-    /// deployments set at build (R77 decision 11).
-    #[must_use]
-    pub fn with_devices(mut self, devices: bool) -> Self {
-        self.devices = devices;
-        self
-    }
-
     /// Declare which caller settings the deployment's policies may find unset,
     /// the declaration the client build passed to
     /// [`connetto_translate::emit`]. The server binds `''` for an absent caller
@@ -441,7 +427,7 @@ impl ServerSchema {
     /// The deployment's application, registry, bookkeeping and audit catalog.
     #[must_use]
     pub fn engine_ddl<D: ConnettoSchema>(&self) -> String {
-        crate::schema::engine_ddl::<D>(&self.pg_ddl, self.devices)
+        crate::schema::engine_ddl::<D>(&self.pg_ddl)
     }
 
     /// The catalog shared by the engine and authorization.
@@ -451,7 +437,7 @@ impl ServerSchema {
     /// [`connetto_translate::SchemaError::Translate`] when either document does
     /// not parse.
     pub fn catalog<D: ConnettoSchema>(&self) -> Result<String, connetto_translate::SchemaError> {
-        crate::schema::catalog::<D>(self.documents(), self.devices)
+        crate::schema::catalog::<D>(self.documents())
     }
 }
 
@@ -562,10 +548,6 @@ pub enum BuildError {
         /// The issuer it names.
         issuer: String,
     },
-    /// The schema declares a session descriptor and no describe callback
-    /// supplies one.
-    #[error("the schema declares a session descriptor and no session_describer supplies it")]
-    Undescribed,
     /// A pool named no connections, which the pool builder panics on.
     #[error("the {what} is zero, and a pool needs at least one connection")]
     PoolSizeZero {
@@ -857,9 +839,9 @@ where
 /// One place a person is signed in: a live session, with the device that
 /// enrolled its key during it when one did.
 #[derive(Debug, Clone)]
-pub struct SignedInPlace<Desc> {
+pub struct SignedInPlace {
     /// How the session began and when it last refreshed.
-    pub session: SessionRecord<Desc>,
+    pub session: SessionRecord,
     /// The device whose key last enrolled or renewed during the session,
     /// absent for a browser and for a device that never enrolled.
     pub device: Option<Device>,
@@ -1015,7 +997,7 @@ where
     pub async fn signed_in_places(
         &self,
         user: &rosetta_uuid::Uuid,
-    ) -> Result<Vec<SignedInPlace<Desc<D>>>, SessionsError> {
+    ) -> Result<Vec<SignedInPlace>, SessionsError> {
         let devices = self.live_devices_of(user).await?;
         Ok(self
             .service
@@ -1079,7 +1061,7 @@ where
         self.service.ended_elsewhere(
             user,
             &[session],
-            AuthOp::EndedByOwner,
+            Some(AuthOp::EndedByOwner),
             EndCause::EndedByOwner,
         );
         announced?;
@@ -1349,7 +1331,7 @@ where
             .await
             .map_err(SessionsError::of_transaction)?;
         self.service
-            .ended_elsewhere(person, &sessions, AuthOp::SessionRevoked, EndCause::Erased);
+            .ended_elsewhere(person, &sessions, None, EndCause::Erased);
         let announced = match enrolment {
             Some(enrolment) => self.announce_keys(enrolment, person, &keys).await,
             None => Ok(()),
@@ -1421,7 +1403,6 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     device_identity: Option<DeviceCertConfig>,
     portability: Option<PortabilityList>,
     hooks: Hooks<D>,
-    describer: Option<Describer<Desc<D>>>,
     deployment_schema: PhantomData<fn() -> D>,
 }
 
@@ -1441,12 +1422,16 @@ impl<D: ConnettoSchema> fmt::Debug for Hooks<D> {
 struct Providers {
     discovered: Vec<OidcProvider>,
     built: Vec<Arc<dyn IdentityProvider>>,
+    oauth: Vec<crate::OAuthProviderConfig>,
+    roots: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for Providers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Providers")
             .field("discovered", &self.discovered)
+            .field("oauth", &self.oauth)
+            .field("root_certificates", &self.roots.len())
             .field(
                 "built",
                 &self
@@ -1460,6 +1445,15 @@ impl fmt::Debug for Providers {
 }
 
 impl Providers {
+    fn prepare(mut self) -> Result<Self, BuildError> {
+        for config in self.oauth.drain(..) {
+            let provider = crate::OAuthProvider::new_with_root_certificates(config, &self.roots)
+                .map_err(|error| BuildError::Providers(error.to_string()))?;
+            self.built.push(Arc::new(provider));
+        }
+        Ok(self)
+    }
+
     /// Refuse a set no client can log in through, one where a login could
     /// not tell which of two providers it named, or one where a provider the
     /// deployment built would mint identities another provider's users hold.
@@ -1501,10 +1495,13 @@ impl Providers {
 
     /// Discover each OIDC provider and register it beside the built ones.
     async fn registry(self) -> Result<ProviderRegistry, BuildError> {
-        let http = openidconnect::reqwest::ClientBuilder::new()
-            .redirect(openidconnect::reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| BuildError::Providers(err.to_string()))?;
+        let http = crate::authn::provider::with_provider_roots(
+            openidconnect::reqwest::ClientBuilder::new(),
+            &self.roots,
+        )
+        .map_err(|error| BuildError::Providers(error.to_string()))?
+        .build()
+        .map_err(|error| BuildError::Providers(error.to_string()))?;
         let mut registry = ProviderRegistry::new();
         for provider in self.discovered {
             let discovered = match provider {
@@ -1529,21 +1526,11 @@ impl Providers {
     }
 }
 
-/// The application's describe callback, opaque to the builder's `Debug`.
-struct Describer<Desc>(SessionDescriber<Desc>);
-
-impl<Desc> fmt::Debug for Describer<Desc> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Describer(..)")
-    }
-}
-
 /// What the auth service runs of the application's and the server's at each
 /// sign-in.
 struct SignInWiring<D: ConnettoSchema> {
     hooks: Arc<dyn AuthHooks<D>>,
     push: bool,
-    describer: Option<Describer<Desc<D>>>,
     /// The server's one audit sink, so every recorder's rows land in the
     /// order the server emitted them.
     audit: crate::audit::AuditHook,
@@ -1585,7 +1572,6 @@ impl ServerBuilder {
             device_identity: None,
             portability: None,
             hooks: Hooks(Arc::new(DefaultAuthHooks)),
-            describer: None,
             deployment_schema: PhantomData,
         }
     }
@@ -1635,7 +1621,6 @@ where
             device_identity,
             portability,
             hooks: _,
-            describer: _,
             deployment_schema: _,
         } = self;
         ServerBuilder {
@@ -1670,7 +1655,6 @@ where
             device_identity,
             portability,
             hooks: Hooks(hooks),
-            describer: None,
             deployment_schema: PhantomData,
         }
     }
@@ -1805,8 +1789,8 @@ where
         self.portability = Some(list);
         self
     }
-    /// Ban an identity that crosses an abuse threshold, reading and writing
-    /// `connetto_bans` on the owner pool, when set.
+    /// Ban an identity that crosses an abuse threshold as a core platform
+    /// user block, when set.
     #[must_use]
     pub fn bans(mut self, ban: bool) -> Self {
         self.bans = ban;
@@ -1821,12 +1805,21 @@ where
         self
     }
 
-    /// Serve logins through `provider` as well, one the deployment built
-    /// itself, such as an [`OAuthProvider`](crate::OAuthProvider) or its own
-    /// [`IdentityProvider`]. The login endpoints select it by its name, which
-    /// no other provider may share, its issuer may be none an OIDC provider
-    /// verifies, and at least one provider is required across this and
-    /// [`oidc_providers`](Self::oidc_providers).
+    /// Adds a PEM or DER identity-provider root alongside system roots.
+    #[must_use]
+    pub fn identity_provider_root_certificate(mut self, certificate: impl Into<Vec<u8>>) -> Self {
+        self.providers.roots.push(certificate.into());
+        self
+    }
+
+    /// Builds an OAuth provider with the configured identity-provider roots.
+    #[must_use]
+    pub fn oauth_provider(mut self, config: crate::OAuthProviderConfig) -> Self {
+        self.providers.oauth.push(config);
+        self
+    }
+
+    /// Registers a custom provider that owns its HTTP client and trust configuration.
     #[must_use]
     pub fn identity_provider(mut self, provider: Arc<dyn IdentityProvider>) -> Self {
         self.providers.built.push(provider);
@@ -1900,24 +1893,6 @@ where
         self
     }
 
-    /// Describe each sign-in through `describe`, which reads the request's
-    /// headers and the address the server saw and returns the application's
-    /// own description, the one the session row keeps (R105 decision 2).
-    /// Required when the schema declares a session descriptor. Set it after
-    /// [`deployment_schema`](Self::deployment_schema), which starts from
-    /// none.
-    #[must_use]
-    pub fn session_describer<F, Fut>(mut self, describe: F) -> Self
-    where
-        F: Fn(LoginRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Desc<D>> + Send + 'static,
-    {
-        self.describer = Some(Describer(Arc::new(move |request| {
-            Box::pin(describe(request))
-        })));
-        self
-    }
-
     /// Assemble the server from the named collaborators.
     ///
     /// Everything is built, checked and wired here so no setting is applied
@@ -1978,15 +1953,11 @@ where
             device_identity,
             portability,
             hooks,
-            describer,
             deployment_schema: _,
         } = self;
-        let schema = schema.with_devices(device_identity.is_some());
 
+        let providers = providers.prepare()?;
         providers.check()?;
-        if describer.is_none() && <D::Auth as ConnettoStoreSchema>::undescribed().is_none() {
-            return Err(BuildError::Undescribed);
-        }
 
         // The pool builder panics on a zero size and the gate on an overrun
         // reserve, so the arithmetic is refused before anything starts.
@@ -2111,7 +2082,7 @@ where
         preflight::require(&reexec_pool, &audit_reads).await?;
         let connector = PgReadConnector::with_session_setup(reexec_pool.clone());
         let engine_connector = PgReadConnector::with_session_setup(reexec_pool.clone());
-        let guard = build_guard::<D>(&pool, reader_reserve.gate(), &throttle, abuse, bans);
+        let guard = build_guard(&pool, reader_reserve.gate(), &throttle, abuse, bans);
         let download_reader = reader_pool.clone();
         let audit = pg_audit_hook::<D>(pool.clone());
         let sync = pg_sync_hook(pool.clone());
@@ -2125,7 +2096,6 @@ where
             SignInWiring {
                 hooks: hooks.0,
                 push: push.is_some(),
-                describer,
                 audit: Arc::clone(&audit),
             },
         )
@@ -2374,12 +2344,28 @@ async fn require_schema_tables<D: ConnettoSchema>(
     push: bool,
 ) -> Result<(), BuildError> {
     let members: [(&[&str], bool); 8] = [
-        (<D::Auth as ConnettoStoreSchema>::TABLES, true),
+        (&["login_sessions", "login_provider_tokens"], true),
         (writer_schema::TABLES, true),
-        (<D::Bans as ConnettoBanSchema>::TABLES, bans),
+        (&["platform_user_blocks"], bans),
         (<D::Audit as ConnettoAuditSchema>::TABLES, true),
-        (&["connetto_sync_events"], true),
-        (<D::Enrolments as ConnettoEnrolmentSchema>::TABLES, devices),
+        (
+            &[
+                "connetto_sync_events",
+                "connetto_sync_event_writes",
+                "connetto_sync_event_downloads",
+            ],
+            true,
+        ),
+        (
+            &[
+                "device_enrolments",
+                "device_enrolment_scopes",
+                "device_certificates",
+                "device_certificate_numbers",
+                "revoked_device_certificates",
+            ],
+            devices,
+        ),
         (<D::Bots as ConnettoBotSchema>::TABLES, true),
         (<D::Push as crate::push::ConnettoPushSchema>::TABLES, push),
     ];
@@ -2449,7 +2435,7 @@ async fn require_reader_role(
     Ok(())
 }
 
-/// Enrol devices under `config` into the deployment's enrolment tables,
+/// Enrol devices under `config` through core's service functions,
 /// whose writes join the auth store's transactions and run the application's
 /// hooks.
 fn install_device_identity<D: ConnettoSchema>(
@@ -2467,7 +2453,7 @@ fn install_device_identity<D: ConnettoSchema>(
 }
 
 /// What the log service writes of the reconnect log's and the durable engine's tables.
-const LOG_ACCESS: [Artifact<'static>; 9] = [
+const LOG_ACCESS: [Artifact<'static>; 10] = [
     Artifact::ServiceAccess {
         role: crate::capability::ServiceRole::Log.name(),
         table: "connetto_oplog_entries",
@@ -2550,7 +2536,14 @@ const LOG_ACCESS: [Artifact<'static>; 9] = [
         insert: &[
             "major", "instance", "owner", "name", "query", "binds", "alert", "tables",
         ],
-        update: &["retired_cause"],
+        update: &["tables"],
+        delete: false,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_durable_retirements",
+        insert: &["major", "instance", "cause"],
+        update: &["cause"],
         delete: false,
     },
     Artifact::ServiceAccess {
@@ -2577,7 +2570,7 @@ const LOG_ACCESS: [Artifact<'static>; 9] = [
     },
 ];
 
-/// Provision the major's log state and check the change stream before starting its slot watch.
+/// Check the major's log state and the change stream before starting its slot watch.
 async fn prepare_change_log(
     pool: &PgPool,
     slot: &str,
@@ -2588,7 +2581,6 @@ async fn prepare_change_log(
     device_identity: bool,
 ) -> Result<(PgOplog, Option<BackgroundTask>), BuildError> {
     let oplog = PgOplog::new(pool.clone(), major, oplog_config);
-    oplog.provision_major().await?;
     let mut artifacts = vec![
         Artifact::ReplicationSlot(slot),
         Artifact::Publication(publication),
@@ -2597,6 +2589,7 @@ async fn prepare_change_log(
         Artifact::Table("connetto_oplog_xids"),
         Artifact::Table("connetto_oplog_refusals"),
         Artifact::Table("connetto_oplog_rules"),
+        Artifact::MajorPartitions(major),
         Artifact::TableColumn {
             table: "connetto_oplog_entries",
             column: "payload",
@@ -2625,7 +2618,7 @@ async fn prepare_change_log(
     if device_identity {
         artifacts.push(Artifact::PublishedTable {
             publication,
-            table: "connetto_device_enrolments",
+            table: "device_enrolments",
         });
     }
     artifacts.push(Artifact::PreviousImages { publication });
@@ -2646,7 +2639,7 @@ async fn prepare_change_log(
 
 /// Build the guard both surfaces share, the request limits and the abuse
 /// thresholds, plus the ban list when asked.
-fn build_guard<D: ConnettoSchema>(
+fn build_guard(
     pool: &PgPool,
     reader_gate: ReaderGate,
     throttle: &ThrottleConfig,
@@ -2657,7 +2650,7 @@ fn build_guard<D: ConnettoSchema>(
     let guard = RequestGuard::new(*throttle, abuse).with_reader_gate(reader_gate);
     let guard = if bans {
         tracing::info!("banning identities that cross an abuse threshold");
-        guard.with_bans(pool.clone(), pg_ban_store::<D>())
+        guard.with_bans(pool.clone(), pg_ban_store())
     } else {
         guard
     };
@@ -2681,41 +2674,47 @@ async fn build_auth<D: ConnettoSchema>(
     let registry = Arc::new(providers.registry().await?);
     let service = AuthService::new(Arc::new(authority), Arc::new(store), guard)
         .with_registry(Arc::clone(&registry));
-    let service = Arc::new(match wiring.describer {
-        Some(Describer(describer)) => service.with_session_describer(describer),
-        None => service,
-    });
+    let service = Arc::new(service);
     // The same sink on both, because a ban is detected in the guard and
     // every other access change is produced here.
     service.guard().set_audit_hook(Arc::clone(&wiring.audit));
     service.set_audit_hook(wiring.audit);
-    // A ban ends every session of the banned identity in its own transaction
-    // (R105 decision 8). The guard holds the sessions' ender and the service
-    // holds the guard, so the ender reaches the service through a weak handle
-    // rather than a cycle.
+    // Weak because the service holds the guard that holds this.
     service
         .guard()
         .set_banned_sessions(Arc::new(ServiceBans(Arc::downgrade(&service))));
     Ok((service, registry))
 }
 
-/// Ends a banned identity's sessions through the auth service, held weakly
-/// since the service holds the guard that holds this.
+/// Finishes a banned identity's sessions through the auth service.
 struct ServiceBans<D: ConnettoSchema>(Weak<AuthService<D>>);
 
 impl<D: ConnettoSchema> BannedSessions for ServiceBans<D> {
-    fn end<'a>(
+    fn live<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Vec<SessionId>> {
         Box::pin(async move {
+            DbAuthStore::<D>::live_sessions_in(transaction, user_id)
+                .await
+                .map_err(BanError::new)
+        })
+    }
+
+    fn end<'a>(
+        &'a self,
+        transaction: &'a mut AsyncPgConnection,
+        user_id: &'a rosetta_uuid::Uuid,
+        sessions: &'a [SessionId],
+    ) -> BanFuture<'a, ()> {
+        Box::pin(async move {
             let Some(service) = self.0.upgrade() else {
-                return Ok(Vec::new());
+                return Ok(());
             };
             service
                 .store()
-                .end_all_of_in(transaction, user_id, None, EndCause::Banned)
+                .ended_in(transaction, user_id, sessions, EndCause::Banned)
                 .await
                 .map_err(BanError::new)
         })
@@ -2726,7 +2725,7 @@ impl<D: ConnettoSchema> BannedSessions for ServiceBans<D> {
             service.ended_elsewhere(
                 user_id,
                 sessions,
-                crate::audit::AuthOp::EndedByBan,
+                Some(crate::audit::AuthOp::EndedByBan),
                 EndCause::Banned,
             );
         }
@@ -2873,7 +2872,7 @@ async fn build_write_side<D: ConnettoSchema>(
     writable: RuntimeWritableCatalog,
     engine_connector: PgReadConnector,
 ) -> Result<WriteSide<D>, BuildError> {
-    let documents = Rules::of::<String, D>(schema.documents(), schema.devices)?;
+    let documents = Rules::of::<String, D>(schema.documents())?;
     require_one_numbering(&documents.catalog_arc(), feed.guard.catalog(), &feed.pg_ddl)?;
     let read = crate::drift::read_rules(&feed.guard, &feed.database_url, &feed.publication).await?;
     let (rules, auth, accepted, boot_rules) = crate::rules::BootRules::read(

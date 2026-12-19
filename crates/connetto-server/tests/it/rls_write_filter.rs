@@ -59,7 +59,7 @@ pub(crate) async fn setup(fixture: &Fixture) -> Pool<AsyncPgConnection> {
                OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')))",
             "GRANT USAGE ON SCHEMA public TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app_writer",
-            "GRANT connetto_sync_service TO app_writer",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
         ])
         .await;
     pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await

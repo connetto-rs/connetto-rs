@@ -17,7 +17,6 @@ use std::time::{Duration, SystemTime};
 use connetto_core::Major;
 use connetto_core::auth::Principal;
 use connetto_core::chain::offer_message;
-use connetto_core::device_cert::KeyId;
 use connetto_core::exchange::{
     Frontier, MAX_MANIFEST_ROWS, Offer, RetractCause, SignedOffer, Verdict,
 };
@@ -36,18 +35,17 @@ use connetto_server::{
     SnapshotEstimate, SnapshotPage, SnapshotSource, ThrottleConfig, loopback, pg_write_target,
     preflight,
 };
-use connetto_test_harness::stack::provision_enrolment_tables;
 use connetto_test_harness::{
     Client, ConnettoDefaults, Fixture, PUBLICATION, RosterAuth, SLOT, WITHHELD_ID, engine_ddl,
 };
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use rcgen::{KeyPair, PublicKeyData as _, SigningKey as _};
+use rcgen::{KeyPair, SigningKey as _};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::{ParserDB, PgStreamingCdcSource, PgStreamingConfig};
 
-use super::enrolment::{device_key, rooted_issuer};
+use super::enrolment::rooted_issuer;
 use super::ticket_shared::do_handshake_with;
 use super::writer_shared::{Enrolments, PG_DDL, seed_notes, writable_catalog};
 
@@ -424,33 +422,6 @@ async fn a_refused_write_pushes_its_cause_to_the_open_ask() {
     );
 }
 
-// The enrolment table as this suite's seed and revoke read and write it.
-diesel::table! {
-    connetto_device_enrolments (key_id) {
-        key_id -> Binary,
-        user_id -> rosetta_uuid::sql_types::Uuid,
-        session_id -> Uuid,
-        enrolled_at -> Timestamptz,
-        last_seen -> Timestamptz,
-        revoked_at -> Nullable<Timestamptz>,
-        public_key -> Binary,
-        attestation -> Text,
-    }
-}
-
-/// The byte string's lowercase hex, the literal Postgres spells a `bytea`.
-fn hex_str(bytes: &[u8]) -> String {
-    const HEX: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[usize::from(*byte >> 4)]);
-        out.push(HEX[usize::from(*byte & 0x0f)]);
-    }
-    out
-}
-
 /// No `ProvisionalVerdicts` for `request_id` arrives within `timeout`, past
 /// any revocation lists the server pushes unasked.
 async fn no_push(client: &mut LoopbackTransport, request_id: &str, timeout: Duration) {
@@ -715,9 +686,8 @@ async fn a_closed_author_pushes_nothing_when_its_deadline_passes() {
 /// table while the stream runs, so a delivered row would be observable.
 async fn a_bookkeeping_subscription_is_refused(
     manager: Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>>,
-    fixture: &Fixture,
     table: &str,
-    insert: &str,
+    insert: impl Future<Output = ()>,
 ) {
     let (server_transport, mut client) = loopback();
     let _server = tokio::spawn(manager.serve(server_transport));
@@ -756,7 +726,7 @@ async fn a_bookkeeping_subscription_is_refused(
     }
     // A row lands in the table while the stream runs; the refused client
     // receives none of it.
-    fixture.exec(insert).await;
+    insert.await;
     let deadline = SystemTime::now() + Duration::from_secs(3);
     loop {
         let remaining = deadline
@@ -790,9 +760,8 @@ async fn a_writers_subscription_is_refused() {
     start_ingest(manager.clone(), fixture.admin_url().to_owned());
     a_bookkeeping_subscription_is_refused(
         manager,
-        &fixture,
         "connetto_writers",
-        "INSERT INTO connetto_writers (user_id) VALUES ('a607245e-317e-5648-8e89-b723009e7433')",
+        fixture.exec("INSERT INTO connetto_writers (user_id) VALUES ('a607245e-317e-5648-8e89-b723009e7433')"),
     )
     .await;
 }
@@ -807,11 +776,10 @@ async fn a_settled_subscription_is_refused() {
     start_ingest(manager.clone(), fixture.admin_url().to_owned());
     a_bookkeeping_subscription_is_refused(
         manager,
-        &fixture,
         "connetto_settlements",
-        "WITH writer AS (INSERT INTO connetto_writers DEFAULT VALUES RETURNING id) \
+        fixture.exec("WITH writer AS (INSERT INTO connetto_writers DEFAULT VALUES RETURNING id) \
          INSERT INTO connetto_settlements (writer_id, seq, entry_hash, previous_hash, outcome, path) \
-         SELECT id, 1, decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'), 'applied', 'direct' FROM writer",
+         SELECT id, 1, decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'), 'applied', 'direct' FROM writer"),
     )
     .await;
 }
@@ -822,17 +790,14 @@ async fn an_enrolments_subscription_is_refused() {
     let fixture = Fixture::acquire().await;
     seed_notes(&fixture).await;
     fixture.start_replication(&["notes"]).await;
-    provision_enrolment_tables(&fixture).await;
     let manager = manager(fixture.admin(), None);
     start_ingest(manager.clone(), fixture.admin_url().to_owned());
-    a_bookkeeping_subscription_is_refused(
-        manager,
-        &fixture,
-        "connetto_device_enrolments",
-        "INSERT INTO connetto_device_enrolments (key_id, user_id, session_id, enrolled_at, \
-         last_seen, public_key, attestation) \
-         VALUES ('\\x02', 'a607245e-317e-5648-8e89-b723009e7433', gen_random_uuid(), now(), now(), '\\x03', 'unproven')",
-    )
+    a_bookkeeping_subscription_is_refused(manager, "device_enrolments", async {
+        Enrolments::new(&fixture)
+            .await
+            .enrol("bob", SystemTime::now() + Duration::from_secs(3600))
+            .await;
+    })
     .await;
 }
 
@@ -847,30 +812,9 @@ async fn a_revoked_enrolment_pushes_abandoned_to_the_open_ask() {
         .enrolment_auth(Arc::new(connetto_server::authn::DefaultAuthHooks))
         .await;
 
-    // The enrolment stands in the deployment's own tables, so the revocation
-    // the stream carries and the record the server reads are one row.
-    let pair = device_key();
-    let spki = pair.subject_public_key_info().clone();
-    let key_id = *KeyId::of_public_key(&spki).as_bytes();
-    let key_hex = hex_str(&key_id);
-    let spki_hex = hex_str(&spki);
-    fixture
-        .exec(&format!(
-            "INSERT INTO connetto_device_enrolments (key_id, user_id, session_id, \
-             enrolled_at, last_seen, public_key, attestation) \
-             VALUES ('\\x{key_hex}', 'be980997-4b11-5b32-b3a3-03bad4afd393', '{session}', now(), now(), \
-                     '\\x{spki_hex}', 'unproven')",
-            session = uuid::Uuid::new_v4(),
-        ))
-        .await;
-    fixture
-        .exec(&format!(
-            "INSERT INTO connetto_device_certificates (serial, key_id, issuer, expires_at) \
-             VALUES ('\\x{serial_hex}', '\\x{key_hex}', '\\x{issuer_hex}', \
-                     now() + interval '24 hours')",
-            serial_hex = hex_str(&[7u8; 16]),
-            issuer_hex = hex_str(&[9u8; 32]),
-        ))
+    let enrolments = Enrolments::new(&fixture).await;
+    let (pair, key_id) = enrolments
+        .enrol("dave", SystemTime::now() + Duration::from_hours(24))
         .await;
 
     let (_, _, issuer) = rooted_issuer();
@@ -888,15 +832,7 @@ async fn a_revoked_enrolment_pushes_abandoned_to_the_open_ask() {
         open_pending(manager, fixture.admin(), &dave, key_id, "rv-q1").await;
 
     // The revocation lands in the table, and the change stream pushes abandoned.
-    let mut conn = fixture.admin().get().await.expect("admin connection");
-    diesel::update(
-        connetto_device_enrolments::table
-            .filter(connetto_device_enrolments::key_id.eq(key_id.to_vec())),
-    )
-    .set(connetto_device_enrolments::revoked_at.eq(Some(chrono::Utc::now())))
-    .execute(&mut *conn)
-    .await
-    .expect("revoke the enrolment");
+    enrolments.revoke(key_id).await;
     let verdicts = expect_push(&mut bob, "rv-q1", Duration::from_secs(10)).await;
     assert_eq!(verdicts, vec![(1, Verdict::Abandoned)]);
 }
@@ -1044,7 +980,6 @@ async fn preflight_refuses_a_publication_without_the_bookkeeping_tables() {
         .setup(&[
             "DROP TABLE IF EXISTS notes CASCADE",
             "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT, edited_at TEXT)",
-            connetto_test_harness::stack::ENROLMENT_DDL[0],
             "ALTER TABLE notes REPLICA IDENTITY FULL",
             &format!("CREATE PUBLICATION {PUBLICATION} FOR TABLE notes"),
         ])
@@ -1068,7 +1003,7 @@ async fn preflight_refuses_a_publication_without_the_bookkeeping_tables() {
     for table in [
         "connetto_writers",
         "connetto_settlements",
-        "connetto_device_enrolments",
+        "device_enrolments",
     ] {
         fixture
             .exec(&format!(
@@ -1092,7 +1027,7 @@ async fn preflight_refuses_a_publication_without_the_bookkeeping_tables() {
             },
             Artifact::PublishedTable {
                 publication: PUBLICATION,
-                table: "connetto_device_enrolments",
+                table: "device_enrolments",
             },
             Artifact::PreviousImages {
                 publication: PUBLICATION,

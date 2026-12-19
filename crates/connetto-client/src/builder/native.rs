@@ -67,7 +67,7 @@ use crate::{HotspotError, HotspotOffer, JoinError};
 #[cfg(feature = "peer")]
 use connetto_core::device_cert::AttestationLevel;
 #[cfg(feature = "device-identity")]
-use connetto_core::device_cert::{DeviceCertificate, DeviceDescriptor, KeyHome};
+use connetto_core::device_cert::{DeviceCertificate, KeyHome};
 #[cfg(feature = "peer")]
 use tokio::sync::mpsc;
 
@@ -540,8 +540,6 @@ pub struct NativeDurable<T: Transport, C, K: StorageMarker, KS> {
 )]
 struct DeviceSetup {
     lifetime: Option<core::time::Duration>,
-    descriptor: Vec<u8>,
-    refused: Option<String>,
     roots: Vec<Vec<u8>>,
     #[cfg(feature = "peer")]
     peer_autolink: bool,
@@ -561,12 +559,9 @@ struct DeviceSetup {
 
 #[cfg(feature = "device-identity")]
 impl Default for DeviceSetup {
-    /// No descriptor is `()`, which a deployment naming none decodes.
     fn default() -> Self {
         Self {
             lifetime: None,
-            descriptor: rmp_serde::to_vec_named(&()).unwrap_or_default(),
-            refused: None,
             roots: Vec::new(),
             #[cfg(feature = "peer")]
             peer_autolink: true,
@@ -586,10 +581,6 @@ impl Default for DeviceSetup {
     }
 }
 
-/// The largest descriptor the server accepts.
-#[cfg(feature = "device-identity")]
-const DESCRIPTOR_LIMIT: usize = 4096;
-
 #[cfg(feature = "device-identity")]
 impl DeviceSetup {
     /// The account's key on this platform's chip, else in the keyring under `service`.
@@ -601,7 +592,6 @@ impl DeviceSetup {
     /// teardown for a stored account that is not the live one.
     fn keys_for(&self, service: &str) -> DeviceKeysFor {
         DeviceKeysFor {
-            refused: self.refused.clone(),
             roots: self.roots.clone(),
             service: service.to_owned(),
             #[cfg(target_os = "android")]
@@ -617,7 +607,6 @@ type DeviceWrap = Box<dyn FnOnce(CorePump) -> CorePump + Send>;
 #[cfg(feature = "device-identity")]
 #[derive(Clone)]
 struct DeviceKeysFor {
-    refused: Option<String>,
     roots: Vec<Vec<u8>>,
     service: String,
     #[cfg(target_os = "android")]
@@ -628,9 +617,6 @@ struct DeviceKeysFor {
 impl DeviceKeysFor {
     /// The account's key on this platform's chip, else in the keyring.
     fn keys(&self, account: &str) -> Result<Arc<dyn DeviceKeys>, ClientError> {
-        if let Some(reason) = &self.refused {
-            return Err(ClientError::DeviceDescriptor(reason.clone()));
-        }
         if self.roots.is_empty() {
             return Err(ClientError::MissingDeploymentRoots);
         }
@@ -679,27 +665,6 @@ where
     #[must_use]
     pub fn with_certificate_lifetime(mut self, lifetime: core::time::Duration) -> Self {
         self.device.lifetime = Some(lifetime);
-        self
-    }
-
-    /// What the lost-device list shows about this device, sent at enrolment
-    /// and every renewal in `MessagePack` of at most 4096 bytes. A descriptor that
-    /// does not serialize or is larger fails the connect.
-    #[must_use]
-    pub fn with_device_descriptor<D: DeviceDescriptor>(mut self, descriptor: &D) -> Self {
-        match rmp_serde::to_vec_named(descriptor) {
-            Ok(bytes) if bytes.len() <= DESCRIPTOR_LIMIT => {
-                self.device.descriptor = bytes;
-                self.device.refused = None;
-            }
-            Ok(bytes) => {
-                self.device.refused = Some(format!(
-                    "{} bytes, over the {DESCRIPTOR_LIMIT} the server accepts",
-                    bytes.len()
-                ));
-            }
-            Err(err) => self.device.refused = Some(err.to_string()),
-        }
         self
     }
 
@@ -1314,7 +1279,6 @@ where
         let (enroller, handle) = Enroller::new(
             Arc::clone(&keys),
             device.lifetime,
-            device.descriptor,
             device.roots,
             held,
             kept,
@@ -1890,8 +1854,7 @@ where
         self.device.as_ref().map(EnrolHandle::watch_enrolment)
     }
 
-    /// The account's devices, for the lost-device list, each descriptor read
-    /// as the application's `D` (R74 step 5).
+    /// The account's devices.
     ///
     /// # Errors
     ///
@@ -1899,9 +1862,7 @@ where
     /// [`CertificateError::Refused`] for a refusal, and
     /// [`CertificateError::NoIdentity`] for a build without a device identity.
     #[cfg(feature = "device-identity")]
-    pub async fn devices<D: DeviceDescriptor>(
-        &self,
-    ) -> Result<Vec<crate::enrolment::DeviceEntry<D>>, CertificateError> {
+    pub async fn devices(&self) -> Result<Vec<crate::enrolment::DeviceEntry>, CertificateError> {
         match &self.device {
             Some(device) => device.devices().await,
             None => Err(CertificateError::NoIdentity),
@@ -3461,7 +3422,6 @@ mod tests {
         let (enroller, device) = Enroller::new(
             Arc::new(NowhereKeys),
             None,
-            Vec::new(),
             vec![],
             None,
             Vec::new(),

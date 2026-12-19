@@ -711,7 +711,6 @@ fn enrolment_control_round_trips() {
             request_id: "enrol-2".into(),
             csr: vec![0x30, 0x82, 0x01],
             lifetime_secs,
-            descriptor: vec![0x93, 0x01, 0x02, 0x03],
             attestation,
         }));
     }
@@ -749,7 +748,6 @@ fn enrolment_control_round_trips() {
                 enrolled_at_secs: 1_800_000_000,
                 last_seen_secs: 1_800_086_400,
                 revoked_at_secs,
-                descriptor: vec![0x81, 0xa4],
             }],
         }));
     }

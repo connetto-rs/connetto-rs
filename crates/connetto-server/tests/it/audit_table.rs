@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use connetto_core::SessionId;
-use connetto_schema_sync::connetto_sync_events;
+use connetto_schema_sync::{connetto_sync_event_downloads, connetto_sync_events};
 use connetto_server::audit::{
     AUTH_OP_TYPE, AuthEvent, AuthOp, ConnettoAuditSchema, SyncEvent, SyncOp, SyncStore,
     pg_audit_hook,
@@ -134,6 +134,34 @@ async fn every_audit_op_round_trips_through_postgres() {
             .expect("read sync operation");
         assert_eq!(read, operation);
     }
+}
+
+#[tokio::test]
+async fn a_detail_on_an_event_without_details_is_refused_without_writing() {
+    let fixture = Fixture::acquire().await;
+    let session = SessionId::from_uuid(uuid::Uuid::new_v4());
+    let mut event = SyncEvent::new(
+        session,
+        Some(connetto_test_harness::ids::user("alice")),
+        SyncOp::DataErased,
+    );
+    event.writer = Some(7);
+    let mut connection = fixture.admin().get().await.expect("connection");
+    let result = SyncStore::insert(&mut connection, event).await;
+    assert!(matches!(
+        result,
+        Err(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::CheckViolation,
+            _
+        ))
+    ));
+    let count = connetto_sync_events::table
+        .filter(connetto_sync_events::session_id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())))
+        .count()
+        .get_result::<i64>(&mut connection)
+        .await
+        .expect("read events");
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]
@@ -663,14 +691,19 @@ async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
     }
 
     let mut rows: Vec<Row> = diesel_async::RunQueryDsl::load(
-        connetto_sync_events::table.select((
-            connetto_sync_events::session_id,
-            connetto_sync_events::user_id,
-            connetto_sync_events::operation,
-            connetto_sync_events::query_list_hash,
-            connetto_sync_events::archive_size,
-            connetto_sync_events::operator_id,
-        )),
+        connetto_sync_events::table
+            .left_join(
+                connetto_sync_event_downloads::table
+                    .on(connetto_sync_event_downloads::id.eq(connetto_sync_events::id)),
+            )
+            .select((
+                connetto_sync_events::session_id,
+                connetto_sync_events::user_id,
+                connetto_sync_events::operation,
+                connetto_sync_event_downloads::query_list_hash.nullable(),
+                connetto_sync_event_downloads::archive_size.nullable(),
+                connetto_sync_events::operator_id,
+            )),
         &mut conn,
     )
     .await
@@ -718,10 +751,12 @@ async fn an_awaited_row_that_cannot_be_written_fails_the_caller() {
         .await
         .expect("the row is written while the table exists");
     let mut conn = fixture.admin().get().await.expect("connection");
-    sql_query("DROP TABLE connetto_sync_events")
-        .execute(&mut conn)
-        .await
-        .expect("drop");
+    sql_query(
+        "DROP TABLE connetto_sync_event_downloads, connetto_sync_event_writes, connetto_sync_events",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("drop");
     assert!(
         SyncStore::record(fixture.admin(), event()).await.is_err(),
         "a row that cannot be written is an error"

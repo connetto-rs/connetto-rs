@@ -69,7 +69,6 @@ fn rules() -> connetto_server::rules::Rules {
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ),
-        true,
     )
     .expect("fixture rules")
 }

@@ -71,9 +71,8 @@ impl Rules {
     /// Returns a catalog refusal.
     pub fn of<Key: CapabilityKey, D: ConnettoSchema>(
         documents: connetto_translate::Documents<'_>,
-        devices: bool,
     ) -> Result<Self, SetupError> {
-        let sql = crate::schema::catalog::<D>(documents, devices)
+        let sql = crate::schema::catalog::<D>(documents)
             .map_err(|error| SetupError::Catalog(error.to_string()))?;
         let catalog = Arc::new(
             ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &sql)

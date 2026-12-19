@@ -451,11 +451,6 @@ pub enum ClientError {
     #[cfg(feature = "device-identity")]
     #[error(transparent)]
     DeviceChip(device_key::ChipError),
-    /// The device descriptor cannot be sent, since it does not serialize or
-    /// is over the 4096 bytes the server accepts (R74).
-    #[cfg(feature = "device-identity")]
-    #[error("the device descriptor cannot be sent: {0}")]
-    DeviceDescriptor(String),
     /// A device wipe a revoked key left pending could not complete at this
     /// start, so nothing was opened (R105 decision 10). The start completes
     /// it once every part can run.

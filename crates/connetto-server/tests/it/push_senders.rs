@@ -9,9 +9,8 @@ use connetto_core::SessionId;
 use connetto_core::messages::push::{EncryptionKeys, Token};
 use connetto_core::messages::{ControlMessage, Presence, PushBinding};
 use connetto_core::traits::Transport;
-use connetto_server::defaults::{
-    connetto_push_bindings as bindings, connetto_sessions as sessions,
-};
+use connetto_schema::login_sessions as sessions;
+use connetto_server::defaults::connetto_push_bindings as bindings;
 use connetto_server::{
     ApnsAlert, ApnsCredentials, ApnsEnvironment, FcmCredentials, PushConfig, VapidCredentials,
     Wake, WnsCredentials,
@@ -315,11 +314,18 @@ async fn foreground_lapsed_and_unbound_sessions_get_no_wake() {
         .expect("bind");
     barrier(&mut signed).await;
     let session: SessionId = acknowledgement.session_token.parse().expect("a session");
-    diesel::update(sessions::table.filter(sessions::session_id.eq(session)))
-        .set(sessions::idle_deadline.eq(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH))
-        .execute(&mut served.pool.get().await.expect("connection"))
-        .await
-        .expect("lapse the idle deadline");
+    let mut expired = rosetta_utc::TimestampUTC::now();
+    *expired.as_mut() -= Duration::from_secs(60);
+    diesel::update(
+        sessions::table.filter(sessions::id.eq(rosetta_uuid::Uuid::from(*session.as_uuid()))),
+    )
+    .set((
+        sessions::created_at.eq(expired),
+        sessions::idle_deadline.eq(expired),
+    ))
+    .execute(&mut served.pool.get().await.expect("connection"))
+    .await
+    .expect("lapse the idle deadline");
     assert_eq!(
         waker.wake(session).await.expect("the binding reads"),
         Wake::Ended

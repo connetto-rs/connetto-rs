@@ -255,12 +255,21 @@ async fn a_logout_ends_its_tickets_and_spares_another_login() {
 
     // The second session idles past its window in the store while its
     // connection stays open, so nothing told the connection.
-    exec(
-        &pool,
-        "UPDATE connetto_sessions SET idle_deadline = now() - interval '1 minute' \
-         WHERE NOT revoked",
-    )
-    .await;
+    {
+        use connetto_schema::login_sessions;
+        use diesel::{ExpressionMethods as _, QueryDsl as _};
+        use diesel_async::RunQueryDsl as _;
+        let mut expired = rosetta_utc::TimestampUTC::now();
+        *expired.as_mut() -= Duration::from_secs(60);
+        diesel::update(login_sessions::table.filter(login_sessions::revoked_at.is_null()))
+            .set((
+                login_sessions::created_at.eq(expired),
+                login_sessions::idle_deadline.eq(expired),
+            ))
+            .execute(&mut pool.get().await.expect("connection"))
+            .await
+            .expect("expire the live session");
+    }
     assert_eq!(
         ticket(&mut second, &photo, ContentVerb::Read).await,
         Err(CONTENT_TICKET_REFUSED.to_owned()),

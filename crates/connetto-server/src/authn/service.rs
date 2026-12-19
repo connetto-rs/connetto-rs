@@ -25,8 +25,8 @@ use crate::authn::hooks::{CommittedNotice, EndCause, HookError};
 use crate::authn::provider::{
     ProviderError, ProviderRegistry, RetainedProviderToken, VerifiedLogin,
 };
-use crate::authn::schema::{Desc, SessionRecord};
-use crate::authn::sign_in::{LoginRequest, SessionDescriber};
+use crate::authn::schema::SessionRecord;
+
 use crate::authn::store::{
     AuthStoreError, DbAuthStore, ResolvedIdentity, SessionOrigin, split_refresh,
 };
@@ -80,10 +80,6 @@ pub enum AuthError {
     /// The caller's refresh quota is exhausted. Wait at least this long before retrying.
     #[error("rate limited")]
     RateLimited(Duration),
-    /// The deployment declares a session description and no describe
-    /// callback supplies one.
-    #[error("no describe callback supplies the session description")]
-    Undescribed,
     /// The identity is banned, answered at the token endpoints with the plain
     /// `401` every refused credential gets (R36 decision 4).
     #[error("refused")]
@@ -156,9 +152,6 @@ pub struct AuthService<D: ConnettoSchema> {
     /// Sink for the durable record of access changes, set once at startup.
     /// `None` records nothing.
     audit_hook: std::sync::OnceLock<crate::audit::AuditHook>,
-    /// The application's describe callback, `None` when the deployment
-    /// declares no description.
-    describer: Option<SessionDescriber<Desc<D>>>,
     /// Every counter connetto keeps about a caller, shared with the session
     /// manager because the failed-renewal signal fires here and the other three
     /// fire there.
@@ -207,7 +200,6 @@ impl<D: ConnettoSchema> AuthService<D> {
             refresh_locks: SessionLocks::default(),
             revocation_hook: std::sync::OnceLock::new(),
             audit_hook: std::sync::OnceLock::new(),
-            describer: None,
             guard,
         }
     }
@@ -216,14 +208,6 @@ impl<D: ConnettoSchema> AuthService<D> {
     #[must_use]
     pub fn with_registry(mut self, registry: Arc<ProviderRegistry>) -> Self {
         self.registry = Some(registry);
-        self
-    }
-
-    /// Attach the application's describe callback, which every sign-in asks
-    /// for the session's description.
-    #[must_use]
-    pub fn with_session_describer(mut self, describer: SessionDescriber<Desc<D>>) -> Self {
-        self.describer = Some(describer);
         self
     }
 
@@ -256,21 +240,6 @@ impl<D: ConnettoSchema> AuthService<D> {
         }
     }
 
-    /// The application's description of the sign-in `request` completes,
-    /// from its describe callback, or the deployment's fixed one when it
-    /// declares none.
-    ///
-    /// # Errors
-    ///
-    /// [`AuthError::Undescribed`] when the deployment declares a description
-    /// and no describe callback is attached.
-    pub async fn describe(&self, request: LoginRequest) -> Result<Desc<D>, AuthError> {
-        match &self.describer {
-            Some(describer) => Ok(describer(request).await),
-            None => DbAuthStore::<D>::undescribed().ok_or(AuthError::Undescribed),
-        }
-    }
-
     /// Create a session for a verified identity and mint its first token pair.
     ///
     /// # Errors
@@ -279,7 +248,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     pub async fn login(
         &self,
         identity: &ResolvedIdentity,
-        origin: SessionOrigin<Desc<D>>,
+        origin: SessionOrigin,
     ) -> Result<TokenPair, AuthError> {
         self.sign_in(identity, origin, None).await
     }
@@ -295,22 +264,17 @@ impl<D: ConnettoSchema> AuthService<D> {
     pub async fn login_with_provider(
         &self,
         login: &VerifiedLogin,
-        origin: SessionOrigin<Desc<D>>,
+        origin: SessionOrigin,
     ) -> Result<TokenPair, AuthError> {
         self.sign_in(&login.identity, origin, Some(&login.retained))
             .await
     }
 
-    /// Sign `identity` in through the store's one transaction, then mint the
-    /// first token pair, register the owner with the guard, record the login
-    /// and tell the application it committed.
-    ///
-    /// The owner registration is what R19 attributes later abuse through, so
-    /// it must not fall off either login path.
+    /// Create the session, mint tokens, register its owner and notify the application.
     async fn sign_in(
         &self,
         identity: &ResolvedIdentity,
-        origin: SessionOrigin<Desc<D>>,
+        origin: SessionOrigin,
         retained: Option<&RetainedProviderToken>,
     ) -> Result<TokenPair, AuthError> {
         let now = SystemTime::now();
@@ -330,14 +294,6 @@ impl<D: ConnettoSchema> AuthService<D> {
         );
         self.guard
             .learn_owner(issued.session_id, &issued.context.user_id);
-        self.record(
-            crate::audit::AuthEvent::new(
-                issued.session_id,
-                Some(issued.context.user_id),
-                crate::audit::AuthOp::LoggedIn,
-            )
-            .about_login(record.provider.clone(), record.issuer.clone()),
-        );
         self.store.hooks().committed(CommittedNotice::SignedIn {
             user_id: record.user_id,
             claims: identity.verified_claims(),
@@ -433,29 +389,12 @@ impl<D: ConnettoSchema> AuthService<D> {
         // The ban is read before the token rotates. A ban list that cannot
         // answer then leaves the token standing, where rotating first would
         // burn it and the caller's retry after the outage would read as a
-        // stolen token. A ban landing after this read ends the session
-        // through the hook, and the rotation below refuses an ended session.
+        // stolen token. Core's block revokes the banned identity's sessions,
+        // so the rotation below refuses a session a later ban ended.
         if let Some(session_id) = named_session
             && let Some(record) = self.store.session_record(session_id).await?
         {
-            match self.refuse_banned(&record.user_id).await {
-                Ok(()) => {}
-                Err(AuthError::Banned) => {
-                    if self
-                        .store
-                        .end_owned(&record.user_id, session_id, EndCause::Banned)
-                        .await?
-                    {
-                        self.ended(
-                            &record.user_id,
-                            session_id,
-                            crate::audit::AuthOp::EndedByBan,
-                        );
-                    }
-                    return Err(AuthError::Banned);
-                }
-                Err(err) => return Err(err),
-            }
+            self.refuse_banned(&record.user_id).await?;
         }
         let outcome = match self.store.rotate_refresh(refresh_token).await {
             Ok(outcome) => outcome,
@@ -520,12 +459,11 @@ impl<D: ConnettoSchema> AuthService<D> {
     ///
     /// [`AuthError`] if the store fails.
     pub async fn revoke(&self, session_id: SessionId) -> Result<(), AuthError> {
-        self.revoke_as(
-            session_id,
-            crate::audit::AuthOp::SessionRevoked,
-            EndCause::Revoked,
-        )
-        .await
+        self.store
+            .revoke_session(session_id, EndCause::Revoked)
+            .await?;
+        self.notify_revoked(session_id);
+        Ok(())
     }
 
     /// Revoke every live session, returning how many were live.
@@ -544,7 +482,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     pub(crate) async fn sessions_of(
         &self,
         user: &rosetta_uuid::Uuid,
-    ) -> Result<Vec<SessionRecord<Desc<D>>>, AuthError> {
+    ) -> Result<Vec<SessionRecord>, AuthError> {
         Ok(self.store.sessions_of(user).await?)
     }
 
@@ -595,11 +533,15 @@ impl<D: ConnettoSchema> AuthService<D> {
         &self,
         user: &rosetta_uuid::Uuid,
         sessions: &[SessionId],
-        op: crate::audit::AuthOp,
+        op: Option<crate::audit::AuthOp>,
         cause: EndCause,
     ) {
         for session in sessions {
-            self.ended(user, *session, op);
+            if let Some(op) = op {
+                self.ended(user, *session, op);
+            } else {
+                self.notify_revoked(*session);
+            }
         }
         self.store.tell_ended(user, sessions, cause);
     }
@@ -614,16 +556,10 @@ impl<D: ConnettoSchema> AuthService<D> {
         }
     }
 
-    /// Close the live connection of `session`, revoked in a device
-    /// revocation's transaction, and record `session_revoked`.
+    /// Close the session revoked with its device and notify the application.
     pub(crate) fn ended_with_device(&self, user: &rosetta_uuid::Uuid, session: SessionId) {
         tracing::info!(session = %session, "the revoked device's session ended");
         self.notify_revoked(session);
-        self.record(crate::audit::AuthEvent::new(
-            session,
-            None,
-            crate::audit::AuthOp::SessionRevoked,
-        ));
         self.store.tell_ended(user, &[session], EndCause::Revoked);
     }
 
@@ -687,10 +623,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// an ordinary logout from a stolen credential, which is the most valuable
     /// thing this table reports.
     ///
-    /// The row names no user. Every producer here holds a session and not an
-    /// identity, and `session` joins `connetto_sessions`, which has the user,
-    /// so the alternative was a store round trip per revocation to denormalise
-    /// a column the join already answers.
+    /// Records a session-scoped operation without loading its owner.
     async fn revoke_as(
         &self,
         session_id: SessionId,

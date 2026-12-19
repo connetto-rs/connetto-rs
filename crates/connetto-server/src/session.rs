@@ -4291,7 +4291,7 @@ where
         if let Some(sub_id) = self
             .register_one_filter(
                 enrolment_consumer,
-                "SELECT revoked_at FROM connetto_device_enrolments WHERE key_id = $1",
+                "SELECT revoked_at FROM device_enrolments WHERE id = $1",
                 &[PgValue::Bytes(key.to_vec())],
             )
             .await

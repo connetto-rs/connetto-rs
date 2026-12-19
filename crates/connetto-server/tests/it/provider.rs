@@ -66,10 +66,9 @@ fn signing_key() -> CoreRsaPrivateSigningKey {
 }
 
 /// A sign-in through the mock identity provider.
-fn origin() -> connetto_server::SessionOrigin<()> {
+fn origin() -> connetto_server::SessionOrigin {
     connetto_server::SessionOrigin {
         provider: MOCK_OAUTH_PROVIDER.to_owned(),
-        description: (),
     }
 }
 
@@ -188,15 +187,12 @@ async fn service_with_real_provider() -> (
     let idp = MockOauth::start().await;
     let provider = GenericOidcProvider::discover(
         idp.oidc_config(MOCK_OAUTH_PROVIDER, CALLBACK),
-        reqwest::Client::new(),
+        idp.http_client(),
     )
     .await
     .expect("discover provider");
     let redirect = provider.begin_login().expect("begin login");
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build http client");
+    let http = idp.http_client();
     let resp = http
         .post(&redirect.authorize_url)
         .form(&[("username", "provider-user")])
@@ -233,6 +229,21 @@ async fn service_with_real_provider() -> (
     )
     .with_registry(Arc::new(registry));
     (authority, service, login, idp, fixture)
+}
+
+#[tokio::test]
+async fn discovery_refuses_an_untrusted_provider_certificate() {
+    let identity_provider = MockOauth::start().await;
+    assert!(identity_provider.issuer().starts_with("https://"));
+    let result = GenericOidcProvider::discover(
+        identity_provider.oidc_config(MOCK_OAUTH_PROVIDER, "http://127.0.0.1:1/auth/callback"),
+        reqwest::Client::new(),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "discovery requires the provider certificate authority"
+    );
 }
 
 #[tokio::test]
@@ -402,7 +413,6 @@ async fn expired_session(
     };
     let origin = connetto_server::SessionOrigin {
         provider: provider.to_owned(),
-        description: (),
     };
     let pair = service
         .login_with_provider(&login, origin)

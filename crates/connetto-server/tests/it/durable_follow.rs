@@ -9,7 +9,7 @@ use connetto_core::messages::{
     DurableOutcome, DurableRetired, DurableState, PauseCause, SubscriptionSpec,
 };
 use connetto_core::traits::Transport as _;
-use connetto_server::defaults::connetto_sessions;
+use connetto_schema::login_sessions;
 use connetto_server::durable::{PgDurableStore, Retirement};
 use connetto_test_harness::Fixture;
 use connetto_test_harness::server_fixture::{OWNED_POLICIES, PG_SERIAL, mint_tokens, served_major};
@@ -295,8 +295,8 @@ async fn a_revoked_owner_leaves_with_the_edit() {
     let served = served_owned(&fixture).await;
     let scene = Scene::over(&served).await;
     let mut conn = served.pool.get().await.expect("admin connection");
-    diesel::update(connetto_sessions::table.filter(connetto_sessions::user_id.eq(scene.berlin)))
-        .set(connetto_sessions::revoked.eq(true))
+    diesel::update(login_sessions::table.filter(login_sessions::user_id.eq(scene.berlin)))
+        .set(login_sessions::revoked_at.eq(rosetta_utc::TimestampUTC::now()))
         .execute(&mut conn)
         .await
         .expect("revoke");

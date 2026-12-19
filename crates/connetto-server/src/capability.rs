@@ -323,8 +323,20 @@ pub(crate) async fn reset_role(conn: &mut AsyncPgConnection) -> diesel::QueryRes
         .map(drop)
 }
 
-/// A connetto-schema service role a store's statements run as, which its
-/// layer tables grant and their policies admit.
+/// Bind `user` for the rest of the transaction as the caller core's
+/// `authz.caller_id()` reads, or unbind it with `None`.
+pub(crate) async fn bind_caller_id(
+    conn: &mut AsyncPgConnection,
+    user: Option<&rosetta_uuid::Uuid>,
+) -> diesel::QueryResult<()> {
+    let value = user.map(ToString::to_string).unwrap_or_default();
+    diesel::select(set_config(DEFAULT_USER_SETTING, value, true))
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// A connetto-schema service role for store transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServiceRole {
     /// `connetto_sync_service`, the writers, settlements, epoch and sync
@@ -332,6 +344,17 @@ pub(crate) enum ServiceRole {
     Sync,
     /// `connetto_log_service`, the reconnect log.
     Log,
+    /// `account_service`, login sessions and provider tokens.
+    Account,
+    /// `enrolment_service`, device enrolments and certificates.
+    Enrolment,
+    /// `account_auditor`, account events.
+    #[expect(dead_code, reason = "reserved for the core account event store")]
+    AccountAuditor,
+    /// `abuse_service`, platform user blocks.
+    Abuse,
+    /// `identity_writer`, provisioning the signed-in account's `users` row.
+    IdentityWriter,
 }
 
 impl ServiceRole {
@@ -340,6 +363,11 @@ impl ServiceRole {
         match self {
             Self::Sync => "connetto_sync_service",
             Self::Log => "connetto_log_service",
+            Self::Account => "account_service",
+            Self::Enrolment => "enrolment_service",
+            Self::AccountAuditor => "account_auditor",
+            Self::Abuse => "abuse_service",
+            Self::IdentityWriter => "identity_writer",
         }
     }
 }

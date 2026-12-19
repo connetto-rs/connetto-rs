@@ -277,7 +277,7 @@ pub(crate) async fn setup_reader_admitting(
             visible_files.as_str(),
             "GRANT USAGE ON SCHEMA public TO app_reader",
             "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader, anon, authenticated, bot_installation, bot, delegated",
-            "GRANT connetto_sync_service TO app_reader",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader",
         ])
         .await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(with_user(
@@ -346,7 +346,7 @@ pub(crate) async fn setup_slow_reader(fixture: &Fixture) -> Pool<AsyncPgConnecti
              END; $$",
             "GRANT USAGE ON SCHEMA public TO app_reader",
             "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader, anon, authenticated, bot_installation, bot, delegated",
-            "GRANT connetto_sync_service TO app_reader",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader",
         ])
         .await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(with_user(

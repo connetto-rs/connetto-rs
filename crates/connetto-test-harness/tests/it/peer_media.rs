@@ -25,8 +25,7 @@ use connetto_file_client::{
 };
 use connetto_server::authn::identity::deterministic_uuid;
 use connetto_test_harness::stack::{
-    DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, provision_enrolment_tables,
-    spawn_server, wait_until_closed,
+    DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, spawn_server, wait_until_closed,
 };
 use connetto_test_harness::{MockOauth, isolated_session_keyring};
 use diesel::prelude::*;
@@ -244,7 +243,6 @@ async fn run_camp() {
     let provisioned = provision(&DEMO_DEPLOYMENT, "peer-media", None)
         .await
         .expect("provision");
-    provision_enrolment_tables(&provisioned.fixture).await;
     let device_ca = demo_device_ca(SystemTime::now()).expect("the demo CA");
     let root = std::fs::read(&device_ca.root).expect("the demo root");
     let idp = MockOauth::start().await;

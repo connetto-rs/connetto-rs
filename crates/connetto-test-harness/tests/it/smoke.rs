@@ -87,12 +87,12 @@ async fn write_lands_under_rls_and_fans_out_over_cdc() {
         ])
         .await;
     fixture
-        .exec("GRANT connetto_sync_service TO app_writer")
+        .exec("GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer")
         .await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
-    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO app_writer WITH INHERIT FALSE, SET TRUE").await;
+    fixture.exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer WITH INHERIT FALSE, SET TRUE").await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).

@@ -13,9 +13,7 @@ use connetto_server::{
     AbuseConfig, AbuseLimits, ConnectionLimits, LivenessError, NewBan, PersonLimits, ServerHandle,
     ServerParts, pg_ban_store,
 };
-use connetto_test_harness::{
-    ConnettoDefaults, Fixture, MOCK_OAUTH_PROVIDER, isolated_session_keyring,
-};
+use connetto_test_harness::{Fixture, MOCK_OAUTH_PROVIDER, isolated_session_keyring};
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use tokio::net::TcpListener;
@@ -62,13 +60,6 @@ async fn served(fixture: &Fixture) -> Served {
     let pool = admin_pool(fixture).await;
     reset_fixture(&pool, fixture).await;
     fixture.provision_auth_tables().await;
-    exec(&pool, "DROP TABLE IF EXISTS connetto_bans").await;
-    exec(
-        &pool,
-        "CREATE TABLE connetto_bans (user_id UUID PRIMARY KEY, session UUID NOT NULL, \
-         reason TEXT NOT NULL, banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
-    )
-    .await;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a listener");
@@ -103,10 +94,7 @@ async fn served(fixture: &Fixture) -> Served {
 /// The status the sign-in callback answers `subject`, the whole login dance
 /// run through the server's auth endpoints.
 pub(super) async fn sign_in_status(base: &str, subject: &str) -> reqwest::StatusCode {
-    let agent = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("an HTTP client");
+    let agent = connetto_test_harness::mock_oauth_http_client();
     let login = agent
         .get(format!("{base}/auth/login"))
         .query(&[("provider", MOCK_OAUTH_PROVIDER)])
@@ -235,7 +223,7 @@ async fn a_ban_in_the_store_alone_refuses_refresh_sign_in_and_liveness() {
         .expect("live")
         .session_id;
     let mut owner = served.pool.get().await.expect("owner connection");
-    pg_ban_store::<ConnettoDefaults>()
+    pg_ban_store()
         .impose(
             &mut owner,
             NewBan::starting_now(user, session, "the operator's call", None),
@@ -270,7 +258,7 @@ async fn a_ban_list_that_cannot_be_read_shuts_the_doors_and_burns_no_token() {
     let (token, _, refresh) = mint_tokens(&served.base, "berlin").await;
     exec(
         &served.pool,
-        "ALTER TABLE connetto_bans RENAME TO connetto_bans_away",
+        "ALTER TABLE platform_user_blocks RENAME TO platform_user_blocks_away",
     )
     .await;
 
@@ -294,7 +282,7 @@ async fn a_ban_list_that_cannot_be_read_shuts_the_doors_and_burns_no_token() {
 
     exec(
         &served.pool,
-        "ALTER TABLE connetto_bans_away RENAME TO connetto_bans",
+        "ALTER TABLE platform_user_blocks_away RENAME TO platform_user_blocks",
     )
     .await;
     assert_eq!(

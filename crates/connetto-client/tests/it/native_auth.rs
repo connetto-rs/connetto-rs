@@ -29,7 +29,6 @@ use connetto_server::{
 };
 use connetto_test_harness::{ConnettoDefaults, Fixture, MOCK_OAUTH_PROVIDER, MockOauth};
 use diesel_async::AsyncPgConnection;
-use openidconnect::reqwest;
 use rosetta_uuid::Uuid;
 
 connetto_server::connetto_schema! {
@@ -93,7 +92,7 @@ async fn spawn_auth_server_with_service(
     let idp = MockOauth::start().await;
     let provider = GenericOidcProvider::discover(
         idp.oidc_config(MOCK_OAUTH_PROVIDER, callback),
-        reqwest::Client::new(),
+        idp.http_client(),
     )
     .await
     .expect("discover provider");
@@ -137,7 +136,9 @@ async fn spawn_typed_auth_server() -> (String, MockOauth, Fixture) {
     let store = Arc::new(DbAuthStore::<TypedAuthSchema>::new(
         fixture.admin().clone(),
         config.refresh_lifetimes(),
-        Arc::new(TypedHooks),
+        Arc::new(connetto_test_harness::FixtureAuthHooks::new(Arc::new(
+            TypedHooks,
+        ))),
     ));
     let service = Arc::new(AuthService::new(
         authority,
@@ -149,7 +150,7 @@ async fn spawn_typed_auth_server() -> (String, MockOauth, Fixture) {
     let idp = MockOauth::start().await;
     let provider = GenericOidcProvider::discover(
         idp.oidc_config(MOCK_OAUTH_PROVIDER, callback),
-        reqwest::Client::new(),
+        idp.http_client(),
     )
     .await
     .expect("discover provider");
@@ -183,10 +184,7 @@ type SharedRefresh = Arc<dyn RefreshTokenStore<Error = ClientError> + Send + Syn
 /// A fake browser: given connetto's login URL, walk the real OIDC redirect
 /// chain until the authenticator's loopback listener receives the code.
 fn fake_browser(subject: &str) -> BrowserOpener {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("http client");
+    let http = connetto_test_harness::mock_oauth_http_client();
     let subject = subject.to_owned();
     Arc::new(move |login_url: &str| {
         let http = http.clone();
@@ -619,10 +617,7 @@ const APP_REDIRECT: &str = "dev.connetto.test:/oauth2redirect";
 /// Walk the login chain as `subject` and return the redirect the server sends
 /// to `redirect`, where the operating system would hand the app its code.
 async fn walk_to_app_redirect(login_url: String, subject: &str, redirect: &str) -> String {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("http client");
+    let http = connetto_test_harness::mock_oauth_http_client();
     let mut next = login_url;
     for _ in 0..6 {
         if next.starts_with(redirect) {

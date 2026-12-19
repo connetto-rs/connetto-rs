@@ -97,7 +97,6 @@ fn shipped_rules() -> connetto_server::rules::Rules {
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ),
-        true,
     )
     .expect("fixture rules")
 }
@@ -138,7 +137,7 @@ async fn stack(fixture: &Fixture) -> (Server, Pool<AsyncPgConnection>) {
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
     fixture
-        .exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO bp_reader WITH INHERIT FALSE, SET TRUE")
+        .exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO bp_reader WITH INHERIT FALSE, SET TRUE")
         .await;
     let reader = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
     let engine_ddl = connetto_test_harness::engine_ddl(PG_DDL);
