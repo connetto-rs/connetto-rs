@@ -2117,7 +2117,6 @@ dependencies = [
  "keyutils",
  "openidconnect",
  "parking_lot 0.12.5",
- "pg2sqlite",
  "pg_walstream",
  "reqwest 0.13.5",
  "ring",
