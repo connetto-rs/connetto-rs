@@ -15,8 +15,8 @@ inc() { incus "$@" </dev/null; }
 now() { local up; read -r up _ </proc/uptime; echo "${up%.*}"; }
 
 command -v adb >/dev/null || fail "adb is not on PATH, source ~/.android-env.sh first"
-inc remote list --format csv | grep -q '^ci,' || fail "$(id -un) has no incus remote ci, run host-setup.sh emi first"
-[ -w "$KEY_HOME" ] || fail "$KEY_HOME is not writable by $(id -un), run host-setup.sh emi first"
+inc remote list --format csv | grep -q '^ci,' || fail "$(id -un) has no incus remote ci, run host-setup.sh first"
+[ -w "$KEY_HOME" ] || fail "$KEY_HOME is not writable by $(id -un), run host-setup.sh first"
 
 declare -A wanted=()
 while read -r serial vendor _; do
