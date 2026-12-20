@@ -325,11 +325,8 @@ pub(crate) enum PlannedWrite {
     },
     /// Replacing the row.
     ///
-    /// A changeset carries two slots per column, so both images come from the
-    /// upload. **A column the upload left out of both slots is absent from
-    /// each**, which is the residual R5a recorded: a policy reading a column
-    /// the client did not touch cannot be answered from the image, and the
-    /// question falls to whatever sits behind the row-answering wrapper.
+    /// A column the upload left out of both slots stays absent from each image
+    /// until the session fills it from the stored row before judging the write.
     Update {
         /// The row as it is, from the old slots.
         old: Vec<PgValue<Postgres>>,
@@ -339,6 +336,8 @@ pub(crate) enum PlannedWrite {
         assigned: Vec<ColumnId>,
         /// The columns the write reads.
         read: Vec<ColumnId>,
+        /// The columns the upload left out of both slots, sorted.
+        untouched: Vec<ColumnId>,
     },
     /// Removing the row.
     Delete {
@@ -2734,11 +2733,6 @@ where
                 let conflict = self.plan_conflict(schema, &pk_values, |idx| {
                     values.get(idx).and_then(|cell| cell.0.clone())
                 })?;
-                // The old slots alone are the row as it is, and the new slots
-                // over them are the row the update leaves behind. A column the
-                // upload touched in neither slot reads absent from both, which
-                // is the same residual an event carries under `REPLICA
-                // IDENTITY DEFAULT`.
                 let old = values
                     .iter()
                     .enumerate()
@@ -2771,6 +2765,14 @@ where
                         .filter(|(_, pair)| pair.is_changed())
                         .map(|(ordinal, _)| ordinal),
                 )?;
+                let untouched = column_ids(
+                    &table,
+                    values
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (old, new))| old.is_none() && new.is_none())
+                        .map(|(ordinal, _)| ordinal),
+                )?;
                 let read = self.read_columns(table_id, conflict.as_ref())?;
                 (
                     PlannedWrite::Update {
@@ -2778,6 +2780,7 @@ where
                         new,
                         assigned,
                         read,
+                        untouched,
                     },
                     conflict,
                 )

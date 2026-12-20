@@ -109,18 +109,44 @@ impl KeyFilter {
             return Ok(None);
         };
         let mut predicate = String::new();
-        for (position, column) in columns.iter().enumerate() {
-            if position > 0 {
-                predicate.push_str(" AND ");
-            }
-            let _ = write!(
-                predicate,
-                "{} = {}",
-                quote_ident(&column.name),
-                column.placeholder(position + 1)
-            );
-        }
+        push_equalities(&mut predicate, &columns, 1);
         Ok(Some(Self { predicate, binds }))
+    }
+
+    /// The filter naming every row of `table` whose primary key one of `rows`
+    /// carries, each a full-width image in catalog column order, as
+    /// `("col" = $1 AND "col2" = $2) OR ("col" = $3 AND "col2" = $4)`.
+    ///
+    /// An image naming no row on the terms of [`build`](Self::build) is
+    /// skipped, and [`None`] means no image named one.
+    pub(crate) fn any_of<DB: DatabaseLike>(
+        catalog: &DB,
+        table_id: TableId,
+        table: &str,
+        rows: &[&[Value<Postgres>]],
+    ) -> Result<Option<Self>, KeyError> {
+        let mut predicate = String::new();
+        let mut binds = Vec::new();
+        for row in rows {
+            let Some((columns, row_binds)) =
+                Self::collect(catalog, table_id, table, |_, column| {
+                    Ok(row
+                        .get(usize::from(column))
+                        .cloned()
+                        .unwrap_or(Value::Missing))
+                })?
+            else {
+                continue;
+            };
+            if !predicate.is_empty() {
+                predicate.push_str(" OR ");
+            }
+            predicate.push('(');
+            push_equalities(&mut predicate, &columns, binds.len() + 1);
+            predicate.push(')');
+            binds.extend(row_binds);
+        }
+        Ok((!binds.is_empty()).then_some(Self { predicate, binds }))
     }
 
     /// The keyset predicate resuming past one row: a row-value comparison
@@ -241,6 +267,21 @@ impl KeyFilter {
             KeyBind::Timestamp(value) => query.bind::<Timestamp, _>(*value),
             KeyBind::TimestampTz(value) => query.bind::<Timestamptz, _>(*value),
         })
+    }
+}
+
+/// Append `"col" = $first AND "col2" = $first+1` over `columns` to `predicate`.
+fn push_equalities(predicate: &mut String, columns: &[KeyColumn], first: usize) {
+    for (offset, column) in columns.iter().enumerate() {
+        if offset > 0 {
+            predicate.push_str(" AND ");
+        }
+        let _ = write!(
+            predicate,
+            "{} = {}",
+            quote_ident(&column.name),
+            column.placeholder(first + offset)
+        );
     }
 }
 

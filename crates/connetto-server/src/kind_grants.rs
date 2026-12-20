@@ -346,6 +346,7 @@ mod tests {
             new: Vec::new(),
             assigned: vec![3],
             read: vec![0],
+            untouched: Vec::new(),
         };
         let (grants, orders) = grants(
             "GRANT UPDATE (status) ON orders TO anon;\nGRANT SELECT (status) ON orders TO anon;\nGRANT UPDATE (status) ON orders TO authenticated;\nGRANT SELECT (id) ON orders TO authenticated;",
