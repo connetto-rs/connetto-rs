@@ -612,6 +612,29 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
         let _ = (seed_sql, member_table, member_subject, member_keys, caller);
         core::future::ready(Ok(None))
     }
+
+    /// The stored rows of `table` whose primary keys the images in `rows`
+    /// carry, each image and each row read in full and in catalog column
+    /// order, on the source's own connection with no caller bound and within
+    /// `timeout`.
+    ///
+    /// Asked of the withdrawal source, whose pool reads every row, for the
+    /// cells an update upload left out, which the write question then reads.
+    /// The default reads nothing, which leaves those cells absent.
+    ///
+    /// # Errors
+    ///
+    /// Implementation-defined: a backend read or decode failure, or a read
+    /// running past `timeout`.
+    fn stored_rows(
+        &self,
+        table: &str,
+        rows: &[&[PgValue<Postgres>]],
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Vec<Vec<PgValue<Postgres>>>, Self::Error>> + Send {
+        let _ = (table, rows, timeout);
+        core::future::ready(Ok(Vec::new()))
+    }
 }
 
 /// The products of registering one row subscription, as its delivery needs
@@ -10053,7 +10076,7 @@ where
         {
             return Ok(outcome);
         }
-        let plan = match self
+        let mut plan = match self
             .materializer
             .lock()
             .await
@@ -10066,6 +10089,7 @@ where
                     .await;
             }
         };
+        self.complete_update_images(&mut plan, author).await;
         match self.every_op_authorized(&plan, author).await {
             WriteVerdict::Allowed => {}
             WriteVerdict::Denied(reason) => {
@@ -10265,6 +10289,96 @@ where
         Ok(pruned)
     }
 
+    /// Fill the cells every update in `plan` left out of both images from its
+    /// stored row, read on the withdrawal source's privileged pool, one read
+    /// per table, so the write question reads the row as it is and as it will
+    /// be.
+    ///
+    /// The cells only feed the question and never reach `caller`, and the
+    /// apply under the caller's binding enforces the policy again on the row
+    /// as it is then. Without a withdrawal source, or where the read fails or
+    /// finds no row, those cells stay absent and the question answers as it
+    /// would without them.
+    async fn complete_update_images(
+        &self,
+        plan: &mut crate::materializer::WritePlan,
+        caller: &Principal<Key>,
+    ) {
+        let Some(source) = self.withdrawal_source.get() else {
+            return;
+        };
+        let timeout = self.guard.read_limits(Tier::of(caller)).timeout;
+        let mut tables: Vec<TableId> = Vec::new();
+        for op in &plan.ops {
+            if matches!(&op.write, PlannedWrite::Update { untouched, .. } if !untouched.is_empty())
+                && !tables.contains(&op.table_id)
+            {
+                tables.push(op.table_id);
+            }
+        }
+        for table_id in tables {
+            let catalog = self.catalog.as_ref();
+            let (Some(table), Ok(key)) = (
+                subql::catalog_helpers::table_name::<Postgres, _>(catalog, table_id),
+                subql::catalog_helpers::primary_key_columns(catalog, table_id),
+            ) else {
+                continue;
+            };
+            let images: Vec<&[PgValue<Postgres>]> = plan
+                .ops
+                .iter()
+                .filter(|op| op.table_id == table_id)
+                .filter_map(|op| match &op.write {
+                    PlannedWrite::Update { old, untouched, .. } if !untouched.is_empty() => {
+                        Some(old.as_slice())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut stored = match source.stored_rows(&table, &images, timeout).await {
+                Ok(stored) => stored,
+                Err(error) => {
+                    tracing::warn!(
+                        %table,
+                        %error,
+                        "the stored rows an update left cells out of could not be read"
+                    );
+                    continue;
+                }
+            };
+            for op in plan.ops.iter_mut().filter(|op| op.table_id == table_id) {
+                let PlannedWrite::Update {
+                    old,
+                    new,
+                    untouched,
+                    ..
+                } = &mut op.write
+                else {
+                    continue;
+                };
+                let Some(row) = stored.iter_mut().find(|row| {
+                    key.iter().all(|&column| {
+                        let ordinal = usize::from(column);
+                        row.get(ordinal) == old.get(ordinal)
+                    })
+                }) else {
+                    continue;
+                };
+                for &column in untouched.iter() {
+                    let ordinal = usize::from(column);
+                    if let (Some(cell), Some(old_cell), Some(new_cell)) = (
+                        row.get_mut(ordinal),
+                        old.get_mut(ordinal),
+                        new.get_mut(ordinal),
+                    ) {
+                        *new_cell = core::mem::replace(cell, PgValue::Missing);
+                        old_cell.clone_from(new_cell);
+                    }
+                }
+            }
+        }
+    }
+
     /// Ask the write question about every op in `plan`, stopping at the first
     /// answer that is not an allow.
     ///
@@ -10314,6 +10428,7 @@ where
                     new,
                     assigned,
                     read,
+                    ..
                 } => {
                     let old = ValuesRow::new(self.catalog.as_ref(), op.table_id, old);
                     let new = ValuesRow::new(self.catalog.as_ref(), op.table_id, new);
@@ -10883,7 +10998,7 @@ where
                 .settle_prior_refusal(transport, &settle, refused, state)
                 .await;
         }
-        let plan = match self
+        let mut plan = match self
             .materializer
             .lock()
             .await
@@ -10896,6 +11011,8 @@ where
                     .await;
             }
         };
+        self.complete_update_images(&mut plan, &state.principal)
+            .await;
         match self.every_op_authorized(&plan, &state.principal).await {
             WriteVerdict::Allowed => {}
             // A genuine denial settles, so a redelivery re-answers it.

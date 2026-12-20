@@ -98,6 +98,8 @@ mod offline_start;
 mod outbox;
 
 mod outbox_push;
+
+mod partial_update;
 #[cfg(feature = "peer")]
 mod peer_media;
 

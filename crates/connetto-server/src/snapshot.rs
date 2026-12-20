@@ -1055,6 +1055,72 @@ mod pg {
             }
             Ok(Some(TermSeedRead { rows, published }))
         }
+
+        async fn stored_rows(
+            &self,
+            table: &str,
+            rows: &[&[Value<Postgres>]],
+            timeout: core::time::Duration,
+        ) -> Result<Vec<Vec<Value<Postgres>>>, SnapshotError> {
+            let Some(table_id) = catalog_helpers::table_id::<Postgres, _>(&self.catalog, table)
+            else {
+                return Ok(Vec::new());
+            };
+            let Some(filter) = KeyFilter::any_of(&self.catalog, table_id, table, rows)
+                .map_err(|err| SnapshotError::Backend(err.to_string()))?
+            else {
+                return Ok(Vec::new());
+            };
+            // Raw SQL because the table and its columns come from the
+            // deployment's runtime DDL, so no `table!` schema names them, and
+            // the key filter casts each placeholder to the column's declared
+            // type.
+            let sql = format!(
+                "SELECT {} FROM {} WHERE {}",
+                self.shapes.select_list(table_id),
+                quote_ident(table),
+                filter.predicate(),
+            );
+            let query = filter.bind(sql_query(sql).into_boxed::<diesel::pg::Pg>());
+            let timeout_ms = crate::reexec::statement_timeout_ms(timeout);
+            let mut conn = self
+                .pool
+                .get()
+                .await
+                .map_err(|err| SnapshotError::Backend(err.to_string()))?;
+            let read = conn
+                .transaction::<BinaryRows, diesel::result::Error, _>(async move |c| {
+                    sql_query("SET TRANSACTION READ ONLY").execute(c).await?;
+                    sql_query(format!("SET LOCAL statement_timeout = {timeout_ms}"))
+                        .execute(c)
+                        .await?;
+                    BinaryRows::load(c, query).await
+                })
+                .await
+                .map_err(|err| {
+                    if crate::reexec::diesel_failure(&err) == crate::reexec::ReadFailure::Timeout {
+                        SnapshotError::TimedOut(timeout)
+                    } else {
+                        SnapshotError::Backend(err.to_string())
+                    }
+                })?;
+            let built = subql::emit::pgbinary_patchset_builder::<Postgres, _>(
+                &self.catalog,
+                table,
+                &read.column_names(),
+                &read.cells(),
+            )
+            .map_err(|err| SnapshotError::Encode(err.to_string()))?;
+            Ok(built
+                .iter()
+                .filter_map(|op| match op {
+                    PatchsetOp::Insert { values, .. } => {
+                        Some(crate::pk::row_from_wire(&self.catalog, table_id, values))
+                    }
+                    _ => None,
+                })
+                .collect())
+        }
     }
 }
 
