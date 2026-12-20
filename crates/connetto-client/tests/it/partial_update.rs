@@ -47,6 +47,23 @@ CREATE POLICY dated_p ON dated
     WITH CHECK (owner = current_setting('app.user_id', true));",
 };
 
+const PAIRED: Guarded = Guarded {
+    name: "paired",
+    ddl: "-- connetto:major 1
+CREATE TABLE paired (
+    namespace TEXT NOT NULL,
+    id INT NOT NULL,
+    owner TEXT,
+    title TEXT,
+    body TEXT,
+    PRIMARY KEY (namespace, id)
+);",
+    policies: "ALTER TABLE paired ENABLE ROW LEVEL SECURITY;
+CREATE POLICY paired_p ON paired
+    USING (owner = current_setting('app.user_id', true))
+    WITH CHECK (owner = current_setting('app.user_id', true));",
+};
+
 diesel::table! {
     /// The policy-guarded table, on the replica and on the server alike.
     plain (id) {
@@ -66,6 +83,22 @@ diesel::table! {
     dated (day) {
         /// Row key, never read back from the server.
         day -> Text,
+        /// The `app.user_id` the policy admits.
+        owner -> Nullable<Text>,
+        /// The column the partial update changes.
+        title -> Nullable<Text>,
+        /// A column no update touches.
+        body -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    /// The policy-guarded table keyed by a namespace and an id within it.
+    paired (namespace, id) {
+        /// The key's first column.
+        namespace -> Text,
+        /// The key's second column, repeated across namespaces.
+        id -> Integer,
         /// The `app.user_id` the policy admits.
         owner -> Nullable<Text>,
         /// The column the partial update changes.
@@ -208,6 +241,19 @@ async fn dated_rows(fixture: &Fixture) -> Vec<(Option<String>, Option<String>, O
     .expect("read the server's rows")
 }
 
+/// The namespace, title and body of every row of `paired` on the server, by namespace.
+async fn paired_rows(fixture: &Fixture) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut connection = fixture.admin().get().await.expect("admin connection");
+    diesel_async::RunQueryDsl::load(
+        paired::table
+            .select((paired::namespace, paired::title, paired::body))
+            .order(paired::namespace.asc()),
+        &mut *connection,
+    )
+    .await
+    .expect("read the server's rows")
+}
+
 /// The textual id `app.user_id` carries for `name`.
 fn user(name: &str) -> String {
     connetto_test_harness::ids::user(name).to_string()
@@ -322,6 +368,48 @@ async fn a_partial_update_of_a_row_keyed_by_a_date_lands() {
             Some("kept".to_owned())
         )],
         "the updated row"
+    );
+}
+
+/// One upload updating `title` of two rows sharing an id in two namespaces
+/// lands, each stored row read back by its whole key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partial_update_of_two_rows_under_a_composite_key_lands() {
+    let fixture = Fixture::acquire().await;
+    let schema = schema(&PAIRED, PAIRED.policies);
+    let server = server(&fixture, &PAIRED, &schema).await;
+    let mut alice = alice(&server, &PAIRED, schema).await;
+    let answer = upload(&mut alice, |replica| {
+        diesel::insert_into(paired::table)
+            .values(["north", "south"].map(|namespace| {
+                (
+                    paired::namespace.eq(namespace),
+                    paired::id.eq(1),
+                    paired::owner.eq(user("alice")),
+                    paired::title.eq("first"),
+                    paired::body.eq(namespace),
+                )
+            }))
+            .execute(replica)
+    })
+    .await;
+    assert_applied(&answer, "the insert");
+
+    let answer = upload(&mut alice, |replica| {
+        diesel::update(paired::table)
+            .set(paired::title.eq("edited"))
+            .execute(replica)
+    })
+    .await;
+    assert_applied(&answer, "the update");
+    assert_eq!(
+        paired_rows(&fixture).await,
+        ["north", "south"].map(|namespace| (
+            namespace.to_owned(),
+            Some("edited".to_owned()),
+            Some(namespace.to_owned())
+        )),
+        "the updated rows"
     );
 }
 
