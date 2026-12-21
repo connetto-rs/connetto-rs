@@ -58,7 +58,7 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use parking_lot::Mutex;
 use rcgen::{KeyPair, PublicKeyData as _, SigningKey as _};
 use sha2::{Digest as _, Sha256};
-use subql::backend::{Postgres as PgBackend, Value};
+use subql::backend::{Pg18, Value};
 use subql::visibility::{RowView, RowWrite, Verdict as PolicyVerdict, VisibilityPolicy};
 
 /// The handshake authority every test manager takes.
@@ -433,10 +433,8 @@ async fn try_deliver_as<A>(
     from: u64,
 ) -> Result<CourierOutcome, SessionError>
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = PgBackend,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     manager
@@ -462,10 +460,8 @@ pub(super) async fn deliver_as<A>(
     from: u64,
 ) -> CourierOutcome
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = PgBackend,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     try_deliver_as(manager, courier, key, key_id, chain, from)
@@ -561,10 +557,8 @@ pub(super) fn manager_over<A>(
     auth: A,
 ) -> Arc<SessionManager<NoSnapshot, A, ConnettoDefaults>>
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = PgBackend,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     let manager = ManagerBuilder::new(
@@ -635,10 +629,8 @@ pub(super) fn loopback_client<A>(
     tokio::task::JoinHandle<Result<(), connetto_server::SessionError>>,
 )
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = PgBackend,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + FailedAuthorization,
 {
     let (server_transport, client) = connetto_server::loopback();
@@ -772,7 +764,7 @@ wide_policy_reach!(Faulting, [0]);
 impl VisibilityPolicy for DenyingWrites {
     type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
-    type Backend = PgBackend;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -781,7 +773,7 @@ impl VisibilityPolicy for DenyingWrites {
         verdicts: &mut [PolicyVerdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = PgBackend> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.0.may_see(row, watchers, verdicts).await
     }
@@ -792,7 +784,7 @@ impl VisibilityPolicy for DenyingWrites {
         watcher: &Self::Watcher,
     ) -> Result<PolicyVerdict, Self::Error>
     where
-        R: RowView<Backend = PgBackend> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.0
             .may_write(write, watcher)
@@ -811,7 +803,7 @@ pub(super) struct Faulting(pub(super) RosterAuth);
 impl VisibilityPolicy for Faulting {
     type Watcher = connetto_server::Watcher<String>;
     type Error = std::io::Error;
-    type Backend = PgBackend;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -820,7 +812,7 @@ impl VisibilityPolicy for Faulting {
         verdicts: &mut [PolicyVerdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = PgBackend> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         match self.0.may_see(row, watchers, verdicts).await {
             Ok(()) => Ok(()),
@@ -834,7 +826,7 @@ impl VisibilityPolicy for Faulting {
         watcher: &Self::Watcher,
     ) -> Result<PolicyVerdict, Self::Error>
     where
-        R: RowView<Backend = PgBackend> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         if let RowWrite::Insert { new, .. } = &write
             && matches!(new.value_at(0), Ok(Value::Int(FAULTED)))

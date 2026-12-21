@@ -25,7 +25,7 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::PgChangeEvent;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::visibility::PolicyReach;
 
 const PG_DDL: &str =
@@ -105,7 +105,7 @@ async fn expect_idle<T: Transport>(transport: &mut T) {
 async fn drive_cdc<S, A>(manager: &SessionManager<S, A, ConnettoDefaults>, event: PgChangeEvent)
 where
     S: SnapshotSource + 'static,
-    A: PolicyReach<Watcher = connetto_server::Watcher<String>, Backend = Postgres> + 'static,
+    A: PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     manager

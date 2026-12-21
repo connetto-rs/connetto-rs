@@ -78,7 +78,7 @@ use sha2::{Digest, Sha256};
 use sqlite_diff_rs::{
     DiffOps, Indirect, ParsedDiffSet, PatchDelete, PatchSet, PatchsetOp, TableSchema,
 };
-use subql::backend::{CdcEvent, Postgres, ScalarFamily, Value as PgValue};
+use subql::backend::{CdcEvent, Pg18, Postgres, ScalarFamily, Value as PgValue};
 use subql::term::{TermCaller, TermDescription};
 use subql::visibility::transition::{Entry, Transition, TransitionError, Transitions, transitions};
 use subql::visibility::{EventRow, PolicyReach, RowWrite, Verdict};
@@ -378,7 +378,7 @@ fn member_tables_of<DB: DatabaseLike>(
             sql_traits::structs::TargetName::new(&stored.name, true),
         );
         if reached.is_none()
-            || reached != subql::catalog_helpers::stored_table_id::<Postgres, _>(catalog, stored)
+            || reached != subql::catalog_helpers::stored_table_id::<Pg18, _>(catalog, stored)
         {
             return Err(SubscribeRefusal::MembershipTableUnreachable(
                 match &stored.schema {
@@ -2901,7 +2901,7 @@ pub struct SessionManager<
     S = NoSigner,
 > where
     Snap: SnapshotSource<Key>,
-    Auth: PolicyReach<Watcher = Watcher<Key>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<Key>, Version = Pg18>,
     C: ReadConnector,
     O: Oplog,
     D: ConnettoSchema,
@@ -3108,7 +3108,7 @@ async fn sunset_watch<Snap, Auth, D, C, O, S>(
     sunset: time::OffsetDateTime,
 ) where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -3158,7 +3158,7 @@ pub(crate) fn assemble_manager<Snap, Auth, C, O, D, S>(
 ) -> Arc<ConnettoManager<Snap, Auth, D, C, O, S>>
 where
     Snap: SnapshotSource + 'static,
-    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres> + 'static,
+    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
@@ -3255,7 +3255,7 @@ impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
 where
     // Tasks spawned on the manager's handle need it `'static` (R77 decision 11).
     Snap: SnapshotSource<Key> + 'static,
-    Auth: PolicyReach<Watcher = Watcher<Key>, Backend = Postgres> + 'static,
+    Auth: PolicyReach<Watcher = Watcher<Key>, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
@@ -3368,7 +3368,7 @@ where
         &self,
         owner: SessionId,
         declaration: crate::durable::Declaration,
-        spec: subql::SubscriptionRequest<subql::DefaultIds, Postgres>,
+        spec: subql::SubscriptionRequest<subql::DefaultIds, Pg18>,
     ) -> Result<u64, crate::durable::DurableCallError> {
         use crate::durable::DurableCallError;
         let durable = self.durable.get().ok_or(DurableCallError::Unhosted)?;
@@ -3390,7 +3390,7 @@ where
             crate::durable::capture_names(&catalog, &tables).map_err(DurableCallError::Capture)?;
         let read = tables
             .iter()
-            .filter_map(|table| subql::catalog_helpers::table_name::<Postgres, _>(&catalog, *table))
+            .filter_map(|table| subql::catalog_helpers::table_name::<Pg18, _>(&catalog, *table))
             .collect();
         let request = self.registration_requests.fetch_add(1, Ordering::Relaxed);
         let requested = crate::registration::Phase::Requested {
@@ -6049,7 +6049,7 @@ where
         &self,
         durable: &Mutex<crate::durable::DurableHost>,
         in_flight: &mut crate::registration::InFlight,
-        tables: Vec<subql::ReplayTable<Postgres>>,
+        tables: Vec<subql::ReplayTable<Pg18>>,
         on_event: &mut impl FnMut(ReconnectEvent<'_>),
     ) -> Result<(), SessionError> {
         use crate::durable::Followed;
@@ -6376,11 +6376,8 @@ where
 
     /// The name the catalog stores for `table`, for a message a person reads.
     fn table_name(&self, table: TableId) -> String {
-        subql::catalog_helpers::table_name::<subql::backend::Postgres, _>(
-            self.catalog.as_ref(),
-            table,
-        )
-        .unwrap_or_else(|| format!("table {table}"))
+        subql::catalog_helpers::table_name::<Pg18, _>(self.catalog.as_ref(), table)
+            .unwrap_or_else(|| format!("table {table}"))
     }
 
     /// Refuse `table` for `reasons`, with every table whose policy reads it
@@ -10319,7 +10316,7 @@ where
         for table_id in tables {
             let catalog = self.catalog.as_ref();
             let (Some(table), Ok(key)) = (
-                subql::catalog_helpers::table_name::<Postgres, _>(catalog, table_id),
+                subql::catalog_helpers::table_name::<Pg18, _>(catalog, table_id),
                 subql::catalog_helpers::primary_key_columns(catalog, table_id),
             ) else {
                 continue;
@@ -13880,7 +13877,7 @@ mod rebootstrap_tests;
 #[cfg(test)]
 mod tests {
     use connetto_core::auth::{AuthContext, CapabilitySubject};
-    use subql::backend::{ScalarFamily, Value as PgValue};
+    use subql::backend::{Pg18, ScalarFamily, Value as PgValue};
 
     use super::{
         Admission, MemberTable, MirrorGap, Resume, SendQueue, SubscribeRefusal,
@@ -13922,7 +13919,7 @@ mod tests {
     impl subql::visibility::VisibilityPolicy for SessionPolicy {
         type Watcher = crate::Watcher<String>;
         type Error = std::convert::Infallible;
-        type Backend = subql::backend::Postgres;
+        type Version = Pg18;
 
         fn may_see<R>(
             &self,
@@ -13931,7 +13928,7 @@ mod tests {
             verdicts: &mut [subql::visibility::Verdict],
         ) -> impl Future<Output = Result<(), Self::Error>> + Send
         where
-            R: subql::visibility::RowView<Backend = Self::Backend> + Sync + ?Sized,
+            R: subql::visibility::RowView<Version = Self::Version> + Sync + ?Sized,
         {
             for (watcher, verdict) in watchers.iter().zip(verdicts) {
                 *verdict = self.verdict(watcher);
@@ -13945,7 +13942,7 @@ mod tests {
             watcher: &Self::Watcher,
         ) -> impl Future<Output = Result<subql::visibility::Verdict, Self::Error>> + Send
         where
-            R: subql::visibility::RowView<Backend = Self::Backend> + Sync + ?Sized,
+            R: subql::visibility::RowView<Version = Self::Version> + Sync + ?Sized,
         {
             std::future::ready(Ok(self.verdict(watcher)))
         }
@@ -13969,7 +13966,7 @@ mod tests {
             concerned: &mut [bool],
         ) -> Result<(), Self::Error>
         where
-            R: subql::visibility::RowView<Backend = Self::Backend> + ?Sized,
+            R: subql::visibility::RowView<Version = Self::Version> + ?Sized,
         {
             concerned.fill(true);
             Ok(())

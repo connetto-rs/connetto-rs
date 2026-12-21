@@ -28,10 +28,7 @@ pub(super) const SLOT: &str = "r101_boot_slot";
 pub(super) const ITEMS: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT);";
 
 pub(super) fn compiler(ddl: &str) -> DurableCompiler {
-    SubscriptionEngine::new(
-        ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("catalog"),
-        PostgreSqlDialect {},
-    )
+    SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("catalog"))
 }
 
 pub(super) fn context() -> DurableContext {

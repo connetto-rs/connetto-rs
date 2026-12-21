@@ -42,7 +42,7 @@ use diesel_async::pooled_connection::bb8::Pool;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 
 use super::writer_shared::{
@@ -106,7 +106,7 @@ wide_policy_reach!(DenyAuth, [0]);
 impl VisibilityPolicy for DenyAuth {
     type Watcher = connetto_server::Watcher<String>;
     type Error = Infallible;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     #[expect(
         clippy::unused_async_trait_impl,
@@ -119,7 +119,7 @@ impl VisibilityPolicy for DenyAuth {
         _verdicts: &mut [Verdict],
     ) -> Result<(), Infallible>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(())
     }
@@ -134,7 +134,7 @@ impl VisibilityPolicy for DenyAuth {
         _watcher: &Self::Watcher,
     ) -> Result<Verdict, Infallible>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(Verdict::Deny)
     }

@@ -6,7 +6,7 @@
 //! values through [`ValuesRow`].
 
 use sql_traits::prelude::DatabaseLike;
-use subql::backend::{ArrayCell, Postgres, Value};
+use subql::backend::{ArrayCell, Pg18, Postgres, Value};
 use subql::visibility::RowView;
 use subql::{ColumnId, ParserDB, TableId, ValueError};
 
@@ -36,7 +36,7 @@ impl<'a, DB> ValuesRow<'a, DB> {
 }
 
 impl<DB: DatabaseLike> RowView for ValuesRow<'_, DB> {
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn table_id(&self) -> TableId {
         self.table
@@ -50,7 +50,7 @@ impl<DB: DatabaseLike> RowView for ValuesRow<'_, DB> {
             .unwrap_or(Value::Missing))
     }
 
-    fn list_at(&self, column: ColumnId) -> Result<ArrayCell<Postgres>, ValueError> {
+    fn list_at(&self, column: ColumnId) -> Result<ArrayCell<Pg18>, ValueError> {
         let Some(element) = subql::catalog_helpers::column_array_element_kind::<Postgres, _>(
             self.catalog,
             self.table,

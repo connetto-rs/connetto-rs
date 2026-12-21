@@ -19,7 +19,7 @@ use diesel::pg::data_types::{PgDate, PgTime, PgTimestamp};
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
 use diesel::sql_types::{BigInt, Binary, Bool, Date, Double, Text, Time, Timestamp, Timestamptz};
 use sql_traits::prelude::DataTypeLike as _;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::{
     ColumnId, ColumnLike as _, DatabaseLike, TableId, TableLike as _, ValueError, catalog_helpers,
 };
@@ -232,7 +232,7 @@ impl KeyFilter {
                     });
                 }
             };
-            let Some(name) = catalog_helpers::column_name::<Postgres, _>(catalog, table_id, column)
+            let Some(name) = catalog_helpers::column_name::<Pg18, _>(catalog, table_id, column)
             else {
                 return Ok(None);
             };

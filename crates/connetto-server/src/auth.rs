@@ -7,7 +7,7 @@ use connetto_core::messages::PauseCause;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use sql_traits::prelude::DatabaseLike;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::rlsish::Request;
 use subql::visibility::{
     PolicyReach, PostgresPolicy, PostgresPolicyError, Reader, RowView, RowWrite, Verdict,
@@ -130,7 +130,7 @@ macro_rules! forward {
 impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
     type Watcher = Watcher<Key>;
     type Error = PostgresPolicyError;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -139,7 +139,7 @@ impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let generation = self.generation.load_full();
         forward!(generation, policy => policy.may_see(row, watchers, verdicts).await)
@@ -152,7 +152,7 @@ impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let generation = self.generation.load_full();
         forward!(generation, policy => policy.may_see_columns(row, watchers, verdicts).await)
@@ -164,7 +164,7 @@ impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
         watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let generation = self.generation.load_full();
         forward!(generation, policy => policy.may_write(write, watcher).await)
@@ -189,7 +189,7 @@ impl<Key: Send + Sync + 'static> PolicyReach for Authorization<Key> {
         concerned: &mut [bool],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + ?Sized,
+        R: RowView<Version = Pg18> + ?Sized,
     {
         forward!(self.generation.load_full(), policy => policy.concerned(previous, resulting, reached, watchers, concerned))
     }

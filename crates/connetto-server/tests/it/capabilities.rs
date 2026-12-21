@@ -35,7 +35,7 @@ use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as AsyncRunQueryDsl};
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres as PgValues, Value};
+use subql::backend::{Pg18, Postgres as PgValues, Value};
 use subql::catalog_helpers;
 use subql::testing::TestEvent;
 use subql::visibility::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy, WriteOp};
@@ -196,7 +196,7 @@ async fn visible_on_change_path(auth: &Authorization<String>, caller: &Principal
     let mut verdicts = Vec::new();
     let mut seen = Vec::new();
     for (id, owner, body) in PAPERS {
-        let event = TestEvent::<PgValues>::insert(
+        let event = TestEvent::<Pg18>::insert(
             table,
             vec![
                 Value::Int(i64::from(id)),
@@ -629,7 +629,7 @@ wide_policy_reach!(ReadOnlyPolicy, crate::served_tables(CATALOG_DDL));
 impl VisibilityPolicy for ReadOnlyPolicy {
     type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
-    type Backend = PgValues;
+    type Version = Pg18;
 
     fn may_see<R>(
         &self,
@@ -638,7 +638,7 @@ impl VisibilityPolicy for ReadOnlyPolicy {
         verdicts: &mut [Verdict],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
-        R: RowView<Backend = PgValues> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.reads.may_see(row, watchers, verdicts)
     }
@@ -653,7 +653,7 @@ impl VisibilityPolicy for ReadOnlyPolicy {
         _watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = PgValues> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(if write.op() == self.refuses {
             Verdict::Deny

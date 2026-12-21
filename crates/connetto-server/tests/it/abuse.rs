@@ -55,7 +55,7 @@ use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
-use subql::backend::Postgres as PgBackend;
+use subql::backend::Pg18;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 use tokio::sync::watch;
 
@@ -158,7 +158,7 @@ wide_policy_reach!(DenyAll, [0]);
 impl VisibilityPolicy for DenyAll {
     type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
-    type Backend = PgBackend;
+    type Version = Pg18;
 
     // The caller pre-fills every verdict with a denial, so granting nothing
     // withholds every row.
@@ -173,7 +173,7 @@ impl VisibilityPolicy for DenyAll {
         _verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = PgBackend> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(())
     }
@@ -188,7 +188,7 @@ impl VisibilityPolicy for DenyAll {
         _watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = PgBackend> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(Verdict::Deny)
     }
@@ -286,10 +286,8 @@ fn manager<A>(
     guard: &Arc<RequestGuard>,
 ) -> Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = PgBackend,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let manager = ManagerBuilder::new(
@@ -328,10 +326,8 @@ async fn connect<A>(
     grants: &[&str],
 ) -> Live
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = PgBackend,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();
@@ -368,10 +364,8 @@ async fn handshake_accepted<A>(
     grants: &[&str],
 ) -> bool
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = PgBackend,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();

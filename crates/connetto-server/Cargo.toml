@@ -23,7 +23,7 @@ connetto-core = { workspace = true, features = ["native-transport", "diesel-pg",
 connetto-translate = { workspace = true }
 # Each `postgres-N` compiles one server major's catalog into the drift guard's
 # live reader, which reads with the one matching the server it reaches.
-subql = { workspace = true, features = ["sqlite-cdc", "apply-patchset-sqlite", "pgoutput-emit", "apply-patchset-postgres-async", "executor-diesel-async-postgres", "pg-streaming", "visibility-postgres", "membership-term", "postgres-14", "postgres-15", "postgres-16", "postgres-17", "postgres-18"] }
+subql = { workspace = true, features = ["apply-patchset-sqlite", "pgoutput-emit", "apply-patchset-postgres-async", "executor-diesel-async-postgres", "pg-streaming", "visibility-postgres", "membership-term", "postgres-14", "postgres-15", "postgres-16", "postgres-17", "postgres-18"] }
 # Reverse translation of the client's SQLite-dialect subscription query into the
 # Postgres SQL subql parses, placeholder syntax included (? and ?N become $N).
 # Tracks the branch rather than a revision, matching subql, which takes the

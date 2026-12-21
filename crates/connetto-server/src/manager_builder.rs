@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use connetto_core::traits::{ContentTicketSigner, HandshakeAuthority};
 use subql::ParserDB;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::visibility::PolicyReach;
 
 use crate::auth::{Watcher, WatcherContext};
@@ -38,7 +38,7 @@ use crate::write_target::PgWriteTarget;
 pub struct ManagerBuilder<Snap, Auth, D, C, O, S>
 where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -65,7 +65,7 @@ where
 impl<Snap, Auth, D, C> ManagerBuilder<Snap, Auth, D, C, InMemoryOplog, NoSigner>
 where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -104,7 +104,7 @@ where
 impl<Snap, Auth, D, C, O, S> ManagerBuilder<Snap, Auth, D, C, O, S>
 where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Backend = Postgres>,
+    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,

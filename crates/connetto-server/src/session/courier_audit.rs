@@ -11,7 +11,7 @@ use connetto_core::messages::{
 };
 use connetto_core::traits::ContentTicketSigner;
 use subql::SubscriptionId;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::visibility::PolicyReach;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
@@ -114,7 +114,7 @@ fn answer(outbound: &OutboundTx, request_id: String, outcome: CourierAuditOutcom
 impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
 where
     Snap: SnapshotSource<Key> + 'static,
-    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Backend = Postgres> + 'static,
+    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,

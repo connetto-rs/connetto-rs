@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::{DefaultIds, ParserDB, PgChangeEvent, PgCommit, PgLsn, SubscriptionRequest, TableId};
 use tokio::sync::{OwnedMutexGuard, oneshot};
 use tokio::task::JoinHandle;
@@ -44,7 +44,7 @@ pub(crate) struct Reply {
     pub(crate) outcome: Result<u64, DurableCallError>,
 }
 
-type Spec = SubscriptionRequest<DefaultIds, Postgres>;
+type Spec = SubscriptionRequest<DefaultIds, Pg18>;
 
 /// A waking query's admission, answered to its caller.
 pub(crate) struct Admission {

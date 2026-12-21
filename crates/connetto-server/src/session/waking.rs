@@ -11,7 +11,7 @@ use connetto_core::messages::{
     DurableState, SubscriptionSpec,
 };
 use connetto_core::traits::ContentTicketSigner;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::visibility::PolicyReach;
 use subql::{DefaultIds, PgCommitPosition, PgLsn, PgXid, SubscriptionRequest};
 use tokio::sync::mpsc;
@@ -122,7 +122,7 @@ async fn listed_state(
 impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
 where
     Snap: SnapshotSource<Key> + 'static,
-    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Backend = Postgres> + 'static,
+    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
@@ -310,7 +310,7 @@ where
         &self,
         caller: &Caller<Key>,
         spec: &SubscriptionSpec,
-    ) -> Option<SubscriptionRequest<DefaultIds, Postgres>> {
+    ) -> Option<SubscriptionRequest<DefaultIds, Pg18>> {
         let watcher = self.watchers.watcher(Arc::clone(&caller.principal));
         let reader = RequestCaller {
             kind: caller.principal.kind(),

@@ -3615,8 +3615,14 @@ mod tests {
     ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         use diesel::sqlite::SqliteFunctionBehavior;
         let behavior = SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS;
-        let caller = caller.to_owned();
-        conn.register_noarg_sql_function::<diesel::sql_types::Text, _, _>(
+        // The caller setting is declared `uuid`, which the replica stores as
+        // the bytes `unhex` reads from the text, so `''` answers no bytes.
+        let hex = caller.replace('-', "");
+        let caller: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("the caller is a uuid"))
+            .collect();
+        conn.register_noarg_sql_function::<diesel::sql_types::Binary, _, _>(
             CALLER_FUNCTION,
             behavior,
             move || caller.clone(),

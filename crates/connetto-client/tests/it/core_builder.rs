@@ -213,14 +213,14 @@ async fn signed_in_stage_presents_the_held_credentials_grant() {
 
 diesel::define_sql_function! {
     /// The caller function the signed-in build registers on the replica.
-    fn current_app_user() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+    fn current_app_user() -> diesel::sql_types::Nullable<diesel::sql_types::Binary>;
 }
 
-/// The caller function a held credential binds answers the id's `Display`
-/// rendering, the value the server binds the caller as, and not the serde
+/// The caller function a held credential binds answers the id's 16 bytes, the
+/// form the replica stores the declared `uuid` setting in, and not the serde
 /// form the id serializes to.
 #[tokio::test]
-async fn signed_in_build_answers_the_caller_function_with_the_display_identity() {
+async fn signed_in_build_answers_the_caller_function_with_the_stored_identity() {
     let builder = ClientBuilder::new(bundle(), Once::new(snapshot_server()));
     let mut conn = builder
         .signed_in(
@@ -233,13 +233,13 @@ async fn signed_in_build_answers_the_caller_function_with_the_display_identity()
         .connect_driven()
         .await
         .expect("connect driven");
-    let caller: Option<String> = diesel::select(current_app_user())
+    let caller: Option<Vec<u8>> = diesel::select(current_app_user())
         .get_result(conn.conn())
         .expect("read the caller");
     assert_eq!(
         caller,
-        Some(connetto_test_harness::ids::user("alice").to_string()),
-        "the replica answers the id's Display rendering, not its serde form"
+        Some(<[u8; 16]>::from(connetto_test_harness::ids::user("alice")).to_vec()),
+        "the replica answers the id's stored bytes"
     );
 }
 
@@ -734,7 +734,7 @@ async fn a_tab_adopts_the_identity_its_worker_states() {
         .connect_driven()
         .await
         .expect("the tab connects");
-    let before: Option<String> = diesel::select(current_app_user())
+    let before: Option<Vec<u8>> = diesel::select(current_app_user())
         .get_result(tab.conn())
         .expect("read the caller");
     assert_eq!(before, None, "an anonymous tab answers nobody");
@@ -745,12 +745,12 @@ async fn a_tab_adopts_the_identity_its_worker_states() {
             _ => {}
         }
     }
-    let caller: Option<String> = diesel::select(current_app_user())
+    let caller: Option<Vec<u8>> = diesel::select(current_app_user())
         .get_result(tab.conn())
         .expect("read the caller");
     assert_eq!(
         caller,
-        Some(connetto_test_harness::ids::user("alice").to_string()),
+        Some(<[u8; 16]>::from(connetto_test_harness::ids::user("alice")).to_vec()),
         "the tab answers the worker's user"
     );
 }

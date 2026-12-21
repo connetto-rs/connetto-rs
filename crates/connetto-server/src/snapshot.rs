@@ -228,7 +228,7 @@ mod pg {
     use diesel_async::{AsyncConnection, AsyncConnectionCore, AsyncPgConnection, RunQueryDsl};
     use sqlite_diff_rs::PatchsetOp;
     use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{Postgres, Value};
+    use subql::backend::{Pg18, Postgres, Value};
     use subql::{
         ColumnId, DatabaseLike, ParserDB, PgCommitPosition, PgLsn, TableId, catalog_helpers,
     };
@@ -369,7 +369,7 @@ mod pg {
             let names: Vec<String> = key
                 .iter()
                 .filter_map(|column| {
-                    catalog_helpers::column_name::<Postgres, _>(&self.catalog, table_id, *column)
+                    catalog_helpers::column_name::<Pg18, _>(&self.catalog, table_id, *column)
                 })
                 .collect();
             // A wrap can only name what the inner query returns, so a
@@ -702,7 +702,7 @@ mod pg {
             // here and the same value delivered to a client are one value. The
             // builder's ops are the encoder's own, so nothing is serialized and
             // parsed back to reach them.
-            let built = subql::emit::pgbinary_patchset_builder::<Postgres, _>(
+            let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
                 &self.catalog,
                 table,
                 &read.column_names(),
@@ -895,7 +895,7 @@ mod pg {
                 .iter()
                 .map(|row| row.iter().map(|cell| cell.as_deref()).collect())
                 .collect();
-            let built = subql::emit::pgbinary_patchset_builder::<Postgres, _>(
+            let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
                 &self.catalog,
                 &table,
                 &read.column_names(),
@@ -1025,7 +1025,7 @@ mod pg {
                     })?;
                     ordinals.push((projected.to_owned(), usize::from(ordinal)));
                 }
-                let built = subql::emit::pgbinary_patchset_builder::<Postgres, _>(
+                let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
                     &self.catalog,
                     member_table,
                     &column_names,
@@ -1104,7 +1104,7 @@ mod pg {
                         SnapshotError::Backend(err.to_string())
                     }
                 })?;
-            let built = subql::emit::pgbinary_patchset_builder::<Postgres, _>(
+            let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
                 &self.catalog,
                 table,
                 &read.column_names(),

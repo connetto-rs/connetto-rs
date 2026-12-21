@@ -107,7 +107,7 @@ use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use sqlite_diff_rs::{Adapter, Binder, Value};
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::patchset::{ApplyError, PgAdapter, apply_diffset_bytes_async_with_catalog};
 use subql::{NoRefusals, ParserDB, catalog_helpers};
 
@@ -352,7 +352,7 @@ async fn apply_upload(
         unassigned: &unassigned,
     };
     Ok(
-        apply_diffset_bytes_async_with_catalog::<Postgres, _, _, _, _, _>(
+        apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _, _>(
             catalog,
             bytes,
             &NoRefusals,
@@ -374,7 +374,7 @@ fn unassigned_columns(catalog: &ParserDB, plan: &WritePlan) -> HashMap<String, V
         if assigned.len() == new.len() {
             continue;
         }
-        let Some(table) = catalog_helpers::table_name::<Postgres, _>(catalog, op.table_id) else {
+        let Some(table) = catalog_helpers::table_name::<Pg18, _>(catalog, op.table_id) else {
             continue;
         };
         let left_out = unassigned.entry(table).or_default();

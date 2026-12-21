@@ -22,7 +22,7 @@ use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, SeedSnapshot,
 use diesel::prelude::*;
 use diesel::sql_query;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, Postgres};
+use subql::backend::{CdcEvent, Pg18, Postgres};
 use subql::visibility::VisibilityPolicy;
 use subql::{
     CdcSource, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation, PgXid,
@@ -136,10 +136,8 @@ async fn drive<A, O>(
     changes: impl IntoIterator<Item = Change>,
 ) -> Vec<PgChangeEvent>
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
     O: Oplog + 'static,
 {
@@ -172,10 +170,8 @@ async fn open_session<A>(
     resume: Option<Cursor>,
 ) -> (LoopbackTransport, tokio::task::JoinHandle<()>)
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     A::Error: core::fmt::Display + Send + connetto_server::FailedAuthorization,
@@ -737,10 +733,8 @@ async fn scripted_with_auth<A>(
     (ChangeFeed, FeedTable),
 )
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
@@ -1296,10 +1290,8 @@ fn fenced_manager_with<A>(
     config: SessionConfig,
 ) -> Arc<FencedManager<A>>
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
@@ -1325,10 +1317,8 @@ async fn open_fenced_session<A>(
     resume: Option<Cursor>,
 ) -> LoopbackTransport
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,

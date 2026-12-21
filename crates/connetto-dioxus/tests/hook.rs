@@ -28,7 +28,7 @@ use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::*;
 use dioxus::prelude::*;
-use subql::backend::{Postgres, ScalarFamily, Value as PgValue};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value as PgValue};
 use subql::reexec::{
     AsyncConnector, FailureClass, ReadQuery, RowPage, ScalarRowError, Snapshot as ConnectorRead,
 };
@@ -175,7 +175,7 @@ impl AsyncConnector for SeedRows {
     type AuthContext = ConnettoReadSetup;
     type Error = std::io::Error;
     type Checkpoint = PgCommitPosition;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &std::io::Error) -> FailureClass {
         FailureClass::Transient
@@ -183,7 +183,7 @@ impl AsyncConnector for SeedRows {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _setup: &ConnettoReadSetup,
     ) -> impl core::future::Future<
@@ -194,18 +194,18 @@ impl AsyncConnector for SeedRows {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _setup: &ConnettoReadSetup,
     ) -> impl core::future::Future<
-        Output = Result<ConnectorRead<RowPage<Postgres>, PgCommitPosition>, std::io::Error>,
+        Output = Result<ConnectorRead<RowPage<Pg18>, PgCommitPosition>, std::io::Error>,
     > + Send {
         async { Err(std::io::Error::other("not used")) }
     }
 
     fn execute_scalar_row(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kinds: &[ScalarFamily],
         _setup: &ConnettoReadSetup,
     ) -> impl core::future::Future<

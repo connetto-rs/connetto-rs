@@ -33,7 +33,7 @@ struct GatedAuthorization {
 impl VisibilityPolicy for GatedAuthorization {
     type Watcher = Watcher<String>;
     type Error = io::Error;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -42,7 +42,7 @@ impl VisibilityPolicy for GatedAuthorization {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         if self.gate.armed.swap(false, Ordering::AcqRel) {
             self.gate.arrived.notify_one();
@@ -62,7 +62,7 @@ impl VisibilityPolicy for GatedAuthorization {
         watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.roster
             .may_write(write, watcher)
@@ -89,7 +89,7 @@ impl PolicyReach for GatedAuthorization {
         concerned: &mut [bool],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + ?Sized,
+        R: RowView<Version = Pg18> + ?Sized,
     {
         self.roster
             .concerned(previous, resulting, reached, watchers, concerned)

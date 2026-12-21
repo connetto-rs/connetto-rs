@@ -26,7 +26,7 @@ use connetto_core::{KindRoles, SessionId};
 use diesel::sql_types::{Bool, Text};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use subql::ColumnId;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::visibility::{RowWrite, Verdict, VisibilityPolicy, WriteOp};
 
 use crate::authn::token::{AuthConfig, TokenAuthority, TokenError};
@@ -650,7 +650,7 @@ impl<P, R> CapabilityIssuer<P, R> {
     ) -> Result<IssuedCapability<Key>, ShareError>
     where
         Key: MintCapabilityKey,
-        P: VisibilityPolicy<Watcher = crate::auth::Watcher<Key>, Backend = Postgres>,
+        P: VisibilityPolicy<Watcher = crate::auth::Watcher<Key>, Version = Pg18>,
         P::Error: Display,
         R: RowSource<Key>,
     {
