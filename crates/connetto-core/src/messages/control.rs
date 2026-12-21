@@ -94,8 +94,8 @@ use super::{
     },
     durable::{
         DurableAcknowledge, DurableAnswer, DurableDeclare, DurableEnd, DurableList,
-        DurableListAnswer, DurableRetired, TabDeclaration, TabDeclare, TabDeclareAnswer,
-        TabRelease,
+        DurableListAnswer, DurableRetired, TabDeclaration, TabDeclarationConflict, TabDeclare,
+        TabDeclareAnswer, TabRelease,
     },
     enrolment::{
         DeviceRevokedAck, DevicesList, DevicesRequest, EnrolChallenge, EnrolChallengeRequest,
@@ -336,6 +336,9 @@ pub enum ControlMessage {
     /// A relay tells a tab the cause a stored declaration holds. Never sent
     /// by a real server.
     TabDeclaration(TabDeclaration),
+    /// A relay tells a tab the server kept another process's instance of a
+    /// declaration. Never sent by a real server.
+    TabDeclarationConflict(TabDeclarationConflict),
     /// Session-terminating error.
     FatalError(FatalError),
     /// Server reports that live delivery is temporarily paused.
