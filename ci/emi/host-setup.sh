@@ -13,6 +13,8 @@ BRIDGE=incusbr-ci
 BRIDGE_IP=10.77.0.1
 BRIDGE_CIDR=10.77.0.1/24
 BRIDGE_NET=10.77.0.0/24
+# The dummy interface holding the cluster address emi kept from its two-host cluster.
+CLUSTER_LINK=ci-cluster
 ACL=ci-egress
 GARM_PORT=9997
 MIRROR_PORT=5000
@@ -68,6 +70,37 @@ EOF
   apt-get install -y incus
 fi
 incus version
+
+log "Incus starts after the cluster address it was clustered on, which never changes"
+# Incus refuses to change cluster.https_address once clustered and fails to start without that address.
+cluster_address=$(incus config get cluster.https_address)
+if [ -n "$cluster_address" ]; then
+  cluster_ip=${cluster_address%:*}
+  cat > /etc/systemd/system/ci-cluster-address.service <<EOF
+[Unit]
+Description=Incus cluster address $cluster_ip on the dummy interface $CLUSTER_LINK
+Before=incus.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/ip link add $CLUSTER_LINK type dummy
+ExecStart=/usr/sbin/ip address replace $cluster_ip/32 dev $CLUSTER_LINK
+ExecStart=/usr/sbin/ip link set $CLUSTER_LINK up
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  mkdir -p /etc/systemd/system/incus.service.d
+  cat > /etc/systemd/system/incus.service.d/ci-cluster.conf <<EOF
+[Unit]
+Requires=ci-cluster-address.service
+After=ci-cluster-address.service
+EOF
+  systemctl daemon-reload
+  systemctl enable --now ci-cluster-address.service
+  ip -brief address show dev "$CLUSTER_LINK"
+fi
 
 log "btrfs tools and jq"
 dpkg -s btrfs-progs jq >/dev/null 2>&1 || { apt-get update; apt-get install -y btrfs-progs jq; }
