@@ -1,6 +1,6 @@
 //! A visibility policy for the tests whose tables name the owner in the row.
 
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 
 /// Reads require the row's owner.
@@ -24,7 +24,7 @@ impl subql::visibility::PolicyReach for OwnerPolicy {
         _: &mut [bool],
     ) -> Result<(), Self::Error>
     where
-        Row: RowView<Backend = Postgres> + ?Sized,
+        Row: RowView<Version = Pg18> + ?Sized,
     {
         Ok(())
     }
@@ -49,7 +49,7 @@ impl subql::visibility::PolicyReach for OwnerPolicy {
 impl VisibilityPolicy for OwnerPolicy {
     type Watcher = connetto_server::Watcher<String>;
     type Error = std::convert::Infallible;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn may_see<R>(
         &self,
@@ -58,7 +58,7 @@ impl VisibilityPolicy for OwnerPolicy {
         verdicts: &mut [Verdict],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let owner = match row.value_at(1) {
             Ok(Value::String(owner)) => owner,
@@ -88,7 +88,7 @@ impl VisibilityPolicy for OwnerPolicy {
         _watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(Verdict::Allow)
     }

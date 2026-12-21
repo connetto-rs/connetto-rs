@@ -15,7 +15,7 @@ use diesel::prelude::*;
 use diesel::{QueryableByName, sql_query};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use subql::backend::{CdcEvent, Postgres, RowKind};
+use subql::backend::{CdcEvent, Pg18, RowKind};
 use subql::{
     BoundedCdcSource, DatabaseLike, DefaultIds, DurableAuthorizationError, DurableCommit,
     DurableContext, DurableEngine, DurableError, DurableFailure, DurableOperation,
@@ -1374,7 +1374,7 @@ impl DurableHost {
     /// [`DurableCallError::Refused`] when the engine does not support `spec`, and [`DurableHostError::Unsettled`] before the first settle.
     pub fn dependencies(
         &self,
-        spec: &SubscriptionRequest<DefaultIds, Postgres>,
+        spec: &SubscriptionRequest<DefaultIds, Pg18>,
     ) -> Result<Vec<TableId>, DurableCallError> {
         self.engine
             .as_deref()
@@ -1406,8 +1406,8 @@ impl DurableHost {
     pub async fn admit<F>(
         &mut self,
         registrant: &Registrant,
-        spec: SubscriptionRequest<DefaultIds, Postgres>,
-        tables: Vec<ReplayTable<Postgres>>,
+        spec: SubscriptionRequest<DefaultIds, Pg18>,
+        tables: Vec<ReplayTable<Pg18>>,
         generation: u64,
         compiler: impl FnOnce() -> F,
     ) -> Result<u64, DurableCallError>
@@ -1480,10 +1480,10 @@ impl DurableHost {
     /// [`DurableHostError::Unsettled`] before the first settle, and [`DurableHostError::Engine`] when the events contradict the capture, truncate a captured table, or lie outside the commits after the boundary up to `at`.
     pub fn rewind(
         &self,
-        tables: Vec<ReplayTable<Postgres>>,
+        tables: Vec<ReplayTable<Pg18>>,
         at: &PgCommitPosition,
         events: &[PgChangeEvent],
-    ) -> Result<Vec<ReplayTable<Postgres>>, DurableHostError> {
+    ) -> Result<Vec<ReplayTable<Pg18>>, DurableHostError> {
         let engine = self.engine.as_deref().ok_or(DurableHostError::Unsettled)?;
         Ok(engine.rewind_capture(tables, at, events)?)
     }
@@ -1498,7 +1498,7 @@ impl DurableHost {
     pub async fn follow<R, F>(
         &mut self,
         rules: Arc<R>,
-        tables: Vec<ReplayTable<Postgres>>,
+        tables: Vec<ReplayTable<Pg18>>,
         generation: u64,
         judge: DurableCompiler,
         compiler: impl FnOnce() -> F,
@@ -1517,7 +1517,7 @@ impl DurableHost {
             .ok_or(DurableHostError::Unsettled)?;
         let mut follow = engine.follow_access_rules(rules);
         let named = follow.dependencies()?;
-        let mut captured: BTreeMap<TableId, ReplayTable<Postgres>> = tables
+        let mut captured: BTreeMap<TableId, ReplayTable<Pg18>> = tables
             .into_iter()
             .map(|table| (table.table_id, table))
             .collect();
@@ -1546,7 +1546,7 @@ impl DurableHost {
                     dependencies
                         .into_iter()
                         .filter_map(|table| {
-                            subql::catalog_helpers::table_name::<Postgres, _>(catalog, table)
+                            subql::catalog_helpers::table_name::<Pg18, _>(catalog, table)
                         })
                         .collect::<Vec<String>>(),
                 );
@@ -2077,7 +2077,7 @@ pub struct Captured {
     /// The consistent point, which every commit of the feed lies before or at or past.
     pub boundary: PgLsn,
     /// Each table's rows, in the order the capture asked for them.
-    pub tables: Vec<ReplayTable<Postgres>>,
+    pub tables: Vec<ReplayTable<Pg18>>,
 }
 
 /// A change feed whose reads stop at a commit position and that captures tables at a consistent point of its own server (R101).
@@ -2156,7 +2156,7 @@ pub async fn read_capture(
             u16::try_from(arity).map_err(|_| CaptureError::Wide(table_id))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut copied: Vec<ReplayTable<Postgres>> = tables
+    let mut copied: Vec<ReplayTable<Pg18>> = tables
         .iter()
         .map(|&table_id| ReplayTable {
             table_id,

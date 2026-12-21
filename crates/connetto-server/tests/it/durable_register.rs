@@ -19,7 +19,7 @@ use connetto_server::{
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth};
 use diesel_async::SimpleAsyncConnection;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::{
     CdcSource, DurableError, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
     PgStreamingCdcSource, PgStreamingConfig, ReplayAnswer, ReplayTable, SubscriptionRequest,
@@ -31,7 +31,7 @@ use super::durable_ingest::insert;
 use super::durable_store::{commit, declaration, fresh, major_of, owner, registrant};
 
 /// The rows of `items` at the boundary, one row `(1, 5)`.
-fn items() -> Vec<ReplayTable<Postgres>> {
+fn items() -> Vec<ReplayTable<Pg18>> {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, ITEMS).expect("catalog");
     vec![ReplayTable {
         table_id: catalog_helpers::table_id::<Postgres, _>(&catalog, "items").expect("items"),
@@ -39,7 +39,7 @@ fn items() -> Vec<ReplayTable<Postgres>> {
     }]
 }
 
-fn costs(consumer: u64) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
+fn costs(consumer: u64) -> SubscriptionRequest<subql::DefaultIds, Pg18> {
     SubscriptionRequest::new(consumer, "SELECT id, cost FROM items")
 }
 
@@ -67,7 +67,7 @@ fn start() -> PgCommit {
 async fn admit(
     host: &mut DurableHost,
     caller: u8,
-    tables: Vec<ReplayTable<Postgres>>,
+    tables: Vec<ReplayTable<Pg18>>,
 ) -> Result<u64, DurableCallError> {
     let generation = host.generation();
     admit_for(host, caller, tables, generation).await
@@ -76,7 +76,7 @@ async fn admit(
 async fn admit_for(
     host: &mut DurableHost,
     caller: u8,
-    tables: Vec<ReplayTable<Postgres>>,
+    tables: Vec<ReplayTable<Pg18>>,
     generation: u64,
 ) -> Result<u64, DurableCallError> {
     host.admit(
@@ -622,7 +622,7 @@ async fn a_failed_capture_is_the_answer_and_stores_nothing() {
     ingest.abort();
 }
 
-fn costs_of(log: &str) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
+fn costs_of(log: &str) -> SubscriptionRequest<subql::DefaultIds, Pg18> {
     SubscriptionRequest::new(1, format!("SELECT id, cost FROM {log}_items"))
 }
 

@@ -33,7 +33,7 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use sql_traits::prelude::Deployment;
 use sqlite_diff_rs::{ChangeSet, DiffOps, Insert, ParsedDiffSet, PatchsetOp, SimpleTable, Value};
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::rlsish::Request;
 use subql::visibility::{
     PolicyReach, PostgresPolicyError, RowView, RowWrite, Verdict, VisibilityPolicy,
@@ -1559,7 +1559,7 @@ impl HarnessAuth {
 impl VisibilityPolicy for HarnessAuth {
     type Watcher = Watcher<String>;
     type Error = HarnessAuthError;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -1568,7 +1568,7 @@ impl VisibilityPolicy for HarnessAuth {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.available()?;
         match self {
@@ -1589,7 +1589,7 @@ impl VisibilityPolicy for HarnessAuth {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.available()?;
         match self {
@@ -1609,7 +1609,7 @@ impl VisibilityPolicy for HarnessAuth {
         watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.available()?;
         match self {
@@ -1648,7 +1648,7 @@ impl PolicyReach for HarnessAuth {
         concerned: &mut [bool],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + ?Sized,
+        R: RowView<Version = Pg18> + ?Sized,
     {
         match self {
             Self::Roster(auth) => auth

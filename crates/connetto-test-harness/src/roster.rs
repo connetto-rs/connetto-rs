@@ -7,7 +7,7 @@ use std::sync::Arc;
 use connetto_core::auth::{DEFAULT_SUBJECTS_SETTING, DEFAULT_USER_SETTING, Principal};
 use connetto_server::Watcher;
 use sql_traits::prelude::DatabaseLike;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::rlsish::Request;
 use subql::visibility::{PolicyReach, RowView, RowWrite, Verdict, VisibilityPolicy};
 use subql::{ColumnId, TableId};
@@ -141,7 +141,7 @@ impl RosterAuth {
     /// so it withholds only a row whose column holds an integer.
     fn withholds<R>(&self, row: &R) -> bool
     where
-        R: RowView<Backend = Postgres> + ?Sized,
+        R: RowView<Version = Pg18> + ?Sized,
     {
         if matches!(row.value_at(0), Ok(Value::Int(key)) if self.withheld.contains(&key)) {
             return true;
@@ -155,7 +155,7 @@ impl RosterAuth {
 impl VisibilityPolicy for RosterAuth {
     type Watcher = Watcher<String>;
     type Error = Infallible;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn may_see<R>(
         &self,
@@ -164,7 +164,7 @@ impl VisibilityPolicy for RosterAuth {
         verdicts: &mut [Verdict],
     ) -> impl Future<Output = Result<(), Infallible>> + Send
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         if !self.withholds(row) {
             for (watcher, verdict) in watchers.iter().zip(verdicts.iter_mut()) {
@@ -186,7 +186,7 @@ impl VisibilityPolicy for RosterAuth {
         watcher: &Self::Watcher,
     ) -> Result<Verdict, Infallible>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let touches_withheld = match write {
             RowWrite::Insert { new, .. } => self.withholds(new),
@@ -222,7 +222,7 @@ impl PolicyReach for RosterAuth {
         _concerned: &mut [bool],
     ) -> Result<(), Infallible>
     where
-        R: RowView<Backend = Postgres> + ?Sized,
+        R: RowView<Version = Pg18> + ?Sized,
     {
         Ok(())
     }
@@ -261,7 +261,7 @@ mod tests {
     };
     use connetto_server::{Watcher, WatcherContext};
     use std::sync::Arc;
-    use subql::backend::{Postgres, Value};
+    use subql::backend::{Pg18, Postgres, Value};
     use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
     use subql::{ColumnId, TableId, ValueError};
 
@@ -269,7 +269,7 @@ mod tests {
     struct Row(i64);
 
     impl RowView for Row {
-        type Backend = Postgres;
+        type Version = Pg18;
 
         fn table_id(&self) -> TableId {
             0
@@ -286,7 +286,7 @@ mod tests {
         fn list_at(
             &self,
             _column: ColumnId,
-        ) -> Result<subql::backend::ArrayCell<Postgres>, ValueError> {
+        ) -> Result<subql::backend::ArrayCell<Pg18>, ValueError> {
             Ok(subql::backend::ArrayCell::Missing)
         }
     }

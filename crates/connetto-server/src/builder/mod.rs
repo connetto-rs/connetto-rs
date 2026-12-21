@@ -62,7 +62,7 @@ use diesel_async::AsyncConnection as _;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use subql::backend::Postgres;
+use subql::backend::{Pg18, Postgres};
 use subql::visibility::PolicyReach as _;
 use subql::{ParserDB, PgStreamingConfig};
 use tokio::io::AsyncWrite;
@@ -2840,7 +2840,7 @@ async fn require_policy_tables<D: ConnettoSchema>(
             });
         };
         for read in authorization.read_by(table_id).iter().copied() {
-            let name = subql::catalog_helpers::table_name::<Postgres, _>(catalog, read)
+            let name = subql::catalog_helpers::table_name::<Pg18, _>(catalog, read)
                 .ok_or_else(|| SetupError::Catalog(format!("unknown policy table {read}")))?;
             policy_tables.push(name);
         }

@@ -75,9 +75,7 @@ axum = { version = "0.8", default-features = false, features = [
 ] }
 
 # Each crate states the subql features it consumes.
-subql = { git = "https://github.com/connetto-rs/subql", branch = "main", default-features = false, features = [
-  "std",
-] }
+subql = { git = "https://github.com/connetto-rs/subql", branch = "main", default-features = false }
 
 tokio = { version = "1", features = [
   "rt",

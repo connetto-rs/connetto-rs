@@ -54,7 +54,7 @@ use sqlparser::parser::Parser;
 use sqlparser_walk::walk_relations;
 use subql::EventKind;
 use subql::backend::{
-    CdcEvent, Postgres, RowKind, ScalarFamily, Value as PgValue, encode_value_key,
+    CdcEvent, Pg18, Postgres, RowKind, ScalarFamily, Value as PgValue, encode_value_key,
 };
 use subql::emit::{
     StorageClass, StorageEncoder, StorageError, StorageLayout, StorageType, WireTable,
@@ -86,18 +86,17 @@ use subql::patchset::PgAdapter;
 
 /// The wire `Value` flavor a parsed upload carries: owned text and blobs.
 type WireValue = Value<String, Vec<u8>>;
-/// Aggregate value update pinned to connetto's backend and default id set.
-type AggUpdate = AggregateValueUpdate<DefaultIds, Postgres>;
-/// Scalar re-execution update pinned to connetto's backend and default id set.
-type ScalarUpd = ScalarUpdate<DefaultIds, Postgres, subql::PgCommitPosition>;
-/// Re-executed rows update pinned to connetto's backend and default id set.
-type RowsUpd = RowsUpdate<DefaultIds, Postgres, subql::PgCommitPosition>;
-/// Row-level keyed delta pinned to connetto's backend and default id set.
-type RowDlt = RowDelta<DefaultIds, Postgres, subql::PgCommitPosition>;
-/// Read deliveries pinned to connetto's backend and default id set, failing
+/// Aggregate value update pinned to connetto's PostgreSQL version and default id set.
+type AggUpdate = AggregateValueUpdate<DefaultIds, Pg18>;
+/// Scalar re-execution update pinned to connetto's PostgreSQL version and default id set.
+type ScalarUpd = ScalarUpdate<DefaultIds, Pg18, subql::PgCommitPosition>;
+/// Re-executed rows update pinned to connetto's PostgreSQL version and default id set.
+type RowsUpd = RowsUpdate<DefaultIds, Pg18, subql::PgCommitPosition>;
+/// Row-level keyed delta pinned to connetto's PostgreSQL version and default id set.
+type RowDlt = RowDelta<DefaultIds, Pg18, subql::PgCommitPosition>;
+/// Read deliveries pinned to connetto's PostgreSQL version and default id set, failing
 /// with the connector's error `E`.
-type ResolvedReads<E> =
-    subql::reexec::ResolvedReads<DefaultIds, Postgres, subql::PgCommitPosition, E>;
+type ResolvedReads<E> = subql::reexec::ResolvedReads<DefaultIds, Pg18, subql::PgCommitPosition, E>;
 /// The wire patchset one event folds into.
 type WirePatchSet = PatchSet<WireTable, String, Vec<u8>>;
 
@@ -480,7 +479,7 @@ pub enum SeedPlan {
     Scalar {
         /// Bound query for the initial value, the same statement and binds
         /// later triggers run.
-        query: subql::reexec::BoundQuery<Postgres>,
+        query: subql::reexec::BoundQuery<Pg18>,
         /// Decode hint for the scalar result.
         kind: ScalarFamily,
     },
@@ -597,7 +596,7 @@ type Engine<DB, C> = AutoResolvingEngine<PgChangeEvent, DefaultIds, DB, AsyncMod
 /// by the tier of the caller who registered the subscription (R81).
 pub trait ReadConnector:
     AsyncConnector<
-        Backend = Postgres,
+        Version = Pg18,
         Checkpoint = subql::PgCommitPosition,
         AuthContext = crate::reexec::ConnettoReadSetup,
         Error: core::fmt::Display + crate::reexec::FailedRead + Send,
@@ -608,7 +607,7 @@ pub trait ReadConnector:
 
 impl<C> ReadConnector for C where
     C: AsyncConnector<
-            Backend = Postgres,
+            Version = Pg18,
             Checkpoint = subql::PgCommitPosition,
             AuthContext = crate::reexec::ConnettoReadSetup,
             Error: core::fmt::Display + crate::reexec::FailedRead + Send,
@@ -792,7 +791,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         {
             private_tables.push((sync_events, "connetto_sync_events"));
         }
-        let mut engine = SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});
+        let mut engine = SubscriptionEngine::new(catalog.clone());
         if let Some(deployment) = &deployment {
             engine = engine.with_deployment(deployment.clone());
         }
@@ -820,7 +819,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
 
     /// A compiler for the durable engine over the same catalog, deployment and followed access rules as this materializer's engine.
     pub(crate) fn durable_compiler(&self) -> crate::durable::DurableCompiler {
-        let mut compiler = SubscriptionEngine::new(self.catalog.clone(), PostgreSqlDialect {});
+        let mut compiler = SubscriptionEngine::new(self.catalog.clone());
         if let Some(deployment) = &self.deployment {
             compiler = compiler.with_deployment(Deployment::clone(deployment));
         }
@@ -902,7 +901,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             return Err(error);
         }
         let version = |table| {
-            let name = catalog_helpers::table_name::<Postgres, _>(&self.catalog, table)?;
+            let name = catalog_helpers::table_name::<Pg18, _>(&self.catalog, table)?;
             let version = self.write.version_column(&name)?;
             catalog_helpers::column_id::<Postgres, _>(&self.catalog, table, version.name())
         };
@@ -928,11 +927,11 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         pg_sql: &str,
         binds: &[PgValue<Postgres>],
         seed: TermSeed,
-    ) -> Result<SubscriptionRequest<DefaultIds, Postgres>, MaterializerError> {
+    ) -> Result<SubscriptionRequest<DefaultIds, Pg18>, MaterializerError> {
         let reads = read_tables(&self.catalog, pg_sql);
         if let Some(name) = reads
             .iter()
-            .filter_map(|id| catalog_helpers::table_name::<Postgres, _>(&self.catalog, *id))
+            .filter_map(|id| catalog_helpers::table_name::<Pg18, _>(&self.catalog, *id))
             .find(|name| self.refused.refuses(name))
         {
             return Err(MaterializerError::RefusedRead(name));
@@ -1182,22 +1181,21 @@ pub fn typed_subscriber(identity: &str, kind: ScalarFamily) -> Option<PgValue<Po
 /// table keeps its id too, which the session's reads index by.
 fn term_moves<DB: DatabaseLike>(
     db: &DB,
-    narrowings: &[subql::TermNarrowing<Postgres>],
+    narrowings: &[subql::TermNarrowing<Pg18>],
 ) -> Vec<TermMove> {
     narrowings
         .iter()
         .map(|narrowing| TermMove {
             sub_id: narrowing.subscription,
             table_id: narrowing.table,
-            table: catalog_helpers::table_name::<Postgres, _>(db, narrowing.table)
-                .unwrap_or_default(),
+            table: catalog_helpers::table_name::<Pg18, _>(db, narrowing.table).unwrap_or_default(),
             pairs: narrowing
                 .columns
                 .iter()
                 .zip(&narrowing.values)
                 .map(|(column, value)| {
                     (
-                        catalog_helpers::column_name::<Postgres, _>(db, narrowing.table, *column)
+                        catalog_helpers::column_name::<Pg18, _>(db, narrowing.table, *column)
                             .unwrap_or_default(),
                         value.clone(),
                     )
@@ -1344,7 +1342,7 @@ where
         consumer_id: u64,
         requester: Option<RequestCaller<'_>>,
         sql: &str,
-    ) -> SubscriptionRequest<DefaultIds, Postgres> {
+    ) -> SubscriptionRequest<DefaultIds, Pg18> {
         let mut request = SubscriptionRequest::new(consumer_id, sql);
         let Some(requester) = requester else {
             return request;
@@ -1422,7 +1420,7 @@ where
     fn register_request(
         &mut self,
         consumer_id: u64,
-        request: SubscriptionRequest<DefaultIds, Postgres>,
+        request: SubscriptionRequest<DefaultIds, Pg18>,
         budget: ReadBudget,
         reader: Option<(CallerKind, &[TableId])>,
     ) -> Result<Registration, MaterializerError> {
@@ -1449,7 +1447,7 @@ where
         reader: Option<(CallerKind, &[TableId])>,
     ) -> Result<Registration, MaterializerError>
     where
-        R: subql::RegistrationRequest<DefaultIds, Postgres>,
+        R: subql::RegistrationRequest<DefaultIds, Pg18>,
     {
         let registered = self.engine.register(request, setup)?;
         if let (Some((kind, tables)), Some(grants)) = (reader, &self.grants)
@@ -1595,7 +1593,7 @@ where
         };
         let mut refused = Vec::new();
         let mut refuse = |id: TableId, reasons: Vec<Incompatibility>| {
-            if let Some(name) = catalog_helpers::table_name::<Postgres, _>(&self.catalog, id)
+            if let Some(name) = catalog_helpers::table_name::<Pg18, _>(&self.catalog, id)
                 && self.refused.insert(&name, reasons)
             {
                 refused.push(name);
@@ -1712,7 +1710,7 @@ where
             ) {
                 for reader in self.policy_readers(table) {
                     if let Some(name) =
-                        catalog_helpers::table_name::<Postgres, _>(&self.catalog, reader)
+                        catalog_helpers::table_name::<Pg18, _>(&self.catalog, reader)
                         && !reached.contains(&name)
                     {
                         reached.push(name);
@@ -2301,7 +2299,7 @@ where
         }
         for delta in row_deltas {
             let result = (|| {
-                let key = encode_value_key::<Postgres>(&delta.key).ok_or_else(|| {
+                let key = encode_value_key::<Pg18>(&delta.key).ok_or_else(|| {
                     MaterializerError::Install("computed row key cannot be encoded".to_owned())
                 })?;
                 let change = match delta.row {
@@ -2925,7 +2923,7 @@ where
             .map_err(|e| MaterializerError::Catalog(e.to_string()))?;
         // No drift guard refuses tables on this path, so the view refuses none.
         Ok(subql::patchset::apply_diffset_bytes_with_catalog::<
-            subql::backend::SQLite,
+            Pg18,
             _,
             _,
             _,
@@ -2972,7 +2970,7 @@ where
         let adapter =
             PgAdapter::new(&self.catalog).map_err(|e| MaterializerError::Catalog(e.to_string()))?;
         Ok(
-            subql::patchset::apply_diffset_bytes_async_with_catalog::<Postgres, _, _, _, _, _>(
+            subql::patchset::apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _, _>(
                 &self.catalog,
                 &bytes,
                 &self.refused,
@@ -3075,7 +3073,7 @@ where
         let reads = read_tables(&self.catalog, pg_sql);
         if let Some(name) = reads
             .iter()
-            .filter_map(|id| catalog_helpers::table_name::<Postgres, _>(&self.catalog, *id))
+            .filter_map(|id| catalog_helpers::table_name::<Pg18, _>(&self.catalog, *id))
             .find(|name| self.refused.refuses(name))
         {
             return Err(MaterializerError::RefusedRead(name));
@@ -3242,9 +3240,9 @@ fn relation_target(name: &sqlparser::ast::ObjectName) -> Option<TargetName<'_>> 
 
 /// `request` stating the caller and membership values `seed` carries, unchanged without one.
 fn seeded(
-    mut request: SubscriptionRequest<DefaultIds, Postgres>,
+    mut request: SubscriptionRequest<DefaultIds, Pg18>,
     seed: Option<TermSeed>,
-) -> SubscriptionRequest<DefaultIds, Postgres> {
+) -> SubscriptionRequest<DefaultIds, Pg18> {
     if let Some(seed) = seed {
         if let Some(subscriber) = seed.subscriber {
             request = request.subscriber(subscriber);
@@ -3443,7 +3441,7 @@ fn widen_column_subset(
         .chain(version(table));
     if !names_shown || !identifying.all(reads) {
         return Err(NotGranted::Named {
-            table: catalog_helpers::table_name::<Postgres, _>(catalog, table).unwrap_or_default(),
+            table: catalog_helpers::table_name::<Pg18, _>(catalog, table).unwrap_or_default(),
             kind,
         });
     }
@@ -3792,7 +3790,7 @@ fn column_name_at<DB: DatabaseLike>(
 ) -> Result<String, MaterializerError> {
     let column_id =
         u16::try_from(index).map_err(|_| MaterializerError::SchemaMismatch(index.to_string()))?;
-    catalog_helpers::column_name::<Postgres, _>(db, table_id, column_id)
+    catalog_helpers::column_name::<Pg18, _>(db, table_id, column_id)
         .ok_or_else(|| MaterializerError::SchemaMismatch(format!("column {index}")))
 }
 

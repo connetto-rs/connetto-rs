@@ -15,7 +15,7 @@ wide_policy_reach!(QuantityCeiling, crate::served_tables(PG_DDL));
 impl VisibilityPolicy for QuantityCeiling {
     type Watcher = connetto_server::Watcher<String>;
     type Error = Infallible;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn may_see<R>(
         &self,
@@ -24,7 +24,7 @@ impl VisibilityPolicy for QuantityCeiling {
         verdicts: &mut [Verdict],
     ) -> impl Future<Output = Result<(), Infallible>>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let PgValue::Int(quantity) = row.value_at(2).expect("quantity column") else {
             panic!("quantity must be an integer");
@@ -55,7 +55,7 @@ impl VisibilityPolicy for QuantityCeiling {
         _watcher: &Self::Watcher,
     ) -> impl Future<Output = Result<Verdict, Infallible>>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         std::future::ready(Ok(Verdict::Deny))
     }

@@ -29,7 +29,7 @@ use core::time::Duration;
 use diesel::pg::sql_state;
 use diesel::result::{SqlState, SqlStateClass};
 
-use subql::backend::{Postgres, ScalarFamily, Value as PgValue};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value as PgValue};
 use subql::reexec::{
     AsyncConnector, CursorError, CursorId, DieselAsyncError, FailureClass, PgAsyncDieselConnector,
     ReadQuery, RowPage, ScalarRowError, SessionSetup, Snapshot,
@@ -136,7 +136,7 @@ impl AsyncConnector for PgReadConnector {
     type AuthContext = ConnettoReadSetup;
     type Error = DieselAsyncError;
     type Checkpoint = PgCommitPosition;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, error: &DieselAsyncError) -> FailureClass {
         failure_class(error.read_failure())
@@ -144,7 +144,7 @@ impl AsyncConnector for PgReadConnector {
 
     fn execute_scalar(
         &self,
-        query: &ReadQuery<'_, Postgres>,
+        query: &ReadQuery<'_, Pg18>,
         kind: ScalarFamily,
         setup: &ConnettoReadSetup,
     ) -> impl Future<Output = Result<(PgValue<Postgres>, Option<PgSnapshotFence>), DieselAsyncError>>
@@ -154,18 +154,17 @@ impl AsyncConnector for PgReadConnector {
 
     fn read_page(
         &self,
-        query: &ReadQuery<'_, Postgres>,
+        query: &ReadQuery<'_, Pg18>,
         max_bytes: usize,
         setup: &ConnettoReadSetup,
-    ) -> impl Future<
-        Output = Result<Snapshot<RowPage<Postgres>, PgCommitPosition>, DieselAsyncError>,
-    > + Send {
+    ) -> impl Future<Output = Result<Snapshot<RowPage<Pg18>, PgCommitPosition>, DieselAsyncError>> + Send
+    {
         self.0.read_page(query, max_bytes, setup)
     }
 
     fn open_cursor(
         &self,
-        query: &ReadQuery<'_, Postgres>,
+        query: &ReadQuery<'_, Pg18>,
         setup: &ConnettoReadSetup,
     ) -> impl Future<Output = Result<CursorId, CursorError<DieselAsyncError>>> + Send {
         self.0.open_cursor(query, setup)
@@ -176,10 +175,7 @@ impl AsyncConnector for PgReadConnector {
         cursor: CursorId,
         max_bytes: usize,
     ) -> impl Future<
-        Output = Result<
-            Snapshot<RowPage<Postgres>, PgCommitPosition>,
-            CursorError<DieselAsyncError>,
-        >,
+        Output = Result<Snapshot<RowPage<Pg18>, PgCommitPosition>, CursorError<DieselAsyncError>>,
     > + Send {
         self.0.fetch_cursor(cursor, max_bytes)
     }
@@ -200,7 +196,7 @@ impl AsyncConnector for PgReadConnector {
 
     fn execute_scalar_row(
         &self,
-        query: &ReadQuery<'_, Postgres>,
+        query: &ReadQuery<'_, Pg18>,
         kinds: &[ScalarFamily],
         setup: &ConnettoReadSetup,
     ) -> impl Future<
@@ -404,7 +400,7 @@ impl AsyncConnector for NoConnector {
     type AuthContext = ConnettoReadSetup;
     type Error = std::io::Error;
     type Checkpoint = PgCommitPosition;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, error: &std::io::Error) -> FailureClass {
         failure_class(error.read_failure())
@@ -412,7 +408,7 @@ impl AsyncConnector for NoConnector {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _setup: &ConnettoReadSetup,
     ) -> impl Future<Output = Result<(PgValue<Postgres>, Option<PgSnapshotFence>), std::io::Error>> + Send
@@ -426,10 +422,10 @@ impl AsyncConnector for NoConnector {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _setup: &ConnettoReadSetup,
-    ) -> impl Future<Output = Result<Snapshot<RowPage<Postgres>, PgCommitPosition>, std::io::Error>> + Send
+    ) -> impl Future<Output = Result<Snapshot<RowPage<Pg18>, PgCommitPosition>, std::io::Error>> + Send
     {
         async {
             Err(std::io::Error::other(

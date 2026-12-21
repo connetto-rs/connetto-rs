@@ -30,7 +30,11 @@ fn schema() -> SyncSchema {
             connetto_core::ReplicaCopy::new(
                 "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL); \
                  CREATE VIEW visible AS SELECT * FROM notes \
-                 WHERE owner = current_app_user() \
+                 WHERE owner = lower(substr(hex(current_app_user()), 1, 8) || '-' \
+                 || substr(hex(current_app_user()), 9, 4) || '-' \
+                 || substr(hex(current_app_user()), 13, 4) || '-' \
+                 || substr(hex(current_app_user()), 17, 4) || '-' \
+                 || substr(hex(current_app_user()), 21, 12)) \
         OR instr(',' || current_app_subjects() || ',', ',' || owner || ',') > 0;",
                 vec![("visible".to_owned(), "notes".to_owned())],
                 vec!["visible".to_owned()],

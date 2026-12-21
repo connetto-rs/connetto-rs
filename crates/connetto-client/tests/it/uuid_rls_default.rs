@@ -30,8 +30,9 @@ CREATE POLICY orders_p ON orders
 ";
 
 diesel::define_sql_function! {
-    /// Replica-side emulation of `current_setting('app.user_id')`.
-    fn current_app_user() -> diesel::sql_types::Text;
+    /// Replica-side emulation of `current_setting('app.user_id')`, answering
+    /// the declared `uuid` in its stored form.
+    fn current_app_user() -> diesel::sql_types::Binary;
 }
 
 diesel::define_sql_function! {
@@ -106,8 +107,11 @@ fn omitting_uuid_primary_key_lands_a_row_with_a_minted_id() {
     let mut conn = SqliteConnection::establish(":memory:").expect("open in-memory SQLite");
 
     // Register the functions the trigger body calls.
-    current_app_user_utils::register_nondeterministic_impl(&mut conn, || "alice".to_owned())
-        .expect("register current_app_user");
+    let alice = connetto_test_harness::ids::user("alice");
+    current_app_user_utils::register_nondeterministic_impl(&mut conn, move || {
+        <[u8; 16]>::from(alice).to_vec()
+    })
+    .expect("register current_app_user");
     uuidv4_utils::register_nondeterministic_impl(&mut conn, || vec![0x42u8; 16])
         .expect("register uuidv4");
 
@@ -117,7 +121,7 @@ fn omitting_uuid_primary_key_lands_a_row_with_a_minted_id() {
     // Insert through the policy view without naming id.
     // Before the fix this raised: NOT NULL constraint failed: orders_rls.id
     diesel::insert_into(orders::table)
-        .values((orders::owner_id.eq("alice"), orders::quantity.eq(3_i64)))
+        .values((orders::owner_id.eq(alice.to_string()), orders::quantity.eq(3_i64)))
         .execute(&mut conn)
         .expect("insert through the policy view must succeed");
 

@@ -65,7 +65,7 @@ macro_rules! wide_policy_reach {
                 concerned: &mut [bool],
             ) -> Result<(), Self::Error>
             where
-                Row: subql::visibility::RowView<Backend = Self::Backend> + ?Sized,
+                Row: subql::visibility::RowView<Version = Self::Version> + ?Sized,
             {
                 for answer in concerned.iter_mut().take(watchers.len()) {
                     *answer = true;

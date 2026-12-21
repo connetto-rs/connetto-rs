@@ -6,7 +6,7 @@ use std::sync::Arc;
 use connetto_core::{CallerKind, KindRoles, quote_ident};
 use sql_traits::prelude::RoleLike;
 use sqlite_diff_rs::SimpleTable;
-use subql::backend::Postgres;
+use subql::backend::{Pg18, Postgres};
 use subql::{CatalogError, ColumnId, DatabaseLike, TableId, catalog_helpers};
 
 use crate::kind_grants::KindGrants;
@@ -54,7 +54,7 @@ impl CatalogShapes {
         let tables = (0..)
             .zip(catalog.tables())
             .map(|(table_id, _)| {
-                let shape = catalog_helpers::simple_table::<Postgres, _>(catalog, table_id)?;
+                let shape = catalog_helpers::simple_table::<Pg18, _>(catalog, table_id)?;
                 let select_list = shape
                     .column_names()
                     .iter()

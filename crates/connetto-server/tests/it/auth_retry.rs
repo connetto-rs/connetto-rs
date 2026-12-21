@@ -19,7 +19,7 @@ use connetto_server::{
 };
 use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, committed_at};
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 
 use crate::one_event::OneEvent;
@@ -117,7 +117,7 @@ struct UnnameableRows;
 impl VisibilityPolicy for UnnameableRows {
     type Watcher = connetto_server::Watcher<String>;
     type Error = PolicyRefusal;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     #[expect(
         clippy::unused_async_trait_impl,
@@ -130,7 +130,7 @@ impl VisibilityPolicy for UnnameableRows {
         _verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Err(PolicyRefusal)
     }
@@ -145,7 +145,7 @@ impl VisibilityPolicy for UnnameableRows {
         _watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(Verdict::Allow)
     }
@@ -239,7 +239,7 @@ struct FailsFirstSee {
 impl VisibilityPolicy for FailsFirstSee {
     type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     #[expect(
         clippy::unused_async_trait_impl,
@@ -252,7 +252,7 @@ impl VisibilityPolicy for FailsFirstSee {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let named = self.naming.is_none_or(|user| {
             watchers.iter().any(|watcher| {
@@ -278,7 +278,7 @@ impl VisibilityPolicy for FailsFirstSee {
         _watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         Ok(Verdict::Allow)
     }

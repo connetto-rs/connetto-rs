@@ -63,10 +63,8 @@ pub(super) async fn wave_client<A>(
     resume: Cursor,
 ) -> WaveClient
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
@@ -210,7 +208,7 @@ wide_policy_reach!(PermanentRefusal, crate::served_tables(PG_DDL));
 impl VisibilityPolicy for OutageAuth {
     type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -219,7 +217,7 @@ impl VisibilityPolicy for OutageAuth {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         {
             let mut state = self.state.lock().expect("auth state");
@@ -251,7 +249,7 @@ impl VisibilityPolicy for OutageAuth {
         watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.roster
             .may_write(write, watcher)
@@ -269,7 +267,7 @@ struct SelectiveOutage {
 impl VisibilityPolicy for SelectiveOutage {
     type Watcher = connetto_server::Watcher<String>;
     type Error = io::Error;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -278,7 +276,7 @@ impl VisibilityPolicy for SelectiveOutage {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         {
             let mut state = self.state.lock().expect("auth state");
@@ -318,7 +316,7 @@ impl VisibilityPolicy for SelectiveOutage {
         watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.roster
             .may_write(write, watcher)
@@ -336,7 +334,7 @@ struct PermanentRefusal {
 impl VisibilityPolicy for PermanentRefusal {
     type Watcher = connetto_server::Watcher<String>;
     type Error = crate::auth_retry::PolicyRefusal;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     async fn may_see<R>(
         &self,
@@ -345,7 +343,7 @@ impl VisibilityPolicy for PermanentRefusal {
         verdicts: &mut [Verdict],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         if watchers.iter().any(|watcher| {
             watcher.principal.identity().is_some_and(|identity| {
@@ -370,7 +368,7 @@ impl VisibilityPolicy for PermanentRefusal {
         watcher: &Self::Watcher,
     ) -> Result<Verdict, Self::Error>
     where
-        R: RowView<Backend = Postgres> + Sync + ?Sized,
+        R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         self.roster
             .may_write(write, watcher)

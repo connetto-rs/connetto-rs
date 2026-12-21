@@ -41,7 +41,7 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value as WireValue};
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::visibility::VisibilityPolicy;
 use subql::{ParserDB, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig, PgXid};
 use tracing::Instrument;
@@ -72,10 +72,8 @@ type Manager<A> = SessionManager<PgSnapshotSource, A, ConnettoDefaults, PgReadCo
 
 fn connect_to<A>(manager: &Arc<Manager<A>>) -> Client
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     <A as VisibilityPolicy>::Error: std::fmt::Display + FailedAuthorization,
@@ -110,10 +108,8 @@ fn full_manager<A>(
     oplog: PgOplog,
 ) -> Arc<Manager<A>>
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     <A as VisibilityPolicy>::Error: std::fmt::Display + FailedAuthorization,
@@ -161,10 +157,8 @@ fn start_ingest<A>(
     in_place: &Arc<AtomicU32>,
 ) -> tokio::task::JoinHandle<()>
 where
-    A: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
-            Backend = Postgres,
-        > + Send
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+        + Send
         + Sync
         + 'static,
     <A as VisibilityPolicy>::Error: std::fmt::Display + FailedAuthorization,

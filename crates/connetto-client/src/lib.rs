@@ -2812,8 +2812,8 @@ fn check_policy_tables(
 /// Register the SQLite function a translated policy calls for the caller's
 /// identity, returning `identity` for the life of the connection.
 ///
-/// It answers the id's hyphenated text the way `current_setting` does, NULL
-/// for an anonymous caller.
+/// It answers the id as the replica stores the setting's declared `uuid`,
+/// its 16 bytes, NULL for an anonymous caller.
 ///
 /// The name is the deployment's, chosen when it told pg2sqlite what
 /// `current_setting('app.user_id')` means locally, so it cannot be a function
@@ -2827,8 +2827,8 @@ pub(crate) fn register_caller(
     function: &str,
     identity: Option<rosetta_uuid::Uuid>,
 ) -> Result<(), ClientError> {
-    let identity = identity.map(|id| id.to_string());
-    db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _, _>(
+    let identity = identity.map(|id| <[u8; 16]>::from(id).to_vec());
+    db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Binary>, _, _>(
         function,
         SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
         move || identity.clone(),

@@ -343,7 +343,7 @@ fn writing_manager_with_catalog<Policy>(
 where
     Policy: subql::visibility::PolicyReach<
             Watcher = connetto_server::Watcher<String>,
-            Backend = subql::backend::Postgres,
+            Version = subql::backend::Pg18,
         > + 'static,
     Policy::Error: std::fmt::Display + connetto_server::FailedAuthorization,
 {
