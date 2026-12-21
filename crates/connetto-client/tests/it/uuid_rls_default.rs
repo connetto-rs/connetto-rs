@@ -121,7 +121,10 @@ fn omitting_uuid_primary_key_lands_a_row_with_a_minted_id() {
     // Insert through the policy view without naming id.
     // Before the fix this raised: NOT NULL constraint failed: orders_rls.id
     diesel::insert_into(orders::table)
-        .values((orders::owner_id.eq(alice.to_string()), orders::quantity.eq(3_i64)))
+        .values((
+            orders::owner_id.eq(alice.to_string()),
+            orders::quantity.eq(3_i64),
+        ))
         .execute(&mut conn)
         .expect("insert through the policy view must succeed");
 
