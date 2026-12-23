@@ -524,7 +524,9 @@ impl Device {
             };
             if let Some((id, ws)) = fresh {
                 self.spent_tabs.lock().push(id);
-                return PageSession::devtools(&ws).await;
+                let mut tab = PageSession::devtools(&ws).await?;
+                accept_provider_certificate(&mut tab, &prefix).await?;
+                return Ok(tab);
             }
             // uiautomator's dump is killed now and then while the system is busy, and the
             // next round retries it until the deadline.
@@ -613,6 +615,37 @@ impl Device {
             .and_then(|target| target["webSocketDebuggerUrl"].as_str())
             .ok_or_else(|| anyhow!("the demo's WebView has no DevTools page"))?;
         PageSession::devtools(ws).await
+    }
+}
+
+/// Let the login tab load a provider served under a root the phone does not
+/// hold, such as the fixture root, reloading past the warning it may already
+/// show, and wait for the login form.
+///
+/// # Errors
+///
+/// When the browser refuses the override or the form does not load within
+/// its bound.
+async fn accept_provider_certificate(tab: &mut PageSession, prefix: &str) -> Result<()> {
+    tab.call(
+        "Security.setIgnoreCertificateErrors",
+        serde_json::json!({ "ignore": true }),
+    )
+    .await?;
+    tab.call("Page.reload", serde_json::json!({})).await?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // A read the reload interrupts is retried until the deadline.
+        let form = tab
+            .evaluate("document.querySelector('input[name=username]') !== null")
+            .await;
+        if matches!(form, Ok(serde_json::Value::Bool(true))) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("the login form never loaded on {prefix}");
+        }
+        sleep(Duration::from_millis(250)).await;
     }
 }
 
