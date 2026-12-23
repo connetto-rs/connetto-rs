@@ -718,13 +718,10 @@ fn nearby_entries(hosts: &[connetto_client::NearbyHost]) -> Vec<serde_json::Valu
 /// loopback listener takes the code. A broken chain records its failure,
 /// which the sign-in's error carries.
 fn fake_browser(subject: &str, failure: Arc<Lock<Option<String>>>) -> BrowserOpener {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("a plain http client");
     let subject = subject.to_owned();
     Arc::new(move |login_url: &str| {
-        let http = http.clone();
+        // Built at the login, once the fixture provider has minted the root it serves under.
+        let http = crate::mock_oauth_http_client();
         let subject = subject.clone();
         let failure = Arc::clone(&failure);
         let login_url = login_url.to_owned();

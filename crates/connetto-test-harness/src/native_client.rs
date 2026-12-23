@@ -51,13 +51,10 @@ pub fn no_browser() -> BrowserOpener {
 /// Panics when the http client cannot build, or a hop of the walk fails.
 #[must_use]
 pub fn fake_browser(subject: &str) -> BrowserOpener {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("http client");
     let subject = subject.to_owned();
     Arc::new(move |login_url: &str| {
-        let http = http.clone();
+        // Built at the login, once the fixture provider has minted the root it serves under.
+        let http = crate::mock_oauth_http_client();
         let subject = subject.clone();
         let login_url = login_url.to_owned();
         tokio::spawn(async move {
