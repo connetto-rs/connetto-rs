@@ -1698,6 +1698,30 @@ async fn no_providers_refuses_the_build_before_anything_runs() {
     );
 }
 
+/// The served catalog is read from the live database, so a database nothing
+/// listens on refuses the build with the connection's own error.
+#[tokio::test]
+async fn an_unreachable_database_refuses_the_build() {
+    let github = OAuthProvider::new(OAuthProviderConfig::github(
+        "github",
+        "github-client",
+        "https://app.example/auth/callback",
+    ))
+    .expect("build the GitHub provider");
+    let builder = unreachable_builder().identity_provider(Arc::new(github));
+    let err = refused(
+        Box::pin(builder.build()).await,
+        "an unreachable database is a refusal",
+    );
+    assert!(
+        matches!(
+            err,
+            BuildError::Served(connetto_server::served::ServedCatalogError::Connect(_))
+        ),
+        "the refusal names the connection: {err}"
+    );
+}
+
 /// A provider the deployment built itself shares the one namespace with the
 /// discovered ones, so a name both carry refuses the build, naming it, before
 /// anything runs.

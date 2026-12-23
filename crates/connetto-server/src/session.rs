@@ -14037,6 +14037,85 @@ mod tests {
         );
     }
 
+    /// The terms `filter` describes over the `docs` of `ddl`, and the
+    /// membership tables they watch.
+    fn member_tables(
+        ddl: &str,
+        filter: &str,
+    ) -> (
+        Vec<super::TermDescription>,
+        Result<std::sync::Arc<[super::MemberTable]>, SubscribeRefusal>,
+    ) {
+        const READER: &str = "app_reader";
+        let deployment = connetto_translate::deployment::<String>(
+            READER,
+            connetto_core::KindRoles::defaults(),
+            connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+        )
+        .expect("the deployment holds");
+        let materializer =
+            crate::materializer::Materializer::builder(connetto_test_harness::catalog(ddl))
+                .with_deployment(deployment)
+                .with_caller(
+                    crate::materializer::CallerMappings::of::<String>(
+                        READER,
+                        connetto_core::KindRoles::defaults(),
+                        connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+                    )
+                    .expect("the test deployment's description holds"),
+                )
+                .build()
+                .expect("the catalog parses");
+        let pg_sql = materializer
+            .translate_subscription(&format!("SELECT * FROM docs WHERE {filter}"), None)
+            .expect("the caller function reverse translates")
+            .sql;
+        let terms = materializer
+            .describe_terms(
+                1,
+                crate::materializer::RequestCaller {
+                    kind: connetto_core::CallerKind::Authenticated,
+                    request: &subql::rlsish::Request {
+                        role: connetto_core::KindRoles::defaults()
+                            .role(connetto_core::CallerKind::Authenticated)
+                            .into(),
+                        settings: std::collections::BTreeMap::default(),
+                    },
+                },
+                &pg_sql,
+                &[],
+                None,
+                Vec::new(),
+            )
+            .expect("the membership term describes");
+        let member_tables = super::member_tables_of(&terms, materializer.catalog());
+        (terms, member_tables)
+    }
+
+    /// A subject spanning two columns has no single column to watch.
+    #[test]
+    fn a_membership_subject_of_two_columns_is_refused() {
+        const DDL: &str = "CREATE ROLE authenticated;
+            CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);
+            CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, user_id));
+            GRANT USAGE ON SCHEMA public TO authenticated;
+            GRANT SELECT ON docs, project_members TO authenticated;";
+        let (mut terms, watched) = member_tables(
+            DDL,
+            "project_id IN (SELECT project_id FROM project_members WHERE user_id = current_app_user())",
+        );
+        watched.expect("a subject of one column is watched");
+        let [super::TermDescription::Membership(membership)] = &mut terms[..] else {
+            panic!("one membership term, got {terms:?}");
+        };
+        let subject = membership.member_subjects[0].clone();
+        membership.member_subjects.push(subject);
+        assert!(matches!(
+            super::member_tables_of(&terms, &connetto_test_harness::catalog(DDL)),
+            Err(SubscribeRefusal::RowSubjects)
+        ));
+    }
+
     /// Membership tables must resolve by their bare name.
     #[test]
     fn a_membership_table_its_bare_name_misses_is_refused() {
@@ -14051,56 +14130,10 @@ mod tests {
         const PUBLIC: &str = "CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, user_id));
             GRANT SELECT ON project_members TO authenticated;";
         const ORG_FIRST: &str = "SET search_path TO org, public;";
-        const READER: &str = "app_reader";
         let term = |column: &str, member_table: &str| {
             format!(
                 "{column} IN (SELECT project_id FROM {member_table} WHERE user_id = current_app_user())"
             )
-        };
-        let member_tables = |ddl: &str, filter: &str| {
-            let deployment = connetto_translate::deployment::<String>(
-                READER,
-                connetto_core::KindRoles::defaults(),
-                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
-            )
-            .expect("the deployment holds");
-            let materializer =
-                crate::materializer::Materializer::builder(connetto_test_harness::catalog(ddl))
-                    .with_deployment(deployment)
-                    .with_caller(
-                        crate::materializer::CallerMappings::of::<String>(
-                            READER,
-                            connetto_core::KindRoles::defaults(),
-                            connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
-                        )
-                        .expect("the test deployment's description holds"),
-                    )
-                    .build()
-                    .expect("the catalog parses");
-            let pg_sql = materializer
-                .translate_subscription(&format!("SELECT * FROM docs WHERE {filter}"), None)
-                .expect("the caller function reverse translates")
-                .sql;
-            let terms = materializer
-                .describe_terms(
-                    1,
-                    crate::materializer::RequestCaller {
-                        kind: connetto_core::CallerKind::Authenticated,
-                        request: &subql::rlsish::Request {
-                            role: connetto_core::KindRoles::defaults()
-                                .role(connetto_core::CallerKind::Authenticated)
-                                .into(),
-                            settings: std::collections::BTreeMap::default(),
-                        },
-                    },
-                    &pg_sql,
-                    &[],
-                    None,
-                    Vec::new(),
-                )
-                .expect("the membership term describes");
-            let member_tables = super::member_tables_of(&terms, materializer.catalog());
-            (terms.len(), member_tables)
         };
         for (ddl, member_table, refused) in [
             (
@@ -14135,7 +14168,7 @@ mod tests {
                 term("id", "project_members")
             ),
         );
-        assert_eq!(described, 2, "both terms describe");
+        assert_eq!(described.len(), 2, "both terms describe");
         let reached = reached.expect("the table the bare name reaches is watched");
         let [watched] = &reached[..] else {
             panic!("one membership table, got {reached:?}");
