@@ -22,7 +22,7 @@ use connetto_test_harness::{
 };
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, bb8::Pool};
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::{ParserDB, PgStreamingCdcSource, PgStreamingConfig};
 use tokio::sync::mpsc;
@@ -614,31 +614,37 @@ async fn the_connection_sequence_cap_preserves_other_questions_and_cancel_frees_
             )
         })
         .collect();
-    let event_ids: Vec<i64> = diesel::insert_into(connetto_sync_events::table)
-        .values(events)
-        .returning(connetto_sync_events::id)
-        .get_results(&mut connection)
-        .await
-        .expect("insert receipt events");
-    let receipts: Vec<_> = event_ids
-        .into_iter()
-        .zip(1..last)
-        .map(|(event_id, sequence)| {
-            (
-                connetto_sync_event_writes::id.eq(event_id),
-                connetto_sync_event_writes::operation.eq(SyncOp::WriteCouriered),
-                connetto_sync_event_writes::writer_id.eq(h.writer),
-                connetto_sync_event_writes::seq.eq(i64::try_from(sequence).expect("sequence fits")),
-                connetto_sync_event_writes::path.eq(SettlePath::Courier),
-                connetto_sync_event_writes::other_path.eq(SettlePath::Courier),
-            )
+    let writer = h.writer;
+    // The layer checks at commit that every write event carries its details.
+    connection
+        .transaction::<_, diesel::result::Error, _>(async move |connection| {
+            let event_ids: Vec<i64> = diesel::insert_into(connetto_sync_events::table)
+                .values(events)
+                .returning(connetto_sync_events::id)
+                .get_results(connection)
+                .await?;
+            let receipts: Vec<_> = event_ids
+                .into_iter()
+                .zip(1..last)
+                .map(|(event_id, sequence)| {
+                    (
+                        connetto_sync_event_writes::id.eq(event_id),
+                        connetto_sync_event_writes::operation.eq(SyncOp::WriteCouriered),
+                        connetto_sync_event_writes::writer_id.eq(writer),
+                        connetto_sync_event_writes::seq
+                            .eq(i64::try_from(sequence).expect("sequence fits")),
+                        connetto_sync_event_writes::path.eq(SettlePath::Courier),
+                        connetto_sync_event_writes::other_path.eq(SettlePath::Courier),
+                    )
+                })
+                .collect();
+            diesel::insert_into(connetto_sync_event_writes::table)
+                .values(receipts)
+                .execute(connection)
+                .await
         })
-        .collect();
-    diesel::insert_into(connetto_sync_event_writes::table)
-        .values(receipts)
-        .execute(&mut connection)
         .await
-        .expect("insert receipt details");
+        .expect("insert receipt events with their details");
     drop(connection);
     let mut client = h.client("capacity", Some("alice")).await;
     let seqs: Vec<_> = (1..=last).collect();
