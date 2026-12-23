@@ -24,13 +24,13 @@ use connetto_core::traits::IncomingFrame;
 use connetto_server::{
     AbuseConfig, FailedAuthorization, ManagerBuilder, Materializer, Oplog, OplogConfig, PgOplog,
     PgReadConnector, PgSnapshotSource, Position, ReconnectEvent, ReconnectPolicy, RequestGuard,
-    ResumePoint, RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits,
-    TimelineHistory, loopback, pg_write_target,
+    RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, TimelineHistory, loopback,
+    pg_write_target,
 };
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{
-    Client, ConnettoDefaults, Fixture, HarnessAuth, OPLOG_MAJOR, PUBLICATION, SLOT, Server,
-    ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
+    Client, ConnettoDefaults, Fixture, HarnessAuth, OPLOG_MAJOR, PUBLICATION, Server, ServerConfig,
+    engine_ddl, pool_for, spawn_server, with_user,
 };
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
@@ -42,7 +42,7 @@ use diesel_async::pooled_connection::bb8::Pool;
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value as WireValue};
 use subql::backend::Pg18;
 use subql::visibility::VisibilityPolicy;
-use subql::{PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig, PgXid};
+use subql::{PgCommitPosition, PgLsn, PgXid};
 use tracing::Instrument;
 
 use crate::owner_policy::OwnerPolicy;
@@ -170,17 +170,7 @@ where
     let retries = Arc::clone(retries);
     let in_place = Arc::clone(in_place);
     tokio::spawn(async move {
-        let connect = |resume: ResumePoint| {
-            let url = stream_url.clone();
-            let ddl = ddl.clone();
-            async move {
-                let catalog = connetto_test_harness::catalog(&ddl);
-                let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
-                PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog))
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        };
+        let connect = |resume| crate::change_stream(stream_url.clone(), ddl.clone(), resume);
         let policy = ReconnectPolicy::new()
             .with_initial_backoff(Duration::from_millis(50))
             .with_max_backoff(Duration::from_millis(200))

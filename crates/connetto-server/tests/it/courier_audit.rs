@@ -18,12 +18,11 @@ use connetto_server::{
     ReconnectEvent, ReconnectPolicy, ResumePoint, SessionManager, loopback, pg_write_target,
 };
 use connetto_test_harness::{
-    ConnettoDefaults, Fixture, PUBLICATION, RosterAuth, SLOT, engine_ddl, provision_audit,
+    ConnettoDefaults, Fixture, RosterAuth, SLOT, engine_ddl, provision_audit,
 };
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, bb8::Pool};
 use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
-use subql::{PgStreamingCdcSource, PgStreamingConfig};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -126,16 +125,9 @@ impl Harness {
                                     .await
                                     .expect("stream permit")
                                     .forget();
-                                let catalog = connetto_test_harness::catalog(&ddl);
-                                let source = PgStreamingCdcSource::connect(
-                                    PgStreamingConfig::new(url, SLOT, PUBLICATION)
-                                        .start(resume.get()),
-                                    subql::PgDieselDatabase::clone(&catalog),
-                                )
-                                .await
-                                .map_err(|err| err.to_string())?;
+                                let source = crate::change_stream(url, ddl, resume).await?;
                                 let _ = connected.send("audit-stream-connected");
-                                Ok::<_, String>(source)
+                                Ok::<_, subql::PgStreamingError>(source)
                             }
                         },
                         &policy,

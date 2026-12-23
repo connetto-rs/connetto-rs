@@ -145,8 +145,8 @@ impl Organization<'_> {
 ///
 /// # Panics
 ///
-/// When a statement fails or the script holds `psql` syntax [`run_script`]
-/// does not run.
+/// When a statement fails or the script holds `psql` syntax this runner does
+/// not run.
 pub async fn install(pool: &Pool<AsyncPgConnection>, publication: &str, major: u32) {
     run_script(
         pool,

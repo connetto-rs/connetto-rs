@@ -25,17 +25,14 @@ use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::{
-    ManagerBuilder, Materializer, NoConnector, PageSpec, ReconnectPolicy, ResumePoint,
-    SnapshotEstimate, SnapshotPage, SnapshotSource, loopback, pg_write_target,
+    ManagerBuilder, Materializer, NoConnector, PageSpec, ReconnectPolicy, SnapshotEstimate,
+    SnapshotPage, SnapshotSource, loopback, pg_write_target,
 };
-use connetto_test_harness::{
-    ConnettoDefaults, Fixture, PUBLICATION, RosterAuth, SLOT, WITHHELD_ID,
-};
+use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
-use subql::{PgStreamingCdcSource, PgStreamingConfig};
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -253,16 +250,7 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
     let ingest_catalog = catalog.clone();
     let ingest_manager = manager.clone();
     let _ingest = tokio::spawn(async move {
-        let connect = |resume: ResumePoint| {
-            let (url, catalog) = (url.clone(), ingest_catalog.clone());
-            async move {
-                let catalog = connetto_test_harness::catalog(&catalog);
-                let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
-                PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog))
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        };
+        let connect = |resume| crate::change_stream(url.clone(), ingest_catalog.clone(), resume);
         ingest_manager
             .ingest_with_reconnect(connect, &policy, |_| {})
             .await

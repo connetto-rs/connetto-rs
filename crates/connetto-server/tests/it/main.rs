@@ -113,6 +113,19 @@ fn served_tables(catalog_sql: &str) -> std::sync::Arc<[subql::TableId]> {
     connetto_test_harness::served_tables(catalog.as_ref())
 }
 
+/// The change stream of the fixture's slot and publication at `url`, resuming
+/// at `resume`, with the catalog `catalog_sql` declares.
+async fn change_stream(
+    url: String,
+    catalog_sql: String,
+    resume: connetto_server::ResumePoint,
+) -> Result<subql::PgStreamingCdcSource, subql::PgStreamingError> {
+    use connetto_test_harness::{PUBLICATION, SLOT};
+    let catalog = connetto_test_harness::catalog(&catalog_sql);
+    let config = subql::PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
+    subql::PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog)).await
+}
+
 mod abuse;
 mod anonymous_writer;
 mod ban_doors;

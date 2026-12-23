@@ -31,18 +31,16 @@ use connetto_schema_sync::connetto_settlements;
 use connetto_server::writer_schema::{SettlePath, SettledOutcome};
 use connetto_server::{
     AbuseConfig, Artifact, LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec,
-    PreflightError, ReconnectPolicy, RequestGuard, ResumePoint, SessionConfig, SessionManager,
-    SnapshotEstimate, SnapshotPage, SnapshotSource, ThrottleConfig, loopback, pg_write_target,
-    preflight,
+    PreflightError, ReconnectPolicy, RequestGuard, SessionConfig, SessionManager, SnapshotEstimate,
+    SnapshotPage, SnapshotSource, ThrottleConfig, loopback, pg_write_target, preflight,
 };
 use connetto_test_harness::{
-    Client, ConnettoDefaults, Fixture, PUBLICATION, RosterAuth, SLOT, WITHHELD_ID, engine_ddl,
+    Client, ConnettoDefaults, Fixture, RosterAuth, SLOT, WITHHELD_ID, engine_ddl,
 };
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use rcgen::{KeyPair, SigningKey as _};
-use subql::{PgStreamingCdcSource, PgStreamingConfig};
 
 use super::enrolment::rooted_issuer;
 use super::ticket_shared::do_handshake_with;
@@ -180,17 +178,7 @@ fn start_ingest(
         .with_max_attempts(Some(50))
         .with_healthy_after(Duration::from_secs(1));
     tokio::spawn(async move {
-        let connect = |resume: ResumePoint| {
-            let url = admin_url.clone();
-            let ddl = ddl.clone();
-            async move {
-                let catalog = connetto_test_harness::catalog(&ddl);
-                let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
-                PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog))
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        };
+        let connect = |resume| crate::change_stream(admin_url.clone(), ddl.clone(), resume);
         manager
             .ingest_with_reconnect(connect, &policy, |_| {})
             .await
