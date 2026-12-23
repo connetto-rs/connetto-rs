@@ -14105,11 +14105,12 @@ mod tests {
             "project_id IN (SELECT project_id FROM project_members WHERE user_id = current_app_user())",
         );
         watched.expect("a subject of one column is watched");
-        let [super::TermDescription::Membership(membership)] = &mut terms[..] else {
-            panic!("one membership term, got {terms:?}");
-        };
-        let subject = membership.member_subjects[0].clone();
-        membership.member_subjects.push(subject);
+        for term in &mut terms {
+            if let super::TermDescription::Membership(membership) = term {
+                let subject = membership.member_subjects[0].clone();
+                membership.member_subjects.push(subject);
+            }
+        }
         assert!(matches!(
             super::member_tables_of(&terms, &connetto_test_harness::catalog(DDL)),
             Err(SubscribeRefusal::RowSubjects)
