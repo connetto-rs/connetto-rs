@@ -52,6 +52,17 @@ pub(crate) const CERTIFICATE_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_d
 /// Where the enrolment task receives the lists the server pushes.
 pub(crate) type ListInbox = mpsc::UnboundedReceiver<Vec<SignedList>>;
 
+/// The device's certificate clock, read by the peer node too.
+#[cfg(feature = "peer")]
+pub(crate) struct DeviceClock(pub(crate) fn() -> SystemTime);
+
+#[cfg(feature = "peer")]
+impl connetto_peer::Clock for DeviceClock {
+    fn now(&self) -> SystemTime {
+        (self.0)()
+    }
+}
+
 /// A server's answer to one enrolment request.
 #[derive(Debug)]
 pub(crate) enum Answer {

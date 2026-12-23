@@ -3544,7 +3544,7 @@ mod r78_4c {
         );
         // The keys arrive: the bind plans, rides the main wire, and lands.
         let (steering, _steering_rx) = tokio::sync::mpsc::unbounded_channel();
-        conn.with_device_writer(keys, steering)
+        conn.with_device_writer(keys, steering, std::time::SystemTime::now)
             .await
             .expect("the keys arrive");
         let frame = next(&mut server).await;
@@ -3631,7 +3631,7 @@ mod r78_4c {
         let ask = next_ask(&mut server).await;
         assert_eq!(ask.seqs, [1], "the unapplied row is asked");
         let (steering, _steering_rx) = tokio::sync::mpsc::unbounded_channel();
-        conn.with_device_writer(keys, steering)
+        conn.with_device_writer(keys, steering, std::time::SystemTime::now)
             .await
             .expect("the keys arrive");
         let frame = next(&mut server).await;
@@ -3719,7 +3719,7 @@ mod r78_4c {
         // The keys arrive: the main wire's bind rides and lands, and the
         // held call dials.
         let (steering, _steering_rx) = tokio::sync::mpsc::unbounded_channel();
-        conn.with_device_writer(keys, steering)
+        conn.with_device_writer(keys, steering, std::time::SystemTime::now)
             .await
             .expect("the keys arrive");
         let frame = next(&mut server).await;
@@ -3893,7 +3893,7 @@ mod r78_4c {
         // wire and the call rides it at once while the main wire's bind is
         // still owed.
         let (steering, _steering_rx) = tokio::sync::mpsc::unbounded_channel();
-        conn.with_device_writer(keys, steering)
+        conn.with_device_writer(keys, steering, std::time::SystemTime::now)
             .await
             .expect("the keys arrive");
         let frame = next(&mut server).await;
@@ -4060,7 +4060,7 @@ mod r78_4c {
         // own wire and the call rides the first at once while the main
         // wire's bind is still owed.
         let (steering, _steering_rx) = tokio::sync::mpsc::unbounded_channel();
-        conn.with_device_writer(keys, steering)
+        conn.with_device_writer(keys, steering, std::time::SystemTime::now)
             .await
             .expect("the keys arrive");
         let frame = next(&mut server).await;

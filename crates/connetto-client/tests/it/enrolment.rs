@@ -2106,7 +2106,7 @@ async fn clock_behind() {
 }
 
 /// A device whose clock runs ahead of the server's is told so when its grant
-/// is already past its end.
+/// is already past its end by the device's clock.
 #[test]
 fn a_clock_ahead_of_the_server_is_told() {
     run_phase("clock-ahead");
@@ -2115,19 +2115,17 @@ fn a_clock_ahead_of_the_server_is_told() {
 async fn clock_ahead() {
     let fixture = Fixture::acquire().await;
     let (base, service, _idp) = spawn_auth(&fixture).await;
-    let (behind, _server) = skewed_server(&fixture, &service, || {
-        SystemTime::now() - Duration::from_hours(3)
-    })
-    .await;
+    let (addr, _server) = sync_server(&fixture, &service, DeviceCertConfig::new(issuer())).await;
     let dir = tempdir().expect("a data directory");
 
     let (client, pump) = Box::pin(
         signed_in(
-            behind,
+            addr,
             fresh_login(&base, APP_CLOCK_AHEAD, "enrol-user"),
             dir.path(),
         )
         .with_certificate_lifetime(Duration::from_hours(1))
+        .with_certificate_clock(|| SystemTime::now() + Duration::from_hours(3))
         .connect_with_pump(),
     )
     .await

@@ -541,6 +541,7 @@ pub struct NativeDurable<T: Transport, C, K: StorageMarker, KS> {
 struct DeviceSetup {
     lifetime: Option<core::time::Duration>,
     roots: Vec<Vec<u8>>,
+    clock: fn() -> std::time::SystemTime,
     #[cfg(feature = "peer")]
     peer_autolink: bool,
     #[cfg(feature = "peer")]
@@ -563,6 +564,7 @@ impl Default for DeviceSetup {
         Self {
             lifetime: None,
             roots: Vec::new(),
+            clock: std::time::SystemTime::now,
             #[cfg(feature = "peer")]
             peer_autolink: true,
             #[cfg(feature = "peer")]
@@ -665,6 +667,14 @@ where
     #[must_use]
     pub fn with_certificate_lifetime(mut self, lifetime: core::time::Duration) -> Self {
         self.device.lifetime = Some(lifetime);
+        self
+    }
+
+    /// The wall clock this device judges certificate windows by, its own and
+    /// its peers', the host clock unless set.
+    #[must_use]
+    pub fn with_certificate_clock(mut self, clock: fn() -> std::time::SystemTime) -> Self {
+        self.device.clock = clock;
         self
     }
 
@@ -1252,7 +1262,7 @@ where
                 roots: device.roots.clone(),
                 accepted: device.peer_accepted,
             },
-            Arc::new(connetto_peer::SystemClock),
+            Arc::new(crate::enrolment::DeviceClock(device.clock)),
             peer_events,
         )
         .map_err(|connetto_peer::TrustError::Root { index, .. }| {
@@ -1283,6 +1293,7 @@ where
             held,
             kept,
             lists,
+            device.clock,
             #[cfg(feature = "peer")]
             peer,
             #[cfg(feature = "peer")]
@@ -1295,7 +1306,7 @@ where
             .content()
             .and_then(|content| C::media_driver(content, || handle.media_port()));
         core.client()
-            .with_device_writer(keys, handle.steering())
+            .with_device_writer(keys, handle.steering(), device.clock)
             .await?;
         let enrolment = core.client().enrolment(enroller);
         #[cfg(feature = "peer")]
@@ -3426,6 +3437,7 @@ mod tests {
             None,
             Vec::new(),
             mpsc::unbounded_channel().1,
+            SystemTime::now,
             peer,
             hotspot_tx,
             bluetooth_tx,

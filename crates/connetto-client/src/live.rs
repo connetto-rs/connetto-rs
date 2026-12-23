@@ -4270,9 +4270,10 @@ where
         &self,
         keys: Arc<dyn crate::enrolment::DeviceKeys>,
         steering: tokio::sync::mpsc::UnboundedSender<crate::enrolment::Command>,
+        clock: fn() -> std::time::SystemTime,
     ) -> Result<(), ClientError> {
         let mut state = self.shared.lock_interrupting().await;
-        state.conn.with_device_writer(keys, steering).await
+        state.conn.with_device_writer(keys, steering, clock).await
     }
 }
 

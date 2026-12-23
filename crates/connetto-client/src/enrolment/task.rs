@@ -393,6 +393,8 @@ pub(crate) struct Enroller {
     /// (decision 29), shared with the handle so a dial reads the standing the
     /// task does (R76).
     clock_off: Arc<AtomicBool>,
+    /// The wall clock the held certificate's window is judged by.
+    clock: fn() -> SystemTime,
     #[cfg(feature = "peer")]
     /// The fingerprint the device serves, its standing the peer node
     /// reports (R76).
@@ -418,6 +420,9 @@ pub(crate) struct EnrolHandle {
     /// The task's clock-off latch, its dials refusing by the window while it
     /// is set (R76).
     clock_off: Arc<AtomicBool>,
+    #[cfg(feature = "peer")]
+    /// The wall clock a dial judges the held certificate's window by.
+    clock: fn() -> SystemTime,
     #[cfg(feature = "peer")]
     peer: connetto_peer::Node,
     #[cfg(feature = "peer")]
@@ -450,6 +455,7 @@ impl Enroller {
         held: Option<Held>,
         kept: Vec<KeptList>,
         lists: super::ListInbox,
+        clock: fn() -> SystemTime,
         #[cfg(feature = "peer")] peer: Peer,
         #[cfg(feature = "peer")] hotspot: mpsc::UnboundedSender<crate::hotspot::Command>,
         #[cfg(feature = "peer")] bluetooth: mpsc::UnboundedSender<crate::bluetooth::Command>,
@@ -480,6 +486,7 @@ impl Enroller {
                 home,
                 revoked,
                 clock_off: Arc::clone(&clock_off),
+                clock,
                 #[cfg(feature = "peer")]
                 peer_serving,
                 #[cfg(feature = "peer")]
@@ -496,6 +503,8 @@ impl Enroller {
                 revoked: revoked_rx,
                 #[cfg(feature = "peer")]
                 clock_off,
+                #[cfg(feature = "peer")]
+                clock,
                 #[cfg(feature = "peer")]
                 peer: peer_node,
                 #[cfg(feature = "peer")]
@@ -602,7 +611,7 @@ impl EnrolHandle {
     pub(crate) async fn link_peer(&self, addr: SocketAddr) -> Result<DeviceIdentity, PeerError> {
         // A copy, so no watch guard is held across the dial.
         let held = self.published.borrow().clone();
-        match Standing::of_leaf(held.as_ref(), SystemTime::now()) {
+        match Standing::of_leaf(held.as_ref(), (self.clock)()) {
             Standing::NoKey => Err(PeerError::NoIdentity),
             Standing::Expired if self.clock_off.load(Ordering::Acquire) => {
                 Err(PeerError::ClockOutsideWindow)
@@ -1109,7 +1118,7 @@ impl<L: Link> Run<L> {
             .store(held.clone())
             .await
             .map_err(CertificateError::Device)?;
-        let standing = Standing::of(Some(&held), SystemTime::now());
+        let standing = Standing::of(Some(&held), (self.enroller.clock)());
         #[cfg(feature = "peer")]
         let fresh_key = self
             .held
@@ -1313,7 +1322,7 @@ impl<L: Link> Run<L> {
     /// cross the row the standing crossed (R76).
     #[cfg(feature = "peer")]
     async fn stand_by(&mut self) -> Standing {
-        let standing = self.standing(SystemTime::now());
+        let standing = self.standing((self.enroller.clock)());
         self.peer_transition(standing).await;
         standing
     }
@@ -1322,7 +1331,7 @@ impl<L: Link> Run<L> {
     /// the peer link.
     #[cfg(not(feature = "peer"))]
     fn stand_by(&mut self) -> std::future::Ready<Standing> {
-        std::future::ready(self.standing(SystemTime::now()))
+        std::future::ready(self.standing((self.enroller.clock)()))
     }
 
     /// Serve or stop the peer listener as the standing the task crossed says
@@ -1561,7 +1570,7 @@ pub(crate) async fn run<L: Link>(link: L, mut enroller: Enroller) {
             run.on_connected(by_look).await;
         }
         by_look = false;
-        let now = SystemTime::now();
+        let now = (run.enroller.clock)();
         // Re-check only the crossing that stops the peer link, so a crossed window closes it at the wake (R76).
         #[cfg(feature = "peer")]
         if matches!(run.peer_standing, Standing::Fresh | Standing::Aging)

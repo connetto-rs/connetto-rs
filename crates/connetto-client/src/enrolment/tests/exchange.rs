@@ -203,6 +203,7 @@ impl Device {
             Some(held),
             Vec::new(),
             inbox(),
+            std::time::SystemTime::now,
             peer,
             hotspot_tx,
             bluetooth_tx,
