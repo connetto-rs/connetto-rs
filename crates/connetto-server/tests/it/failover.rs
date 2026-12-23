@@ -33,7 +33,7 @@ use connetto_test_harness::{
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use subql::{PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig};
+use subql::{PgCommitPosition, PgLsn};
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -346,17 +346,13 @@ async fn a_lossy_promotion_resyncs_the_lost_rows_and_resumes_the_rest() {
             let connect = |resume: ResumePoint| {
                 let (manager, url, pool) = (Arc::clone(&manager), url.clone(), pool.clone());
                 async move {
-                    let catalog = connetto_test_harness::catalog(PG_DDL);
                     manager
                         .reconcile_before_stream(&url, &pool, SLOT)
                         .await
                         .map_err(|err| err.to_string())?;
-                    PgStreamingCdcSource::connect(
-                        PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get()),
-                        subql::PgDieselDatabase::clone(&catalog),
-                    )
-                    .await
-                    .map_err(|err| err.to_string())
+                    crate::change_stream(url, PG_DDL.to_owned(), resume)
+                        .await
+                        .map_err(|err| err.to_string())
                 }
             };
             let outcome = manager
