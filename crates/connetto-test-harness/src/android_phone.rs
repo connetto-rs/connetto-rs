@@ -11,6 +11,8 @@ use anyhow::{Result, anyhow, bail};
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::inspector::PageSession;
+
 pub mod live;
 mod steps;
 
@@ -153,10 +155,12 @@ pub struct Device {
     pub(crate) command_within: Duration,
     /// The demo the run deployed, which names its package and activity.
     pub(crate) demo: Demo,
-    /// The browser targets [`Device::login_tab`] returned. A finished login's
-    /// tab can stay listed on the authorize URL while it closes, so a later
-    /// login must never pick it again.
-    spent_tabs: parking_lot::Mutex<Vec<String>>,
+    /// The browser targets [`Device::login_tab`] returned, each with the
+    /// session holding its certificate override, which lasts only while that
+    /// session stays attached. A finished login's tab can stay listed on the
+    /// authorize URL while it closes, so a later login must never pick it
+    /// again.
+    login_tabs: parking_lot::Mutex<Vec<(String, PageSession)>>,
 }
 
 impl Device {
@@ -173,7 +177,7 @@ impl Device {
             recover_within,
             command_within,
             demo,
-            spent_tabs: parking_lot::Mutex::default(),
+            login_tabs: parking_lot::Mutex::default(),
         }
     }
 
