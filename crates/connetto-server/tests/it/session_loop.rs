@@ -117,7 +117,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loopback_session_full_lifecycle() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let config = SessionConfig::new().with_initial_credits(1);
@@ -127,14 +127,16 @@ async fn loopback_session_full_lifecycle() {
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_session(config)
     .build();
 
     // A separate catalog-driven applier standing in for the client's local store.
-    let applier = Materializer::builder(PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build client applier");
     let mut replica = client_replica();
@@ -291,7 +293,7 @@ async fn a_long_subscription_label_counts_against_the_send_budget() {
 /// Subscribe as `label` under a `budget`-byte send budget with one credit, which the snapshot spends, and assert the second queued patch closes the connection.
 async fn closes_at_send_budget(label: &str, budget: u64) {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let config = SessionConfig::new()
@@ -303,8 +305,10 @@ async fn closes_at_send_budget(label: &str, budget: u64) {
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_session(config)
     .build();
@@ -533,7 +537,7 @@ fn reading_replica() -> SqliteConnection {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loopback_session_composite_key_sync() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(READINGS_PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(READINGS_PG_DDL))
         .build()
         .expect("build materializer");
     let manager = ManagerBuilder::new(
@@ -542,12 +546,14 @@ async fn loopback_session_composite_key_sync() {
         RosterAuth::granting("client-ck", crate::served_tables(READINGS_PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), READINGS_PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(READINGS_PG_DDL),
+        ),
     )
     .build();
 
-    let applier = Materializer::builder(READINGS_PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(READINGS_PG_DDL))
         .build()
         .expect("build client applier");
     let mut replica = reading_replica();
@@ -699,7 +705,7 @@ async fn loopback_session_composite_key_sync() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mismatched_protocol_version_is_told_and_ends_the_run() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let manager = ManagerBuilder::new(
@@ -708,8 +714,10 @@ async fn a_mismatched_protocol_version_is_told_and_ends_the_run() {
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
 
@@ -754,7 +762,7 @@ async fn a_handshake_at_another_major_is_refused_with_both_majors() {
     let fixture = Fixture::acquire().await;
     let server_major = Major::new(2).expect("two is a major");
     let manager = || {
-        let materializer = Materializer::builder(PG_DDL)
+        let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer");
         ManagerBuilder::new(
@@ -763,8 +771,10 @@ async fn a_handshake_at_another_major_is_refused_with_both_majors() {
             RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
             Arc::new(TestGrantChecker),
             NoConnector,
-            pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-                .expect("build write target"),
+            pg_write_target::<ConnettoDefaults>(
+                fixture.admin().clone(),
+                connetto_test_harness::catalog(PG_DDL),
+            ),
         )
         .with_session(SessionConfig::new().with_schema_major(Some(server_major)))
         .build()

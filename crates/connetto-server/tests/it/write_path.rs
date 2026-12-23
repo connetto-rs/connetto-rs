@@ -174,12 +174,14 @@ async fn write_path_applies_conflicts_and_dedups() {
     let fixture = Fixture::acquire().await;
     seed_notes(&fixture).await;
 
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(writable_catalog())
         .build()
         .expect("build materializer");
-    let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-        .expect("build write target");
+    let target = pg_write_target::<ConnettoDefaults>(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(PG_DDL),
+    );
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
@@ -299,12 +301,14 @@ async fn write_path_rejects_unauthorized() {
     let fixture = Fixture::acquire().await;
     seed_notes(&fixture).await;
 
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(writable_catalog())
         .build()
         .expect("build materializer");
-    let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-        .expect("build write target");
+    let target = pg_write_target::<ConnettoDefaults>(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(PG_DDL),
+    );
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
@@ -343,12 +347,14 @@ async fn the_writer_frontier_survives_a_reconnect_reusing_the_session() {
     let fixture = Fixture::acquire().await;
     seed_notes(&fixture).await;
 
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(writable_catalog())
         .build()
         .expect("build materializer");
-    let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-        .expect("build write target");
+    let target = pg_write_target::<ConnettoDefaults>(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(PG_DDL),
+    );
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
@@ -510,7 +516,7 @@ fn writing_manager(
     config: SessionConfig,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_write_catalog(writable_catalog())
             .build()
             .expect("build materializer"),
@@ -518,7 +524,7 @@ fn writing_manager(
         RosterAuth::granting("writer", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool.clone(), PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool.clone(), connetto_test_harness::catalog(PG_DDL)),
     )
     .with_session(config)
     .build()

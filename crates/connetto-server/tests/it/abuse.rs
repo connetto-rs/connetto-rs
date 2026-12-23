@@ -279,15 +279,17 @@ where
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         KeyedSnapshot,
         auth,
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_guard(Arc::clone(guard))
     .build();

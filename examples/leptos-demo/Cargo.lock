@@ -67,7 +67,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1384d3fe1eecb464229fcf6eebb72306591c56bf27b373561489458a7c73027d"
 dependencies = [
  "futures",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen-futures",
 ]
 
@@ -448,7 +448,7 @@ checksum = "a9dbbdc4b4d349732bc6690de10a9de952bd39ba6a065c586e26600b6b0b91f5"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -498,7 +498,7 @@ dependencies = [
  "sqlite-wasm-rs",
  "sqlparser",
  "sqlparser-walk",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "uuid",
@@ -523,7 +523,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -554,7 +554,7 @@ dependencies = [
  "rosetta-uuid",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "uuid",
  "wasm-bindgen",
@@ -580,7 +580,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "url",
  "wasm-bindgen",
@@ -600,7 +600,7 @@ dependencies = [
  "fastcdc",
  "getrandom 0.3.4",
  "iroh-io",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "zstd",
 ]
 
@@ -642,7 +642,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e22f434183e505bfe6f6ee31beda3991a24ede2"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#78c5c4dbae8320bb8b2c8bb2624eb9e6b03997f2"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -681,7 +681,7 @@ dependencies = [
  "sql-traits",
  "sqlparser",
  "sqlparser-walk",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "toml 0.8.23",
 ]
 
@@ -709,7 +709,7 @@ dependencies = [
  "sqlite-diff-rs",
  "sqlite-wasm-rs",
  "sqlite-wasm-vfs",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -990,7 +990,7 @@ dependencies = [
  "diesel",
  "diesel-builders-derive",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tuplities",
  "typenum",
 ]
@@ -1022,7 +1022,7 @@ dependencies = [
  "diesel",
  "libsqlite3-sys",
  "sqlite-wasm-rs",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1360,7 +1360,7 @@ dependencies = [
  "multi_ranged",
  "num-traits",
  "rand 0.10.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1761,7 +1761,7 @@ dependencies = [
  "js-sys",
  "sealed 0.6.0",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -1934,7 +1934,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "windows-link 0.100.0",
 ]
 
@@ -2054,7 +2054,7 @@ dependencies = [
  "server_fn",
  "slotmap",
  "tachys",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "throw_error",
  "typed-builder",
  "typed-builder-macro",
@@ -2073,7 +2073,7 @@ dependencies = [
  "config",
  "regex",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "typed-builder",
 ]
 
@@ -2418,7 +2418,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62ab5d66e0b5838b06db54cc27d1061959725ad3ca240f26daa4a055038b4429"
 dependencies = [
  "num-traits",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2515,7 +2515,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed0423ff9973dea4d6bd075934fdda86ebb8c05bdf9d6b0507067d4a1226371d"
 dependencies = [
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2620,7 +2620,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#755bf983fa0b4d5a1f7d68a924885b7599f4e41c"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#ad21ea86f6c54fc1edb9453d2ec61cd80cdfb15c"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2631,13 +2631,13 @@ dependencies = [
  "sqlparser-plpgsql",
  "sqlstate",
  "stacker",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#755bf983fa0b4d5a1f7d68a924885b7599f4e41c"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#ad21ea86f6c54fc1edb9453d2ec61cd80cdfb15c"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -2812,9 +2812,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
+checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
 name = "quine-mc_cluskey"
@@ -2836,7 +2836,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "web-time",
@@ -2858,7 +2858,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3029,7 +3029,7 @@ dependencies = [
  "send_wrapper",
  "serde",
  "slotmap",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "web-sys",
 ]
 
@@ -3253,7 +3253,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3267,7 +3267,7 @@ dependencies = [
  "proc-macro2-diagnostics",
  "quote",
  "syn 3.0.10",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3557,7 +3557,7 @@ checksum = "f3faaf9e727533a19351a43cc5a8de957372163c7d35cc48c90b75cdda13c352"
 dependencies = [
  "percent-encoding",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3613,7 +3613,7 @@ dependencies = [
  "serde_json",
  "serde_qs",
  "server_fn_macro_default",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "throw_error",
  "url",
  "wasm-bindgen",
@@ -3746,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#2b4a2fca89ad5dbf2d2b44c8b7fcf233835e7392"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#e8632bb85ef7c245c920ad9c4239200943803513"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3761,7 +3761,7 @@ dependencies = [
  "sqlparser-walk",
  "sqlstate",
  "stacker",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "unicode-normalization",
  "yoke",
 ]
@@ -3773,7 +3773,7 @@ source = "git+https://github.com/connetto-rs/sql-values?branch=main#7f566cbb8c67
 dependencies = [
  "jiff 0.2.46",
  "sqlstate",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3795,7 +3795,7 @@ source = "git+https://github.com/connetto-rs/sqlite-diff-rs?branch=main#82bd5e4e
 dependencies = [
  "hashbrown",
  "indexmap",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3821,7 +3821,7 @@ dependencies = [
  "futures-util",
  "js-sys",
  "rsqlite-vfs",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -3853,13 +3853,13 @@ dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-walk",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#484130a12b6509eca0a6b3aa98b4cd68fc7110ac"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f78255aaef8b6e28152171b3436955026004a468"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3878,7 +3878,7 @@ dependencies = [
  "sqlparser",
  "sqlparser-walk",
  "sqlstate",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3891,7 +3891,7 @@ dependencies = [
  "sqlparser-plpgsql",
  "sqlparser-walk",
  "sqlstate",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4039,11 +4039,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -4059,9 +4059,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4506,9 +4506,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -4520,9 +4520,9 @@ dependencies = [
 
 [[package]]
 name = "uuid-rng-internal"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891a3375e8b02e4d8c6f211681910001fdca919f8ab73a3484d2342741cd9c45"
+checksum = "d90d96a7f8195eef73b28dbfe2934da0b4c8b605407bf8c6abd58d7e00ed68cb"
 dependencies = [
  "getrandom 0.4.4",
 ]
@@ -4535,7 +4535,7 @@ checksum = "38cb71208f92e719bc7afce4a9eb058b9601e2e31cca79d9e91236c668759738"
 dependencies = [
  "diesel",
  "diesel-builders",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -5111,9 +5111,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.10.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
@@ -5159,9 +5159,9 @@ dependencies = [
 
 [[package]]
 name = "zstd-sys"
-version = "2.2.0+zstd.1.6.0"
+version = "2.2.1+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
 dependencies = [
  "cc",
  "pkg-config",

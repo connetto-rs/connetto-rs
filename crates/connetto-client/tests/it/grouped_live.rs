@@ -66,7 +66,7 @@ fn manager(fixture: &Fixture) -> Arc<Manager> {
         AbuseConfig::default(),
     ));
     let pool = fixture.admin().clone();
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
         .build()
@@ -74,12 +74,13 @@ fn manager(fixture: &Fixture) -> Arc<Manager> {
     let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
         materializer,
-        PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(PG_DDL))
+            .expect("snapshot source"),
         // A grouped count is global, so the row policy never sees it.
         RosterAuth::granting("token", tables),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<ConnettoDefaults>(pool, PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(PG_DDL)),
     )
     .with_guard(guard)
     .build()

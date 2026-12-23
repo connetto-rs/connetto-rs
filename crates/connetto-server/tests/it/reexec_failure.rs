@@ -52,16 +52,17 @@ fn full_manager(
     write_pool: Pool<AsyncPgConnection>,
 ) -> Arc<Manager> {
     ManagerBuilder::new(
-        Materializer::builder(catalog_ddl)
+        Materializer::builder(connetto_test_harness::catalog(catalog_ddl))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_read_connector(PgReadConnector::with_session_setup(connector_pool.clone()))
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(snapshot_pool, schema_ddl).expect("snapshot source"),
+        PgSnapshotSource::new(snapshot_pool, connetto_test_harness::catalog(schema_ddl))
+            .expect("snapshot source"),
         auth,
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(connector_pool),
-        pg_write_target::<ConnettoDefaults>(write_pool, schema_ddl).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(write_pool, connetto_test_harness::catalog(schema_ddl)),
     )
     .with_guard(guard)
     .build()

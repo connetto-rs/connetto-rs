@@ -109,9 +109,8 @@ fn upserted_ids(patchset_zstd: &[u8]) -> std::collections::BTreeSet<i64> {
 }
 
 fn served_tables(catalog_sql: &str) -> std::sync::Arc<[subql::TableId]> {
-    let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_sql)
-        .expect("test catalog");
-    connetto_test_harness::served_tables(&catalog)
+    let catalog = connetto_test_harness::catalog(catalog_sql);
+    connetto_test_harness::served_tables(catalog.as_ref())
 }
 
 mod abuse;

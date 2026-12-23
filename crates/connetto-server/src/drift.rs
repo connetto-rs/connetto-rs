@@ -18,23 +18,21 @@ use sqlparser::parser::Parser;
 use subql::backend::Postgres;
 use subql::drift::PgLiveCatalog;
 use subql::{
-    BlockingLiveReader, DatabaseLike, DriftGuard, DriftGuardError, DriftSignal, Incompatibility,
-    ParserDB, PgRelation, PgStreamingCdcSource, PgStreamingConfig, RefusalView, RefusedTables,
-    TableId, TokioTimer,
+    BlockingLiveReader, DriftGuard, DriftGuardError, DriftSignal, Incompatibility,
+    PgDieselDatabase, PgRelation, PgStreamingCdcSource, PgStreamingConfig, RefusalView,
+    RefusedTables, TableId, TokioTimer,
 };
 use thiserror::Error;
 
-use crate::rules::LiveDatabase;
-
 /// The change source every connect builds, the stream behind subql's guard.
 pub type GuardedSource =
-    DriftGuard<PgStreamingCdcSource, ParserDB, BlockingLiveReader<PgLiveCatalog>, TokioTimer>;
+    DriftGuard<PgStreamingCdcSource, BlockingLiveReader<PgLiveCatalog>, TokioTimer>;
 
 /// Why a guarded source could not be built.
 #[derive(Debug, Error)]
 pub enum GuardConnectError {
-    /// The catalog DDL did not parse.
-    #[error("parsing catalog DDL: {0}")]
+    /// The declared tables could not be listed, or the catalog lacks the rules marker.
+    #[error("guard catalog: {0}")]
     Catalog(String),
     /// The CDC stream would not open.
     #[error("opening the CDC stream: {0}")]
@@ -47,27 +45,31 @@ pub enum GuardConnectError {
     Guard(String),
 }
 
-/// The engine catalog every guard of a server judges, parsed once.
+/// The catalog every guard of a server judges, and the tables it judges.
 pub struct GuardCatalog {
-    catalog: ParserDB,
+    catalog: Arc<PgDieselDatabase>,
     judged: BTreeSet<TableId>,
 }
 
 impl GuardCatalog {
-    /// Parse the engine catalog `ddl`.
+    /// Judge the tables of `catalog` that `engine_ddl` declares.
     ///
     /// # Errors
     ///
-    /// [`GuardConnectError::Catalog`] when `ddl` does not parse.
-    pub fn parse(ddl: &str) -> Result<Self, GuardConnectError> {
-        let catalog = guard_catalog(ddl)?;
-        let judged = judged_tables(&catalog);
+    /// [`GuardConnectError::Catalog`] when `engine_ddl` does not parse.
+    pub fn new(
+        catalog: Arc<PgDieselDatabase>,
+        engine_ddl: &str,
+    ) -> Result<Self, GuardConnectError> {
+        let declared = connetto_translate::schema_tables(engine_ddl)
+            .map_err(|error| GuardConnectError::Catalog(error.to_string()))?;
+        let judged = judged_tables(&catalog, &declared);
         Ok(Self { catalog, judged })
     }
 
-    /// The parsed catalog.
+    /// The judged catalog.
     #[must_use]
-    pub const fn catalog(&self) -> &ParserDB {
+    pub const fn catalog(&self) -> &Arc<PgDieselDatabase> {
         &self.catalog
     }
 }
@@ -84,13 +86,13 @@ pub async fn connect_guarded(
     publication: &str,
     interval: Option<Duration>,
 ) -> Result<PendingGuard, GuardConnectError> {
-    let inner = PgStreamingCdcSource::connect(config, guard.catalog.clone())
+    let inner = PgStreamingCdcSource::connect(config, PgDieselDatabase::clone(&guard.catalog))
         .await
         .map_err(|err| GuardConnectError::Open(err.to_string()))?;
     let (reader, rules) = read_rules_for(&guard.catalog, database_url, publication).await?;
     Ok(PendingGuard {
         inner,
-        catalog: guard.catalog.clone(),
+        catalog: Arc::clone(&guard.catalog),
         judged: guard.judged.clone(),
         reader,
         rules,
@@ -101,17 +103,17 @@ pub async fn connect_guarded(
 /// A connected stream whose live rules must be followed before its guard starts.
 pub struct PendingGuard {
     inner: PgStreamingCdcSource,
-    catalog: ParserDB,
+    catalog: Arc<PgDieselDatabase>,
     judged: BTreeSet<TableId>,
     reader: BlockingLiveReader<PgLiveCatalog>,
-    rules: subql::LiveRules<LiveDatabase>,
+    rules: subql::LiveRules,
     interval: Option<Duration>,
 }
 
 impl PendingGuard {
     /// The baseline read on this connection.
     #[must_use]
-    pub const fn rules(&self) -> &subql::LiveRules<LiveDatabase> {
+    pub const fn rules(&self) -> &subql::LiveRules {
         &self.rules
     }
 
@@ -120,14 +122,14 @@ impl PendingGuard {
     /// # Errors
     /// Returns the stream or live schema failure.
     pub async fn start(self) -> Result<GuardedSource, GuardConnectError> {
-        let marker = subql::catalog_helpers::table_id::<Postgres, _>(
+        let marker = subql::catalog_helpers::table_id::<Postgres>(
             &self.catalog,
             crate::epoch::POLICY_CHANGES_TABLE,
         )
         .ok_or_else(|| GuardConnectError::Catalog("rules marker is absent".to_owned()))?;
         DriftGuard::new(
             self.inner,
-            self.catalog,
+            Arc::unwrap_or_clone(self.catalog),
             Some(self.judged),
             self.reader,
             self.interval,
@@ -147,23 +149,17 @@ pub(crate) async fn read_rules(
     guard: &GuardCatalog,
     database_url: &str,
     publication: &str,
-) -> Result<subql::LiveRules<LiveDatabase>, GuardConnectError> {
+) -> Result<subql::LiveRules, GuardConnectError> {
     read_rules_for(&guard.catalog, database_url, publication)
         .await
         .map(|(_, rules)| rules)
 }
 
 async fn read_rules_for(
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     database_url: &str,
     publication: &str,
-) -> Result<
-    (
-        BlockingLiveReader<PgLiveCatalog>,
-        subql::LiveRules<LiveDatabase>,
-    ),
-    GuardConnectError,
-> {
+) -> Result<(BlockingLiveReader<PgLiveCatalog>, subql::LiveRules), GuardConnectError> {
     let url = database_url.to_owned();
     let connection = tokio::task::spawn_blocking(move || diesel::PgConnection::establish(&url))
         .await
@@ -176,15 +172,11 @@ async fn read_rules_for(
     Ok((reader, rules))
 }
 
-fn guard_catalog(ddl: &str) -> Result<ParserDB, GuardConnectError> {
-    ParserDB::parse(&PostgreSqlDialect {}, ddl)
-        .map_err(|error| GuardConnectError::Catalog(format!("{error:?}")))
-}
-
-/// Every catalog table but the connetto-schema tables its publication leaves
-/// out on purpose, which the server writes and never streams.
-fn judged_tables(catalog: &ParserDB) -> BTreeSet<TableId> {
-    let id = |name: &str| subql::catalog_helpers::table_id::<Postgres, _>(catalog, name);
+/// Every `declared` table of the catalog but the connetto-schema tables its
+/// publication leaves out on purpose, which the server writes and never
+/// streams.
+fn judged_tables(catalog: &PgDieselDatabase, declared: &[String]) -> BTreeSet<TableId> {
+    let id = |name: &str| subql::catalog_helpers::table_id::<Postgres>(catalog, name);
     let published: BTreeSet<TableId> = connetto_schema_sync::PUBLISHED_TABLES
         .iter()
         .filter_map(|name| id(name))
@@ -194,9 +186,9 @@ fn judged_tables(catalog: &ParserDB) -> BTreeSet<TableId> {
         .filter_map(|name| id(name))
         .filter(|table| !published.contains(table))
         .collect();
-    (0..)
-        .zip(catalog.tables())
-        .map(|(table, _)| table)
+    declared
+        .iter()
+        .filter_map(|name| id(name))
         .filter(|table| !unpublished.contains(table))
         .collect()
 }
@@ -222,23 +214,23 @@ fn schema_table_names() -> &'static [String] {
 /// only a test drives, yields items connetto has no use for.
 pub trait StreamSignal: Send {
     /// The drift signal this item carries, if any.
-    fn drift(self) -> Option<DriftSignal<LiveDatabase>>;
+    fn drift(self) -> Option<DriftSignal>;
 }
 
-impl StreamSignal for DriftSignal<LiveDatabase> {
-    fn drift(self) -> Option<DriftSignal<LiveDatabase>> {
+impl StreamSignal for DriftSignal {
+    fn drift(self) -> Option<DriftSignal> {
         Some(self)
     }
 }
 
 impl StreamSignal for PgRelation {
-    fn drift(self) -> Option<DriftSignal<LiveDatabase>> {
+    fn drift(self) -> Option<DriftSignal> {
         None
     }
 }
 
 impl StreamSignal for core::convert::Infallible {
-    fn drift(self) -> Option<DriftSignal<LiveDatabase>> {
+    fn drift(self) -> Option<DriftSignal> {
         match self {}
     }
 }
@@ -337,9 +329,7 @@ pub fn weakens_identity(reasons: &[Incompatibility]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{guard_catalog, judged_tables};
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::ParserDB;
+    use super::judged_tables;
     use subql::backend::Postgres;
     use subql::catalog_helpers::table_id;
 
@@ -348,8 +338,8 @@ mod tests {
         let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE TABLE public.documents (id INTEGER PRIMARY KEY);",
         );
-        let guarded = guard_catalog(&documents).expect("guard catalog");
-        assert!(table_id::<Postgres, _>(&guarded, "connetto_settlements").is_some());
+        let guarded = connetto_test_harness::catalog(&documents);
+        assert!(table_id::<Postgres>(&guarded, "connetto_settlements").is_some());
     }
 
     #[test]
@@ -357,8 +347,8 @@ mod tests {
         let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE SCHEMA writer_drift; CREATE TABLE writer_drift.app_settled (writer BIGINT, seq BIGINT, PRIMARY KEY (writer, seq));",
         );
-        let guarded = guard_catalog(&documents).expect("guard catalog");
-        assert!(table_id::<Postgres, _>(&guarded, "writer_drift.app_settled").is_some());
+        let guarded = connetto_test_harness::catalog(&documents);
+        assert!(table_id::<Postgres>(&guarded, "writer_drift.app_settled").is_some());
     }
 
     #[test]
@@ -366,9 +356,10 @@ mod tests {
         let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE TABLE public.documents (id INTEGER PRIMARY KEY);",
         );
-        let catalog = guard_catalog(&documents).expect("guard catalog");
-        let judged = judged_tables(&catalog);
-        let id = |name: &str| table_id::<Postgres, _>(&catalog, name).expect(name);
+        let catalog = connetto_test_harness::catalog(&documents);
+        let declared = connetto_translate::schema_tables(&documents).expect("declared tables");
+        let judged = judged_tables(&catalog, &declared);
+        let id = |name: &str| table_id::<Postgres>(&catalog, name).expect(name);
         for table in ["public.documents", "connetto_writers", "app_installations"] {
             assert!(judged.contains(&id(table)), "{table} is published");
         }
@@ -386,18 +377,18 @@ mod tests {
         let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE TABLE public.zebra (id INTEGER PRIMARY KEY); CREATE TABLE public.apple (id INTEGER PRIMARY KEY);",
         );
-        let original = ParserDB::parse(&PostgreSqlDialect {}, &documents).expect("catalog");
-        let guarded = guard_catalog(&documents).expect("guard catalog");
+        let original = connetto_test_harness::catalog(&documents);
+        let guarded = connetto_test_harness::catalog(&documents);
         for table in [
             "public.zebra",
             "public.apple",
             crate::epoch::POLICY_CHANGES_TABLE,
         ] {
             assert_eq!(
-                table_id::<Postgres, _>(&original, table),
-                table_id::<Postgres, _>(&guarded, table)
+                table_id::<Postgres>(&original, table),
+                table_id::<Postgres>(&guarded, table)
             );
         }
-        assert!(table_id::<Postgres, _>(&guarded, crate::epoch::POLICY_CHANGES_TABLE).is_some());
+        assert!(table_id::<Postgres>(&guarded, crate::epoch::POLICY_CHANGES_TABLE).is_some());
     }
 }

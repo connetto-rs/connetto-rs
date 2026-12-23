@@ -32,8 +32,11 @@ async fn serve(fixture: &Fixture) -> Server {
         .await;
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).
-    let snapshot = PgSnapshotSource::from_ddl(fixture.admin().clone(), &engine_ddl(PG_DDL))
-        .expect("snapshot source");
+    let snapshot = PgSnapshotSource::new(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
+    )
+    .expect("snapshot source");
     let tables = connetto_test_harness::served_tables(
         connetto_server::RowSource::<String>::catalog(&snapshot),
     );

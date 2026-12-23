@@ -7,7 +7,9 @@ use connetto_core::{CallerKind, KindRoles, quote_ident};
 use sql_traits::prelude::RoleLike;
 use sqlite_diff_rs::SimpleTable;
 use subql::backend::{Pg18, Postgres};
-use subql::{CatalogError, ColumnId, DatabaseLike, TableId, catalog_helpers};
+use subql::{
+    CatalogError, ColumnId, DatabaseLike as _, PgDieselDatabase, TableId, catalog_helpers,
+};
 
 use crate::kind_grants::KindGrants;
 use crate::materializer::MaterializerError;
@@ -50,11 +52,11 @@ impl CatalogShapes {
     /// # Errors
     ///
     /// [`CatalogError`] when the catalog cannot name one of a table's columns.
-    pub(crate) fn of<DB: DatabaseLike>(catalog: &DB) -> Result<Self, CatalogError> {
+    pub(crate) fn of(catalog: &PgDieselDatabase) -> Result<Self, CatalogError> {
         let tables = (0..)
             .zip(catalog.tables())
             .map(|(table_id, _)| {
-                let shape = catalog_helpers::simple_table::<Pg18, _>(catalog, table_id)?;
+                let shape = catalog_helpers::simple_table::<Pg18>(catalog, table_id)?;
                 let select_list = shape
                     .column_names()
                     .iter()
@@ -74,7 +76,7 @@ impl CatalogShapes {
     /// These shapes, knowing the columns each kind's client copy shows, as
     /// [`shown_columns`] reads them from `catalog`.
     #[must_use]
-    pub(crate) fn showing<DB: DatabaseLike>(mut self, catalog: &DB, roles: &KindRoles) -> Self {
+    pub(crate) fn showing(mut self, catalog: &PgDieselDatabase, roles: &KindRoles) -> Self {
         for ((kind, table_id), columns) in shown_columns(catalog, roles) {
             let Some(table) = usize::try_from(table_id)
                 .ok()
@@ -167,13 +169,13 @@ impl CatalogShapes {
     ///
     /// [`MaterializerError::SchemaMismatch`] when the catalog holds no such
     /// table.
-    pub(crate) fn select_list_named<DB: DatabaseLike>(
+    pub(crate) fn select_list_named(
         &self,
-        catalog: &DB,
+        catalog: &PgDieselDatabase,
         table: &str,
         kind: Option<CallerKind>,
     ) -> Result<&Arc<str>, MaterializerError> {
-        catalog_helpers::table_id::<Postgres, _>(catalog, table)
+        catalog_helpers::table_id::<Postgres>(catalog, table)
             .map(|table_id| match kind {
                 Some(kind) => self.select_list_for(kind, table_id),
                 None => self.select_list(table_id),
@@ -195,7 +197,7 @@ pub(crate) type ShownColumns = HashMap<(CallerKind, TableId), Arc<[ColumnId]>>;
 /// `catalog`, whose roles document the client copies are translated from,
 /// where it may read some columns and not all. A kind whose role the catalog
 /// does not declare shows every column.
-pub(crate) fn shown_columns<DB: DatabaseLike>(catalog: &DB, roles: &KindRoles) -> ShownColumns {
+pub(crate) fn shown_columns(catalog: &PgDieselDatabase, roles: &KindRoles) -> ShownColumns {
     let grants = KindGrants::of(catalog, catalog, roles);
     let mut shown = ShownColumns::new();
     for kind in CallerKind::ALL {

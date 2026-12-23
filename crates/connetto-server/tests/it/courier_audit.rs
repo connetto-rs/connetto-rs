@@ -23,8 +23,7 @@ use connetto_test_harness::{
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, bb8::Pool};
 use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::{ParserDB, PgStreamingCdcSource, PgStreamingConfig};
+use subql::{PgStreamingCdcSource, PgStreamingConfig};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -85,20 +84,23 @@ impl Harness {
             let reads = isolated_pool(fixture.admin_url()).await;
             let receipts_pool = isolated_pool(fixture.admin_url()).await;
             let manager = ManagerBuilder::new(
-                Materializer::builder(&ddl)
+                Materializer::builder(connetto_test_harness::catalog(&ddl))
                     .with_write_catalog(writable_catalog())
                     .with_read_connector(PgReadConnector::with_session_setup(reads.clone()))
                     .build()
                     .expect("build audit materializer"),
-                PgSnapshotSource::from_ddl(pool.clone(), &ddl).expect("snapshot source"),
+                PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(&ddl))
+                    .expect("snapshot source"),
                 RosterAuth::granting("alice", crate::served_tables(&ddl))
                     .and("bob")
                     .and("mallory")
                     .and_the_unnamed_caller(),
                 Arc::new(TestGrantChecker),
                 PgReadConnector::with_session_setup(reads.clone()),
-                pg_write_target::<ConnettoDefaults>(receipts_pool.clone(), &ddl)
-                    .expect("write target"),
+                pg_write_target::<ConnettoDefaults>(
+                    receipts_pool.clone(),
+                    connetto_test_harness::catalog(&ddl),
+                ),
             )
             .build();
             let (events, reconnects) = mpsc::unbounded_channel();
@@ -124,12 +126,11 @@ impl Harness {
                                     .await
                                     .expect("stream permit")
                                     .forget();
-                                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
-                                    .map_err(|err| format!("{err:?}"))?;
+                                let catalog = connetto_test_harness::catalog(&ddl);
                                 let source = PgStreamingCdcSource::connect(
                                     PgStreamingConfig::new(url, SLOT, PUBLICATION)
                                         .start(resume.get()),
-                                    catalog,
+                                    subql::PgDieselDatabase::clone(&catalog),
                                 )
                                 .await
                                 .map_err(|err| err.to_string())?;

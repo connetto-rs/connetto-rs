@@ -35,8 +35,7 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::{ParserDB, PgStreamingCdcSource, PgStreamingConfig};
+use subql::{PgStreamingCdcSource, PgStreamingConfig};
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -197,18 +196,20 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
 
     let catalog = catalog_ddl();
     let manager = ManagerBuilder::new(
-        Materializer::builder(&catalog)
+        Materializer::builder(connetto_test_harness::catalog(&catalog))
             .build()
             .expect("build materializer"),
         EmptySnapshot,
         RosterAuth::granting("reader", crate::served_tables(&catalog)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), &catalog)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(&catalog),
+        ),
     )
     .build();
-    let applier = Materializer::builder(&catalog)
+    let applier = Materializer::builder(connetto_test_harness::catalog(&catalog))
         .build()
         .expect("build applier");
     let mut replica = client_replica();
@@ -255,10 +256,9 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
         let connect = |resume: ResumePoint| {
             let (url, catalog) = (url.clone(), ingest_catalog.clone());
             async move {
-                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &catalog)
-                    .map_err(|err| format!("{err:?}"))?;
+                let catalog = connetto_test_harness::catalog(&catalog);
                 let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
-                PgStreamingCdcSource::connect(config, catalog)
+                PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog))
                     .await
                     .map_err(|err| err.to_string())
             }

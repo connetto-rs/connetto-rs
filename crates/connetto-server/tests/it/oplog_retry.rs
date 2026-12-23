@@ -64,16 +64,17 @@ fn manager_with_log(
     write_pool: Pool<AsyncPgConnection>,
 ) -> Arc<Manager> {
     ManagerBuilder::new(
-        Materializer::builder(DDL)
+        Materializer::builder(connetto_test_harness::catalog(DDL))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_read_connector(PgReadConnector::with_session_setup(connector_pool.clone()))
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(snapshot_pool, DDL).expect("snapshot source"),
+        PgSnapshotSource::new(snapshot_pool, connetto_test_harness::catalog(DDL))
+            .expect("snapshot source"),
         RosterAuth::granting("reader", crate::served_tables(DDL)).and("watcher"),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(connector_pool),
-        pg_write_target::<ConnettoDefaults>(write_pool, DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(write_pool, connetto_test_harness::catalog(DDL)),
     )
     .with_guard(guard)
     .with_oplog(log)
@@ -285,7 +286,9 @@ async fn assert_quiet(client: &mut Client) {
 
 /// The ids the live patch put into the replica.
 fn replica_ids(live: &connetto_core::messages::LivePatch) -> Vec<i64> {
-    let applier = Materializer::builder(DDL).build().expect("build applier");
+    let applier = Materializer::builder(connetto_test_harness::catalog(DDL))
+        .build()
+        .expect("build applier");
     let mut replica = SqliteConnection::establish(":memory:").expect("open sqlite");
     sql_query(SQLITE_DDL)
         .execute(&mut replica)

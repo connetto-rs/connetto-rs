@@ -6,8 +6,8 @@ use std::io;
 use connetto_core::loopback;
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::transport::LoopbackTransport;
-use connetto_test_harness::Fixture;
 use connetto_test_harness::change_feed::ChangeFeed;
+use connetto_test_harness::{Fixture, catalog, ids};
 use subql::visibility::{RowView, RowWrite, VisibilityPolicy};
 
 use super::tests::SessionPolicy;
@@ -179,7 +179,7 @@ async fn handshake(client: &mut LoopbackTransport, cursor: Cursor) {
             Handshake::new(PROTOCOL_VERSION, "cursor-lock")
                 .with_grant(connetto_core::messages::Grant::new(format!(
                     "user:{}",
-                    connetto_test_harness::ids::user("gone")
+                    ids::user("gone")
                 )))
                 .with_cursor(cursor)
                 .with_cursor_subjects(core::iter::empty::<&str>()),
@@ -203,19 +203,20 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
         .expect("the fixture starts before its deadline");
     Box::pin(tokio::time::timeout(Duration::from_secs(90), async {
         let gate = Arc::new(PermissionGate::default());
-        let materializer = Materializer::builder(DDL).build().expect("materializer");
-        let policy = SessionPolicy::new(materializer.catalog(), Some("gone"));
+        let materializer = Materializer::builder(catalog(DDL))
+            .build()
+            .expect("materializer");
+        let policy = SessionPolicy::new(materializer.catalog().as_ref(), Some("gone"));
         let manager = ManagerBuilder::new(
             materializer,
-            PgSnapshotSource::from_ddl(fixture.admin().clone(), DDL).expect("snapshot source"),
+            PgSnapshotSource::new(fixture.admin().clone(), catalog(DDL)).expect("snapshot source"),
             GatedAuthorization {
                 roster: policy,
                 gate: Arc::clone(&gate),
             },
             Arc::new(TestGrantChecker),
             NoConnector,
-            pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL)
-                .expect("write target"),
+            pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), catalog(DDL)),
         )
         .build();
         let mut feed = ChangeFeed::default();
@@ -267,10 +268,7 @@ async fn revocation_interrupts_a_replay_waiting_for_the_cursor_lock() {
         assert!(
             manager
                 .close_session(
-                    SessionId::from_token_hash(&format!(
-                        "user:{}",
-                        connetto_test_harness::ids::user("gone")
-                    )),
+                    SessionId::from_token_hash(&format!("user:{}", ids::user("gone"))),
                     FatalErrorReason::SessionRevoked
                 )
                 .await

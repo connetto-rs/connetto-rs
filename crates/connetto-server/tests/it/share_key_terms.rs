@@ -58,7 +58,7 @@ async fn manager_reading(fixture: &Fixture, clock: &ExpiryClock, reads: TierLimi
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     );
-    let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(schema.documents())
+    let rules = connetto_test_harness::document_rules::<ConnettoDefaults>(schema.documents())
         .expect("membership rules");
     let catalog = schema.catalog::<ConnettoDefaults>().expect("catalog");
     let watchers = connetto_server::WatcherContext::new(
@@ -69,21 +69,27 @@ async fn manager_reading(fixture: &Fixture, clock: &ExpiryClock, reads: TierLimi
     let authorization = connetto_server::Authorization::new(&rules, fixture.admin().clone())
         .expect("authorization");
     ManagerBuilder::new(
-        Materializer::builder(&catalog)
+        Materializer::builder(connetto_test_harness::catalog(&catalog))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_deployment(rules.deployment().clone())
             .with_policy_reach(Arc::new(authorization.clone()))
             .with_caller(caller_mapping())
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(fixture.admin().clone(), &catalog)
-            .expect("snapshot source")
-            .with_kind_roles(connetto_core::KindRoles::default())
-            .with_publication(PUBLICATION),
+        PgSnapshotSource::new(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(&catalog),
+        )
+        .expect("snapshot source")
+        .with_kind_roles(connetto_core::KindRoles::default())
+        .with_publication(PUBLICATION),
         authorization,
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(DDL),
+        ),
     )
     .with_watchers(watchers)
     .with_session(clock.session_config())

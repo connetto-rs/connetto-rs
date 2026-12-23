@@ -17,9 +17,7 @@ use diesel_async::{
     AsyncConnection, AsyncPgConnection, RunQueryDsl,
     pooled_connection::{AsyncDieselConnectionManager, bb8::Pool},
 };
-use testcontainers::core::WaitFor;
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use pg_diesel::test_support::{Lease, Pool as ClusterPool};
 
 pub fn user(name: &str) -> rosetta_uuid::Uuid {
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
@@ -315,7 +313,7 @@ pub const FIXTURE_STMTS_BOT_LIST: &[&str] = &[
 ];
 
 pub struct Pg {
-    pub _container: ContainerAsync<GenericImage>,
+    _lease: parking_lot::Mutex<Lease>,
     pub url_admin: String,
     pub url_reader: String,
 }
@@ -325,43 +323,38 @@ impl Pg {
         Self::start_with_fixture_stmts(FIXTURE_STMTS).await
     }
 
-    /// Starts a container whose `connetto_visible_files` relies on RLS alone.
+    /// Leases a cluster whose `connetto_visible_files` relies on RLS alone.
     pub async fn start_rls_only() -> Self {
         Self::start_with_fixture_stmts(FIXTURE_STMTS_RLS_ONLY).await
     }
 
-    /// Starts a container whose policy reads the packed subjects beside the identity.
+    /// Leases a cluster whose policy reads the packed subjects beside the identity.
     pub async fn start_with_subjects() -> Self {
         Self::start_with_fixture_stmts(FIXTURE_STMTS_SUBJECTS).await
     }
 
-    /// Starts a container whose policy reads the deployment's own identity setting.
+    /// Leases a cluster whose policy reads the deployment's own identity setting.
     pub async fn start_with_own_setting() -> Self {
         Self::start_with_fixture_stmts(FIXTURE_STMTS_OWN_SETTING).await
     }
 
-    /// Starts a container whose metadata table the bot cap holds (R91).
+    /// Leases a cluster whose metadata table the bot cap holds (R91).
     pub async fn start_with_bot_list() -> Self {
         Self::start_with_fixture_stmts(FIXTURE_STMTS_BOT_LIST).await
     }
 
     async fn start_with_fixture_stmts(fixture_stmts: &[&str]) -> Self {
-        let container = GenericImage::new("postgres", "16")
-            .with_wait_for(WaitFor::message_on_stderr("ready to accept connections"))
-            .with_env_var("POSTGRES_PASSWORD", "postgres")
-            .with_env_var("POSTGRES_DB", "test")
-            .start()
+        static POOL: std::sync::LazyLock<ClusterPool> = std::sync::LazyLock::new(|| {
+            ClusterPool::from_env(std::env::temp_dir()).expect("the cluster pool configures")
+        });
+        let lease = tokio::task::spawn_blocking(|| POOL.lease().expect("a cluster comes free"))
             .await
-            .expect("postgres container");
-        let port = container
-            .get_host_port_ipv4(5432)
-            .await
-            .expect("postgres port");
-        let url_admin = format!("postgresql://postgres:postgres@127.0.0.1:{port}/test");
-        let url_reader =
-            format!("postgresql://connetto_file_server:cfs_reader@127.0.0.1:{port}/test");
+            .expect("the lease task");
+        let url_admin = lease.url("postgres");
+        let (_, address) = url_admin.rsplit_once('@').expect("@ in the pool's URL");
+        let url_reader = format!("postgresql://connetto_file_server:cfs_reader@{address}");
         let pg = Pg {
-            _container: container,
+            _lease: parking_lot::Mutex::new(lease),
             url_admin,
             url_reader,
         };
@@ -392,7 +385,7 @@ impl Pg {
         make_pool(&self.url_reader).await
     }
 
-    /// Builds a connection URL for `user`/`password` on this container's host and port.
+    /// Builds a connection URL for `user`/`password` on the leased cluster.
     pub fn url_for(&self, user: &str, password: &str) -> String {
         let at = self.url_admin.find('@').expect("@ in url_admin");
         let suffix = &self.url_admin[at + 1..];

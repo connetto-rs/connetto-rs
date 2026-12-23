@@ -32,8 +32,8 @@ use subql::backend::{Postgres, Value};
 /// Failure surfaced while producing a snapshot.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
-    /// The Postgres DDL handed to a `from_ddl` constructor did not parse.
-    #[error("catalog parse failed: {0}")]
+    /// The catalog cannot name a table's columns.
+    #[error("unreadable catalog: {0}")]
     Catalog(String),
     /// The subscription SQL could not be parsed to find its table.
     #[error("could not read the subscription table: {0}")]
@@ -202,11 +202,8 @@ pub trait RowSource<Key = String> {
     /// Failure to reach the row, as distinct from not finding one.
     type Error: core::fmt::Display;
 
-    /// The catalog declaring the columns of the rows it reads.
-    type Catalog: sql_traits::prelude::DatabaseLike;
-
     /// The catalog a view of a row it read decodes the row's cells against.
-    fn catalog(&self) -> &Self::Catalog;
+    fn catalog(&self) -> &subql::PgDieselDatabase;
 
     /// The row `key` names in `table`, or [`None`] when the caller sees none.
     async fn read_row(
@@ -227,11 +224,8 @@ mod pg {
     use diesel_async::pooled_connection::bb8::Pool;
     use diesel_async::{AsyncConnection, AsyncConnectionCore, AsyncPgConnection, RunQueryDsl};
     use sqlite_diff_rs::PatchsetOp;
-    use sqlparser::dialect::PostgreSqlDialect;
     use subql::backend::{Pg18, Postgres, Value};
-    use subql::{
-        ColumnId, DatabaseLike, ParserDB, PgCommitPosition, PgLsn, TableId, catalog_helpers,
-    };
+    use subql::{ColumnId, PgCommitPosition, PgDieselDatabase, PgLsn, TableId, catalog_helpers};
 
     use connetto_core::{Cursor, Principal};
 
@@ -249,9 +243,9 @@ mod pg {
 
     /// A [`SnapshotSource`] that reads initial rows from Postgres over a
     /// bb8-pooled `AsyncPgConnection`.
-    pub struct PgSnapshotSource<DB = ParserDB> {
+    pub struct PgSnapshotSource {
         pool: Pool<AsyncPgConnection>,
-        catalog: DB,
+        catalog: std::sync::Arc<PgDieselDatabase>,
         /// Every catalog table's columns, which a row read projects.
         shapes: CatalogShapes,
         /// How a policy reads the caller.
@@ -262,24 +256,7 @@ mod pg {
         publication: Option<std::sync::Arc<str>>,
     }
 
-    impl PgSnapshotSource<ParserDB> {
-        /// Build over a connection pool and a Postgres DDL catalog.
-        ///
-        /// # Errors
-        ///
-        /// [`SnapshotError::Catalog`] when the DDL does not parse or cannot
-        /// name a table's columns.
-        pub fn from_ddl(
-            pool: Pool<AsyncPgConnection>,
-            pg_ddl: &str,
-        ) -> Result<Self, SnapshotError> {
-            let catalog = ParserDB::parse(&PostgreSqlDialect {}, pg_ddl)
-                .map_err(|err| SnapshotError::Catalog(format!("{err:?}")))?;
-            Self::new(pool, catalog)
-        }
-    }
-
-    impl<DB> PgSnapshotSource<DB> {
+    impl PgSnapshotSource {
         /// Read the caller's identity from `setting` rather than the default.
         ///
         /// The share-key setting has been the application's choice since R4; this
@@ -332,14 +309,17 @@ mod pg {
         query: Boxed<'a>,
     }
 
-    impl<DB: DatabaseLike> PgSnapshotSource<DB> {
+    impl PgSnapshotSource {
         /// Build over a connection pool and an existing catalog.
         ///
         /// # Errors
         ///
         /// [`SnapshotError::Catalog`] when the catalog cannot name a table's
         /// columns.
-        pub fn new(pool: Pool<AsyncPgConnection>, catalog: DB) -> Result<Self, SnapshotError> {
+        pub fn new(
+            pool: Pool<AsyncPgConnection>,
+            catalog: std::sync::Arc<PgDieselDatabase>,
+        ) -> Result<Self, SnapshotError> {
             let shapes = CatalogShapes::of(&catalog)
                 .map_err(|err| SnapshotError::Catalog(err.to_string()))?;
             Ok(Self {
@@ -360,7 +340,7 @@ mod pg {
             page: &PageSpec,
         ) -> Result<PagePlan<'a>, SnapshotError> {
             let table = table_from_select(select_sql)?;
-            let table_id = catalog_helpers::table_id::<Postgres, _>(&self.catalog, &table)
+            let table_id = catalog_helpers::table_id::<Postgres>(&self.catalog, &table)
                 .ok_or_else(|| {
                     SnapshotError::Backend(format!("the catalog does not know table {table}"))
                 })?;
@@ -369,7 +349,7 @@ mod pg {
             let names: Vec<String> = key
                 .iter()
                 .filter_map(|column| {
-                    catalog_helpers::column_name::<Pg18, _>(&self.catalog, table_id, *column)
+                    catalog_helpers::column_name::<Pg18>(&self.catalog, table_id, *column)
                 })
                 .collect();
             // A wrap can only name what the inner query returns, so a
@@ -641,15 +621,13 @@ mod pg {
         })
     }
 
-    impl<DB, Key> RowSource<Key> for PgSnapshotSource<DB>
+    impl<Key> RowSource<Key> for PgSnapshotSource
     where
-        DB: DatabaseLike + Send + Sync,
         Key: CapabilityKey,
     {
         type Error = SnapshotError;
-        type Catalog = DB;
 
-        fn catalog(&self) -> &DB {
+        fn catalog(&self) -> &PgDieselDatabase {
             &self.catalog
         }
 
@@ -659,8 +637,7 @@ mod pg {
             table: &str,
             key: &[Value<Postgres>],
         ) -> Result<Option<SourceRow>, SnapshotError> {
-            let Some(table_id) = catalog_helpers::table_id::<Postgres, _>(&self.catalog, table)
-            else {
+            let Some(table_id) = catalog_helpers::table_id::<Postgres>(&self.catalog, table) else {
                 return Ok(None);
             };
             let filter = KeyFilter::build(&self.catalog, table_id, table, |position, _| {
@@ -702,7 +679,7 @@ mod pg {
             // here and the same value delivered to a client are one value. The
             // builder's ops are the encoder's own, so nothing is serialized and
             // parsed back to reach them.
-            let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
+            let built = subql::emit::pgbinary_patchset_builder::<Pg18>(
                 &self.catalog,
                 table,
                 &read.column_names(),
@@ -724,9 +701,8 @@ mod pg {
         }
     }
 
-    impl<DB, Key> SnapshotSource<Key> for PgSnapshotSource<DB>
+    impl<Key> SnapshotSource<Key> for PgSnapshotSource
     where
-        DB: DatabaseLike + Send + Sync,
         Key: CapabilityKey,
     {
         type Error = SnapshotError;
@@ -895,7 +871,7 @@ mod pg {
                 .iter()
                 .map(|row| row.iter().map(|cell| cell.as_deref()).collect())
                 .collect();
-            let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
+            let built = subql::emit::pgbinary_patchset_builder::<Pg18>(
                 &self.catalog,
                 &table,
                 &read.column_names(),
@@ -999,12 +975,13 @@ mod pg {
             let mut rows = Vec::with_capacity(cells.len());
             if !cells.is_empty() {
                 let member_table_id =
-                    catalog_helpers::table_id::<Postgres, _>(&self.catalog, member_table)
-                        .ok_or_else(|| {
+                    catalog_helpers::table_id::<Postgres>(&self.catalog, member_table).ok_or_else(
+                        || {
                             SnapshotError::Encode(format!(
                                 "the membership table {member_table} is not in the catalog"
                             ))
-                        })?;
+                        },
+                    )?;
                 // The subject is projected first and resolved the same way,
                 // because the row it grants has to name which of the caller's
                 // subjects admits it.
@@ -1012,7 +989,7 @@ mod pg {
                 for projected in
                     core::iter::once(member_subject).chain(member_keys.iter().map(String::as_str))
                 {
-                    let ordinal = catalog_helpers::column_id::<Postgres, _>(
+                    let ordinal = catalog_helpers::column_id::<Postgres>(
                         &self.catalog,
                         member_table_id,
                         projected,
@@ -1025,7 +1002,7 @@ mod pg {
                     })?;
                     ordinals.push((projected.to_owned(), usize::from(ordinal)));
                 }
-                let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
+                let built = subql::emit::pgbinary_patchset_builder::<Pg18>(
                     &self.catalog,
                     member_table,
                     &column_names,
@@ -1062,8 +1039,7 @@ mod pg {
             rows: &[&[Value<Postgres>]],
             timeout: core::time::Duration,
         ) -> Result<Vec<Vec<Value<Postgres>>>, SnapshotError> {
-            let Some(table_id) = catalog_helpers::table_id::<Postgres, _>(&self.catalog, table)
-            else {
+            let Some(table_id) = catalog_helpers::table_id::<Postgres>(&self.catalog, table) else {
                 return Ok(Vec::new());
             };
             let Some(filter) = KeyFilter::any_of(&self.catalog, table_id, table, rows)
@@ -1104,7 +1080,7 @@ mod pg {
                         SnapshotError::Backend(err.to_string())
                     }
                 })?;
-            let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
+            let built = subql::emit::pgbinary_patchset_builder::<Pg18>(
                 &self.catalog,
                 table,
                 &read.column_names(),

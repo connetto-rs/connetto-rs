@@ -46,7 +46,7 @@ fn manager(
     writer_pool: diesel_async::pooled_connection::bb8::Pool<diesel_async::AsyncPgConnection>,
     limit: u64,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults, connetto_server::NoConnector>> {
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(
             RuntimeWritableCatalog::builder()
                 .versioned("notes", "edited_at")
@@ -55,7 +55,7 @@ fn manager(
         .build()
         .expect("build materializer");
     let target =
-        pg_write_target::<ConnettoDefaults>(writer_pool, PG_DDL).expect("build write target");
+        pg_write_target::<ConnettoDefaults>(writer_pool, connetto_test_harness::catalog(PG_DDL));
     let guard = RequestGuard::new(
         ThrottleConfig::new().with_mutation_bytes_per_identity(limit, WINDOW),
         AbuseConfig::default(),

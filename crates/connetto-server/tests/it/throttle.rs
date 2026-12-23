@@ -110,7 +110,7 @@ type Manager = Arc<SessionManager<SeedSnapshot, RosterAuth, ConnettoDefaults>>;
 
 /// Build a manager whose only unusual setting is the throttle.
 fn manager(fixture: &Fixture, throttle: &ThrottleConfig) -> Manager {
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     ManagerBuilder::new(
@@ -120,8 +120,10 @@ fn manager(fixture: &Fixture, throttle: &ThrottleConfig) -> Manager {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_guard(Arc::new(RequestGuard::new(
         *throttle,
@@ -536,7 +538,7 @@ async fn a_tripped_credential_limit_stops_checking_grants() {
 
     let fixture = Fixture::acquire().await;
     let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let manager = ManagerBuilder::new(
@@ -545,8 +547,10 @@ async fn a_tripped_credential_limit_stops_checking_grants() {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(CountingAuthority(Arc::clone(&checked))),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_guard(Arc::new(RequestGuard::new(
         ThrottleConfig::new()

@@ -187,8 +187,11 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
         ])
         .await;
     let writer_pool = pool_for(&with_user(fixture.admin_url(), "app_writer", "app_writer")).await;
-    let snapshot = PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL))
-        .expect("snapshot source");
+    let snapshot = PgSnapshotSource::new(
+        writer_pool.clone(),
+        connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
+    )
+    .expect("snapshot source");
     let tables = connetto_test_harness::served_tables(
         connetto_server::RowSource::<String>::catalog(&snapshot),
     );
@@ -259,8 +262,11 @@ async fn builder_held_credential_reads_the_callers_own_row() {
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).
     let engine_ddl = engine_ddl(PG_DDL);
-    let snapshot =
-        PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl).expect("snapshot source");
+    let snapshot = PgSnapshotSource::new(
+        writer_pool.clone(),
+        connetto_test_harness::catalog(&engine_ddl),
+    )
+    .expect("snapshot source");
     let auth = super::support::shipped_auth(&fixture, PG_DDL, POLICIES).await;
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
@@ -378,8 +384,11 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
             ))
             .expect("translate the sources"),
         );
-        let snapshot = PgSnapshotSource::from_ddl(fixture.admin().clone(), &engine_ddl(PG_DDL))
-            .expect("snapshot source");
+        let snapshot = PgSnapshotSource::new(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
+        )
+        .expect("snapshot source");
         let tables = connetto_test_harness::served_tables(
             connetto_server::RowSource::<String>::catalog(&snapshot),
         );

@@ -487,15 +487,14 @@ pub(crate) fn build_manager_answering<
     authority: Arc<dyn HandshakeAuthority>,
 ) -> Arc<TicketManager<S>> {
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         NeverSnapshot,
         roster,
         authority,
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(reader_pool, PG_DDL)
-            .expect("build write target")
+        pg_write_target::<ConnettoDefaults>(reader_pool, connetto_test_harness::catalog(PG_DDL))
             .with_user_setting(user_setting),
     )
     .with_guard(guard)

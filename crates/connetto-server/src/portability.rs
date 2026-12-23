@@ -27,9 +27,8 @@ use diesel::sql_types::{Bool, Text, Timestamptz};
 use diesel_async::pooled_connection::bb8::{Pool, RunError};
 use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
 use sqlite_diff_rs::PatchsetOp;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
-use subql::{ColumnId, ParserDB, QueryProjection, TableId, catalog_helpers};
+use subql::{ColumnId, PgDieselDatabase, QueryProjection, TableId, catalog_helpers};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
@@ -425,7 +424,7 @@ pub(crate) struct ValidatedList {
     queries: Vec<ValidQuery>,
     shapes: Arc<[TableShape]>,
     query_list_hash: blake3::Hash,
-    catalog: ParserDB,
+    catalog: Arc<PgDieselDatabase>,
 }
 
 impl ValidatedList {
@@ -489,13 +488,11 @@ impl ValidatedList {
 /// and [`MaterializerError::Catalog`] when the catalog does not parse.
 pub(crate) fn validate(
     list: PortabilityList,
-    engine_ddl: &str,
+    catalog: Arc<PgDieselDatabase>,
     replica: &connetto_core::schema::SchemaBundle,
     caller: &CallerMappings,
     serves_content: bool,
 ) -> Result<ValidatedList, BuildError> {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, engine_ddl)
-        .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
     let mut replica = archive::Replica::open(replica.copy(CallerKind::Authenticated))
         .map_err(BuildError::PortabilityReplica)?;
     let query_list_hash = query_list_hash(&list.queries);
@@ -585,7 +582,7 @@ fn file_columns(
 }
 
 fn validate_query(
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     caller: &CallerMappings,
     query: &PortabilityQuery,
 ) -> Result<ValidQuery, PortabilityError> {
@@ -599,13 +596,15 @@ fn validate_query(
     };
     // Stand-ins only fix each placeholder's type for the compile, the read binds the real values.
     let standins = translated.binds(&bind_values(&query.binds, &uuid::Uuid::nil().into()));
-    let compiled = subql::compiler::parser::parse_compile_normalize_and_prefilter_with_binds::<
-        Pg18,
-        _,
-    >(&translated.sql, catalog, &standins)
-    .map_err(PortabilityError::Compile)?;
+    let compiled =
+        subql::compiler::parser::parse_compile_normalize_and_prefilter_with_binds::<Pg18>(
+            &translated.sql,
+            catalog,
+            &standins,
+        )
+        .map_err(PortabilityError::Compile)?;
     let table_id = compiled.table_id;
-    let table = catalog_helpers::table_name::<Pg18, _>(catalog, table_id)
+    let table = catalog_helpers::table_name::<Pg18>(catalog, table_id)
         .ok_or(PortabilityError::Unnamed { table_id })?;
     let key = catalog_helpers::primary_key_columns(catalog, table_id)
         .map_err(PortabilityError::Catalog)?;
@@ -631,7 +630,7 @@ fn validate_query(
         _ => return Err(PortabilityError::Projection),
     };
     let name = |column: ColumnId| {
-        catalog_helpers::column_name::<Pg18, _>(catalog, table_id, column)
+        catalog_helpers::column_name::<Pg18>(catalog, table_id, column)
             .ok_or(PortabilityError::Unnamed { table_id })
     };
     Ok(ValidQuery {
@@ -1076,7 +1075,7 @@ impl PortabilityState {
             let filled = read.row_count() > PAGE_ROWS as usize;
             let mut cells = read.cells();
             cells.truncate(PAGE_ROWS as usize);
-            let built = subql::emit::pgbinary_patchset_builder::<Pg18, _>(
+            let built = subql::emit::pgbinary_patchset_builder::<Pg18>(
                 catalog,
                 &query.table,
                 &read.column_names(),
@@ -1125,7 +1124,7 @@ impl PortabilityState {
 impl ValidQuery {
     /// The primary-key values of the wire row `values`, in key order, where
     /// the next page resumes.
-    fn key_of(&self, catalog: &ParserDB, values: &[archive::Cell]) -> Vec<Value<Postgres>> {
+    fn key_of(&self, catalog: &PgDieselDatabase, values: &[archive::Cell]) -> Vec<Value<Postgres>> {
         let row = crate::pk::row_from_wire(catalog, self.table_id, values);
         self.key
             .iter()

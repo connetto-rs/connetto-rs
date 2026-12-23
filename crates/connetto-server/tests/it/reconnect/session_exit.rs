@@ -150,7 +150,7 @@ async fn resume_patch(manager: &Arc<FencedManager>, cursor: Cursor, snapshot: &[
         panic!("expected the undelivered row on resume");
     };
     let mut replica = client_replica();
-    let applier = Materializer::builder(PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build applier");
     applier

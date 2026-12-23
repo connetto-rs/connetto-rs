@@ -61,7 +61,7 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
 use subql::backend::{Pg18, Postgres};
 use subql::visibility::PolicyReach as _;
-use subql::{ParserDB, PgStreamingConfig};
+use subql::{PgDieselDatabase, PgStreamingConfig};
 use tokio::io::AsyncWrite;
 
 use crate::{
@@ -352,6 +352,7 @@ pub struct ServerSchema {
     pg_ddl: String,
     pg_policies: String,
     pg_roles: String,
+    schemas: Vec<String>,
     reader_role: String,
     kind_roles: connetto_core::KindRoles,
     unset: connetto_core::auth::UnsetSettings,
@@ -374,6 +375,7 @@ impl ServerSchema {
             pg_ddl: pg_ddl.into(),
             pg_policies: pg_policies.into(),
             pg_roles: pg_roles.into(),
+            schemas: crate::served::DEFAULT_SCHEMAS.map(str::to_owned).into(),
             reader_role: reader_role.into(),
             kind_roles: connetto_core::KindRoles::default(),
             unset: connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -411,6 +413,16 @@ impl ServerSchema {
     #[must_use]
     pub const fn with_unset_settings(mut self, unset: connetto_core::auth::UnsetSettings) -> Self {
         self.unset = unset;
+        self
+    }
+
+    /// The PostgreSQL schemas the server reads its catalog from, for a
+    /// deployment whose tables or policy functions live outside
+    /// [`DEFAULT_SCHEMAS`](crate::served::DEFAULT_SCHEMAS). The set replaces
+    /// the default one.
+    #[must_use]
+    pub fn with_schemas(mut self, schemas: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.schemas = schemas.into_iter().map(Into::into).collect();
         self
     }
 
@@ -504,6 +516,9 @@ pub enum BuildError {
     /// A Postgres connection pool could not be built.
     #[error(transparent)]
     Pool(#[from] PoolError),
+    /// The served catalog could not be read from the live database.
+    #[error(transparent)]
+    Served(#[from] crate::served::ServedCatalogError),
     /// A deployment artifact the server needs is absent.
     #[error(transparent)]
     Preflight(#[from] crate::preflight::PreflightError),
@@ -1997,7 +2012,11 @@ where
             );
         }
 
-        // A refused download query stops the build before anything connects.
+        let pg_ddl = schema.engine_ddl::<D>();
+        let served_catalog =
+            Arc::new(crate::served::read_catalog_at(&database.owner_url, &schema.schemas).await?);
+
+        // A refused download query stops the build before any pool opens.
         let serves_content = cfg!(feature = "content") && content.is_some();
         let portability = portability
             .map(|list| {
@@ -2015,7 +2034,7 @@ where
                 )?;
                 crate::portability::validate(
                     list,
-                    &schema.engine_ddl::<D>(),
+                    Arc::clone(&served_catalog),
                     &replica,
                     &CallerMappings::of::<String>(
                         &schema.reader_role,
@@ -2101,12 +2120,16 @@ where
         )
         .await?;
         let authority: Arc<dyn HandshakeAuthority> = Arc::new(service.handshake_authority());
+        let snapshot = PgSnapshotSource::new(reader_pool.clone(), Arc::clone(&served_catalog))?
+            .with_publication(publication.as_str())
+            .with_unset_settings(schema.unset)
+            .with_kind_roles(schema.kind_roles.clone());
         let mut reader = build_reader_side::<D>(
             &database,
             reader_pool,
             reader_pool_size,
             &schema,
-            &publication,
+            snapshot,
             content,
             content::FileHooks {
                 audit: sync,
@@ -2129,12 +2152,11 @@ where
             })
             .transpose()?;
         preflight::require(&pool, &[Artifact::Table(crate::epoch::EPOCH_TABLE)]).await?;
-        let pg_ddl = schema.engine_ddl::<D>();
         let feed = Feed {
             database_url: database.owner_url,
             slot,
             publication,
-            guard: Arc::new(crate::drift::GuardCatalog::parse(&pg_ddl)?),
+            guard: Arc::new(crate::drift::GuardCatalog::new(served_catalog, &pg_ddl)?),
             pg_ddl,
             drift_reconciliation,
         };
@@ -2733,14 +2755,14 @@ impl<D: ConnettoSchema> BannedSessions for ServiceBans<D> {
     }
 }
 
-/// The reader pool's consumers: the file half, its sweep and the snapshot
-/// source, built over the pool the call site opens from the reader conninfos.
+/// The reader pool's consumers: the file half and its sweep, built over the
+/// pool the call site opens from the reader conninfos, beside `snapshot`.
 async fn build_reader_side<D: ConnettoSchema>(
     database: &Database,
     pool: PgPool,
     reader_pool_size: u32,
     schema: &ServerSchema,
-    publication: &str,
+    snapshot: PgSnapshotSource,
     content: Option<ContentSettings>,
     hooks: content::FileHooks,
 ) -> Result<ReaderSide, BuildError> {
@@ -2759,10 +2781,6 @@ async fn build_reader_side<D: ConnettoSchema>(
         hooks,
     )
     .await?;
-    let snapshot = PgSnapshotSource::from_ddl(pool.clone(), &schema.engine_ddl::<D>())?
-        .with_publication(publication)
-        .with_unset_settings(schema.unset)
-        .with_kind_roles(schema.kind_roles.clone());
     Ok(ReaderSide {
         pool,
         signer,
@@ -2808,13 +2826,13 @@ fn is_loopback_origin(origin: &str) -> bool {
 
 /// Refuse catalogs that number a table differently.
 fn require_one_numbering(
-    model: &ParserDB,
-    engine: &ParserDB,
+    model: &PgDieselDatabase,
+    engine: &PgDieselDatabase,
     engine_ddl: &str,
 ) -> Result<(), BuildError> {
     for table in connetto_translate::schema_tables(engine_ddl)? {
-        let in_model = subql::catalog_helpers::table_id::<Postgres, _>(model, &table);
-        let in_engine = subql::catalog_helpers::table_id::<Postgres, _>(engine, &table);
+        let in_model = subql::catalog_helpers::table_id::<Postgres>(model, &table);
+        let in_engine = subql::catalog_helpers::table_id::<Postgres>(engine, &table);
         if in_model != in_engine {
             return Err(BuildError::CatalogMismatch { table });
         }
@@ -2827,19 +2845,19 @@ async fn require_policy_tables<D: ConnettoSchema>(
     owner_pool: &PgPool,
     publication: &str,
     authorization: &Authorization,
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     engine_ddl: &str,
 ) -> Result<(), BuildError> {
     let tables = connetto_translate::schema_tables(engine_ddl)?;
     let mut policy_tables = Vec::new();
     for table in &tables {
-        let Some(table_id) = subql::catalog_helpers::table_id::<Postgres, _>(catalog, table) else {
+        let Some(table_id) = subql::catalog_helpers::table_id::<Postgres>(catalog, table) else {
             return Err(BuildError::CatalogMismatch {
                 table: table.clone(),
             });
         };
         for read in authorization.read_by(table_id).iter().copied() {
-            let name = subql::catalog_helpers::table_name::<Pg18, _>(catalog, read)
+            let name = subql::catalog_helpers::table_name::<Pg18>(catalog, read)
                 .ok_or_else(|| SetupError::Catalog(format!("unknown policy table {read}")))?;
             policy_tables.push(name);
         }
@@ -2872,8 +2890,9 @@ async fn build_write_side<D: ConnettoSchema>(
     writable: RuntimeWritableCatalog,
     engine_connector: PgReadConnector,
 ) -> Result<WriteSide<D>, BuildError> {
-    let documents = Rules::of::<String, D>(schema.documents())?;
-    require_one_numbering(&documents.catalog_arc(), feed.guard.catalog(), &feed.pg_ddl)?;
+    let catalog = feed.guard.catalog();
+    let documents = Rules::of::<String>(Arc::clone(catalog), schema.documents())?;
+    require_one_numbering(&documents.catalog_arc(), catalog, &feed.pg_ddl)?;
     let read = crate::drift::read_rules(&feed.guard, &feed.database_url, &feed.publication).await?;
     let (rules, auth, accepted, boot_rules) = crate::rules::BootRules::read(
         documents,
@@ -2888,13 +2907,12 @@ async fn build_write_side<D: ConnettoSchema>(
         &feed.pg_ddl,
     )
     .await?;
-    let catalog = schema.catalog::<D>()?;
     let watchers = WatcherContext::new(
-        &*rules.catalog_arc(),
+        &rules.catalog_arc(),
         schema.kind_roles.clone(),
         schema.unset,
     );
-    let materializer = Materializer::builder(&catalog)
+    let materializer = Materializer::builder(Arc::clone(catalog))
         .with_audit_schema::<D::Audit>()
         .with_write_catalog(writable)
         .with_deployment(rules.deployment().clone())
@@ -2906,11 +2924,11 @@ async fn build_write_side<D: ConnettoSchema>(
         )?)
         .with_read_connector(engine_connector)
         .build()?;
-    let write = pg_write_target::<D>(pools.reader.clone(), &schema.engine_ddl::<D>())?
+    let write = pg_write_target::<D>(pools.reader.clone(), Arc::clone(catalog))
         .with_unset_settings(schema.unset)
         .with_kind_roles(schema.kind_roles.clone());
-    let withdrawals = PgSnapshotSource::from_ddl(pools.owner, &schema.engine_ddl::<D>())?
-        .with_unset_settings(schema.unset);
+    let withdrawals =
+        PgSnapshotSource::new(pools.owner, Arc::clone(catalog))?.with_unset_settings(schema.unset);
     let connetto_translate::TranslationReport { bundle, warnings } =
         connetto_translate::translate_with_report::<String>(schema.documents())?;
     for warning in warnings {
@@ -3048,7 +3066,7 @@ struct Feed {
     database_url: String,
     slot: String,
     publication: String,
-    /// The engine catalog [`Self::pg_ddl`] parses to, which every connect's guard judges.
+    /// The served catalog, and the tables of [`Self::pg_ddl`] every connect's guard judges.
     guard: Arc<crate::drift::GuardCatalog>,
     pg_ddl: String,
     drift_reconciliation: Option<Duration>,
@@ -3082,7 +3100,7 @@ struct Routes {
 /// The manager's policy, readers, writer and advertised schema.
 struct WriteSide<D: ConnettoSchema> {
     auth: ServerAuth,
-    materializer: Materializer<ParserDB, RuntimeWritableCatalog, PgReadConnector>,
+    materializer: Materializer<RuntimeWritableCatalog, PgReadConnector>,
     watchers: WatcherContext,
     rules: Arc<dyn crate::rules::RulesFollower>,
     write: PgWriteTarget<D>,
@@ -3234,7 +3252,6 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
-    use sqlparser::dialect::PostgreSqlDialect;
     use tower::{Layer, ServiceExt};
 
     #[tokio::test]
@@ -3311,10 +3328,11 @@ mod tests {
     #[test]
     fn the_server_catalog_accepts_a_private_courier_audit_observation() {
         let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
-        let mut materializer =
-            crate::Materializer::builder(&schema.engine_ddl::<crate::defaults::ConnettoDefaults>())
-                .build()
-                .expect("the server catalog builds");
+        let mut materializer = crate::Materializer::builder(connetto_test_harness::catalog(
+            &schema.engine_ddl::<crate::defaults::ConnettoDefaults>(),
+        ))
+        .build()
+        .expect("the server catalog builds");
         materializer
             .register_courier_receipt(
                 1,
@@ -3331,8 +3349,7 @@ mod tests {
     fn one_document_numbers_every_table_alike() {
         let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
         let engine_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
-        let model =
-            ParserDB::parse(&PostgreSqlDialect {}, &engine_ddl).expect("the model catalog parses");
+        let model = connetto_test_harness::catalog(&engine_ddl);
         require_one_numbering(&model, &model, &engine_ddl)
             .expect("one document numbers its tables once");
     }
@@ -3344,10 +3361,8 @@ mod tests {
     fn a_catalog_without_the_registry_refuses_startup() {
         let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
         let model_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
-        let model =
-            ParserDB::parse(&PostgreSqlDialect {}, &model_ddl).expect("the model catalog parses");
-        let engine =
-            ParserDB::parse(&PostgreSqlDialect {}, NUMBERED).expect("the engine catalog parses");
+        let model = connetto_test_harness::catalog(&model_ddl);
+        let engine = connetto_test_harness::catalog(NUMBERED);
         let refused = require_one_numbering(&model, &engine, NUMBERED)
             .expect_err("the two catalogs disagree");
         assert!(

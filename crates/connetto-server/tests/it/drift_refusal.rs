@@ -46,9 +46,10 @@ async fn tables(fixture: &Fixture) {
 async fn serve(fixture: &Fixture, every: Option<Duration>) -> Server {
     let admin = fixture.admin().clone();
     let engine_ddl = engine_ddl(PG_DDL);
-    let snapshot = PgSnapshotSource::from_ddl(admin.clone(), &engine_ddl)
-        .expect("snapshot source")
-        .with_publication(PUBLICATION);
+    let snapshot =
+        PgSnapshotSource::new(admin.clone(), connetto_test_harness::catalog(&engine_ddl))
+            .expect("snapshot source")
+            .with_publication(PUBLICATION);
     let auth = HarnessAuth::from_documents(PG_DDL, "", admin.clone());
     let config = ServerConfig::new(PG_DDL, fixture.admin_url())
         .with_writable(

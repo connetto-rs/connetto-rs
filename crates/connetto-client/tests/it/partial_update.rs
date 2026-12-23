@@ -142,8 +142,11 @@ async fn server(fixture: &Fixture, table: &Guarded, schema: &SchemaBundle) -> Se
         .await;
     let writer_url = with_user(fixture.admin_url(), "app_writer", "app_writer");
     let engine_ddl = engine_ddl(table.ddl);
-    let snapshot = PgSnapshotSource::from_ddl(pool_for(&writer_url).await, &engine_ddl)
-        .expect("snapshot source");
+    let snapshot = PgSnapshotSource::new(
+        pool_for(&writer_url).await,
+        connetto_test_harness::catalog(&engine_ddl),
+    )
+    .expect("snapshot source");
     let auth = super::support::shipped_auth(fixture, table.ddl, table.policies).await;
     spawn_server(
         ServerConfig::new(table.ddl, fixture.admin_url())

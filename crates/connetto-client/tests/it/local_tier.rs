@@ -228,7 +228,7 @@ async fn spawn_server(
     tokio::task::JoinHandle<()>,
 ) {
     let writable = RuntimeWritableCatalog::builder().writable("orders").build();
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(writable)
         .build()
         .expect("build materializer");
@@ -241,8 +241,10 @@ async fn spawn_server(
         RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

@@ -55,18 +55,23 @@ fn limits(page_bytes: u64, row_ceiling: u64, timeout: Duration) -> Arc<RequestGu
 /// No CDC ingest and no replication slot: every assertion here is about the
 /// initial read, which the live path never touches.
 fn manager(fixture: &Fixture, guard: Arc<RequestGuard>) -> Arc<Manager> {
-    let snapshot =
-        PgSnapshotSource::from_ddl(fixture.admin().clone(), PG_DDL).expect("snapshot source");
+    let snapshot = PgSnapshotSource::new(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(PG_DDL),
+    )
+    .expect("snapshot source");
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         snapshot,
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_guard(guard)
     .build()
@@ -596,17 +601,18 @@ mod aggregates {
     fn manager(fixture: &Fixture, guard: Arc<RequestGuard>) -> Arc<Manager> {
         let pool = fixture.admin().clone();
         ManagerBuilder::new(
-            Materializer::builder(PG_DDL)
+            Materializer::builder(connetto_test_harness::catalog(PG_DDL))
                 .with_write_catalog(RuntimeWritableCatalog::default())
                 .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
                 .build()
                 .expect("build materializer"),
-            PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
+            PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(PG_DDL))
+                .expect("snapshot source"),
             // An aggregate result is global, so the policy never sees it.
             RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
             Arc::new(TestGrantChecker),
             PgReadConnector::with_session_setup(pool.clone()),
-            pg_write_target::<ConnettoDefaults>(pool, PG_DDL).expect("build write target"),
+            pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(PG_DDL)),
         )
         .with_guard(guard)
         .build()

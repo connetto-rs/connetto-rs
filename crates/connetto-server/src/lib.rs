@@ -74,6 +74,7 @@ pub mod reserve;
 pub mod row_view;
 pub mod rules;
 pub mod schema;
+pub mod served;
 pub mod session;
 pub mod slot;
 pub mod snapshot;

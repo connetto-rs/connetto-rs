@@ -42,8 +42,7 @@ use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use rcgen::{KeyPair, SigningKey as _};
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::{ParserDB, PgStreamingCdcSource, PgStreamingConfig};
+use subql::{PgStreamingCdcSource, PgStreamingConfig};
 
 use super::enrolment::rooted_issuer;
 use super::ticket_shared::do_handshake_with;
@@ -138,7 +137,7 @@ fn manager(
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     let ddl = engine_ddl(PG_DDL);
     let manager = ManagerBuilder::new(
-        Materializer::builder(&ddl)
+        Materializer::builder(connetto_test_harness::catalog(&ddl))
             .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
             .with_write_catalog(writable_catalog())
             .build()
@@ -149,7 +148,7 @@ fn manager(
             .withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool.clone(), &ddl).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool.clone(), connetto_test_harness::catalog(&ddl)),
     )
     .with_session(SessionConfig::default())
     .with_guard(Arc::new(RequestGuard::new(
@@ -185,10 +184,9 @@ fn start_ingest(
             let url = admin_url.clone();
             let ddl = ddl.clone();
             async move {
-                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
-                    .map_err(|err| format!("{err:?}"))?;
+                let catalog = connetto_test_harness::catalog(&ddl);
                 let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
-                PgStreamingCdcSource::connect(config, catalog)
+                PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog))
                     .await
                     .map_err(|err| err.to_string())
             }

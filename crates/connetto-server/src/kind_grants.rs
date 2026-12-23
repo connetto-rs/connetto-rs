@@ -19,7 +19,7 @@ use connetto_core::{CallerKind, KindRoles};
 use sql_traits::prelude::{ColumnLike, ColumnPrivilege, DatabaseLike, RoleLike, TableLike};
 use sql_traits::structs::{ActingRole, TargetName};
 use subql::backend::{Backend, Postgres, Value};
-use subql::{ColumnId, TableId, catalog_helpers};
+use subql::{ColumnId, PgDieselDatabase, TableId, catalog_helpers};
 
 use crate::materializer::PlannedWrite;
 
@@ -50,9 +50,9 @@ enum Columns {
 }
 
 impl Columns {
-    fn of<Live: DatabaseLike, Served: DatabaseLike>(
-        held: &ColumnPrivilege<&Live::Column>,
-        served: &Served,
+    fn of(
+        held: &ColumnPrivilege<&<PgDieselDatabase as DatabaseLike>::Column>,
+        served: &PgDieselDatabase,
         table: TableId,
     ) -> Self {
         match held {
@@ -61,7 +61,7 @@ impl Columns {
                 let mut ids: Vec<ColumnId> = columns
                     .iter()
                     .filter_map(|column| {
-                        catalog_helpers::column_id_for_name::<Postgres, _>(
+                        catalog_helpers::column_id_for_name::<Postgres>(
                             served,
                             table,
                             column.column_name(),
@@ -169,9 +169,9 @@ impl KindGrants {
     /// What each kind's role in `roles` holds in `live` on every table of
     /// `served`. A served table `live` lacks, or a role it does not declare,
     /// holds nothing.
-    pub(crate) fn of<Served: DatabaseLike, Live: DatabaseLike>(
-        served: &Served,
-        live: &Live,
+    pub(crate) fn of(
+        served: &PgDieselDatabase,
+        live: &PgDieselDatabase,
         roles: &KindRoles,
     ) -> Self {
         let tables = served
@@ -272,11 +272,11 @@ impl KindGrants {
 /// What `role` holds on `table`, as `PostgreSQL` answers through the role
 /// and the roles it inherits, or what `PUBLIC` holds when `live` declares no
 /// such role.
-fn held<Live: DatabaseLike, Served: DatabaseLike>(
-    table: &Live::Table,
-    live: &Live,
+fn held(
+    table: &<PgDieselDatabase as DatabaseLike>::Table,
+    live: &PgDieselDatabase,
     role: &str,
-    served: &Served,
+    served: &PgDieselDatabase,
     id: TableId,
 ) -> Option<Held> {
     let acting = live
@@ -285,17 +285,15 @@ fn held<Live: DatabaseLike, Served: DatabaseLike>(
         .map_or(ActingRole::Public, ActingRole::Declared);
     let privileges = table.privileges(acting, live).ok()?;
     Some(Held {
-        select: Columns::of::<Live, _>(&privileges.select, served, id),
-        insert: Columns::of::<Live, _>(&privileges.insert, served, id),
-        update: Columns::of::<Live, _>(&privileges.update, served, id),
+        select: Columns::of(&privileges.select, served, id),
+        insert: Columns::of(&privileges.insert, served, id),
+        update: Columns::of(&privileges.update, served, id),
         delete: privileges.delete,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::ParserDB;
 
     use super::*;
 
@@ -304,15 +302,11 @@ mod tests {
 
     /// The grants of every kind on `orders` once `grants` ran after the table.
     fn grants(grants: &str) -> (KindGrants, TableId) {
-        let served = ParserDB::parse(&PostgreSqlDialect {}, TABLE).expect("served");
-        let live = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &format!(
-                "{TABLE}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
-            ),
-        )
-        .expect("live");
-        let id = catalog_helpers::table_id::<Postgres, _>(&served, "orders").expect("orders");
+        let served = connetto_test_harness::catalog(TABLE);
+        let live = connetto_test_harness::catalog(&format!(
+            "{TABLE}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
+        ));
+        let id = catalog_helpers::table_id::<Postgres>(&served, "orders").expect("orders");
         (KindGrants::of(&served, &live, KindRoles::defaults()), id)
     }
 

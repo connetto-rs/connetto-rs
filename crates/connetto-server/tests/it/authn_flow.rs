@@ -119,15 +119,17 @@ fn manager_with(
 ) -> Arc<SessionManager<CapturingSnapshot, RosterAuth, ConnettoDefaults>> {
     // Rows come from a snapshot stub, not the change path. The policy is never consulted.
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         snapshot,
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         authority,
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build()
 }

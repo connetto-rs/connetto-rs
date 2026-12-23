@@ -16,15 +16,18 @@ async fn manager() -> Arc<SessionManager<PgSnapshotSource, SessionPolicy, Connet
         ))
         .await
         .expect("pool");
-    let materializer = Materializer::builder(DDL).build().expect("materializer");
-    let policy = SessionPolicy::new(materializer.catalog(), None);
+    let materializer = Materializer::builder(connetto_test_harness::catalog(DDL))
+        .build()
+        .expect("materializer");
+    let policy = SessionPolicy::new(materializer.catalog().as_ref(), None);
     ManagerBuilder::new(
         materializer,
-        PgSnapshotSource::from_ddl(pool.clone(), DDL).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(DDL))
+            .expect("snapshot source"),
         policy,
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool, DDL).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(DDL)),
     )
     .build()
 }

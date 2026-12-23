@@ -6,18 +6,17 @@ use connetto_core::auth::{CapabilityKey, KindRoles, Principal, UnsetSettings};
 use connetto_core::messages::PauseCause;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
-use sql_traits::prelude::DatabaseLike;
 use subql::backend::Pg18;
 use subql::rlsish::Request;
 use subql::visibility::{
     PolicyReach, PostgresPolicy, PostgresPolicyError, Reader, RowView, RowWrite, Verdict,
     VisibilityPolicy,
 };
-use subql::{ColumnId, ParserDB, TableId};
+use subql::{ColumnId, PgDieselDatabase, TableId};
 
 use crate::capability::{BindingSettings, CallerBinding};
 use crate::catalog_shapes::{ShownColumns, shown_columns};
-use crate::rules::{LiveDatabase, Rules, SetupError};
+use crate::rules::{Rules, SetupError};
 
 /// The caller and columns a policy judges.
 pub struct Watcher<Key = String> {
@@ -50,7 +49,7 @@ pub struct WatcherContext {
 impl WatcherContext {
     /// Bind callers to their kind roles and shown columns.
     #[must_use]
-    pub fn new(database: &impl DatabaseLike, kind_roles: KindRoles, unset: UnsetSettings) -> Self {
+    pub fn new(database: &PgDieselDatabase, kind_roles: KindRoles, unset: UnsetSettings) -> Self {
         Self {
             shown: Arc::new(shown_columns(database, &kind_roles)),
             binding: BindingSettings::default()
@@ -71,14 +70,9 @@ impl WatcherContext {
     }
 }
 
-enum Generation<Key> {
-    Documents(PostgresPolicy<ParserDB, Watcher<Key>>),
-    Live(PostgresPolicy<LiveDatabase, Watcher<Key>>),
-}
-
 /// Verdicts and reach published as one generation.
 pub struct Authorization<Key = String> {
-    generation: Arc<arc_swap::ArcSwap<Generation<Key>>>,
+    generation: Arc<arc_swap::ArcSwap<PostgresPolicy<Watcher<Key>>>>,
 }
 
 impl<Key> Clone for Authorization<Key> {
@@ -96,17 +90,13 @@ impl<Key> Authorization<Key> {
     /// Returns the policy's catalog or rule refusal.
     pub fn new(rules: &Rules, pool: Pool<AsyncPgConnection>) -> Result<Self, SetupError> {
         let generation = match rules.live_database() {
-            Some(database) => Generation::Live(PostgresPolicy::following(
+            Some(database) => PostgresPolicy::following(
                 rules.catalog_arc().as_ref(),
                 database,
                 rules.deployment().clone(),
                 pool,
-            )?),
-            None => Generation::Documents(PostgresPolicy::new(
-                rules.catalog_arc(),
-                rules.deployment().clone(),
-                pool,
-            )?),
+            )?,
+            None => PostgresPolicy::new(rules.catalog_arc(), rules.deployment().clone(), pool)?,
         };
         Ok(Self {
             generation: Arc::new(arc_swap::ArcSwap::from_pointee(generation)),
@@ -116,15 +106,6 @@ impl<Key> Authorization<Key> {
     pub(crate) fn replace_from(&self, replacement: &Self) {
         self.generation.store(replacement.generation.load_full());
     }
-}
-
-macro_rules! forward {
-    ($generation:expr, $policy:ident => $expression:expr) => {
-        match &*$generation {
-            Generation::Documents($policy) => $expression,
-            Generation::Live($policy) => $expression,
-        }
-    };
 }
 
 impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
@@ -142,20 +123,7 @@ impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
         R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let generation = self.generation.load_full();
-        forward!(generation, policy => policy.may_see(row, watchers, verdicts).await)
-    }
-
-    async fn may_see_columns<R>(
-        &self,
-        row: &R,
-        watchers: &[Self::Watcher],
-        verdicts: &mut [Verdict],
-    ) -> Result<(), Self::Error>
-    where
-        R: RowView<Version = Pg18> + Sync + ?Sized,
-    {
-        let generation = self.generation.load_full();
-        forward!(generation, policy => policy.may_see_columns(row, watchers, verdicts).await)
+        generation.may_see(row, watchers, verdicts).await
     }
 
     async fn may_write<R>(
@@ -167,17 +135,17 @@ impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
         R: RowView<Version = Pg18> + Sync + ?Sized,
     {
         let generation = self.generation.load_full();
-        forward!(generation, policy => policy.may_write(write, watcher).await)
+        generation.may_write(write, watcher).await
     }
 }
 
 impl<Key: Send + Sync + 'static> PolicyReach for Authorization<Key> {
     fn reaching(&self, table: TableId) -> Arc<[TableId]> {
-        forward!(self.generation.load_full(), policy => policy.reaching(table))
+        self.generation.load_full().reaching(table)
     }
 
     fn read_by(&self, table: TableId) -> Arc<[TableId]> {
-        forward!(self.generation.load_full(), policy => policy.read_by(table))
+        self.generation.load_full().read_by(table)
     }
 
     fn concerned<R>(
@@ -191,15 +159,17 @@ impl<Key: Send + Sync + 'static> PolicyReach for Authorization<Key> {
     where
         R: RowView<Version = Pg18> + ?Sized,
     {
-        forward!(self.generation.load_full(), policy => policy.concerned(previous, resulting, reached, watchers, concerned))
+        self.generation
+            .load_full()
+            .concerned(previous, resulting, reached, watchers, concerned)
     }
 
     fn policy_columns(&self, table: TableId, request: &Request) -> Option<Arc<[ColumnId]>> {
-        forward!(self.generation.load_full(), policy => policy.policy_columns(table, request))
+        self.generation.load_full().policy_columns(table, request)
     }
 
     fn depending(&self, setting: &str, watcher: &Self::Watcher) -> Arc<[TableId]> {
-        forward!(self.generation.load_full(), policy => policy.depending(setting, watcher))
+        self.generation.load_full().depending(setting, watcher)
     }
 }
 

@@ -16,9 +16,8 @@ use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use pg_walstream::{ColumnValue, EventType};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Value;
-use subql::{CdcSource, ParserDB, PgStreamingCdcSource, PgStreamingConfig, SourceItem};
+use subql::{CdcSource, PgStreamingCdcSource, PgStreamingConfig, SourceItem};
 
 use super::logging::{LogCapture, with_capture};
 
@@ -221,12 +220,12 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
     let fixture = Fixture::acquire().await;
     tokio::time::timeout(Duration::from_secs(30), async {
         start_replication_on(fixture.admin(), &["auth_events"]).await;
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, &engine_ddl(""))
-            .expect("parse the deployment catalog");
+        let catalog = connetto_test_harness::catalog(&engine_ddl(""));
         let config = PgStreamingConfig::new(fixture.admin_url(), SLOT, PUBLICATION);
-        let mut source = PgStreamingCdcSource::connect(config, catalog)
-            .await
-            .expect("connect to the audit publication");
+        let mut source =
+            PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog))
+                .await
+                .expect("connect to the audit publication");
         let session = SessionId::from_uuid(uuid::Uuid::new_v4());
         let mut conn = fixture.admin().get().await.expect("connection");
         diesel_async::RunQueryDsl::execute(

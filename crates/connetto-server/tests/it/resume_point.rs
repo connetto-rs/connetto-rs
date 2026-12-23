@@ -138,15 +138,17 @@ async fn manager(fixture: &Fixture) -> (Arc<Manager>, PgOplog) {
     connetto_test_harness::standard_schema::add_major(fixture.admin(), OPLOG).await;
     let probe = PgOplog::new(fixture.admin().clone(), OPLOG, OplogConfig::default());
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         EmptySnapshot,
         RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_oplog(PgOplog::new(
         fixture.admin().clone(),

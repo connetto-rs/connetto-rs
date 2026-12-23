@@ -19,7 +19,10 @@
 use sql_values::postgres::{PgNumeric, PgUuid};
 use sqlite_diff_rs::Value as WireValue;
 use subql::backend::{DeclaredType, Postgres, ScalarKind, ScalarKindOf, Value};
-use subql::{ColumnId, ColumnLike as _, DatabaseLike, TableId, TableLike as _, catalog_helpers};
+use subql::{
+    ColumnId, ColumnLike as _, DatabaseLike as _, PgDieselDatabase, TableId, TableLike as _,
+    catalog_helpers,
+};
 
 /// The sqlite-diff value shape carried by an uploaded row image.
 type Wire = WireValue<String, Vec<u8>>;
@@ -79,15 +82,11 @@ pub(crate) fn decimal_from_minor_units(units: i64, scale: u32) -> Value<Postgres
 
 /// What the catalog declares about the column at `ordinal` in `table_id`,
 /// nothing when the ordinal is past the table's columns.
-pub(crate) fn wire_column<DB: DatabaseLike>(
-    db: &DB,
-    table_id: TableId,
-    ordinal: usize,
-) -> WireColumn {
+pub(crate) fn wire_column(db: &PgDieselDatabase, table_id: TableId, ordinal: usize) -> WireColumn {
     let Ok(column_id) = ColumnId::try_from(ordinal) else {
         return WireColumn::default();
     };
-    let kind = catalog_helpers::column_scalar_kind::<Postgres, _>(db, table_id, column_id);
+    let kind = catalog_helpers::column_scalar_kind::<Postgres>(db, table_id, column_id);
     let minor_unit_scale = match kind {
         Some(ScalarKind::Builtin(DeclaredType::Decimal)) => usize::try_from(table_id)
             .ok()
@@ -109,8 +108,8 @@ pub(crate) fn wire_column<DB: DatabaseLike>(
 
 /// Map a full uploaded row image to canonical values, directing each cell by
 /// its column's catalog scalar kind. A cell's position is its column ordinal.
-pub(crate) fn row_from_wire<DB: DatabaseLike>(
-    db: &DB,
+pub(crate) fn row_from_wire(
+    db: &PgDieselDatabase,
     table_id: TableId,
     values: &[Wire],
 ) -> Vec<Value<Postgres>> {
@@ -137,19 +136,15 @@ pub fn encode(values: &[Value<Postgres>]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::ParserDB;
 
     /// How each column of a table holding one column of each mapping lifts,
     /// plus one ordinal past its last column.
     fn columns() -> Vec<WireColumn> {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = connetto_test_harness::catalog(
             "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, ref UUID, \
              amount NUMERIC(10,2), bare NUMERIC);",
-        )
-        .expect("the DDL parses");
-        let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t resolves");
+        );
+        let table = catalog_helpers::table_id::<Postgres>(&db, "t").expect("t resolves");
         (0..6)
             .map(|ordinal| wire_column(&db, table, ordinal))
             .collect()

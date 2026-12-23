@@ -33,9 +33,12 @@ apt-get install -y --no-install-recommends \
   keyutils dbus dbus-x11 gnome-keyring libsecret-1-dev \
   libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev \
   openjdk-17-jdk-headless python3 python3-pip \
-  postgresql
-# Installed like GitHub's image, server programs present and the service off.
-systemctl disable --now postgresql
+  postgresql-common
+
+echo "== PostgreSQL 18's programs for the test fixtures, no cluster of its own"
+/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+echo 'create_main_cluster = false' >> /etc/postgresql-common/createcluster.conf
+apt-get install -y --no-install-recommends postgresql-18=18.7-1.pgdg24.04+5
 
 echo "== runner account, uid $RUNNER_UID, passwordless sudo, docker, kvm and the phones the phone VM is handed"
 id "$RUNNER" >/dev/null 2>&1 || useradd --create-home --uid "$RUNNER_UID" --shell /bin/bash "$RUNNER"
@@ -50,7 +53,7 @@ echo "== Docker pulls through the host mirror, test images pre-pulled"
 mkdir -p /etc/docker
 printf '{"registry-mirrors":["%s"]}\n' "$MIRROR" > /etc/docker/daemon.json
 systemctl restart docker
-for image in postgres:16 postgres:18 ghcr.io/navikt/mock-oauth2-server:6.0.2 python:3.12-slim-bookworm; do
+for image in postgres:18 ghcr.io/navikt/mock-oauth2-server:6.0.2 python:3.12-slim-bookworm; do
   docker pull --quiet "$image"
 done
 

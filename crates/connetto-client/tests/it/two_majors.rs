@@ -170,7 +170,7 @@ fn entry(manager: Arc<Manager>) -> HostedEntry {
 /// and advertising the version a build over the same source declares.
 fn manager(fixture: &Fixture, ddl: &str, major: Major, version: SchemaVersion) -> Arc<Manager> {
     let pool = fixture.admin().clone();
-    let materializer = Materializer::builder(ddl)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(ddl))
         .with_write_catalog(RuntimeWritableCatalog::builder().writable("items").build())
         .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
         .build()
@@ -178,11 +178,12 @@ fn manager(fixture: &Fixture, ddl: &str, major: Major, version: SchemaVersion) -
     let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
         materializer,
-        PgSnapshotSource::from_ddl(pool.clone(), ddl).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(ddl))
+            .expect("snapshot source"),
         RosterAuth::granting("token", tables),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<ConnettoDefaults>(pool, ddl).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(ddl)),
     )
     .with_session(
         SessionConfig::new()

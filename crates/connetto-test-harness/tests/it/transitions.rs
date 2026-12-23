@@ -72,10 +72,12 @@ impl Replica {
             // The one catalog the fixture's server classifies with, so the
             // patch's table numbers line up with the replica's (R77
             // decision 11).
-            applier: Materializer::builder(&engine_ddl(FANOUT_PG_DDL))
-                .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
-                .build()
-                .expect("applier"),
+            applier: Materializer::builder(connetto_test_harness::catalog(&engine_ddl(
+                FANOUT_PG_DDL,
+            )))
+            .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
+            .build()
+            .expect("applier"),
         }
     }
 

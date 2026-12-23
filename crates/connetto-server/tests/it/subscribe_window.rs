@@ -202,15 +202,17 @@ async fn a_change_committed_during_the_snapshot_reaches_the_subscriber() {
     let fixture = Fixture::acquire().await;
     let gate = Gate::default();
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         GatedSnapshot(gate.clone()),
         RosterAuth::granting("window", crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
     let mut client =
@@ -270,7 +272,7 @@ async fn a_change_during_an_aggregate_bootstrap_is_counted() {
     };
     let gate = connector.gate.clone();
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_read_connector(connector.clone())
             .build()
@@ -280,8 +282,10 @@ async fn a_change_during_an_aggregate_bootstrap_is_counted() {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         connector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
     let mut client =

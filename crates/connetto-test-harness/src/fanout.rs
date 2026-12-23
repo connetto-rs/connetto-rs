@@ -20,7 +20,6 @@ use connetto_core::traits::IncomingFrame;
 use connetto_server::CallerMappings;
 use connetto_server::builder::AuthorizationConnections;
 use connetto_server::counters::{self, CountersSnapshot};
-use connetto_server::rules::Rules;
 use connetto_server::{
     Authorization, PgSnapshotSource, RequestGuard, RuntimeWritableCatalog, SessionConfig,
 };
@@ -802,17 +801,18 @@ async fn provision_with(
     let reader_pool = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
     // Keep catalog table IDs aligned across the policy and materializer.
     let engine_ddl = crate::engine_ddl(shape.ddl());
-    let snapshot = PgSnapshotSource::from_ddl(reader_pool.clone(), &engine_ddl)
+    let snapshot = PgSnapshotSource::new(reader_pool.clone(), crate::catalog(&engine_ddl))
         .expect("snapshot source")
         .with_publication(PUBLICATION)
         .with_kind_roles(connetto_core::KindRoles::defaults().clone());
-    let rules = Rules::of::<String, crate::ConnettoDefaults>(connetto_translate::Documents::new(
-        shape.ddl(),
-        shape.policies(),
-        crate::FIXTURE_ROLES,
-        crate::FIXTURE_READER,
-    ))
-    .expect("fixture policy rules");
+    let rules =
+        crate::document_rules::<crate::ConnettoDefaults>(connetto_translate::Documents::new(
+            shape.ddl(),
+            shape.policies(),
+            crate::FIXTURE_ROLES,
+            crate::FIXTURE_READER,
+        ))
+        .expect("fixture policy rules");
     let policy_pool = authorization_pool(&with_user(fixture.admin_url(), READER, READER)).await;
     let policy = Authorization::new(&rules, policy_pool).expect("fixture authorization");
     let auth = match executor {

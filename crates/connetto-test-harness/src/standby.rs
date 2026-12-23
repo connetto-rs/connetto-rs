@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// The image the pair runs. Failover slots need 17 or later.
-const IMAGE: &str = "postgres:18";
+pub(crate) const POSTGRES_IMAGE: &str = "postgres:18";
 
 /// The physical slot the standby streams through, so the primary keeps the
 /// log the standby has not received and slot synchronization can name it.
@@ -167,7 +167,7 @@ impl Pair {
             "127.0.0.1::5432",
         ];
         args.extend(primary_labels.iter().map(String::as_str));
-        args.extend([IMAGE, "-c", "wal_level=logical", "-c", "fsync=off"]);
+        args.extend([POSTGRES_IMAGE, "-c", "wal_level=logical", "-c", "fsync=off"]);
         pair.primary = docker(&args).await;
         wait_accepting(&pair.primary).await;
         docker(&[
@@ -212,7 +212,7 @@ impl Pair {
             "bash",
         ];
         args.extend(standby_labels.iter().map(String::as_str));
-        args.extend([IMAGE, "-c", &script]);
+        args.extend([POSTGRES_IMAGE, "-c", &script]);
         pair.standby = docker(&args).await;
         wait_accepting(&pair.standby).await;
         pair

@@ -3,10 +3,8 @@
 //! Session-agnostic: it wraps one `subql` [`SubscriptionEngine`] on the
 //! pgoutput vehicle and exposes the primitives the session layer composes.
 //!
-//! The catalog is a generic (`DB`), so the engine can be driven by any schema
-//! model that implements `subql`'s [`DatabaseLike`], from a runtime DDL parse
-//! to a compile-time diesel schema. The write policy is a second generic (`W`):
-//! which tables accept mutations and where each finds its version column live
+//! The catalog is the served one, read from the live database. The write policy
+//! is generic (`W`), and which tables accept mutations and where each finds its version column live
 //! behind [`WritableCatalog`], implemented per catalog rather than baked in.
 //!
 //! * [`Materializer::register`] / [`Materializer::unregister`] manage engine
@@ -69,7 +67,7 @@ use subql::visibility::PolicyReach;
 use subql::{
     AggregateBootstrap, AggregateResultValue, AggregateValueChange, AggregateValueUpdate,
     AsyncSubscriptionDispatch, Checkpoint, ColumnId, DatabaseLike, DefaultIds, Incompatibility,
-    MaintenanceTransition, NoRefusals, OpaqueCheckpoint, ParserDB, PgChangeEvent,
+    MaintenanceTransition, NoRefusals, OpaqueCheckpoint, PgChangeEvent, PgDieselDatabase,
     SubscriptionEngine, SubscriptionId, SubscriptionRequest, TableId, TableLike, Tier,
     catalog_helpers,
 };
@@ -110,8 +108,8 @@ const REPLAY_MATCH_EACH_MAX: usize = 4;
 /// Failure surfaced by the materializer core.
 #[derive(Debug, thiserror::Error)]
 pub enum MaterializerError {
-    /// The Postgres DDL handed to [`Materializer::builder`] did not parse.
-    #[error("catalog parse failed: {0}")]
+    /// The served catalog lacks a table or cannot name a column.
+    #[error("unusable catalog: {0}")]
     Catalog(String),
     /// `subql` rejected a subscription registration.
     #[error(transparent)]
@@ -589,7 +587,7 @@ pub struct ComputedChange {
 /// batching, and paging, driving `C` for every database read. The lock-held
 /// read this implies is a recorded measured-risk item whose exit is
 /// `docs/upstream-subql-nonblocking-read-tier-drive.md`.
-type Engine<DB, C> = AutoResolvingEngine<PgChangeEvent, DefaultIds, DB, AsyncMode<C>>;
+type Engine<C> = AutoResolvingEngine<PgChangeEvent, DefaultIds, AsyncMode<C>>;
 
 /// The connector shape the materializer drives: connetto's budget rides the
 /// per-registration auth context, so every read the engine issues is bounded
@@ -619,17 +617,16 @@ impl<C> ReadConnector for C where
 /// Hosts one `subql` engine over a Postgres-flavored catalog on the pgoutput
 /// vehicle ([`PgChangeEvent`], the `pg_walstream` event type both matching and
 /// emission consume), plus the write policy the mutation path consults.
-pub struct Materializer<DB = ParserDB, W = RuntimeWritableCatalog, C = crate::reexec::NoConnector>
+pub struct Materializer<W = RuntimeWritableCatalog, C = crate::reexec::NoConnector>
 where
-    DB: DatabaseLike,
     W: WritableCatalog,
     C: ReadConnector,
 {
-    engine: Engine<DB, C>,
-    /// The parsed catalog, cloned before the engine takes ownership of its
-    /// copy: emission, apply, and write planning read it directly rather
+    engine: Engine<C>,
+    /// The served catalog the process shares, of which the engine owns a
+    /// copy. Emission, apply, and write planning read it directly rather
     /// than through the engine.
-    catalog: DB,
+    catalog: Arc<PgDieselDatabase>,
     /// Every catalog table's columns, shared with the session, which reads
     /// them without the materializer's lock.
     shapes: Arc<CatalogShapes>,
@@ -726,26 +723,26 @@ impl CallerMappings {
     }
 }
 
-impl Materializer<ParserDB, RuntimeWritableCatalog> {
-    /// Assemble a materializer over a Postgres DDL catalog, starting with an
+impl Materializer<RuntimeWritableCatalog> {
+    /// Assemble a materializer over the served catalog, starting with an
     /// empty write policy and no re-execution connector.
     #[cfg(feature = "test-seams")]
     #[must_use]
-    pub fn builder(pg_ddl: &str) -> MaterializerBuilder {
-        Self::builder_seam(pg_ddl)
+    pub fn builder(catalog: Arc<PgDieselDatabase>) -> MaterializerBuilder {
+        Self::builder_seam(catalog)
     }
 
     /// The crate-internal half of the same assembly, for the production
     /// paths that stay in this crate.
     #[cfg(not(feature = "test-seams"))]
     #[must_use]
-    pub(crate) fn builder(pg_ddl: &str) -> MaterializerBuilder {
-        Self::builder_seam(pg_ddl)
+    pub(crate) fn builder(catalog: Arc<PgDieselDatabase>) -> MaterializerBuilder {
+        Self::builder_seam(catalog)
     }
 
-    fn builder_seam(pg_ddl: &str) -> MaterializerBuilder {
+    fn builder_seam(catalog: Arc<PgDieselDatabase>) -> MaterializerBuilder {
         MaterializerBuilder {
-            pg_ddl: pg_ddl.to_owned(),
+            catalog,
             write: RuntimeWritableCatalog::default(),
             deployment: None,
             caller: None,
@@ -756,10 +753,10 @@ impl Materializer<ParserDB, RuntimeWritableCatalog> {
     }
 }
 
-impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
+impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
     fn build(builder: MaterializerBuilder<W, C>) -> Result<Self, MaterializerError> {
         let MaterializerBuilder {
-            pg_ddl,
+            catalog,
             write,
             deployment,
             caller,
@@ -767,8 +764,6 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             audit_tables,
             reach,
         } = builder;
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, &pg_ddl)
-            .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
         let mut shapes = CatalogShapes::of(&catalog)
             .map_err(|err| MaterializerError::Catalog(err.to_string()))?;
         if let Some(caller) = &caller {
@@ -776,13 +771,13 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         }
         let mut private_tables = Vec::with_capacity(audit_tables.len());
         for name in audit_tables {
-            let id = catalog_helpers::table_id::<Postgres, _>(&catalog, name).ok_or_else(|| {
+            let id = catalog_helpers::table_id::<Postgres>(&catalog, name).ok_or_else(|| {
                 MaterializerError::Catalog(format!("audit table {name} has no catalog declaration"))
             })?;
             private_tables.push((id, *name));
         }
         if let Some(marker) =
-            catalog_helpers::table_id::<Postgres, _>(&catalog, crate::epoch::POLICY_CHANGES_TABLE)
+            catalog_helpers::table_id::<Postgres>(&catalog, crate::epoch::POLICY_CHANGES_TABLE)
         {
             private_tables.push((marker, crate::epoch::POLICY_CHANGES_TABLE));
         }
@@ -791,11 +786,11 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             "connetto_sync_event_writes",
             "connetto_sync_event_downloads",
         ] {
-            if let Some(identity) = catalog_helpers::table_id::<Postgres, _>(&catalog, name) {
+            if let Some(identity) = catalog_helpers::table_id::<Postgres>(&catalog, name) {
                 private_tables.push((identity, name));
             }
         }
-        let mut engine = SubscriptionEngine::new(catalog.clone());
+        let mut engine = SubscriptionEngine::new(PgDieselDatabase::clone(&catalog));
         if let Some(deployment) = &deployment {
             engine = engine.with_deployment(deployment.clone());
         }
@@ -823,7 +818,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
 
     /// A compiler for the durable engine over the same catalog, deployment and followed access rules as this materializer's engine.
     pub(crate) fn durable_compiler(&self) -> crate::durable::DurableCompiler {
-        let mut compiler = SubscriptionEngine::new(self.catalog.clone());
+        let mut compiler = SubscriptionEngine::new(PgDieselDatabase::clone(&self.catalog));
         if let Some(deployment) = &self.deployment {
             compiler = compiler.with_deployment(Deployment::clone(deployment));
         }
@@ -905,9 +900,9 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
             return Err(error);
         }
         let version = |table| {
-            let name = catalog_helpers::table_name::<Pg18, _>(&self.catalog, table)?;
+            let name = catalog_helpers::table_name::<Pg18>(&self.catalog, table)?;
             let version = self.write.version_column(&name)?;
-            catalog_helpers::column_id::<Postgres, _>(&self.catalog, table, version.name())
+            catalog_helpers::column_id::<Postgres>(&self.catalog, table, version.name())
         };
         widen_column_subset(&self.catalog, &self.shapes, &mut statement, kind, version)
             .map_err(MaterializerError::NotGranted)?;
@@ -935,7 +930,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
         let reads = read_tables(&self.catalog, pg_sql);
         if let Some(name) = reads
             .iter()
-            .filter_map(|id| catalog_helpers::table_name::<Pg18, _>(&self.catalog, *id))
+            .filter_map(|id| catalog_helpers::table_name::<Pg18>(&self.catalog, *id))
             .find(|name| self.refused.refuses(name))
         {
             return Err(MaterializerError::RefusedRead(name));
@@ -974,7 +969,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<ParserDB, W, C> {
     }
 }
 
-/// Assembles one [`Materializer`]. The DDL catalog goes on
+/// Assembles one [`Materializer`]. The served catalog goes on
 /// [`Materializer::builder`], and the write policy, the translation pieces,
 /// and the re-execution connector go on setters.
 pub struct MaterializerBuilder<W = RuntimeWritableCatalog, C = crate::reexec::NoConnector>
@@ -982,7 +977,7 @@ where
     W: WritableCatalog,
     C: ReadConnector,
 {
-    pg_ddl: String,
+    catalog: Arc<PgDieselDatabase>,
     write: W,
     deployment: Option<Deployment>,
     caller: Option<CallerMappings>,
@@ -996,7 +991,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     #[must_use]
     pub fn with_write_catalog<T: WritableCatalog>(self, write: T) -> MaterializerBuilder<T, C> {
         let Self {
-            pg_ddl,
+            catalog,
             deployment,
             caller,
             connector,
@@ -1005,7 +1000,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             ..
         } = self;
         MaterializerBuilder {
-            pg_ddl,
+            catalog,
             write,
             deployment,
             caller,
@@ -1051,7 +1046,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     #[must_use]
     pub fn with_read_connector<T: ReadConnector>(self, connector: T) -> MaterializerBuilder<W, T> {
         let Self {
-            pg_ddl,
+            catalog,
             write,
             deployment,
             caller,
@@ -1060,7 +1055,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             ..
         } = self;
         MaterializerBuilder {
-            pg_ddl,
+            catalog,
             write,
             deployment,
             caller,
@@ -1074,9 +1069,10 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     ///
     /// # Errors
     ///
-    /// [`MaterializerError::Catalog`] when the DDL does not parse.
-    pub fn build(self) -> Result<Materializer<ParserDB, W, C>, MaterializerError> {
-        Materializer::<ParserDB, W, C>::build(self)
+    /// [`MaterializerError::Catalog`] when the catalog lacks an audit table
+    /// or cannot name a table's columns.
+    pub fn build(self) -> Result<Materializer<W, C>, MaterializerError> {
+        Materializer::<W, C>::build(self)
     }
 }
 
@@ -1153,7 +1149,7 @@ pub struct TermSeed {
     /// registered SQL compares one session value, so a union there would
     /// deliver rows the source query does not.
     pub subscriber: Option<PgValue<Postgres>>,
-    /// Every subject the caller holds, typed at `member_subject`'s kind, the
+    /// Every subject the caller holds, typed at the subject column's kind, the
     /// identity and each capability key it carries. A membership row naming
     /// any of them admits rows, so a subject left out admits fewer rows than
     /// the query itself returns.
@@ -1162,7 +1158,7 @@ pub struct TermSeed {
     pub term_values: Vec<TermValueRows>,
 }
 
-/// Build one subject value at `member_subject`'s own scalar kind.
+/// Build one subject value at the subject column's own scalar kind.
 ///
 /// `TermKey::String` and `TermKey::Uuid` are different variants inside subql's
 /// lookup, so a string subject against a column of another kind admits nobody
@@ -1183,23 +1179,20 @@ pub fn typed_subscriber(identity: &str, kind: ScalarFamily) -> Option<PgValue<Po
 /// Resolve subql's narrowing ids to catalog names, so the session builds the
 /// affected-rows reads without holding the materializer lock (R27). The
 /// table keeps its id too, which the session's reads index by.
-fn term_moves<DB: DatabaseLike>(
-    db: &DB,
-    narrowings: &[subql::TermNarrowing<Pg18>],
-) -> Vec<TermMove> {
+fn term_moves(db: &PgDieselDatabase, narrowings: &[subql::TermNarrowing<Pg18>]) -> Vec<TermMove> {
     narrowings
         .iter()
         .map(|narrowing| TermMove {
             sub_id: narrowing.subscription,
             table_id: narrowing.table,
-            table: catalog_helpers::table_name::<Pg18, _>(db, narrowing.table).unwrap_or_default(),
+            table: catalog_helpers::table_name::<Pg18>(db, narrowing.table).unwrap_or_default(),
             pairs: narrowing
                 .columns
                 .iter()
                 .zip(&narrowing.values)
                 .map(|(column, value)| {
                     (
-                        catalog_helpers::column_name::<Pg18, _>(db, narrowing.table, *column)
+                        catalog_helpers::column_name::<Pg18>(db, narrowing.table, *column)
                             .unwrap_or_default(),
                         value.clone(),
                     )
@@ -1319,18 +1312,17 @@ fn registry_table(table: &str) -> bool {
     connetto_core::bots::CLIENT_WRITTEN_REGISTRY_TABLES.contains(&table)
 }
 
-impl<DB, W, C> Materializer<DB, W, C>
+impl<W, C> Materializer<W, C>
 where
-    DB: DatabaseLike + 'static,
     W: WritableCatalog,
     C: ReadConnector,
 {
-    /// The parsed catalog this materializer matches against.
+    /// The served catalog this materializer matches against.
     ///
-    /// The visibility seam needs it to read column values off a change event,
-    /// and it holds the row across an await, so it takes a clone at
-    /// construction rather than reaching through the materializer's mutex.
-    pub const fn catalog(&self) -> &DB {
+    /// The visibility seam reads column values off a change event across an
+    /// await, so it shares the catalog instead of holding the materializer's
+    /// mutex.
+    pub const fn catalog(&self) -> &Arc<PgDieselDatabase> {
         &self.catalog
     }
 
@@ -1597,7 +1589,7 @@ where
         };
         let mut refused = Vec::new();
         let mut refuse = |id: TableId, reasons: Vec<Incompatibility>| {
-            if let Some(name) = catalog_helpers::table_name::<Pg18, _>(&self.catalog, id)
+            if let Some(name) = catalog_helpers::table_name::<Pg18>(&self.catalog, id)
                 && self.refused.insert(&name, reasons)
             {
                 refused.push(name);
@@ -1617,7 +1609,7 @@ where
         let ids: Vec<TableId> = tables
             .iter()
             .filter_map(|name| {
-                catalog_helpers::table_id_for_name::<Postgres, _>(
+                catalog_helpers::table_id_for_name::<Postgres>(
                     &self.catalog,
                     TargetName::new(name, true),
                 )
@@ -1631,11 +1623,8 @@ where
     }
 
     /// Replace the access rules under the dispatch gate.
-    pub(crate) fn follow_access_rules<R: DatabaseLike + Send + Sync + 'static>(
-        &mut self,
-        rules: Arc<R>,
-    ) {
-        self.follow_grants(&*rules);
+    pub(crate) fn follow_access_rules(&mut self, rules: Arc<PgDieselDatabase>) {
+        self.follow_grants(&rules);
         self.followed_rules = Some(Arc::new({
             let rules = Arc::clone(&rules);
             move |compiler: &mut crate::durable::DurableCompiler| {
@@ -1648,7 +1637,7 @@ where
 
     /// Read what each caller kind's role holds from `live`, which every later
     /// subscription and write is checked against.
-    pub(crate) fn follow_grants<R: DatabaseLike>(&mut self, live: &R) {
+    pub(crate) fn follow_grants(&mut self, live: &PgDieselDatabase) {
         self.grants = self.caller.as_ref().map(|caller| {
             crate::kind_grants::KindGrants::of(&self.catalog, live, &caller.kind_roles)
         });
@@ -1708,13 +1697,12 @@ where
         let mut reached = tables.to_vec();
         let mut index = 0;
         while index < reached.len() {
-            if let Some(table) = catalog_helpers::table_id_for_name::<Postgres, _>(
+            if let Some(table) = catalog_helpers::table_id_for_name::<Postgres>(
                 &self.catalog,
                 TargetName::new(&reached[index], true),
             ) {
                 for reader in self.policy_readers(table) {
-                    if let Some(name) =
-                        catalog_helpers::table_name::<Pg18, _>(&self.catalog, reader)
+                    if let Some(name) = catalog_helpers::table_name::<Pg18>(&self.catalog, reader)
                         && !reached.contains(&name)
                     {
                         reached.push(name);
@@ -2177,7 +2165,7 @@ where
     /// and for one naming a column the catalog does not know.
     fn fully_imaged_changes(
         event: &PgChangeEvent,
-        catalog: &DB,
+        catalog: &PgDieselDatabase,
         table: TableId,
     ) -> Option<Vec<ColumnId>> {
         let pg_walstream::EventType::Update {
@@ -2194,7 +2182,7 @@ where
             .iter()
             .filter(|(name, value)| old.get(name) != Some(*value))
             .map(|(name, _)| {
-                catalog_helpers::column_id_for_name::<Postgres, _>(catalog, table, name, true)
+                catalog_helpers::column_id_for_name::<Postgres>(catalog, table, name, true)
             })
             .collect::<Option<Vec<ColumnId>>>()?;
         (!changed.is_empty()).then_some(changed)
@@ -2664,7 +2652,7 @@ where
 
     /// Resolve `table` in the catalog, or report the schema mismatch.
     fn table_id(&self, table: &str) -> Result<TableId, MaterializerError> {
-        catalog_helpers::table_id::<Postgres, _>(&self.catalog, table)
+        catalog_helpers::table_id::<Postgres>(&self.catalog, table)
             .ok_or_else(|| MaterializerError::SchemaMismatch(table.to_owned()))
     }
 
@@ -2867,10 +2855,10 @@ where
             return Ok(None);
         };
         let db = &self.catalog;
-        let table_id = catalog_helpers::table_id::<Postgres, _>(db, table)
+        let table_id = catalog_helpers::table_id::<Postgres>(db, table)
             .ok_or_else(|| MaterializerError::SchemaMismatch(table.to_owned()))?;
         let version_column = version.name().to_owned();
-        let version_idx = catalog_helpers::column_id::<Postgres, _>(db, table_id, &version_column)
+        let version_idx = catalog_helpers::column_id::<Postgres>(db, table_id, &version_column)
             .ok_or_else(|| MaterializerError::SchemaMismatch(version_column.clone()))?;
         let basis = basis(usize::from(version_idx))
             .ok_or_else(|| MaterializerError::MissingVersion(table.to_owned()))?;
@@ -2937,7 +2925,6 @@ where
             _,
             _,
             _,
-            _,
         >(
             &self.catalog, &bytes, &NoRefusals, conn, &adapter
         )?)
@@ -2979,7 +2966,7 @@ where
         let adapter =
             PgAdapter::new(&self.catalog).map_err(|e| MaterializerError::Catalog(e.to_string()))?;
         Ok(
-            subql::patchset::apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _, _>(
+            subql::patchset::apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _>(
                 &self.catalog,
                 &bytes,
                 &self.refused,
@@ -3082,7 +3069,7 @@ where
         let reads = read_tables(&self.catalog, pg_sql);
         if let Some(name) = reads
             .iter()
-            .filter_map(|id| catalog_helpers::table_name::<Pg18, _>(&self.catalog, *id))
+            .filter_map(|id| catalog_helpers::table_name::<Pg18>(&self.catalog, *id))
             .find(|name| self.refused.refuses(name))
         {
             return Err(MaterializerError::RefusedRead(name));
@@ -3258,6 +3245,10 @@ fn seeded(
         }
         request = request.subjects(seed.subjects);
         for (columns, rows) in seed.term_values {
+            let rows = rows
+                .into_iter()
+                .map(|(subject, values)| (vec![subject], values))
+                .collect();
             request = request.term_values(columns, rows);
         }
     }
@@ -3265,14 +3256,14 @@ fn seeded(
 }
 
 /// The catalog tables a Postgres `SELECT` names.
-fn read_tables<DB: DatabaseLike>(catalog: &DB, pg_sql: &str) -> Vec<TableId> {
+fn read_tables(catalog: &PgDieselDatabase, pg_sql: &str) -> Vec<TableId> {
     let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, pg_sql) else {
         return Vec::new();
     };
     let mut tables = Vec::new();
     let _ = walk_relations(&statements, |name| {
         if let Some(id) = relation_target(name)
-            .and_then(|target| catalog_helpers::table_id_for_name::<Postgres, _>(catalog, target))
+            .and_then(|target| catalog_helpers::table_id_for_name::<Postgres>(catalog, target))
             && !tables.contains(&id)
         {
             tables.push(id);
@@ -3283,9 +3274,9 @@ fn read_tables<DB: DatabaseLike>(catalog: &DB, pg_sql: &str) -> Vec<TableId> {
 }
 
 /// Resolve private reads to catalog identities, preserving schema and quoting.
-fn private_relations<DB: DatabaseLike>(
+fn private_relations(
     statement: &Statement,
-    catalog: &DB,
+    catalog: &PgDieselDatabase,
     audit_tables: &[(TableId, &'static str)],
 ) -> Option<MaterializerError> {
     match walk_relations(statement, |name| {
@@ -3303,7 +3294,7 @@ fn private_relations<DB: DatabaseLike>(
             ));
         }
         if let Some(id) = relation_target(name)
-            .and_then(|target| catalog_helpers::table_id_for_name::<Postgres, _>(catalog, target))
+            .and_then(|target| catalog_helpers::table_id_for_name::<Postgres>(catalog, target))
             && let Some(table) = audit_tables.iter().find(|(audit_id, _)| *audit_id == id)
         {
             return core::ops::ControlFlow::Break(MaterializerError::AuditRead(table.1.to_owned()));
@@ -3325,7 +3316,7 @@ fn private_relations<DB: DatabaseLike>(
 /// [`MaterializerError::Translate`] when the text is not one SQLite statement
 /// or does not reverse translate.
 pub(crate) fn translate_select(
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     caller: Option<&CallerMappings>,
     sqlite_sql: &str,
 ) -> Result<ReversedStatement, MaterializerError> {
@@ -3375,7 +3366,7 @@ pub(crate) fn translate_select(
 /// copy hides, or reads a table whose key or `version` column the copy
 /// hides, since the copy could neither hold the rows nor tell them apart.
 fn widen_column_subset(
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     shapes: &CatalogShapes,
     statement: &mut Statement,
     kind: Option<CallerKind>,
@@ -3435,7 +3426,7 @@ fn widen_column_subset(
     };
     let reads = |column: ColumnId| shown.binary_search(&column).is_ok();
     let names_shown = named.iter().flatten().all(|ident| {
-        catalog_helpers::column_id_for_name::<Postgres, _>(
+        catalog_helpers::column_id_for_name::<Postgres>(
             catalog,
             table,
             &ident.value,
@@ -3450,7 +3441,7 @@ fn widen_column_subset(
         .chain(version(table));
     if !names_shown || !identifying.all(reads) {
         return Err(NotGranted::Named {
-            table: catalog_helpers::table_name::<Pg18, _>(catalog, table).unwrap_or_default(),
+            table: catalog_helpers::table_name::<Pg18>(catalog, table).unwrap_or_default(),
             kind,
         });
     }
@@ -3470,8 +3461,8 @@ fn row_select(select: &Select) -> bool {
 /// The table `pg_sql` reads when it is a row query projecting plain columns
 /// of one table whose columns `kind`'s copy shows only some of, as
 /// [`widen_column_subset`] leaves such a query.
-fn narrowed_table<DB: DatabaseLike>(
-    catalog: &DB,
+fn narrowed_table(
+    catalog: &PgDieselDatabase,
     shapes: &CatalogShapes,
     pg_sql: &str,
     kind: CallerKind,
@@ -3510,7 +3501,7 @@ impl<P: PolicyReach + Send + Sync> RulesReach for P {
 }
 
 /// The one table a select reads, when the catalog knows it.
-fn single_table<DB: DatabaseLike>(catalog: &DB, select: &Select) -> Option<TableId> {
+fn single_table(catalog: &PgDieselDatabase, select: &Select) -> Option<TableId> {
     let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
         return None;
     };
@@ -3523,7 +3514,7 @@ fn single_table<DB: DatabaseLike>(catalog: &DB, select: &Select) -> Option<Table
     name.0
         .last()
         .and_then(ObjectNamePart::as_ident)
-        .and_then(|ident| catalog_helpers::table_id::<Postgres, _>(catalog, &ident.value))
+        .and_then(|ident| catalog_helpers::table_id::<Postgres>(catalog, &ident.value))
 }
 
 /// The catalog's columns of `table` as projection items in catalog order,
@@ -3792,14 +3783,14 @@ fn json_scalar_to_string(value: &serde_json::Value) -> String {
 }
 
 /// Resolve a column name by ordinal index.
-fn column_name_at<DB: DatabaseLike>(
-    db: &DB,
+fn column_name_at(
+    db: &PgDieselDatabase,
     table_id: u32,
     index: usize,
 ) -> Result<String, MaterializerError> {
     let column_id =
         u16::try_from(index).map_err(|_| MaterializerError::SchemaMismatch(index.to_string()))?;
-    catalog_helpers::column_name::<Pg18, _>(db, table_id, column_id)
+    catalog_helpers::column_name::<Pg18>(db, table_id, column_id)
         .ok_or_else(|| MaterializerError::SchemaMismatch(format!("column {index}")))
 }
 
@@ -3888,7 +3879,7 @@ mod widen_tests {
     //! Which subscription shapes the server widens to the catalog's columns.
 
     use connetto_core::{CallerKind, KindRoles};
-    use subql::{ColumnId, ParserDB};
+    use subql::ColumnId;
 
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
@@ -3909,13 +3900,9 @@ mod widen_tests {
         kind: Option<CallerKind>,
         version: Option<ColumnId>,
     ) -> Result<String, NotGranted> {
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &format!(
-                "{TABLES}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
-            ),
-        )
-        .expect("the test catalog parses");
+        let catalog = connetto_test_harness::catalog(&format!(
+            "{TABLES}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n{grants}"
+        ));
         let mut statement = Parser::parse_sql(&PostgreSqlDialect {}, sql)
             .expect("the test SQL parses")
             .remove(0);
@@ -4057,8 +4044,7 @@ mod followed_columns_tests {
     //! own (R108 decision P11).
 
     use connetto_core::{CallerKind, KindRoles};
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::{ParserDB, catalog_helpers};
+    use subql::{PgDieselDatabase, catalog_helpers};
 
     use super::{Postgres, narrowed_table};
     use crate::catalog_shapes::CatalogShapes;
@@ -4073,18 +4059,17 @@ mod followed_columns_tests {
          GRANT SELECT (id, title) ON docs TO anon;\n\
          GRANT SELECT ON docs TO authenticated;";
 
-    fn catalog() -> (ParserDB, CatalogShapes) {
-        let catalog =
-            ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("the test catalog parses");
+    fn catalog() -> (std::sync::Arc<PgDieselDatabase>, CatalogShapes) {
+        let catalog = connetto_test_harness::catalog(CATALOG);
         let shapes = CatalogShapes::of(&catalog)
             .expect("the test catalog names its columns")
             .showing(&catalog, KindRoles::defaults());
         (catalog, shapes)
     }
 
-    fn table(catalog: &ParserDB, schema: Option<&str>, name: &str) -> subql::TableId {
+    fn table(catalog: &PgDieselDatabase, schema: Option<&str>, name: &str) -> subql::TableId {
         let name = schema.map_or_else(|| name.to_owned(), |schema| format!("{schema}.{name}"));
-        catalog_helpers::table_id::<Postgres, _>(catalog, &name).expect("a test table")
+        catalog_helpers::table_id::<Postgres>(catalog, &name).expect("a test table")
     }
 
     #[test]
@@ -4123,8 +4108,6 @@ mod narrow_tests {
 
     use pg_walstream::{ChangeEvent, ColumnValue, Lsn, ReplicaIdentity, RowData};
     use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::ParserDB;
     use subql::emit::pgoutput_patchset_builder;
 
     use super::narrow;
@@ -4144,11 +4127,9 @@ mod narrow_tests {
     /// `change` folded, narrowed to `docs`' key and title, and read back as
     /// the key and the cells a client receives.
     fn narrowed(change: ChangeEvent) -> (Vec<Value<String, Vec<u8>>>, Vec<Cell>) {
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let catalog = connetto_test_harness::catalog(
             "CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, owner TEXT);",
-        )
-        .expect("catalog parses");
+        );
         let folded = pgoutput_patchset_builder(&catalog, &[change]).expect("event folds");
         let bytes: Vec<u8> = narrow(&folded, &[0, 1]).expect("event narrows").build();
         let ParsedDiffSet::Patchset(patchset) = ParsedDiffSet::parse(&bytes).expect("parses")
@@ -4378,9 +4359,9 @@ mod wire_contract {
 
     #[test]
     fn fold_layout_places_groups_in_select_order_and_unregister_drops_it() {
-        let mut materializer = super::Materializer::builder(
+        let mut materializer = super::Materializer::builder(connetto_test_harness::catalog(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, category UUID NOT NULL)",
-        )
+        ))
         .build()
         .expect("catalog");
         let super::Registration::Computed(capture) = materializer
@@ -4427,9 +4408,9 @@ mod wire_contract {
 
     #[test]
     fn an_uncovered_fold_projection_is_refused() {
-        let mut materializer = super::Materializer::builder(
+        let mut materializer = super::Materializer::builder(connetto_test_harness::catalog(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, category TEXT NOT NULL)",
-        )
+        ))
         .build()
         .expect("catalog");
         assert!(
@@ -4528,13 +4509,14 @@ mod membership_term_tests {
 
     #[test]
     fn a_follow_identifies_snapshots_registered_under_older_rules() {
-        let mut materializer = Materializer::builder(SCHEMA).build().expect("catalog");
+        let mut materializer = Materializer::builder(connetto_test_harness::catalog(SCHEMA))
+            .build()
+            .expect("catalog");
         let subscription = materializer
             .register(1, "SELECT * FROM docs")
             .expect("registration")
             .subscription_id();
-        let rules =
-            Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("rules catalog"));
+        let rules = connetto_test_harness::catalog(SCHEMA);
         materializer.follow_access_rules(rules);
         materializer.begin_rules_snapshot(subscription);
         assert_eq!(materializer.older_rules_snapshots(), vec![subscription]);
@@ -4547,14 +4529,15 @@ mod membership_term_tests {
 
     #[test]
     fn a_completed_snapshot_is_not_an_inflight_rules_race() {
-        let mut materializer = Materializer::builder(SCHEMA).build().expect("catalog");
+        let mut materializer = Materializer::builder(connetto_test_harness::catalog(SCHEMA))
+            .build()
+            .expect("catalog");
         let subscription = materializer
             .register(1, "SELECT * FROM docs")
             .expect("registration")
             .subscription_id();
         assert!(!materializer.finish_rules_snapshot(subscription));
-        let rules =
-            Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("rules catalog"));
+        let rules = connetto_test_harness::catalog(SCHEMA);
         materializer.follow_access_rules(rules);
         assert_eq!(
             materializer.older_rules_snapshots(),
@@ -4565,18 +4548,17 @@ mod membership_term_tests {
             materializer.older_rules_snapshots(),
             Vec::<SubscriptionId>::new()
         );
-        let rules =
-            Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("rules catalog"));
+        let rules = connetto_test_harness::catalog(SCHEMA);
         materializer.follow_access_rules(rules);
         assert_eq!(materializer.older_rules_snapshots(), vec![subscription]);
         assert!(materializer.finish_rules_snapshot(subscription));
     }
 
     /// The motivating pair: a guarded table filtered through a membership.
-    const SCHEMA: &str = "CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);\nCREATE TABLE project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (project_id, user_id));";
+    const SCHEMA: &str = "CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);\nCREATE TABLE project_members (project_id BIGINT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, user_id));";
 
     /// The membership-shaped policy the deployment would carry on `docs`.
-    const POLICIES: &str = "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\nCREATE POLICY docs_members ON docs FOR ALL USING (project_id IN (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true)));";
+    const POLICIES: &str = "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\nCREATE POLICY docs_members ON docs FOR ALL USING (project_id IN (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true)::uuid));";
 
     /// The client's own SQLite spelling of the motivating filter.
     const CLIENT_SQL: &str = "SELECT * FROM docs WHERE project_id IN (SELECT project_id FROM project_members WHERE user_id = current_app_user())";
@@ -4586,8 +4568,10 @@ mod membership_term_tests {
     const ROLES: &str = connetto_test_harness::FIXTURE_ROLES;
 
     fn materializer(caller: Option<CallerMappings>) -> Materializer {
-        let builder =
-            Materializer::builder(&format!("{SCHEMA}\n{ROLES}")).with_deployment(deployment());
+        let builder = Materializer::builder(connetto_test_harness::catalog(&format!(
+            "{SCHEMA}\n{ROLES}"
+        )))
+        .with_deployment(deployment());
         match caller {
             Some(caller) => builder.with_caller(caller),
             None => builder,
@@ -4600,11 +4584,13 @@ mod membership_term_tests {
     /// beside the schema, as the server's own catalog does.
     fn materializer_over(policies: &str) -> Materializer {
         let deployment = deployment();
-        Materializer::builder(&format!("{SCHEMA}\n{policies}\n{ROLES}"))
-            .with_deployment(deployment)
-            .with_caller(mapping())
-            .build()
-            .expect("the catalog parses")
+        Materializer::builder(connetto_test_harness::catalog(&format!(
+            "{SCHEMA}\n{policies}\n{ROLES}"
+        )))
+        .with_deployment(deployment)
+        .with_caller(mapping())
+        .build()
+        .expect("the catalog parses")
     }
 
     fn mapping() -> CallerMappings {
@@ -4643,13 +4629,15 @@ mod membership_term_tests {
         assert_eq!(
             membership.member_table,
             subql::catalog_helpers::StoredTableName {
-                schema: None,
+                schema: Some("public".into()),
                 name: "project_members".into(),
             }
         );
         assert_eq!(membership.pairs[0].member_key, "project_id");
-        assert_eq!(membership.subject_kind, ScalarFamily::String);
-        assert_eq!(membership.member_subject, "user_id");
+        assert_eq!(membership.member_subjects.len(), 1);
+        let subject_column = &membership.member_subjects[0];
+        assert_eq!(subject_column.kind, ScalarFamily::Uuid);
+        assert_eq!(subject_column.column, "user_id");
         assert!(
             membership.seed_sql.contains("project_members"),
             "the seed reads the membership table, got {}",
@@ -4660,8 +4648,8 @@ mod membership_term_tests {
             subql::term::TermCaller::Identity,
             "this filter's subquery reads one session value"
         );
-        let subject = typed_subscriber("alice", membership.subject_kind)
-            .expect("a text subject takes any string");
+        let subject = typed_subscriber(&alice(), subject_column.kind)
+            .expect("a uuid subject takes the fixture's identity");
         // Seeded from the subscriber, because the term says that is what its
         // own SQL reads. Handing it the subject set instead would admit rows
         // a key grants that this query never returns.
@@ -4696,14 +4684,21 @@ mod membership_term_tests {
         )
     }
 
-    /// The seed of subscriber `alice`, a member of project 7.
+    /// The identity the term tests subscribe as.
+    fn alice() -> String {
+        connetto_test_harness::ids::user("alice").to_string()
+    }
+
+    /// The seed of subscriber [`alice`], a member of project 7.
     fn alice_seed() -> TermSeed {
+        let subject =
+            typed_subscriber(&alice(), ScalarFamily::Uuid).expect("the identity is a uuid");
         TermSeed {
-            subscriber: Some(PgValue::String("alice".to_owned())),
+            subscriber: Some(subject.clone()),
             subjects: Vec::new(),
             term_values: vec![(
                 vec!["project_id".to_owned()],
-                vec![(PgValue::String("alice".to_owned()), vec![PgValue::Int(7)])],
+                vec![(subject, vec![PgValue::Int(7)])],
             )],
         }
     }
@@ -4848,7 +4843,7 @@ mod membership_term_tests {
             .is_empty(),
             "a comparison against a literal is not a membership subquery"
         );
-        let joined = "SELECT * FROM docs WHERE project_id IN (SELECT pm.project_id FROM project_members pm JOIN docs d ON d.project_id = pm.project_id WHERE pm.user_id = current_setting('app.user_id', true))";
+        let joined = "SELECT * FROM docs WHERE project_id IN (SELECT pm.project_id FROM project_members pm JOIN docs d ON d.project_id = pm.project_id WHERE pm.user_id = current_setting('app.user_id', true)::uuid)";
         let described = mat.describe_terms(1, person(), joined, &[], None, Vec::new());
         assert!(
             matches!(described, Err(MaterializerError::Register(_))),
@@ -4873,7 +4868,7 @@ mod membership_term_tests {
         let deployment = deployment();
         let catalog = crate::schema::catalog::<crate::defaults::ConnettoDefaults>(documents)
             .expect("the cap generates");
-        Materializer::builder(&catalog)
+        Materializer::builder(connetto_test_harness::catalog(&catalog))
             .with_deployment(deployment)
             .with_caller(mapping())
             .build()
@@ -5092,9 +5087,11 @@ mod rows_update_merge_tests {
     fn a_newer_generation_replaces_the_pending_older_one() {
         let older = page(7, 5, "old", vec![PgValue::Int(1)], true);
         let newer = page(7, 9, "new", vec![PgValue::Int(2), PgValue::Int(3)], false);
-        let materializer = Materializer::builder("CREATE TABLE items (id BIGINT PRIMARY KEY)")
-            .build()
-            .expect("catalog");
+        let materializer = Materializer::builder(connetto_test_harness::catalog(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY)",
+        ))
+        .build()
+        .expect("catalog");
         let changes = materializer.rows_changes(vec![older, newer]);
         assert_eq!(
             changes.len(),
@@ -5115,9 +5112,11 @@ mod rows_update_merge_tests {
     fn a_newer_generation_with_no_final_page_delivers_nothing() {
         let older = page(7, 5, "old", vec![PgValue::Int(1)], false);
         let newer = page(7, 9, "new", vec![PgValue::Int(2)], true);
-        let materializer = Materializer::builder("CREATE TABLE items (id BIGINT PRIMARY KEY)")
-            .build()
-            .expect("catalog");
+        let materializer = Materializer::builder(connetto_test_harness::catalog(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY)",
+        ))
+        .build()
+        .expect("catalog");
         let changes = materializer.rows_changes(vec![older, newer]);
         assert!(
             changes.is_empty(),
@@ -5127,9 +5126,11 @@ mod rows_update_merge_tests {
 
     #[test]
     fn a_storage_failure_refuses_only_its_subscription() {
-        let materializer = Materializer::builder("CREATE TABLE items (id BIGINT PRIMARY KEY)")
-            .build()
-            .expect("catalog");
+        let materializer = Materializer::builder(connetto_test_harness::catalog(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY)",
+        ))
+        .build()
+        .expect("catalog");
         let (changes, refused) = materializer.computed_changes(
             Vec::new(),
             Vec::new(),
@@ -5173,7 +5174,7 @@ mod audit_privacy_tests {
                 "private_receipts",
                 "\"Audit.Space\".\"Receipt.Log\"",
             ],
-            ..Materializer::builder(ddl)
+            ..Materializer::builder(connetto_test_harness::catalog(ddl))
         }
     }
 
@@ -5185,14 +5186,16 @@ mod audit_privacy_tests {
 
     #[test]
     fn policy_marker_subscriptions_are_private() {
-        let materializer = Materializer::builder(crate::schema::standard_schema())
-            .with_write_catalog(
-                RuntimeWritableCatalog::builder()
-                    .writable(crate::epoch::POLICY_CHANGES_TABLE)
-                    .build(),
-            )
-            .build()
-            .expect("marker catalog");
+        let materializer = Materializer::builder(connetto_test_harness::catalog(
+            crate::schema::standard_schema(),
+        ))
+        .with_write_catalog(
+            RuntimeWritableCatalog::builder()
+                .writable(crate::epoch::POLICY_CHANGES_TABLE)
+                .build(),
+        )
+        .build()
+        .expect("marker catalog");
         assert!(matches!(
             materializer.translate_subscription("SELECT * FROM connetto_policy_changes", None),
             Err(MaterializerError::AuditRead(table))
@@ -5271,7 +5274,7 @@ mod audit_privacy_tests {
         let ddl = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE TABLE docs (id BIGINT PRIMARY KEY);",
         );
-        let mut materializer = Materializer::builder(&ddl)
+        let mut materializer = Materializer::builder(connetto_test_harness::catalog(&ddl))
             .with_audit_schema::<ConnettoAudit>()
             .build()
             .expect("the catalog builds");
@@ -5297,7 +5300,7 @@ mod audit_privacy_tests {
         let ddl = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
             "CREATE TABLE docs (id BIGINT PRIMARY KEY);",
         );
-        let materializer = Materializer::builder(&ddl)
+        let materializer = Materializer::builder(connetto_test_harness::catalog(&ddl))
             .with_audit_schema::<ConnettoAudit>()
             .with_write_catalog(
                 RuntimeWritableCatalog::builder()
@@ -5323,7 +5326,7 @@ mod write_column_tests {
          CREATE TABLE tags (id BIGINT PRIMARY KEY, label TEXT);";
 
     fn materializer() -> Materializer {
-        Materializer::builder(DDL)
+        Materializer::builder(connetto_test_harness::catalog(DDL))
             .with_write_catalog(
                 RuntimeWritableCatalog::builder()
                     .versioned("notes", "edited_at")
@@ -5432,7 +5435,7 @@ mod drift_refusal_tests {
          CREATE TABLE docs (id BIGINT PRIMARY KEY, team BIGINT);\n\
          CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT);";
 
-    fn policy(extra: &str) -> Arc<subql::visibility::LocalPolicy<ParserDB, Request>> {
+    fn policy(extra: &str) -> Arc<subql::visibility::LocalPolicy<Request>> {
         let catalog = format!(
             "{DDL}\n{}\n\
              GRANT SELECT ON memberships, docs, notes TO authenticated;\n\
@@ -5441,20 +5444,20 @@ mod drift_refusal_tests {
              {extra}",
             connetto_test_harness::FIXTURE_ROLES,
         );
-        let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &catalog).expect("catalog"));
+        let database = connetto_test_harness::catalog(&catalog);
         Arc::new(subql::visibility::LocalPolicy::new(database, deployment()).expect("policies"))
     }
 
     /// The `docs` policy reads `memberships`.
     fn materializer() -> Materializer {
-        Materializer::builder(DDL)
+        Materializer::builder(connetto_test_harness::catalog(DDL))
             .with_policy_reach(policy(""))
             .build()
             .expect("the catalog parses")
     }
 
     fn id(materializer: &Materializer, name: &str) -> TableId {
-        catalog_helpers::table_id::<Postgres, _>(&materializer.catalog, name).expect("a table")
+        catalog_helpers::table_id::<Postgres>(&materializer.catalog, name).expect("a table")
     }
 
     fn sorted(mut names: Vec<String>) -> Vec<String> {
@@ -5500,7 +5503,7 @@ mod drift_refusal_tests {
     #[test]
     fn a_rules_change_reaches_the_readers_of_its_readers_under_the_followed_rules() {
         let mut materializer = materializer();
-        let rules = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("rules catalog"));
+        let rules = connetto_test_harness::catalog(DDL);
         materializer.reach = Some(policy(
             "ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
              CREATE POLICY notes_read ON notes USING (id IN (SELECT id FROM docs));",

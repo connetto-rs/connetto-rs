@@ -21,7 +21,7 @@ use connetto_test_harness::server_fixture::{
     Authorization, NO_POLICIES, PG_DDL, PG_SERIAL, QUERY, mint_refresh_token, mint_token, orders,
     reset_fixture, with_user_url,
 };
-use connetto_test_harness::{Fixture, PUBLICATION, SLOT};
+use connetto_test_harness::{Fixture, LeasedCluster, PUBLICATION, SLOT};
 use openidconnect::reqwest;
 
 use super::e2e::{
@@ -32,39 +32,20 @@ use super::e2e::{
 /// How the deployment backs up and restores.
 #[derive(Clone, Copy, Debug)]
 enum Method {
-    /// `pg_basebackup`, then recovery to the backup's consistent point, which
+    /// `pg_basebackup` recovered to the backup's consistent point, which
     /// promotes onto a new timeline, as a second cluster.
     PointInTime,
-    /// `pg_dumpall --globals-only` and `pg_dump`, restored into a freshly
-    /// initialised second cluster.
+    /// `pg_dumpall --globals-only` and `pg_dump`, restored into an empty
+    /// second cluster.
     FreshCluster,
     /// `pg_dump`, restored with `--clean` into the cluster it was taken from.
     SameCluster,
 }
 
-/// The backup half, taken while the server runs.
-const BASE_BACKUP: &str = "rm -rf /tmp/base && pg_basebackup -D /tmp/base -X stream -c fast";
-
-/// Recovery to the base backup's consistent point on the spare port.
-/// `restore_command` is required for targeted recovery, and every segment it
-/// needs is already in `pg_wal` because the backup streamed it. `wal_level`
-/// is repeated because the primary took it on its command line, which a base
-/// backup does not carry.
-const RECOVER_TO_BACKUP: &str = "touch /tmp/base/recovery.signal && \
-     printf \"port = 5433\\nwal_level = logical\\nrecovery_target = 'immediate'\\nrecovery_target_action = 'promote'\\nrestore_command = 'false'\\n\" \
-       >> /tmp/base/postgresql.auto.conf && \
-     chmod 700 /tmp/base && \
-     pg_ctl -D /tmp/base -l /tmp/pitr.log -w -t 60 start && \
-     until [ \"$(psql -p 5433 -At -c 'SELECT pg_is_in_recovery()')\" = f ]; do sleep 0.2; done";
-
-/// A fresh cluster on the spare port, with the dump restored into it.
-const RESTORE_INTO_FRESH: &str = "rm -rf /tmp/fresh && \
-     initdb -D /tmp/fresh -U postgres --auth=trust >/dev/null && \
-     echo 'host all all all trust' >> /tmp/fresh/pg_hba.conf && \
-     pg_ctl -D /tmp/fresh -l /tmp/fresh.log -w -t 60 \
-       -o \"-p 5433 -c listen_addresses='*' -c wal_level=logical -c fsync=off\" start && \
-     psql -p 5433 -d postgres -q -f \"$DUMP_DIR/globals.sql\" >/dev/null 2>&1 || true; \
-     pg_restore -p 5433 -d postgres \"$DUMP_DIR/db.dump\"";
+/// Restores the dump into an empty cluster, whose own superuser the globals
+/// name again.
+const RESTORE_INTO_FRESH: &str = "psql -d postgres -q -f \"$DUMP_DIR/globals.sql\" >/dev/null 2>&1 || true; \
+     pg_restore -d postgres \"$DUMP_DIR/db.dump\"";
 
 /// The application launching on its replica.
 fn launch(ws: &str, db: &Path, token: &str) -> ChildGuard {
@@ -166,64 +147,67 @@ async fn refresh(auth_base: &str, token: &str) -> (u16, Option<String>) {
     )
 }
 
-/// Restore the backup `method` took, recreate the slot as an operator must,
-/// and return where the restored database listens, how many slots it held
-/// before the recreation, its timeline and its system identifier.
-async fn restore(
-    fixture: &Fixture,
-    method: Method,
-    primary_url: String,
-) -> (String, i64, i64, String) {
-    let (target_url, port_flag) = match method {
-        Method::PointInTime => {
-            fixture.shell(RECOVER_TO_BACKUP).await;
-            (fixture.spare_url().to_owned(), "-p 5433")
-        }
+/// The database a restore produced.
+struct Restored {
+    url: String,
+    /// Replication slots before the operator recreates one.
+    slots: i64,
+    timeline: i64,
+    system_identifier: String,
+    /// The cluster holding it, unless that is the fixture's own.
+    _cluster: Option<LeasedCluster>,
+}
+
+/// Restores the backup by `method`. `copy` is the cluster
+/// [`back_up_then_advance`] recovered for [`Method::PointInTime`].
+async fn restore(fixture: &Fixture, method: Method, copy: Option<LeasedCluster>) -> Restored {
+    let restored = match method {
+        Method::PointInTime => copy,
         Method::FreshCluster => {
-            fixture.shell(RESTORE_INTO_FRESH).await;
-            (fixture.spare_url().to_owned(), "-p 5433")
+            let fresh = fixture.cluster().beside().await;
+            fresh.shell(RESTORE_INTO_FRESH).await;
+            Some(fresh)
         }
         Method::SameCluster => {
             fixture.restore_same_cluster().await;
-            (primary_url, "")
+            None
         }
     };
-    let read = |sql: &'static str| {
-        let script = format!("psql {port_flag} -d postgres -At -c '{sql}'");
-        async move {
-            fixture
-                .shell(&script)
-                .await
-                .trim()
-                .parse::<i64>()
-                .expect("an integer")
-        }
+    let cluster = restored.as_ref().unwrap_or_else(|| fixture.cluster());
+    let read = |sql: &'static str| async move {
+        cluster
+            .shell(&format!("psql -d postgres -At -c '{sql}'"))
+            .await
+            .trim()
+            .parse::<i64>()
+            .expect("an integer")
     };
     let slots = read("SELECT count(*) FROM pg_replication_slots").await;
     let timeline = read("SELECT timeline_id FROM pg_control_checkpoint()").await;
-    let identifier = system_identifier(fixture, port_flag).await;
-    // The same-cluster restore recreated its own slot, so the two spare
+    let system_identifier = system_identifier(cluster).await;
+    // The same-cluster restore recreated its own slot, so the two other
     // clusters alone wait for the operator's recreation.
-    match method {
-        Method::SameCluster => {}
-        Method::PointInTime | Method::FreshCluster => {
-            fixture
-                .shell(&format!(
-                    "psql {port_flag} -d postgres -q -c \"SELECT pg_create_logical_replication_slot('{SLOT}', 'pgoutput')\" \
-                     -c \"SELECT 1 FROM pg_publication WHERE pubname = '{PUBLICATION}'\""
-                ))
-                .await;
-        }
+    if restored.is_some() {
+        cluster
+            .shell(&format!(
+                "psql -d postgres -q -c \"SELECT pg_create_logical_replication_slot('{SLOT}', 'pgoutput')\" \
+                 -c \"SELECT 1 FROM pg_publication WHERE pubname = '{PUBLICATION}'\""
+            ))
+            .await;
     }
-    (target_url, slots, timeline, identifier)
+    Restored {
+        url: cluster.admin_url().to_owned(),
+        slots,
+        timeline,
+        system_identifier,
+        _cluster: restored,
+    }
 }
 
-/// The system identifier of the cluster `port_flag` names, as Postgres prints it.
-async fn system_identifier(fixture: &Fixture, port_flag: &str) -> String {
-    fixture
-        .shell(&format!(
-            "psql {port_flag} -d postgres -At -c 'SELECT system_identifier FROM pg_control_system()'"
-        ))
+/// The system identifier of `cluster`, as Postgres prints it.
+async fn system_identifier(cluster: &LeasedCluster) -> String {
+    cluster
+        .shell("psql -d postgres -At -c 'SELECT system_identifier FROM pg_control_system()'")
         .await
         .trim()
         .to_owned()
@@ -232,7 +216,8 @@ async fn system_identifier(fixture: &Fixture, port_flag: &str) -> String {
 /// Take the backup, then move past it on every front the restore rewinds. Two
 /// rows reach the client, the holder rotates its refresh token, and a second
 /// session rotates away the token that `stale` still names. Returns the
-/// holder's rotated token and the client's rows.
+/// holder's rotated token, the client's rows and, for
+/// [`Method::PointInTime`], the cluster recovered to the backup.
 async fn back_up_then_advance(
     fixture: &Fixture,
     method: Method,
@@ -241,10 +226,13 @@ async fn back_up_then_advance(
     holder: String,
     stale: &str,
     db: &Path,
-) -> (String, Vec<i32>) {
-    match method {
-        Method::PointInTime => fixture.shell(BASE_BACKUP).await,
-        Method::FreshCluster | Method::SameCluster => fixture.dump_backup().await,
+) -> (String, Vec<i32>, Option<LeasedCluster>) {
+    let copy = match method {
+        Method::PointInTime => Some(fixture.cluster().promoted_clone().await),
+        Method::FreshCluster | Method::SameCluster => {
+            fixture.dump_backup().await;
+            None
+        }
     };
     insert_order(primary, 4).await;
     insert_order(primary, 5).await;
@@ -260,7 +248,11 @@ async fn back_up_then_advance(
         5,
         "the client passes the backup"
     );
-    (rotated.expect("a rotated refresh token"), client_ids(db))
+    (
+        rotated.expect("a rotated refresh token"),
+        client_ids(db),
+        copy,
+    )
 }
 
 /// The primary with the `orders` fixture, the auth tables and three rows.
@@ -277,7 +269,7 @@ async fn demonstrate(method: Method) -> Observation {
     let _keyring = connetto_test_harness::isolated_session_keyring();
     let _serial = PG_SERIAL.lock().await;
 
-    let fixture = Fixture::acquire_restorable().await;
+    let fixture = Fixture::acquire().await;
     let primary_url = fixture.admin_url().to_owned();
     let primary = seeded_primary(&fixture, &primary_url).await;
 
@@ -315,21 +307,20 @@ async fn demonstrate(method: Method) -> Observation {
         "the client syncs the seed"
     );
 
-    let (holder, client_before) =
+    let (holder, client_before, copy) =
         back_up_then_advance(&fixture, method, &primary, &auth_base, holder, &stale, &db).await;
 
     // A client binary exits when its server goes away, so the restart below is
     // the application relaunching on the replica it already holds.
     drop(client);
     drop(server);
-    let backed_up_identifier = system_identifier(&fixture, "").await;
-    let (target_url, slots_after_restore, timeline, restored_identifier) =
-        restore(&fixture, method, primary_url).await;
+    let backed_up_identifier = system_identifier(fixture.cluster()).await;
+    let target = restore(&fixture, method, copy).await;
 
-    let restored = pool_for(&target_url).await;
-    let reader = with_user_url(&target_url, "app_reader", "app_reader");
+    let restored = pool_for(&target.url).await;
+    let reader = with_user_url(&target.url, "app_reader", "app_reader");
     let _server = restart_server(&auth_stack, ports, secs, |ports, auth_pairs| {
-        spawn_on(&target_url, &reader, ports, auth_pairs)
+        spawn_on(&target.url, &reader, ports, auth_pairs)
     })
     .await;
     let (holder_refresh_after_restore, _) = refresh(&auth_base, &holder).await;
@@ -344,11 +335,11 @@ async fn demonstrate(method: Method) -> Observation {
     Observation {
         method,
         client_before,
-        slots_after_restore,
+        slots_after_restore: target.slots,
         server_after: server_ids(&restored).await,
         client_after: client_ids(&db),
-        timeline,
-        same_system_identifier: backed_up_identifier == restored_identifier,
+        timeline: target.timeline,
+        same_system_identifier: backed_up_identifier == target.system_identifier,
         holder_refresh_after_restore,
         stale_refresh_after_restore,
     }
@@ -506,7 +497,7 @@ async fn a_restore_takes_a_retained_run_back_and_moves_unknown_numbers() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
     let _serial = PG_SERIAL.lock().await;
 
-    let fixture = Fixture::acquire_restorable().await;
+    let fixture = Fixture::acquire().await;
     let primary_url = fixture.admin_url().to_owned();
     let primary = seeded_primary(&fixture, &primary_url).await;
     let auth_stack = build_auth_stack().await;
@@ -555,11 +546,11 @@ async fn a_restore_takes_a_retained_run_back_and_moves_unknown_numbers() {
     let b_before = number_of(&late);
     drop(server);
 
-    let (target_url, _, _, _) = restore(&fixture, Method::SameCluster, primary_url).await;
-    let restored = pool_for(&target_url).await;
-    let reader = with_user_url(&target_url, "app_reader", "app_reader");
+    let target = restore(&fixture, Method::SameCluster, None).await;
+    let restored = pool_for(&target.url).await;
+    let reader = with_user_url(&target.url, "app_reader", "app_reader");
     let _server = restart_server(&auth_stack, ports, secs, |ports, auth_pairs| {
-        spawn_on(&target_url, &reader, ports, auth_pairs)
+        spawn_on(&target.url, &reader, ports, auth_pairs)
     })
     .await;
 
