@@ -25,8 +25,8 @@ use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::{
-    ManagerBuilder, Materializer, NoConnector, PageSpec, ReconnectPolicy, SnapshotEstimate,
-    SnapshotPage, SnapshotSource, loopback, pg_write_target,
+    ManagerBuilder, Materializer, NoConnector, PageSpec, SnapshotEstimate, SnapshotPage,
+    SnapshotSource, loopback, pg_write_target,
 };
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
 use diesel::prelude::*;
@@ -240,22 +240,11 @@ async fn cdc_ingest_reconnects_after_walsender_drop() {
         "the server never ended the subscription's snapshot"
     );
 
-    // Resilient ingest: reconnect the streaming source with a brisk backoff.
-    let policy = ReconnectPolicy::new()
-        .with_initial_backoff(Duration::from_millis(100))
-        .with_max_backoff(Duration::from_secs(2))
-        .with_max_attempts(Some(50))
-        .with_healthy_after(Duration::from_secs(1));
-    let url = fixture.admin_url().to_owned();
-    let ingest_catalog = catalog.clone();
-    let ingest_manager = manager.clone();
-    let _ingest = tokio::spawn(async move {
-        let connect = |resume| crate::change_stream(url.clone(), ingest_catalog.clone(), resume);
-        ingest_manager
-            .ingest_with_reconnect(connect, &policy, |_| {})
-            .await
-            .expect("ingest");
-    });
+    tokio::spawn(crate::reconnecting_ingest(
+        manager.clone(),
+        fixture.admin_url().to_owned(),
+        catalog,
+    ));
 
     // First insert flows over the initial connection.
     exec(

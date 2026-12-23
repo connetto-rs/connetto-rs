@@ -624,10 +624,10 @@ jobs:
       - name: Mark the prebuilt binaries executable
         run: chmod +x browser-bins/*
 
-      - name: Install the libpq the prebuilt server links
+      - name: Install the libpq the prebuilt server links and the certutil the browser stack runs
         run: |
           sudo apt-get update
-          sudo apt-get -o DPkg::Lock::Timeout=300 install -y libpq5
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y libpq5 libnss3-tools
 
       - name: Install stable browser toolchain with the wasm target
         uses: $/.github/actions/install-rust

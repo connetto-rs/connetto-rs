@@ -31,8 +31,8 @@ use connetto_schema_sync::connetto_settlements;
 use connetto_server::writer_schema::{SettlePath, SettledOutcome};
 use connetto_server::{
     AbuseConfig, Artifact, LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec,
-    PreflightError, ReconnectPolicy, RequestGuard, SessionConfig, SessionManager, SnapshotEstimate,
-    SnapshotPage, SnapshotSource, ThrottleConfig, loopback, pg_write_target, preflight,
+    PreflightError, RequestGuard, SessionConfig, SessionManager, SnapshotEstimate, SnapshotPage,
+    SnapshotSource, ThrottleConfig, loopback, pg_write_target, preflight,
 };
 use connetto_test_harness::{
     Client, ConnettoDefaults, Fixture, RosterAuth, SLOT, WITHHELD_ID, engine_ddl,
@@ -171,19 +171,11 @@ fn start_ingest(
     manager: Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>>,
     admin_url: String,
 ) {
-    let ddl = engine_ddl(PG_DDL);
-    let policy = ReconnectPolicy::new()
-        .with_initial_backoff(Duration::from_millis(100))
-        .with_max_backoff(Duration::from_secs(2))
-        .with_max_attempts(Some(50))
-        .with_healthy_after(Duration::from_secs(1));
-    tokio::spawn(async move {
-        let connect = |resume| crate::change_stream(admin_url.clone(), ddl.clone(), resume);
-        manager
-            .ingest_with_reconnect(connect, &policy, |_| {})
-            .await
-            .expect("ingest");
-    });
+    tokio::spawn(crate::reconnecting_ingest(
+        manager,
+        admin_url,
+        engine_ddl(PG_DDL),
+    ));
 }
 
 /// Insert one settled record directly and advance the writer's frontier past
