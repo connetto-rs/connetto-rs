@@ -108,6 +108,14 @@ jobs:
         if: matrix.cwd == 'examples/tauri-leptos-demo' || matrix.cwd == '.'
         uses: $/.github/actions/install-desktop-deps
 
+      # --all-features turns on connetto-translate's postgres feature, which
+      # the demo's build script then links libpq for.
+      - name: Install libpq
+        if: matrix.cwd == '.'
+        run: |
+          sudo apt-get update
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y libpq-dev
+
       # Tauri's context macro needs the frontend's output directory, which
       # only the Tauri CLI fills, and a check never builds the UI.
       - name: Stand in for the Tauri demo's UI build
