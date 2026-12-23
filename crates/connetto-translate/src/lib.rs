@@ -71,9 +71,15 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use thiserror::Error;
 mod acknowledge;
+mod artifact;
 mod boundary;
+#[cfg(feature = "postgres")]
+mod server;
 
 pub use acknowledge::{Acknowledgements, Unacknowledged, WarningPlace};
+pub use artifact::{Artifact, ArtifactError, InstalledExtension};
+#[cfg(feature = "postgres")]
+pub use server::{ServerStep, StepReport, export_tier_on_server};
 
 diesel::table! {
     /// SQLite's own catalogue, read to list the views a translation built.
@@ -221,9 +227,6 @@ pub enum SchemaError {
         /// What SQLite reported on the probe's rename.
         detail: String,
     },
-    /// The tier history does not fit the bundle the build just translated.
-    #[error(transparent)]
-    TierHistory(#[from] connetto_core::TierHistoryError),
     /// The shared table list names a table the synced schema does not declare.
     #[error("the shared table list names `{table}`, which the synced schema does not declare")]
     SharedTableUndeclared {
@@ -237,6 +240,28 @@ pub enum SchemaError {
     /// names a place no refusing warning holds.
     #[error(transparent)]
     Unacknowledged(#[from] Unacknowledged),
+    /// The translation server cannot be reached.
+    #[cfg(feature = "postgres")]
+    #[error("connecting to the translation server's database {database}: {source}")]
+    Connect {
+        /// The database the connection was for.
+        database: String,
+        /// What the connection attempt reported.
+        source: diesel::ConnectionError,
+    },
+    /// The translation server refuses a statement the step runs.
+    #[cfg(feature = "postgres")]
+    #[error("the translation server refuses `{statement}`: {source}")]
+    Server {
+        /// The statement as sent.
+        statement: String,
+        /// What the server reported.
+        source: diesel::result::Error,
+    },
+    /// The catalog of the translation server cannot be read.
+    #[cfg(feature = "postgres")]
+    #[error("reading the translation server's catalog: {0}")]
+    CatalogRead(#[from] Box<pg_diesel::database::PgDatabaseBuildError>),
 }
 
 /// The tables the schema document creates, in document order.
@@ -665,6 +690,55 @@ pub fn translate_shared<K: CapabilityKey>(
     translated::<K>(documents, &shared, None).map(|report| report.bundle)
 }
 
+/// The documents the synced tier translates from, the registry, the core and
+/// the generated cap included.
+struct SyncedDocuments<'a> {
+    /// The core, the deployment's schema and the registry tables.
+    schema: String,
+    /// The roles the core does not create already.
+    roles: std::borrow::Cow<'a, str>,
+    /// The deployment's own policies.
+    policies: &'a str,
+    /// The generated bot cap.
+    cap: String,
+}
+
+impl<'a> SyncedDocuments<'a> {
+    fn new(documents: Documents<'a>) -> Result<Self, SchemaError> {
+        let own_sql = with_registry(documents.schema);
+        // The core carries its own policies, so the cap covers the deployment's
+        // tables alone, as the server's catalog does.
+        let cap = cap_policies_inner(&own_sql, documents.policies)?;
+        let (schema, roles) = if documents.core.trim().is_empty() {
+            (own_sql, std::borrow::Cow::Borrowed(documents.roles))
+        } else {
+            let mut sql = documents.core.trim_end().to_owned();
+            if !sql.ends_with(';') {
+                sql.push(';');
+            }
+            sql.push('\n');
+            sql.push_str(&own_sql);
+            (
+                sql,
+                std::borrow::Cow::Owned(roles_beside(documents.core, documents.roles)?),
+            )
+        };
+        Ok(Self {
+            schema,
+            roles,
+            policies: documents.policies,
+            cap,
+        })
+    }
+
+    /// The documents in the order a migration applies them, since a role
+    /// exists before a policy names it and a grant follows the tables it
+    /// names.
+    fn in_order(&self) -> [&str; 4] {
+        [&self.schema, &self.roles, self.policies, &self.cap]
+    }
+}
+
 /// Translate each caller's synced tier and carry the local tier's helpers.
 /// Warnings describe the unshared translations.
 fn translated<K: CapabilityKey>(
@@ -672,35 +746,8 @@ fn translated<K: CapabilityKey>(
     shared: &[String],
     tier: Option<&TranslatedTier>,
 ) -> Result<TranslationReport, SchemaError> {
-    let own_sql = with_registry(documents.schema);
-    let policies_sql = documents.policies;
-    // The core carries its own policies, so the cap covers the deployment's
-    // tables alone, as the server's catalog does.
-    let cap = cap_policies_inner(&own_sql, policies_sql)?;
-    let (schema_sql, roles) = if documents.core.trim().is_empty() {
-        (own_sql, std::borrow::Cow::Borrowed(documents.roles))
-    } else {
-        let mut sql = documents.core.trim_end().to_owned();
-        if !sql.ends_with(';') {
-            sql.push(';');
-        }
-        sql.push('\n');
-        sql.push_str(&own_sql);
-        (
-            sql,
-            std::borrow::Cow::Owned(roles_beside(documents.core, documents.roles)?),
-        )
-    };
-    let mut translator = parsed_documents(&schema_sql, "")?;
-    // In the order a migration applies them: a role exists before a policy
-    // names it, and a grant follows the tables it names.
-    for document in [roles.as_ref(), policies_sql, cap.as_str()] {
-        if !document.trim().is_empty() {
-            translator = translator
-                .sql(document)
-                .map_err(|err| SchemaError::Translate(err.to_string()))?;
-        }
-    }
+    let synced = SyncedDocuments::new(documents)?;
+    let translator = parsed_documents(synced.in_order())?;
     let options = copy_options::<K>(
         documents.reader_role,
         documents.kind_roles,
@@ -710,7 +757,7 @@ fn translated<K: CapabilityKey>(
     let translations = translator
         .translate_with_manifest_as(&options, roles)
         .map_err(|err| SchemaError::Translate(err.to_string()))?;
-    let mut shared_translations = if shared.is_empty() {
+    let shared_translations = if shared.is_empty() {
         None
     } else {
         let shared_options =
@@ -718,10 +765,33 @@ fn translated<K: CapabilityKey>(
         Some(
             translator
                 .translate_with_manifest_as(&shared_options, roles)
-                .map_err(|err| SchemaError::Translate(err.to_string()))?
-                .into_iter(),
+                .map_err(|err| SchemaError::Translate(err.to_string()))?,
         )
     };
+    assembled(
+        synced.schema,
+        synced.policies,
+        documents.unset_settings,
+        shared,
+        tier,
+        translations,
+        shared_translations,
+    )
+}
+
+/// The bundle and the warnings of a synced tier translated once per kind in
+/// [`CallerKind::ALL`] order, `shared_translations` holding the same kinds
+/// under the shared table placement when `shared` is non-empty.
+fn assembled(
+    schema_sql: String,
+    policies_sql: &str,
+    unset_settings: UnsetSettings,
+    shared: &[String],
+    tier: Option<&TranslatedTier>,
+    translations: Vec<Translation>,
+    shared_translations: Option<Vec<Translation>>,
+) -> Result<TranslationReport, SchemaError> {
+    let mut shared_translations = shared_translations.map(Vec::into_iter);
     let mut distinct: Vec<std::sync::Arc<ReplicaCopy>> = Vec::with_capacity(CallerKind::ALL.len());
     let mut held = Vec::with_capacity(CallerKind::ALL.len());
     let mut warnings: Vec<TranslationWarning> = Vec::new();
@@ -753,7 +823,7 @@ fn translated<K: CapabilityKey>(
     let mut held = held.into_iter();
     let (_, first) = held.next().expect("CallerKind::ALL names every kind");
     let bundle = SchemaBundle::new(schema_sql, policies_sql, first, None::<&str>)?
-        .with_unset_settings(documents.unset_settings);
+        .with_unset_settings(unset_settings);
     Ok(TranslationReport {
         bundle: held.fold(bundle, |bundle, (kind, copy)| bundle.with_copy(kind, copy)),
         warnings,
@@ -903,13 +973,28 @@ pub fn export_tier(
     let tier_sql = std::fs::read_to_string(tier)?;
     let major = connetto_core::Major::declared_in(&schema_sql)?;
     let tier_ddl = translate_tier(&tier_sql)?.ddl;
+    export_ddl(major, &tier_ddl, dir, check)
+}
+
+/// Write `tier_ddl` as the export of `major` into `dir`, or with `check`
+/// only compare it with the export there.
+///
+/// # Errors
+///
+/// As [`export_tier`], minus the translation's own.
+fn export_ddl(
+    major: connetto_core::Major,
+    tier_ddl: &str,
+    dir: &Path,
+    check: bool,
+) -> Result<ExportOutcome, SchemaError> {
     let path = dir.join(format!("{major}.sql"));
     let existing = match std::fs::read_to_string(&path) {
         Ok(existing) => Some(existing),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
-    let fresh = existing.as_deref() != Some(tier_ddl.as_str());
+    let fresh = existing.as_deref() != Some(tier_ddl);
     if check && fresh {
         return Err(match existing {
             Some(_) => SchemaError::StaleExport {
@@ -947,11 +1032,19 @@ struct TranslatedTier {
 ///
 /// As [`translate`], with [`SchemaError::Sqlite`] for the local tier.
 fn translate_tier(tier_sql: &str) -> Result<TranslatedTier, SchemaError> {
-    let options = options();
-    let tier = parsed_documents(tier_sql, "")?;
-    let (report, manifest) = tier
-        .translate_with_manifest(&options)
-        .map_err(|err| SchemaError::Translate(err.to_string()))?;
+    parsed_documents([tier_sql])?
+        .translate_with_manifest(&options())
+        .map_err(|err| SchemaError::Translate(err.to_string()))
+        .and_then(assembled_tier)
+}
+
+/// The local tier `translation` holds, validated against a throwaway SQLite
+/// database, and the helpers it calls.
+///
+/// # Errors
+///
+/// [`SchemaError::Sqlite`] when SQLite refuses the tier.
+fn assembled_tier((report, manifest): Translation) -> Result<TranslatedTier, SchemaError> {
     let ddl = statements_to_ddl(report.script.iter());
     let functions = helper_functions(&report.script);
     validate(&ddl, "local tier", &functions)?;
@@ -1064,9 +1157,8 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
 /// As [`translate`] and [`shared_tables`], plus [`SchemaError::MissingOutDir`]
 /// outside a build script, [`SchemaError::Unacknowledged`] when `acknowledged`
 /// leaves a refusing warning out or names a place holding none,
-/// [`SchemaError::Sqlite`] for a refused local tier, the tier history errors
-/// for a build with a tier, and [`SchemaError::TierHistory`] when the history
-/// does not reach the bundle's major.
+/// [`SchemaError::Sqlite`] for a refused local tier, and the tier history
+/// errors for a build with a tier.
 #[expect(
     clippy::too_many_arguments,
     reason = "Each input is a separate document or declaration of the deployment's build."
@@ -1157,14 +1249,25 @@ pub(crate) fn emit_to<K: CapabilityKey>(
     let mut bundle = report.bundle;
     if let Some((tier, translated)) = tier {
         let history = boundary::tier_history(tier.history(), bundle.major(), &translated.ddl)?;
-        bundle = bundle
-            .with_local_tier(translated.ddl)
-            .with_local_tier_before_commit(translated.before_commit)
-            .with_tier_history(history)?;
+        bundle = with_tier(bundle, translated, history);
     }
     std::fs::write(out_dir.join("connetto-cap-policies.sql"), &cap)?;
     std::fs::write(out_dir.join("connetto-translate.rs"), render(&bundle, &cap))?;
     Ok(())
+}
+
+/// `bundle` carrying its local tier and `history`, which
+/// [`boundary::history_between`] ends at the bundle's major.
+fn with_tier(
+    bundle: SchemaBundle,
+    tier: TranslatedTier,
+    history: connetto_core::TierHistory,
+) -> SchemaBundle {
+    bundle
+        .with_local_tier(tier.ddl)
+        .with_local_tier_before_commit(tier.before_commit)
+        .with_tier_history(history)
+        .expect("the history ends at the bundle's major")
 }
 
 /// The fixed option set every document translates under: the `uuidv4`
@@ -1249,16 +1352,14 @@ fn copy_options<K: CapabilityKey>(
 }
 
 /// Parse the documents into one translator, in the given order.
-fn parsed_documents(schema_sql: &str, policies_sql: &str) -> Result<Pg2Sqlite, SchemaError> {
-    let mut translator = Pg2Sqlite::default()
-        .sql(schema_sql)
-        .map_err(|err| SchemaError::Translate(err.to_string()))?;
-    if !policies_sql.is_empty() {
-        translator = translator
-            .sql(policies_sql)
-            .map_err(|err| SchemaError::Translate(err.to_string()))?;
-    }
-    Ok(translator)
+fn parsed_documents<'a>(
+    documents: impl IntoIterator<Item = &'a str>,
+) -> Result<Pg2Sqlite, SchemaError> {
+    documents
+        .into_iter()
+        .filter(|document| !document.trim().is_empty())
+        .try_fold(Pg2Sqlite::default(), Pg2Sqlite::sql)
+        .map_err(|err| SchemaError::Translate(err.to_string()))
 }
 
 /// Parse one document into its statements.
@@ -2145,13 +2246,9 @@ mod tests {
         let schema = format!("{core}\n{}", connetto_demo_deployment::SCHEMA_SQL);
         let roles =
             roles_beside(&core, connetto_demo_deployment::ROLES_SQL).expect("the demo roles parse");
-        let translator = parsed_documents(&schema, connetto_demo_deployment::POLICIES_SQL)
-            .and_then(|translator| {
-                translator
-                    .sql(&roles)
-                    .map_err(|err| SchemaError::Translate(err.to_string()))
-            })
-            .expect("parse the deployment documents");
+        let translator =
+            parsed_documents([&schema, connetto_demo_deployment::POLICIES_SQL, &roles])
+                .expect("parse the deployment documents");
         let report = translator
             .translate_with_report(&options)
             .expect("translate the deployment");
@@ -2801,7 +2898,7 @@ mod tests {
             &output,
         )
         .expect("emit local inventory");
-        let manifest = parsed_documents(source_sql, "")
+        let manifest = parsed_documents([source_sql])
             .expect("parse local source")
             .translation_manifest(&options())
             .expect("inventory local helpers");
@@ -3094,6 +3191,50 @@ mod tests {
         let err = export_tier(&schema, &tier, &history, false)
             .expect_err("a directory where the export should be refuses");
         assert!(matches!(err, SchemaError::Io(_)));
+    }
+
+    /// Each document that does not parse refuses the translation, whichever
+    /// step reads it first.
+    #[test]
+    fn a_document_that_does_not_parse_is_refused() {
+        let schema = majored("CREATE TABLE notes (id INT PRIMARY KEY);");
+        let broken = "not a Postgres document";
+        for documents in [
+            Documents::new(&schema, broken, ROLES, READER),
+            Documents::new(&schema, "", broken, READER),
+            Documents::new(&schema, "", broken, READER).with_core("CREATE TABLE core (id INT)"),
+        ] {
+            assert!(matches!(
+                translate::<String>(documents),
+                Err(SchemaError::Translate(_))
+            ));
+        }
+    }
+
+    /// A core whose last statement ends without a semicolon stays apart from
+    /// the deployment's first.
+    #[test]
+    fn a_core_without_a_closing_semicolon_translates() {
+        let schema = majored("CREATE TABLE notes (id INT PRIMARY KEY);");
+        let bundle = translate::<String>(
+            documents(&schema, "").with_core("CREATE TABLE core (id INT PRIMARY KEY)"),
+        )
+        .expect("the documents translate");
+        let tables = bundle.copy(CallerKind::Authenticated).tables();
+        for name in ["core", "notes"] {
+            assert!(tables.iter().any(|table| table == name), "{tables:?}");
+        }
+    }
+
+    /// A temporary table translates in place and cannot be shared.
+    #[test]
+    fn a_table_the_shared_store_cannot_hold_is_refused() {
+        let schema = majored("CREATE TEMPORARY TABLE scratch (id INT PRIMARY KEY);");
+        translate::<String>(documents(&schema, "")).expect("the table translates unshared");
+        assert!(matches!(
+            translate_shared::<String>(documents(&schema, ""), &["scratch"]),
+            Err(SchemaError::Translate(_))
+        ));
     }
 
     /// An export whose history directory cannot be created reports the

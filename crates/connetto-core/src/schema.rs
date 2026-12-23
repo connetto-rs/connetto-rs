@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{CallerKind, UnsetSettings};
 
+mod record;
+
 /// The replica's local name for `current_setting('app.user_id')`, which the
 /// identity arm of every deployment policy compares against.
 pub const CALLER_FUNCTION: &str = "current_app_user";
@@ -289,7 +291,7 @@ pub struct SchemaBundle {
 /// account with the shared store's layout, the connection program, the
 /// statements a writing transaction runs before its commit, and the helpers
 /// the DDL calls.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaCopy {
     replica_ddl: String,
     tables: Vec<String>,
@@ -299,6 +301,7 @@ pub struct ReplicaCopy {
     shared_layout: Option<SharedLayout>,
     connection_ddl: String,
     before_commit: String,
+    #[serde(with = "record::helper_functions")]
     helper_functions: Vec<HelperFunction<String>>,
     helper_tables: Vec<(String, String)>,
     function_args: usize,
@@ -306,7 +309,7 @@ pub struct ReplicaCopy {
 
 /// The generated structural step of one local-tier boundary, from the major
 /// it starts at to the next (R31).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierBoundary {
     from: Major,
     sql: String,
@@ -338,7 +341,7 @@ impl TierBoundary {
 /// What a build knows about its local tier's past (R31): the oldest major it
 /// exported, the first major whose export had a tier, and the generated step
 /// of every boundary from the oldest up to the build's own major.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierHistory {
     oldest: Major,
     first_with_tier: Option<Major>,
@@ -858,7 +861,7 @@ impl ReplicaCopy {
 }
 
 /// The manifest names used to route a shared table's provisional writes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedOverlay {
     logical: String,
     physical: String,
@@ -911,7 +914,7 @@ impl SharedOverlay {
 /// The shared store's translated layout: the four SQL programs a device runs to
 /// open a replica whose shared tables live in a separate database file, one for
 /// each freshness situation of the main and shared files.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedLayout {
     fresh_both: String,
     fresh_main: String,
