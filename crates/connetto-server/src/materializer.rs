@@ -3884,7 +3884,10 @@ mod widen_tests {
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    use super::widen_column_subset;
+    use super::{
+        CallerMappings, Materializer, MaterializerError, RuntimeWritableCatalog,
+        widen_column_subset,
+    };
     use crate::catalog_shapes::CatalogShapes;
     use crate::kind_grants::NotGranted;
 
@@ -3983,6 +3986,44 @@ mod widen_tests {
             widened_as(ANON_READS_ID_AND_TITLE, "SELECT * FROM docs", anon, Some(2)),
             refused(CallerKind::Anon),
         );
+    }
+
+    /// A materializer finds the version column its write catalog names, so a
+    /// row query holds where the kind's copy shows that column and is refused
+    /// where the copy hides it.
+    #[test]
+    fn a_row_query_needs_the_declared_version_column_in_the_kinds_copy() {
+        let translated = |version: &str| {
+            Materializer::builder(connetto_test_harness::catalog(&format!(
+                "{TABLES}\nCREATE ROLE anon NOLOGIN;\nCREATE ROLE authenticated NOLOGIN;\n\
+                 {ANON_READS_ID_AND_TITLE}"
+            )))
+            .with_write_catalog(
+                RuntimeWritableCatalog::builder()
+                    .versioned("docs", version)
+                    .build(),
+            )
+            .with_caller(
+                CallerMappings::of::<String>(
+                    "app_reader",
+                    KindRoles::defaults(),
+                    connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+                )
+                .expect("the caller mapping holds"),
+            )
+            .build()
+            .expect("the catalog builds")
+            .translate_subscription("SELECT * FROM docs", Some(CallerKind::Anon))
+        };
+        assert_eq!(
+            translated("title").expect("the copy shows `title`").sql,
+            "SELECT \"id\", \"title\" FROM docs",
+        );
+        assert!(matches!(
+            translated("owner"),
+            Err(MaterializerError::NotGranted(NotGranted::Named { table, kind: CallerKind::Anon }))
+                if table == "docs"
+        ));
     }
 
     /// Plain columns, aliased or qualified by the table read, widen to the

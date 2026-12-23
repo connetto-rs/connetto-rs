@@ -1944,24 +1944,12 @@ mod tests {
         let roles = format!("{ROLES}\nCREATE ROLE support_staff;");
         let bundle = translate::<String>(Documents::new(&schema, policies, &roles, READER))
             .expect("a policy for a role outside connetto refuses nothing");
-        let anonymous = bundle.shared_copy(CallerKind::Anon);
-        for kind in [
-            CallerKind::BotInstallation,
-            CallerKind::Bot,
-            CallerKind::Delegated,
-        ] {
-            assert!(
-                std::sync::Arc::ptr_eq(&anonymous, &bundle.shared_copy(kind)),
-                "{kind:?}, which no policy names either, shares the anonymous copy"
-            );
-        }
-        assert!(
-            !std::sync::Arc::ptr_eq(&anonymous, &bundle.shared_copy(CallerKind::Authenticated)),
-            "the signed-in copy, which the policy reaches, is its own"
-        );
         for (kind, expected) in [
             (CallerKind::Authenticated, &[1][..]),
             (CallerKind::Anon, &[][..]),
+            (CallerKind::BotInstallation, &[][..]),
+            (CallerKind::Bot, &[][..]),
+            (CallerKind::Delegated, &[][..]),
         ] {
             let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
             conn.batch_execute(bundle.copy(kind).replica_ddl())

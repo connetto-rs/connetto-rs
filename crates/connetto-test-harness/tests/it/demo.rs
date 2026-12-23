@@ -22,7 +22,7 @@ use diesel::prelude::*;
 
 /// The provider name the server binary registers the containerised identity
 /// provider under.
-pub const PROVIDER: &str = "dev-idp";
+pub const PROVIDER: &str = "dev_idp";
 /// The keyring services the two accounts sign in under, one per account.
 pub const APP_ALICE: &str = "r77-peer-exchange-alice";
 pub const APP_BOB: &str = "r77-peer-exchange-bob";

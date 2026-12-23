@@ -45,7 +45,7 @@ pub fn refuse_opfs() {
 }
 
 /// The provider the login server registers.
-pub const PROVIDER: &str = "dev-idp";
+pub const PROVIDER: &str = "dev_idp";
 /// These suites' account index, kept apart from every other suite's.
 pub const ACCOUNT_DB: &str = "e42-accounts.sqlite";
 
