@@ -126,6 +126,34 @@ async fn change_stream(
     subql::PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog)).await
 }
 
+/// Feed `manager` the change stream at `url`, reconnecting with a brisk
+/// backoff, `catalog_sql` declaring every table the publication carries.
+async fn reconnecting_ingest<Snapshot>(
+    manager: std::sync::Arc<
+        connetto_server::SessionManager<
+            Snapshot,
+            connetto_test_harness::RosterAuth,
+            connetto_test_harness::ConnettoDefaults,
+        >,
+    >,
+    url: String,
+    catalog_sql: String,
+) where
+    Snapshot: connetto_server::SnapshotSource + 'static,
+{
+    use std::time::Duration;
+    let policy = connetto_server::ReconnectPolicy::new()
+        .with_initial_backoff(Duration::from_millis(100))
+        .with_max_backoff(Duration::from_secs(2))
+        .with_max_attempts(Some(50))
+        .with_healthy_after(Duration::from_secs(1));
+    let connect = |resume| change_stream(url.clone(), catalog_sql.clone(), resume);
+    manager
+        .ingest_with_reconnect(connect, &policy, |_| {})
+        .await
+        .expect("ingest");
+}
+
 mod abuse;
 mod anonymous_writer;
 mod ban_doors;
