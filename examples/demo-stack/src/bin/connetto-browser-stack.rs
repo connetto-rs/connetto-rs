@@ -673,7 +673,6 @@ async fn prepare_services(server_bin: PathBuf, addresses: Addresses) -> Result<S
         ("XDG_DATA_HOME", ".local/share"),
         ("XDG_CONFIG_HOME", ".config"),
         ("XDG_CACHE_HOME", ".cache"),
-        ("TMPDIR", "tmp"),
     ] {
         let path = browser_home.path().join(directory);
         fs::create_dir_all(&path)?;
