@@ -1710,16 +1710,15 @@ async fn deleting_a_stored_account_refuses_without_destroying_anything() {
 /// The schema [`BUILDER_DDL`] declares, its `items` behind a translated
 /// policy, so the replica holds the policy views the build's map names.
 fn policy_schema() -> connetto_client::SyncSchema {
-    connetto_client::SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    connetto_client::SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             "-- connetto:major 1\nCREATE TABLE items (id INT PRIMARY KEY, label TEXT);",
             "ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
                  CREATE POLICY items_p ON items USING (true) WITH CHECK (true);",
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
-    )
+        ),
+    ))
 }
 
 /// A build whose tables carry translated policies reads a stored account's

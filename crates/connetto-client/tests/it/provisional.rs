@@ -247,16 +247,21 @@ fn update_payload(table: &str, columns: &[&str], new: Vec<Value<String, Vec<u8>>
 async fn connected_shared() -> (ConnettoConnection<Script>, Script) {
     let script = Script::default();
     script.say(support::handshake_ack());
-    let schema = SyncSchema::new(
-        connetto_translate::translate_shared::<String>(connetto_translate::Documents::new("-- connetto:major 1\nCREATE TABLE vocabulary (id INT PRIMARY KEY, label TEXT NOT NULL); \
+    let schema = SyncSchema::new(connetto_test_harness::bundle_sharing(
+        connetto_translate::Documents::new(
+            "-- connetto:major 1\nCREATE TABLE vocabulary (id INT PRIMARY KEY, label TEXT NOT NULL); \
          CREATE TABLE notes (id INT PRIMARY KEY, vocabulary_id INT NOT NULL, \
           owner UUID NOT NULL); \
          ALTER TABLE vocabulary ENABLE ROW LEVEL SECURITY; \
-         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;", "CREATE POLICY vocabulary_read ON vocabulary FOR SELECT USING (id > 0); \
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;",
+            "CREATE POLICY vocabulary_read ON vocabulary FOR SELECT USING (id > 0); \
          CREATE POLICY notes_read ON notes FOR SELECT USING \
-         (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);", connetto_test_harness::FIXTURE_ROLES, connetto_test_harness::FIXTURE_READER), &["vocabulary"])
-        .expect("translate the shared vocabulary"),
-    );
+         (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &["vocabulary"],
+    ));
     let conn = ClientBuilder::new(schema, support::Once::new(script.clone()))
         .signed_in(support::held("r77"))
         .connect_driven()

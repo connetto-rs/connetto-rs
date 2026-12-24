@@ -26,15 +26,14 @@ const BOUND: Duration = Duration::from_secs(10);
 
 /// The schema every build in these tests syncs.
 fn schema() -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             DDL,
             "",
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
-    )
+        ),
+    ))
 }
 
 /// A server end that acks the handshake and answers probes until the client

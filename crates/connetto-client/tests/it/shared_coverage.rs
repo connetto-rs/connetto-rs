@@ -20,18 +20,15 @@ CREATE TABLE tags (id INT PRIMARY KEY, label TEXT NOT NULL);
 CREATE TABLE marks (name TEXT, code BYTEA, weight DOUBLE PRECISION, PRIMARY KEY (name, code, weight));";
 
 pub(super) fn schema() -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate_shared::<String>(
-            connetto_translate::Documents::new(
-                SCHEMA,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            &["tags", "marks"],
-        )
-        .expect("translate the shared tables"),
-    )
+    SyncSchema::new(connetto_test_harness::bundle_sharing(
+        connetto_translate::Documents::new(
+            SCHEMA,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &["tags", "marks"],
+    ))
 }
 
 fn table() -> SimpleTable {

@@ -234,16 +234,13 @@ CREATE INDEX children_parent ON children (parent_id);
         let tier_sql = format!("{TIER}{CHECK}");
         std::fs::write(&schema, replica).expect("write the schema source");
         std::fs::write(&tier, &tier_sql).expect("write the tier source");
-        let export = connetto_translate::export_tier(&schema, &tier, dir.path(), false)
-            .expect("translate the tier");
-        let tier_ddl = std::fs::read_to_string(export.path).expect("read the export");
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        let tier_ddl = connetto_test_harness::tier_ddl(&schema, &tier, dir.path());
+        connetto_test_harness::bundle(connetto_translate::Documents::new(
             replica,
             "",
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ))
-        .expect("translate the sources")
         .with_local_tier(tier_ddl)
     }
 

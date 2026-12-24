@@ -58,13 +58,12 @@ diesel::table! {
     }
 }
 fn schema() -> connetto_core::schema::SchemaBundle {
-    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    connetto_test_harness::bundle(connetto_translate::Documents::new(
         PG_DDL,
         POLICIES,
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     ))
-    .expect("translate the sources")
 }
 
 async fn server(fixture: &Fixture) -> Server {

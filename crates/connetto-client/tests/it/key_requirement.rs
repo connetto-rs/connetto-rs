@@ -49,7 +49,7 @@ fn refused<T>(result: Result<T, ClientError>) -> Vec<String> {
 
 #[test]
 fn translated_full_text_helpers_need_no_application_key_acceptance() {
-    let bundle = connetto_translate::translate_shared::<String>(
+    let bundle = connetto_test_harness::bundle_sharing(
         connetto_translate::Documents::new(
             "-- connetto:major 1
              CREATE TABLE documents (id INT PRIMARY KEY, body TEXT NOT NULL);
@@ -59,8 +59,7 @@ fn translated_full_text_helpers_need_no_application_key_acceptance() {
             connetto_test_harness::FIXTURE_READER,
         ),
         &[],
-    )
-    .expect("translate full text index");
+    );
     let mut connection = ClientBuilder::new(
         SyncSchema::new(bundle),
         super::support::NeverDial::<FakeTransport>::default(),

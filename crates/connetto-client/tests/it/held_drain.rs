@@ -1487,18 +1487,15 @@ mod major_rebuild_fixture {
         }
     }
     fn translate(source: &str) -> SyncSchema {
-        SyncSchema::new(
-            connetto_translate::translate_shared::<String>(
-                connetto_translate::Documents::new(
-                    source,
-                    "",
-                    connetto_test_harness::FIXTURE_ROLES,
-                    connetto_test_harness::FIXTURE_READER,
-                ),
-                &["effects"],
-            )
-            .expect("translate shared major"),
-        )
+        SyncSchema::new(connetto_test_harness::bundle_sharing(
+            connetto_translate::Documents::new(
+                source,
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+            &["effects"],
+        ))
     }
 
     pub(super) fn schemas() -> (SyncSchema, SyncSchema) {
