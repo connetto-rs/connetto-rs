@@ -90,7 +90,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Take the demo artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: demo-artifacts
           path: examples/deployment/artifacts
@@ -283,7 +283,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Take the demo artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: demo-artifacts
           path: examples/deployment/artifacts
@@ -612,7 +612,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Take the demo artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: demo-artifacts
           path: examples/deployment/artifacts
@@ -734,7 +734,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Take the demo artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: demo-artifacts
           path: examples/deployment/artifacts
