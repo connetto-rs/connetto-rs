@@ -6527,7 +6527,8 @@ where
     ///
     /// Returns a generation the catalog refuses to install or a failed durable write.
     pub async fn follow_live_rules(&self, live: &subql::LiveRules) -> Result<(), SessionError> {
-        self.follow_rules(crate::rules::LiveRead::of(live)).await
+        let read = crate::rules::LiveRead::reading(&self.catalog, Arc::clone(live.database()));
+        self.follow_rules(read).await
     }
 
     /// Settle the boot's read of the live rules, whose generation the build

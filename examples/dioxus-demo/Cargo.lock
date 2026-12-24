@@ -1746,6 +1746,7 @@ dependencies = [
  "libsqlite3-sys",
  "lz4",
  "pg2sqlite",
+ "pg_diesel",
  "postcard",
  "serde",
  "sql-traits",
@@ -6851,7 +6852,9 @@ name = "pg2sqlite"
 version = "0.1.0"
 source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0580acf3f056a9b8b7b26bd06a90fa8a61f644ef"
 dependencies = [
+ "diesel",
  "pg2sqlite-runtime",
+ "pg_diesel",
  "recursive",
  "sql-traits",
  "sql-values",
@@ -6881,6 +6884,10 @@ dependencies = [
  "diesel",
  "libc",
  "pg_diesel_core",
+ "pg_diesel_pg14",
+ "pg_diesel_pg15",
+ "pg_diesel_pg16",
+ "pg_diesel_pg17",
  "pg_diesel_pg18",
  "thiserror 2.0.24",
 ]
@@ -6893,12 +6900,57 @@ dependencies = [
  "bigdecimal",
  "diesel",
  "ipnetwork",
+ "serde",
  "sql-traits",
  "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-walk",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "pg_diesel_pg14"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2babfc01da70677289d07c0eb9ace5736cd32e32"
+dependencies = [
+ "bigdecimal",
+ "diesel",
+ "pg_diesel_core",
+ "serde",
+]
+
+[[package]]
+name = "pg_diesel_pg15"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2babfc01da70677289d07c0eb9ace5736cd32e32"
+dependencies = [
+ "bigdecimal",
+ "diesel",
+ "pg_diesel_core",
+ "serde",
+]
+
+[[package]]
+name = "pg_diesel_pg16"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2babfc01da70677289d07c0eb9ace5736cd32e32"
+dependencies = [
+ "bigdecimal",
+ "diesel",
+ "pg_diesel_core",
+ "serde",
+]
+
+[[package]]
+name = "pg_diesel_pg17"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2babfc01da70677289d07c0eb9ace5736cd32e32"
+dependencies = [
+ "bigdecimal",
+ "diesel",
+ "pg_diesel_core",
+ "serde",
 ]
 
 [[package]]
@@ -6909,6 +6961,7 @@ dependencies = [
  "bigdecimal",
  "diesel",
  "pg_diesel_core",
+ "serde",
 ]
 
 [[package]]

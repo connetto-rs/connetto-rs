@@ -2158,7 +2158,7 @@ impl AlignedFeed for crate::drift::GuardedSource {
         tables: &[(&str, &str)],
     ) -> impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>> + Send + 'static
     {
-        self.inner().capture_aligned(tables)
+        self.stream().capture_aligned(tables)
     }
 }
 

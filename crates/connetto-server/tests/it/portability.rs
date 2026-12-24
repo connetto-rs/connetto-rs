@@ -14,8 +14,7 @@ use connetto_schema::{account_events, authz_account_operation::AccountOperation,
 use connetto_schema_sync::{connetto_sync_event_downloads, connetto_sync_events};
 use connetto_server::audit::SyncOp;
 use connetto_server::builder::{
-    BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec,
-    TokenKeys,
+    BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, StoreSpec, TokenKeys,
 };
 use connetto_server::device_cert::DeviceCertConfig;
 use connetto_server::portability::{
@@ -277,12 +276,7 @@ async fn portability_builder_base(
     );
     let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        ServerSchema::new(
-            PG_DDL,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        super::lifecycle::fixture_artifact(PG_DDL, POLICIES),
         token,
     )
     .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
@@ -951,12 +945,7 @@ fn catalog_only_builder(
             fixture.admin_url(),
             "postgres://connetto:connetto@127.0.0.1:1/connetto",
         ),
-        ServerSchema::new(
-            PG_DDL,
-            "",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        super::lifecycle::fixture_artifact(PG_DDL, ""),
         TokenKeys::from_pem(
             std::fs::read(&private).expect("read the private half"),
             std::fs::read(&public).expect("read the public half"),

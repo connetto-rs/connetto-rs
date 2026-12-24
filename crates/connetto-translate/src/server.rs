@@ -5,6 +5,7 @@
 //! whole cluster, so the statements about them run once, before any database
 //! exists.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use connetto_core::auth::CapabilityKey;
@@ -12,13 +13,15 @@ use connetto_core::sql::quote_ident;
 use connetto_core::{CallerKind, Major};
 use diesel::connection::SimpleConnection;
 use diesel::{ConnectionResult, PgConnection, RunQueryDsl};
+use pg_diesel::PgDieselDatabase;
 use pg_diesel::database::{PgCatalogRows, PgDatabaseBuildError, PgDieselDatabaseBuilder};
 use pg_diesel::model_metadata::PgExtensionEntry;
 use pg2sqlite::postgres::Server;
 use pg2sqlite::prelude::{Pg2Sqlite, TranslationWarning};
+use sql_traits::traits::{DatabaseLike as _, TableLike};
 use sqlparser::ast::{ObjectName, ObjectNamePart, Statement};
 
-use crate::artifact::{Artifact, Contents, InstalledExtension};
+use crate::artifact::{self, Artifact, Contents, InstalledExtension};
 use crate::{
     Acknowledgements, Documents, ExportOutcome, SchemaError, SyncedDocuments, TierSource,
     TranslatedTier, Translation, assembled, assembled_tier, boundary, copy_options, export_ddl,
@@ -124,7 +127,9 @@ impl<'a> ServerStep<'a> {
     ///
     /// [`SchemaError::Connect`], [`SchemaError::Server`] and
     /// [`SchemaError::CatalogRead`] when the server cannot be reached, refuses
-    /// a statement or cannot be read, [`SchemaError::Translate`] when a
+    /// a statement or cannot be read, [`SchemaError::MissingTable`] when the
+    /// schemas leave out a table the catalog SQL creates,
+    /// [`SchemaError::Translate`] when a
     /// document does not parse or translate, [`SchemaError::Unacknowledged`]
     /// when a refusing warning is not acknowledged or an acknowledgement names
     /// a place holding none, and otherwise as [`crate::emit`].
@@ -158,6 +163,8 @@ impl<'a> ServerStep<'a> {
                 .chain(tier.iter().map(|(_, tier)| tier)),
         )?;
         let (rows, server_version, extensions) = cluster.catalog(&served, self.schemas)?;
+        let catalog = artifact::encode(&rows);
+        require_tables(rows, &served)?;
         let batch = without_roles(&batch);
         let roles = CallerKind::ALL.map(|kind| documents.kind_roles.role(kind));
         let mut translate = |options: &_| -> Result<Vec<Translation>, SchemaError> {
@@ -205,12 +212,15 @@ impl<'a> ServerStep<'a> {
             bundle,
             server_version,
             extensions,
+            reader_role: documents.reader_role.to_owned(),
+            kind_roles: documents.kind_roles.clone(),
+            schemas: self.schemas.iter().map(ToString::to_string).collect(),
             schema_sql: with_registry(documents.schema),
             cap_policies: synced.cap,
             tier_exports,
         };
         Ok(StepReport {
-            artifact: Artifact::new(contents, &rows),
+            artifact: Artifact::new(contents, catalog),
             warnings: report.warnings,
         })
     }
@@ -262,6 +272,29 @@ fn stored_name(name: &ObjectName) -> Option<String> {
             Some(_) => name.value.clone(),
             None => name.value.to_lowercase(),
         })
+}
+
+/// Refuse `rows` that hold no table of a name `served` creates one under.
+///
+/// # Errors
+///
+/// [`SchemaError::MissingTable`] naming the first, and
+/// [`SchemaError::CatalogRead`] when `rows` do not assemble.
+fn require_tables(rows: PgCatalogRows, served: &Pg2Sqlite) -> Result<(), SchemaError> {
+    let catalog =
+        PgDieselDatabase::try_from(rows).map_err(|err| SchemaError::CatalogRead(Box::new(err)))?;
+    let held: BTreeSet<&str> = catalog.tables().map(TableLike::table_name).collect();
+    let missing = served
+        .source_statements()
+        .filter_map(|statement| match statement.statement() {
+            Statement::CreateTable(create) if !create.temporary => stored_name(&create.name),
+            _ => None,
+        })
+        .find(|table| !held.contains(table.as_str()));
+    match missing {
+        None => Ok(()),
+        Some(table) => Err(SchemaError::MissingTable { table }),
+    }
 }
 
 /// `batch` without the statements [`Cluster::apply_roles`] runs.

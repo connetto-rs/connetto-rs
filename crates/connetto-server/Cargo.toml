@@ -20,7 +20,7 @@ bb8 = "0.9"
 connetto-core = { workspace = true, features = ["native-transport", "diesel-pg", "device-cert"] }
 # Derives the schema version it presents at handshake, hashing the translated
 # bundle rather than the source documents alone.
-connetto-translate = { workspace = true }
+connetto-translate = { workspace = true, features = ["postgres"] }
 # `postgres-18` compiles that server major's catalog into the drift guard's live
 # reader, the one major connetto serves.
 subql = { workspace = true, features = ["apply-patchset-sqlite", "pgoutput-emit", "apply-patchset-postgres-async", "executor-diesel-async-postgres", "pg-streaming", "visibility-postgres", "membership-term", "postgres-18"] }

@@ -156,14 +156,6 @@ allow_attributes_without_reason = "deny"
 lto = "thin"
 codegen-units = 1
 
-# Build scripts translate the deployments over connetto-schema's core, which
-# takes minutes unoptimised.
-[profile.dev.build-override]
-opt-level = 3
-
-[profile.release.build-override]
-opt-level = 3
-
 # Fast test iteration: release-grade optimization without the fat link.
 # Mirrors subql's profile of the same name. Use via
 # `cargo +stable test --profile testfast` or `cargo nextest run

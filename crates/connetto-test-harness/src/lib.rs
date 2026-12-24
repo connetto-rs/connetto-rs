@@ -77,7 +77,7 @@ pub use mock_oauth_tls::{loopback_tls_front, mock_oauth_http_client};
 mod container_slot;
 pub use container_slot::{CONTAINER_SLOTS, ContainerSlot, container_slot};
 mod cluster;
-pub use cluster::{LeasedCluster, catalog};
+pub use cluster::{LeasedCluster, OWNER, artifact, artifact_over, catalog, run_step};
 
 pub use roster::{RosterAuth, WITHHELD_ID, served_tables};
 
@@ -1883,7 +1883,14 @@ pub fn document_rules<D: connetto_server::schema::ConnettoSchema>(
 ) -> Result<connetto_server::rules::Rules, connetto_server::rules::SetupError> {
     let ddl = connetto_server::schema::catalog::<D>(documents)
         .map_err(|error| connetto_server::rules::SetupError::Catalog(error.to_string()))?;
-    connetto_server::rules::Rules::of::<String>(catalog(&ddl), documents)
+    let catalog = catalog(&ddl);
+    connetto_server::rules::Rules::of::<String>(
+        Arc::clone(&catalog),
+        catalog,
+        documents.reader_role(),
+        documents.kind_roles(),
+        documents.unset_settings(),
+    )
 }
 
 /// The default deployment's complete server catalog.
@@ -1989,7 +1996,6 @@ pub async fn spawn_server(
     let ingest = spawn_ingest_task(
         admin_url,
         served,
-        &pg_ddl,
         Arc::clone(&manager),
         Arc::clone(&restarts),
         drift_reconciliation,
@@ -2005,14 +2011,13 @@ pub async fn spawn_server(
 fn spawn_ingest_task(
     admin_url: String,
     served: Arc<subql::PgDieselDatabase>,
-    pg_ddl: &str,
     manager: Arc<HarnessManager>,
     restarts: Arc<AtomicU64>,
     drift_reconciliation: Option<Duration>,
 ) -> JoinHandle<()> {
     let guard = Arc::new(connetto_server::drift::GuardCatalog::new(
+        Arc::clone(&served),
         served,
-        &engine_ddl(pg_ddl),
     ));
     tokio::spawn(async move {
         let connect = |resume: connetto_server::ResumePoint| {

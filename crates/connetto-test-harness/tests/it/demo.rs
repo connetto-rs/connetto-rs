@@ -93,20 +93,12 @@ pub fn team_label(id: rosetta_uuid::Uuid) -> String {
         .to_owned()
 }
 
-/// The translated bundle the builds present.
+/// The bundle the builds present.
 pub fn bundle() -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate::<String>(
-            connetto_translate::Documents::new(
-                DEMO_DEPLOYMENT.schema,
-                DEMO_DEPLOYMENT.policies,
-                DEMO_DEPLOYMENT.roles,
-                DEMO_DEPLOYMENT.reader_role,
-            )
-            .with_core(connetto_schema::SQL),
-        )
-        .expect("the deployment translates"),
-    )
+    let artifact = DEMO_DEPLOYMENT
+        .read_artifact()
+        .expect("the demo's artifact");
+    SyncSchema::new(artifact.bundle().clone())
 }
 
 /// A fresh-login keyring sign-in as `subject`, the services named by `app_id`.

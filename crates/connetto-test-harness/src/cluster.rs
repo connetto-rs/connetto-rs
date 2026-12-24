@@ -11,7 +11,10 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use connetto_server::schema::ConnettoSchema;
+use connetto_translate::{Artifact, Documents, SchemaError, ServerStep, StepReport};
 use diesel::connection::SimpleConnection as _;
+use diesel::{Connection as _, PgConnection};
 use parking_lot::Mutex;
 use pg_diesel::test_support::{ClusterSource, Lease, Pool};
 use subql::PgDieselDatabase;
@@ -45,7 +48,8 @@ pub fn catalog(ddl: &str) -> Arc<PgDieselDatabase> {
     let read = Arc::clone(READ.lock().entry(ddl.to_owned()).or_default());
     Arc::clone(read.get_or_init(|| {
         let lease = POOL.lease().expect("a cluster comes free");
-        let mut connection = lease.admin().expect("the leased cluster answers");
+        let database = lease.create_database().expect("the cluster has a database");
+        let mut connection = database.connect().expect("the database answers");
         if !ddl.trim().is_empty() {
             connection
                 .batch_execute(ddl)
@@ -53,6 +57,70 @@ pub fn catalog(ddl: &str) -> Arc<PgDieselDatabase> {
         }
         Arc::new(served_schemas(&mut connection))
     }))
+}
+
+/// The artifact the translation step makes of `documents` for the deployment
+/// `D`, over the schemas a server reads by default.
+///
+/// # Errors
+///
+/// As [`artifact_over`].
+///
+/// # Panics
+///
+/// As [`artifact_over`].
+pub fn artifact<D: ConnettoSchema>(documents: Documents<'_>) -> Result<Artifact, SchemaError> {
+    artifact_over::<D>(documents, &connetto_server::served::DEFAULT_SCHEMAS)
+}
+
+/// The artifact the translation step makes of `documents` for the deployment
+/// `D`, reading its catalog from `schemas`.
+///
+/// A process translates each set of documents once. The call blocks its
+/// thread on the pool.
+///
+/// # Errors
+///
+/// The step's refusal of the documents.
+///
+/// # Panics
+///
+/// When no cluster comes free, a setup failure.
+pub fn artifact_over<D: ConnettoSchema>(
+    documents: Documents<'_>,
+    schemas: &[&str],
+) -> Result<Artifact, SchemaError> {
+    type Made = Arc<Mutex<Option<Artifact>>>;
+    static MADE: LazyLock<Mutex<HashMap<String, Made>>> = LazyLock::new(Mutex::default);
+    let catalog_sql = connetto_server::schema::catalog::<D>(documents)?;
+    let key = format!("{documents:?}{schemas:?}{catalog_sql}");
+    let made = Arc::clone(MADE.lock().entry(key).or_default());
+    let mut made = made.lock();
+    if let Some(artifact) = &*made {
+        return Ok(artifact.clone());
+    }
+    let report = run_step(ServerStep::new(documents, &catalog_sql, OWNER, schemas))?;
+    Ok(made.insert(report.artifact).clone())
+}
+
+/// The role a step's documents run as on a cluster of the pool, the one every
+/// fixture applies its schema as.
+pub const OWNER: &str = "postgres";
+
+/// Run `step` on a free cluster of the pool.
+///
+/// The call blocks its thread on the pool.
+///
+/// # Errors
+///
+/// The step's refusal of its documents.
+///
+/// # Panics
+///
+/// When no cluster comes free, a setup failure.
+pub fn run_step(step: ServerStep<'_>) -> Result<StepReport, SchemaError> {
+    let lease = POOL.lease().expect("a cluster comes free");
+    step.run::<String>(|database| PgConnection::establish(&lease.url(database)))
 }
 
 /// The schemas a server reads by default and every other one the database

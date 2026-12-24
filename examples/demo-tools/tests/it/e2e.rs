@@ -31,9 +31,9 @@ use tempfile::TempDir;
 
 use connetto_client::{ReplicaKey, cipher};
 use connetto_test_harness::server_fixture::{
-    Authorization, NO_POLICIES, OWNED_PG_DDL, OWNED_POLICIES, PG_DDL, PG_SERIAL, QUERY, audit_ops,
-    exec, mint_refresh_token, mint_token, orders, reset_fixture, served_major, signing_keys,
-    with_user_url,
+    Authorization, NO_POLICIES, OWNED_PG_DDL, OWNED_POLICIES, PG_DDL, PG_SERIAL, QUERY,
+    artifact_file, audit_ops, exec, mint_refresh_token, mint_token, orders, reset_fixture,
+    served_major, signing_keys, with_user_url,
 };
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_PROVIDER, MockOauth, PUBLICATION, SLOT, provision_cap_policies,
@@ -422,11 +422,9 @@ pub(super) fn spawn_server_cfg(
     command
         .env("DATABASE_URL", database_url)
         .env("CONNETTO_BIND", bind)
-        .env("CONNETTO_PG_DDL", pg_ddl)
-        .env("CONNETTO_PG_ROLES", connetto_test_harness::FIXTURE_ROLES)
         .env(
-            "CONNETTO_READER_ROLE",
-            connetto_test_harness::FIXTURE_READER,
+            "CONNETTO_ARTIFACT_FILE",
+            artifact_file(pg_ddl, authorization.policies()),
         )
         .env("CONNETTO_WRITABLE", writable)
         .env("CONNETTO_SLOT", SLOT)
@@ -439,9 +437,6 @@ pub(super) fn spawn_server_cfg(
         command.env_remove("CONNETTO_READER_URL");
     }
     for (k, v) in auth_envs {
-        command.env(k, v);
-    }
-    for (k, v) in authorization.env_pairs() {
         command.env(k, v);
     }
     let child = command.spawn().expect("spawn server");
@@ -488,16 +483,11 @@ pub(super) fn spawn_client_env(
         .env("CONNETTO_SERVER", ws)
         .env("CONNETTO_KEY_STORE", "keyutils")
         .env("CONNETTO_DB", db_path)
-        // The client translates the SAME sources the server does, so the
-        // replica and the handshake schema versions match.
-        .env("CONNETTO_SCHEMA_SQL", schema_sql)
-        // Beside it, because the server hashes both into the version it
-        // advertises: a policy decides what the replica's own views admit.
-        .env("CONNETTO_POLICIES_SQL", policies_sql)
-        .env("CONNETTO_ROLES_SQL", connetto_test_harness::FIXTURE_ROLES)
+        // The artifact the server reads, so the replica and the handshake
+        // schema versions match.
         .env(
-            "CONNETTO_READER_ROLE",
-            connetto_test_harness::FIXTURE_READER,
+            "CONNETTO_ARTIFACT_FILE",
+            artifact_file(schema_sql, policies_sql),
         )
         .env("CONNETTO_USER", user.to_string())
         .env("CONNETTO_TOKEN", token)
@@ -940,7 +930,7 @@ async fn e2e_a_taken_port_starts_the_server_again_on_fresh_ports() {
 /// policy to `examples/wasm-smoke`'s `orders` table, the only policy-free table
 /// the original browser-run demonstration used, so the proof now lives here.
 ///
-/// The test checks that a server started with empty `CONNETTO_PG_POLICIES`
+/// The test checks that a server started with an empty policy document
 /// delivers the seed row from a policy-free `orders` fixture, and delivery
 /// requires the server to answer the visibility question locally from its
 /// unrestricted-table list, because delegating to an authorization service with
@@ -1015,13 +1005,7 @@ fn refusal_command(database_url: &str, reader_url: Option<&str>) -> Command {
     command
         .env("DATABASE_URL", database_url)
         .env("CONNETTO_BIND", bind)
-        .env("CONNETTO_PG_DDL", PG_DDL)
-        .env("CONNETTO_PG_POLICIES", NO_POLICIES)
-        .env("CONNETTO_PG_ROLES", connetto_test_harness::FIXTURE_ROLES)
-        .env(
-            "CONNETTO_READER_ROLE",
-            connetto_test_harness::FIXTURE_READER,
-        )
+        .env("CONNETTO_ARTIFACT_FILE", artifact_file(PG_DDL, NO_POLICIES))
         .env("CONNETTO_WRITABLE", "orders")
         .env("CONNETTO_SLOT", SLOT)
         .env("CONNETTO_PUBLICATION", PUBLICATION)
@@ -1048,53 +1032,41 @@ async fn exit_output(mut command: Command) -> std::process::Output {
     .expect("wait_with_output failed")
 }
 
-/// A server started without its roles document or its reader role refuses
-/// the boot naming the missing setting.
+/// A server started without its artifact refuses the boot naming the missing
+/// setting.
 #[tokio::test]
-async fn e2e_startup_refuses_without_the_roles_document_or_reader_role() {
-    for missing in ["CONNETTO_PG_ROLES", "CONNETTO_READER_ROLE"] {
-        let mut command = refusal_command(
-            "postgres://nobody@127.0.0.1:9/none",
-            Some("postgres://nobody@127.0.0.1:9/none"),
-        );
-        command
-            .env("CONNETTO_AUTH", "database")
-            .env_remove(missing)
-            .env_remove(format!("{missing}_FILE"));
-        let output = exit_output(command).await;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && stderr.contains(missing),
-            "a server without {missing} refuses naming it, got: {stderr}"
-        );
-    }
+async fn e2e_startup_refuses_without_an_artifact() {
+    let mut command = refusal_command(
+        "postgres://nobody@127.0.0.1:9/none",
+        Some("postgres://nobody@127.0.0.1:9/none"),
+    );
+    command
+        .env("CONNETTO_AUTH", "database")
+        .env_remove("CONNETTO_ARTIFACT_FILE");
+    let output = exit_output(command).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("CONNETTO_ARTIFACT_FILE"),
+        "a server without its artifact refuses naming the setting, got: {stderr}"
+    );
 }
 
-/// A client started without the roles document or the reader role refuses
-/// naming the missing setting, before it dials anything.
+/// A client started without the artifact refuses naming the missing setting,
+/// before it dials anything.
 #[tokio::test]
-async fn e2e_client_refuses_without_the_roles_document_or_reader_role() {
-    for missing in ["CONNETTO_ROLES_SQL", "CONNETTO_READER_ROLE"] {
-        let mut command = Command::new(client_bin());
-        command
-            .env("CONNETTO_QUERY", "SELECT * FROM orders")
-            .env("CONNETTO_SCHEMA_SQL", PG_DDL)
-            .env("CONNETTO_ROLES_SQL", connetto_test_harness::FIXTURE_ROLES)
-            .env(
-                "CONNETTO_READER_ROLE",
-                connetto_test_harness::FIXTURE_READER,
-            )
-            .env_remove(missing)
-            .env_remove(format!("{missing}_FILE"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let output = exit_output(command).await;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && stderr.contains(missing),
-            "a client without {missing} refuses naming it, got: {stderr}"
-        );
-    }
+async fn e2e_client_refuses_without_an_artifact() {
+    let mut command = Command::new(client_bin());
+    command
+        .env("CONNETTO_QUERY", "SELECT * FROM orders")
+        .env_remove("CONNETTO_ARTIFACT_FILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let output = exit_output(command).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("CONNETTO_ARTIFACT_FILE"),
+        "a client without its artifact refuses naming the setting, got: {stderr}"
+    );
 }
 
 #[tokio::test]
@@ -1149,12 +1121,10 @@ async fn e2e_startup_refuses_a_reconnect_log_without_commit_update_permission() 
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::new(NO_POLICIES);
-    let mut extra: Vec<(&str, &str)> = auth_env
+    let extra: Vec<(&str, &str)> = auth_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    extra.extend(authorization.env_pairs());
     let output = run_server_exit_output(&url, Some(&reader_url), &extra).await;
     exec(
         &pool,
@@ -1383,12 +1353,10 @@ async fn e2e_startup_refuses_two_github_providers() {
     // The auth stack's keys and authorization store carry the boot to the build.
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::new(NO_POLICIES);
     let mut extra: Vec<(&str, &str)> = auth_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    extra.extend(authorization.env_pairs());
     extra.extend([
         ("CONNETTO_OIDC_PROVIDERS", "web,native"),
         ("CONNETTO_OIDC_WEB_KIND", "github"),
@@ -1434,7 +1402,6 @@ async fn e2e_startup_refuses_unparsable_pool_size_and_cookie_mode() {
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::new(NO_POLICIES);
 
     // A pool size that is not a number refuses at the parse.
     {
@@ -1442,7 +1409,6 @@ async fn e2e_startup_refuses_unparsable_pool_size_and_cookie_mode() {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        extra.extend(authorization.env_pairs());
         extra.push(("CONNETTO_OWNER_POOL_SIZE", "soon"));
         let output = run_server_exit_output(&url, Some(&reader_url), &extra).await;
         assert!(!output.status.success(), "an unparsable pool size refuses");
@@ -1459,7 +1425,6 @@ async fn e2e_startup_refuses_unparsable_pool_size_and_cookie_mode() {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        extra.extend(authorization.env_pairs());
         extra.push(("CONNETTO_AUTH_COOKIE_SAMESITE", "relax"));
         let output = run_server_exit_output(&url, Some(&reader_url), &extra).await;
         assert!(
@@ -1562,11 +1527,9 @@ async fn e2e_server_logs_json_to_stdout_with_the_connection_context() {
         command
             .env("DATABASE_URL", &url)
             .env("CONNETTO_BIND", ports.bind())
-            .env("CONNETTO_PG_DDL", PG_DDL)
-            .env("CONNETTO_PG_ROLES", connetto_test_harness::FIXTURE_ROLES)
             .env(
-                "CONNETTO_READER_ROLE",
-                connetto_test_harness::FIXTURE_READER,
+                "CONNETTO_ARTIFACT_FILE",
+                artifact_file(PG_DDL, authorization.policies()),
             )
             .env("CONNETTO_WRITABLE", "orders")
             .env("CONNETTO_SLOT", SLOT)
@@ -1575,7 +1538,6 @@ async fn e2e_server_logs_json_to_stdout_with_the_connection_context() {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         command.envs(auth_pairs.iter().copied());
-        command.envs(authorization.env_pairs());
         ChildGuard::new(command.spawn().expect("spawn server"))
     })
     .await;
@@ -1665,11 +1627,9 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
             command
                 .env("DATABASE_URL", &url)
                 .env("CONNETTO_BIND", ports.bind())
-                .env("CONNETTO_PG_DDL", PG_DDL)
-                .env("CONNETTO_PG_ROLES", connetto_test_harness::FIXTURE_ROLES)
                 .env(
-                    "CONNETTO_READER_ROLE",
-                    connetto_test_harness::FIXTURE_READER,
+                    "CONNETTO_ARTIFACT_FILE",
+                    artifact_file(PG_DDL, authorization.policies()),
                 )
                 .env("CONNETTO_WRITABLE", "orders")
                 .env("CONNETTO_SLOT", SLOT)
@@ -1678,7 +1638,6 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
             command.envs(auth_pairs.iter().copied());
-            command.envs(authorization.env_pairs());
             ChildGuard::new(command.spawn().expect("spawn server"))
         })
         .await;

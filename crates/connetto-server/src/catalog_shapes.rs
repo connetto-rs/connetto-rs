@@ -74,10 +74,16 @@ impl CatalogShapes {
     }
 
     /// These shapes, knowing the columns each kind's client copy shows, as
-    /// [`shown_columns`] reads them from `catalog`.
+    /// [`shown_columns`] reads them from `declared` under the ids of
+    /// `served`.
     #[must_use]
-    pub(crate) fn showing(mut self, catalog: &PgDieselDatabase, roles: &KindRoles) -> Self {
-        for ((kind, table_id), columns) in shown_columns(catalog, roles) {
+    pub(crate) fn showing(
+        mut self,
+        served: &PgDieselDatabase,
+        declared: &PgDieselDatabase,
+        roles: &KindRoles,
+    ) -> Self {
+        for ((kind, table_id), columns) in shown_columns(served, declared, roles) {
             let Some(table) = usize::try_from(table_id)
                 .ok()
                 .and_then(|at| self.tables.get(at))
@@ -194,20 +200,24 @@ impl CatalogShapes {
 pub(crate) type ShownColumns = HashMap<(CallerKind, TableId), Arc<[ColumnId]>>;
 
 /// The columns `roles`' role for each kind may read of each table of
-/// `catalog`, whose roles document the client copies are translated from,
-/// where it may read some columns and not all. A kind whose role the catalog
-/// does not declare shows every column.
-pub(crate) fn shown_columns(catalog: &PgDieselDatabase, roles: &KindRoles) -> ShownColumns {
-    let grants = KindGrants::of(catalog, catalog, roles);
+/// `declared`, whose grants the client copies are translated from, where it
+/// may read some columns and not all, under the ids of `served`. A kind whose
+/// role `declared` lacks shows every column.
+pub(crate) fn shown_columns(
+    served: &PgDieselDatabase,
+    declared: &PgDieselDatabase,
+    roles: &KindRoles,
+) -> ShownColumns {
+    let grants = KindGrants::of(served, declared, roles);
     let mut shown = ShownColumns::new();
     for kind in CallerKind::ALL {
-        if !catalog
+        if !declared
             .roles()
             .any(|declared| declared.stored_name() == roles.role(kind))
         {
             continue;
         }
-        for (table_id, _) in (0..).zip(catalog.tables()) {
+        for (table_id, _) in (0..).zip(served.tables()) {
             if let Some(columns) = grants.shown(kind, table_id) {
                 shown.insert((kind, table_id), columns.into());
             }

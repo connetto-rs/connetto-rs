@@ -540,7 +540,6 @@ dependencies = [
  "connetto-demo-support",
  "connetto-file-client",
  "connetto-file-core",
- "connetto-schema",
  "connetto-translate",
  "connetto-web",
  "diesel",

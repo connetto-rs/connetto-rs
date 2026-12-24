@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
+use connetto_translate::Artifact;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -21,18 +22,18 @@ const DEPLOYMENT_SQL: &str = include_str!("../../connetto-file-server/sql/schema
 
 /// What one deployment brings to a fresh fixture.
 pub struct Deployment {
-    /// The Postgres schema, also served as `CONNETTO_PG_DDL`.
+    /// The Postgres schema.
     pub schema: &'static str,
     /// The roles document, creating the reader role and granting it the
-    /// synced tables, also served as `CONNETTO_PG_ROLES`.
+    /// synced tables.
     pub roles: &'static str,
-    /// The role `roles` creates, served as `CONNETTO_READER_ROLE`.
+    /// The role `roles` creates.
     pub reader_role: &'static str,
     /// Grants applied after the server tables and reader role exist.
     pub server_grants: &'static str,
     /// The content columns and triggers the file server reads.
     pub content: &'static str,
-    /// The row policies, also served as `CONNETTO_PG_POLICIES`.
+    /// The row policies.
     pub policies: &'static str,
     /// The seed rows applied after the policies, as one batch.
     pub seed: &'static str,
@@ -43,9 +44,38 @@ pub struct Deployment {
     /// Whether the schema holds the `users` table the demo server registers
     /// each account in at sign-in, served as `CONNETTO_USERS=database`.
     pub users: bool,
-    /// Whether its policies read connetto-schema's core, whose tables every
-    /// replica then holds, served as `CONNETTO_CORE=on`.
-    pub core: bool,
+    /// The artifact the translation step wrote from the documents above, as a
+    /// path from the repository root, served as `CONNETTO_ARTIFACT_FILE`.
+    pub artifact: &'static str,
+}
+
+impl Deployment {
+    /// The path of [`artifact`](Self::artifact) on this machine.
+    ///
+    /// # Errors
+    ///
+    /// When the repository root cannot be resolved.
+    pub fn artifact_path(&self) -> Result<PathBuf> {
+        repo_path(&[self.artifact])
+    }
+
+    /// The artifact, as a server and its clients read it.
+    ///
+    /// # Errors
+    ///
+    /// When the file is missing, which it is until `demo-schema artifacts`
+    /// writes it, or holds no artifact.
+    pub fn read_artifact(&self) -> Result<Artifact> {
+        let path = self.artifact_path()?;
+        let bytes = fs::read(&path).with_context(|| {
+            format!(
+                "reading {}, which `cargo run --release -p connetto-demo-tools --bin demo-schema \
+                 -- artifacts` writes",
+                path.display()
+            )
+        })?;
+        Artifact::from_bytes(&bytes).with_context(|| format!("decoding {}", path.display()))
+    }
 }
 
 /// The demo deployment in `examples/deployment`, which the demo stacks serve
@@ -72,7 +102,7 @@ pub const DEMO_DEPLOYMENT: Deployment = Deployment {
     ],
     writable: "orders,photos,team_notes",
     users: true,
-    core: true,
+    artifact: "examples/deployment/artifacts/demo-support.artifact",
 };
 
 /// A temporary directory removed on drop.
@@ -178,6 +208,10 @@ pub async fn provision(
 impl Provisioned {
     /// The environment `demo-server` runs this deployment with, serving
     /// sync, login and file routes on `bind`.
+    ///
+    /// # Panics
+    ///
+    /// When the repository root cannot be resolved.
     pub fn server_env(
         &self,
         deployment: &Deployment,
@@ -203,10 +237,14 @@ impl Provisioned {
                 "CONNETTO_CONTENT_KEY",
                 self.keys.content_der.display().to_string(),
             ),
-            ("CONNETTO_PG_DDL", deployment.schema.to_owned()),
-            ("CONNETTO_PG_POLICIES", deployment.policies.to_owned()),
-            ("CONNETTO_PG_ROLES", deployment.roles.to_owned()),
-            ("CONNETTO_READER_ROLE", deployment.reader_role.to_owned()),
+            (
+                "CONNETTO_ARTIFACT_FILE",
+                deployment
+                    .artifact_path()
+                    .expect("the repository root resolves")
+                    .display()
+                    .to_string(),
+            ),
             ("CONNETTO_SLOT", SLOT.to_owned()),
             ("CONNETTO_PUBLICATION", PUBLICATION.to_owned()),
             (
@@ -221,11 +259,9 @@ impl Provisioned {
         let users = deployment
             .users
             .then(|| ("CONNETTO_USERS", "database".to_owned()));
-        let core = deployment.core.then(|| ("CONNETTO_CORE", "on".to_owned()));
         pairs
             .into_iter()
             .chain(users)
-            .chain(core)
             .map(|(key, value)| (key.to_owned(), value))
             .collect()
     }

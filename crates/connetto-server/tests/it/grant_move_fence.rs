@@ -106,15 +106,15 @@ type Manager =
     Arc<SessionManager<FencedPage, connetto_server::Authorization<String>, ConnettoDefaults>>;
 
 fn manager(fixture: &Fixture, snapshot: FencedPage) -> Manager {
-    let schema = connetto_server::builder::ServerSchema::new(
+    let documents = connetto_translate::Documents::new(
         DDL,
         POLICIES,
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     );
-    let rules = connetto_test_harness::document_rules::<ConnettoDefaults>(schema.documents())
-        .expect("policy rules");
-    let catalog = schema.catalog::<ConnettoDefaults>().expect("catalog");
+    let rules =
+        connetto_test_harness::document_rules::<ConnettoDefaults>(documents).expect("policy rules");
+    let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents).expect("catalog");
     let watchers = connetto_server::WatcherContext::new(
         rules.catalog_arc().as_ref(),
         connetto_core::KindRoles::default(),

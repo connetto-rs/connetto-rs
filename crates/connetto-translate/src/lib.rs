@@ -240,6 +240,17 @@ pub enum SchemaError {
     /// names a place no refusing warning holds.
     #[error(transparent)]
     Unacknowledged(#[from] Unacknowledged),
+    /// The artifact a build reads cannot be read.
+    #[error("reading the artifact {path}: {source}", path = .path.display())]
+    ReadArtifact {
+        /// The artifact's file.
+        path: std::path::PathBuf,
+        /// Why its bytes were not read.
+        source: std::io::Error,
+    },
+    /// The bytes a build reads hold no artifact this build knows.
+    #[error(transparent)]
+    Artifact(#[from] ArtifactError),
     /// The translation server cannot be reached.
     #[cfg(feature = "postgres")]
     #[error("connecting to the translation server's database {database}: {source}")]
@@ -257,6 +268,16 @@ pub enum SchemaError {
         statement: String,
         /// What the server reported.
         source: diesel::result::Error,
+    },
+    /// The schemas a step reads its catalog from leave out a table the
+    /// catalog SQL creates.
+    #[cfg(feature = "postgres")]
+    #[error(
+        "the catalog the step read lacks the table `{table}`, so name its schema among the step's schemas"
+    )]
+    MissingTable {
+        /// The table's stored name.
+        table: String,
     },
     /// The catalog of the translation server cannot be read.
     #[cfg(feature = "postgres")]
@@ -1187,6 +1208,42 @@ pub fn emit<K: CapabilityKey>(
     )
 }
 
+/// [`emit`] for a build whose translation step already ran, reading the
+/// [`Artifact`] the step wrote to `path` in place of the documents.
+///
+/// # Errors
+///
+/// [`SchemaError::MissingOutDir`] outside a build script,
+/// [`SchemaError::ReadArtifact`] and [`SchemaError::Artifact`] when `path`
+/// holds no artifact, and [`SchemaError::Io`] when a file cannot be written.
+pub fn emit_artifact(path: &Path) -> Result<(), SchemaError> {
+    let out_dir = std::env::var("OUT_DIR").map_err(|_| SchemaError::MissingOutDir)?;
+    emit_artifact_to(path, Path::new(&out_dir))
+}
+
+/// The body of [`emit_artifact`], its output directory supplied, so a test
+/// can run it without a build script.
+///
+/// # Errors
+///
+/// As [`emit_artifact`], minus [`SchemaError::MissingOutDir`].
+pub(crate) fn emit_artifact_to(path: &Path, out_dir: &Path) -> Result<(), SchemaError> {
+    println!("cargo::rerun-if-changed={}", path.display());
+    let bytes = std::fs::read(path).map_err(|source| SchemaError::ReadArtifact {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let artifact = Artifact::from_bytes(&bytes)?;
+    write_bundle(artifact.bundle(), artifact.cap_policies(), out_dir)
+}
+
+/// Write the bundle file and the cap document a build includes.
+fn write_bundle(bundle: &SchemaBundle, cap: &str, out_dir: &Path) -> Result<(), SchemaError> {
+    std::fs::write(out_dir.join("connetto-cap-policies.sql"), cap)?;
+    std::fs::write(out_dir.join("connetto-translate.rs"), render(bundle, cap))?;
+    Ok(())
+}
+
 /// The body of [`emit`], its output directory supplied, so a test can run
 /// the step without a build script.
 ///
@@ -1251,9 +1308,7 @@ pub(crate) fn emit_to<K: CapabilityKey>(
         let history = boundary::tier_history(tier.history(), bundle.major(), &translated.ddl)?;
         bundle = with_tier(bundle, translated, history);
     }
-    std::fs::write(out_dir.join("connetto-cap-policies.sql"), &cap)?;
-    std::fs::write(out_dir.join("connetto-translate.rs"), render(&bundle, &cap))?;
-    Ok(())
+    write_bundle(&bundle, &cap, out_dir)
 }
 
 /// `bundle` carrying its local tier and `history`, which

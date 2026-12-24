@@ -475,8 +475,8 @@ impl ValidatedList {
     }
 }
 
-/// Validate `list` against the deployment's catalog, `engine_ddl`, and its
-/// client replica schema, `replica`, before anything connects, with
+/// Validate `list` against the served `catalog` and the client replica
+/// schema, `replica`, before any pool opens, with
 /// `serves_content` saying whether a content store will be there to read
 /// files from. A data request is always a signed-in person's, so the queries
 /// translate and the archive takes its shape as the signed-in kind.
@@ -484,8 +484,8 @@ impl ValidatedList {
 /// # Errors
 ///
 /// [`BuildError::Portability`] naming the refused query,
-/// [`BuildError::PortabilityReplica`] when the replica schema does not apply,
-/// and [`MaterializerError::Catalog`] when the catalog does not parse.
+/// and [`BuildError::PortabilityReplica`] when the replica schema does not
+/// apply.
 pub(crate) fn validate(
     list: PortabilityList,
     catalog: Arc<PgDieselDatabase>,

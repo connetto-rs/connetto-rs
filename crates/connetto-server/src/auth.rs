@@ -47,11 +47,24 @@ pub struct WatcherContext {
 }
 
 impl WatcherContext {
-    /// Bind callers to their kind roles and shown columns.
+    /// Bind callers to their kind roles and shown columns, `database` being
+    /// both the served catalog and the one the client copies come from.
     #[must_use]
     pub fn new(database: &PgDieselDatabase, kind_roles: KindRoles, unset: UnsetSettings) -> Self {
+        Self::declared(database, database, kind_roles, unset)
+    }
+
+    /// Bind callers to their kind roles and to the columns the client copies
+    /// translated from `declared` show, under the ids of `served`.
+    #[must_use]
+    pub fn declared(
+        served: &PgDieselDatabase,
+        declared: &PgDieselDatabase,
+        kind_roles: KindRoles,
+        unset: UnsetSettings,
+    ) -> Self {
         Self {
-            shown: Arc::new(shown_columns(database, &kind_roles)),
+            shown: Arc::new(shown_columns(served, declared, &kind_roles)),
             binding: BindingSettings::default()
                 .with_kind_roles(kind_roles)
                 .with_unset(unset),
@@ -89,15 +102,12 @@ impl<Key> Authorization<Key> {
     /// # Errors
     /// Returns the policy's catalog or rule refusal.
     pub fn new(rules: &Rules, pool: Pool<AsyncPgConnection>) -> Result<Self, SetupError> {
-        let generation = match rules.live_database() {
-            Some(database) => PostgresPolicy::following(
-                rules.catalog_arc().as_ref(),
-                database,
-                rules.deployment().clone(),
-                pool,
-            )?,
-            None => PostgresPolicy::new(rules.catalog_arc(), rules.deployment().clone(), pool)?,
-        };
+        let generation = PostgresPolicy::following(
+            rules.catalog_arc().as_ref(),
+            rules.database(),
+            rules.deployment().clone(),
+            pool,
+        )?;
         Ok(Self {
             generation: Arc::new(arc_swap::ArcSwap::from_pointee(generation)),
         })

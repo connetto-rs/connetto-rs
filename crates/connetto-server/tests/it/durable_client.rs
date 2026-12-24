@@ -69,17 +69,18 @@ impl LiveSpec for OwnedAbove {
 
 const SPEC: OwnedAbove = OwnedAbove { floor: 0 };
 
-/// The client's schema, translated from the documents the server serves.
+/// The client's schema, from the artifact the server serves.
 fn schema() -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    let artifact = connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
             OWNED_PG_DDL,
             OWNED_POLICIES,
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
+        ),
     )
+    .expect("translate the sources");
+    SyncSchema::new(artifact.bundle().clone())
 }
 
 /// A signed-in client over the replica in `dir`, and the task driving its pump.
