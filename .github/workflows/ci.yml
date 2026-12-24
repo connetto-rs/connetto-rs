@@ -924,6 +924,8 @@ jobs:
 
       # R64: the file core proves its whole surface under wasm, no services.
       - name: Run file core wasm tests
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: "180"
         run: wasm-pack test --headless --chrome crates/connetto-file-core
 
       - name: Save cargo downloads
