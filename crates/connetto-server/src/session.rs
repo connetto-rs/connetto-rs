@@ -14096,24 +14096,28 @@ mod tests {
     /// A subject spanning two columns has no single column to watch.
     #[test]
     fn a_membership_subject_of_two_columns_is_refused() {
-        const DDL: &str = "CREATE ROLE authenticated;
-            CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);
-            CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, user_id));
-            GRANT USAGE ON SCHEMA public TO authenticated;
-            GRANT SELECT ON docs, project_members TO authenticated;";
-        let (mut terms, watched) = member_tables(
-            DDL,
-            "project_id IN (SELECT project_id FROM project_members WHERE user_id = current_app_user())",
+        let subject = |column: &str| subql::term::TermSubjectColumn {
+            column: column.to_owned(),
+            kind: ScalarFamily::Uuid,
+            custom: None,
+        };
+        let term = super::TermDescription::Membership(subql::term::MembershipTermDescription {
+            pairs: Vec::new(),
+            member_table: subql::catalog_helpers::StoredTableName {
+                schema: Some("public".into()),
+                name: "project_members".into(),
+            },
+            dependencies: Vec::new(),
+            reads_clock: false,
+            member_subjects: vec![subject("namespace_id"), subject("user_id")],
+            caller: super::TermCaller::Identity,
+            seed_sql: String::new(),
+        });
+        let catalog = connetto_test_harness::catalog(
+            "CREATE TABLE project_members (project_id BIGINT NOT NULL, namespace_id UUID NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, namespace_id, user_id));",
         );
-        watched.expect("a subject of one column is watched");
-        for term in &mut terms {
-            if let super::TermDescription::Membership(membership) = term {
-                let subject = membership.member_subjects[0].clone();
-                membership.member_subjects.push(subject);
-            }
-        }
         assert!(matches!(
-            super::member_tables_of(&terms, &connetto_test_harness::catalog(DDL)),
+            super::member_tables_of(&[term], &catalog),
             Err(SubscribeRefusal::RowSubjects)
         ));
     }
