@@ -51,6 +51,14 @@ pub fn read_catalog(
         .map_err(ServedCatalogError::Read)
 }
 
+/// The live database a server serves, as one connection read it at boot.
+pub struct ServedDatabase {
+    /// The served catalog.
+    pub catalog: PgDieselDatabase,
+    /// The major version of the PostgreSQL server.
+    pub server_major: u32,
+}
+
 /// Read `schemas` of the database at `database_url`, off the async threads.
 ///
 /// # Errors
@@ -59,8 +67,19 @@ pub fn read_catalog(
 pub async fn read_catalog_at(
     database_url: &str,
     schemas: &[String],
-) -> Result<PgDieselDatabase, ServedCatalogError> {
+) -> Result<ServedDatabase, ServedCatalogError> {
     let (url, schemas) = (database_url.to_owned(), schemas.to_vec());
-    tokio::task::spawn_blocking(move || read_catalog(&mut PgConnection::establish(&url)?, &schemas))
-        .await?
+    tokio::task::spawn_blocking(move || {
+        let mut connection = PgConnection::establish(&url)?;
+        let version: i32 = diesel::select(diesel::dsl::sql::<diesel::sql_types::Integer>(
+            "current_setting('server_version_num')::integer",
+        ))
+        .get_result(&mut connection)
+        .map_err(PgDatabaseBuildError::from)?;
+        Ok(ServedDatabase {
+            catalog: read_catalog(&mut connection, &schemas)?,
+            server_major: version.unsigned_abs() / 10_000,
+        })
+    })
+    .await?
 }

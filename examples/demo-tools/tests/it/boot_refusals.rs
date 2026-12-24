@@ -6,9 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use connetto_core::device_cert::layout::{ISSUER_CERTIFICATE, ISSUER_KEY, ROOT_CERTIFICATE};
 use connetto_core::device_cert::{CertificateSerial, DeploymentId, RootCa};
-use connetto_test_harness::server_fixture::{
-    Authorization, NO_POLICIES, PG_SERIAL, reset_fixture, with_user_url,
-};
+use connetto_test_harness::server_fixture::{PG_SERIAL, reset_fixture, with_user_url};
 use connetto_test_harness::{Fixture, isolated_session_keyring};
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -92,14 +90,12 @@ async fn the_server_turns_device_identity_on_from_the_issuer_directory() {
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
     let auth_stack = build_auth_stack().await;
     let auth_env = auth_stack.env_pairs("http://127.0.0.1:0");
-    let authorization = Authorization::new(NO_POLICIES);
     let ca = tempfile::TempDir::new().expect("ca dir");
     let (root, issuer_dir) = ca_output(ca.path());
     let (root, issuer_dir) = (root.display().to_string(), issuer_dir.display().to_string());
     let base: Vec<(&str, &str)> = auth_env
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
-        .chain(authorization.env_pairs())
         .collect();
 
     let mut root_only = base.clone();

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use connetto_core::auth::{CapabilityKey, KindRoles};
+use connetto_core::auth::{CapabilityKey, KindRoles, UnsetSettings};
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use sha2::{Digest, Sha256};
@@ -26,14 +26,6 @@ pub(crate) struct LiveRead {
 }
 
 impl LiveRead {
-    /// The read of one load of every catalog table, whose rules the load already answered.
-    pub(crate) fn of(live: &subql::LiveRules) -> Self {
-        Self {
-            database: Arc::clone(live.database()),
-            tables: live.rules().clone(),
-        }
-    }
-
     /// The read of `database`, answering the rules of each `catalog` table from it.
     pub(crate) fn reading(catalog: &PgDieselDatabase, database: Arc<PgDieselDatabase>) -> Self {
         let tables = rules_by_table(catalog, database.as_ref());
@@ -56,30 +48,30 @@ pub enum SetupError {
 pub struct Rules {
     catalog: Arc<PgDieselDatabase>,
     deployment: Deployment,
-    database: Option<Arc<PgDieselDatabase>>,
+    database: Arc<PgDieselDatabase>,
 }
 
 impl Rules {
-    /// The policy generation `catalog` holds, under the roles and settings
-    /// `documents` declare, which [`Authorization::new`] plans.
+    /// The policy generation `declared` holds, under the identifiers of
+    /// `catalog`, the served one, and the roles and settings the deployment
+    /// declares, which [`Authorization::new`] plans.
     ///
     /// # Errors
     /// Returns a catalog refusal.
     pub fn of<Key: CapabilityKey>(
         catalog: Arc<PgDieselDatabase>,
-        documents: connetto_translate::Documents<'_>,
+        declared: Arc<PgDieselDatabase>,
+        reader_role: &str,
+        kind_roles: &KindRoles,
+        unset: UnsetSettings,
     ) -> Result<Self, SetupError> {
-        let deployment = connetto_translate::deployment::<Key>(
-            documents.reader_role(),
-            documents.kind_roles(),
-            documents.unset_settings(),
-        )
-        .map_err(|error| SetupError::Catalog(error.to_string()))?;
-        warn_outside_policies(&catalog, documents.kind_roles());
+        let deployment = connetto_translate::deployment::<Key>(reader_role, kind_roles, unset)
+            .map_err(|error| SetupError::Catalog(error.to_string()))?;
+        warn_outside_policies(&declared, kind_roles);
         Ok(Self {
             catalog,
             deployment,
-            database: None,
+            database: declared,
         })
     }
 
@@ -95,8 +87,9 @@ impl Rules {
         &self.deployment
     }
 
-    pub(crate) fn live_database(&self) -> Option<Arc<PgDieselDatabase>> {
-        self.database.clone()
+    /// The database the policies are read from, the declared or the live one.
+    pub(crate) fn database(&self) -> Arc<PgDieselDatabase> {
+        Arc::clone(&self.database)
     }
 
     /// The live rules under the served identifiers, which
@@ -106,7 +99,7 @@ impl Rules {
         Self {
             catalog: Arc::clone(&self.catalog),
             deployment: self.deployment.clone(),
-            database: Some(database),
+            database,
         }
     }
 
@@ -121,9 +114,10 @@ impl Rules {
         fingerprints(&self.catalog, tables)
     }
 
-    /// The access rules the documents declare for each served table.
-    fn document_rules(&self) -> RulesByTable {
-        rules_by_table(&self.catalog, &self.catalog)
+    /// The access rules this generation's database holds for each served
+    /// table.
+    fn tables(&self) -> RulesByTable {
+        rules_by_table(&self.catalog, &self.database)
     }
 }
 
@@ -201,7 +195,7 @@ impl BootRules {
     ) -> Result<(Rules, Authorization, RulesByTable, Self), SetupError> {
         let LiveRead { database, tables } = read;
         let followed = documents.follow(Arc::clone(&database));
-        let declared = documents.document_rules();
+        let declared = documents.tables();
         match Authorization::new(&followed, pool.clone()) {
             Ok(auth) => {
                 let boot = Self::Followed {
@@ -282,19 +276,27 @@ fn target(table: &impl TableLike) -> TargetName<'_> {
         None => target,
     }
 }
+
+/// The `database` table the name of `table`, a table of another catalog,
+/// resolves to.
+pub(crate) fn named_like<'db>(
+    table: &<PgDieselDatabase as DatabaseLike>::Table,
+    database: &'db PgDieselDatabase,
+) -> Option<&'db <PgDieselDatabase as DatabaseLike>::Table> {
+    database
+        .resolve_target_table(
+            target(table),
+            <Postgres as Backend>::WRITTEN_TABLE_NAME_CASE,
+        )
+        .ok()
+        .flatten()
+}
 /// The rules `database` holds for each `catalog` table it resolves.
 fn rules_by_table(catalog: &PgDieselDatabase, database: &PgDieselDatabase) -> RulesByTable {
     (0..)
         .zip(catalog.tables())
         .filter_map(|(id, table)| {
-            database
-                .resolve_target_table(
-                    target(table),
-                    <Postgres as Backend>::WRITTEN_TABLE_NAME_CASE,
-                )
-                .ok()
-                .flatten()
-                .map(|found| (id, TableRules::of(found, database)))
+            named_like(table, database).map(|found| (id, TableRules::of(found, database)))
         })
         .collect()
 }
@@ -408,6 +410,32 @@ mod tests {
         assert_eq!(
             super::changed_fingerprints(&live, &documents, &live),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn two_kinds_acting_as_one_role_are_refused() {
+        use connetto_core::KindRoles;
+        use connetto_core::auth::{CallerKind, UnsetSettings};
+
+        let catalog =
+            connetto_test_harness::catalog("CREATE TABLE items (id INTEGER PRIMARY KEY);");
+        let shared = KindRoles::defaults().clone().with_role(
+            CallerKind::Bot,
+            KindRoles::defaults().role(CallerKind::Authenticated),
+        );
+        let refused = super::Rules::of::<String>(
+            std::sync::Arc::clone(&catalog),
+            catalog,
+            "reader",
+            &shared,
+            UnsetSettings::ALWAYS_BOUND,
+        )
+        .err()
+        .expect("one role for two kinds is refused");
+        assert!(
+            matches!(refused, super::SetupError::Catalog(_)),
+            "{refused}"
         );
     }
 

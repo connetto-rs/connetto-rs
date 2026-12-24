@@ -1,36 +1,14 @@
 //! Build-time schema pipeline for this demo.
 //!
-//! The demo shares the deployment's synced schema, policies and roles and
-//! adds its own local tier, so it runs the shared schema step over those four. The
-//! tier history lives in `tier_history` beside the source, and the build
-//! step only reads that directory. Its exports are written by
-//! `demo-schema export-tier`, run from the workspace root as `cargo run
-//! -p connetto-demo-tools --bin demo-schema -- export-tier --schema
-//! examples/deployment/schema.sql --tier examples/wasm-smoke/frontend.sql
-//! --dir examples/wasm-smoke/tier_history`.
+//! The demo includes the bundle of the artifact the translation step wrote for
+//! it, the deployment's documents with its own local tier. Write the artifact
+//! with `cargo run --release -p connetto-demo-tools --bin demo-schema --
+//! artifacts`, from the workspace root and after every change to those
+//! sources.
 
 fn main() {
-    connetto_translate::emit::<String>(
-        [
-            std::path::Path::new("../deployment/schema.sql"),
-            std::path::Path::new("../deployment/policies.sql"),
-            std::path::Path::new("../deployment/roles.sql"),
-        ],
-        connetto_schema::SQL,
-        "connetto_reader",
-        connetto_translate::KindRoles::defaults(),
-        connetto_translate::UnsetSettings::ALWAYS_BOUND,
-        &connetto_translate::Acknowledgements::new()
-            .with_core()
-            .with(
-                connetto_translate::WarningPlace::table("team_notes"),
-                "team notes belong to signed-in team members, an anonymous caller reads none",
-            ),
-        Some(&connetto_translate::TierSource::new(
-            "frontend.sql",
-            "tier_history",
-        )),
-        &[],
-    )
-    .expect("translate the demo's schema");
+    connetto_translate::emit_artifact(std::path::Path::new(
+        "../deployment/artifacts/wasm-smoke.artifact",
+    ))
+    .expect("the demo artifact, which `demo-schema artifacts` writes");
 }

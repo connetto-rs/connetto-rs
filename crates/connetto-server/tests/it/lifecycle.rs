@@ -14,7 +14,7 @@ use connetto_core::messages::{
     SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys};
+use connetto_server::builder::{Database, OidcProvider, ServerBuilder, TokenKeys};
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET, MOCK_OAUTH_PROVIDER, MockOauth,
@@ -34,6 +34,19 @@ use connetto_test_harness::server_fixture::{
 
 /// How long the readiness probe and the frame waits give the server.
 pub(super) const BOUND: Duration = Duration::from_secs(30);
+
+/// The artifact of `ddl` and `policies` under the fixture's roles.
+pub(super) fn fixture_artifact(ddl: &str, policies: &str) -> connetto_translate::Artifact {
+    connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            ddl,
+            policies,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+    )
+    .expect("the fixture's documents translate")
+}
 
 /// The one-construction-path server over `fixture`, the way `demo-server`
 /// translates its environment: the owner and reader roles, the schema
@@ -63,12 +76,7 @@ pub(super) async fn builder_over(
     );
     let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        ServerSchema::new(
-            PG_DDL,
-            NO_POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        fixture_artifact(PG_DDL, NO_POLICIES),
         token,
     )
     .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
@@ -119,12 +127,7 @@ pub(super) async fn builder_over_schema(
     );
     let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        ServerSchema::new(
-            ddl,
-            policies,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        fixture_artifact(ddl, policies),
         token,
     )
     .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))

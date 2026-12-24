@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-use connetto_core::{Major, SchemaBundle, SchemaVersion};
+use connetto_core::auth::UnsetSettings;
+use connetto_core::{KindRoles, Major, SchemaBundle, SchemaVersion};
 #[cfg(feature = "postgres")]
 use pg_diesel::{
     PgDieselDatabase,
@@ -57,9 +58,34 @@ pub(crate) struct Contents {
     /// The server's `server_version_num`.
     pub(crate) server_version: u32,
     pub(crate) extensions: Vec<InstalledExtension>,
+    pub(crate) reader_role: String,
+    #[serde(with = "kind_roles")]
+    pub(crate) kind_roles: KindRoles,
+    pub(crate) schemas: Vec<String>,
     pub(crate) schema_sql: String,
     pub(crate) cap_policies: String,
     pub(crate) tier_exports: BTreeMap<Major, String>,
+}
+
+/// [`KindRoles`] as its role names, in [`CallerKind::ALL`] order.
+mod kind_roles {
+    use connetto_core::{CallerKind, KindRoles};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(roles: &KindRoles, serializer: S) -> Result<S::Ok, S::Error> {
+        CallerKind::ALL
+            .map(|kind| roles.role(kind))
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<KindRoles, D::Error> {
+        Ok(CallerKind::ALL
+            .into_iter()
+            .zip(<[String; 5]>::deserialize(deserializer)?)
+            .fold(KindRoles::default(), |roles, (kind, role)| {
+                roles.with_role(kind, role)
+            }))
+    }
 }
 
 /// What one translation step produces from a deployment's documents and a
@@ -72,13 +98,11 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    /// The artifact holding `contents` and the catalog `rows`.
+    /// The artifact holding `contents` and `catalog`, the [`encode`]d catalog
+    /// rows.
     #[cfg(feature = "postgres")]
-    pub(crate) fn new(contents: Contents, rows: &PgCatalogRows) -> Self {
-        Self {
-            contents,
-            catalog: encode(rows),
-        }
+    pub(crate) const fn new(contents: Contents, catalog: Vec<u8>) -> Self {
+        Self { contents, catalog }
     }
 
     /// The bytes [`from_bytes`](Self::from_bytes) reads.
@@ -147,6 +171,30 @@ impl Artifact {
         &self.contents.extensions
     }
 
+    /// The role the connetto server logs in as.
+    #[must_use]
+    pub fn reader_role(&self) -> &str {
+        &self.contents.reader_role
+    }
+
+    /// The role each kind of caller acts as.
+    #[must_use]
+    pub const fn kind_roles(&self) -> &KindRoles {
+        &self.contents.kind_roles
+    }
+
+    /// Which caller settings a request may leave unset.
+    #[must_use]
+    pub const fn unset_settings(&self) -> UnsetSettings {
+        self.contents.bundle.unset_settings()
+    }
+
+    /// The PostgreSQL schemas the catalog was read from.
+    #[must_use]
+    pub fn schemas(&self) -> &[String] {
+        &self.contents.schemas
+    }
+
     /// The schema document the deployment applies, with the registry tables
     /// connetto appends.
     #[must_use]
@@ -191,7 +239,7 @@ impl Artifact {
 ///
 /// When `T` serializes a sequence without its length, which nothing in an
 /// artifact does.
-fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+pub(crate) fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     let encoded = postcard::to_stdvec(value).expect("every sequence carries its length");
     let mut frame = lz4::EncoderBuilder::new()
         .level(4)
@@ -213,7 +261,7 @@ fn decode<T: DeserializeOwned>(frame: &[u8]) -> Result<T, ArtifactError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use connetto_core::ReplicaCopy;
+    use connetto_core::{CallerKind, ReplicaCopy};
 
     fn artifact() -> Artifact {
         let major = Major::new(1).expect("1 is a major");
@@ -227,6 +275,9 @@ mod tests {
                     name: "plpgsql".to_owned(),
                     version: "1.0".to_owned(),
                 }],
+                reader_role: "app_reader".to_owned(),
+                kind_roles: KindRoles::default().with_role(CallerKind::Bot, "robot"),
+                schemas: vec!["public".to_owned()],
                 schema_sql: "CREATE TABLE t (a INT);".to_owned(),
                 cap_policies: "CREATE POLICY c ON t USING (true)".to_owned(),
                 tier_exports: BTreeMap::from([(major, "CREATE TABLE n (a);".to_owned())]),
@@ -243,6 +294,10 @@ mod tests {
         assert_eq!(read.major(), written.major());
         assert_eq!(read.server_version(), 180_003);
         assert_eq!(read.extensions(), written.extensions());
+        assert_eq!(read.reader_role(), "app_reader");
+        assert_eq!(read.kind_roles(), written.kind_roles());
+        assert_eq!(read.unset_settings(), written.unset_settings());
+        assert_eq!(read.schemas(), ["public"]);
         assert_eq!(read.schema_sql(), written.schema_sql());
         assert_eq!(read.cap_policies(), written.cap_policies());
         assert_eq!(read.tier_exports(), written.tier_exports());
@@ -291,6 +346,24 @@ mod tests {
             Artifact::from_bytes(&with_contents(&encode(&"no contents"))),
             Err(ArtifactError::Contents(_))
         ));
+    }
+
+    #[test]
+    fn a_build_includes_the_bundle_and_the_cap_of_its_artifact() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("demo.artifact");
+        assert!(matches!(
+            crate::emit_artifact_to(&path, dir.path()),
+            Err(crate::SchemaError::ReadArtifact { path: missing, .. }) if missing == path
+        ));
+        std::fs::write(&path, artifact().to_bytes()).expect("the artifact writes");
+        crate::emit_artifact_to(&path, dir.path()).expect("emits");
+        let written = |name| std::fs::read_to_string(dir.path().join(name)).expect("the file");
+        assert_eq!(
+            written("connetto-cap-policies.sql"),
+            artifact().cap_policies()
+        );
+        assert!(written("connetto-translate.rs").contains("CREATE TABLE t (a);"));
     }
 
     #[cfg(feature = "postgres")]

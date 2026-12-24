@@ -59,7 +59,8 @@ use diesel_async::AsyncConnection as _;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use subql::backend::{Pg18, Postgres};
+use sql_traits::prelude::DatabaseLike as _;
+use subql::backend::Pg18;
 use subql::visibility::PolicyReach as _;
 use subql::{PgDieselDatabase, PgStreamingConfig};
 use tokio::io::AsyncWrite;
@@ -343,116 +344,6 @@ impl Database {
     }
 }
 
-/// The deployment's source documents, catalog DDL, read policies and roles,
-/// the reader role the roles document creates, and the role each kind of
-/// caller acts as.
-#[derive(Clone, Debug)]
-pub struct ServerSchema {
-    core: String,
-    pg_ddl: String,
-    pg_policies: String,
-    pg_roles: String,
-    schemas: Vec<String>,
-    reader_role: String,
-    kind_roles: connetto_core::KindRoles,
-    unset: connetto_core::auth::UnsetSettings,
-}
-
-impl ServerSchema {
-    /// Name the catalog DDL, the policies that decide which view a logical
-    /// name resolves to, the roles document creating the reader role, the
-    /// kind roles and their grants, and the reader role the server logs in
-    /// as. Each kind acts as its default role.
-    #[must_use]
-    pub fn new(
-        pg_ddl: impl Into<String>,
-        pg_policies: impl Into<String>,
-        pg_roles: impl Into<String>,
-        reader_role: impl Into<String>,
-    ) -> Self {
-        Self {
-            core: String::new(),
-            pg_ddl: pg_ddl.into(),
-            pg_policies: pg_policies.into(),
-            pg_roles: pg_roles.into(),
-            schemas: crate::served::DEFAULT_SCHEMAS.map(str::to_owned).into(),
-            reader_role: reader_role.into(),
-            kind_roles: connetto_core::KindRoles::default(),
-            unset: connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
-        }
-    }
-
-    /// The documents both translators read, as the client build reads them.
-    #[must_use]
-    pub fn documents(&self) -> connetto_translate::Documents<'_> {
-        connetto_translate::Documents::new(
-            &self.pg_ddl,
-            &self.pg_policies,
-            &self.pg_roles,
-            &self.reader_role,
-        )
-        .with_core(&self.core)
-        .with_kind_roles(&self.kind_roles)
-        .with_unset_settings(self.unset)
-    }
-
-    /// Each kind acting as the role `kind_roles` names, the roles the client
-    /// build passed to [`connetto_translate::emit`], for a deployment whose
-    /// database another API already holds a default kind name on.
-    #[must_use]
-    pub fn with_kind_roles(mut self, kind_roles: connetto_core::KindRoles) -> Self {
-        self.kind_roles = kind_roles;
-        self
-    }
-
-    /// Declare which caller settings the deployment's policies may find unset,
-    /// the declaration the client build passed to
-    /// [`connetto_translate::emit`]. The server binds `''` for an absent caller
-    /// half declared so, and the two sides advertise one schema version only
-    /// when they agree.
-    #[must_use]
-    pub const fn with_unset_settings(mut self, unset: connetto_core::auth::UnsetSettings) -> Self {
-        self.unset = unset;
-        self
-    }
-
-    /// The PostgreSQL schemas the server reads its catalog from, for a
-    /// deployment whose tables or policy functions live outside
-    /// [`DEFAULT_SCHEMAS`](crate::served::DEFAULT_SCHEMAS). The set replaces
-    /// the default one.
-    #[must_use]
-    pub fn with_schemas(mut self, schemas: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.schemas = schemas.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Hold connetto-schema's core tables on every replica, `core` being the
-    /// core SQL the client build passed to [`connetto_translate::emit`], for
-    /// a deployment whose policies read core. The server streams those tables
-    /// under core's own policies.
-    #[must_use]
-    pub fn with_core(mut self, core: impl Into<String>) -> Self {
-        self.core = core.into();
-        self
-    }
-
-    /// The deployment's application, registry, bookkeeping and audit catalog.
-    #[must_use]
-    pub fn engine_ddl<D: ConnettoSchema>(&self) -> String {
-        crate::schema::engine_ddl::<D>(&self.pg_ddl)
-    }
-
-    /// The catalog shared by the engine and authorization.
-    ///
-    /// # Errors
-    ///
-    /// [`connetto_translate::SchemaError::Translate`] when either document does
-    /// not parse.
-    pub fn catalog<D: ConnettoSchema>(&self) -> Result<String, connetto_translate::SchemaError> {
-        crate::schema::catalog::<D>(self.documents())
-    }
-}
-
 /// The persisted JWT keypair, both halves PKCS8 PEM Ed25519.
 #[derive(Clone)]
 pub struct TokenKeys {
@@ -525,11 +416,39 @@ pub enum BuildError {
     /// The schema major's reconnect log could not be provisioned.
     #[error(transparent)]
     Oplog(#[from] crate::oplog::PgOplogError),
-    /// The policy and engine catalogs disagree on a table id.
-    #[error("the policy and engine catalogs number the table {table} differently")]
+    /// The translation artifact holds no catalog this build reads.
+    #[error(transparent)]
+    Artifact(#[from] connetto_translate::ArtifactError),
+    /// The live database lacks a table the translation artifact declares.
+    #[error("the live database lacks the table {table} the translation artifact declares")]
     CatalogMismatch {
-        /// The table the two catalogs disagree on.
+        /// The table's stored name.
         table: String,
+    },
+    /// The translation step ran on another PostgreSQL major than the live
+    /// server's.
+    #[error(
+        "the translation artifact comes from PostgreSQL {artifact} and the live server is PostgreSQL {live}, so run the translation step on PostgreSQL {live}"
+    )]
+    ServerMismatch {
+        /// The major the step ran on.
+        artifact: u32,
+        /// The live server's major.
+        live: u32,
+    },
+    /// The live database lacks an extension the translation step had, or
+    /// holds another version of it.
+    #[error(
+        "the translation artifact comes from a database with the extension {name} {artifact}, and the live database has {}",
+        live.as_deref().unwrap_or("none")
+    )]
+    ExtensionMismatch {
+        /// The extension's name.
+        name: String,
+        /// The version the step had.
+        artifact: String,
+        /// The live version, absent when the extension is not installed.
+        live: Option<String>,
     },
     /// The device certificate settings cannot issue.
     #[error("device identity: {0}")]
@@ -586,7 +505,7 @@ pub enum BuildError {
     /// The materializer failed to build.
     #[error(transparent)]
     Materializer(#[from] crate::materializer::MaterializerError),
-    /// The replica schema documents did not translate.
+    /// The artifact's documents did not parse.
     #[error(transparent)]
     Schema(#[from] connetto_translate::SchemaError),
     /// A registered download query was refused.
@@ -1387,7 +1306,7 @@ async fn await_sessions_drained<D: ConnettoSchema>(manager: &ServerManager<D>) {
 #[derive(Debug)]
 pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     database: Database,
-    schema: ServerSchema,
+    artifact: connetto_translate::Artifact,
     keys: TokenKeys,
     slot: String,
     publication: String,
@@ -1552,12 +1471,21 @@ struct SignInWiring<D: ConnettoSchema> {
 }
 
 impl ServerBuilder {
-    /// Name the database roles, schema documents and persisted JWT keypair.
+    /// Name the database roles, the artifact the translation step wrote and
+    /// the persisted JWT keypair.
+    ///
+    /// The artifact is the one the app build embeds, so both ends present one
+    /// schema version. The step ran with
+    /// [`crate::schema::catalog`] over the deployment's schema.
     #[must_use]
-    pub fn new(database: Database, schema: ServerSchema, keys: TokenKeys) -> Self {
+    pub fn new(
+        database: Database,
+        artifact: connetto_translate::Artifact,
+        keys: TokenKeys,
+    ) -> Self {
         Self {
             database,
-            schema,
+            artifact,
             keys,
             slot: "connetto_slot".to_owned(),
             publication: "connetto_pub".to_owned(),
@@ -1606,7 +1534,7 @@ where
     ) -> ServerBuilder<E> {
         let Self {
             database,
-            schema,
+            artifact,
             keys,
             slot,
             publication,
@@ -1640,7 +1568,7 @@ where
         } = self;
         ServerBuilder {
             database,
-            schema,
+            artifact,
             keys,
             slot,
             publication,
@@ -1938,7 +1866,7 @@ where
     ) -> Result<ServerParts<D>, BuildError> {
         let Self {
             database,
-            schema,
+            artifact,
             keys,
             slot,
             publication,
@@ -2012,51 +1940,37 @@ where
             );
         }
 
-        let pg_ddl = schema.engine_ddl::<D>();
-        let served_catalog =
-            Arc::new(crate::served::read_catalog_at(&database.owner_url, &schema.schemas).await?);
+        let declared = Arc::new(artifact.catalog()?);
+        let served =
+            crate::served::read_catalog_at(&database.owner_url, artifact.schemas()).await?;
+        require_same_server(&artifact, &served)?;
+        let served_catalog = Arc::new(served.catalog);
+        let (reader_role, kind_roles, unset) = (
+            artifact.reader_role(),
+            artifact.kind_roles(),
+            artifact.unset_settings(),
+        );
 
         // A refused download query stops the build before any pool opens.
         let serves_content = cfg!(feature = "content") && content.is_some();
         let portability = portability
             .map(|list| {
-                let documents = schema.documents();
-                let replica = connetto_translate::translate::<String>(
-                    connetto_translate::Documents::new(
-                        documents.schema(),
-                        "",
-                        documents.roles(),
-                        documents.reader_role(),
-                    )
-                    .with_core(documents.core())
-                    .with_unset_settings(schema.unset)
-                    .with_kind_roles(&schema.kind_roles),
-                )?;
                 crate::portability::validate(
                     list,
                     Arc::clone(&served_catalog),
-                    &replica,
-                    &CallerMappings::of::<String>(
-                        &schema.reader_role,
-                        &schema.kind_roles,
-                        schema.unset,
-                    )?,
+                    artifact.bundle(),
+                    &CallerMappings::of::<String>(reader_role, kind_roles, unset)?,
                     serves_content,
                 )
             })
             .transpose()?;
 
-        let major = connetto_core::Major::declared_in(&schema.pg_ddl)
-            .map_err(connetto_translate::SchemaError::from)?;
+        let major = artifact.major();
         let pool = build_pool(&database.owner_url, owner_pool_size).await?;
         require_schema_tables::<D>(&pool, bans, device_identity.is_some(), push.is_some()).await?;
-        let synced = synced_tables(&schema.pg_ddl)?;
+        let synced = connetto_translate::schema_tables(artifact.schema_sql())?;
         // The replica holds the core tables too, read through the same roles.
-        let served = [
-            synced.as_slice(),
-            connetto_translate::schema_tables(&schema.core)?.as_slice(),
-        ]
-        .concat();
+        let replicated = connetto_translate::schema_tables(artifact.bundle().schema_source())?;
         require_cap_policies(&pool, &synced).await?;
         let (oplog, lag_watch) = prepare_change_log(
             &pool,
@@ -2072,13 +1986,7 @@ where
         let reader_pool_size = reader_reserve.total();
         let reader_pool =
             build_pool_with_instrumentation(&database.reader_url, reader_pool_size, true).await?;
-        require_reader_role(
-            &reader_pool,
-            &schema.reader_role,
-            &schema.kind_roles,
-            &served,
-        )
-        .await?;
+        require_reader_role(&reader_pool, reader_role, kind_roles, &replicated).await?;
         if portability
             .as_ref()
             .is_some_and(ValidatedList::needs_owner_snapshot)
@@ -2122,13 +2030,13 @@ where
         let authority: Arc<dyn HandshakeAuthority> = Arc::new(service.handshake_authority());
         let snapshot = PgSnapshotSource::new(reader_pool.clone(), Arc::clone(&served_catalog))?
             .with_publication(publication.as_str())
-            .with_unset_settings(schema.unset)
-            .with_kind_roles(schema.kind_roles.clone());
+            .with_unset_settings(unset)
+            .with_kind_roles(kind_roles.clone());
         let mut reader = build_reader_side::<D>(
             &database,
             reader_pool,
             reader_pool_size,
-            &schema,
+            &artifact,
             snapshot,
             content,
             content::FileHooks {
@@ -2145,8 +2053,8 @@ where
                     pool.clone(),
                     guard.read_limits(Tier::Identified),
                     reader.files.take(),
-                    schema.unset,
-                    schema.kind_roles.clone(),
+                    unset,
+                    kind_roles.clone(),
                 )
                 .map(Arc::new)
             })
@@ -2156,8 +2064,7 @@ where
             database_url: database.owner_url,
             slot,
             publication,
-            guard: Arc::new(crate::drift::GuardCatalog::new(served_catalog, &pg_ddl)?),
-            pg_ddl,
+            guard: Arc::new(guard_catalog(declared, served_catalog)?),
             drift_reconciliation,
         };
         let file_router = reader.file_router;
@@ -2178,7 +2085,7 @@ where
                     owner: pool.clone(),
                     reader: reader.pool,
                 },
-                &schema,
+                &artifact,
                 &feed,
                 writable,
                 engine_connector,
@@ -2196,7 +2103,7 @@ where
             .with_guard(Arc::clone(&guard))
             .with_session(
                 session_config
-                    .with_schema_version(Some(write_side.version))
+                    .with_schema_version(Some(artifact.version()))
                     .with_schema_major(Some(major))
                     .with_sunset(sunset)
                     .with_courier(courier)
@@ -2400,13 +2307,35 @@ async fn require_schema_tables<D: ConnettoSchema>(
     Ok(())
 }
 
-/// The tables the cap and the reader checks cover.
-///
-/// The same table list the generator walks, [`connetto_translate::schema_tables`]
-/// over the schema document with the registry tables connetto appends to it.
-fn synced_tables(pg_ddl: &str) -> Result<Vec<String>, BuildError> {
-    let combined = connetto_translate::with_registry(pg_ddl);
-    Ok(connetto_translate::schema_tables(&combined)?)
+/// Refuse a live server of another PostgreSQL major than the step's, or a
+/// live database without the extensions the step's had, at their versions,
+/// since either answers the artifact's policies and expressions differently.
+fn require_same_server(
+    artifact: &connetto_translate::Artifact,
+    served: &crate::served::ServedDatabase,
+) -> Result<(), BuildError> {
+    let major = artifact.server_version() / 10_000;
+    if major != served.server_major {
+        return Err(BuildError::ServerMismatch {
+            artifact: major,
+            live: served.server_major,
+        });
+    }
+    for extension in artifact.extensions() {
+        let live = served
+            .catalog
+            .extensions()
+            .find(|live| live.name() == extension.name)
+            .map(pg_diesel::model_metadata::PgExtensionEntry::version);
+        if live != Some(extension.version.as_str()) {
+            return Err(BuildError::ExtensionMismatch {
+                name: extension.name.clone(),
+                artifact: extension.version.clone(),
+                live: live.map(str::to_owned),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a deployment whose synced tables are not held to the bot cap.
@@ -2761,7 +2690,7 @@ async fn build_reader_side<D: ConnettoSchema>(
     database: &Database,
     pool: PgPool,
     reader_pool_size: u32,
-    schema: &ServerSchema,
+    artifact: &connetto_translate::Artifact,
     snapshot: PgSnapshotSource,
     content: Option<ContentSettings>,
     hooks: content::FileHooks,
@@ -2776,8 +2705,8 @@ async fn build_reader_side<D: ConnettoSchema>(
         &database.owner_url,
         &database.reader_url,
         reader_pool_size,
-        schema.unset,
-        schema.kind_roles.clone(),
+        artifact.unset_settings(),
+        artifact.kind_roles().clone(),
         hooks,
     )
     .await?;
@@ -2824,20 +2753,17 @@ fn is_loopback_origin(origin: &str) -> bool {
     url::Url::parse(origin).is_ok_and(|parsed| is_loopback_host(&parsed))
 }
 
-/// Refuse catalogs that number a table differently.
-fn require_one_numbering(
-    model: &PgDieselDatabase,
-    engine: &PgDieselDatabase,
-    engine_ddl: &str,
-) -> Result<(), BuildError> {
-    for table in connetto_translate::schema_tables(engine_ddl)? {
-        let in_model = subql::catalog_helpers::table_id::<Postgres>(model, &table);
-        let in_engine = subql::catalog_helpers::table_id::<Postgres>(engine, &table);
-        if in_model != in_engine {
-            return Err(BuildError::CatalogMismatch { table });
+/// The `declared` catalog the guard judges beside the `served` one, refused
+/// when `served` lacks a declared table.
+fn guard_catalog(
+    declared: Arc<PgDieselDatabase>,
+    served: Arc<PgDieselDatabase>,
+) -> Result<crate::drift::GuardCatalog, BuildError> {
+    crate::drift::GuardCatalog::new(declared, served).map_err(|missing| {
+        BuildError::CatalogMismatch {
+            table: missing.table,
         }
-    }
-    Ok(())
+    })
 }
 
 /// Require publication coverage for every table a policy reads.
@@ -2845,21 +2771,18 @@ async fn require_policy_tables<D: ConnettoSchema>(
     owner_pool: &PgPool,
     publication: &str,
     authorization: &Authorization,
-    catalog: &PgDieselDatabase,
-    engine_ddl: &str,
+    guard: &crate::drift::GuardCatalog,
 ) -> Result<(), BuildError> {
-    let tables = connetto_translate::schema_tables(engine_ddl)?;
+    let name = |table| {
+        subql::catalog_helpers::table_name::<Pg18>(guard.served(), table)
+            .ok_or_else(|| SetupError::Catalog(format!("unknown table {table}")))
+    };
+    let mut tables = Vec::new();
     let mut policy_tables = Vec::new();
-    for table in &tables {
-        let Some(table_id) = subql::catalog_helpers::table_id::<Postgres>(catalog, table) else {
-            return Err(BuildError::CatalogMismatch {
-                table: table.clone(),
-            });
-        };
-        for read in authorization.read_by(table_id).iter().copied() {
-            let name = subql::catalog_helpers::table_name::<Pg18>(catalog, read)
-                .ok_or_else(|| SetupError::Catalog(format!("unknown policy table {read}")))?;
-            policy_tables.push(name);
+    for table in guard.deployment_tables() {
+        tables.push(name(table)?);
+        for read in authorization.read_by(table).iter().copied() {
+            policy_tables.push(name(read)?);
         }
     }
     policy_tables.sort_unstable();
@@ -2885,55 +2808,50 @@ async fn require_policy_tables<D: ConnettoSchema>(
 /// Assemble the manager's policy, materializer and write target.
 async fn build_write_side<D: ConnettoSchema>(
     pools: Pools,
-    schema: &ServerSchema,
+    artifact: &connetto_translate::Artifact,
     feed: &Feed,
     writable: RuntimeWritableCatalog,
     engine_connector: PgReadConnector,
 ) -> Result<WriteSide<D>, BuildError> {
-    let catalog = feed.guard.catalog();
-    let documents = Rules::of::<String>(Arc::clone(catalog), schema.documents())?;
-    require_one_numbering(&documents.catalog_arc(), catalog, &feed.pg_ddl)?;
+    let (catalog, declared) = (feed.guard.served(), feed.guard.declared());
+    let (reader_role, kind_roles, unset) = (
+        artifact.reader_role(),
+        artifact.kind_roles(),
+        artifact.unset_settings(),
+    );
+    let documents = Rules::of::<String>(
+        Arc::clone(catalog),
+        Arc::clone(declared),
+        reader_role,
+        kind_roles,
+        unset,
+    )?;
     let read = crate::drift::read_rules(&feed.guard, &feed.database_url, &feed.publication).await?;
     let (rules, auth, accepted, boot_rules) = crate::rules::BootRules::read(
         documents,
-        crate::rules::LiveRead::of(&read),
+        crate::rules::LiveRead::reading(catalog, Arc::clone(read.database())),
         pools.reader.clone(),
     )?;
-    require_policy_tables::<D>(
-        &pools.owner,
-        &feed.publication,
-        &auth,
-        &rules.catalog_arc(),
-        &feed.pg_ddl,
-    )
-    .await?;
-    let watchers = WatcherContext::new(
-        &rules.catalog_arc(),
-        schema.kind_roles.clone(),
-        schema.unset,
-    );
+    require_policy_tables::<D>(&pools.owner, &feed.publication, &auth, &feed.guard).await?;
+    let watchers = WatcherContext::declared(catalog, declared, kind_roles.clone(), unset);
     let materializer = Materializer::builder(Arc::clone(catalog))
+        .with_declared(Arc::clone(declared))
         .with_audit_schema::<D::Audit>()
         .with_write_catalog(writable)
         .with_deployment(rules.deployment().clone())
         .with_policy_reach(Arc::new(auth.clone()))
         .with_caller(CallerMappings::of::<String>(
-            &schema.reader_role,
-            &schema.kind_roles,
-            schema.unset,
+            reader_role,
+            kind_roles,
+            unset,
         )?)
         .with_read_connector(engine_connector)
         .build()?;
     let write = pg_write_target::<D>(pools.reader.clone(), Arc::clone(catalog))
-        .with_unset_settings(schema.unset)
-        .with_kind_roles(schema.kind_roles.clone());
+        .with_unset_settings(unset)
+        .with_kind_roles(kind_roles.clone());
     let withdrawals =
-        PgSnapshotSource::new(pools.owner, Arc::clone(catalog))?.with_unset_settings(schema.unset);
-    let connetto_translate::TranslationReport { bundle, warnings } =
-        connetto_translate::translate_with_report::<String>(schema.documents())?;
-    for warning in warnings {
-        tracing::warn!(%warning, "the replica translation raised a warning");
-    }
+        PgSnapshotSource::new(pools.owner, Arc::clone(catalog))?.with_unset_settings(unset);
     let rules = Arc::new(crate::rules::Coordinator::new(
         auth.clone(),
         rules,
@@ -2948,7 +2866,6 @@ async fn build_write_side<D: ConnettoSchema>(
         write,
         withdrawals,
         boot_rules,
-        version: bundle.version(),
     })
 }
 
@@ -3066,9 +2983,8 @@ struct Feed {
     database_url: String,
     slot: String,
     publication: String,
-    /// The served catalog, and the tables of [`Self::pg_ddl`] every connect's guard judges.
+    /// The declared catalog every connect's guard judges, and the served one.
     guard: Arc<crate::drift::GuardCatalog>,
-    pg_ddl: String,
     drift_reconciliation: Option<Duration>,
 }
 
@@ -3107,8 +3023,6 @@ struct WriteSide<D: ConnettoSchema> {
     withdrawals: PgSnapshotSource,
     /// The boot's read of the live rules, which the manager settles before the stream starts.
     boot_rules: crate::rules::BootRules,
-    /// The version of the schema bundle the replicas open.
-    version: connetto_core::SchemaVersion,
 }
 
 /// The change-stream future, one reconnecting ingestion that closes every
@@ -3322,14 +3236,10 @@ mod tests {
     const NUMBERED: &str = "-- connetto:major 1\nCREATE TABLE items (id INT PRIMARY KEY, \
                             team INT); CREATE TABLE crew_members (team INT, member TEXT);";
 
-    /// The roles document creating the reader role the tests read as.
-    const READER_ROLES: &str = "CREATE ROLE app_reader LOGIN;";
-
     #[test]
     fn the_server_catalog_accepts_a_private_courier_audit_observation() {
-        let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
         let mut materializer = crate::Materializer::builder(connetto_test_harness::catalog(
-            &schema.engine_ddl::<crate::defaults::ConnettoDefaults>(),
+            &crate::schema::engine_ddl::<ConnettoDefaults>(NUMBERED),
         ))
         .build()
         .expect("the server catalog builds");
@@ -3343,31 +3253,92 @@ mod tests {
             .expect("the deployment audit table supports private observations");
     }
 
-    /// The model's catalog read from the composed document and the server's
-    /// read from the same text number every table alike, so startup goes on.
+    /// A live database with a table of its own that sorts ahead of the
+    /// declared ones numbers those differently, and startup maps each to the
+    /// live table of its name.
     #[test]
-    fn one_document_numbers_every_table_alike() {
-        let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
-        let engine_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
-        let model = connetto_test_harness::catalog(&engine_ddl);
-        require_one_numbering(&model, &model, &engine_ddl)
-            .expect("one document numbers its tables once");
+    fn a_table_the_artifact_does_not_declare_shifts_no_other() {
+        let ddl = crate::schema::engine_ddl::<ConnettoDefaults>(NUMBERED);
+        let declared = connetto_test_harness::catalog(&ddl);
+        let served = connetto_test_harness::catalog(&format!(
+            "{ddl}\nCREATE TABLE aaa_extra (id INT PRIMARY KEY);"
+        ));
+        let id = subql::catalog_helpers::table_id::<subql::backend::Postgres>;
+        assert_ne!(
+            id(&declared, "items"),
+            id(&served, "items"),
+            "the extra table shifts the live numbering"
+        );
+        let guard = guard_catalog(Arc::clone(&declared), Arc::clone(&served))
+            .expect("the further table is accepted");
+        let names = |catalog: &PgDieselDatabase, ids: Vec<subql::TableId>| -> Vec<String> {
+            ids.into_iter()
+                .map(|table| {
+                    subql::catalog_helpers::table_name::<Pg18>(catalog, table).expect("a table")
+                })
+                .collect()
+        };
+        let mapped: Vec<_> = guard.deployment_tables().collect();
+        let every: Vec<_> = (0..)
+            .zip(declared.tables())
+            .map(|(table, _)| table)
+            .collect();
+        assert_eq!(names(&served, mapped), names(&declared, every));
     }
 
-    /// A server catalog read without the registry tables gives `items` another
-    /// id than the model's, which leaves every changed `items` row unnamed, so
-    /// startup refuses and names the table.
+    /// A live database without the registry tables cannot serve the
+    /// artifact, so startup refuses and names a missing one.
     #[test]
     fn a_catalog_without_the_registry_refuses_startup() {
-        let schema = ServerSchema::new(NUMBERED, "", READER_ROLES, "app_reader");
-        let model_ddl = schema.engine_ddl::<crate::defaults::ConnettoDefaults>();
-        let model = connetto_test_harness::catalog(&model_ddl);
-        let engine = connetto_test_harness::catalog(NUMBERED);
-        let refused = require_one_numbering(&model, &engine, NUMBERED)
-            .expect_err("the two catalogs disagree");
+        let declared = connetto_test_harness::catalog(
+            &crate::schema::engine_ddl::<ConnettoDefaults>(NUMBERED),
+        );
+        let served = connetto_test_harness::catalog(NUMBERED);
+        let refused = guard_catalog(declared, served)
+            .err()
+            .expect("a database without the registry tables is refused");
         assert!(
-            matches!(&refused, BuildError::CatalogMismatch { table } if table == "items"),
+            matches!(&refused, BuildError::CatalogMismatch { table } if table == "account_events"),
             "{refused}"
+        );
+    }
+
+    /// The artifact serves a live server of its own major whose database has
+    /// its extensions, and startup names what differs otherwise.
+    #[test]
+    fn another_major_or_a_missing_extension_refuses_startup() {
+        let artifact = connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+            connetto_translate::Documents::new(
+                NUMBERED,
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+        )
+        .expect("the documents translate");
+        let served = |ddl: &str, server_major| crate::served::ServedDatabase {
+            catalog: PgDieselDatabase::clone(&connetto_test_harness::catalog(ddl)),
+            server_major,
+        };
+        require_same_server(&artifact, &served("", 18)).expect("the step's own server is accepted");
+        let refused = require_same_server(&artifact, &served("", 17));
+        assert!(
+            matches!(
+                refused,
+                Err(BuildError::ServerMismatch {
+                    artifact: 18,
+                    live: 17
+                })
+            ),
+            "{refused:?}"
+        );
+        let refused = require_same_server(&artifact, &served("DROP EXTENSION plpgsql;", 18));
+        assert!(
+            matches!(
+                &refused,
+                Err(BuildError::ExtensionMismatch { name, live: None, .. }) if name == "plpgsql"
+            ),
+            "{refused:?}"
         );
     }
 
@@ -3507,12 +3478,15 @@ mod tests {
         };
         let builder = ServerBuilder::new(
             database,
-            ServerSchema::new(
-                "-- connetto:major 1\nCREATE TABLE t (id INT PRIMARY KEY);",
-                "",
-                READER_ROLES,
-                "app_reader",
-            ),
+            connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+                connetto_translate::Documents::new(
+                    "-- connetto:major 1\nCREATE TABLE t (id INT PRIMARY KEY);",
+                    "",
+                    connetto_test_harness::FIXTURE_ROLES,
+                    connetto_test_harness::FIXTURE_READER,
+                ),
+            )
+            .expect("the documents translate"),
             keys,
         )
         .oidc_providers(vec![provider])

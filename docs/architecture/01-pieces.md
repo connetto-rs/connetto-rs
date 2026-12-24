@@ -86,7 +86,7 @@ The full discussion is in [05](05-aggregate-queries.md).
 
 | Piece | Description |
 |---|---|
-| Schema translation | The build step turns the deployment's Postgres sources into the replica DDL and the policy views, filtered to the tables the client can access, via [`connetto_translate::translate`] and [`connetto_translate::emit`] |
+| Schema translation | The build step turns the deployment's Postgres sources into the replica DDL and the policy views, filtered to the tables the client can access, via [`connetto_translate::ServerStep`], whose artifact the server and the client builds read |
 | Schema version envelope | A content hash over the whole bundle, one value, in [`connetto_core::schema::SchemaVersion`] |
 | Schema version handshake | The server advertises the version in `HandshakeAck`, and the client never fetches or applies a schema at runtime |
 | Stale-build detection | The client compares the advertised version with the one it was baked with. A mismatch means this app build is stale and must reload, since the schema is compiled in and the client runs no DDL. Reload boots a fresh baked template and full-resyncs |

@@ -48,8 +48,7 @@ use axum::routing::{get, post};
 use connetto_core::auth::CapabilitySubject;
 use connetto_demo_tools::users::DemoHooks;
 use connetto_server::builder::{
-    ContentSettings, Database, OidcProvider, ServerBuilder, ServerHandle, ServerSchema, StoreSpec,
-    TokenKeys,
+    ContentSettings, Database, OidcProvider, ServerBuilder, ServerHandle, StoreSpec, TokenKeys,
 };
 use connetto_server::{CookieSameSite, RuntimeWritableCatalog};
 use connetto_test_harness::stack::{
@@ -58,6 +57,7 @@ use connetto_test_harness::stack::{
     wait_for_tcp, wait_until_closed,
 };
 use connetto_test_harness::{Fixture, MockOauth, PUBLICATION, SLOT, with_user};
+use connetto_translate::Artifact;
 use diesel_async::AsyncPgConnection;
 use tokio::process::Command;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
@@ -147,7 +147,7 @@ impl Addresses {
 /// restart rebuilds from the same deployment.
 struct ServerConfig {
     database: Database,
-    schema: ServerSchema,
+    artifact: Artifact,
     keys: TokenKeys,
     provider: OidcProvider,
     provider_root: Option<Vec<u8>>,
@@ -161,7 +161,7 @@ impl ServerConfig {
     fn builder(&self) -> ServerBuilder {
         let builder = ServerBuilder::new(
             self.database.clone(),
-            self.schema.clone(),
+            self.artifact.clone(),
             self.keys.clone(),
         );
         let builder = match self.provider_root.as_deref() {
@@ -240,17 +240,7 @@ impl InProcServer {
                         DEMO_DEPLOYMENT.reader_role,
                     ),
                 ),
-                schema: ServerSchema::new(
-                    DEMO_DEPLOYMENT.schema,
-                    DEMO_DEPLOYMENT.policies,
-                    DEMO_DEPLOYMENT.roles,
-                    DEMO_DEPLOYMENT.reader_role,
-                )
-                .with_core(if DEMO_DEPLOYMENT.core {
-                    connetto_schema::SQL
-                } else {
-                    ""
-                }),
+                artifact: DEMO_DEPLOYMENT.read_artifact()?,
                 keys: TokenKeys::from_pem(
                     fs::read(&keys.private)
                         .with_context(|| format!("reading {}", keys.private.display()))?,
@@ -638,21 +628,11 @@ async fn prepare_services(server_bin: PathBuf, addresses: Addresses) -> Result<S
     let provisioned = provision(&DEMO_DEPLOYMENT, "connetto-browser-stack", None).await?;
     let share = seed_share(&provisioned.fixture, &provisioned.keys).await?;
     let idp = MockOauth::start().await;
-    let schema_file = repo_path(&["examples", "deployment", "schema.sql"])?;
-    let policies_file = repo_path(&["examples", "deployment", "policies.sql"])?;
 
     let mut envs = addresses.suite_env().to_vec();
     envs.extend(
         [
             ("CONNETTO_TEST_PROVIDER", BROWSER_PROVIDER.to_owned()),
-            (
-                "CONNETTO_TEST_PG_DDL_FILE",
-                schema_file.display().to_string(),
-            ),
-            (
-                "CONNETTO_TEST_PG_POLICIES_FILE",
-                policies_file.display().to_string(),
-            ),
             ("CONNETTO_SERVER_BIN", server_bin.display().to_string()),
         ]
         .map(|(key, value)| (key.to_owned(), value)),

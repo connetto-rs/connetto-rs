@@ -198,23 +198,7 @@ pub async fn run_leg() -> Result<()> {
     let root = tokio::fs::read(&root_path)
         .await
         .with_context(|| format!("reading the demo's device root {root_path}"))?;
-    let demo = crate::stack::repo_path(&["examples", "deployment"])?;
-    let schema_sql = tokio::fs::read_to_string(demo.join("schema.sql"))
-        .await
-        .context("reading the demo schema")?;
-    let policies_sql = tokio::fs::read_to_string(demo.join("policies.sql"))
-        .await
-        .context("reading the demo policies")?;
-    let roles_sql = tokio::fs::read_to_string(demo.join("roles.sql"))
-        .await
-        .context("reading the demo roles")?;
-    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
-        &schema_sql,
-        &policies_sql,
-        &roles_sql,
-        crate::stack::DEMO_DEPLOYMENT.reader_role,
-    ))
-    .map_err(|err| anyhow!("the demo schema does not translate: {err}"))?;
+    let artifact = crate::stack::DEMO_DEPLOYMENT.read_artifact()?;
 
     tokio::fs::create_dir_all(&data_dir)
         .await
@@ -224,7 +208,7 @@ pub async fn run_leg() -> Result<()> {
         .with_account(AccountChoice::New)
         .keyring(LEG_SERVICE)
         .with_browser_opener(fake_browser(LEG_USER, Arc::clone(&failure)));
-    let connect = NativeClientBuilder::new(ws_url, SyncSchema::new(bundle))
+    let connect = NativeClientBuilder::new(ws_url, SyncSchema::new(artifact.bundle().clone()))
         .signed_in(sign_in)
         .durable(data_dir.as_str())
         // The leg runs unattended, so its secrets stand ungated on every

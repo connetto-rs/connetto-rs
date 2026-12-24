@@ -365,13 +365,12 @@ where
 }
 
 fn streaming_writer_catalog() -> String {
-    connetto_server::builder::ServerSchema::new(
+    connetto_server::schema::catalog::<ConnettoDefaults>(connetto_translate::Documents::new(
         PG_DDL,
         "",
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
-    )
-    .catalog::<ConnettoDefaults>()
+    ))
     .expect("streaming catalog")
 }
 

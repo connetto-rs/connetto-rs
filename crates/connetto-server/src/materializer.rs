@@ -743,6 +743,7 @@ impl Materializer<RuntimeWritableCatalog> {
     fn builder_seam(catalog: Arc<PgDieselDatabase>) -> MaterializerBuilder {
         MaterializerBuilder {
             catalog,
+            declared: None,
             write: RuntimeWritableCatalog::default(),
             deployment: None,
             caller: None,
@@ -757,6 +758,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
     fn build(builder: MaterializerBuilder<W, C>) -> Result<Self, MaterializerError> {
         let MaterializerBuilder {
             catalog,
+            declared,
             write,
             deployment,
             caller,
@@ -767,7 +769,11 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
         let mut shapes = CatalogShapes::of(&catalog)
             .map_err(|err| MaterializerError::Catalog(err.to_string()))?;
         if let Some(caller) = &caller {
-            shapes = shapes.showing(&catalog, &caller.kind_roles);
+            shapes = shapes.showing(
+                &catalog,
+                declared.as_deref().unwrap_or(&catalog),
+                &caller.kind_roles,
+            );
         }
         let mut private_tables = Vec::with_capacity(audit_tables.len());
         for name in audit_tables {
@@ -978,6 +984,7 @@ where
     C: ReadConnector,
 {
     catalog: Arc<PgDieselDatabase>,
+    declared: Option<Arc<PgDieselDatabase>>,
     write: W,
     deployment: Option<Deployment>,
     caller: Option<CallerMappings>,
@@ -992,6 +999,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     pub fn with_write_catalog<T: WritableCatalog>(self, write: T) -> MaterializerBuilder<T, C> {
         let Self {
             catalog,
+            declared,
             deployment,
             caller,
             connector,
@@ -1001,6 +1009,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
         } = self;
         MaterializerBuilder {
             catalog,
+            declared,
             write,
             deployment,
             caller,
@@ -1008,6 +1017,14 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             audit_tables,
             reach,
         }
+    }
+
+    /// The catalog the client copies are translated from, the served one
+    /// otherwise.
+    #[must_use]
+    pub fn with_declared(mut self, declared: Arc<PgDieselDatabase>) -> Self {
+        self.declared = Some(declared);
+        self
     }
 
     /// The deployment used to plan subscriptions.
@@ -1047,6 +1064,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     pub fn with_read_connector<T: ReadConnector>(self, connector: T) -> MaterializerBuilder<W, T> {
         let Self {
             catalog,
+            declared,
             write,
             deployment,
             caller,
@@ -1056,6 +1074,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
         } = self;
         MaterializerBuilder {
             catalog,
+            declared,
             write,
             deployment,
             caller,
@@ -3911,7 +3930,7 @@ mod widen_tests {
             .remove(0);
         let shapes = CatalogShapes::of(&catalog)
             .expect("the test catalog names its columns")
-            .showing(&catalog, KindRoles::defaults());
+            .showing(&catalog, &catalog, KindRoles::defaults());
         widen_column_subset(&catalog, &shapes, &mut statement, kind, |_| version)?;
         Ok(statement.to_string())
     }
@@ -4104,7 +4123,7 @@ mod followed_columns_tests {
         let catalog = connetto_test_harness::catalog(CATALOG);
         let shapes = CatalogShapes::of(&catalog)
             .expect("the test catalog names its columns")
-            .showing(&catalog, KindRoles::defaults());
+            .showing(&catalog, &catalog, KindRoles::defaults());
         (catalog, shapes)
     }
 
