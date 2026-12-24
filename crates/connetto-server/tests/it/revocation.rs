@@ -67,6 +67,16 @@ fn key_id(key: &KeyPair) -> KeyId {
     KeyId::of_public_key(&key.subject_public_key_info())
 }
 
+/// The session that enrolled alice's first listed device.
+async fn alice_enrolling_session(fixture: &Fixture) -> connetto_core::SessionId {
+    let mut connection = fixture.admin().get().await.expect("admin connection");
+    EnrolmentStore
+        .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
+        .await
+        .expect("devices")[0]
+        .session
+}
+
 /// The reason `client` is closed with, within the bound.
 async fn closed_by(client: &mut LoopbackTransport) -> FatalErrorReason {
     tokio::time::timeout(BOUND, async {
@@ -355,14 +365,7 @@ async fn revoking_a_device_after_its_session_ended_does_not_repeat_the_session_h
     let mut device = connect(&fixture, &manager, Some("alice")).await;
     let key = device_key();
     enrolled(&mut device, &key).await;
-    let session = {
-        let mut connection = fixture.admin().get().await.expect("admin connection");
-        EnrolmentStore
-            .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
-            .await
-            .expect("devices")[0]
-            .session
-    };
+    let session = alice_enrolling_session(&fixture).await;
 
     auth.revoke(session).await.expect("end session");
     assert_eq!(*hooks.ended.lock(), vec![session]);
@@ -904,14 +907,7 @@ async fn revocation_commits_the_device_then_its_last_enrolling_session() {
     };
     let mut renewed = connect(&fixture, &manager, Some("alice")).await;
     enrolled(&mut renewed, &key).await;
-    let last_session = {
-        let mut connection = fixture.admin().get().await.expect("admin connection");
-        EnrolmentStore
-            .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
-            .await
-            .expect("devices")[0]
-            .session
-    };
+    let last_session = alice_enrolling_session(&fixture).await;
     assert_ne!(first_session, last_session);
     assert!(manager.revoke_device(key_id(&key)).await.expect("revoke"));
     match tokio::time::timeout(BOUND, notices.recv())
