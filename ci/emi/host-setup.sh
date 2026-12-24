@@ -20,6 +20,7 @@ GARM_PORT=9997
 MIRROR_PORT=5000
 # The runner account inside the golden image, which owns what it writes to the caches.
 GUEST_UID=1001
+GUEST_GID=1002
 ZABBLY_FINGERPRINT=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
 # The most of emi CI may take, set as the project's limits and bounding ci-share.sh. emi keeps about 60 GiB of its 503 GiB.
 CEILING_MEMORY_GIB=440
@@ -273,6 +274,8 @@ incus project set "$PROJECT" \
   restricted.devices.usb=allow \
   restricted.networks.access="$BRIDGE" \
   restricted.storage-pools.access="$POOL" \
+  restricted.idmap.uid="$GUEST_UID" \
+  restricted.idmap.gid="$GUEST_UID" \
   limits.memory="${CEILING_MEMORY_GIB}GiB" \
   limits.cpu="$CEILING_CPUS" \
   limits.virtual-machines="$CEILING_VMS" \
@@ -291,8 +294,10 @@ make_profile() {
   local name=$1 cpus=$2 memory=$3
   incus profile show "$name" --project "$PROJECT" >/dev/null 2>&1 || incus profile create "$name" --project "$PROJECT"
   # Setting a profile key updates every VM using it and fails when one is busy, so only a differing value is set.
-  local key value
-  for key in limits.cpu="$cpus" limits.memory="$memory" limits.cpu.priority=5; do
+  local key value idmap
+  # Without raw.idmap, Incus refuses every guest id writing to a restricted project's shares with an I/O error.
+  idmap=$(printf 'uid %s %s\ngid %s %s' "$GUEST_UID" "$GUEST_UID" "$GUEST_UID" "$GUEST_GID")
+  for key in limits.cpu="$cpus" limits.memory="$memory" limits.cpu.priority=5 raw.idmap="$idmap"; do
     value=${key#*=} key=${key%%=*}
     [ "$(incus profile get "$name" "$key" --project "$PROJECT")" = "$value" ] \
       || incus profile set "$name" "$key=$value" --project "$PROJECT"

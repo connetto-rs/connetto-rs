@@ -11,6 +11,8 @@ export DEBIAN_FRONTEND=noninteractive
 RUNNER=runner
 # Matches the owner of the host caches, set by host-setup.sh.
 RUNNER_UID=1001
+# host-setup.sh maps this gid onto the cache owner.
+RUNNER_GID=1002
 MIRROR=http://10.77.0.1:5000
 SDK=/usr/local/lib/android/sdk
 CMDLINE_TOOLS=commandlinetools-linux-13114758_latest.zip
@@ -41,7 +43,8 @@ echo 'create_main_cluster = false' >> /etc/postgresql-common/createcluster.conf
 apt-get install -y --no-install-recommends postgresql-18=18.7-1.pgdg24.04+5
 
 echo "== runner account, uid $RUNNER_UID, passwordless sudo, docker, kvm and the phones the phone VM is handed"
-id "$RUNNER" >/dev/null 2>&1 || useradd --create-home --uid "$RUNNER_UID" --shell /bin/bash "$RUNNER"
+getent group "$RUNNER" >/dev/null || groupadd --gid "$RUNNER_GID" "$RUNNER"
+id "$RUNNER" >/dev/null 2>&1 || useradd --create-home --uid "$RUNNER_UID" --gid "$RUNNER" --shell /bin/bash "$RUNNER"
 usermod -aG docker,kvm,sudo,plugdev "$RUNNER"
 # Any device with an ADB interface, the same match as emi's own rule, since the phone VM receives only enrolled phones.
 echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", MODE="0660", GROUP="plugdev"' \
