@@ -7,12 +7,19 @@
 //! restored into, so a pool needs twice as many clusters as test threads.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Duration;
 
+use connetto_core::SchemaBundle;
+use connetto_demo_deployment::ARTIFACT_KEY;
 use connetto_server::schema::ConnettoSchema;
-use connetto_translate::{Artifact, Documents, SchemaError, ServerStep, StepReport};
+use connetto_server::served::DEFAULT_SCHEMAS;
+use connetto_translate::{
+    Acknowledgements, Artifact, Documents, SchemaError, ServerStep, StepReport,
+};
 use diesel::connection::SimpleConnection as _;
 use diesel::{Connection as _, PgConnection};
 use parking_lot::Mutex;
@@ -20,6 +27,7 @@ use pg_diesel::test_support::{ClusterSource, Lease, Pool};
 use subql::PgDieselDatabase;
 use tokio::process::Command;
 
+use crate::ConnettoDefaults;
 use crate::stack::TempDir;
 
 static POOL: LazyLock<Pool> =
@@ -70,14 +78,14 @@ pub fn catalog(ddl: &str) -> Arc<PgDieselDatabase> {
 ///
 /// As [`artifact_over`].
 pub fn artifact<D: ConnettoSchema>(documents: Documents<'_>) -> Result<Artifact, SchemaError> {
-    artifact_over::<D>(documents, &connetto_server::served::DEFAULT_SCHEMAS)
+    artifact_over::<D>(documents, &DEFAULT_SCHEMAS)
 }
 
 /// The artifact the translation step makes of `documents` for the deployment
 /// `D`, reading its catalog from `schemas`.
 ///
-/// A process translates each set of documents once. The call blocks its
-/// thread on the pool.
+/// The processes of every run translate each set of documents once and share
+/// the file the first one writes. The call blocks its thread on the pool.
 ///
 /// # Errors
 ///
@@ -85,22 +93,135 @@ pub fn artifact<D: ConnettoSchema>(documents: Documents<'_>) -> Result<Artifact,
 ///
 /// # Panics
 ///
-/// When no cluster comes free, a setup failure.
+/// When no cluster comes free or the shared file cannot be written, both setup
+/// failures.
 pub fn artifact_over<D: ConnettoSchema>(
     documents: Documents<'_>,
     schemas: &[&str],
 ) -> Result<Artifact, SchemaError> {
-    type Made = Arc<Mutex<Option<Artifact>>>;
-    static MADE: LazyLock<Mutex<HashMap<String, Made>>> = LazyLock::new(Mutex::default);
+    shared_artifact::<D>(documents, schemas, &[], &Acknowledgements::new())
+        .map(|(artifact, _)| artifact)
+}
+
+/// The bundle the translation step makes of `documents` for a client.
+///
+/// # Panics
+///
+/// When the step refuses the documents, and as [`artifact_over`].
+#[must_use]
+pub fn bundle(documents: Documents<'_>) -> SchemaBundle {
+    client_bundle(documents, &[], &Acknowledgements::new())
+}
+
+/// As [`bundle`], accepting the warnings `acknowledged` names.
+///
+/// # Panics
+///
+/// As [`bundle`].
+#[must_use]
+pub fn bundle_acknowledging(
+    documents: Documents<'_>,
+    acknowledged: &Acknowledgements,
+) -> SchemaBundle {
+    client_bundle(documents, &[], acknowledged)
+}
+
+/// As [`bundle`], placing the tables `shared` names in the store every account
+/// on a device shares.
+///
+/// # Panics
+///
+/// As [`bundle`].
+#[must_use]
+pub fn bundle_sharing(documents: Documents<'_>, shared: &[&str]) -> SchemaBundle {
+    client_bundle(documents, shared, &Acknowledgements::new())
+}
+
+fn client_bundle(
+    documents: Documents<'_>,
+    shared: &[&str],
+    acknowledged: &Acknowledgements,
+) -> SchemaBundle {
+    let (artifact, _) =
+        shared_artifact::<ConnettoDefaults>(documents, &DEFAULT_SCHEMAS, shared, acknowledged)
+            .unwrap_or_else(|refusal| panic!("the documents translate: {refusal}"));
+    artifact.bundle().clone()
+}
+
+/// How long a process waits for another one translating the same documents.
+const TRANSLATION_WAIT: Duration = Duration::from_secs(300);
+
+/// The artifact of `documents` and the file it is shared in, written by the
+/// first process to need it. A file made from other sources of the step is
+/// written again.
+pub(crate) fn shared_artifact<D: ConnettoSchema>(
+    documents: Documents<'_>,
+    schemas: &[&str],
+    shared: &[&str],
+    acknowledged: &Acknowledgements,
+) -> Result<(Artifact, PathBuf), SchemaError> {
     let catalog_sql = connetto_server::schema::catalog::<D>(documents)?;
-    let key = format!("{documents:?}{schemas:?}{catalog_sql}");
-    let made = Arc::clone(MADE.lock().entry(key).or_default());
-    let mut made = made.lock();
-    if let Some(artifact) = &*made {
-        return Ok(artifact.clone());
+    let inputs = format!("{documents:?}{schemas:?}{shared:?}{acknowledged:?}{catalog_sql}");
+    let name = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, inputs.as_bytes()).simple();
+    let directory = crate::stack::target_dir()
+        .expect("the target directory resolves")
+        .join("test-artifacts");
+    std::fs::create_dir_all(&directory).expect("a directory for the artifacts");
+    let path = directory.join(format!("{name}.artifact"));
+    let _translating = locked(&directory.join(format!("{name}.lock")));
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(artifact) = Artifact::from_bytes(&bytes, ARTIFACT_KEY)
+    {
+        return Ok((artifact, path));
     }
-    let report = run_step(ServerStep::new(documents, &catalog_sql, OWNER, schemas))?;
-    Ok(made.insert(report.artifact).clone())
+    let step = ServerStep::new(documents, &catalog_sql, OWNER, schemas)
+        .with_shared(shared)
+        .with_acknowledgements(acknowledged);
+    let artifact = run_step(step)?.artifact;
+    // Renamed into place, so a server reading the file never sees half of it.
+    let mut staged = tempfile::NamedTempFile::new_in(&directory).expect("a staging file");
+    std::io::Write::write_all(&mut staged, &artifact.to_bytes(ARTIFACT_KEY))
+        .expect("the artifact writes");
+    staged
+        .persist(&path)
+        .expect("the artifact moves into place");
+    Ok((artifact, path))
+}
+
+/// The file `path`, locked until it is dropped.
+///
+/// # Panics
+///
+/// When another process holds the lock longer than [`TRANSLATION_WAIT`].
+fn locked(path: &Path) -> File {
+    let file = File::create(path).expect("the lock file opens");
+    let (acquired, lock) = std::sync::mpsc::channel();
+    std::thread::spawn(move || acquired.send(file.lock().map(|()| file)));
+    lock.recv_timeout(TRANSLATION_WAIT)
+        .unwrap_or_else(|_| panic!("another process held {} too long", path.display()))
+        .expect("the file locks")
+}
+
+/// Export the tier `tier` for the major `schema` declares into `directory`,
+/// translated on a free cluster of the pool, and return its DDL.
+///
+/// # Panics
+///
+/// When no cluster comes free or the tier does not translate, both setup
+/// failures.
+#[must_use]
+pub fn tier_ddl(schema: &Path, tier: &Path, directory: &Path) -> String {
+    let lease = POOL.lease().expect("a cluster comes free");
+    let export = connetto_translate::export_tier_on_server(
+        |database| PgConnection::establish(&lease.url(database)),
+        OWNER,
+        schema,
+        tier,
+        directory,
+        false,
+    )
+    .expect("the tier translates");
+    std::fs::read_to_string(export.path).expect("the export is read")
 }
 
 /// The role a step's documents run as on a cluster of the pool, the one every
