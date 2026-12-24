@@ -26,8 +26,13 @@ pub const POLICIES_SQL: &str = include_str!("../policies.sql");
 /// policies.
 pub const ROLES_SQL: &str = include_str!("../roles.sql");
 
-/// The role [`ROLES_SQL`] creates and the server logs in and acts as.
-pub const READER_ROLE: &str = "connetto_reader";
+mod step;
+
+pub use step::{ACKNOWLEDGED_TABLES, CLIENT_BUILDS, ClientBuild, READER_ROLE};
+
+/// The key of the artifacts this checkout's translation step writes, which
+/// the server and every client build read alone.
+pub const ARTIFACT_KEY: &str = env!("CONNETTO_ARTIFACT_KEY");
 
 /// Apply after the reader role and audit table exist, outside translation.
 pub const SERVER_GRANTS_SQL: &str = include_str!("../server-grants.sql");

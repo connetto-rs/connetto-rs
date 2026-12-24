@@ -32,6 +32,47 @@ jobs:
     name: Demo artifacts
     uses: $/.github/workflows/demo-artifacts.yml
 
+  # `demo-schema fetch` downloads these. The job holds the one token that may
+  # write releases, so it checks out and runs nothing of the repository.
+  publish-demo-artifacts:
+    name: Publish demo artifacts
+    needs: demo-artifacts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: artifacts
+
+      - name: Publish the artifacts whose key is new
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          key=$(<artifacts/key)
+          [[ $key =~ ^[0-9a-z-]+$ ]]
+          if ! gh release view demo-artifacts > /dev/null; then
+            gh release create demo-artifacts --prerelease --latest=false --target "$GITHUB_SHA" \
+              --title "Demo artifacts" \
+              --notes "What the translation step wrote for the demo deployment, one file per client build and key. Download the ones of a checkout with \`demo-schema fetch\`."
+          fi
+          published=$(gh release view demo-artifacts --json assets --jq '.assets[].name')
+          for file in artifacts/*.artifact; do
+            asset="$(basename "$file" .artifact)-$key.artifact"
+            if grep -qxF "$asset" <<< "$published"; then
+              echo "$asset is published"
+              continue
+            fi
+            mv "$file" "$asset"
+            gh release upload demo-artifacts "$asset"
+          done
+
   checks:
     name: Check ${{ matrix.name }}
     needs: demo-artifacts
@@ -265,6 +306,7 @@ jobs:
           - name: rest
             packages: >-
               -p connetto-core
+              -p connetto-artifact-key
               -p connetto-translate
               -p connetto-ca
               -p connetto-test-harness

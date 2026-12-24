@@ -903,6 +903,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "connetto-artifact-key"
+version = "0.0.0"
+dependencies = [
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "connetto-auth-session"
 version = "0.0.0"
 dependencies = [
@@ -1007,6 +1016,9 @@ dependencies = [
 [[package]]
 name = "connetto-demo-deployment"
 version = "0.0.0"
+dependencies = [
+ "connetto-artifact-key",
+]
 
 [[package]]
 name = "connetto-demo-support"

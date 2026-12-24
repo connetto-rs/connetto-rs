@@ -134,6 +134,7 @@ One Cargo workspace holds the crates, and each publishes independently so a down
 | Crate | Role |
 |---|---|
 | `connetto-core` | The wire types, the framing and codec, and the traits every side agrees on. Both `connetto-server` and `connetto-client` depend on it, and neither depends on the other |
+| `connetto-artifact-key` | The key naming the sources a translation artifact was made from, which its readers compare |
 | `connetto-translate` | The build step that translates a deployment's Postgres sources into the bundle the client and server share. On a PostgreSQL 18 server it also gives the artifact holding that bundle, the catalog the server reads back and the SQL a boot applies |
 | `connetto-server` | The server library. Sessions, CDC ingest, the materializer, the auth stack, the mutation handler, and the server builder |
 | `connetto-client` | The native client. The Diesel connection, its builder, the background sync, the live queries, and the archives |

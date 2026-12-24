@@ -1521,6 +1521,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "connetto-artifact-key"
+version = "0.0.0"
+dependencies = [
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "connetto-auth-session"
 version = "0.0.0"
 dependencies = [
@@ -1559,6 +1569,7 @@ dependencies = [
  "chacha20poly1305",
  "connetto-app-attest",
  "connetto-core",
+ "connetto-demo-deployment",
  "connetto-exchange",
  "connetto-peer",
  "connetto-peer-android",
@@ -1660,6 +1671,9 @@ dependencies = [
 [[package]]
 name = "connetto-demo-deployment"
 version = "0.0.0"
+dependencies = [
+ "connetto-artifact-key",
+]
 
 [[package]]
 name = "connetto-demo-stack"
@@ -1733,6 +1747,7 @@ dependencies = [
  "connetto-ca",
  "connetto-client",
  "connetto-core",
+ "connetto-demo-deployment",
  "connetto-file-server",
  "connetto-schema",
  "connetto-server",
@@ -1744,6 +1759,7 @@ dependencies = [
  "linux-keyutils-keyring-store",
  "openidconnect",
  "rcgen",
+ "reqwest 0.13.5",
  "ring",
  "rosetta-uuid",
  "rpassword",
@@ -2101,6 +2117,7 @@ dependencies = [
  "connetto-ca",
  "connetto-client",
  "connetto-core",
+ "connetto-demo-deployment",
  "connetto-demo-support",
  "connetto-file-client",
  "connetto-peer-apple",

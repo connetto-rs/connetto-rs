@@ -1,0 +1,24 @@
+[package]
+name = "connetto-artifact-key"
+description = "The key a translation artifact is published and refused by, computed from a workspace's lock file and the files its translation step reads."
+categories = ["development-tools::build-utils"]
+keywords = ["build", "schema", "postgres"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2 = "0.10"
+thiserror.workspace = true
+# The lock file.
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

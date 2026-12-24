@@ -131,6 +131,7 @@ manganis = { version = "0.7.10", optional = true }
 # include and the version they present at handshake.
 [build-dependencies]
 connetto-translate = { path = "../../crates/connetto-translate", optional = true }
+connetto-demo-deployment = { path = "../deployment", optional = true }
 
 [dev-dependencies]
 rmp-serde = "1.3"

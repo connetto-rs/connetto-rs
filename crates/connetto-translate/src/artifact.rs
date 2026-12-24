@@ -30,6 +30,16 @@ pub enum ArtifactError {
         /// The version the bytes carry.
         found: u32,
     },
+    /// The step made the artifact from other sources than this build.
+    #[error(
+        "the artifact has key {found} and this build reads key {expected}, so take the artifact made from this build's own sources"
+    )]
+    Key {
+        /// The key the bytes carry.
+        found: String,
+        /// The key this build computed.
+        expected: String,
+    },
     /// A part cannot be compressed or decompressed.
     #[error("an lz4 frame of the artifact: {0}")]
     Frame(#[from] std::io::Error),
@@ -105,34 +115,44 @@ impl Artifact {
         Self { contents, catalog }
     }
 
-    /// The bytes [`from_bytes`](Self::from_bytes) reads.
+    /// The bytes [`from_bytes`](Self::from_bytes) reads under `key`, which
+    /// names the sources the step made the artifact from.
     #[must_use]
     #[expect(
         clippy::missing_panics_doc,
-        reason = "Two byte slices encode into memory whatever they hold."
+        reason = "A string and two byte slices encode into memory whatever they hold."
     )]
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&self, key: &str) -> Vec<u8> {
         let contents = encode(&self.contents);
         postcard::to_extend(
-            &(self.catalog.as_slice(), contents.as_slice()),
+            &(key, self.catalog.as_slice(), contents.as_slice()),
             FORMAT_VERSION.to_le_bytes().to_vec(),
         )
         .expect("byte slices encode")
     }
 
-    /// The artifact `bytes` hold. The catalog rows stay encoded until
-    /// `catalog` reads them.
+    /// The artifact `bytes` hold, when `key` names the sources they were made
+    /// from. The catalog rows stay encoded until `catalog` reads them.
     ///
     /// # Errors
     ///
     /// [`ArtifactError::Format`] when another format version wrote `bytes`,
-    /// and [`ArtifactError::Truncated`], [`ArtifactError::Frame`] and
-    /// [`ArtifactError::Contents`] when they hold no artifact.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
+    /// [`ArtifactError::Key`] when they carry another key, compared before
+    /// anything else is decoded, and [`ArtifactError::Truncated`],
+    /// [`ArtifactError::Frame`] and [`ArtifactError::Contents`] when they hold
+    /// no artifact.
+    pub fn from_bytes(bytes: &[u8], key: &str) -> Result<Self, ArtifactError> {
         let (version, parts) = bytes.split_first_chunk().ok_or(ArtifactError::Truncated)?;
         let found = u32::from_le_bytes(*version);
         if found != FORMAT_VERSION {
             return Err(ArtifactError::Format { found });
+        }
+        let (found, parts) = postcard::take_from_bytes::<&str>(parts)?;
+        if found != key {
+            return Err(ArtifactError::Key {
+                found: found.to_owned(),
+                expected: key.to_owned(),
+            });
         }
         let (catalog, contents): (&[u8], &[u8]) = postcard::from_bytes(parts)?;
         Ok(Self {
@@ -263,6 +283,8 @@ mod tests {
     use super::*;
     use connetto_core::{CallerKind, ReplicaCopy};
 
+    const KEY: &str = "schema-translator-pg18-digest";
+
     fn artifact() -> Artifact {
         let major = Major::new(1).expect("1 is a major");
         let copy = ReplicaCopy::new("CREATE TABLE t (a);", [("t", "t_rls")], ["t"]);
@@ -289,7 +311,7 @@ mod tests {
     #[test]
     fn a_read_artifact_holds_what_the_written_one_held() {
         let written = artifact();
-        let read = Artifact::from_bytes(&written.to_bytes()).expect("the artifact is read");
+        let read = Artifact::from_bytes(&written.to_bytes(KEY), KEY).expect("the artifact is read");
         assert_eq!(read.version(), written.version());
         assert_eq!(read.major(), written.major());
         assert_eq!(read.server_version(), 180_003);
@@ -306,25 +328,37 @@ mod tests {
 
     #[test]
     fn an_artifact_of_another_format_is_refused_by_its_version() {
-        let mut bytes = artifact().to_bytes();
+        let mut bytes = artifact().to_bytes(KEY);
         bytes[..4].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
         // Nothing past the version is read, whatever another format holds there.
         bytes.truncate(6);
         assert!(matches!(
-            Artifact::from_bytes(&bytes),
+            Artifact::from_bytes(&bytes, KEY),
             Err(ArtifactError::Format { found }) if found == FORMAT_VERSION + 1
         ));
     }
 
     #[test]
-    fn a_cut_artifact_is_refused() {
-        let bytes = artifact().to_bytes();
+    fn an_artifact_of_other_sources_is_refused_by_its_key() {
+        let mut bytes = artifact().to_bytes("other");
+        // Nothing past the key is read, whatever other sources made of it.
+        bytes.truncate(4 + 1 + "other".len());
+        let refused = Artifact::from_bytes(&bytes, KEY).expect_err("another key");
         assert!(matches!(
-            Artifact::from_bytes(&bytes[..3]),
+            &refused,
+            ArtifactError::Key { found, expected } if found == "other" && expected == KEY
+        ));
+    }
+
+    #[test]
+    fn a_cut_artifact_is_refused() {
+        let bytes = artifact().to_bytes(KEY);
+        assert!(matches!(
+            Artifact::from_bytes(&bytes[..3], KEY),
             Err(ArtifactError::Truncated)
         ));
         assert!(matches!(
-            Artifact::from_bytes(&bytes[..bytes.len() - 1]),
+            Artifact::from_bytes(&bytes[..bytes.len() - 1], KEY),
             Err(ArtifactError::Contents(_))
         ));
     }
@@ -333,17 +367,17 @@ mod tests {
     fn a_damaged_part_is_refused() {
         let with_contents = |contents: &[u8]| {
             postcard::to_extend(
-                &(&[][..] as &[u8], contents),
+                &(KEY, &[][..] as &[u8], contents),
                 FORMAT_VERSION.to_le_bytes().to_vec(),
             )
             .expect("byte slices encode")
         };
         assert!(matches!(
-            Artifact::from_bytes(&with_contents(&[7; 32])),
+            Artifact::from_bytes(&with_contents(&[7; 32]), KEY),
             Err(ArtifactError::Frame(_))
         ));
         assert!(matches!(
-            Artifact::from_bytes(&with_contents(&encode(&"no contents"))),
+            Artifact::from_bytes(&with_contents(&encode(&"no contents")), KEY),
             Err(ArtifactError::Contents(_))
         ));
     }
@@ -353,11 +387,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = dir.path().join("demo.artifact");
         assert!(matches!(
-            crate::emit_artifact_to(&path, dir.path()),
+            crate::emit_artifact_to(&path, KEY, dir.path()),
             Err(crate::SchemaError::ReadArtifact { path: missing, .. }) if missing == path
         ));
-        std::fs::write(&path, artifact().to_bytes()).expect("the artifact writes");
-        crate::emit_artifact_to(&path, dir.path()).expect("emits");
+        std::fs::write(&path, artifact().to_bytes(KEY)).expect("the artifact writes");
+        assert!(matches!(
+            crate::emit_artifact_to(&path, "other", dir.path()),
+            Err(crate::SchemaError::Artifact(ArtifactError::Key { .. }))
+        ));
+        crate::emit_artifact_to(&path, KEY, dir.path()).expect("emits");
         let written = |name| std::fs::read_to_string(dir.path().join(name)).expect("the file");
         assert_eq!(
             written("connetto-cap-policies.sql"),
