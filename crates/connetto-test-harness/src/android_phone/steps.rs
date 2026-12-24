@@ -513,20 +513,20 @@ impl Device {
         loop {
             let tabs = list_pages(port).await.unwrap_or_default();
             let fresh = {
-                let spent = self.spent_tabs.lock();
+                let spent = self.login_tabs.lock();
                 tabs.iter().find_map(|tab| {
                     let id = tab["id"].as_str()?;
                     let url = tab["url"].as_str()?;
                     let ws = tab["webSocketDebuggerUrl"].as_str()?;
-                    (url.starts_with(&prefix) && !spent.iter().any(|seen| seen == id))
+                    (url.starts_with(&prefix) && !spent.iter().any(|(seen, _)| seen == id))
                         .then(|| (id.to_owned(), ws.to_owned()))
                 })
             };
             if let Some((id, ws)) = fresh {
-                self.spent_tabs.lock().push(id);
-                let mut tab = PageSession::devtools(&ws).await?;
-                accept_provider_certificate(&mut tab, &prefix).await?;
-                return Ok(tab);
+                let mut held = PageSession::devtools(&ws).await?;
+                accept_provider_certificate(&mut held, &prefix).await?;
+                self.login_tabs.lock().push((id, held));
+                return PageSession::devtools(&ws).await;
             }
             // uiautomator's dump is killed now and then while the system is busy, and the
             // next round retries it until the deadline.
@@ -620,7 +620,8 @@ impl Device {
 
 /// Let the login tab load a provider served under a root the phone does not
 /// hold, such as the fixture root, reloading past the warning it may already
-/// show, and wait for the login form.
+/// show, and wait for the login form. The override lasts while `tab` stays
+/// attached, so the login's own requests to the provider need it held.
 ///
 /// # Errors
 ///
