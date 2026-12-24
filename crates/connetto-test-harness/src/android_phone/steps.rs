@@ -765,30 +765,31 @@ impl Unlock<'_> {
     }
 }
 
-/// Type the dev user into the identity provider's form and submit it. Trusted
-/// input is a user gesture, so the browser follows the final redirect into the
-/// app, which is the path a real tap takes.
+/// Fill the dev user into the identity provider's form and submit it as a
+/// user gesture, without which the browser does not follow the final
+/// redirect into the app.
 ///
 /// # Errors
 ///
-/// Returns an error if the login page cannot accept the input.
+/// Returns an error if the login page cannot accept the input or does not
+/// send the form.
 pub async fn submit_login(tab: &mut PageSession, user: &str) -> Result<()> {
-    tab.evaluate("document.querySelector('input[name=username]').focus()")
-        .await?;
-    tab.call("Input.insertText", serde_json::json!({ "text": user }))
-        .await?;
-    for kind in ["keyDown", "keyUp"] {
-        tab.call(
-            "Input.dispatchKeyEvent",
+    let script = format!(
+        "(() => {{ const input = document.querySelector('input[name=username]'); let sent = false; input.form.addEventListener('submit', event => {{ sent = !event.defaultPrevented; }}, {{ once: true }}); input.value = {}; input.form.requestSubmit(); return sent; }})()",
+        serde_json::Value::String(user.to_owned())
+    );
+    let reply = tab
+        .call(
+            "Runtime.evaluate",
             serde_json::json!({
-                "type": kind,
-                "key": "Enter",
-                "code": "Enter",
-                "windowsVirtualKeyCode": 13,
-                "text": "\r",
+                "expression": script,
+                "returnByValue": true,
+                "userGesture": true,
             }),
         )
         .await?;
+    if reply["result"]["value"] != true {
+        bail!("the login page did not send its form: {reply}");
     }
     Ok(())
 }
