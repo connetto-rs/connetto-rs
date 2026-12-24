@@ -10,15 +10,10 @@
 //!   security. Every read a caller touches and every replica snapshot goes
 //!   through this role, so connetto never serves reads or writes from the
 //!   owner pool.
-//! - `CONNETTO_PG_DDL` or `CONNETTO_PG_DDL_FILE`: the catalog DDL.
-//! - `CONNETTO_PG_POLICIES` or `CONNETTO_PG_POLICIES_FILE`: the read
-//!   policies. Both are translated and hashed into the schema version the
-//!   server presents at handshake.
-//! - `CONNETTO_PG_ROLES` or `CONNETTO_PG_ROLES_FILE`: the roles document,
-//!   creating the reader role and granting it the synced tables, which the
-//!   translations read beside the other two.
-//! - `CONNETTO_READER_ROLE`: the role the roles document creates and
-//!   `CONNETTO_READER_URL` logs in as.
+//! - `CONNETTO_ARTIFACT_FILE`: the file the translation step wrote for the
+//!   deployment, the one its clients were built from. It holds the schema
+//!   version the server presents at handshake, the catalog the live database
+//!   is judged against, and the role `CONNETTO_READER_URL` logs in as.
 //! - `CONNETTO_WRITABLE`: the tables clients may write, one per entry, each
 //!   `table` or `table:version_column` for conflict-checked updates.
 //! - `CONNETTO_SLOT` (default `connetto_slot`) and `CONNETTO_PUBLICATION`
@@ -67,8 +62,6 @@
 //! - `CONNETTO_USERS`: set to `database` to register each account in core's
 //!   `users` and the demo deployment's `profiles`, inside its sign-in's
 //!   transaction, through [`DemoHooks`].
-//! - `CONNETTO_CORE` (default `off`): `on` holds connetto-schema's core tables
-//!   on every replica beneath the catalog DDL, for policies that read core.
 //! - `CONNETTO_AUTH_COOKIE_SAMESITE` (default `strict`, or `none` for a
 //!   cross-origin deployment): the session cookie's same-site policy.
 //! - `CONNETTO_AUTH_REDIRECT_ALLOWLIST`: a comma-separated list of exact
@@ -129,7 +122,7 @@ use connetto_core::device_cert::layout::{ISSUER_CERTIFICATE, ISSUER_KEY};
 use connetto_core::device_cert::{AttestationLevel, DeviceIssuer};
 use connetto_core::messages::SignedList;
 use connetto_server::builder::{
-    ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec, TokenKeys,
+    ContentSettings, Database, OidcProvider, ServerBuilder, StoreSpec, TokenKeys,
 };
 use connetto_server::device_cert::{AndroidStatus, AppAttestEnvironment, DeviceCertConfig};
 use connetto_server::{
@@ -137,7 +130,7 @@ use connetto_server::{
     OidcProviderConfig, ReaderReserve, RuntimeWritableCatalog, SessionConfig,
 };
 
-use crate::env::{read_ddl, var_or};
+use crate::env::{read_artifact, var_or};
 use crate::users::DemoHooks;
 
 /// Read a `u32` from `<key>`, or `default` when unset.
@@ -657,18 +650,7 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
             )
         })?,
     );
-    let schema = ServerSchema::new(
-        read_ddl("CONNETTO_PG_DDL")?,
-        read_ddl("CONNETTO_PG_POLICIES")?,
-        read_ddl("CONNETTO_PG_ROLES")?,
-        std::env::var("CONNETTO_READER_ROLE")
-            .context("set CONNETTO_READER_ROLE to the role the roles document creates")?,
-    );
-    let schema = if parse_switch("CONNETTO_CORE", var_nonempty("CONNETTO_CORE").as_deref())? {
-        schema.with_core(connetto_schema::SQL)
-    } else {
-        schema
-    };
+    let artifact = read_artifact()?;
     let roots = match var_nonempty("CONNETTO_IDENTITY_PROVIDER_ROOT_CERTIFICATE") {
         Some(path) => vec![std::fs::read(&path).with_context(|| format!("reading {path}"))?],
         None => Vec::new(),
@@ -683,7 +665,7 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
         "CONNETTO_COURIER",
         var_nonempty("CONNETTO_COURIER").as_deref(),
     )?;
-    let builder = ServerBuilder::new(database, schema, keys)
+    let builder = ServerBuilder::new(database, artifact, keys)
         .slot(var_or("CONNETTO_SLOT", "connetto_slot"))
         .publication(var_or("CONNETTO_PUBLICATION", "connetto_pub"))
         .owner_pool_size(env_u32("CONNETTO_OWNER_POOL_SIZE", 10)?)

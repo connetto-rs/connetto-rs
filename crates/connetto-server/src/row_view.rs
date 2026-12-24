@@ -5,10 +5,9 @@
 //! minting path a row it read back, and neither is an event, so both view their
 //! values through [`ValuesRow`].
 
-use sql_traits::prelude::DatabaseLike;
 use subql::backend::{ArrayCell, Pg18, Postgres, Value};
 use subql::visibility::RowView;
-use subql::{ColumnId, ParserDB, TableId, ValueError};
+use subql::{ColumnId, PgDieselDatabase, TableId, ValueError};
 
 /// One row's column values in catalog column order, with the catalog that
 /// declares its columns.
@@ -17,16 +16,20 @@ use subql::{ColumnId, ParserDB, TableId, ValueError};
 /// [`RowView::value_at`] returns, so nothing is copied for a column nobody
 /// asks about. An array column holds the replica's JSON array text, which
 /// [`RowView::list_at`] reads against the column's declared element type.
-pub struct ValuesRow<'a, DB = ParserDB> {
-    catalog: &'a DB,
+pub struct ValuesRow<'a> {
+    catalog: &'a PgDieselDatabase,
     table: TableId,
     values: &'a [Value<Postgres>],
 }
 
-impl<'a, DB> ValuesRow<'a, DB> {
+impl<'a> ValuesRow<'a> {
     /// View `values` as the row of `table` in `catalog`, indexed by column
     /// ordinal.
-    pub const fn new(catalog: &'a DB, table: TableId, values: &'a [Value<Postgres>]) -> Self {
+    pub const fn new(
+        catalog: &'a PgDieselDatabase,
+        table: TableId,
+        values: &'a [Value<Postgres>],
+    ) -> Self {
         Self {
             catalog,
             table,
@@ -35,7 +38,7 @@ impl<'a, DB> ValuesRow<'a, DB> {
     }
 }
 
-impl<DB: DatabaseLike> RowView for ValuesRow<'_, DB> {
+impl RowView for ValuesRow<'_> {
     type Version = Pg18;
 
     fn table_id(&self) -> TableId {
@@ -51,7 +54,7 @@ impl<DB: DatabaseLike> RowView for ValuesRow<'_, DB> {
     }
 
     fn list_at(&self, column: ColumnId) -> Result<ArrayCell<Pg18>, ValueError> {
-        let Some(element) = subql::catalog_helpers::column_array_element_kind::<Postgres, _>(
+        let Some(element) = subql::catalog_helpers::column_array_element_kind::<Postgres>(
             self.catalog,
             self.table,
             column,
@@ -70,17 +73,14 @@ impl<DB: DatabaseLike> RowView for ValuesRow<'_, DB> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::dialect::PostgreSqlDialect;
 
     #[test]
     fn array_columns_read_the_replica_text_as_typed_elements() {
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let catalog = connetto_test_harness::catalog(
             "CREATE TABLE papers (id INT PRIMARY KEY, viewers TEXT[], scores INT[]);",
-        )
-        .expect("catalog");
+        );
         let papers =
-            subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "papers").expect("papers");
+            subql::catalog_helpers::table_id::<Postgres>(&catalog, "papers").expect("papers");
         let values = [
             Value::Int(3),
             Value::String(r#"["alice",null]"#.to_owned()),

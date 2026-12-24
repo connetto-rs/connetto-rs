@@ -84,8 +84,8 @@ use subql::visibility::transition::{Entry, Transition, TransitionError, Transiti
 use subql::visibility::{EventRow, PolicyReach, RowWrite, Verdict};
 use subql::{
     AdvanceCursorError, CdcSource, Checkpoint, ColumnId, DatabaseLike, DriftSignal, EventKind,
-    Incompatibility, OpaqueCheckpoint, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
-    PgXid, RefusalView, RefusedTables, Seen, SourceItem, SubscriptionId, TableId, TableLike,
+    Incompatibility, OpaqueCheckpoint, PgChangeEvent, PgCommit, PgCommitPosition, PgDieselDatabase,
+    PgLsn, PgXid, RefusalView, RefusedTables, Seen, SourceItem, SubscriptionId, TableId, TableLike,
 };
 
 use crate::drift::{RefusedSet, StreamSignal};
@@ -212,6 +212,26 @@ const fn caller_of(term: &TermDescription) -> TermCaller {
     }
 }
 
+/// The one column whose value names each subject `term` admits.
+///
+/// # Errors
+///
+/// [`SubscribeRefusal::RowSubjects`] when a subject is a row the request
+/// carries or spans several columns, since a caller is seeded as single
+/// values and such a term would admit nobody in silence.
+fn subject_column(
+    term: &TermDescription,
+) -> Result<&subql::term::TermSubjectColumn, SubscribeRefusal> {
+    let columns = match term {
+        TermDescription::Membership(membership) => &membership.member_subjects,
+        TermDescription::Caller(caller) => &caller.columns,
+    };
+    match (caller_of(term), columns.as_slice()) {
+        (TermCaller::Identity | TermCaller::Subjects, [column]) => Ok(column),
+        _ => Err(SubscribeRefusal::RowSubjects),
+    }
+}
+
 /// The one kind every term reading `side` compares at.
 ///
 /// The engine builds one subscriber and one subject set per registration, so
@@ -219,18 +239,15 @@ const fn caller_of(term: &TermDescription) -> TermCaller {
 /// are refused rather than served at whichever kind came first, which would
 /// admit nobody in silence for the other.
 fn one_kind(terms: &[TermDescription], side: TermCaller) -> Result<ScalarFamily, SubscribeRefusal> {
-    let mut kinds = terms
-        .iter()
-        .filter(|term| caller_of(term) == side)
-        .map(|term| match term {
-            TermDescription::Membership(membership) => membership.subject_kind,
-            TermDescription::Caller(caller) => caller.kind,
-        });
-    let first = kinds.next().ok_or(SubscribeRefusal::Mistyped)?;
-    if kinds.any(|kind| kind != first) {
-        return Err(SubscribeRefusal::Mistyped);
+    let mut shared = None;
+    for term in terms.iter().filter(|term| caller_of(term) == side) {
+        let kind = subject_column(term)?.kind;
+        if shared.is_some_and(|held| held != kind) {
+            return Err(SubscribeRefusal::Mistyped);
+        }
+        shared = Some(kind);
     }
-    Ok(first)
+    shared.ok_or(SubscribeRefusal::Mistyped)
 }
 
 /// Every subject the caller holds, typed at the compared column's kind, the
@@ -363,9 +380,9 @@ struct MemberTable {
 ///
 /// [`SubscribeRefusal::MembershipTableUnreachable`] when a term's table is not
 /// the one its bare name reaches in `catalog`.
-fn member_tables_of<DB: DatabaseLike>(
+fn member_tables_of(
     terms: &[TermDescription],
-    catalog: &DB,
+    catalog: &PgDieselDatabase,
 ) -> Result<Arc<[MemberTable]>, SubscribeRefusal> {
     let mut tables: Vec<MemberTable> = Vec::new();
     for term in terms {
@@ -373,12 +390,12 @@ fn member_tables_of<DB: DatabaseLike>(
             continue;
         };
         let stored = &membership.member_table;
-        let reached = subql::catalog_helpers::table_id_for_name::<Postgres, _>(
+        let reached = subql::catalog_helpers::table_id_for_name::<Postgres>(
             catalog,
             sql_traits::structs::TargetName::new(&stored.name, true),
         );
         if reached.is_none()
-            || reached != subql::catalog_helpers::stored_table_id::<Pg18, _>(catalog, stored)
+            || reached != subql::catalog_helpers::stored_table_id::<Pg18>(catalog, stored)
         {
             return Err(SubscribeRefusal::MembershipTableUnreachable(
                 match &stored.schema {
@@ -387,23 +404,22 @@ fn member_tables_of<DB: DatabaseLike>(
                 },
             ));
         }
+        let subject = &subject_column(term)?.column;
         let held = tables.iter().position(|held| {
-            held.table == membership.member_table.name && held.subject == membership.member_subject
+            held.table == membership.member_table.name && held.subject == *subject
         });
         let at = held.unwrap_or_else(|| {
             tables.push(MemberTable {
                 table: membership.member_table.name.to_string(),
-                subject: membership.member_subject.clone(),
+                subject: subject.clone(),
                 identity: false,
                 subjects: false,
             });
             tables.len() - 1
         });
         let entry = &mut tables[at];
-        match membership.caller {
-            TermCaller::Identity => entry.identity = true,
-            TermCaller::Subjects => entry.subjects = true,
-        }
+        entry.identity |= membership.caller == TermCaller::Identity;
+        entry.subjects |= membership.caller == TermCaller::Subjects;
     }
     Ok(tables.into())
 }
@@ -444,6 +460,10 @@ enum SubscribeRefusal {
     /// mistyped subscriber would admit nobody in silence, so it refuses.
     #[error("the caller's identity cannot be read at the membership column's kind")]
     Mistyped,
+    /// A term names its caller by a row of values, which a registration
+    /// stating single values cannot seed.
+    #[error("the filter names its caller by a row of values, which this server does not serve")]
+    RowSubjects,
     /// The membership table is not replicated, so no membership change would
     /// ever move rows and the term would go stale silently.
     #[error(
@@ -2857,7 +2877,7 @@ type Narrowed = HashMap<usize, NarrowedPatch>;
 /// the key and a departing member receives the departure notice, so neither
 /// needs one.
 fn narrowed_for<C: ReadConnector, Key>(
-    materializer: &Materializer<ParserDB, RuntimeWritableCatalog, C>,
+    materializer: &Materializer<RuntimeWritableCatalog, C>,
     event: &PgChangeEvent,
     members: &[Member<Key>],
     reached: &[(usize, bool)],
@@ -2907,11 +2927,11 @@ pub struct SessionManager<
     D: ConnettoSchema,
     S: ContentTicketSigner,
 {
-    materializer: Arc<Mutex<Materializer<ParserDB, RuntimeWritableCatalog, C>>>,
-    /// The parsed catalog, cloned out of the materializer at construction.
+    materializer: Arc<Mutex<Materializer<RuntimeWritableCatalog, C>>>,
+    /// The served catalog, shared with the materializer.
     /// The visibility question holds a row view across an await, so it cannot
     /// borrow one through the materializer's mutex.
-    catalog: Arc<ParserDB>,
+    catalog: Arc<PgDieselDatabase>,
     /// Every catalog table's columns, shared with the materializer, which the
     /// session's own reads project without the materializer's mutex.
     shapes: Arc<CatalogShapes>,
@@ -3140,7 +3160,7 @@ async fn sunset_watch<Snap, Auth, D, C, O, S>(
 /// `Snap`, `Auth`, `C`, `O` and `S` outlive the task the sunset watch joins
 /// (R107), which holds the manager's weak handle until the manager drops.
 pub(crate) fn assemble_manager<Snap, Auth, C, O, D, S>(
-    materializer: Materializer<ParserDB, RuntimeWritableCatalog, C>,
+    materializer: Materializer<RuntimeWritableCatalog, C>,
     snapshot_source: Snap,
     auth: Auth,
     authority: Arc<dyn HandshakeAuthority>,
@@ -3173,7 +3193,7 @@ where
     let has_major = config.schema_major.is_some();
     let push = push.filter(|_| config.presence_lease.is_some());
     let manager = Arc::new(SessionManager {
-        catalog: Arc::new(materializer.catalog().clone()),
+        catalog: Arc::clone(materializer.catalog()),
         refused: materializer.refused().clone(),
         shapes: Arc::clone(materializer.shapes()),
         materializer: Arc::new(Mutex::new(materializer)),
@@ -3385,16 +3405,16 @@ where
             let tables = host.dependencies(&spec)?;
             (tables, host.generation(), host.wal_insert_position().await?)
         };
-        let catalog = self.materializer.lock().await.catalog().clone();
+        let catalog = Arc::clone(&self.catalog);
         let names =
             crate::durable::capture_names(&catalog, &tables).map_err(DurableCallError::Capture)?;
         let read = tables
             .iter()
-            .filter_map(|table| subql::catalog_helpers::table_name::<Pg18, _>(&catalog, *table))
+            .filter_map(|table| subql::catalog_helpers::table_name::<Pg18>(&catalog, *table))
             .collect();
         let request = self.registration_requests.fetch_add(1, Ordering::Relaxed);
         let requested = crate::registration::Phase::Requested {
-            catalog: Box::new(catalog),
+            catalog,
             tables,
             names,
         };
@@ -5853,7 +5873,7 @@ where
     fn start_capture<Src: crate::durable::AlignedFeed>(
         &self,
         source: &mut Src,
-        catalog: Box<subql::ParserDB>,
+        catalog: Arc<subql::PgDieselDatabase>,
         tables: Vec<subql::TableId>,
         names: &[(String, String)],
     ) -> crate::registration::Phase {
@@ -5993,12 +6013,12 @@ where
                 .follow_from(durable, in_flight, Vec::new(), on_event)
                 .await;
         }
-        let catalog = self.materializer.lock().await.catalog().clone();
+        let catalog = Arc::clone(&self.catalog);
         match crate::durable::capture_names(&catalog, &tables) {
             Ok(names) => {
                 in_flight.deadline = deadline;
                 in_flight.phase = Phase::Requested {
-                    catalog: Box::new(catalog),
+                    catalog,
                     tables,
                     names,
                 };
@@ -6207,7 +6227,7 @@ where
     }
 
     /// Follow `database` from this edit's notice, deferring every later commit until the durable engine follows it.
-    async fn arm_follow(&self, database: Arc<crate::rules::LiveDatabase>, changed: &[String]) {
+    async fn arm_follow(&self, database: Arc<PgDieselDatabase>, changed: &[String]) {
         let Some(durable) = self.durable.get() else {
             return;
         };
@@ -6376,7 +6396,7 @@ where
 
     /// The name the catalog stores for `table`, for a message a person reads.
     fn table_name(&self, table: TableId) -> String {
-        subql::catalog_helpers::table_name::<Pg18, _>(self.catalog.as_ref(), table)
+        subql::catalog_helpers::table_name::<Pg18>(self.catalog.as_ref(), table)
             .unwrap_or_else(|| format!("table {table}"))
     }
 
@@ -6506,11 +6526,9 @@ where
     /// # Errors
     ///
     /// Returns a generation the catalog refuses to install or a failed durable write.
-    pub async fn follow_live_rules(
-        &self,
-        live: &subql::LiveRules<crate::rules::LiveDatabase>,
-    ) -> Result<(), SessionError> {
-        self.follow_rules(crate::rules::LiveRead::of(live)).await
+    pub async fn follow_live_rules(&self, live: &subql::LiveRules) -> Result<(), SessionError> {
+        let read = crate::rules::LiveRead::reading(&self.catalog, Arc::clone(live.database()));
+        self.follow_rules(read).await
     }
 
     /// Settle the boot's read of the live rules, whose generation the build
@@ -6527,7 +6545,7 @@ where
             crate::rules::BootRules::Unplannable { changed, database } => {
                 let refused = {
                     let mut materializer = self.materializer.lock().await;
-                    materializer.follow_grants(&*database);
+                    materializer.follow_grants(&database);
                     materializer.rules_reach(&changed)
                 };
                 self.refuse_rules_tables(&refused).await
@@ -6674,8 +6692,8 @@ where
 
     async fn refuse_rules_tables(&self, tables: &[String]) -> Result<(), SessionError> {
         for name in tables {
-            if let Some(table) = subql::catalog_helpers::table_id_for_name::<Postgres, _>(
-                &*self.catalog,
+            if let Some(table) = subql::catalog_helpers::table_id_for_name::<Postgres>(
+                &self.catalog,
                 sql_traits::structs::TargetName::new(name, true),
             ) {
                 self.refuse_table(table, Vec::new()).await?;
@@ -10316,7 +10334,7 @@ where
         for table_id in tables {
             let catalog = self.catalog.as_ref();
             let (Some(table), Ok(key)) = (
-                subql::catalog_helpers::table_name::<Pg18, _>(catalog, table_id),
+                subql::catalog_helpers::table_name::<Pg18>(catalog, table_id),
                 subql::catalog_helpers::primary_key_columns(catalog, table_id),
             ) else {
                 continue;
@@ -11437,6 +11455,9 @@ where
         let seed = match terms {
             [] => Self::caller_seed(principal),
             all => {
+                for term in all {
+                    subject_column(term)?;
+                }
                 let reads_identity = all
                     .iter()
                     .any(|term| caller_of(term) == TermCaller::Identity);
@@ -11480,7 +11501,7 @@ where
                         .term_seed(
                             &membership.seed_sql,
                             &membership.member_table.name,
-                            &membership.member_subject,
+                            &subject_column(term)?.column,
                             &member_keys,
                             principal,
                         )
@@ -11543,7 +11564,7 @@ where
     /// Translate and register one subscription, seeding a membership term.
     ///
     /// A filter naming no term registers as before. A term is seeded per R27:
-    /// every subject the caller holds typed at `member_subject`'s own catalog
+    /// every subject the caller holds typed at the subject column's own catalog
     /// kind and the values read from the membership table as the caller,
     /// each value row under the subject granting it. The materializer
     /// lock is held across the seed read and the register (decision 11), so
@@ -13872,6 +13893,8 @@ async fn flush<T: Transport>(
 }
 
 #[cfg(test)]
+mod drift_tests;
+#[cfg(test)]
 mod rebootstrap_tests;
 
 #[cfg(test)]
@@ -14015,34 +14038,24 @@ mod tests {
         );
     }
 
-    /// Membership tables must resolve by their bare name.
-    #[test]
-    fn a_membership_table_its_bare_name_misses_is_refused() {
-        const DOCS: &str = "CREATE ROLE authenticated;
-            CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);
-            GRANT USAGE ON SCHEMA public TO authenticated;
-            GRANT SELECT ON docs TO authenticated;";
-        const ORG: &str = "CREATE SCHEMA org;
-            CREATE TABLE org.project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (project_id, user_id));
-            GRANT USAGE ON SCHEMA org TO authenticated;
-            GRANT SELECT ON org.project_members TO authenticated;";
-        const PUBLIC: &str = "CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (project_id, user_id));
-            GRANT SELECT ON project_members TO authenticated;";
-        const ORG_FIRST: &str = "SET search_path TO org, public;";
+    /// The terms `filter` describes over the `docs` of `ddl`, and the
+    /// membership tables they watch.
+    fn member_tables(
+        ddl: &str,
+        filter: &str,
+    ) -> (
+        Vec<super::TermDescription>,
+        Result<std::sync::Arc<[super::MemberTable]>, SubscribeRefusal>,
+    ) {
         const READER: &str = "app_reader";
-        let term = |column: &str, member_table: &str| {
-            format!(
-                "{column} IN (SELECT project_id FROM {member_table} WHERE user_id = current_app_user())"
-            )
-        };
-        let member_tables = |ddl: &str, filter: &str| {
-            let deployment = connetto_translate::deployment::<String>(
-                READER,
-                connetto_core::KindRoles::defaults(),
-                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
-            )
-            .expect("the deployment holds");
-            let materializer = crate::materializer::Materializer::builder(ddl)
+        let deployment = connetto_translate::deployment::<String>(
+            READER,
+            connetto_core::KindRoles::defaults(),
+            connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+        )
+        .expect("the deployment holds");
+        let materializer =
+            crate::materializer::Materializer::builder(connetto_test_harness::catalog(ddl))
                 .with_deployment(deployment)
                 .with_caller(
                     crate::materializer::CallerMappings::of::<String>(
@@ -14054,30 +14067,79 @@ mod tests {
                 )
                 .build()
                 .expect("the catalog parses");
-            let pg_sql = materializer
-                .translate_subscription(&format!("SELECT * FROM docs WHERE {filter}"), None)
-                .expect("the caller function reverse translates")
-                .sql;
-            let terms = materializer
-                .describe_terms(
-                    1,
-                    crate::materializer::RequestCaller {
-                        kind: connetto_core::CallerKind::Authenticated,
-                        request: &subql::rlsish::Request {
-                            role: connetto_core::KindRoles::defaults()
-                                .role(connetto_core::CallerKind::Authenticated)
-                                .into(),
-                            settings: std::collections::BTreeMap::default(),
-                        },
+        let pg_sql = materializer
+            .translate_subscription(&format!("SELECT * FROM docs WHERE {filter}"), None)
+            .expect("the caller function reverse translates")
+            .sql;
+        let terms = materializer
+            .describe_terms(
+                1,
+                crate::materializer::RequestCaller {
+                    kind: connetto_core::CallerKind::Authenticated,
+                    request: &subql::rlsish::Request {
+                        role: connetto_core::KindRoles::defaults()
+                            .role(connetto_core::CallerKind::Authenticated)
+                            .into(),
+                        settings: std::collections::BTreeMap::default(),
                     },
-                    &pg_sql,
-                    &[],
-                    None,
-                    Vec::new(),
-                )
-                .expect("the membership term describes");
-            let member_tables = super::member_tables_of(&terms, materializer.catalog());
-            (terms.len(), member_tables)
+                },
+                &pg_sql,
+                &[],
+                None,
+                Vec::new(),
+            )
+            .expect("the membership term describes");
+        let member_tables = super::member_tables_of(&terms, materializer.catalog());
+        (terms, member_tables)
+    }
+
+    /// A subject spanning two columns has no single column to watch.
+    #[test]
+    fn a_membership_subject_of_two_columns_is_refused() {
+        let subject = |column: &str| subql::term::TermSubjectColumn {
+            column: column.to_owned(),
+            kind: ScalarFamily::Uuid,
+            custom: None,
+        };
+        let term = super::TermDescription::Membership(subql::term::MembershipTermDescription {
+            pairs: Vec::new(),
+            member_table: subql::catalog_helpers::StoredTableName {
+                schema: Some("public".into()),
+                name: "project_members".into(),
+            },
+            dependencies: Vec::new(),
+            reads_clock: false,
+            member_subjects: vec![subject("namespace_id"), subject("user_id")],
+            caller: super::TermCaller::Identity,
+            seed_sql: String::new(),
+        });
+        let catalog = connetto_test_harness::catalog(
+            "CREATE TABLE project_members (project_id BIGINT NOT NULL, namespace_id UUID NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, namespace_id, user_id));",
+        );
+        assert!(matches!(
+            super::member_tables_of(&[term], &catalog),
+            Err(SubscribeRefusal::RowSubjects)
+        ));
+    }
+
+    /// Membership tables must resolve by their bare name.
+    #[test]
+    fn a_membership_table_its_bare_name_misses_is_refused() {
+        const DOCS: &str = "CREATE ROLE authenticated;
+            CREATE TABLE docs (id BIGINT PRIMARY KEY, project_id BIGINT NOT NULL);
+            GRANT USAGE ON SCHEMA public TO authenticated;
+            GRANT SELECT ON docs TO authenticated;";
+        const ORG: &str = "CREATE SCHEMA org;
+            CREATE TABLE org.project_members (project_id BIGINT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, user_id));
+            GRANT USAGE ON SCHEMA org TO authenticated;
+            GRANT SELECT ON org.project_members TO authenticated;";
+        const PUBLIC: &str = "CREATE TABLE project_members (project_id BIGINT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (project_id, user_id));
+            GRANT SELECT ON project_members TO authenticated;";
+        const ORG_FIRST: &str = "SET search_path TO org, public;";
+        let term = |column: &str, member_table: &str| {
+            format!(
+                "{column} IN (SELECT project_id FROM {member_table} WHERE user_id = current_app_user())"
+            )
         };
         for (ddl, member_table, refused) in [
             (
@@ -14093,7 +14155,7 @@ mod tests {
             (
                 format!("{DOCS}\n{PUBLIC}\n{ORG_FIRST}\n{ORG}"),
                 "public.project_members",
-                "project_members",
+                "public.project_members",
             ),
         ] {
             match member_tables(&ddl, &term("project_id", member_table)).1 {
@@ -14112,7 +14174,7 @@ mod tests {
                 term("id", "project_members")
             ),
         );
-        assert_eq!(described, 2, "both terms describe");
+        assert_eq!(described.len(), 2, "both terms describe");
         let reached = reached.expect("the table the bare name reaches is watched");
         let [watched] = &reached[..] else {
             panic!("one membership table, got {reached:?}");
@@ -14343,6 +14405,79 @@ mod tests {
         assert!(matches!(refusal, SubscribeRefusal::Mistyped), "{refusal}");
     }
 
+    /// A term comparing `columns` of `kind` with `caller`.
+    fn caller_term(
+        caller: super::TermCaller,
+        columns: &[&str],
+        kind: ScalarFamily,
+    ) -> super::TermDescription {
+        super::TermDescription::Caller(subql::term::CallerTermDescription {
+            columns: columns
+                .iter()
+                .map(|column| subql::term::TermSubjectColumn {
+                    column: (*column).to_owned(),
+                    kind,
+                    custom: None,
+                })
+                .collect(),
+            caller,
+        })
+    }
+
+    /// One registration seeds its subjects at one kind, so a term comparing
+    /// them at another would admit nobody.
+    #[test]
+    fn terms_reading_one_side_at_two_kinds_are_refused() {
+        use super::{TermCaller, one_kind};
+
+        let terms = [
+            caller_term(TermCaller::Subjects, &["owner"], ScalarFamily::Uuid),
+            caller_term(TermCaller::Identity, &["author"], ScalarFamily::Uuid),
+            caller_term(TermCaller::Subjects, &["key"], ScalarFamily::String),
+        ];
+        assert!(matches!(
+            one_kind(&terms, TermCaller::Subjects),
+            Err(SubscribeRefusal::Mistyped)
+        ));
+        assert_eq!(
+            one_kind(&terms, TermCaller::Identity).expect("one term reads the identity"),
+            ScalarFamily::Uuid
+        );
+    }
+
+    /// A subject of several values, or one the request states as a row, has
+    /// no single value to seed, and a seed without it would admit nobody.
+    #[test]
+    fn a_term_naming_its_caller_by_a_row_is_refused() {
+        use super::{TermCaller, one_kind, subject_column};
+
+        let term = |caller, columns: &[&str]| caller_term(caller, columns, ScalarFamily::Uuid);
+        for (caller, columns) in [
+            (TermCaller::Rows, &["namespace_id", "id"][..]),
+            (TermCaller::Rows, &["id"]),
+            (TermCaller::Subjects, &["namespace_id", "id"]),
+            (TermCaller::Identity, &[]),
+        ] {
+            let term = term(caller, columns);
+            assert!(
+                matches!(subject_column(&term), Err(SubscribeRefusal::RowSubjects)),
+                "{term:?}"
+            );
+            assert!(
+                matches!(
+                    one_kind(core::slice::from_ref(&term), caller),
+                    Err(SubscribeRefusal::RowSubjects)
+                ),
+                "{term:?}"
+            );
+        }
+        let served = term(TermCaller::Subjects, &["owner"]);
+        assert_eq!(
+            subject_column(&served).expect("one column serves").column,
+            "owner"
+        );
+    }
+
     /// A page's rows come from a byte budget divided by the width Postgres
     /// predicts, so a table of wide rows pages smaller under the same budget.
     #[test]
@@ -14444,19 +14579,20 @@ mod tests {
             .await
             .expect("the pool builds even though it connects nowhere");
         let guard = Arc::new(RequestGuard::default());
-        let materializer = Materializer::builder(DDL)
+        let materializer = Materializer::builder(connetto_test_harness::catalog(DDL))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
             .build()
             .expect("build the materializer");
-        let policy = SessionPolicy::new(materializer.catalog(), None);
+        let policy = SessionPolicy::new(materializer.catalog().as_ref(), None);
         let manager = ManagerBuilder::new(
             materializer,
-            PgSnapshotSource::from_ddl(pool.clone(), DDL).expect("the snapshot source"),
+            PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(DDL))
+                .expect("the snapshot source"),
             policy,
             Arc::new(TestGrantChecker),
             PgReadConnector::with_session_setup(pool.clone()),
-            pg_write_target::<ConnettoDefaults>(pool, DDL).expect("build the write target"),
+            pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(DDL)),
         )
         .with_guard(guard.clone())
         .build();

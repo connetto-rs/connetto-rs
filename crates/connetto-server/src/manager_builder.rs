@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use connetto_core::traits::{ContentTicketSigner, HandshakeAuthority};
-use subql::ParserDB;
 use subql::backend::Pg18;
 use subql::visibility::PolicyReach;
 
@@ -45,7 +44,7 @@ where
     O: Oplog,
     S: ContentTicketSigner,
 {
-    materializer: Materializer<ParserDB, RuntimeWritableCatalog, C>,
+    materializer: Materializer<RuntimeWritableCatalog, C>,
     snapshot_source: Snap,
     auth: Auth,
     authority: Arc<dyn HandshakeAuthority>,
@@ -74,7 +73,7 @@ where
     /// oplog, the default counters, and the default per-session settings.
     #[must_use]
     pub fn new(
-        materializer: Materializer<ParserDB, RuntimeWritableCatalog, C>,
+        materializer: Materializer<RuntimeWritableCatalog, C>,
         snapshot_source: Snap,
         auth: Auth,
         authority: Arc<dyn HandshakeAuthority>,

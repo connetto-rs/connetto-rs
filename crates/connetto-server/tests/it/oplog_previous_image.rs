@@ -14,10 +14,9 @@
 use std::sync::Arc;
 
 use pg_walstream::{ChangeEvent, ColumnValue, Lsn, ReplicaIdentity, RowData};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Value;
 use subql::visibility::{EventRow, RowView};
-use subql::{ParserDB, PgChangeEvent, PgCommitPosition, PgLsn, PgXid};
+use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgXid};
 
 const SCHEMA: &str = "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT NOT NULL);";
 
@@ -36,7 +35,7 @@ fn row_data(columns: &[(&str, &str)]) -> RowData {
 /// the key alone would pass under exactly the configuration this phase refuses.
 #[test]
 fn the_reconnect_log_round_trips_the_row_as_it_was() {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("catalog");
+    let catalog = connetto_test_harness::catalog(SCHEMA);
     let event = ChangeEvent::update(
         "public",
         "notes",

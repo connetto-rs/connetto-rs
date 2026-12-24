@@ -98,7 +98,8 @@ async fn server(fixture: &Fixture) -> Server {
     // inside `spawn_server` (R77 decision 11).
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot =
-        PgSnapshotSource::from_ddl(writer.clone(), &engine_ddl).expect("snapshot source");
+        PgSnapshotSource::new(writer.clone(), connetto_test_harness::catalog(&engine_ddl))
+            .expect("snapshot source");
     let auth = super::support::shipped_auth(fixture, PG_DDL, POLICIES).await;
     spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())

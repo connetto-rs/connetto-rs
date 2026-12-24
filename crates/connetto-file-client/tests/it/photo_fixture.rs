@@ -232,8 +232,11 @@ pub async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Serve
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).
     let engine_ddl = engine_ddl(PG_DDL);
-    let snapshot =
-        PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl).expect("snapshot source");
+    let snapshot = PgSnapshotSource::new(
+        writer_pool.clone(),
+        connetto_test_harness::catalog(&engine_ddl),
+    )
+    .expect("snapshot source");
     let auth = HarnessAuth::from_documents(PG_DDL, "", writer_pool.clone());
     spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())

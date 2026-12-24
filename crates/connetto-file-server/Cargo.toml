@@ -47,8 +47,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
-# Container-backed Postgres for DB integration tests.
-testcontainers = { version = "0.28", features = ["http_wait_plain", "watchdog"] }
+# The pool of PostgreSQL 18 clusters each DB integration test leases one of.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "test-support"] }
 # object_store local filesystem is always available without a feature flag.
 object_store = { version = "0.11" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

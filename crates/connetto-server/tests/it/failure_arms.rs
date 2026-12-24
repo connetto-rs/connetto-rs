@@ -24,13 +24,13 @@ use connetto_core::traits::IncomingFrame;
 use connetto_server::{
     AbuseConfig, FailedAuthorization, ManagerBuilder, Materializer, Oplog, OplogConfig, PgOplog,
     PgReadConnector, PgSnapshotSource, Position, ReconnectEvent, ReconnectPolicy, RequestGuard,
-    ResumePoint, RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits,
-    TimelineHistory, loopback, pg_write_target,
+    RuntimeWritableCatalog, SessionManager, ThrottleConfig, TierLimits, TimelineHistory, loopback,
+    pg_write_target,
 };
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{
-    Client, ConnettoDefaults, Fixture, HarnessAuth, OPLOG_MAJOR, PUBLICATION, SLOT, Server,
-    ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
+    Client, ConnettoDefaults, Fixture, HarnessAuth, OPLOG_MAJOR, PUBLICATION, Server, ServerConfig,
+    engine_ddl, pool_for, spawn_server, with_user,
 };
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
@@ -40,10 +40,9 @@ use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value as WireValue};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Pg18;
 use subql::visibility::VisibilityPolicy;
-use subql::{ParserDB, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig, PgXid};
+use subql::{PgCommitPosition, PgLsn, PgXid};
 use tracing::Instrument;
 
 use crate::owner_policy::OwnerPolicy;
@@ -119,17 +118,18 @@ where
     // catalog the ingest does (R77 decision 11).
     let engine_ddl = engine_ddl(schema_ddl);
     ManagerBuilder::new(
-        Materializer::builder(&engine_ddl)
+        Materializer::builder(connetto_test_harness::catalog(&engine_ddl))
             .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(pool.clone(), &engine_ddl).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(&engine_ddl))
+            .expect("snapshot source"),
         auth,
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<ConnettoDefaults>(pool, &engine_ddl).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(&engine_ddl)),
     )
     .with_guard(guard())
     .with_oplog(oplog)
@@ -170,18 +170,7 @@ where
     let retries = Arc::clone(retries);
     let in_place = Arc::clone(in_place);
     tokio::spawn(async move {
-        let connect = |resume: ResumePoint| {
-            let url = stream_url.clone();
-            let ddl = ddl.clone();
-            async move {
-                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
-                    .map_err(|err| format!("catalog: {err:?}"))?;
-                let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
-                PgStreamingCdcSource::connect(config, catalog)
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        };
+        let connect = |resume| crate::change_stream(stream_url.clone(), ddl.clone(), resume);
         let policy = ReconnectPolicy::new()
             .with_initial_backoff(Duration::from_millis(50))
             .with_max_backoff(Duration::from_millis(200))
@@ -283,7 +272,7 @@ async fn a_withdrawal_after_a_primary_key_change_uses_the_old_key() {
         .await;
     client.subscribe("notes", "SELECT * FROM notes").await;
 
-    let applier = Materializer::builder(&engine_ddl(PG))
+    let applier = Materializer::builder(connetto_test_harness::catalog(&engine_ddl(PG)))
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .build()
         .expect("build applier");
@@ -400,7 +389,7 @@ async fn a_withdrawal_from_a_wire_unencodable_old_value_must_not_kill_the_stream
     client.subscribe("instants", "SELECT * FROM instants").await;
     client.subscribe("notes", "SELECT * FROM notes").await;
 
-    let applier = Materializer::builder(&engine_ddl(INSTANTS_PG))
+    let applier = Materializer::builder(connetto_test_harness::catalog(&engine_ddl(INSTANTS_PG)))
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .build()
         .expect("build applier");
@@ -634,7 +623,7 @@ async fn an_unencodable_event_must_refuse_the_subscriber_on_catchup() {
     // The catchup owes the client the note's later row and the refusal of
     // the subscription the unencodable event matched. The replica starts
     // empty, since the client's snapshots were.
-    let applier = Materializer::builder(&engine_ddl(INSTANTS_PG))
+    let applier = Materializer::builder(connetto_test_harness::catalog(&engine_ddl(INSTANTS_PG)))
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .build()
         .expect("build applier");
@@ -794,7 +783,7 @@ async fn flip_stack(fixture: &Fixture) -> Server {
     // materializer's (R77 decision 11).
     let snapshot_ddl = engine_ddl(FLIP_DDL);
 
-    let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(
+    let rules = connetto_test_harness::document_rules::<ConnettoDefaults>(
         connetto_translate::Documents::new(
             FLIP_DDL,
             &FLIP_POLICY_STATEMENTS.join(";\n"),
@@ -806,9 +795,12 @@ async fn flip_stack(fixture: &Fixture) -> Server {
     let authorization =
         connetto_server::Authorization::new(&rules, reader.clone()).expect("authorization");
 
-    let snapshot = PgSnapshotSource::from_ddl(reader.clone(), &snapshot_ddl)
-        .expect("snapshot source")
-        .with_publication(PUBLICATION);
+    let snapshot = PgSnapshotSource::new(
+        reader.clone(),
+        connetto_test_harness::catalog(&snapshot_ddl),
+    )
+    .expect("snapshot source")
+    .with_publication(PUBLICATION);
     let config = ServerConfig::new(FLIP_DDL, fixture.admin_url())
         .with_policies(FLIP_POLICY_STATEMENTS.join(";\n"))
         .with_deployment(rules.deployment().clone(), Some(caller_mapping()))
@@ -974,7 +966,7 @@ async fn flip_scenario(label: &str, statements: &[FlipStatement]) {
 
     // The same engine catalog the server classifies with, so the patch's
     // table numbers line up with the replica's (R77 decision 11).
-    let applier = Materializer::builder(&engine_ddl(FLIP_DDL))
+    let applier = Materializer::builder(connetto_test_harness::catalog(&engine_ddl(FLIP_DDL)))
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .build()
         .expect("build the applier");

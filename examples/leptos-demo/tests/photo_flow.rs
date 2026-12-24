@@ -71,7 +71,7 @@ use web_sys::{BroadcastChannel, DedicatedWorkerGlobalScope, MessageEvent};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
-const AUTH_PROVIDER: &str = "dev-idp";
+const AUTH_PROVIDER: &str = "dev_idp";
 const AUTH_USERNAME: &str = "startup";
 
 const SUITE_LOCK_ALIGN: &str = "connetto-leptos-photo-suite-align";

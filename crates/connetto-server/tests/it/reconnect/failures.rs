@@ -160,7 +160,7 @@ async fn expect_patches_before_truncate(
 }
 
 async fn expect_recovered_orders(client: &mut LoopbackTransport, events: &[PgChangeEvent]) {
-    let applier = Materializer::builder(PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build applier");
     let mut replica = client_replica();

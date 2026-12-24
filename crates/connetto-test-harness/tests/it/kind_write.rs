@@ -43,7 +43,9 @@ async fn a_write_applies_as_the_callers_kind_role() {
     ))
     .await;
     let engine_ddl = engine_ddl(PG_DDL);
-    let snapshot = PgSnapshotSource::from_ddl(admin.clone(), &engine_ddl).expect("snapshot source");
+    let snapshot =
+        PgSnapshotSource::new(admin.clone(), connetto_test_harness::catalog(&engine_ddl))
+            .expect("snapshot source");
     let auth = HarnessAuth::from_documents(PG_DDL, "", admin.clone());
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())

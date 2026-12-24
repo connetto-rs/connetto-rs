@@ -49,7 +49,7 @@ fn ids_in(patchset_zstd: &[u8]) -> Vec<i32> {
         .expect("replica ddl");
     // The one catalog the server classifies with, so the patch's table
     // numbers line up with the replica's (R77 decision 11).
-    Materializer::builder(&engine_ddl(PG_DDL))
+    Materializer::builder(connetto_test_harness::catalog(&engine_ddl(PG_DDL)))
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .build()
         .expect("applier")
@@ -104,8 +104,11 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
             .with_replication(["notes"]),
         // The one catalog the server parts read, the way the harness appends
         // it inside `spawn_server` (R77 decision 11).
-        PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl(PG_DDL))
-            .expect("snapshot source"),
+        PgSnapshotSource::new(
+            writer_pool.clone(),
+            connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
+        )
+        .expect("snapshot source"),
         HarnessAuth::from_documents(PG_DDL, POLICIES, writer_pool.clone()),
         writer_pool,
         fixture.admin().clone(),

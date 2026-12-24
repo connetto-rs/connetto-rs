@@ -60,16 +60,24 @@ async fn manager(fixture: &Fixture, credits: u32) -> (CheckpointManager, Cursor)
     .await;
     let cursor = Arc::new(OnceLock::new());
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL).build().expect("materializer"),
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
+            .build()
+            .expect("materializer"),
         SnapshotAtLogPosition {
-            inner: connetto_server::PgSnapshotSource::from_ddl(reader, PG_DDL)
-                .expect("RLS snapshot source"),
+            inner: connetto_server::PgSnapshotSource::new(
+                reader,
+                connetto_test_harness::catalog(PG_DDL),
+            )
+            .expect("RLS snapshot source"),
             cursor: Arc::clone(&cursor),
         },
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_oplog(InMemoryOplog::default())
     .with_session(SessionConfig::new().with_initial_credits(credits))

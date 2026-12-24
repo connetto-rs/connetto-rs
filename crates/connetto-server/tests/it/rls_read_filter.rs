@@ -15,8 +15,8 @@ use diesel::ExpressionMethods as _;
 use diesel_async::RunQueryDsl;
 use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use subql::backend::{Postgres, Value};
+use subql::catalog_helpers;
 use subql::visibility::{Verdict, VisibilityPolicy};
-use subql::{ParserDB, catalog_helpers};
 
 const CATALOG_DDL: &str = "\
 CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, body TEXT);\
@@ -99,12 +99,14 @@ impl Judge {
     async fn new(fixture: &Fixture) -> Self {
         fixture.setup(&[CATALOG_DDL, POLICIES]).await;
         fixture.setup_roles(FIXTURE_ROLES).await;
-        let rules = Rules::of::<String, ConnettoDefaults>(connetto_translate::Documents::new(
-            CATALOG_DDL,
-            POLICIES,
-            FIXTURE_ROLES,
-            FIXTURE_READER,
-        ))
+        let rules = connetto_test_harness::document_rules::<ConnettoDefaults>(
+            connetto_translate::Documents::new(
+                CATALOG_DDL,
+                POLICIES,
+                FIXTURE_ROLES,
+                FIXTURE_READER,
+            ),
+        )
         .expect("fixture rules");
         let watchers = WatcherContext::new(
             rules.catalog_arc().as_ref(),
@@ -128,8 +130,8 @@ impl Judge {
             session_id: SessionId::from_token_hash(user),
             bot_list: None,
         }));
-        let catalog: Arc<ParserDB> = self.rules.catalog_arc();
-        let table_id = catalog_helpers::table_id::<Postgres, _>(catalog.as_ref(), table)
+        let catalog: Arc<subql::PgDieselDatabase> = self.rules.catalog_arc();
+        let table_id = catalog_helpers::table_id::<Postgres>(catalog.as_ref(), table)
             .expect("the table is in the catalog");
         let row = ValuesRow::new(catalog.as_ref(), table_id, cells);
         let watchers = [self.watchers.watcher(Arc::new(principal))];

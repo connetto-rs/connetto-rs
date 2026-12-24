@@ -1,0 +1,61 @@
+---
+name: Demo artifacts
+
+# Runs the translation step once for the calling run, whose later jobs build
+# and serve the demos from the files it uploads.
+"on":
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  translate:
+    name: Translate the demo deployment
+    # Only pushes and same-repository pull requests may reach the self-hosted
+    # runners on emi. The step holds up to 14 GiB, which only the heavy scale
+    # set and GitHub's runner have.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.LINUX_HEAVY || 'ubuntu-26.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Restore cargo downloads
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: dl-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && format('dl-{0}-', runner.os) || '' }}
+
+      - name: Install stable toolchain
+        uses: $/.github/actions/install-rust
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y libdbus-1-dev libpq-dev pkg-config
+
+      - uses: $/.github/actions/native-postgres
+
+      - name: Run the translation step
+        run: cargo +stable run --profile testfast -p connetto-demo-tools --bin demo-schema -- artifacts
+
+      # GitHub's store on every runner, since the files are small and the jobs
+      # reading them run on both kinds.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
+          retention-days: 1
+          if-no-files-found: error

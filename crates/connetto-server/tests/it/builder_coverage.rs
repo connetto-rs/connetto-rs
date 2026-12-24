@@ -24,7 +24,7 @@ use connetto_schema_sync::connetto_sync_events;
 use connetto_server::audit::{AuthOp, SyncOp};
 use connetto_server::builder::{
     BuildError, ContentBuildError, ContentSettings, Database, OidcProvider, ServeError,
-    ServerBuilder, ServerParts, ServerSchema, StoreSpec, TokenKeys,
+    ServerBuilder, ServerParts, StoreSpec, TokenKeys,
 };
 use connetto_server::defaults::auth_events;
 use connetto_server::device_cert::DeviceCertConfig;
@@ -52,7 +52,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::Instrument;
 
 use super::lifecycle::{
-    BOUND, admin_pool, builder_over, live_session, live_session_as, next_control, wait_ready,
+    BOUND, admin_pool, builder_over, fixture_artifact, live_session, live_session_as, next_control,
+    wait_ready,
 };
 use super::logging::{record_logged, with_capture};
 use connetto_test_harness::server_fixture::{
@@ -108,29 +109,6 @@ fn builder_schema(
     pg_policies: &str,
     writable: &str,
 ) -> ServerBuilder {
-    builder_with(
-        fixture,
-        port,
-        idp,
-        ServerSchema::new(
-            pg_ddl.to_owned(),
-            pg_policies.to_owned(),
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-        writable,
-    )
-}
-
-/// [`builder_schema`] over a whole `schema`, for a test that declares more of
-/// it than its documents.
-fn builder_with(
-    fixture: &Fixture,
-    port: u16,
-    idp: &MockOauth,
-    schema: ServerSchema,
-    writable: &str,
-) -> ServerBuilder {
     let url = fixture.admin_url().to_owned();
     let reader = with_user_url(&url, "app_reader", "app_reader");
     let keys = TempDir::new().expect("a key dir");
@@ -148,12 +126,16 @@ fn builder_with(
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
     );
-    let mut builder = ServerBuilder::new(Database::new(url, reader), schema, token)
-        .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
-        .slot(SLOT)
-        .publication(PUBLICATION)
-        .oidc_providers(vec![provider])
-        .writable(RuntimeWritableCatalog::builder().writable(writable).build());
+    let mut builder = ServerBuilder::new(
+        Database::new(url, reader),
+        fixture_artifact(pg_ddl, pg_policies),
+        token,
+    )
+    .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
+    .slot(SLOT)
+    .publication(PUBLICATION)
+    .oidc_providers(vec![provider])
+    .writable(RuntimeWritableCatalog::builder().writable(writable).build());
     if let Some(certificate) = idp.root_certificate() {
         builder = builder.identity_provider_root_certificate(certificate.to_vec());
     }
@@ -1631,33 +1613,25 @@ async fn a_slot_recreated_past_the_log_trims_the_log_at_boot() {
     handle.shutdown().await;
 }
 
-async fn build_owned_with(policies: &str) -> Result<ServerParts, BuildError> {
-    let fixture = Fixture::acquire().await;
-    let pool = admin_pool(&fixture).await;
-    let idp = MockOauth::start().await;
-    let user_id =
-        connetto_server::authn::identity::deterministic_uuid(idp.issuer(), "e2e-user").to_string();
-    seed_owned_rls(&pool, &fixture, &user_id).await;
-    fixture.start_replication(&["owned"]).await;
-    fixture.provision_auth_tables().await;
-    let builder = builder_schema(&fixture, 0, &idp, OWNED_PG_DDL, policies, "owned");
-    Box::pin(builder.build()).await
-}
-
-/// A recursive policy refuses replica construction.
-#[tokio::test]
-async fn a_replica_refusal_stops_the_build() {
-    let _keyring = isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
+/// A recursive policy refuses the translation step.
+#[test]
+fn a_replica_refusal_stops_the_translation_step() {
     let policies = format!(
         "{OWNED_POLICIES}\nCREATE POLICY owned_self ON owned FOR SELECT \
          USING (EXISTS (SELECT 1 FROM owned o WHERE o.id = owned.id));"
     );
-    let built = build_owned_with(&policies).await;
-    let err = refused(built, "a self-referential policy refuses");
+    let refused = connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            OWNED_PG_DDL,
+            &policies,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+    )
+    .expect_err("a self-referential policy refuses");
     assert!(
-        matches!(err, BuildError::Schema(_)),
-        "the replica translation refuses: {err:?}"
+        matches!(refused, connetto_translate::SchemaError::Translate(_)),
+        "the replica translation refuses: {refused:?}"
     );
 }
 
@@ -1674,12 +1648,7 @@ fn unreachable_builder() -> ServerBuilder {
             "postgres://connetto:connetto@127.0.0.1:1/connetto",
             "postgres://connetto:connetto@127.0.0.1:1/connetto",
         ),
-        ServerSchema::new(
-            T_DDL,
-            "",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        fixture_artifact(T_DDL, ""),
         token,
     )
 }
@@ -1695,6 +1664,30 @@ async fn no_providers_refuses_the_build_before_anything_runs() {
     assert!(
         matches!(err, BuildError::NoProviders),
         "the refusal names the absence: {err}"
+    );
+}
+
+/// The served catalog is read from the live database, so a database nothing
+/// listens on refuses the build with the connection's own error.
+#[tokio::test]
+async fn an_unreachable_database_refuses_the_build() {
+    let github = OAuthProvider::new(OAuthProviderConfig::github(
+        "github",
+        "github-client",
+        "https://app.example/auth/callback",
+    ))
+    .expect("build the GitHub provider");
+    let builder = unreachable_builder().identity_provider(Arc::new(github));
+    let err = refused(
+        Box::pin(builder.build()).await,
+        "an unreachable database is a refusal",
+    );
+    assert!(
+        matches!(
+            err,
+            BuildError::Served(connetto_server::served::ServedCatalogError::Connect(_))
+        ),
+        "the refusal names the connection: {err}"
     );
 }
 
@@ -1834,12 +1827,7 @@ async fn a_zero_pool_or_an_overrun_reserve_refuses_before_anything_starts() {
                 "postgres://connetto:connetto@127.0.0.1:1/connetto",
                 "postgres://connetto:connetto@127.0.0.1:1/connetto",
             ),
-            ServerSchema::new(
-                T_DDL,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
+            fixture_artifact(T_DDL, ""),
             token,
         )
         .oidc_providers(vec![OidcProvider::Generic(OidcProviderConfig::new(

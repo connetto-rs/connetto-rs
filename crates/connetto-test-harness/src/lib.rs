@@ -41,7 +41,7 @@ use subql::visibility::{
 use subql::{ColumnId, TableId};
 use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgStreamingConfig, PgXid};
 use testcontainers::core::logs::LogFrame;
-use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor};
+use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -76,9 +76,8 @@ mod mock_oauth_tls;
 pub use mock_oauth_tls::{loopback_tls_front, mock_oauth_http_client};
 mod container_slot;
 pub use container_slot::{CONTAINER_SLOTS, ContainerSlot, container_slot};
-mod native;
-use native::NativeCluster;
-pub use native::{POSTGRES_BIN_VAR, POSTGRES_TEMPLATE_VAR};
+mod cluster;
+pub use cluster::{LeasedCluster, OWNER, artifact, artifact_over, catalog, run_step};
 
 pub use roster::{RosterAuth, WITHHELD_ID, served_tables};
 
@@ -174,15 +173,9 @@ pub const fn issue_writer() -> WriterRequest {
 
 /// The images a fixture starts, pinned rather than floating: a test that cannot
 /// say which server it ran against proves less than it appears to.
-const POSTGRES_IMAGE: &str = "postgres";
-const POSTGRES_TAG: &str = "16";
 const MOCK_OAUTH_IMAGE: &str = "ghcr.io/navikt/mock-oauth2-server";
 const MOCK_OAUTH_TAG: &str = "6.0.2";
 
-const POSTGRES_PORT: u16 = 5432;
-/// Where a second cluster inside a restorable fixture's container listens, so a
-/// test can restore a backup beside the cluster it was taken from.
-const SPARE_PORT: u16 = 5433;
 const MOCK_OAUTH_PORT: u16 = 8080;
 const MOCK_OAUTH_ISSUER_ID: &str = "default";
 /// Where a provider serving TLS reads its keystore in its container.
@@ -198,10 +191,6 @@ pub const MOCK_OAUTH_CLIENT_SECRET: &str = "connetto-secret";
 /// The provider's `JSON_CONFIG`, shared with the CI action that starts it
 /// without Docker.
 const MOCK_OAUTH_CONFIG: &str = include_str!("../mock-oauth-config.json");
-
-/// What Postgres logs once it serves. The temporary server `initdb` runs logs
-/// the same line to stdout first, so the wait watches stderr alone.
-const POSTGRES_READY: &str = "database system is ready to accept connections";
 
 /// Marks every container this harness starts, and records the second it
 /// started, so the sweep can tell one an killed test abandoned from one a
@@ -1021,52 +1010,33 @@ pub struct Fixture {
     admin: Pool<AsyncPgConnection>,
     /// Held to keep the database alive.
     postgres: Cluster,
-    /// The admin conninfo on the mapped spare port, present on a restorable fixture only.
-    spare_url: Option<String>,
     _shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
     _exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
 }
 
 /// What keeps a fixture's Postgres alive.
 enum Cluster {
-    /// A container, the target of [`Fixture::shell`] inside it, dropped before the slot that admitted it.
-    Container {
-        container: Box<ContainerAsync<GenericImage>>,
-        _slot: ContainerSlot,
-    },
-    /// A cluster started as plain processes, see [`native::POSTGRES_BIN_VAR`],
-    /// the target of [`Fixture::shell`] with its own programs.
-    Native { cluster: NativeCluster },
+    /// A cluster of the pool, the target of [`Fixture::shell`].
+    Leased(LeasedCluster),
     /// A cluster something else started and keeps running.
     Running,
 }
 
 impl Fixture {
-    /// Start this test's own `Postgres` and create the writer tables.
-    ///
-    /// The cluster is a container, or where [`native::POSTGRES_BIN_VAR`] and
-    /// [`native::POSTGRES_TEMPLATE_VAR`] are set a copy of the template
-    /// started as the fixture's own.
+    /// Lease this test's own `Postgres` from the pool and create the writer tables.
     ///
     /// # Panics
     ///
-    /// Panics when the Docker daemon is unreachable, when the container host address or mapped port cannot be resolved, or when writer provisioning fails, all of which are test setup failures.
+    /// Panics when no cluster comes free or writer provisioning fails, both test setup failures.
     pub async fn acquire() -> Self {
         let scope = COUNTER_SCOPE.read().await;
-        Self::acquire_with(Some(scope), None, false).await
+        Self::acquire_with(Some(scope), None).await
     }
 
     /// Start a fixture isolated from shared fixtures for process-global counter measurements.
     pub async fn acquire_exclusive() -> Self {
         let scope = COUNTER_SCOPE.write().await;
-        Self::acquire_with(None, Some(scope), false).await
-    }
-
-    /// Start a fixture whose container also publishes port 5433, where a test restores a backup
-    /// as a second cluster ([`Self::spare_url`]) using the tools [`Self::shell`] reaches.
-    pub async fn acquire_restorable() -> Self {
-        let scope = COUNTER_SCOPE.read().await;
-        Self::acquire_with(Some(scope), None, true).await
+        Self::acquire_with(None, Some(scope)).await
     }
 
     /// A fixture over an existing PostgreSQL cluster with `wal_level=logical`.
@@ -1076,20 +1046,12 @@ impl Fixture {
     /// Panics when the cluster does not answer or writer provisioning fails, both setup failures.
     pub async fn on_cluster(admin_url: &str) -> Self {
         let scope = COUNTER_SCOPE.read().await;
-        Self::provisioned(
-            admin_url.to_owned(),
-            Cluster::Running,
-            None,
-            Some(scope),
-            None,
-        )
-        .await
+        Self::provisioned(admin_url.to_owned(), Cluster::Running, Some(scope), None).await
     }
 
     async fn acquire_with(
         shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
         exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
-        restorable: bool,
     ) -> Self {
         if let Some(directives) = std::env::var("CONNETTO_TEST_LOG")
             .ok()
@@ -1100,69 +1062,10 @@ impl Fixture {
                 .with_writer(std::io::stderr)
                 .try_init();
         }
-        if let Some(programs) = native::NativePrograms::from_lookup(|name| std::env::var_os(name)) {
-            assert!(
-                !restorable,
-                "a restorable fixture needs the container's spare cluster and shell"
-            );
-            return Self::on_native(&programs, shared_counter_scope, exclusive_counter_scope).await;
-        }
-        let slot = container_slot().await.expect("a container slot");
-        sweep_abandoned_containers();
-        let mut image = GenericImage::new(POSTGRES_IMAGE, POSTGRES_TAG)
-            .with_exposed_port(POSTGRES_PORT.tcp())
-            .with_wait_for(WaitFor::message_on_stderr(POSTGRES_READY));
-        if restorable {
-            image = image.with_exposed_port(SPARE_PORT.tcp());
-        }
-        let request = image
-            .with_env_var("POSTGRES_PASSWORD", "postgres")
-            .with_cmd(["-c", "wal_level=logical", "-c", "fsync=off"])
-            .with_labels(container_labels("postgres"))
-            .with_startup_timeout(STARTUP_TIMEOUT);
-        let postgres = start_logged(request, "postgres").await;
-        let host = postgres.get_host().await.expect("the docker host");
-        let port = postgres
-            .get_host_port_ipv4(POSTGRES_PORT.tcp())
-            .await
-            .expect("the mapped postgres port");
-        let spare_url = if restorable {
-            let spare = postgres
-                .get_host_port_ipv4(SPARE_PORT.tcp())
-                .await
-                .expect("the mapped spare port");
-            Some(format!(
-                "postgres://postgres:postgres@{host}:{spare}/postgres"
-            ))
-        } else {
-            None
-        };
-        let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+        let cluster = LeasedCluster::lease().await;
         Self::provisioned(
-            admin_url,
-            Cluster::Container {
-                container: Box::new(postgres),
-                _slot: slot,
-            },
-            spare_url,
-            shared_counter_scope,
-            exclusive_counter_scope,
-        )
-        .await
-    }
-
-    /// A fixture on a cluster of its own copied from `programs`' template.
-    pub(crate) async fn on_native(
-        programs: &native::NativePrograms,
-        shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
-        exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
-    ) -> Self {
-        let template = native::primed_template(&programs.bin, &programs.template).await;
-        let cluster = NativeCluster::start(&programs.bin, &template).await;
-        Self::provisioned(
-            cluster.admin_url(),
-            Cluster::Native { cluster },
-            None,
+            cluster.admin_url().to_owned(),
+            Cluster::Leased(cluster),
             shared_counter_scope,
             exclusive_counter_scope,
         )
@@ -1173,7 +1076,6 @@ impl Fixture {
     async fn provisioned(
         admin_url: String,
         postgres: Cluster,
-        spare_url: Option<String>,
         shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
         exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
     ) -> Self {
@@ -1185,64 +1087,32 @@ impl Fixture {
             admin_url,
             admin,
             postgres,
-            spare_url,
             _shared_counter_scope: shared_counter_scope,
             _exclusive_counter_scope: exclusive_counter_scope,
         }
     }
 
-    /// Run a `bash` script against the fixture's own cluster and return its
-    /// standard output, inside the container as the `postgres` user, or for a
-    /// native cluster with the programs beside its `pg_ctl` and `PGHOST`,
-    /// `PGPORT` and `PGUSER` naming it. `DUMP_DIR` names a directory only this
-    /// cluster uses, `/tmp` inside the container.
+    /// Run a script against the fixture's own cluster, as
+    /// [`LeasedCluster::shell`] runs it.
     ///
     /// # Panics
     ///
-    /// Panics when the fixture runs over a cluster it did not start, when the
-    /// script cannot start, or when it exits nonzero, printing the script's
-    /// standard error.
+    /// As [`LeasedCluster::shell`] and [`Self::cluster`].
     pub async fn shell(&self, script: &str) -> String {
-        let (code, stdout, stderr) = match &self.postgres {
-            Cluster::Container {
-                container: postgres,
-                ..
-            } => {
-                let exported = format!("export DUMP_DIR=/tmp\n{script}");
-                let mut run = postgres
-                    .exec(
-                        ExecCommand::new([
-                            "gosu", "postgres", "bash", "-euo", "pipefail", "-c", &exported,
-                        ])
-                        .with_cmd_ready_condition(CmdWaitFor::exit()),
-                    )
-                    .await
-                    .unwrap_or_else(|err| panic!("starting `{script}` in the container: {err}"));
-                let stdout = run.stdout_to_vec().await.expect("read the script's stdout");
-                let stderr = run.stderr_to_vec().await.expect("read the script's stderr");
-                let code = run.exit_code().await.expect("read the script's exit code");
-                (code, stdout, stderr)
-            }
-            Cluster::Native { cluster } => {
-                let output =
-                    cluster.shell(script).output().await.unwrap_or_else(|err| {
-                        panic!("starting `{script}` beside the cluster: {err}")
-                    });
-                (
-                    output.status.code().map(i64::from),
-                    output.stdout,
-                    output.stderr,
-                )
-            }
-            Cluster::Running => panic!("a shell needs a cluster the fixture started"),
-        };
-        assert_eq!(
-            code,
-            Some(0),
-            "`{script}` failed on the fixture's cluster: {}",
-            String::from_utf8_lossy(&stderr)
-        );
-        String::from_utf8(stdout).expect("the script printed UTF-8")
+        self.cluster().shell(script).await
+    }
+
+    /// The leased cluster the fixture runs on.
+    ///
+    /// # Panics
+    ///
+    /// When the fixture runs over a cluster it did not lease.
+    #[must_use]
+    pub fn cluster(&self) -> &LeasedCluster {
+        match &self.postgres {
+            Cluster::Leased(cluster) => cluster,
+            Cluster::Running => panic!("the fixture runs over a cluster it did not lease"),
+        }
     }
 
     /// Take the deployment's backup, the globals and a custom dump of the
@@ -1274,18 +1144,6 @@ impl Fixture {
                  -c \"SELECT 1 FROM pg_publication WHERE pubname = '{PUBLICATION}'\""
             ))
             .await;
-    }
-
-    /// The admin conninfo of the second cluster a restorable fixture's test starts on port 5433.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a fixture not acquired through [`Self::acquire_restorable`].
-    #[must_use]
-    pub fn spare_url(&self) -> &str {
-        self.spare_url
-            .as_deref()
-            .expect("only a restorable fixture publishes the spare port")
     }
 
     /// The admin pool. It bypasses RLS, so read-backs through it see every row.
@@ -1563,7 +1421,7 @@ impl HarnessAuth {
         documents: connetto_translate::Documents<'_>,
         pool: Pool<AsyncPgConnection>,
     ) -> Self {
-        let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(documents)
+        let rules = document_rules::<ConnettoDefaults>(documents)
             .expect("the fixture documents resolve to a policy generation");
         Self::shipped(
             connetto_server::Authorization::new(&rules, pool).expect("the fixture authorization"),
@@ -2009,6 +1867,32 @@ impl Server {
     }
 }
 
+/// The policy generation of the catalog `documents` compose for the
+/// deployment `D`, read off a scratch cluster.
+///
+/// # Errors
+///
+/// [`SetupError`](connetto_server::rules::SetupError) when the documents do
+/// not compose or declare no deployment.
+///
+/// # Panics
+///
+/// As [`catalog`].
+pub fn document_rules<D: connetto_server::schema::ConnettoSchema>(
+    documents: connetto_translate::Documents<'_>,
+) -> Result<connetto_server::rules::Rules, connetto_server::rules::SetupError> {
+    let ddl = connetto_server::schema::catalog::<D>(documents)
+        .map_err(|error| connetto_server::rules::SetupError::Catalog(error.to_string()))?;
+    let catalog = catalog(&ddl);
+    connetto_server::rules::Rules::of::<String>(
+        Arc::clone(&catalog),
+        catalog,
+        documents.reader_role(),
+        documents.kind_roles(),
+        documents.unset_settings(),
+    )
+}
+
 /// The default deployment's complete server catalog.
 #[must_use]
 pub fn engine_ddl(pg_ddl: &str) -> String {
@@ -2059,7 +1943,6 @@ pub async fn spawn_server(
         Box::pin(start_replication_on(&admin_pool, &table_refs)).await;
     }
     let engine_connector = PgReadConnector::with_session_setup(connector_pool.clone());
-    let base_ddl = engine_ddl(&pg_ddl);
     let materializer_ddl =
         connetto_server::schema::catalog::<ConnettoDefaults>(connetto_translate::Documents::new(
             &pg_ddl,
@@ -2068,7 +1951,8 @@ pub async fn spawn_server(
             &reader,
         ))
         .expect("fixture materializer catalog");
-    let mut materializer_builder = Materializer::builder(&materializer_ddl)
+    let served = catalog(&materializer_ddl);
+    let mut materializer_builder = Materializer::builder(Arc::clone(&served))
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .with_write_catalog(writable)
         .with_read_connector(engine_connector)
@@ -2080,8 +1964,7 @@ pub async fn spawn_server(
         materializer_builder = materializer_builder.with_caller(caller);
     }
     let materializer = materializer_builder.build().expect("build materializer");
-    let write =
-        pg_write_target::<ConnettoDefaults>(write_pool, &base_ddl).expect("build write target");
+    let write = pg_write_target::<ConnettoDefaults>(write_pool, Arc::clone(&served));
     let write = match kind_roles {
         Some(kind_roles) => write.with_kind_roles(kind_roles),
         None => write,
@@ -2093,8 +1976,8 @@ pub async fn spawn_server(
         Arc::new(connetto_core::test_support::TestGrantChecker);
     // Move-out withdrawals read on the admin pool, keys only (R27 decision 6),
     // against the same catalog the materializer classifies.
-    let withdrawals =
-        PgSnapshotSource::from_ddl(withdrawal_pool, &base_ddl).expect("build withdrawal source");
+    let withdrawals = PgSnapshotSource::new(withdrawal_pool, Arc::clone(&served))
+        .expect("build withdrawal source");
     let watchers = WatcherContext::new(
         materializer.catalog(),
         connetto_core::KindRoles::defaults().clone(),
@@ -2112,7 +1995,7 @@ pub async fn spawn_server(
     let restarts = Arc::new(AtomicU64::new(0));
     let ingest = spawn_ingest_task(
         admin_url,
-        &pg_ddl,
+        served,
         Arc::clone(&manager),
         Arc::clone(&restarts),
         drift_reconciliation,
@@ -2127,14 +2010,15 @@ pub async fn spawn_server(
 /// Spawn the CDC ingest loop that drives `manager` from the replication stream.
 fn spawn_ingest_task(
     admin_url: String,
-    pg_ddl: &str,
+    served: Arc<subql::PgDieselDatabase>,
     manager: Arc<HarnessManager>,
     restarts: Arc<AtomicU64>,
     drift_reconciliation: Option<Duration>,
 ) -> JoinHandle<()> {
-    let guard = Arc::new(connetto_server::drift::GuardCatalog::parse(&engine_ddl(
-        pg_ddl,
-    )));
+    let guard = Arc::new(connetto_server::drift::GuardCatalog::new(
+        Arc::clone(&served),
+        served,
+    ));
     tokio::spawn(async move {
         let connect = |resume: connetto_server::ResumePoint| {
             let (url, guard, manager) =
@@ -3113,7 +2997,7 @@ mod sweep_tests {
             &format!("{CONTAINER_LABEL}=postgres"),
             "--label",
             &format!("{STARTED_LABEL}={started}"),
-            &format!("{}:{}", super::POSTGRES_IMAGE, super::POSTGRES_TAG),
+            super::standby::POSTGRES_IMAGE,
         ]);
         assert!(
             out.status.success(),

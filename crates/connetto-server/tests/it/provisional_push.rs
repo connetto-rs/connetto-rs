@@ -31,19 +31,16 @@ use connetto_schema_sync::connetto_settlements;
 use connetto_server::writer_schema::{SettlePath, SettledOutcome};
 use connetto_server::{
     AbuseConfig, Artifact, LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec,
-    PreflightError, ReconnectPolicy, RequestGuard, ResumePoint, SessionConfig, SessionManager,
-    SnapshotEstimate, SnapshotPage, SnapshotSource, ThrottleConfig, loopback, pg_write_target,
-    preflight,
+    PreflightError, RequestGuard, SessionConfig, SessionManager, SnapshotEstimate, SnapshotPage,
+    SnapshotSource, ThrottleConfig, loopback, pg_write_target, preflight,
 };
 use connetto_test_harness::{
-    Client, ConnettoDefaults, Fixture, PUBLICATION, RosterAuth, SLOT, WITHHELD_ID, engine_ddl,
+    Client, ConnettoDefaults, Fixture, RosterAuth, SLOT, WITHHELD_ID, engine_ddl,
 };
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use rcgen::{KeyPair, SigningKey as _};
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::{ParserDB, PgStreamingCdcSource, PgStreamingConfig};
 
 use super::enrolment::rooted_issuer;
 use super::ticket_shared::do_handshake_with;
@@ -138,7 +135,7 @@ fn manager(
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     let ddl = engine_ddl(PG_DDL);
     let manager = ManagerBuilder::new(
-        Materializer::builder(&ddl)
+        Materializer::builder(connetto_test_harness::catalog(&ddl))
             .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
             .with_write_catalog(writable_catalog())
             .build()
@@ -149,7 +146,7 @@ fn manager(
             .withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool.clone(), &ddl).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool.clone(), connetto_test_harness::catalog(&ddl)),
     )
     .with_session(SessionConfig::default())
     .with_guard(Arc::new(RequestGuard::new(
@@ -174,30 +171,11 @@ fn start_ingest(
     manager: Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>>,
     admin_url: String,
 ) {
-    let ddl = engine_ddl(PG_DDL);
-    let policy = ReconnectPolicy::new()
-        .with_initial_backoff(Duration::from_millis(100))
-        .with_max_backoff(Duration::from_secs(2))
-        .with_max_attempts(Some(50))
-        .with_healthy_after(Duration::from_secs(1));
-    tokio::spawn(async move {
-        let connect = |resume: ResumePoint| {
-            let url = admin_url.clone();
-            let ddl = ddl.clone();
-            async move {
-                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
-                    .map_err(|err| format!("{err:?}"))?;
-                let config = PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
-                PgStreamingCdcSource::connect(config, catalog)
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        };
-        manager
-            .ingest_with_reconnect(connect, &policy, |_| {})
-            .await
-            .expect("ingest");
-    });
+    tokio::spawn(crate::reconnecting_ingest(
+        manager,
+        admin_url,
+        engine_ddl(PG_DDL),
+    ));
 }
 
 /// Insert one settled record directly and advance the writer's frontier past

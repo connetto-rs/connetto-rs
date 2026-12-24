@@ -145,15 +145,17 @@ async fn snapshot_order_holds_when_the_credit_window_is_closed() {
     // Rows come from a snapshot stub, not the change path. The policy is never consulted.
     let config = SessionConfig::new().with_initial_credits(0);
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         SeedSnapshot,
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_session(config)
     .build();

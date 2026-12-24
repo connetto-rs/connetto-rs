@@ -13,7 +13,7 @@
 
 use connetto_core::messages::{BulkMessage, ControlMessage, MutationRejectReason};
 use connetto_core::traits::IncomingFrame;
-use connetto_server::PgSnapshotSource;
+use connetto_server::{PgSnapshotSource, SnapshotError, SnapshotSource as _};
 use connetto_test_harness::{
     Client, Fixture, HarnessAuth, PUBLICATION, RowValue, Server, ServerConfig, drop_slot,
     insert_changeset, spawn_server,
@@ -53,19 +53,18 @@ diesel::table! {
 /// major's DDL and replicating it for the change stream.
 async fn stack(fixture: &Fixture) -> Server {
     let admin = fixture.admin().clone();
-    let snapshot = PgSnapshotSource::from_ddl(admin.clone(), PG_DDL)
+    let snapshot = PgSnapshotSource::new(admin.clone(), connetto_test_harness::catalog(PG_DDL))
         .expect("snapshot source")
         .with_publication(PUBLICATION);
-    let rules =
-        connetto_server::rules::Rules::of::<String, connetto_test_harness::ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                PG_DDL,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
-        .expect("fixture rules");
+    let rules = connetto_test_harness::document_rules::<connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            PG_DDL,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+    )
+    .expect("fixture rules");
     let auth = HarnessAuth::shipped(
         connetto_server::Authorization::new(&rules, admin.clone()).expect("authorization"),
     );
@@ -73,6 +72,41 @@ async fn stack(fixture: &Fixture) -> Server {
         .with_writable(writable_catalog())
         .with_replication(["notes"]);
     spawn_server(config, snapshot, auth, admin.clone(), admin).await
+}
+
+/// A seed over a membership table the served catalog lacks names the table,
+/// since no catalog shape says how its rows are read.
+#[tokio::test]
+async fn a_seed_over_a_table_outside_the_catalog_names_it() {
+    let fixture = Fixture::acquire().await;
+    fixture
+        .setup(&[
+            "CREATE TABLE late_members (note_id INT, member TEXT)",
+            "INSERT INTO late_members VALUES (1, 'key:a')",
+        ])
+        .await;
+    let source = PgSnapshotSource::new(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(PG_DDL),
+    )
+    .expect("snapshot source");
+    let caller: connetto_core::Principal = connetto_core::Principal::unidentified(
+        connetto_core::SessionId::from_token_hash("seed-caller"),
+    );
+    let refused = source
+        .term_seed(
+            "SELECT member, note_id FROM late_members",
+            "late_members",
+            "member",
+            &["note_id".to_owned()],
+            &caller,
+        )
+        .await
+        .err();
+    assert!(
+        matches!(&refused, Some(SnapshotError::Encode(reason)) if reason.contains("late_members")),
+        "{refused:?}"
+    );
 }
 
 /// A patchset's one insert op, checked to serve exactly the catalog's columns.

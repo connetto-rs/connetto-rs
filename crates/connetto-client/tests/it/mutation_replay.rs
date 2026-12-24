@@ -106,7 +106,7 @@ async fn reset_orders(fixture: &Fixture) {
 /// A manager whose `orders` table accepts client writes into the real Postgres
 /// target the test reads back through the admin pool, guarded by `guard`.
 fn writable_manager(fixture: &Fixture, guard: Arc<RequestGuard>) -> Arc<Manager> {
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
         .build()
         .expect("build materializer");
@@ -117,8 +117,10 @@ fn writable_manager(fixture: &Fixture, guard: Arc<RequestGuard>) -> Arc<Manager>
         RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_guard(guard)
     .build()

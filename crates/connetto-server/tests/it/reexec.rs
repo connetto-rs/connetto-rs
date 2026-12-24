@@ -177,13 +177,15 @@ async fn reexec_bootstraps_folds_and_retriggers() {
     let fixture = Fixture::acquire().await;
     // Bootstrap answers 10 before any change, the re-execution after the delete answers 20 and holds both changes.
     let connector = QueuedConnector::new([(10, before_every_change()), (20, after_every_change())]);
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(connector.clone())
         .build()
         .expect("build materializer");
-    let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-        .expect("build write target");
+    let target = pg_write_target::<ConnettoDefaults>(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(PG_DDL),
+    );
     let manager = ManagerBuilder::new(
         materializer,
         NoSnapshot,
@@ -265,7 +267,7 @@ async fn maximum_timestamptz_uses_replica_text() {
     // Two connectors over one pool, one for the engine and one for the
     // session, reading through the same connections.
     let connector = connetto_server::PgReadConnector::with_session_setup(fixture.admin().clone());
-    let materializer = Materializer::builder(DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(connetto_server::PgReadConnector::with_session_setup(
             fixture.admin().clone(),
@@ -278,7 +280,10 @@ async fn maximum_timestamptz_uses_replica_text() {
         RosterAuth::granting_nobody(crate::served_tables(DDL)),
         Arc::new(TestGrantChecker),
         connector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(DDL),
+        ),
     )
     .build();
     let mut client =

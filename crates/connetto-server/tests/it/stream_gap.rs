@@ -45,7 +45,7 @@ const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
 
 fn records() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let mut feed = ChangeFeed::default();
@@ -250,7 +250,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     );
 
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         NoSnapshot,
@@ -258,7 +258,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         connetto_server::NoConnector,
-        pg_write_target::<ConnettoDefaults>(admin.clone(), PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(admin.clone(), connetto_test_harness::catalog(PG_DDL)),
     )
     .with_oplog(PgOplog::new(admin.clone(), OPLOG, OplogConfig::default()))
     .build();

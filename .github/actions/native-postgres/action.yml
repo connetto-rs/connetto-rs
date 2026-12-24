@@ -1,20 +1,27 @@
 name: Select native Postgres for the test fixtures
 description: >-
-  Makes the stopped PostgreSQL 16 template each test fixture copies and starts
-  in place of a Postgres container, and exports the variables selecting it.
+  Installs PostgreSQL 18 and exports the variables with which the test
+  fixtures lease clusters of its programs in place of containers.
 runs:
   using: composite
   steps:
     - shell: bash
       run: |
-        bin=/usr/lib/postgresql/16/bin
-        # The emi image carries Ubuntu 24.04's 16, GitHub's ubuntu-26.04 image a newer major.
+        bin=/usr/lib/postgresql/18/bin
+        # The emi image carries it already.
         if [ ! -x "$bin/pg_ctl" ]; then
           sudo apt-get update
           sudo apt-get -o DPkg::Lock::Timeout=300 install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           # Only the programs, no cluster of its own running beside the fixtures.
           echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
-          sudo apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends postgresql-16
+          release=$(. /etc/os-release && echo "$VERSION_ID")
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
+            "postgresql-18=18.7-1.pgdg$release+5"
         fi
-        "$GITHUB_WORKSPACE/scripts/native-postgres.sh" "$RUNNER_TEMP/connetto-pg16" "$bin"
+        {
+          echo "PG_DIESEL_TESTDB_BIN=$bin"
+          # Two for each of the four test threads, since a test holds its
+          # fixture's cluster while it reads a catalog on another.
+          echo "PG_DIESEL_TESTDB_CLUSTERS=8"
+        } >> "$GITHUB_ENV"

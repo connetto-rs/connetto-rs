@@ -19,7 +19,7 @@ use subql::backend::{CdcEvent, Pg18, RowKind};
 use subql::{
     BoundedCdcSource, DatabaseLike, DefaultIds, DurableAuthorizationError, DurableCommit,
     DurableContext, DurableEngine, DurableError, DurableFailure, DurableOperation,
-    DurableRefusalCause, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
+    DurableRefusalCause, PgChangeEvent, PgCommit, PgCommitPosition, PgDieselDatabase, PgLsn,
     PgStreamingError, PgXid, ReplayTable, SubscriptionEngine, SubscriptionRequest, TableId,
     TableLike,
 };
@@ -1108,9 +1108,9 @@ async fn retire_live(
 pub const AUTHORITY: &[u8] = b"postgresql-row-level-security";
 
 /// The compiler a durable engine verifies and folds instances with.
-pub type DurableCompiler = SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB>;
+pub type DurableCompiler = SubscriptionEngine<PgChangeEvent, DefaultIds>;
 
-type Engine = DurableEngine<PgChangeEvent, DefaultIds, ParserDB>;
+type Engine = DurableEngine<PgChangeEvent, DefaultIds>;
 
 /// Whether an instance's owner may still hold it.
 pub trait DurableOwners: Send + Sync {
@@ -1514,9 +1514,9 @@ impl DurableHost {
     /// # Errors
     ///
     /// [`DurableHostError::Unsettled`] before the first settle, and [`DurableHostError::Engine`] for an inconsistent instance record.
-    pub fn follow_dependencies<R: DatabaseLike + 'static>(
+    pub fn follow_dependencies(
         &mut self,
-        rules: Arc<R>,
+        rules: Arc<PgDieselDatabase>,
     ) -> Result<Vec<TableId>, DurableHostError> {
         let engine = self
             .engine
@@ -1547,16 +1547,15 @@ impl DurableHost {
     /// # Errors
     ///
     /// [`DurableHostError`] when the owners, the store or the engine fail, transiently when [`DurableStoreError::is_transient`] says so.
-    pub async fn follow<R, F>(
+    pub async fn follow<F>(
         &mut self,
-        rules: Arc<R>,
+        rules: Arc<PgDieselDatabase>,
         tables: Vec<ReplayTable<Pg18>>,
         generation: u64,
         judge: DurableCompiler,
         compiler: impl FnOnce() -> F,
     ) -> Result<Followed, DurableHostError>
     where
-        R: DatabaseLike + 'static,
         F: Future<Output = DurableCompiler>,
     {
         if generation != self.generation {
@@ -1598,7 +1597,7 @@ impl DurableHost {
                     dependencies
                         .into_iter()
                         .filter_map(|table| {
-                            subql::catalog_helpers::table_name::<Pg18, _>(catalog, table)
+                            subql::catalog_helpers::table_name::<Pg18>(catalog, table)
                         })
                         .collect::<Vec<String>>(),
                 );
@@ -2159,7 +2158,7 @@ impl AlignedFeed for crate::drift::GuardedSource {
         tables: &[(&str, &str)],
     ) -> impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>> + Send + 'static
     {
-        self.inner().capture_aligned(tables)
+        self.stream().capture_aligned(tables)
     }
 }
 
@@ -2169,7 +2168,7 @@ impl AlignedFeed for crate::drift::GuardedSource {
 ///
 /// [`CaptureError::Catalog`] for a table `catalog` does not know.
 pub fn capture_names(
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     tables: &[TableId],
 ) -> Result<Vec<(String, String)>, CaptureError> {
     tables
@@ -2196,7 +2195,7 @@ pub fn capture_names(
 /// [`CaptureError`] when the capture or its copy fails, a table is unknown, a cell does not decode, or a row belongs to no table asked for.
 pub async fn read_capture(
     capture: impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>>,
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     tables: &[TableId],
 ) -> Result<Captured, CaptureError> {
     let mut snapshot = capture.await?;

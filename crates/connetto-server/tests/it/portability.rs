@@ -14,8 +14,7 @@ use connetto_schema::{account_events, authz_account_operation::AccountOperation,
 use connetto_schema_sync::{connetto_sync_event_downloads, connetto_sync_events};
 use connetto_server::audit::SyncOp;
 use connetto_server::builder::{
-    BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec,
-    TokenKeys,
+    BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, StoreSpec, TokenKeys,
 };
 use connetto_server::device_cert::DeviceCertConfig;
 use connetto_server::portability::{
@@ -37,7 +36,6 @@ use diesel::{
 };
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _};
-use futures_util::FutureExt as _;
 use rcgen::PublicKeyData as _;
 use serde_json::json;
 use tempfile::{NamedTempFile, TempDir};
@@ -278,12 +276,7 @@ async fn portability_builder_base(
     );
     let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        ServerSchema::new(
-            PG_DDL,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        super::lifecycle::fixture_artifact(PG_DDL, POLICIES),
         token,
     )
     .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
@@ -938,22 +931,21 @@ async fn a_download_refuses_when_no_query_is_registered() {
     assert!(sink.bytes.is_empty(), "no archive was written");
 }
 
-/// A server over unreachable collaborators, refusing at registration before
-/// it would connect to any.
-fn unconnected_builder(list: PortabilityList, content: Option<ContentSettings>) -> ServerBuilder {
+/// A server that reaches its catalog on `fixture` and no other collaborator,
+/// refusing before it would connect to any.
+fn catalog_only_builder(
+    fixture: &Fixture,
+    list: PortabilityList,
+    content: Option<ContentSettings>,
+) -> ServerBuilder {
     let keys = TempDir::new().expect("a key dir");
     let (private, public) = signing_keys(&keys);
     ServerBuilder::new(
         Database::new(
-            "postgres://connetto:connetto@127.0.0.1:1/connetto",
+            fixture.admin_url(),
             "postgres://connetto:connetto@127.0.0.1:1/connetto",
         ),
-        ServerSchema::new(
-            PG_DDL,
-            "",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        super::lifecycle::fixture_artifact(PG_DDL, ""),
         TokenKeys::from_pem(
             std::fs::read(&private).expect("read the private half"),
             std::fs::read(&public).expect("read the public half"),
@@ -969,10 +961,9 @@ fn unconnected_builder(list: PortabilityList, content: Option<ContentSettings>) 
     .portability(list)
 }
 
-/// The build's refusal, which comes before its first await, so one poll
-/// settles it.
-fn refused(builder: ServerBuilder, what: &str) -> BuildError {
-    match builder.build().now_or_never().expect(what) {
+/// The build's refusal.
+async fn refused(builder: ServerBuilder, what: &str) -> BuildError {
+    match Box::pin(builder.build()).await {
         Ok(_) => panic!("{what}"),
         Err(err) => err,
     }
@@ -980,7 +971,11 @@ fn refused(builder: ServerBuilder, what: &str) -> BuildError {
 
 #[tokio::test]
 async fn a_bad_query_refuses_the_build_naming_it() {
-    let builder = unconnected_builder;
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let pool = admin_pool(&fixture).await;
+    reset_portability_fixture(&pool, &fixture).await;
+    let builder = |list, content| catalog_only_builder(&fixture, list, content);
     let unknown_table = builder(
         PortabilityList::new("d").query(PortabilityQuery::new(
             "SELECT * FROM nowhere",
@@ -988,7 +983,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(unknown_table, "an unknown table refuses");
+    let err = refused(unknown_table, "an unknown table refuses").await;
     assert!(
         matches!(&err, BuildError::Portability { name, .. } if name == "the missing table"),
         "the refusal names the query: {err}"
@@ -1000,7 +995,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(no_key, "a column list without the key refuses");
+    let err = refused(no_key, "a column list without the key refuses").await;
     assert!(
         matches!(&err, BuildError::Portability { name, .. } if name == "the keyless list"),
         "the refusal names the query: {err}"
@@ -1014,7 +1009,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
             .query(PortabilityQuery::new("SELECT * FROM records", "second")),
         None,
     );
-    let err = refused(duplicate, "two queries on one table refuse");
+    let err = refused(duplicate, "two queries on one table refuse").await;
     assert!(
         matches!(&err, BuildError::Portability { name, .. } if name == "second"),
         "the refusal names the second query: {err}"
@@ -1026,7 +1021,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(count, "an aggregate reads no rows and refuses");
+    let err = refused(count, "an aggregate reads no rows and refuses").await;
     assert!(
         matches!(
             &err,
@@ -1042,7 +1037,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(two, "a query holding two statements refuses");
+    let err = refused(two, "a query holding two statements refuses").await;
     assert!(
         matches!(
             &err,
@@ -1459,6 +1454,10 @@ async fn a_row_over_the_ceiling_fails_the_download() {
 
 #[tokio::test]
 async fn a_bad_file_column_refuses_the_build_naming_it() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let pool = admin_pool(&fixture).await;
+    reset_portability_fixture(&pool, &fixture).await;
     let store = TempDir::new().expect("a store directory");
     let media_files = |file: PortabilityFile| {
         PortabilityList::new("d").query(
@@ -1467,21 +1466,28 @@ async fn a_bad_file_column_refuses_the_build_naming_it() {
         )
     };
     let err = refused(
-        unconnected_builder(media_files(PortabilityFile::new("content_id")), None),
+        catalog_only_builder(
+            &fixture,
+            media_files(PortabilityFile::new("content_id")),
+            None,
+        ),
         "files without a content store refuse",
-    );
+    )
+    .await;
     assert!(
         matches!(&err, BuildError::Portability { name, source: PortabilityError::NoContentStore }
             if name == "photos"),
         "the refusal names the query: {err}"
     );
     let err = refused(
-        unconnected_builder(
+        catalog_only_builder(
+            &fixture,
             media_files(PortabilityFile::new("owner").named_by("title")),
             Some(content_settings(store.path())),
         ),
         "a text column cannot hold a file id",
-    );
+    )
+    .await;
     assert!(
         matches!(&err, BuildError::Portability {
             source: PortabilityError::FileColumnType { column, .. }, ..
@@ -1489,12 +1495,14 @@ async fn a_bad_file_column_refuses_the_build_naming_it() {
         "the refusal names the column: {err}"
     );
     let err = refused(
-        unconnected_builder(
+        catalog_only_builder(
+            &fixture,
             media_files(PortabilityFile::new("content_id").named_by("caption")),
             Some(content_settings(store.path())),
         ),
         "a name column the query does not read refuses",
-    );
+    )
+    .await;
     assert!(
         matches!(&err, BuildError::Portability {
             source: PortabilityError::FileColumn { column }, ..

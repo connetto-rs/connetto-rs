@@ -28,8 +28,17 @@ env:
 # tree saved after a Cargo.lock change holds none of the artifacts the
 # older lock left behind. Pull requests also restore the nearest older key.
 jobs:
+  demo-artifacts:
+    name: Demo artifacts
+    uses: $/.github/workflows/demo-artifacts.yml
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+
   coverage:
     name: Coverage ${{ matrix.name }}
+    needs: demo-artifacts
     # Only pushes and same-repository pull requests may reach the self-hosted
     # runners on emi. LINUX_HEAVY names their scale set, and unset it means GitHub's.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.LINUX_HEAVY || 'ubuntu-26.04' }}
@@ -73,6 +82,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
 
       - name: Restore cargo downloads
         if: runner.environment == 'github-hosted'
@@ -221,7 +236,7 @@ jobs:
 
   coverage-server:
     name: Coverage server ${{ matrix.partition }}/${{ strategy.job-total }}
-    needs: coverage-server-build
+    needs: [coverage-server-build, demo-artifacts]
     # Running the archive compiles nothing, so a light VM is enough.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(vars.LINUX_LIGHT, 'ubuntu-') && !startsWith(vars.LINUX_HEAVY, 'ubuntu-') && vars.LINUX_HEAVY && vars.LINUX_LIGHT || 'ubuntu-26.04' }}
     env:
@@ -236,6 +251,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
 
       - name: Install stable toolchain with llvm-tools
         uses: $/.github/actions/install-rust

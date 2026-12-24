@@ -9,9 +9,9 @@ use subql::backend::Value as PgValue;
 
 use super::*;
 
-const MEMBER_DDL: &str = "CREATE TABLE order_members (order_id INT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (order_id, user_id)); CREATE TABLE quantity_members (order_id INT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (order_id, user_id));";
+const MEMBER_DDL: &str = "CREATE TABLE order_members (order_id INT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (order_id, user_id)); CREATE TABLE quantity_members (order_id INT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (order_id, user_id));";
 const TERM_QUERY: &str = "SELECT * FROM orders WHERE id IN (SELECT order_id FROM order_members WHERE user_id = current_app_user()) AND quantity IN (SELECT order_id FROM quantity_members WHERE user_id = current_app_user())";
-const POLICIES: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY; CREATE POLICY orders_members ON orders FOR ALL USING (id IN (SELECT order_id FROM order_members WHERE user_id = current_setting('app.user_id', true)) AND quantity IN (SELECT order_id FROM quantity_members WHERE user_id = current_setting('app.user_id', true)));";
+const POLICIES: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY; CREATE POLICY orders_members ON orders FOR ALL USING (id IN (SELECT order_id FROM order_members WHERE user_id = current_setting('app.user_id', true)::uuid) AND quantity IN (SELECT order_id FROM quantity_members WHERE user_id = current_setting('app.user_id', true)::uuid));";
 
 type TermManager =
     SessionManager<MembershipSeed, RosterAuth, ConnettoDefaults, NoConnector, ScriptedOplog>;
@@ -52,13 +52,15 @@ impl SnapshotSource for MembershipSeed {
             rows: (1..=3)
                 .map(|id| {
                     (
-                        PgValue::String(
-                            caller
+                        connetto_server::materializer::typed_subscriber(
+                            &caller
                                 .identity()
                                 .expect("identified caller")
                                 .user_id
                                 .to_string(),
-                        ),
+                            subql::backend::ScalarFamily::Uuid,
+                        )
+                        .expect("the identity is a uuid"),
                         vec![PgValue::Int(id)],
                     )
                 })
@@ -72,19 +74,18 @@ async fn term_manager(
     fixture: &Fixture,
 ) -> (Arc<TermManager>, Arc<Mutex<Script>>, Vec<PgChangeEvent>) {
     let ddl = format!("{PG_DDL} {MEMBER_DDL}");
-    let rules = connetto_server::rules::Rules::of::<
-        String,
-        connetto_server::defaults::ConnettoDefaults,
-    >(connetto_translate::Documents::new(
-        &ddl,
-        POLICIES,
-        connetto_test_harness::FIXTURE_ROLES,
-        connetto_test_harness::FIXTURE_READER,
-    ))
-    .expect("membership rules");
+    let rules =
+        connetto_test_harness::document_rules::<connetto_server::defaults::ConnettoDefaults>(
+            connetto_translate::Documents::new(
+                &ddl,
+                POLICIES,
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+        )
+        .expect("membership rules");
     let catalog = format!("{ddl} {POLICIES} {}", connetto_test_harness::FIXTURE_ROLES);
-    let parsed = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
-        .expect("membership catalog");
+    let parsed = connetto_test_harness::catalog(&catalog);
     let watchers = connetto_server::WatcherContext::new(
         &parsed,
         connetto_core::KindRoles::default(),
@@ -92,7 +93,7 @@ async fn term_manager(
     );
     let script = Arc::new(Mutex::new(Script::default()));
     let manager = ManagerBuilder::new(
-        Materializer::builder(&catalog)
+        Materializer::builder(connetto_test_harness::catalog(&catalog))
             .with_deployment(rules.deployment().clone())
             .with_caller(
                 CallerMappings::of::<String>(
@@ -108,7 +109,10 @@ async fn term_manager(
         RosterAuth::granting("gone", crate::served_tables(&ddl)),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), &ddl).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(&ddl),
+        ),
     )
     .with_watchers(watchers)
     .with_oplog(ScriptedOplog {

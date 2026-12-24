@@ -118,15 +118,17 @@ async fn arrive(
     let authority: Arc<dyn HandshakeAuthority> = Arc::new(TestGrantChecker);
     // Rows come from a snapshot stub, not the change path. The policy is never consulted.
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         snapshot.clone(),
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         authority,
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
     let (server_transport, mut client) = loopback();

@@ -74,16 +74,17 @@ async fn manager_under(fixture: &Fixture, policy: &str, session: SessionConfig) 
     ));
     let admin = fixture.admin().clone();
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_read_connector(PgReadConnector::with_session_setup(reader.clone()))
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(admin.clone(), PG_DDL).expect("snapshot source"),
+        PgSnapshotSource::new(admin.clone(), connetto_test_harness::catalog(PG_DDL))
+            .expect("snapshot source"),
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(reader),
-        pg_write_target::<ConnettoDefaults>(admin, PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(admin, connetto_test_harness::catalog(PG_DDL)),
     )
     .with_guard(guard)
     .with_session(session)

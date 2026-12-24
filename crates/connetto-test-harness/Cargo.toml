@@ -25,7 +25,7 @@ connetto-core = { workspace = true, features = [
 connetto-server = { path = "../connetto-server", features = ["test-seams"] }
 # The cap document the deployment migration applies beside the schema, generated the
 # way the build generates it, so every fixture is held to the bot cap like a deployment.
-connetto-translate = { workspace = true }
+connetto-translate = { workspace = true, features = ["postgres"] }
 # The tables the layer's publication carries already.
 connetto-schema-sync.workspace = true
 connetto-schema.workspace = true
@@ -63,6 +63,8 @@ sqlite-diff-rs = { version = "0.20", default-features = false }
 zstd = "0.13"
 # Naming the Postgres dialect when parsing the catalog DDL for the CDC source.
 sqlparser = { version = "0.64", default-features = false }
+# The pool of PostgreSQL 18 clusters every fixture leases.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "test-support"] }
 # The name PostgreSQL stores for a written role, so a roles document applied
 # twice finds the roles it created.
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
@@ -93,6 +95,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ring = "0.17"
 # Ids for the fixture rows the browser stack seeds.
 uuid = { version = "1", features = ["v4", "v5"] }
+# Reading the address of a leased cluster off its conninfo.
+url = "2"
 rosetta-uuid = { version = "0.2.0", default-features = false, features = ["serde", "postgres"] }
 # The Android proof drives the demo's WebView over the DevTools protocol.
 tokio-tungstenite = "0.24"

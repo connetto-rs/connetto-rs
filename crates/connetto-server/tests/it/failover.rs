@@ -33,8 +33,7 @@ use connetto_test_harness::{
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::{ParserDB, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig};
+use subql::{PgCommitPosition, PgLsn};
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -187,14 +186,15 @@ fn manager_writing_to(
     oplog: PgOplog,
 ) -> Arc<Manager> {
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(PG_DDL))
+            .expect("snapshot source"),
         RosterAuth::granting(CALLER, crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(writes, PG_DDL).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(writes, connetto_test_harness::catalog(PG_DDL)),
     )
     .with_oplog(oplog)
     .build()
@@ -346,18 +346,13 @@ async fn a_lossy_promotion_resyncs_the_lost_rows_and_resumes_the_rest() {
             let connect = |resume: ResumePoint| {
                 let (manager, url, pool) = (Arc::clone(&manager), url.clone(), pool.clone());
                 async move {
-                    let catalog = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL)
-                        .map_err(|err| format!("{err:?}"))?;
                     manager
                         .reconcile_before_stream(&url, &pool, SLOT)
                         .await
                         .map_err(|err| err.to_string())?;
-                    PgStreamingCdcSource::connect(
-                        PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get()),
-                        catalog,
-                    )
-                    .await
-                    .map_err(|err| err.to_string())
+                    crate::change_stream(url, PG_DDL.to_owned(), resume)
+                        .await
+                        .map_err(|err| err.to_string())
                 }
             };
             let outcome = manager

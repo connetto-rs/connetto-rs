@@ -6,7 +6,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use subql::backend::Pg18;
-use subql::{DefaultIds, ParserDB, PgChangeEvent, PgCommit, PgLsn, SubscriptionRequest, TableId};
+use subql::{
+    DefaultIds, PgChangeEvent, PgCommit, PgDieselDatabase, PgLsn, SubscriptionRequest, TableId,
+};
 use tokio::sync::{OwnedMutexGuard, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -59,7 +61,7 @@ pub(crate) struct Admission {
 /// The durable engine following edited RLS policies.
 pub(crate) struct Follow {
     /// The RLS policies to follow, the latest edit's.
-    pub(crate) database: Arc<crate::rules::LiveDatabase>,
+    pub(crate) database: Arc<subql::PgDieselDatabase>,
     /// The engine generation the edit's notice found, which a replacement or a restore moves, the new engine judging by the edited RLS policies already.
     pub(crate) generation: u64,
     /// How many deferred commits at the front came before the notice, folded under the RLS policies the engine judges by before it follows.
@@ -82,7 +84,7 @@ pub(crate) enum Phase {
     Armed,
     /// The loop has not yet started the capture.
     Requested {
-        catalog: Box<ParserDB>,
+        catalog: Arc<PgDieselDatabase>,
         tables: Vec<TableId>,
         names: Vec<(String, String)>,
     },
@@ -146,7 +148,7 @@ impl InFlight {
 
     /// A follow of `database` armed at the notice of its edit, holding `turn` when it could take it.
     pub(crate) fn follow(
-        database: Arc<crate::rules::LiveDatabase>,
+        database: Arc<subql::PgDieselDatabase>,
         generation: u64,
         turn: Option<OwnedMutexGuard<()>>,
     ) -> Self {
@@ -169,7 +171,7 @@ impl InFlight {
     /// Follow `database` from the notice of its edit, which every later commit is deferred for.
     ///
     /// An admission in flight read its dependencies under the RLS policies the edit replaced, so it answers [`DurableCallError::Superseded`], and its deferred commits fold before the follow. A follow in flight follows the latest edit, keeping its deferral.
-    pub(crate) fn rearm(&mut self, database: Arc<crate::rules::LiveDatabase>, generation: u64) {
+    pub(crate) fn rearm(&mut self, database: Arc<subql::PgDieselDatabase>, generation: u64) {
         if let Purpose::Follow(follow) = &mut self.purpose {
             follow.database = database;
             return;

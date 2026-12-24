@@ -28,8 +28,13 @@ env:
 # Self-hosted runners skip these steps, since their host-mounted cargo
 # registry and sccache already hold the same work without a download.
 jobs:
+  demo-artifacts:
+    name: Demo artifacts
+    uses: $/.github/workflows/demo-artifacts.yml
+
   checks:
     name: Check ${{ matrix.name }}
+    needs: demo-artifacts
     # Only pushes and same-repository pull requests may reach the self-hosted
     # runners on emi. LINUX_LIGHT names their scale set, and unset it means GitHub's.
     runs-on: &light-runner ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.LINUX_LIGHT || 'ubuntu-26.04' }}
@@ -84,6 +89,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
+
       - name: Restore cargo downloads
         if: runner.environment == 'github-hosted'
         id: cache-1
@@ -107,6 +118,14 @@ jobs:
       - name: Install desktop dependencies
         if: matrix.cwd == 'examples/tauri-leptos-demo' || matrix.cwd == '.'
         uses: $/.github/actions/install-desktop-deps
+
+      # --all-features turns on connetto-translate's postgres feature, which
+      # the demo's build script then links libpq for.
+      - name: Install libpq
+        if: matrix.cwd == '.'
+        run: |
+          sudo apt-get update
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y libpq-dev
 
       # Tauri's context macro needs the frontend's output directory, which
       # only the Tauri CLI fills, and a check never builds the UI.
@@ -200,6 +219,7 @@ jobs:
 
   rust-tests:
     name: Rust tests ${{ matrix.name }}
+    needs: demo-artifacts
     # Only pushes and same-repository pull requests may reach the self-hosted
     # runners on emi. LINUX_HEAVY names their scale set, and unset it means GitHub's.
     runs-on: &heavy-runner ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.LINUX_HEAVY || 'ubuntu-26.04' }}
@@ -261,6 +281,12 @@ jobs:
             bins: -p connetto-demo-tools
     steps:
       - uses: actions/checkout@v7
+
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
 
       - name: Restore cargo downloads
         if: runner.environment == 'github-hosted'
@@ -567,7 +593,7 @@ jobs:
 
   browser-tests:
     name: Browser tests ${{ matrix.shard }}/4
-    needs: browser-build
+    needs: [browser-build, demo-artifacts]
     # Light VMs sit idle once the checks finish, while the heavy ones still run the suites.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(vars.LINUX_LIGHT, 'ubuntu-') && !startsWith(vars.LINUX_HEAVY, 'ubuntu-') && vars.LINUX_HEAVY && vars.LINUX_LIGHT || 'ubuntu-26.04' }}
     # A shard runs a quarter of the suites against its own machine-local
@@ -584,6 +610,12 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
+
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
 
       - name: Restore cargo downloads
         if: runner.environment == 'github-hosted'
@@ -694,12 +726,18 @@ jobs:
     # R88's proof, walked on an emulator with the Tauri demo's APK, so the
     # Gradle build, the Kotlin sign-in plugin and the app itself run in CI.
     name: Android emulator proof
-    needs: browser-build
+    needs: [browser-build, demo-artifacts]
     # On a light VM the proof timed out at the browser tab and at the keyguard.
     runs-on: *paired-heavy-runner
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
 
       - name: Restore cargo downloads
         if: runner.environment == 'github-hosted'

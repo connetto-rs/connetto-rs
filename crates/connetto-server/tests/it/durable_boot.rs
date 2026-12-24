@@ -14,11 +14,10 @@ use connetto_server::durable::{
     ReceiptEffect, Retirement, Settled, StoredInstance, StoredReceipt,
 };
 use connetto_test_harness::Fixture;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
 use subql::{
-    DefaultIds, DurableContext, DurableEngine, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition,
-    PgLsn, ReplayTable, SubscriptionEngine, SubscriptionRequest, catalog_helpers,
+    DefaultIds, DurableContext, DurableEngine, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
+    ReplayTable, SubscriptionEngine, SubscriptionRequest, catalog_helpers,
 };
 
 use super::durable_store::{commit, fresh, major_of, owner};
@@ -28,7 +27,9 @@ pub(super) const SLOT: &str = "r101_boot_slot";
 pub(super) const ITEMS: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT);";
 
 pub(super) fn compiler(ddl: &str) -> DurableCompiler {
-    SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("catalog"))
+    SubscriptionEngine::new(subql::PgDieselDatabase::clone(
+        &connetto_test_harness::catalog(ddl),
+    ))
 }
 
 pub(super) fn context() -> DurableContext {
@@ -66,9 +67,9 @@ pub(super) async fn earlier_process(
     at: PgCommitPosition,
     instances: &[u64],
 ) {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ITEMS).expect("catalog");
-    let items = catalog_helpers::table_id::<Postgres, _>(&catalog, "items").expect("items");
-    let mut engine: DurableEngine<PgChangeEvent, DefaultIds, ParserDB> =
+    let catalog = connetto_test_harness::catalog(ITEMS);
+    let items = catalog_helpers::table_id::<Postgres>(&catalog, "items").expect("items");
+    let mut engine: DurableEngine<PgChangeEvent, DefaultIds> =
         DurableEngine::new(compiler(ITEMS), context(), at).expect("engine");
     store
         .install(

@@ -171,7 +171,7 @@ fn manager_with(
             .gate(),
     );
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_write_catalog(
                 RuntimeWritableCatalog::builder()
                     .writable("fast_rows")
@@ -179,7 +179,8 @@ fn manager_with(
             )
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(reader.clone(), PG_DDL).expect("build snapshot source"),
+        PgSnapshotSource::new(reader.clone(), connetto_test_harness::catalog(PG_DDL))
+            .expect("build snapshot source"),
         // The unnamed caller is admitted because this fixture's whole subject is
         // what the reader reserve does to an anonymous mutation: if the policy
         // refused it first, the reserve boundary would never be reached and the
@@ -189,7 +190,7 @@ fn manager_with(
             .withholding(WITHHELD_ID),
         authority,
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(reader.clone(), PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(reader.clone(), connetto_test_harness::catalog(PG_DDL)),
     )
     .with_guard(Arc::new(guard))
     .build()

@@ -10,11 +10,11 @@ use sql_traits::prelude::DatabaseLike;
 use subql::backend::{Pg18, Value};
 use subql::rlsish::Request;
 use subql::visibility::{PolicyReach, RowView, RowWrite, Verdict, VisibilityPolicy};
-use subql::{ColumnId, TableId};
+use subql::{ColumnId, PgDieselDatabase, TableId};
 
 /// Every table identity in the served catalog.
 #[must_use]
-pub fn served_tables(catalog: &impl DatabaseLike) -> Arc<[TableId]> {
+pub fn served_tables(catalog: &PgDieselDatabase) -> Arc<[TableId]> {
     catalog
         .tables()
         .zip(0..)

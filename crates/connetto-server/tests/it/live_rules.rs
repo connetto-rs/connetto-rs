@@ -9,7 +9,7 @@ use connetto_core::messages::{
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
-use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys};
+use connetto_server::builder::{Database, OidcProvider, ServerBuilder, TokenKeys};
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::server_fixture::{
     PG_DDL, PG_SERIAL, exec, mint_token, reset_fixture, served_major, signing_keys, with_user_url,
@@ -96,12 +96,15 @@ impl Running {
                 owner_url.to_owned(),
                 with_user_url(fixture.admin_url(), "app_reader", "app_reader"),
             ),
-            ServerSchema::new(
-                format!("{PG_DDL}\n{KEEP_DDL}"),
-                policies,
-                roles.to_owned(),
-                FIXTURE_READER,
-            ),
+            connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+                connetto_translate::Documents::new(
+                    &format!("{PG_DDL}\n{KEEP_DDL}"),
+                    &policies,
+                    roles,
+                    FIXTURE_READER,
+                ),
+            )
+            .expect("the documents translate"),
             TokenKeys::from_pem(
                 std::fs::read(private).expect("private key"),
                 std::fs::read(public).expect("public key"),

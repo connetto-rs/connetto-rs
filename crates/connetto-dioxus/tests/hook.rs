@@ -295,13 +295,15 @@ async fn use_live_renders_and_follows_cdc() {
         // COUNT(*) seed over the empty backend.
         rows: Arc::new(StdMutex::new(vec![vec![PgValue::Int(0)]])),
     };
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(connector.clone())
         .build()
         .expect("build materializer");
-    let target = pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-        .expect("build write target");
+    let target = pg_write_target::<ConnettoDefaults>(
+        fixture.admin().clone(),
+        connetto_test_harness::catalog(PG_DDL),
+    );
     let tables = connetto_test_harness::served_tables(materializer.catalog());
     let manager = ManagerBuilder::new(
         materializer,
