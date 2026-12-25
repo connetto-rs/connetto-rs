@@ -105,7 +105,7 @@ fn upstream_bundle() -> connetto_core::schema::SchemaBundle {
     );
     let bytes = std::fs::read(&path)
         .unwrap_or_else(|err| panic!("reading the artifact at {}: {err}", path.display()));
-    connetto_translate::Artifact::from_bytes(&bytes)
+    connetto_translate::Artifact::from_bytes(&bytes, connetto_demo_deployment::ARTIFACT_KEY)
         .unwrap_or_else(|err| panic!("decoding the artifact at {}: {err}", path.display()))
         .bundle()
         .clone()
