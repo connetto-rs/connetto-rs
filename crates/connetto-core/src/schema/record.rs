@@ -266,6 +266,15 @@ mod tests {
     }
 
     #[test]
+    fn a_bundle_naming_no_roles_is_read_naming_none() {
+        let written = SchemaBundle::new("-- connetto:major 1", "", full_copy("anon"), None::<&str>)
+            .expect("the source declares major 1");
+        let bytes = rmp_serde::to_vec(&written).expect("the bundle is written");
+        let read: SchemaBundle = rmp_serde::from_slice(&bytes).expect("the bundle is read");
+        assert_eq!(read.kind_roles(), None);
+    }
+
+    #[test]
     fn a_bundle_cut_anywhere_is_refused() {
         let mut bytes = rmp_serde::to_vec(&full_bundle()).expect("the bundle is written");
         while bytes.pop().is_some() {
