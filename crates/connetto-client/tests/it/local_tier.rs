@@ -120,11 +120,7 @@ struct Note {
 pub struct CsvList;
 
 diesel::define_sql_function! {
-    /// The SQLite built-in `group_concat` aggregate, returning the custom
-    /// [`CsvList`] type, `NULL` over no row. Its name is absent from
-    /// connetto's built-in `AGGREGATE_FUNCTIONS`, so only the typed `live()`
-    /// path (which reads diesel's `IsAggregate` marker) classifies it as an
-    /// aggregate. The `#[aggregate]` attribute is what sets that marker.
+    /// The SQLite `group_concat` aggregate as the custom [`CsvList`] type, `NULL` over no row.
     #[aggregate]
     fn group_concat(body: diesel::sql_types::Text) -> diesel::sql_types::Nullable<CsvList>;
 }
@@ -454,15 +450,7 @@ async fn local_aggregate_recomputes_locally() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_custom_aggregate_decodes_via_extension_seam() {
-    // A custom aggregate (group_concat, absent from the built-in
-    // AGGREGATE_FUNCTIONS) returning an application-defined SQL type
-    // (CsvList). It proves two facets at once: the typed live() path
-    // classifies it as an aggregate from diesel's IsAggregate marker rather
-    // than the SQL-text name list (a text classifier would misread it as a
-    // row query and reject it), and the app's own diesel FromSql impl over
-    // its SQL type drives live() end to end. It runs on the local tier, so
-    // the client recomputes it through diesel and no subscription reaches
-    // the server.
+    // On the local tier no subscription reaches the server, so diesel recomputes it.
     let fixture = Fixture::acquire().await;
     let (_manager, seen, addr, server) = spawn_server(&fixture, 1).await;
     let conn = connect_with_tier(addr).await;

@@ -197,7 +197,7 @@ A read the server will not serve is refused, never truncated, and every cause re
 
 ## The wire version
 
-`Subscribe.snapshot_complete` is required in wire version 11.
+In wire version 12, `Subscribe.snapshot_complete` is required and `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query.
 
 [`connetto_core::version::PROTOCOL_VERSION`] rides on `Handshake.protocol_version`, and the server closes with `FatalErrorReason::ProtocolVersionMismatch` on a mismatch, before the ack. There is no negotiation. A client on the wrong version is disconnected.
 

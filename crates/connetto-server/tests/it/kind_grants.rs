@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use connetto_core::CallerKind;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, MutationHeader, MutationPatch, MutationRejectReason,
-    SUBSCRIPTION_REFUSED, Subscribe, SubscriptionNotGranted, SubscriptionSpec,
+    SUBSCRIPTION_REFUSED, Subscribe, SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport as _};
 use connetto_test_harness::server_fixture::PG_SERIAL;
@@ -34,13 +34,18 @@ const ANON_READS_ORDERS_ONLY: [&str; 2] = [
     "REVOKE ALL ON keep FROM anon",
 ];
 
-/// Subscribe with `query` as written.
-async fn subscribe_to(client: &mut Client, subscription: &str, query: &str) {
+/// Subscribe with `query` as written, declared as `shape`.
+async fn subscribe_to(
+    client: &mut Client,
+    subscription: &str,
+    query: &str,
+    shape: SubscriptionShape,
+) {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: subscription.to_owned(),
-            spec: SubscriptionSpec::new(query),
+            spec: SubscriptionSpec::new(query).with_shape(shape),
         }))
         .await
         .expect("subscribe");
@@ -320,7 +325,13 @@ async fn a_column_the_kind_cannot_read_refuses_a_query_naming_it() {
     let server = Running::start(&fixture, None, false).await;
 
     let mut anonymous = server.connect_anonymous("column-reader").await;
-    subscribe_to(&mut anonymous, "every-column", "SELECT * FROM orders").await;
+    subscribe_to(
+        &mut anonymous,
+        "every-column",
+        "SELECT * FROM orders",
+        SubscriptionShape::Rows,
+    )
+    .await;
     assert_eq!(
         next_control(&mut anonymous).await,
         not_granted("every-column", "orders", CallerKind::Anon),
@@ -411,7 +422,13 @@ async fn a_revoke_at_the_marker_ends_that_kinds_aggregate() {
     let server = Running::start(&fixture, None, false).await;
 
     let mut signed_in = server.connect_signed_in("revoked-counter").await;
-    subscribe_to(&mut signed_in, "count", "SELECT COUNT(*) FROM keep").await;
+    subscribe_to(
+        &mut signed_in,
+        "count",
+        "SELECT COUNT(*) FROM keep",
+        SubscriptionShape::Scalar,
+    )
+    .await;
     let columns = next_control(&mut signed_in).await;
     assert!(
         matches!(columns, ControlMessage::AggregateColumns(_)),
@@ -540,13 +557,20 @@ async fn a_kind_reading_part_of_a_table_receives_its_columns_and_null_for_the_re
         &mut signed_in,
         "some-columns",
         "SELECT id FROM orders WHERE quantity > 1",
+        SubscriptionShape::Rows,
     )
     .await;
     assert_eq!(
         rows(&snapshot_patches(&mut signed_in, "some-columns").await.0),
         BTreeMap::from([(2, key_and_quantity(2, 2))]),
     );
-    subscribe_to(&mut signed_in, "hidden", "SELECT id, status FROM orders").await;
+    subscribe_to(
+        &mut signed_in,
+        "hidden",
+        "SELECT id, status FROM orders",
+        SubscriptionShape::Rows,
+    )
+    .await;
     assert_eq!(
         next_control(&mut signed_in).await,
         not_granted("hidden", "orders", CallerKind::Authenticated),

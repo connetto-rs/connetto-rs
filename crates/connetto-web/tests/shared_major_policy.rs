@@ -9,7 +9,7 @@ use connetto_client::{
 };
 use connetto_core::messages::{
     AggregateChange, AggregateColumns, AggregateUpdate, ColumnType, ControlMessage, Lifetime,
-    SnapshotEnd, SqliteValue, SubscriptionSpec, TabDeclare, TabDeclareOutcome,
+    SnapshotEnd, SqliteValue, SubscriptionShape, SubscriptionSpec, TabDeclare, TabDeclareOutcome,
 };
 use connetto_core::schema::{SchemaBundle, SharedLayout};
 use connetto_core::test_support::FakeTransport;
@@ -410,7 +410,8 @@ async fn seeded_run(
         .await
         .expect("fresh open");
     let row_spec = SubscriptionSpec::new("SELECT id, label FROM orders");
-    let stat_spec = SubscriptionSpec::new("SELECT count(*) FROM vocabulary_store");
+    let stat_spec = SubscriptionSpec::new("SELECT count(*) FROM vocabulary_store")
+        .with_shape(SubscriptionShape::Scalar);
     conn.subscribe_spec("resume", row_spec.clone())
         .await
         .expect("register the row spec");

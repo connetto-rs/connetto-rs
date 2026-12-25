@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use connetto_core::messages::{
     BulkMessage, ControlMessage, MutationRejectReason, NonFatalError, SUBSCRIPTION_REFUSED_SCHEMA,
+    SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::IncomingFrame;
 use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
@@ -216,7 +217,13 @@ async fn a_dropped_column_ends_a_statistic_reading_the_table() {
     tables(&fixture).await;
     let server = serve(&fixture, None).await;
     let mut client = connect(&server).await;
-    client.subscribe("c", "SELECT COUNT(*) FROM notes").await;
+    client
+        .subscribe_spec(
+            "c",
+            SubscriptionSpec::new("SELECT COUNT(*) FROM notes")
+                .with_shape(SubscriptionShape::Scalar),
+        )
+        .await;
 
     fixture.exec("ALTER TABLE notes DROP COLUMN extra").await;
     fixture

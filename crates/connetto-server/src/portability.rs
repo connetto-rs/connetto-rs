@@ -591,6 +591,7 @@ fn validate_query(
         parameters,
     } = translate_select(catalog, Some(caller), &query.sql).map_err(PortabilityError::Translate)?;
     let translated = TranslatedQuery {
+        shape: crate::subscription_shape::classify(catalog, &statement),
         sql: statement.to_string(),
         parameters,
     };

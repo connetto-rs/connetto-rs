@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use connetto_core::messages::{
-    AggregateUpdate, ControlMessage, FullResyncReason, SUBSCRIPTION_REFUSED,
+    AggregateUpdate, ControlMessage, FullResyncReason, SUBSCRIPTION_REFUSED, SubscriptionShape,
+    SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_server::{
@@ -124,7 +125,11 @@ async fn an_unidentified_caller_keeps_the_rls_aggregate_refusal() {
 
     let mut anon = connect(&manager);
     anon.handshake_unidentified("anon").await;
-    anon.subscribe("mine", QUERY).await;
+    anon.subscribe_spec(
+        "mine",
+        SubscriptionSpec::new(QUERY).with_shape(SubscriptionShape::Scalar),
+    )
+    .await;
     let ControlMessage::NonFatalError(refusal) = anon.next_control().await else {
         panic!("an unidentified caller's RLS aggregate must be refused");
     };
@@ -143,7 +148,12 @@ async fn a_key_only_viewer_gets_its_own_statistic() {
 
     let mut holder = connect(&manager);
     holder.handshake_with("holder-k1", "key:k1").await;
-    holder.subscribe("mine", QUERY).await;
+    holder
+        .subscribe_spec(
+            "mine",
+            SubscriptionSpec::new(QUERY).with_shape(SubscriptionShape::Scalar),
+        )
+        .await;
     let seed = next_aggregate(&mut holder, "mine").await;
 
     assert_eq!(
@@ -167,7 +177,12 @@ async fn an_expired_key_replaces_the_statistic_it_answered() {
     holder
         .handshake_presenting("holder", &[&clock.grant("key:k1"), "key:k2"], None)
         .await;
-    holder.subscribe("mine", QUERY).await;
+    holder
+        .subscribe_spec(
+            "mine",
+            SubscriptionSpec::new(QUERY).with_shape(SubscriptionShape::Scalar),
+        )
+        .await;
     assert_eq!(count_of(&next_aggregate(&mut holder, "mine").await), 3);
     clock.advance(Duration::from_secs(1));
 
@@ -190,7 +205,12 @@ async fn a_key_swap_replaces_the_statistic_the_old_keys_answered() {
         .await;
     let mut holder = connect(&manager);
     holder.handshake_with("holder", "key:k1").await;
-    holder.subscribe("mine", QUERY).await;
+    holder
+        .subscribe_spec(
+            "mine",
+            SubscriptionSpec::new(QUERY).with_shape(SubscriptionShape::Scalar),
+        )
+        .await;
     assert_eq!(count_of(&next_aggregate(&mut holder, "mine").await), 2);
 
     holder.replace_share_keys("swap", &["key:k2"]).await;
@@ -224,9 +244,10 @@ async fn a_grouped_statistic_over_an_rls_table_keeps_its_rows() {
         )
         .await;
     alice
-        .subscribe(
+        .subscribe_spec(
             "by-owner",
-            "SELECT owner, COUNT(*) FROM notes GROUP BY owner",
+            SubscriptionSpec::new("SELECT owner, COUNT(*) FROM notes GROUP BY owner")
+                .with_shape(SubscriptionShape::Groups),
         )
         .await;
     let seed = next_aggregate(&mut alice, "by-owner").await;

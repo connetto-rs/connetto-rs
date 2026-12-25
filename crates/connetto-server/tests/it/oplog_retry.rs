@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use connetto_core::messages::ControlMessage;
+use connetto_core::messages::{ControlMessage, SubscriptionShape, SubscriptionSpec};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::IncomingFrame;
 use connetto_server::{
@@ -262,7 +262,11 @@ async fn subscribers(manager: &Arc<Manager>) -> (Client, Client) {
         .handshake_with("computed", &format!("user:{}", ids::user("reader")))
         .await;
     computed
-        .subscribe("total", "SELECT COUNT(*) FROM counts")
+        .subscribe_spec(
+            "total",
+            SubscriptionSpec::new("SELECT COUNT(*) FROM counts")
+                .with_shape(SubscriptionShape::Scalar),
+        )
         .await;
     computed.expect_aggregate_columns("total").await;
     let ControlMessage::AggregateUpdate(seed) = computed.next_control().await else {

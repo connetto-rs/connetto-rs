@@ -16,7 +16,7 @@ use connetto_core::Cursor;
 use connetto_core::messages::{
     AggregateChange, AggregateColumns, AggregateUpdate, BulkMessage, ColumnType, ControlMessage,
     FullResyncReason, FullResyncRequired, HandshakeAck, SnapshotBegin, SnapshotEnd, SnapshotPatch,
-    SqliteValue,
+    SqliteValue, SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{LoopbackTransport, loopback};
@@ -323,7 +323,12 @@ async fn full_resync_drops_the_aggregate_resting_answer() {
     .connect_driven()
     .await
     .expect("connect");
-    conn.subscribe(AGG_SUB, AGG_QUERY).await.expect("subscribe");
+    conn.subscribe_spec(
+        AGG_SUB,
+        SubscriptionSpec::new(AGG_QUERY).with_shape(SubscriptionShape::Groups),
+    )
+    .await
+    .expect("subscribe");
 
     // The two bootstrap groups rest, then the resync notice lands.
     loop {

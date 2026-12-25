@@ -28,7 +28,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use connetto_core::messages::{AggregateChange, ColumnType, MutationPatch, SqliteValue};
+use connetto_core::messages::{
+    AggregateChange, ColumnType, MutationPatch, SqliteValue, SubscriptionShape,
+};
 use connetto_core::write::{VersionColumn, WritableCatalog};
 use connetto_core::{CallerKind, KindRoles, quote_ident};
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
@@ -905,6 +907,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
         if let Some(error) = private_relations(&statement, &self.catalog, &self.audit_tables) {
             return Err(error);
         }
+        let shape = crate::subscription_shape::classify(self.catalog.as_ref(), &statement);
         let version = |table| {
             let name = catalog_helpers::table_name::<Pg18>(&self.catalog, table)?;
             let version = self.write.version_column(&name)?;
@@ -915,6 +918,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
         Ok(TranslatedQuery {
             sql: statement.to_string(),
             parameters,
+            shape,
         })
     }
 
@@ -1104,6 +1108,8 @@ pub struct TranslatedQuery {
     /// What `$N` takes, keyed by `N`, for each placeholder pg2sqlite could
     /// pair with one column.
     pub parameters: BTreeMap<u32, ParameterType>,
+    /// The answer layout the query has over the served catalog.
+    pub shape: SubscriptionShape,
 }
 
 impl TranslatedQuery {
