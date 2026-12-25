@@ -19,6 +19,7 @@ use diesel::SqliteConnection;
 use diesel::connection::SimpleConnection as _;
 use diesel::prelude::*;
 use diesel_sqlite_session::{ApplyFlags, ConflictAction, ConflictType, SqliteSessionExt as _};
+use pg2sqlite_runtime::statement_refusals::StatementRefusals;
 
 use crate::authorizer::{JudgedAs, Refusals};
 use crate::builder::REPLICA_PREFIX;
@@ -108,6 +109,54 @@ impl Colleague {
             bot_list: bot_list.text(),
             kind: CallerKind::BotInstallation,
         }
+    }
+}
+
+/// The replica a snapshot is built on, handed to the seed of
+/// [`ClientBuilder::build_snapshot`](crate::ClientBuilder::build_snapshot).
+///
+/// It is the one place rows are written as the owner of the tables, the rows
+/// a deployment lays down itself because no caller may write them.
+pub struct SnapshotSeed<'c, T: Transport> {
+    connection: &'c mut ConnettoConnection<T>,
+}
+
+impl<T> SnapshotSeed<'_, T>
+where
+    T: Transport,
+    T::Error: Display,
+{
+    /// Run `write` as `colleague`, judged as
+    /// [`ConnettoConnection::write_as`] judges it on a running replica.
+    ///
+    /// # Errors
+    ///
+    /// What [`ConnettoConnection::write_as`] answers.
+    pub fn write_as<O, F>(&mut self, colleague: &Colleague, write: F) -> Result<O, ClientError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
+    {
+        self.connection.write_as(colleague, write)
+    }
+
+    /// Run `write` as one transaction as the owner of the tables writes it,
+    /// refused by no grant and no row-level security, while every translated
+    /// trigger fires and every check judges. The caller, bot-list and
+    /// subjects functions answer `NULL`, since no caller is acting.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Db`] for what `write` or a trigger refuses with the
+    /// transaction rolled back, and [`ClientError`] when the caller functions
+    /// cannot be bound.
+    pub fn write_as_owner<O, F>(&mut self, write: F) -> Result<O, ClientError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
+    {
+        let unrefused = Arc::new(Refusals::new(StatementRefusals::default()));
+        self.connection
+            .write_judged(&unrefused, None, None, write)?
+            .map_err(ClientError::Db)
     }
 }
 
@@ -288,16 +337,18 @@ where
     /// security lifted as for a `BYPASSRLS` role while every translated
     /// trigger fires and every check judges, so a trigger stamps or refuses
     /// the colleague's rows as it would on the server. A statement is refused
-    /// what the colleague's kind holds no grant for, a read included. The caller functions
-    /// answer the visitor again once the call commits or fails, and nothing
-    /// records the rows, which are never the visitor's pending writes.
+    /// what the colleague's kind holds no grant for, a read included. The
+    /// caller functions answer the visitor again once the call commits or
+    /// fails, and nothing records the rows, which are never the visitor's
+    /// pending writes.
     ///
     /// # Errors
     ///
     /// [`ClientError::Standalone`] with [`StandaloneRefusal::NotStandalone`]
-    /// on a replica with a server, [`ClientError::Db`] for what `write` or a
-    /// trigger refuses with the transaction rolled back, and [`ClientError`]
-    /// when the caller functions cannot be bound.
+    /// on a replica with a server, [`ClientError::NotGranted`] naming what the
+    /// colleague's kind may not use, [`ClientError::Db`] for what `write` or a
+    /// trigger refuses, either with the transaction rolled back, and
+    /// [`ClientError`] when the caller functions cannot be bound.
     pub fn write_as<O, F>(&mut self, colleague: &Colleague, write: F) -> Result<O, ClientError>
     where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
@@ -305,33 +356,60 @@ where
         if !self.is_standalone() {
             return Err(ClientError::Standalone(StandaloneRefusal::NotStandalone));
         }
+        let refusals = self.colleague_refusals(colleague.kind)?;
+        self.write_judged(
+            &refusals,
+            Some(&colleague.caller),
+            Some(&colleague.bot_list),
+            write,
+        )?
+        .map_err(|err| {
+            crate::privilege_refusal(&refusals, colleague.kind, &err)
+                .unwrap_or(ClientError::Db(err))
+        })
+    }
+
+    /// Run `write` as one transaction judged by `refusals`, row-level security
+    /// lifted, the caller functions answering `caller` and `bot_list` until it
+    /// ends. The inner error is what `write` or a trigger refuses, with the
+    /// transaction rolled back.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the caller functions cannot be bound.
+    fn write_judged<O, F>(
+        &mut self,
+        refusals: &Arc<Refusals>,
+        caller: Option<&rosetta_uuid::Uuid>,
+        bot_list: Option<&str>,
+        write: F,
+    ) -> Result<diesel::QueryResult<O>, ClientError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
+    {
         let now = crate::clock::now_secs(&mut self.db)?;
         let subjects = self.config.bound_subjects(now);
-        let refusals = self.colleague_refusals(colleague.kind)?;
         let judged = JudgedAs::new(
             &mut self.db,
             &self.schema_open,
-            &refusals,
+            refusals,
             &self.refusals,
             &self.read_capture,
         );
         let bound = AuthorBinding::new(
             &mut *judged.db,
-            &colleague.caller,
-            Some(&colleague.bot_list),
+            caller,
+            bot_list,
             self.config.caller.as_ref(),
             subjects.as_ref(),
         )?;
         let _lifted = ExemptWrites::lift_row_security(&self.write_flags);
         let before_commit = self.config.before_commit.as_deref();
-        bound
-            .db
-            .transaction(|db| {
-                let written = write(db)?;
-                crate::run_before_commit(db, before_commit)?;
-                Ok(written)
-            })
-            .map_err(ClientError::Db)
+        Ok(bound.db.transaction(|db| {
+            let written = write(db)?;
+            crate::run_before_commit(db, before_commit)?;
+            Ok(written)
+        }))
     }
 
     /// The refusals judging a statement of a `kind` colleague, the replica's own
@@ -402,7 +480,7 @@ where
     /// opened or encoded.
     pub(crate) fn capture_seed<F>(&mut self, seed: F) -> Result<Vec<u8>, ClientError>
     where
-        F: FnOnce(&mut Self) -> Result<(), ClientError>,
+        F: FnOnce(&mut SnapshotSeed<'_, T>) -> Result<(), ClientError>,
     {
         let tables = crate::outbox::keyed_table_names(&mut self.db, "main")?;
         let mut session = self
@@ -414,7 +492,7 @@ where
                 ClientError::Session(format!("capturing {table} for the seed: {error}"))
             })?;
         }
-        seed(self)?;
+        seed(&mut SnapshotSeed { connection: self })?;
         let patchset = session
             .patchset()
             .map_err(|error| ClientError::Session(format!("encoding the seed: {error}")))?;

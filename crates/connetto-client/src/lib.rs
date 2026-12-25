@@ -210,7 +210,7 @@ pub use replica::{
     Encrypted, IDENTITY_RECORD, InMemory, Replica, ReplicaStorage, Tier, decode_identity,
     device_key_record, encode_identity, is_reserved_record, replica_db_name, shared_store_name,
 };
-pub use standalone::{Colleague, Snapshot, StandaloneRefusal};
+pub use standalone::{Colleague, Snapshot, SnapshotSeed, StandaloneRefusal};
 pub use teardown::WipePart;
 use tier_migration::TierPlan;
 pub use tier_migration::{TierFailure, TierStep, TierStepError};
@@ -3002,6 +3002,25 @@ fn privilege_refused(message: &str) -> Option<&str> {
     }
 }
 
+/// The refusal of a statement that failed with `err` because `kind`, whose
+/// `refusals` judged it, lacks a privilege it needs.
+fn privilege_refusal(
+    refusals: &authorizer::Refusals,
+    kind: CallerKind,
+    err: &diesel::result::Error,
+) -> Option<ClientError> {
+    let refused = refusals.refusal(err);
+    let message = match (&refused, err) {
+        (Some(refused), _) => refused.as_str(),
+        (None, diesel::result::Error::DatabaseError(_, info)) => info.message(),
+        (None, _) => return None,
+    };
+    Some(ClientError::NotGranted {
+        table: privilege_refused(message)?.to_owned(),
+        kind,
+    })
+}
+
 /// The helper and shadow tables SQLite stores in `schema`.
 fn internal_tables_in(
     database: &mut SqliteConnection,
@@ -3422,7 +3441,7 @@ fn land_peer_entry(
 ) -> Result<Result<(Vec<provisional::ProvisionalRow>, i64), peer::PeerRefusal>, ClientError> {
     let bound = caller_binding::AuthorBinding::new(
         db,
-        &cx.author.account,
+        Some(&cx.author.account),
         cx.author.bot_list.as_deref(),
         cx.config.caller.as_ref(),
         subjects,
@@ -11055,22 +11074,10 @@ where
                 run_before_commit(db, before_commit)?;
                 Ok(written)
             })
-            .map_err(|err| self.privilege_refusal(&err).unwrap_or(ClientError::Db(err)))
-    }
-
-    /// The refusal of a statement that failed with `err` because the
-    /// connection's kind lacks a privilege it needs.
-    fn privilege_refusal(&self, err: &diesel::result::Error) -> Option<ClientError> {
-        let refused = self.refusals.refusal(err);
-        let message = match (&refused, err) {
-            (Some(refused), _) => refused.as_str(),
-            (None, diesel::result::Error::DatabaseError(_, info)) => info.message(),
-            (None, _) => return None,
-        };
-        Some(ClientError::NotGranted {
-            table: privilege_refused(message)?.to_owned(),
-            kind: self.config.kind,
-        })
+            .map_err(|err| {
+                privilege_refusal(&self.refusals, self.config.kind, &err)
+                    .unwrap_or(ClientError::Db(err))
+            })
     }
 
     /// Run `sql`, DDL that creates, alters or drops synced tables, and
@@ -11373,7 +11380,7 @@ where
         let backing = backing_of(&self.config.shared_tables, &physical);
         let bound = caller_binding::AuthorBinding::new(
             &mut self.db,
-            &requester.account,
+            Some(&requester.account),
             requester.bot_list.as_deref(),
             Some(caller),
             subjects.as_ref(),
@@ -13585,7 +13592,7 @@ where
     /// [`ClientError`] when SQLite cannot prepare it.
     fn reads_of(&mut self, sql: &str) -> Result<Vec<authorizer::Read>, ClientError> {
         self.read_capture.reads(&mut self.db, sql).map_err(|err| {
-            self.privilege_refusal(&err)
+            privilege_refusal(&self.refusals, self.config.kind, &err)
                 .or_else(|| self.withheld_refusal(&err))
                 .unwrap_or_else(|| err.into())
         })

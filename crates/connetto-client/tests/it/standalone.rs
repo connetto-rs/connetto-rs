@@ -756,6 +756,20 @@ diesel::table! {
 /// write, `memos`, which the signed-in kind may not write, and `tags`, whose
 /// label the installation kind may not read.
 fn open_split_grants() -> ConnettoConnection<Script> {
+    let schema = split_grants();
+    let version = schema.version();
+    let empty = zstd::encode_all(&[][..], 3).expect("compress the empty seed");
+    ClientBuilder::new(schema, NeverDial::<Script>::default())
+        .standalone(
+            Snapshot::new(&connetto_test_harness::ids::user(ALICE), version, empty)
+                .expect("the identity serializes"),
+        )
+        .open_driven()
+        .expect("the standalone replica opens")
+}
+
+/// The schema of [`open_split_grants`].
+fn split_grants() -> SyncSchema {
     let roles = format!(
         "{}\nREVOKE INSERT, UPDATE, DELETE ON notes FROM bot_installation;\n\
          REVOKE SELECT ON tags FROM bot_installation;\n\
@@ -763,7 +777,7 @@ fn open_split_grants() -> ConnettoConnection<Script> {
          REVOKE INSERT, UPDATE, DELETE ON memos FROM authenticated;",
         connetto_test_harness::FIXTURE_ROLES
     );
-    let schema = SyncSchema::new(
+    SyncSchema::new(
         connetto_translate::translate::<String>(connetto_translate::Documents::new(
             "-- connetto:major 1
 CREATE TABLE notes (id BIGINT PRIMARY KEY);
@@ -774,16 +788,7 @@ CREATE TABLE tags (id BIGINT PRIMARY KEY, label TEXT);",
             connetto_test_harness::FIXTURE_READER,
         ))
         .expect("translate the sources"),
-    );
-    let version = schema.version();
-    let empty = zstd::encode_all(&[][..], 3).expect("compress the empty seed");
-    ClientBuilder::new(schema, NeverDial::<Script>::default())
-        .standalone(
-            Snapshot::new(&connetto_test_harness::ids::user(ALICE), version, empty)
-                .expect("the identity serializes"),
-        )
-        .open_driven()
-        .expect("the standalone replica opens")
+    )
 }
 
 fn insert_note(connection: &mut SqliteConnection, id: i64) -> diesel::QueryResult<usize> {
@@ -814,7 +819,11 @@ fn a_colleague_writes_what_its_own_kind_may_write() {
         .expect("a person may write notes");
     let refused = connection.write_as(&person, |connection| insert_memo(connection, 1));
     assert!(
-        matches!(refused, Err(ClientError::Db(_))),
+        matches!(
+            &refused,
+            Err(ClientError::NotGranted { table, kind: connetto_core::CallerKind::Authenticated })
+                if table == "memos"
+        ),
         "a person may not write memos: {refused:?}"
     );
     connection
@@ -822,7 +831,11 @@ fn a_colleague_writes_what_its_own_kind_may_write() {
         .expect("an installation may write memos");
     let refused = connection.write_as(&app, |connection| insert_note(connection, 2));
     assert!(
-        matches!(refused, Err(ClientError::Db(_))),
+        matches!(
+            &refused,
+            Err(ClientError::NotGranted { table, kind: connetto_core::CallerKind::BotInstallation })
+                if table == "notes"
+        ),
         "an installation may not write notes: {refused:?}"
     );
     let notes: Vec<i64> = notes::table
@@ -854,7 +867,11 @@ fn a_colleague_reads_what_its_own_kind_may_read() {
         .expect("a person may read the labels");
     let refused = connection.write_as(&app, read);
     assert!(
-        matches!(refused, Err(ClientError::Db(_))),
+        matches!(
+            &refused,
+            Err(ClientError::NotGranted { table, kind: connetto_core::CallerKind::BotInstallation })
+                if table == "tags"
+        ),
         "an installation may not read the labels: {refused:?}"
     );
     connection
@@ -947,6 +964,36 @@ fn a_built_snapshot_boots_with_every_row_the_seed_wrote() {
             Some(connetto_test_harness::ids::user(BOB))
         )
     );
+}
+
+/// A seed lays down as the tables' owner a row no signed-in caller may write,
+/// while a person in the same seed is still refused it.
+#[test]
+fn a_seed_writes_as_the_owner_what_no_person_may_write() {
+    let builder = || ClientBuilder::new(split_grants(), NeverDial::<Script>::default());
+    let snapshot = builder()
+        .build_snapshot(&connetto_test_harness::ids::user(ALICE), |seed| {
+            seed.write_as_owner(|connection| insert_memo(connection, 1))?;
+            let refused = seed.write_as(
+                &Colleague::person(&connetto_test_harness::ids::user(BOB)),
+                |connection| insert_memo(connection, 2),
+            );
+            assert!(
+                matches!(&refused, Err(ClientError::NotGranted { table, .. }) if table == "memos"),
+                "a person may not write memos in a seed: {refused:?}"
+            );
+            Ok(())
+        })
+        .expect("the snapshot builds");
+    let mut connection = builder()
+        .standalone(snapshot)
+        .open_driven()
+        .expect("the built snapshot boots");
+    let memos: Vec<i64> = memos::table
+        .select(memos::id)
+        .load(connection.conn())
+        .expect("read memos");
+    assert_eq!(memos, [1]);
 }
 
 #[test]
