@@ -979,7 +979,7 @@ where
         );
         let config = fold_config_aspects(config, base.share_keys)
             .with_optional_content_hooks(base.content_hooks)
-            .with_standalone(seed);
+            .with_standalone(seed, &base.schema);
         Ok((base.schema, config))
     }
 }

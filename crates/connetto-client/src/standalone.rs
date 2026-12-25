@@ -10,6 +10,7 @@
 use core::fmt::Display;
 use std::sync::Arc;
 
+use connetto_core::CallerKind;
 use connetto_core::bots::BotList;
 use connetto_core::schema::SchemaVersion;
 use connetto_core::sql::quote_ident;
@@ -19,6 +20,7 @@ use diesel::connection::SimpleConnection as _;
 use diesel::prelude::*;
 use diesel_sqlite_session::{ApplyFlags, ConflictAction, ConflictType, SqliteSessionExt as _};
 
+use crate::authorizer::{JudgedAs, Refusals};
 use crate::builder::REPLICA_PREFIX;
 use crate::caller_binding::AuthorBinding;
 use crate::{
@@ -81,7 +83,11 @@ impl Snapshot {
 pub struct Colleague {
     caller: rosetta_uuid::Uuid,
     bot_list: String,
+    kind: CallerKind,
 }
+
+pub(crate) const COLLEAGUE_KINDS: [CallerKind; 2] =
+    [CallerKind::Authenticated, CallerKind::BotInstallation];
 
 impl Colleague {
     /// A person with unrestricted bot-list visibility.
@@ -90,6 +96,7 @@ impl Colleague {
         Self {
             caller: *user_id,
             bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
+            kind: CallerKind::Authenticated,
         }
     }
 
@@ -99,6 +106,7 @@ impl Colleague {
         Self {
             caller: *caller_id,
             bot_list: bot_list.text(),
+            kind: CallerKind::BotInstallation,
         }
     }
 }
@@ -279,7 +287,8 @@ where
     /// Run `write` as one transaction as `colleague` writes it, row-level
     /// security lifted as for a `BYPASSRLS` role while every translated
     /// trigger fires and every check judges, so a trigger stamps or refuses
-    /// the colleague's rows as it would on the server. The caller functions
+    /// the colleague's rows as it would on the server. A statement is refused
+    /// what the colleague's kind holds no grant for, a read included. The caller functions
     /// answer the visitor again once the call commits or fails, and nothing
     /// records the rows, which are never the visitor's pending writes.
     ///
@@ -298,8 +307,16 @@ where
         }
         let now = crate::clock::now_secs(&mut self.db)?;
         let subjects = self.config.bound_subjects(now);
-        let bound = AuthorBinding::new(
+        let refusals = self.colleague_refusals(colleague.kind)?;
+        let judged = JudgedAs::new(
             &mut self.db,
+            &self.schema_open,
+            &refusals,
+            &self.refusals,
+            &self.read_capture,
+        );
+        let bound = AuthorBinding::new(
+            &mut *judged.db,
             &colleague.caller,
             Some(&colleague.bot_list),
             self.config.caller.as_ref(),
@@ -315,6 +332,28 @@ where
                 Ok(written)
             })
             .map_err(ClientError::Db)
+    }
+
+    /// The refusals judging a statement of a `kind` colleague, the replica's own
+    /// for its own kind.
+    fn colleague_refusals(&mut self, kind: CallerKind) -> Result<Arc<Refusals>, ClientError> {
+        if kind == self.config.kind {
+            return Ok(Arc::clone(&self.refusals));
+        }
+        if let Some(refusals) = self.colleague_refusals.get(&kind) {
+            return Ok(Arc::clone(refusals));
+        }
+        let (role, ddl) = self.config.colleague_ddl.get(&kind).ok_or_else(|| {
+            ClientError::Session(format!("no {kind:?} copy to judge a colleague by"))
+        })?;
+        let refusals = Arc::new(crate::authorizer::colleague_refusals(
+            &mut self.db,
+            role.as_deref(),
+            ddl,
+            &self.config.sql_functions,
+        )?);
+        self.colleague_refusals.insert(kind, Arc::clone(&refusals));
+        Ok(refusals)
     }
 
     /// Run `write` as [`Self::write_as`] runs it, with the changeset of what

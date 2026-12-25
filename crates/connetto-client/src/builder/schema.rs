@@ -122,6 +122,18 @@ impl SyncSchema {
         self.bundle.copy(self.kind)
     }
 
+    /// The role `kind` acts as, `None` for a bundle naming no roles.
+    pub(crate) fn role_of(&self, kind: CallerKind) -> Option<Arc<str>> {
+        self.bundle
+            .kind_roles()
+            .map(|roles| roles.shared_role(kind))
+    }
+
+    /// The translated replica DDL of `kind`'s copy.
+    pub(crate) fn replica_ddl_of(&self, kind: CallerKind) -> &str {
+        self.bundle.copy(kind).replica_ddl()
+    }
+
     /// Both tiers as one main-schema DDL, absent without a tier.
     fn mirror_of(&self) -> Option<String> {
         self.bundle

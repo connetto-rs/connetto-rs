@@ -733,6 +733,158 @@ async fn a_failing_colleague_write_through_a_running_client_lands_nothing() {
     pump.abort();
 }
 
+diesel::table! {
+    notes (id) {
+        id -> BigInt,
+    }
+}
+
+diesel::table! {
+    memos (id) {
+        id -> BigInt,
+    }
+}
+
+diesel::table! {
+    tags (id) {
+        id -> BigInt,
+        label -> Text,
+    }
+}
+
+/// A standalone replica of `notes`, which the installation kind may not
+/// write, `memos`, which the signed-in kind may not write, and `tags`, whose
+/// label the installation kind may not read.
+fn open_split_grants() -> ConnettoConnection<Script> {
+    let roles = format!(
+        "{}\nREVOKE INSERT, UPDATE, DELETE ON notes FROM bot_installation;\n\
+         REVOKE SELECT ON tags FROM bot_installation;\n\
+         GRANT SELECT (id) ON tags TO bot_installation;\n\
+         REVOKE INSERT, UPDATE, DELETE ON memos FROM authenticated;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    let schema = SyncSchema::new(
+        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+            "-- connetto:major 1
+CREATE TABLE notes (id BIGINT PRIMARY KEY);
+CREATE TABLE memos (id BIGINT PRIMARY KEY);
+CREATE TABLE tags (id BIGINT PRIMARY KEY, label TEXT);",
+            "",
+            &roles,
+            connetto_test_harness::FIXTURE_READER,
+        ))
+        .expect("translate the sources"),
+    );
+    let version = schema.version();
+    let empty = zstd::encode_all(&[][..], 3).expect("compress the empty seed");
+    ClientBuilder::new(schema, NeverDial::<Script>::default())
+        .standalone(
+            Snapshot::new(&connetto_test_harness::ids::user(ALICE), version, empty)
+                .expect("the identity serializes"),
+        )
+        .open_driven()
+        .expect("the standalone replica opens")
+}
+
+fn insert_note(connection: &mut SqliteConnection, id: i64) -> diesel::QueryResult<usize> {
+    diesel::insert_into(notes::table)
+        .values(notes::id.eq(id))
+        .execute(connection)
+}
+
+fn insert_memo(connection: &mut SqliteConnection, id: i64) -> diesel::QueryResult<usize> {
+    diesel::insert_into(memos::table)
+        .values(memos::id.eq(id))
+        .execute(connection)
+}
+
+/// A colleague's write is judged by the grants of its own kind, as
+/// PostgreSQL judges it, so each kind writes the table it holds the grant
+/// for and is refused the one revoked from it.
+#[test]
+fn a_colleague_writes_what_its_own_kind_may_write() {
+    let mut connection = open_split_grants();
+    let person = Colleague::person(&connetto_test_harness::ids::user(BOB));
+    let app = Colleague::app(
+        &connetto_test_harness::ids::user("app-7"),
+        &BotList::new([("memos".to_owned(), Verb::Update)]),
+    );
+    connection
+        .write_as(&person, |connection| insert_note(connection, 1))
+        .expect("a person may write notes");
+    let refused = connection.write_as(&person, |connection| insert_memo(connection, 1));
+    assert!(
+        matches!(refused, Err(ClientError::Db(_))),
+        "a person may not write memos: {refused:?}"
+    );
+    connection
+        .write_as(&app, |connection| insert_memo(connection, 2))
+        .expect("an installation may write memos");
+    let refused = connection.write_as(&app, |connection| insert_note(connection, 2));
+    assert!(
+        matches!(refused, Err(ClientError::Db(_))),
+        "an installation may not write notes: {refused:?}"
+    );
+    let notes: Vec<i64> = notes::table
+        .select(notes::id)
+        .load(connection.conn())
+        .expect("read notes");
+    let memos: Vec<i64> = memos::table
+        .select(memos::id)
+        .load(connection.conn())
+        .expect("read memos");
+    assert_eq!((notes, memos), (vec![1], vec![2]));
+}
+
+/// A colleague's read is judged by the grants of its own kind too, inside
+/// the call only.
+#[test]
+fn a_colleague_reads_what_its_own_kind_may_read() {
+    let mut connection = open_split_grants();
+    let person = Colleague::person(&connetto_test_harness::ids::user(BOB));
+    let app = Colleague::app(
+        &connetto_test_harness::ids::user("app-7"),
+        &BotList::new([("memos".to_owned(), Verb::Update)]),
+    );
+    let read = |connection: &mut SqliteConnection| {
+        tags::table.select(tags::label).load::<String>(connection)
+    };
+    connection
+        .write_as(&person, read)
+        .expect("a person may read the labels");
+    let refused = connection.write_as(&app, read);
+    assert!(
+        matches!(refused, Err(ClientError::Db(_))),
+        "an installation may not read the labels: {refused:?}"
+    );
+    connection
+        .write(read)
+        .expect("the replica's own kind may read the labels");
+}
+
+/// The replica's own grants judge its writes again once a colleague's call
+/// ends, even for the statement the colleague's call prepared.
+#[test]
+fn the_replica_kind_judges_again_after_a_colleague_call() {
+    let mut connection = open_split_grants();
+    let app = Colleague::app(
+        &connetto_test_harness::ids::user("app-7"),
+        &BotList::new([("memos".to_owned(), Verb::Update)]),
+    );
+    connection
+        .write_as(&app, |connection| insert_memo(connection, 1))
+        .expect("an installation may write memos");
+    let refused = connection.write(|connection| insert_memo(connection, 2));
+    assert!(
+        matches!(
+            &refused,
+            Err(ClientError::NotGranted { table, kind: connetto_core::CallerKind::Authenticated })
+                if table == "memos"
+        ),
+        "the signed-in replica may not write memos: {refused:?}"
+    );
+}
+
 #[test]
 fn an_app_colleague_writes_as_its_installation() {
     let mut connection = open();

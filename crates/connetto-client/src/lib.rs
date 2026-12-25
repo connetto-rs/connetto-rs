@@ -1227,6 +1227,10 @@ pub(crate) struct ClientConfig {
     /// trigger, so every write is final, and a reset applies the seed again
     /// (R121).
     standalone: Option<Arc<[u8]>>,
+    /// The replica DDL of each colleague kind a standalone replica's own kind
+    /// is not, whose refusals judge a colleague of that kind, with the role
+    /// the kind acts as.
+    colleague_ddl: HashMap<CallerKind, (Option<Arc<str>>, Arc<str>)>,
     /// The content layer's hooks for its unsent files: an old major's across
     /// a rebuild and its drain (R31), and every one for the unsynced
     /// snapshot. A build that attaches no content uses
@@ -1240,6 +1244,9 @@ pub(crate) struct ClientConfig {
     unset: connetto_core::auth::UnsetSettings,
     /// The kind whose copy this connection opened (R108).
     kind: CallerKind,
+    /// The role `kind` acts as, whose refusals the replica records, `None`
+    /// for a bundle naming no roles, whose replica refuses no statement.
+    role: Option<Arc<str>>,
     /// The tables another kind's copy carries and this kind's lacks, keyed
     /// lowercased, each with its source name. A subscription reading one is
     /// refused here, since the server would refuse it too.
@@ -1285,10 +1292,12 @@ impl ClientConfig {
             function_args: 0,
             relay_mirror: false,
             standalone: None,
+            colleague_ddl: HashMap::new(),
             content_hooks: ContentHooks::NONE,
             tier_plan: None,
             unset: connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
             kind: CallerKind::Anon,
+            role: None,
             withheld: HashMap::new(),
         }
     }
@@ -1324,6 +1333,7 @@ impl ClientConfig {
         self.function_args = schema.function_args();
         self.unset = schema.unset_settings();
         self.kind = schema.kind();
+        self.role = schema.role_of(schema.kind());
         self.withheld = schema.withheld_tables();
         self
     }
@@ -1388,11 +1398,21 @@ impl ClientConfig {
         self
     }
 
-    /// Mark the connection as a standalone replica booted from `seed`
-    /// (R121).
+    /// Mark the connection as a standalone replica of `schema` booted from
+    /// `seed` (R121).
     #[must_use]
-    pub(crate) fn with_standalone(mut self, seed: Vec<u8>) -> Self {
+    pub(crate) fn with_standalone(mut self, seed: Vec<u8>, schema: &SyncSchema) -> Self {
         self.standalone = Some(seed.into());
+        self.colleague_ddl = standalone::COLLEAGUE_KINDS
+            .into_iter()
+            .filter(|kind| *kind != schema.kind())
+            .map(|kind| {
+                (
+                    kind,
+                    (schema.role_of(kind), Arc::from(schema.replica_ddl_of(kind))),
+                )
+            })
+            .collect();
         self
     }
 
@@ -2967,6 +2987,21 @@ fn is_internal_table(name: &str) -> bool {
 
 type TablesBySchema = HashMap<String, HashSet<String>>;
 
+/// The table or view `message` refuses the connection's role a privilege on, read
+/// from a write guard's message or from a statement refusal's, which carries
+/// its SQLSTATE ahead of the message.
+fn privilege_refused(message: &str) -> Option<&str> {
+    let message = message
+        .split_once(": ")
+        .filter(|(sqlstate, _)| sqlstate.len() == 5)
+        .map_or(message, |(_, message)| message);
+    match pg2sqlite_runtime::write_guard::guard_refusal(message) {
+        Some(pg2sqlite_runtime::write_guard::GuardRefusal::Privilege { table }) => Some(table),
+        Some(_) => None,
+        None => message.strip_prefix("permission denied for view "),
+    }
+}
+
 /// The helper and shadow tables SQLite stores in `schema`.
 fn internal_tables_in(
     database: &mut SqliteConnection,
@@ -3347,6 +3382,9 @@ struct PeerApplyFrame {
     /// The receiver's subject values, restored when the author's bind ends.
     subjects: Option<(String, Option<String>)>,
     write_flags: Arc<WriteFlags>,
+    /// The writes the connection's role may not make, which the authorizer
+    /// denies.
+    refusals: Arc<authorizer::Refusals>,
 }
 
 /// How a landed entry is stored when the receiver does not hold it yet.
@@ -3651,6 +3689,7 @@ fn reapply_archived_entry(
                 seq: entry.seq,
                 receiver: frame.receiver,
                 now: entry.received_at,
+                refusals: &frame.refusals,
             };
             let store = EntryToStore {
                 row: &row,
@@ -5680,6 +5719,12 @@ pub struct ConnettoConnection<T: Transport> {
     schema_open: Arc<AtomicBool>,
     /// The relations the connection's authorizer records a statement reading.
     read_capture: authorizer::ReadCapture,
+    /// The writes and the reads the connection's role may not make, which the
+    /// authorizer denies while SQLite prepares them.
+    refusals: Arc<authorizer::Refusals>,
+    /// What each colleague kind may not write or read on a standalone replica,
+    /// read from its copy the first time a colleague of it writes.
+    colleague_refusals: HashMap<CallerKind, Arc<authorizer::Refusals>>,
     /// Names of tables whose rows changed since the last drain, from the
     /// connection's update hook (local writes and server patches alike).
     changed: Arc<Mutex<TablesBySchema>>,
@@ -6126,6 +6171,7 @@ where
         config.shared_tables.clear();
         config.connection_ddl = None;
         config.before_commit = None;
+        config.role = None;
         Self::open(&Replica::in_memory(), "", &config, None)
     }
 
@@ -6244,8 +6290,9 @@ where
             }
         }
         let schema_open = Arc::new(AtomicBool::new(false));
+        let refusals = Arc::new(authorizer::own_refusals(&mut db, config.role.as_deref())?);
         let read_capture = authorizer::ReadCapture::default();
-        authorizer::install(&mut db, &schema_open, &read_capture);
+        authorizer::install(&mut db, &schema_open, &refusals, &read_capture);
         let unsynced_moved = Arc::new(AtomicBool::new(true));
         let outbox_tables = ["_connetto_pending", "_connetto_acked"]
             .into_iter()
@@ -6325,6 +6372,8 @@ where
             write_flags,
             schema_open,
             read_capture,
+            refusals,
+            colleague_refusals: HashMap::new(),
             changed,
             internal_tables,
             unsynced_moved,
@@ -11006,18 +11055,22 @@ where
                 run_before_commit(db, before_commit)?;
                 Ok(written)
             })
-            .map_err(|err| {
-                if let diesel::result::Error::DatabaseError(_, info) = &err
-                    && let Some(pg2sqlite_runtime::write_guard::GuardRefusal::Privilege { table }) =
-                        pg2sqlite_runtime::write_guard::guard_refusal(info.message())
-                {
-                    return ClientError::NotGranted {
-                        table: table.to_owned(),
-                        kind: self.config.kind,
-                    };
-                }
-                ClientError::Db(err)
-            })
+            .map_err(|err| self.privilege_refusal(&err).unwrap_or(ClientError::Db(err)))
+    }
+
+    /// The refusal of a statement that failed with `err` because the
+    /// connection's kind lacks a privilege it needs.
+    fn privilege_refusal(&self, err: &diesel::result::Error) -> Option<ClientError> {
+        let refused = self.refusals.refusal(err);
+        let message = match (&refused, err) {
+            (Some(refused), _) => refused.as_str(),
+            (None, diesel::result::Error::DatabaseError(_, info)) => info.message(),
+            (None, _) => return None,
+        };
+        Some(ClientError::NotGranted {
+            table: privilege_refused(message)?.to_owned(),
+            kind: self.config.kind,
+        })
     }
 
     /// Run `sql`, DDL that creates, alters or drops synced tables, and
@@ -11423,6 +11476,7 @@ where
             seq,
             receiver: frame.receiver,
             now: frame.now,
+            refusals: &frame.refusals,
         };
         let store = EntryToStore {
             row,
@@ -11542,6 +11596,7 @@ where
                 .ok_or_else(|| ClientError::Session("peer apply requires an account".to_owned()))?,
             subjects,
             write_flags: Arc::clone(&self.write_flags),
+            refusals: Arc::clone(&self.refusals),
         })
     }
 
@@ -11600,6 +11655,7 @@ where
         let mut inverted_rows: Vec<(String, Vec<KeyValue>)> = Vec::new();
         let _exempt = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
+        let refusals = &*self.refusals;
         self.db.transaction::<_, ClientError, _>(|db| {
             // Each inverted key's holding goes while its row is still stored,
             // so the stored key text matches, and a key standing a displaced
@@ -11617,7 +11673,7 @@ where
                     &[(record.table.clone(), record.key.clone())],
                 )?;
                 let backing = peer_backing(config, &record.table);
-                if replay::undo_peer_op(db, logical_table, backing, &ops[index])?
+                if replay::undo_peer_op(db, refusals, logical_table, backing, &ops[index])?
                     == replay::PeerVerdict::Refused
                 {
                     return Err(ClientError::Apply(format!(
@@ -12362,9 +12418,9 @@ where
         // sent. A subscription declared with no server reachable is a
         // declaration, not a failure, and it takes effect on the first
         // connection. One reading a table this kind's copy lacks is no
-        // declaration at all, since no server would ever serve it, and one
-        // SQLite cannot prepare for another cause is left to the server to
-        // answer.
+        // declaration at all, since no server would ever serve it, nor is one
+        // reading a column the kind may not. One SQLite cannot prepare for
+        // another cause is left to the server to answer.
         if let Err(refused @ ClientError::NotGranted { .. }) = self.subscription_tables(&spec) {
             return Err(refused);
         }
@@ -13465,9 +13521,9 @@ where
     ///
     /// # Errors
     ///
-    /// [`ClientError::NotGranted`] when `sql` names a table another kind's
-    /// copy carries and this kind's lacks, and [`ClientError`] when a
-    /// statement cannot be prepared or the catalog read.
+    /// [`ClientError::NotGranted`] when `sql` reads what this connection's
+    /// kind may not, and [`ClientError`] when a statement cannot be prepared
+    /// or the catalog read.
     pub(crate) fn tables_read(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
         let mut reads = self.reads_of(sql)?;
         let helpers = Arc::clone(&self.config.policy_tables.helpers);
@@ -13499,9 +13555,9 @@ where
     ///
     /// # Errors
     ///
-    /// [`ClientError::NotGranted`] when `spec` names a table another kind's
-    /// copy carries and this kind's lacks, and [`ClientError`] when SQLite
-    /// cannot prepare its query or the catalog cannot be read.
+    /// [`ClientError::NotGranted`] when `spec` reads a table or a column this
+    /// connection's kind may not, and [`ClientError`] when SQLite cannot
+    /// prepare its query or the catalog cannot be read.
     pub fn subscription_tables(
         &mut self,
         spec: &SubscriptionSpec,
@@ -13524,13 +13580,15 @@ where
     ///
     /// # Errors
     ///
-    /// [`ClientError::NotGranted`] when `sql` names a table another kind's
-    /// copy carries and this kind's lacks, and [`ClientError`] when SQLite
-    /// cannot prepare it.
+    /// [`ClientError::NotGranted`] when `sql` reads what this connection's
+    /// kind may not, a table only another kind's copy carries included, and
+    /// [`ClientError`] when SQLite cannot prepare it.
     fn reads_of(&mut self, sql: &str) -> Result<Vec<authorizer::Read>, ClientError> {
-        self.read_capture
-            .reads(&mut self.db, sql)
-            .map_err(|err| self.withheld_refusal(&err).unwrap_or_else(|| err.into()))
+        self.read_capture.reads(&mut self.db, sql).map_err(|err| {
+            self.privilege_refusal(&err)
+                .or_else(|| self.withheld_refusal(&err))
+                .unwrap_or_else(|| err.into())
+        })
     }
 
     /// The refusal of a statement SQLite could not prepare with `err`

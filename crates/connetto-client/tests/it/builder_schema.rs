@@ -257,18 +257,7 @@ CREATE TABLE secrets (id INT PRIMARY KEY, body TEXT);",
 fn a_write_the_kind_may_not_make_is_refused_with_the_table_and_the_kind() {
     use connetto_core::CallerKind;
 
-    let roles = format!(
-        "{}\nREVOKE INSERT, UPDATE, DELETE ON docs FROM anon;",
-        connetto_test_harness::FIXTURE_ROLES
-    );
-    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
-        "-- connetto:major 1
-CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
-        "",
-        &roles,
-        connetto_test_harness::FIXTURE_READER,
-    ))
-    .expect("translate the sources");
+    let bundle = docs_read_only_to_anon();
     let open = |schema: SyncSchema| {
         ClientBuilder::new(
             schema,
@@ -304,6 +293,158 @@ CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
         .load(signed_in.conn())
         .expect("read the written row");
     assert_eq!(written, [1]);
+}
+
+/// A write the kind may not make is refused before it reads a row, as
+/// PostgreSQL refuses it, so a delete matching no row is refused too.
+#[test]
+fn a_write_matching_no_row_the_kind_may_not_make_is_refused() {
+    use connetto_core::CallerKind;
+
+    let mut anonymous = ClientBuilder::new(
+        SyncSchema::new(docs_read_only_to_anon()),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .open_driven()
+    .expect("open the anonymous copy");
+
+    let refused = anonymous
+        .write(|conn| diesel::delete(docs::table.filter(docs::id.eq(1))).execute(conn))
+        .expect_err("the anonymous copy holds docs read-only");
+    assert!(
+        matches!(
+            &refused,
+            ClientError::NotGranted { table, kind: CallerKind::Anon } if table == "docs"
+        ),
+        "the refusal names the table and the kind: {refused:?}",
+    );
+}
+
+/// A subscription reading a view the kind may not is refused on the device,
+/// by the role the deployment names for the kind, and a kind holding the
+/// grant subscribes to it.
+#[tokio::test]
+async fn a_kind_is_refused_a_subscription_to_a_view_it_may_not_read() {
+    use connetto_core::CallerKind;
+
+    let roles = format!(
+        "{}\nCREATE ROLE guest NOLOGIN;\n\
+         GRANT guest TO {} WITH INHERIT FALSE, SET TRUE;\n\
+         GRANT USAGE ON SCHEMA public TO guest;\n\
+         GRANT SELECT ON docs TO guest;",
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    );
+    let kind_roles = connetto_core::KindRoles::default().with_role(CallerKind::Anon, "guest");
+    let bundle = connetto_translate::translate::<String>(
+        connetto_translate::Documents::new(
+            "-- connetto:major 1
+CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);
+CREATE VIEW titles WITH (security_invoker = true) AS SELECT id, label FROM docs;",
+            "",
+            &roles,
+            connetto_test_harness::FIXTURE_READER,
+        )
+        .with_kind_roles(&kind_roles),
+    )
+    .expect("translate the sources");
+    let open = |schema: SyncSchema| {
+        ClientBuilder::new(
+            schema,
+            super::support::NeverDial::<FakeTransport>::default(),
+        )
+        .open_driven()
+        .expect("open the replica with the kind's copy")
+    };
+
+    let mut anonymous = open(SyncSchema::new(bundle.clone()));
+    let refused = anonymous
+        .subscribe("titles", "SELECT label FROM titles")
+        .await
+        .expect_err("the anonymous kind may not read titles");
+    assert!(
+        matches!(
+            &refused,
+            ClientError::NotGranted { table, kind: CallerKind::Anon } if table == "titles"
+        ),
+        "the refusal names the view and the kind: {refused:?}",
+    );
+    anonymous
+        .subscribe("docs", "SELECT label FROM docs")
+        .await
+        .expect("the anonymous kind may read docs");
+
+    open(SyncSchema::new(bundle).acting_as(CallerKind::Authenticated))
+        .subscribe("titles", "SELECT label FROM titles")
+        .await
+        .expect("the signed-in kind may read titles");
+}
+
+/// A replica recording no refusals for the role its bundle names for the
+/// kind does not open, since it could refuse the kind nothing.
+#[test]
+fn a_replica_recording_nothing_for_the_role_does_not_open() {
+    let unknown = docs_read_only_to_anon().with_kind_roles(
+        connetto_core::KindRoles::default()
+            .with_role(connetto_core::CallerKind::Anon, "nobody_translated"),
+    );
+    let refused = ClientBuilder::new(
+        SyncSchema::new(unknown),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .open_driven()
+    .err();
+    assert!(refused.is_some(), "the replica opened");
+}
+
+super::support::live_spec!(
+    Docs,
+    (i32, Option<String>),
+    connetto_client::LiveQuery<(i32, Option<String>)>,
+    docs::table.order(docs::id)
+);
+
+/// The rows the server sends land in a table the kind may not write, since
+/// the server already judged them.
+#[tokio::test]
+async fn served_rows_land_in_a_table_the_kind_may_not_write() {
+    let (client, script, _pump) =
+        super::support::scripted_client_of(SyncSchema::new(docs_read_only_to_anon()), "anonymous")
+            .await;
+    let mut rows: connetto_client::LiveQuery<(i32, Option<String>)> = client
+        .live(Docs, connetto_client::Lifetime::Element)
+        .await
+        .expect("watch the docs");
+    let subscription = super::support::subscription_where(&script, 1, |_| true).await;
+    super::support::serve(
+        &script,
+        &subscription,
+        [super::support::team_row("docs", 1, "served")],
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while rows.rows() != [(1, Some("served".to_owned()))] {
+            rows.changed().await.expect("the watch is alive");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the docs stayed {:?}", rows.rows()));
+}
+
+/// A schema of one `docs (id, label)` table the anonymous kind may read but
+/// not write.
+fn docs_read_only_to_anon() -> SchemaBundle {
+    let roles = format!(
+        "{}\nREVOKE INSERT, UPDATE, DELETE ON docs FROM anon;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        "-- connetto:major 1
+CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ))
+    .expect("translate the sources")
 }
 
 fn major(value: u32) -> Major {
