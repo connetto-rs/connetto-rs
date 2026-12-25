@@ -74,6 +74,7 @@ pub mod archive;
 pub mod auth;
 #[cfg(feature = "peer")]
 mod author;
+mod authorizer;
 pub mod away;
 #[cfg(feature = "peer")]
 mod bluetooth;
@@ -193,7 +194,6 @@ pub use keyring::{Backend, KeyFile, LinuxStore};
 pub use keyring::{HelloCancellation, HelloOwner, HelloWindow};
 pub use live::{
     ConnettoClient, LiveGroups, LiveHandle, LiveQuery, LiveRows, LiveUnsynced, LiveValue, Loadable,
-    subscription_tables,
 };
 pub use live_source::{LiveSnapshot, LiveSource, follow};
 pub use live_spec::{KeyedSpec, LiveSpec, Unsynced};
@@ -2972,17 +2972,7 @@ fn internal_tables_in(
     schema: &str,
     helpers: &[(String, String)],
 ) -> Result<HashSet<String>, ClientError> {
-    #[derive(diesel::QueryableByName)]
-    struct CatalogTable {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        name: String,
-        #[diesel(sql_type = diesel::sql_types::Text, column_name = "type")]
-        kind: String,
-    }
-    // The typed DSL cannot express SQLite's schema-qualified pragma.
-    let tables: Vec<CatalogTable> =
-        diesel::sql_query(format!("PRAGMA {}.table_list", quote_ident(schema))).load(database)?;
-    Ok(tables
+    Ok(listed_tables(database, schema)?
         .into_iter()
         .filter(|table| {
             table.kind == "shadow"
@@ -2992,6 +2982,26 @@ fn internal_tables_in(
         })
         .map(|table| table.name)
         .collect())
+}
+
+/// One relation of `PRAGMA table_list`.
+#[derive(diesel::QueryableByName)]
+struct ListedTable {
+    /// The relation.
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    name: String,
+    /// `table`, `view`, `shadow` or `virtual`.
+    #[diesel(sql_type = diesel::sql_types::Text, column_name = "type")]
+    kind: String,
+}
+
+/// Every relation SQLite stores in `schema`.
+fn listed_tables(
+    database: &mut SqliteConnection,
+    schema: &str,
+) -> Result<Vec<ListedTable>, ClientError> {
+    // The typed DSL cannot express SQLite's schema-qualified pragma.
+    Ok(diesel::sql_query(format!("PRAGMA {}.table_list", quote_ident(schema))).load(database)?)
 }
 
 /// The schema an export's empty twins live under while the row patchset is
@@ -3024,48 +3034,21 @@ struct ExportKeyRow {
     key_columns: i64,
 }
 
-/// One step of a statement's `EXPLAIN` program, the cursor opens among them.
-#[derive(diesel::QueryableByName)]
-struct PlanStep {
-    /// The step's opcode.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    opcode: String,
-    /// The root page an open reads.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    p2: i32,
-    /// The index of the database holding that root page.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    p3: i32,
-}
-
 /// One database of `PRAGMA database_list`.
 #[derive(diesel::QueryableByName)]
 struct PlannedDatabase {
-    /// The database's index, the one a [`PlanStep`] names.
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    seq: i32,
     /// The database's schema name.
     #[diesel(sql_type = diesel::sql_types::Text)]
     name: String,
 }
 
-/// The table a root page belongs to.
-#[derive(diesel::QueryableByName)]
-struct PlannedTable {
-    /// The table, the one an index root page indexes included.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    tbl_name: String,
-}
-
-/// A view's name and its declaring SQL.
-#[derive(diesel::QueryableByName)]
-struct PlannedView {
-    /// The view.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    name: String,
-    /// The `CREATE VIEW` statement.
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    sql: String,
+/// The schema name of every database of the connection.
+fn database_names(db: &mut SqliteConnection) -> diesel::QueryResult<Vec<String>> {
+    Ok(diesel::sql_query("PRAGMA database_list")
+        .load::<PlannedDatabase>(db)?
+        .into_iter()
+        .map(|database| database.name)
+        .collect())
 }
 
 /// Every row of one schema, as the change record an import applies.
@@ -5694,6 +5677,8 @@ pub struct ConnettoConnection<T: Transport> {
     /// Raised while [`change_schema`](Self::change_schema) runs, the only time
     /// the authorizer admits DDL on an application table in `main`.
     schema_open: Arc<AtomicBool>,
+    /// The relations the connection's authorizer records a statement reading.
+    read_capture: authorizer::ReadCapture,
     /// Names of tables whose rows changed since the last drain, from the
     /// connection's update hook (local writes and server patches alike).
     changed: Arc<Mutex<TablesBySchema>>,
@@ -6259,7 +6244,8 @@ where
             }
         }
         let schema_open = Arc::new(AtomicBool::new(false));
-        outbox::guard_schema(&mut db, &schema_open);
+        let read_capture = authorizer::ReadCapture::default();
+        authorizer::install(&mut db, &schema_open, &read_capture);
         let unsynced_moved = Arc::new(AtomicBool::new(true));
         let outbox_tables = ["_connetto_pending", "_connetto_acked"]
             .into_iter()
@@ -6338,6 +6324,7 @@ where
             relay_notices: None,
             write_flags,
             schema_open,
+            read_capture,
             changed,
             internal_tables,
             unsynced_moved,
@@ -12375,9 +12362,10 @@ where
         // declaration, not a failure, and it takes effect on the first
         // connection. One reading a table this kind's copy lacks is no
         // declaration at all, since no server would ever serve it, and one
-        // that does not parse is left to the server to answer.
-        if let Ok(tables) = crate::live::subscription_tables(&spec.query) {
-            self.refuse_withheld(&tables)?;
+        // SQLite cannot prepare for another cause is left to the server to
+        // answer.
+        if let Err(refused @ ClientError::NotGranted { .. }) = self.subscription_tables(&spec) {
+            return Err(refused);
         }
         self.change_subscriptions(|db| subscriptions::remember(db, sub_id, &spec, grace))?;
         if self.is_connected() {
@@ -13470,110 +13458,138 @@ where
 
     /// The lowercased application tables SQLite reads to answer `sql`, through
     /// every view and policy it expands and every policy helper those call.
-    /// A helper runs its body as a statement of its own, so the plan of `sql`
-    /// shows only its own reads, and each helper a view or `sql` names, and
-    /// each helper such a body names, adds the tables of its body's plan.
+    /// A helper runs its body as a statement of its own, so each helper a
+    /// statement reads adds the reads of its body.
     /// A `temp` table is the connection's own and never among them.
     ///
     /// # Errors
     ///
-    /// [`ClientError`] when a statement cannot be planned or the catalog
-    /// read.
+    /// [`ClientError::NotGranted`] when `sql` names a table another kind's
+    /// copy carries and this kind's lacks, and [`ClientError`] when a
+    /// statement cannot be prepared or the catalog read.
     pub(crate) fn tables_read(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
-        let mut tables = self.planned_tables(sql)?;
+        let mut reads = self.reads_of(sql)?;
         let helpers = Arc::clone(&self.config.policy_tables.helpers);
-        if helpers.is_empty() {
-            return Ok(tables);
-        }
-        let views = self.view_sql(&tables)?;
-        let mut pending: Vec<usize> = (0..helpers.len())
-            .filter(|&index| {
-                let name = helpers[index].0.as_str();
-                sql.contains(name) || views.iter().any(|view| view.contains(name))
-            })
-            .collect();
         let mut called = vec![false; helpers.len()];
-        while let Some(index) = pending.pop() {
+        let mut next = 0;
+        while let Some(read) = reads.get(next) {
+            next += 1;
+            let Some(index) = helpers
+                .iter()
+                .position(|(name, _)| name.eq_ignore_ascii_case(&read.relation))
+            else {
+                continue;
+            };
             if core::mem::replace(&mut called[index], true) {
                 continue;
             }
-            let body = helpers[index].1.as_str();
-            tables.extend(self.planned_tables(body)?);
-            pending.extend(
-                (0..helpers.len())
-                    .filter(|&other| !called[other] && body.contains(helpers[other].0.as_str())),
-            );
+            for read in self.reads_of(&helpers[index].1)? {
+                if !reads.contains(&read) {
+                    reads.push(read);
+                }
+            }
         }
-        Ok(tables)
+        self.application_tables(reads)
     }
 
-    /// The SQL of every view named among `tables`, in every database but
-    /// `temp`.
+    /// The lowercased relations `spec` names itself, as SQLite reports
+    /// reading them while it prepares its query. A relation SQLite reads only
+    /// through a view is left out, since the view's own reads reach it.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NotGranted`] when `spec` names a table another kind's
+    /// copy carries and this kind's lacks, and [`ClientError`] when SQLite
+    /// cannot prepare its query or the catalog cannot be read.
+    pub fn subscription_tables(
+        &mut self,
+        spec: &SubscriptionSpec,
+    ) -> Result<HashSet<String>, ClientError> {
+        let sql = live::inline_binds(&spec.query, &spec.binds)?;
+        let reads = self.reads_of(&sql)?;
+        let mut views = HashSet::new();
+        for database in database_names(&mut self.db)? {
+            views.extend(
+                listed_tables(&mut self.db, &database)?
+                    .into_iter()
+                    .filter(|table| table.kind == "view")
+                    .map(|table| table.name.to_ascii_lowercase()),
+            );
+        }
+        Ok(authorizer::named_relations(&reads, &views))
+    }
+
+    /// The relations SQLite reads to answer `sql`, which is never run.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NotGranted`] when `sql` names a table another kind's
+    /// copy carries and this kind's lacks, and [`ClientError`] when SQLite
+    /// cannot prepare it.
+    fn reads_of(&mut self, sql: &str) -> Result<Vec<authorizer::Read>, ClientError> {
+        self.read_capture
+            .reads(&mut self.db, sql)
+            .map_err(|err| self.withheld_refusal(&err).unwrap_or_else(|| err.into()))
+    }
+
+    /// The refusal of a statement SQLite could not prepare with `err`
+    /// because it names a table another kind's copy carries and this kind's
+    /// lacks.
+    fn withheld_refusal(&self, err: &diesel::result::Error) -> Option<ClientError> {
+        let diesel::result::Error::DatabaseError(_, info) = err else {
+            return None;
+        };
+        let named = info.message().strip_prefix("no such table: ")?;
+        let table = named.rsplit_once('.').map_or(named, |(_, table)| table);
+        self.refuse_withheld(&HashSet::from([table.to_ascii_lowercase()]))
+            .err()
+    }
+
+    /// The lowercased application tables among `reads`, leaving out views,
+    /// virtual tables and every relation in `temp`. A read naming no
+    /// database resolves as SQLite resolves an unqualified name, in `temp`,
+    /// then `main`, then each attached database.
     ///
     /// # Errors
     ///
     /// [`ClientError`] when a catalog cannot be read.
-    fn view_sql(&mut self, tables: &HashSet<String>) -> Result<Vec<String>, ClientError> {
-        let databases: Vec<PlannedDatabase> =
-            diesel::sql_query("PRAGMA database_list").load(&mut self.db)?;
-        let mut views = Vec::new();
-        for database in databases
-            .into_iter()
-            .filter(|database| database.name != "temp")
-        {
-            let declared: Vec<PlannedView> = diesel::sql_query(format!(
-                "SELECT name, sql FROM {}.sqlite_master WHERE type = 'view'",
-                quote_ident(&database.name)
-            ))
-            .load(&mut self.db)?;
-            views.extend(
-                declared
-                    .into_iter()
-                    .filter(|view| tables.contains(&view.name.to_lowercase()))
-                    .map(|view| view.sql),
-            );
+    fn application_tables(
+        &mut self,
+        reads: Vec<authorizer::Read>,
+    ) -> Result<HashSet<String>, ClientError> {
+        let mut databases = database_names(&mut self.db)?;
+        if let Some(temp) = databases.iter().position(|name| name == "temp") {
+            let temp = databases.remove(temp);
+            databases.insert(0, temp);
         }
-        Ok(views)
-    }
-
-    /// The lowercased application tables the plan of `sql` opens.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError`] when the statement cannot be planned or the catalog
-    /// read.
-    fn planned_tables(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
-        let steps: Vec<PlanStep> =
-            diesel::sql_query(format!("EXPLAIN {sql}")).load(&mut self.db)?;
-        let mut pages: BTreeMap<i32, Vec<String>> = BTreeMap::new();
-        for step in steps {
-            if matches!(step.opcode.as_str(), "OpenRead" | "ReopenIdx") {
-                pages.entry(step.p3).or_default().push(step.p2.to_string());
-            }
-        }
+        let mut held: HashMap<String, HashSet<String>> = HashMap::new();
         let mut tables = HashSet::new();
-        if pages.is_empty() {
-            return Ok(tables);
-        }
-        let databases: Vec<PlannedDatabase> =
-            diesel::sql_query("PRAGMA database_list").load(&mut self.db)?;
-        for database in databases
-            .into_iter()
-            .filter(|database| database.name != "temp")
-        {
-            let Some(roots) = pages.get(&database.seq) else {
-                continue;
+        for read in reads {
+            let candidates = match &read.database {
+                Some(database) => core::slice::from_ref(database),
+                None => databases.as_slice(),
             };
-            let read: Vec<PlannedTable> = diesel::sql_query(format!(
-                "SELECT tbl_name FROM {}.sqlite_master WHERE rootpage IN ({})",
-                quote_ident(&database.name),
-                roots.join(", ")
-            ))
-            .load(&mut self.db)?;
-            tables.extend(read.into_iter().filter_map(|table| {
-                self.application_name(&database.name, table.tbl_name)
-                    .map(|name| name.to_lowercase())
-            }));
+            let mut holder = None;
+            for database in candidates {
+                if !held.contains_key(database) {
+                    let listed = listed_tables(&mut self.db, database)?
+                        .into_iter()
+                        .filter(|table| table.kind == "table")
+                        .map(|table| table.name.to_ascii_lowercase())
+                        .collect();
+                    held.insert(database.clone(), listed);
+                }
+                if held[database].contains(&read.relation) {
+                    holder = Some(database);
+                    break;
+                }
+            }
+            if let Some(database) = holder.filter(|database| *database != "temp") {
+                tables.extend(
+                    self.application_name(database, read.relation)
+                        .map(|name| name.to_lowercase()),
+                );
+            }
         }
         Ok(tables)
     }
@@ -15451,6 +15467,102 @@ mod tests {
         assert_eq!(writer_from_id(&bad), None);
         let bad = format!("device:g{}", "a".repeat(63));
         assert_eq!(writer_from_id(&bad), None);
+    }
+
+    #[test]
+    fn tables_read_names_tables_through_views_and_leaves_temp_out() {
+        let config = ClientConfig::new("tables-read");
+        let mut conn =
+            ConnettoConnection::<FakeTransport>::open(&Replica::in_memory(), DDL, &config, None)
+                .expect("open in-memory replica");
+        conn.db
+            .batch_execute("CREATE VIEW v AS SELECT id FROM t; CREATE TEMP TABLE scratch (x)")
+            .expect("declare the view and the temp table");
+        let only_t = HashSet::from(["t".to_owned()]);
+        assert_eq!(
+            conn.tables_read("SELECT count(*) FROM t").expect("count"),
+            only_t
+        );
+        assert_eq!(conn.tables_read("SELECT * FROM v").expect("view"), only_t);
+        assert_eq!(
+            conn.tables_read("SELECT count(*) FROM scratch")
+                .expect("temp"),
+            HashSet::new()
+        );
+    }
+
+    #[test]
+    fn subscription_tables_leave_out_relations_read_only_through_views() {
+        let config = ClientConfig::new("subscription-tables");
+        let mut conn = ConnettoConnection::<FakeTransport>::open(
+            &Replica::in_memory(),
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a);
+             CREATE TABLE u (id INTEGER PRIMARY KEY, b)",
+            &config,
+            None,
+        )
+        .expect("open in-memory replica");
+        conn.db
+            .batch_execute(
+                "CREATE VIEW v AS SELECT id, a FROM t;
+                 CREATE VIEW w AS SELECT t.id, count(*) n FROM t JOIN u ON u.id = t.id GROUP BY t.id;
+                 CREATE VIEW vv AS SELECT * FROM v;
+                 CREATE VIEW vu AS SELECT u.id, u.b FROM u WHERE EXISTS (SELECT 1 FROM v WHERE v.id = u.id)",
+            )
+            .expect("declare the views");
+        for (sql, named) in [
+            ("SELECT count(*) FROM t", &["t"][..]),
+            ("SELECT * FROM v", &["v"]),
+            ("SELECT * FROM u JOIN v ON v.id = u.id", &["u", "v"]),
+            (
+                "WITH x AS (SELECT id FROM t) SELECT * FROM u JOIN x USING (id)",
+                &["t", "u"],
+            ),
+            (
+                "WITH x AS MATERIALIZED (SELECT id FROM t) SELECT * FROM u JOIN x USING (id)",
+                &["t", "u"],
+            ),
+            (
+                "SELECT * FROM u WHERE id IN (SELECT id FROM v)",
+                &["u", "v"],
+            ),
+            (
+                "SELECT * FROM u WHERE EXISTS (SELECT 1 FROM v WHERE v.id = u.id)",
+                &["u", "v"],
+            ),
+            // A view read for no column is no read SQLite reports, and its
+            // table counts as read through it.
+            ("SELECT *, (SELECT count(*) FROM v) FROM u", &["u"]),
+            ("SELECT * FROM u JOIN w USING (id)", &["u", "w"]),
+            ("SELECT * FROM vv", &["vv"]),
+            ("SELECT * FROM vu", &["vu"]),
+            ("SELECT * FROM u WHERE id = ? AND b = ?", &["u"]),
+            (
+                "SELECT * FROM u WHERE id IN (SELECT id FROM vv)",
+                &["u", "vv"],
+            ),
+            ("SELECT * FROM t JOIN v USING (id)", &["t", "v"]),
+            // `t`, named only by `count(*)` and read through `v` too, counts
+            // as read through the view, so it is subscribed whole.
+            ("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM v)", &[]),
+            ("SELECT * FROM (SELECT id FROM t) sub", &["t"]),
+            ("SELECT * FROM u UNION ALL SELECT id, a FROM v", &["u", "v"]),
+        ] {
+            let named: HashSet<String> = named.iter().map(|table| (*table).to_owned()).collect();
+            let binds = vec![SqliteValue::Integer(1); sql.matches('?').count()];
+            assert_eq!(
+                conn.subscription_tables(&SubscriptionSpec::new(sql).with_binds(binds))
+                    .expect("prepare the query"),
+                named,
+                "{sql}"
+            );
+        }
+        assert!(
+            conn.tables_read("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM v)")
+                .expect("prepare the query")
+                .contains("t"),
+            "the table left out of the named ones is still read"
+        );
     }
 
     #[test]

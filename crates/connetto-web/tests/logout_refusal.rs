@@ -390,7 +390,7 @@ fn start_content_hub(
     )
     .expect("hub meta");
     wasm_bindgen_futures::spawn_local(async move {
-        pump.await.expect("hub pump");
+        Box::pin(pump).await.expect("hub pump");
     });
     hub
 }

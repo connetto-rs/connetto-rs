@@ -2674,7 +2674,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#683f84dbd73009a5d776b52e8b6fd290e6ba22f3"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2691,7 +2691,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#683f84dbd73009a5d776b52e8b6fd290e6ba22f3"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -3812,7 +3812,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#96a605e3de420bb0b45e24cc557699b582d0ab90"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#726102e3fd4a108d502902510cd27ad76207bff4"
 dependencies = [
  "geometric-traits",
  "once_cell",

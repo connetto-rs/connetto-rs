@@ -473,7 +473,8 @@ where
                 ));
             }
         };
-        let reads_local = crate::live::subscription_tables(&spec.query)?
+        let reads_local = self
+            .subscription_tables(&spec)?
             .iter()
             .any(|table| self.local_tables().contains(table));
         if alert.is_some() && reads_local {
@@ -484,9 +485,6 @@ where
             .as_ref()
             .is_some_and(|stored| self.durable_run.is_sent(stored.id));
         let opens_own = matches!(holds, Holds::Own) && !reads_local;
-        if opens_own && let Ok(tables) = crate::live::subscription_tables(&spec.query) {
-            self.refuse_withheld(&tables)?;
-        }
         let stored = self.change_subscriptions(|db| {
             let stored = match existing {
                 None => insert(db, name, key, alert.as_ref(), &spec)?,

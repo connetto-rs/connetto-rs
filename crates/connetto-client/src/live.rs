@@ -101,19 +101,6 @@ pub fn render_query<Q: QueryFragment<Sqlite>>(
     Ok((sql, binds))
 }
 
-/// The lowercased names of every table a subscription query reads.
-///
-/// The same extraction the pump uses to route refreshes, exposed so a relay
-/// serving the wire protocol from a worker-held replica can route snapshots
-/// and live patches by table.
-///
-/// # Errors
-///
-/// [`ClientError::Session`] when the SQL cannot be parsed.
-pub fn subscription_tables(sql: &str) -> Result<HashSet<String>, ClientError> {
-    parse_subscription(sql)
-}
-
 /// Parse a rendered subscription query into the lowercased tables it reads.
 fn parse_subscription(sql: &str) -> Result<HashSet<String>, ClientError> {
     let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
@@ -292,7 +279,7 @@ fn bind_literal(bind: &SqliteValue) -> Result<String, ClientError> {
 /// a literal, skipping quoted regions. Local re-execution has no bind API for
 /// a raw SQL string with a dynamic bind list, and the values are the client's
 /// own typed data, escaped per storage class.
-fn inline_binds(sql: &str, binds: &[SqliteValue]) -> Result<String, ClientError> {
+pub(crate) fn inline_binds(sql: &str, binds: &[SqliteValue]) -> Result<String, ClientError> {
     let mut out = String::with_capacity(sql.len());
     let mut remaining = binds.iter();
     let mut in_quote: Option<char> = None;

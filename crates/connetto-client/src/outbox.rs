@@ -538,8 +538,8 @@ fn encoded(row: &str, columns: &[Column], carry: &dyn Fn(&Column) -> String) -> 
     format!("'{{' || substr({}, 2) || '}}'", members.join(" || "))
 }
 
-/// Refuse every `CREATE`, `ALTER` and `DROP` of an application table in
-/// `main` on `db` while `open` is down, and of one in the shared store
+/// Refuses every `CREATE`, `ALTER` and `DROP` of an application table in
+/// `main` while its window is shut, and of one in the shared store
 /// always, since the outbox triggers would no longer match the table. The
 /// shared store's tables change only with a release, through the layout
 /// programs every identity runs at open.
@@ -551,32 +551,46 @@ fn encoded(row: &str, columns: &[Column], carry: &dyn Fn(&Column) -> String) -> 
 /// reactivity. A `DROP` asks for `DELETE` too, on the schema table and on the
 /// object it drops, and gives up silently on any answer but `SQLITE_OK`, so
 /// those two are admitted.
-pub(crate) fn guard_schema(db: &mut SqliteConnection, open: &Arc<AtomicBool>) {
-    let open = Arc::clone(open);
-    let mut dropping: Option<String> = None;
-    db.on_authorize(move |action| {
-        let dropped = dropping.take();
+pub(crate) struct SchemaGuard {
+    /// Raised while [`SchemaWindow`] admits schema changes in `main`.
+    open: Arc<AtomicBool>,
+    /// The object the previous action dropped, whose `DELETE` is admitted.
+    dropping: Option<String>,
+}
+
+impl SchemaGuard {
+    /// The guard over `main` while `open` is down.
+    pub(crate) fn new(open: &Arc<AtomicBool>) -> Self {
+        Self {
+            open: Arc::clone(open),
+            dropping: None,
+        }
+    }
+
+    /// The answer to `action`, one call of the connection's authorizer.
+    pub(crate) fn judge(&mut self, action: AuthorizerContext<'_>) -> AuthorizerDecision {
+        let dropped = self.dropping.take();
         let (database, table) = match action {
             AuthorizerContext::CreateTable(create) => (create.database, create.table),
             AuthorizerContext::AlterTable(alter) => (alter.database, alter.table),
             AuthorizerContext::DropTable(drop) => {
-                dropping = drop.table.map(str::to_owned);
+                self.dropping = drop.table.map(str::to_owned);
                 (drop.database, drop.table)
             }
             AuthorizerContext::DropTempTable(drop) => {
-                dropping = drop.table.map(str::to_owned);
+                self.dropping = drop.table.map(str::to_owned);
                 return AuthorizerDecision::Allow;
             }
             AuthorizerContext::DropView(drop) => {
-                dropping = drop.view.map(str::to_owned);
+                self.dropping = drop.view.map(str::to_owned);
                 return AuthorizerDecision::Allow;
             }
             AuthorizerContext::DropTempView(drop) => {
-                dropping = drop.view.map(str::to_owned);
+                self.dropping = drop.view.map(str::to_owned);
                 return AuthorizerDecision::Allow;
             }
             AuthorizerContext::DropVTable(drop) => {
-                dropping = drop.table.map(str::to_owned);
+                self.dropping = drop.table.map(str::to_owned);
                 return AuthorizerDecision::Allow;
             }
             AuthorizerContext::Delete(delete) => {
@@ -594,7 +608,7 @@ pub(crate) fn guard_schema(db: &mut SqliteConnection, open: &Arc<AtomicBool>) {
             _ => return AuthorizerDecision::Allow,
         };
         let guarded = match database {
-            Some("main") => !open.load(Ordering::Relaxed),
+            Some("main") => !self.open.load(Ordering::Relaxed),
             Some(SHARED_SCHEMA) => true,
             _ => false,
         };
@@ -603,7 +617,7 @@ pub(crate) fn guard_schema(db: &mut SqliteConnection, open: &Arc<AtomicBool>) {
         } else {
             AuthorizerDecision::Allow
         }
-    });
+    }
 }
 
 /// The names SQLite gives the schema table a `DROP` deletes from.
