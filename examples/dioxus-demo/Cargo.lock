@@ -1248,6 +1248,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "connetto-artifact-key"
+version = "0.0.0"
+dependencies = [
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "connetto-auth-session"
 version = "0.0.0"
 dependencies = [
@@ -1365,6 +1374,9 @@ dependencies = [
 [[package]]
 name = "connetto-demo-deployment"
 version = "0.0.0"
+dependencies = [
+ "connetto-artifact-key",
+]
 
 [[package]]
 name = "connetto-demo-support"
@@ -1595,7 +1607,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -1610,12 +1622,12 @@ dependencies = [
 [[package]]
 name = "connetto-schema-source"
 version = "0.0.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 
 [[package]]
 name = "connetto-schema-sync"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "connetto-schema",
  "diesel",
@@ -1699,6 +1711,7 @@ dependencies = [
  "connetto-ca",
  "connetto-client",
  "connetto-core",
+ "connetto-demo-deployment",
  "connetto-peer-apple",
  "connetto-schema",
  "connetto-schema-source",
@@ -6850,7 +6863,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
@@ -6869,7 +6882,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",

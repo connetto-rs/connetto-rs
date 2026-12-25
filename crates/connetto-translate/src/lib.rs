@@ -1210,16 +1210,17 @@ pub fn emit<K: CapabilityKey>(
 }
 
 /// [`emit`] for a build whose translation step already ran, reading the
-/// [`Artifact`] the step wrote to `path` in place of the documents.
+/// [`Artifact`] the step wrote to `path` under `key` in place of the documents.
 ///
 /// # Errors
 ///
 /// [`SchemaError::MissingOutDir`] outside a build script,
 /// [`SchemaError::ReadArtifact`] and [`SchemaError::Artifact`] when `path`
-/// holds no artifact, and [`SchemaError::Io`] when a file cannot be written.
-pub fn emit_artifact(path: &Path) -> Result<(), SchemaError> {
+/// holds no artifact of `key`, and [`SchemaError::Io`] when a file cannot be
+/// written.
+pub fn emit_artifact(path: &Path, key: &str) -> Result<(), SchemaError> {
     let out_dir = std::env::var("OUT_DIR").map_err(|_| SchemaError::MissingOutDir)?;
-    emit_artifact_to(path, Path::new(&out_dir))
+    emit_artifact_to(path, key, Path::new(&out_dir))
 }
 
 /// The body of [`emit_artifact`], its output directory supplied, so a test
@@ -1228,13 +1229,13 @@ pub fn emit_artifact(path: &Path) -> Result<(), SchemaError> {
 /// # Errors
 ///
 /// As [`emit_artifact`], minus [`SchemaError::MissingOutDir`].
-pub(crate) fn emit_artifact_to(path: &Path, out_dir: &Path) -> Result<(), SchemaError> {
+pub(crate) fn emit_artifact_to(path: &Path, key: &str, out_dir: &Path) -> Result<(), SchemaError> {
     println!("cargo::rerun-if-changed={}", path.display());
     let bytes = std::fs::read(path).map_err(|source| SchemaError::ReadArtifact {
         path: path.to_path_buf(),
         source,
     })?;
-    let artifact = Artifact::from_bytes(&bytes)?;
+    let artifact = Artifact::from_bytes(&bytes, key)?;
     write_bundle(artifact.bundle(), artifact.cap_policies(), out_dir)
 }
 

@@ -64,7 +64,8 @@ impl Deployment {
     /// # Errors
     ///
     /// When the file is missing, which it is until `demo-schema artifacts`
-    /// writes it, or holds no artifact.
+    /// writes it or `demo-schema fetch` downloads it, or holds no artifact of
+    /// this build's sources.
     pub fn read_artifact(&self) -> Result<Artifact> {
         let path = self.artifact_path()?;
         let bytes = fs::read(&path).with_context(|| {
@@ -74,7 +75,8 @@ impl Deployment {
                 path.display()
             )
         })?;
-        Artifact::from_bytes(&bytes).with_context(|| format!("decoding {}", path.display()))
+        Artifact::from_bytes(&bytes, connetto_demo_deployment::ARTIFACT_KEY)
+            .with_context(|| format!("decoding {}", path.display()))
     }
 }
 

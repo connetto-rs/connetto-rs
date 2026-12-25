@@ -161,7 +161,8 @@ fn a_read_artifact_holds_the_bundle_the_sql_and_the_owned_catalog() {
     let applied = applied_sql("");
     let step = ServerStep::new(documents(), &applied, OWNER, &["public"]);
     let written = server.run(step).expect("the step runs").artifact;
-    let artifact = Artifact::from_bytes(&written.to_bytes()).expect("the artifact is read");
+    let artifact =
+        Artifact::from_bytes(&written.to_bytes("key"), "key").expect("the artifact is read");
 
     assert_eq!(artifact.version(), written.version());
     assert_eq!(artifact.major().get(), 1);

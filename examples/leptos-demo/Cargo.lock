@@ -480,6 +480,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "connetto-artifact-key"
+version = "0.0.0"
+dependencies = [
+ "sha2",
+ "thiserror 2.0.24",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "connetto-client"
 version = "0.0.0"
 dependencies = [
@@ -544,6 +553,9 @@ dependencies = [
 [[package]]
 name = "connetto-demo-deployment"
 version = "0.0.0"
+dependencies = [
+ "connetto-artifact-key",
+]
 
 [[package]]
 name = "connetto-demo-support"
@@ -651,7 +663,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -2662,7 +2674,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2679,7 +2691,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
