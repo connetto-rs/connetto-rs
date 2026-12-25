@@ -380,6 +380,21 @@ CREATE VIEW titles WITH (security_invoker = true) AS SELECT id, label FROM docs;
         .expect("the signed-in kind may read titles");
 }
 
+/// A query SQLite cannot prepare is left to the server to answer, and is not
+/// reported as a missing grant.
+#[tokio::test]
+async fn a_subscription_the_device_cannot_prepare_is_declared() {
+    ClientBuilder::new(
+        SyncSchema::new(docs_read_only_to_anon()),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .open_driven()
+    .expect("open the anonymous copy")
+    .subscribe("docs", "SELECT known_to_the_server(label) FROM docs")
+    .await
+    .expect("the server answers for the query");
+}
+
 /// A replica recording no refusals for the role its bundle names for the
 /// kind does not open, since it could refuse the kind nothing.
 #[test]

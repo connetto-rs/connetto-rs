@@ -190,23 +190,16 @@ pub(crate) fn colleague_refusals(
     let mut refusals = StatementRefusals::load(&mut scratch, role)?;
     for database in crate::database_names(live)? {
         // The typed DSL cannot name a schema known only at run time.
-        let triggers = diesel::sql_query(format!(
+        let triggers = diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
             "SELECT name FROM {}.sqlite_schema WHERE type = 'trigger'",
             quote_ident(&database)
         ))
-        .load::<TriggerName>(live)?;
+        .load::<String>(live)?;
         for trigger in triggers {
-            refusals.insert_trigger(trigger.name);
+            refusals.insert_trigger(trigger);
         }
     }
     Ok(Refusals::new(refusals))
-}
-
-/// The name of one trigger.
-#[derive(diesel::QueryableByName)]
-struct TriggerName {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    name: String,
 }
 
 /// The authorizer of a connection judging by another kind's `refusals`

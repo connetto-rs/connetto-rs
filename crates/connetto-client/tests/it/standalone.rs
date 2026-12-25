@@ -756,7 +756,11 @@ diesel::table! {
 /// write, `memos`, which the signed-in kind may not write, and `tags`, whose
 /// label the installation kind may not read.
 fn open_split_grants() -> ConnettoConnection<Script> {
-    let schema = split_grants();
+    open_empty(split_grants())
+}
+
+/// A standalone replica of `schema` holding no row.
+fn open_empty(schema: SyncSchema) -> ConnettoConnection<Script> {
     let version = schema.version();
     let empty = zstd::encode_all(&[][..], 3).expect("compress the empty seed");
     ClientBuilder::new(schema, NeverDial::<Script>::default())
@@ -770,6 +774,11 @@ fn open_split_grants() -> ConnettoConnection<Script> {
 
 /// The schema of [`open_split_grants`].
 fn split_grants() -> SyncSchema {
+    SyncSchema::new(split_grants_bundle())
+}
+
+/// The bundle of [`split_grants`].
+fn split_grants_bundle() -> connetto_core::schema::SchemaBundle {
     let roles = format!(
         "{}\nREVOKE INSERT, UPDATE, DELETE ON notes FROM bot_installation;\n\
          REVOKE SELECT ON tags FROM bot_installation;\n\
@@ -777,18 +786,16 @@ fn split_grants() -> SyncSchema {
          REVOKE INSERT, UPDATE, DELETE ON memos FROM authenticated;",
         connetto_test_harness::FIXTURE_ROLES
     );
-    SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
-            "-- connetto:major 1
+    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        "-- connetto:major 1
 CREATE TABLE notes (id BIGINT PRIMARY KEY);
 CREATE TABLE memos (id BIGINT PRIMARY KEY);
 CREATE TABLE tags (id BIGINT PRIMARY KEY, label TEXT);",
-            "",
-            &roles,
-            connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
-    )
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ))
+    .expect("translate the sources")
 }
 
 fn insert_note(connection: &mut SqliteConnection, id: i64) -> diesel::QueryResult<usize> {
@@ -899,6 +906,68 @@ fn the_replica_kind_judges_again_after_a_colleague_call() {
                 if table == "memos"
         ),
         "the signed-in replica may not write memos: {refused:?}"
+    );
+}
+
+/// A colleague of a kind whose copy records nothing for the role the bundle
+/// names is refused the call, since nothing could judge its writes.
+#[test]
+fn a_colleague_whose_copy_records_nothing_for_its_role_writes_nothing() {
+    let schema = SyncSchema::new(split_grants_bundle().with_kind_roles(
+        connetto_core::KindRoles::default().with_role(
+            connetto_core::CallerKind::BotInstallation,
+            "nobody_translated",
+        ),
+    ));
+    let mut connection = open_empty(schema);
+    let app = Colleague::app(
+        &connetto_test_harness::ids::user("app-7"),
+        &BotList::new([("memos".to_owned(), Verb::Update)]),
+    );
+    connection
+        .write_as(&app, |connection| insert_memo(connection, 1))
+        .expect_err("no refusals judge the installation");
+    let memos: Vec<i64> = memos::table
+        .select(memos::id)
+        .load(connection.conn())
+        .expect("read memos");
+    assert!(memos.is_empty(), "the refused call wrote {memos:?}");
+}
+
+/// A bundle naming no roles refuses a colleague nothing.
+#[test]
+fn a_colleague_of_a_bundle_naming_no_roles_is_refused_nothing() {
+    let mut connection = open_empty(support::bundle(
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY);",
+    ));
+    let app = Colleague::app(
+        &connetto_test_harness::ids::user("app-7"),
+        &BotList::new([("notes".to_owned(), Verb::Update)]),
+    );
+    connection
+        .write_as(&app, |connection| insert_note(connection, 1))
+        .expect("nothing refuses the installation");
+}
+
+/// Only a missing grant is reported as one. A policy's refusal and an error
+/// of the write itself reach the caller as they are.
+#[test]
+fn a_failure_that_is_no_missing_grant_reaches_the_caller_unchanged() {
+    let mut connection = open();
+    let refused = connection
+        .write(|connection| insert_order(connection, 3, BOB))
+        .expect_err("alice may not create bob's");
+    assert!(
+        matches!(&refused, ClientError::Db(_))
+            && refused.to_string().contains("row-level security policy"),
+        "the policy refusal is explicit: {refused:?}"
+    );
+    let failed = connection
+        .write(|_| Err::<(), _>(diesel::result::Error::NotFound))
+        .expect_err("the write fails");
+    assert!(
+        matches!(&failed, ClientError::Db(diesel::result::Error::NotFound)),
+        "the write's own error: {failed:?}"
     );
 }
 
