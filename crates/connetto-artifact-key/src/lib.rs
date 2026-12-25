@@ -266,4 +266,19 @@ mod tests {
             Err(KeyError::Lock(_))
         ));
     }
+
+    #[test]
+    fn a_build_missing_an_input_or_its_lock_file_fails_naming_it() {
+        let root = workspace();
+        assert!(matches!(
+            emit(root.path(), &["schema.sql", "absent.sql"]),
+            Err(KeyError::Read { path, .. }) if path == root.path().join("absent.sql")
+        ));
+        let lock = root.path().join("Cargo.lock");
+        std::fs::remove_file(&lock).expect("the lock file goes");
+        assert!(matches!(
+            emit(root.path(), &["schema.sql"]),
+            Err(KeyError::Read { path, .. }) if path == lock
+        ));
+    }
 }

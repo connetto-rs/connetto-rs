@@ -514,13 +514,36 @@ async fn an_ownership_change_rolls_back_revocation_of_the_new_owners_device() {
 }
 
 #[tokio::test]
+async fn every_attestation_level_reads_back_as_recorded() {
+    let fixture = Fixture::acquire().await;
+    let store = store(&fixture).await;
+    let mut connection = fixture.admin().get().await.expect("connection");
+    for (number, level) in (1..).zip(AttestationLevel::ALL) {
+        let mut record = enrolment("alice", number, number, key(9));
+        record.attestation = level;
+        store.record(&mut connection, record).await.expect("record");
+        assert_eq!(
+            store
+                .stored_attestation(&mut connection, &ids::user("alice"), key(number))
+                .await
+                .expect("attestation"),
+            Some(level)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_key_record_carries_the_last_certificates_bot_list() {
     let fixture = Fixture::acquire().await;
     let store = store(&fixture).await;
     let mut connection = fixture.admin().get().await.expect("connection");
     for (serial, scope, expected) in [
         (1, "orders:read", "orders:read"),
-        (2, "orders:read,orders:insert", "orders:insert,orders:read"),
+        (
+            2,
+            "orders:read,orders:insert,orders:update,orders:delete",
+            "orders:delete,orders:insert,orders:read,orders:update",
+        ),
         (3, "", ""),
         (4, "*", "*"),
     ] {
