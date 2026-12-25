@@ -26,6 +26,8 @@ connetto-server = { path = "../connetto-server", features = ["test-seams"] }
 # The cap document the deployment migration applies beside the schema, generated the
 # way the build generates it, so every fixture is held to the bot cap like a deployment.
 connetto-translate = { workspace = true, features = ["postgres"] }
+# The key of the demo artifacts.
+connetto-demo-deployment = { path = "../../examples/deployment" }
 # The tables the layer's publication carries already.
 connetto-schema-sync.workspace = true
 connetto-schema.workspace = true

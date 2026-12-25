@@ -112,7 +112,9 @@ pub fn artifact_file(schema: &str, policies: &str) -> PathBuf {
     let path = directory.join(format!("{}.artifact", artifact.version()));
     // Renamed into place, so a process reading the file never sees half of it.
     let mut staged = tempfile::NamedTempFile::new_in(&directory).expect("a staging file");
-    std::io::Write::write_all(&mut staged, &artifact.to_bytes()).expect("the artifact writes");
+    // The demo server reads artifacts of its own build's key alone.
+    let bytes = artifact.to_bytes(connetto_demo_deployment::ARTIFACT_KEY);
+    std::io::Write::write_all(&mut staged, &bytes).expect("the artifact writes");
     staged
         .persist(&path)
         .expect("the artifact moves into place");

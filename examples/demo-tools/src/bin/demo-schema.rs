@@ -7,6 +7,9 @@
 //! and those builds read. The two differ in their local tier and in the tables
 //! their devices share, so they present one schema version.
 //!
+//! `demo-schema fetch` downloads the artifacts CI published for the sources
+//! this program was built from.
+//!
 //! `demo-schema export-tier` translates the local tier exactly the way
 //! the build translates it and writes the export for the schema source's
 //! major into the history directory, so a build that runs over the same
@@ -18,34 +21,22 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
+use connetto_demo_deployment::{ACKNOWLEDGED_TABLES, ARTIFACT_KEY, CLIENT_BUILDS, ClientBuild};
+use connetto_demo_tools::artifacts;
 use connetto_server::served::DEFAULT_SCHEMAS;
 use connetto_test_harness::stack::{DEMO_DEPLOYMENT, repo_path};
 use connetto_test_harness::{ConnettoDefaults, OWNER, run_step};
 use connetto_translate::{Acknowledgements, Documents, ServerStep, TierSource, WarningPlace};
 
-const USAGE: &str = "demo-schema artifacts\ndemo-schema export-tier --schema <schema.sql> --tier <tier.sql> --dir <tier_history> [--check]";
+const USAGE: &str = "demo-schema artifacts\ndemo-schema fetch\ndemo-schema export-tier --schema <schema.sql> --tier <tier.sql> --dir <tier_history> [--check]";
 
-/// One client build of the demo deployment.
-struct ClientBuild {
-    /// The crate under `examples` holding the build's tier.
-    name: &'static str,
-    /// The tables every account on a device shares.
-    shared: &'static [&'static str],
+/// The directory the artifacts are read from.
+fn artifact_directory() -> Result<PathBuf> {
+    repo_path(&["examples", "deployment", "artifacts"])
 }
 
-/// The client builds over the demo deployment.
-const CLIENT_BUILDS: [ClientBuild; 2] = [
-    ClientBuild {
-        name: "demo-support",
-        shared: &["products"],
-    },
-    ClientBuild {
-        name: "wasm-smoke",
-        shared: &[],
-    },
-];
-
-/// Run the translation step for every client build and write its artifact.
+/// Run the translation step for every client build and write its artifact,
+/// beside the key CI publishes them under.
 fn write_artifacts() -> Result<()> {
     let documents = Documents::new(
         DEMO_DEPLOYMENT.schema,
@@ -55,11 +46,11 @@ fn write_artifacts() -> Result<()> {
     )
     .with_core(connetto_schema::SQL);
     let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents)?;
-    let acknowledged = Acknowledgements::new().with_core().with(
-        WarningPlace::table("team_notes"),
-        "team notes belong to signed-in team members, an anonymous caller reads none",
+    let acknowledged = ACKNOWLEDGED_TABLES.into_iter().fold(
+        Acknowledgements::new().with_core(),
+        |acknowledged, (table, reason)| acknowledged.with(WarningPlace::table(table), reason),
     );
-    let directory = repo_path(&["examples", "deployment", "artifacts"])?;
+    let directory = artifact_directory()?;
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("creating {}", directory.display()))?;
     for ClientBuild { name, shared } in CLIENT_BUILDS {
@@ -78,7 +69,7 @@ fn write_artifacts() -> Result<()> {
             eprintln!("{warning}");
         }
         let path = directory.join(format!("{name}.artifact"));
-        std::fs::write(&path, report.artifact.to_bytes())
+        std::fs::write(&path, report.artifact.to_bytes(ARTIFACT_KEY))
             .with_context(|| format!("writing {}", path.display()))?;
         println!(
             "wrote {}, schema version {}",
@@ -86,7 +77,30 @@ fn write_artifacts() -> Result<()> {
             report.artifact.version()
         );
     }
+    let path = directory.join("key");
+    std::fs::write(&path, ARTIFACT_KEY).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Download the published artifacts of this build's key.
+fn fetch_artifacts() -> Result<()> {
+    let directory = artifact_directory()?;
+    let written = tokio::runtime::Runtime::new()?
+        .block_on(artifacts::fetch(artifacts::RELEASE_URL, &directory))?;
+    for path in written {
+        println!("fetched {}", path.display());
+    }
     Ok(())
+}
+
+/// The exit code of `outcome`, its failure printed.
+fn exit_code(outcome: Result<()>) -> ExitCode {
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("demo-schema: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -96,13 +110,8 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
         }
-        Some("artifacts") => match write_artifacts() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("demo-schema: {err:#}");
-                ExitCode::FAILURE
-            }
-        },
+        Some("artifacts") => exit_code(write_artifacts()),
+        Some("fetch") => exit_code(fetch_artifacts()),
         Some("export-tier") => export_tier(&args[1..]),
         Some(command) => {
             eprintln!("unknown command {command:?}\n{USAGE}");

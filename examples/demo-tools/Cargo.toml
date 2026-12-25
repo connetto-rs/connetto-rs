@@ -18,10 +18,13 @@ connetto-core = { workspace = true, features = ["native-transport", "logging", "
 connetto-server = { path = "../../crates/connetto-server" }
 connetto-client = { path = "../../crates/connetto-client", features = ["native-transport", "native-auth"] }
 connetto-translate = { workspace = true }
+connetto-demo-deployment = { path = "../deployment" }
 connetto-ca = { path = "../../crates/connetto-ca" }
 # The mock identity provider `demo-idp` starts, the one the test stacks use.
 connetto-test-harness = { path = "../../crates/connetto-test-harness" }
 axum = { workspace = true }
+# `demo-schema fetch` downloads the published artifacts.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # `postgres_backend` for the `profiles` row the sign-in hooks write.
 diesel = { workspace = true, features = ["sqlite", "postgres_backend"] }
 diesel-async = { version = "0.10", default-features = false, features = ["postgres"] }
