@@ -231,6 +231,22 @@ pub fn regex_functions() -> pg2sqlite_runtime::RegexFunctions {
     pg2sqlite_runtime::RegexFunctions::new(REGEX_FUNCTION)
 }
 
+/// Registers on `conn` the [`jsonb_functions`], the [`case_fold_functions`]
+/// and the [`regex_functions`], which a translated replica's DDL may call
+/// before any row exists.
+///
+/// # Errors
+///
+/// SQLite's refusal of a registration.
+#[cfg(feature = "sqlite-functions")]
+pub fn register_replica_functions(
+    conn: &mut diesel::sqlite::SqliteConnection,
+) -> diesel::QueryResult<()> {
+    jsonb_functions().register(conn)?;
+    case_fold_functions().register(conn)?;
+    regex_functions().register(conn)
+}
+
 /// The table the RLS translation's monitoring triggers write violations to.
 pub const AUDIT_TABLE: &str = "rls_audit";
 

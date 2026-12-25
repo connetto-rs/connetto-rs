@@ -330,15 +330,7 @@ fn connetto_installers() -> SqlFunctions {
                 || uuid::Uuid::new_v4().into_bytes(),
             )
         }))
-        .with(Arc::new(|conn| {
-            connetto_core::schema::jsonb_functions().register(conn)
-        }))
-        .with(Arc::new(|conn| {
-            connetto_core::schema::case_fold_functions().register(conn)
-        }))
-        .with(Arc::new(|conn| {
-            connetto_core::schema::regex_functions().register(conn)
-        }))
+        .with(Arc::new(connetto_core::schema::register_replica_functions))
 }
 
 /// The RLS split `copy` renames its tables through.

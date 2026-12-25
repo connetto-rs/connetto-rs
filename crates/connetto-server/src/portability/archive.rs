@@ -70,6 +70,8 @@ impl Replica {
     pub(super) fn open(copy: &ReplicaCopy) -> Result<Self, PortabilityError> {
         let mut conn =
             SqliteConnection::establish(":memory:").map_err(PortabilityError::ReplicaOpen)?;
+        connetto_core::schema::register_replica_functions(&mut conn)
+            .map_err(PortabilityError::Replica)?;
         conn.batch_execute(copy.replica_ddl())
             .map_err(PortabilityError::Replica)?;
         Ok(Self {

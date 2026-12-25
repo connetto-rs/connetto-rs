@@ -279,9 +279,7 @@ fn cross(
         // A `jsonb` column declares the collation and a check or index may
         // fold case or match a pattern, so all of them must exist to create
         // the tier.
-        connetto_core::schema::jsonb_functions().register(&mut scratch)?;
-        connetto_core::schema::case_fold_functions().register(&mut scratch)?;
-        connetto_core::schema::regex_functions().register(&mut scratch)?;
+        connetto_core::schema::register_replica_functions(&mut scratch)?;
         scratch.batch_execute(&plan.ddl)?;
         let expected = read_tier_shape(&mut scratch)?;
         let differences = expected.diff(&migrated);

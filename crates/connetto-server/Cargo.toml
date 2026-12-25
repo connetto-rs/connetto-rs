@@ -17,7 +17,7 @@ workspace = true
 [dependencies]
 arc-swap = { workspace = true }
 bb8 = "0.9"
-connetto-core = { workspace = true, features = ["native-transport", "diesel-pg", "device-cert"] }
+connetto-core = { workspace = true, features = ["native-transport", "diesel-pg", "device-cert", "sqlite-functions"] }
 # Derives the schema version it presents at handshake, hashing the translated
 # bundle rather than the source documents alone.
 connetto-translate = { workspace = true, features = ["postgres"] }
