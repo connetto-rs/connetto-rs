@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::{MajorError, ReplicaCopy, SchemaBundle, TierHistory, TierHistoryError};
-use crate::auth::{CallerKind, UnsetSettings};
+use crate::auth::{CallerKind, KindRoles, UnsetSettings};
 
 /// The contents a bundle is built from. Its version and its major follow from
 /// them, so neither is written.
@@ -23,6 +23,8 @@ struct BundleRecord<'a> {
     held: [usize; 5],
     tier_history: Cow<'a, TierHistory>,
     subjects_may_be_unset: bool,
+    /// The role each kind acts as, in [`CallerKind::ALL`] order.
+    kind_roles: Option<[Cow<'a, str>; 5]>,
 }
 
 /// Why a record holds no bundle.
@@ -70,6 +72,10 @@ impl<'a> From<&'a SchemaBundle> for BundleRecord<'a> {
             held,
             tier_history: Cow::Borrowed(&bundle.tier_history),
             subjects_may_be_unset: bundle.unset_settings.subjects_may_be_unset(),
+            kind_roles: bundle
+                .kind_roles
+                .as_ref()
+                .map(|roles| CallerKind::ALL.map(|kind| Cow::Borrowed(roles.role(kind)))),
         }
     }
 }
@@ -106,6 +112,16 @@ impl TryFrom<BundleRecord<'_>> for SchemaBundle {
         .with_tier_history(record.tier_history.into_owned())?;
         for kind in CallerKind::ALL.into_iter().skip(1) {
             bundle = bundle.with_copy(kind, copy(kind)?);
+        }
+        if let Some(roles) = record.kind_roles {
+            bundle = bundle.with_kind_roles(
+                CallerKind::ALL
+                    .into_iter()
+                    .zip(roles)
+                    .fold(KindRoles::default(), |roles, (kind, role)| {
+                        roles.with_role(kind, role)
+                    }),
+            );
         }
         Ok(bundle)
     }
@@ -210,6 +226,7 @@ mod tests {
         .with_copy(CallerKind::Authenticated, full_copy("authenticated"))
         .with_local_tier_before_commit("SELECT 2;")
         .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_subjects())
+        .with_kind_roles(KindRoles::default().with_role(CallerKind::Bot, "robot"))
         .with_tier_history(TierHistory::new(
             major(1),
             Some(major(2)),
@@ -241,6 +258,11 @@ mod tests {
         );
         assert_eq!(read.tier_history(), written.tier_history());
         assert_eq!(read.unset_settings(), written.unset_settings());
+        assert_eq!(
+            read.kind_roles().map(|roles| roles.role(CallerKind::Bot)),
+            Some("robot")
+        );
+        assert_eq!(read.kind_roles(), written.kind_roles());
     }
 
     #[test]

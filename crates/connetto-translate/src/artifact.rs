@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 /// Raised whenever the bytes [`Artifact::to_bytes`] writes change shape.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// Why the bytes of an artifact cannot be written or read.
 #[derive(Debug, Error)]
@@ -59,33 +59,10 @@ pub(crate) struct Contents {
     pub(crate) server_version: u32,
     pub(crate) extensions: Vec<InstalledExtension>,
     pub(crate) reader_role: String,
-    #[serde(with = "kind_roles")]
-    pub(crate) kind_roles: KindRoles,
     pub(crate) schemas: Vec<String>,
     pub(crate) schema_sql: String,
     pub(crate) cap_policies: String,
     pub(crate) tier_exports: BTreeMap<Major, String>,
-}
-
-/// [`KindRoles`] as its role names, in [`CallerKind::ALL`] order.
-mod kind_roles {
-    use connetto_core::{CallerKind, KindRoles};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(roles: &KindRoles, serializer: S) -> Result<S::Ok, S::Error> {
-        CallerKind::ALL
-            .map(|kind| roles.role(kind))
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<KindRoles, D::Error> {
-        Ok(CallerKind::ALL
-            .into_iter()
-            .zip(<[String; 5]>::deserialize(deserializer)?)
-            .fold(KindRoles::default(), |roles, (kind, role)| {
-                roles.with_role(kind, role)
-            }))
-    }
 }
 
 /// What one translation step produces from a deployment's documents and a
@@ -179,8 +156,11 @@ impl Artifact {
 
     /// The role each kind of caller acts as.
     #[must_use]
-    pub const fn kind_roles(&self) -> &KindRoles {
-        &self.contents.kind_roles
+    pub fn kind_roles(&self) -> &KindRoles {
+        self.contents
+            .bundle
+            .kind_roles()
+            .unwrap_or_else(|| KindRoles::defaults())
     }
 
     /// Which caller settings a request may leave unset.
@@ -269,14 +249,14 @@ mod tests {
         Artifact {
             contents: Contents {
                 bundle: SchemaBundle::new("-- connetto:major 1", "", copy, None::<&str>)
-                    .expect("the source declares its major"),
+                    .expect("the source declares its major")
+                    .with_kind_roles(KindRoles::default().with_role(CallerKind::Bot, "robot")),
                 server_version: 180_003,
                 extensions: vec![InstalledExtension {
                     name: "plpgsql".to_owned(),
                     version: "1.0".to_owned(),
                 }],
                 reader_role: "app_reader".to_owned(),
-                kind_roles: KindRoles::default().with_role(CallerKind::Bot, "robot"),
                 schemas: vec!["public".to_owned()],
                 schema_sql: "CREATE TABLE t (a INT);".to_owned(),
                 cap_policies: "CREATE POLICY c ON t USING (true)".to_owned(),
