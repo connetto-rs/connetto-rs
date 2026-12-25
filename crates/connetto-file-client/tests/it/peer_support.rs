@@ -293,15 +293,14 @@ pub async fn replica_with(
     transport: Option<Scripted>,
     http: RecordingHttp,
 ) -> (ConnettoClient<Scripted>, Device) {
-    let schema = SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    let schema = SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             PHOTO_SCHEMA,
             PHOTO_POLICIES,
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the photo schema"),
-    );
+        ),
+    ));
     let mut conn = cold_over::<Scripted>(&dir.join("replica.sqlite"), schema).await;
     if let Some(transport) = transport {
         conn.attach(transport).await.expect("attach the transport");

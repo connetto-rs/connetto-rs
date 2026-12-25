@@ -23,13 +23,12 @@ const POLICIES: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY; \
 /// The bundle both sides hold, translated the way the production binary
 /// translates it.
 fn translated() -> SchemaBundle {
-    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    connetto_test_harness::bundle(connetto_translate::Documents::new(
         PG_DDL,
         POLICIES,
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     ))
-    .expect("translate the sources")
 }
 
 /// The bundle version a side declares, derived from the same sources both

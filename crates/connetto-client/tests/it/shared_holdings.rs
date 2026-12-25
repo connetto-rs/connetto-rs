@@ -31,18 +31,15 @@ const LABEL: &str = "connetto-membership:crew_members";
 const UNSENT: &str = "connetto-unsent";
 
 fn schema() -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate_shared::<String>(
-            connetto_translate::Documents::new(
-                SCHEMA,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            &["tags", "crew_members"],
-        )
-        .expect("translate the shared tables"),
-    )
+    SyncSchema::new(connetto_test_harness::bundle_sharing(
+        connetto_translate::Documents::new(
+            SCHEMA,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &["tags", "crew_members"],
+    ))
 }
 
 /// `owner`'s client over the shared device directory, online over a wire the

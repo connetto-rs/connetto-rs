@@ -134,15 +134,14 @@ async fn a_requester_whose_certificate_carries_no_bot_list_is_refused() {
 async fn a_build_with_no_caller_mapping_refuses_every_requester() {
     let script = Script::default();
     script.say(support::handshake_ack());
-    let schema = SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    let schema = SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             PHOTO_SCHEMA,
             PHOTO_POLICIES,
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the policy schema"),
-    );
+        ),
+    ));
     let mut conn = ClientBuilder::new(schema, support::Once::new(script))
         .connect_driven()
         .await

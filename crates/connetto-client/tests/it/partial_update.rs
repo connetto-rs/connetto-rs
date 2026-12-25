@@ -112,13 +112,12 @@ type Row = (i32, Option<String>, Option<String>, Option<String>);
 
 /// The client's schema, translated from `table`'s DDL and `policies` as a build bakes it.
 fn schema(table: &Guarded, policies: &str) -> SchemaBundle {
-    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    connetto_test_harness::bundle(connetto_translate::Documents::new(
         table.ddl,
         policies,
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     ))
-    .expect("translate the sources")
 }
 
 /// A server accepting writes to `table` under row-level security from replicas of `schema`.

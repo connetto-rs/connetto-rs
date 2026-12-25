@@ -210,15 +210,14 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
         ))
         .await;
 
-    let schema = SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    let schema = SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             PG_DDL,
             "",
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
-    );
+        ),
+    ));
     let client = NativeClientBuilder::new("ws://127.0.0.1:1", schema)
         .with_dialer(server_dialer(&server))
         .connect()
@@ -274,13 +273,12 @@ async fn builder_held_credential_reads_the_callers_own_row() {
             .with_policies(POLICIES)
             .with_session(
                 SessionConfig::new().with_schema_version(Some(
-                    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+                    connetto_test_harness::bundle(connetto_translate::Documents::new(
                         PG_DDL,
                         POLICIES,
                         connetto_test_harness::FIXTURE_ROLES,
                         connetto_test_harness::FIXTURE_READER,
                     ))
-                    .expect("translate")
                     .version(),
                 )),
             ),
@@ -294,15 +292,14 @@ async fn builder_held_credential_reads_the_callers_own_row() {
         .exec("INSERT INTO orders VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'mine'), (2, '515e93c6-3782-59db-96be-ad5b8cf872a5', 'hidden')")
         .await;
 
-    let schema = SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    let schema = SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             PG_DDL,
             POLICIES,
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
-    );
+        ),
+    ));
     let client = NativeClientBuilder::new("ws://127.0.0.1:1", schema)
         .with_dialer(server_dialer(&server))
         .signed_in(
@@ -375,15 +372,14 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
             .await;
         connetto_test_harness::provision_audit(fixture.admin()).await;
         insert_courier_receipt(&fixture, &AUTHOR).await;
-        let schema = SyncSchema::new(
-            connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        let schema = SyncSchema::new(connetto_test_harness::bundle(
+            connetto_translate::Documents::new(
                 PG_DDL,
                 "",
                 connetto_test_harness::FIXTURE_ROLES,
                 connetto_test_harness::FIXTURE_READER,
-            ))
-            .expect("translate the sources"),
-        );
+            ),
+        ));
         let snapshot = PgSnapshotSource::new(
             fixture.admin().clone(),
             connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
@@ -477,15 +473,14 @@ struct Note {
 async fn builder_durable_replica_reopens_offline_and_reports_its_custody() {
     let dir = tempdir().expect("a temp dir");
     let store = SharedKeyStore::new();
-    let schema = SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    let schema = SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             NOTES_DDL,
             "",
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
-    );
+        ),
+    ));
 
     let client = Box::pin(
         NativeClientBuilder::new("ws://127.0.0.1:1", schema.clone())
