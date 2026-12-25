@@ -56,8 +56,9 @@ use connetto_core::messages::{
     RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter, RevocationUpdate,
     RevokeDeviceRequest, SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA, ShareKeysReplaced,
     SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe,
-    SubscriptionNotGranted, SubscriptionSpec, WriterAnswer, WriterGrant, WriterOutcome, WriterRef,
-    WriterRequest, WriterSecret, bot_registration_message, writer_bind_message,
+    SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec, WriterAnswer, WriterGrant,
+    WriterOutcome, WriterRef, WriterRequest, WriterSecret, bot_registration_message,
+    subscription_refused_shape, writer_bind_message,
 };
 use connetto_core::messages::{
     CourierAnswer, CourierBody, CourierNotice, CourierNoticeAck, CourierNoticeRow, CourierRange,
@@ -450,6 +451,14 @@ enum SubscribeRefusal {
     /// Translation or registration was refused.
     #[error(transparent)]
     Materializer(#[from] MaterializerError),
+    /// The caller declared a shape the translated query does not have.
+    #[error("declared {} but the query is {}", declared.name(), classified.name())]
+    Shape {
+        /// The shape the subscription declared.
+        declared: SubscriptionShape,
+        /// The shape the query has.
+        classified: SubscriptionShape,
+    },
     /// The seed read failed.
     #[error("the membership seed read failed: {0}")]
     Seed(String),
@@ -1391,15 +1400,15 @@ fn transport_err<E: core::fmt::Display>(err: E) -> SessionError {
     SessionError::Transport(err.to_string())
 }
 
-/// Refuse the content ticket `request_id` asked for with `detail`.
-async fn refuse_ticket<T: Transport>(
+/// Refuse the request labelled `related_to` with `detail`.
+async fn refuse_request<T: Transport>(
     transport: &mut T,
-    request_id: String,
+    related_to: String,
     detail: &str,
 ) -> Result<(), SessionError> {
     transport
         .send_control(ControlMessage::NonFatalError(NonFatalError {
-            related_to: Some(request_id),
+            related_to: Some(related_to),
             detail: detail.to_owned(),
         }))
         .await
@@ -8438,11 +8447,12 @@ where
             match self.authority.session_is_live(session).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    return refuse_ticket(transport, request_id, CONTENT_TICKET_REFUSED).await;
+                    return refuse_request(transport, request_id, CONTENT_TICKET_REFUSED).await;
                 }
                 Err(err) => {
                     tracing::warn!(request_id, %err, "content ticket session check failed");
-                    return refuse_ticket(transport, request_id, CONTENT_TICKET_SIGNER_ERROR).await;
+                    return refuse_request(transport, request_id, CONTENT_TICKET_SIGNER_ERROR)
+                        .await;
                 }
             }
         }
@@ -8466,18 +8476,18 @@ where
             Ok(v) => v,
             Err(err) => {
                 tracing::warn!(request_id, ?err, "content ticket visibility check failed");
-                return refuse_ticket(transport, request_id, CONTENT_TICKET_SIGNER_ERROR).await;
+                return refuse_request(transport, request_id, CONTENT_TICKET_SIGNER_ERROR).await;
             }
         };
         if !visible {
-            return refuse_ticket(transport, request_id, CONTENT_TICKET_REFUSED).await;
+            return refuse_request(transport, request_id, CONTENT_TICKET_REFUSED).await;
         }
         let carry = match self
             .ticket_carry(req.for_owner, req.file_id, req.verb, &request_id, state)
             .await
         {
             Ok(carry) => carry,
-            Err(detail) => return refuse_ticket(transport, request_id, detail).await,
+            Err(detail) => return refuse_request(transport, request_id, detail).await,
         };
 
         // Mint before charging so a signer failure costs the caller nothing.
@@ -8489,7 +8499,7 @@ where
             Ok(url) => url,
             Err(err) => {
                 tracing::warn!(request_id, %err, "content ticket signing failed");
-                return refuse_ticket(transport, request_id, CONTENT_TICKET_SIGNER_ERROR).await;
+                return refuse_request(transport, request_id, CONTENT_TICKET_SIGNER_ERROR).await;
             }
         };
 
@@ -8501,7 +8511,7 @@ where
                 .bytes()
                 .allow_content_bytes(&budget_key, declared_len)
         {
-            return refuse_ticket(transport, request_id, CONTENT_TICKET_REFUSED).await;
+            return refuse_request(transport, request_id, CONTENT_TICKET_REFUSED).await;
         }
 
         transport
@@ -11586,6 +11596,12 @@ where
             request: &watcher.request,
         };
         let translated = materializer.translate_subscription(&sub.spec.query, Some(caller.kind))?;
+        if translated.shape != sub.spec.shape {
+            return Err(SubscribeRefusal::Shape {
+                declared: sub.spec.shape,
+                classified: translated.shape,
+            });
+        }
         let binds: std::sync::Arc<[PgValue<Postgres>]> = translated.binds(&sub.spec.binds).into();
         let pg_sql = translated.sql;
         // The rule's caller-reading term only describes when the caller is stated.
@@ -11722,14 +11738,16 @@ where
             Err(SubscribeRefusal::Materializer(MaterializerError::RefusedRead(table))) => {
                 // A table refused for its schema says nothing about what the caller named.
                 tracing::warn!(sub_id = %sub.sub_id, table = %table, "subscription reads a refused table");
-                transport
-                    .send_control(ControlMessage::NonFatalError(NonFatalError {
-                        related_to: Some(sub.sub_id),
-                        detail: SUBSCRIPTION_REFUSED_SCHEMA.to_owned(),
-                    }))
-                    .await
-                    .map_err(transport_err)?;
-                return Ok(());
+                return refuse_request(transport, sub.sub_id, SUBSCRIPTION_REFUSED_SCHEMA).await;
+            }
+            Err(SubscribeRefusal::Shape {
+                declared,
+                classified,
+            }) => {
+                // The caller named only what translated, so this is no probe.
+                tracing::warn!(sub_id = %sub.sub_id, declared = declared.name(), classified = classified.name(), "subscription declared another shape");
+                let detail = subscription_refused_shape(declared, classified);
+                return refuse_request(transport, sub.sub_id, &detail).await;
             }
             Err(
                 err @ SubscribeRefusal::Materializer(MaterializerError::NotGranted(

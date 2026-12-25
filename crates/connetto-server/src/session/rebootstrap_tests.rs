@@ -6,8 +6,8 @@ use connetto_core::SessionId;
 use connetto_core::auth::{AuthContext, CapabilitySubject, Principal, Subject, VerifiedSession};
 use connetto_core::messages::{
     AckCredits, AggregateChange, BulkMessage, ColumnType, ControlMessage, FullResyncReason, Ping,
-    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionSpec, Unsubscribe, WriterRef,
-    WritesSettled,
+    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionShape, SubscriptionSpec, Unsubscribe,
+    WriterRef, WritesSettled,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -168,13 +168,32 @@ async fn subscribe(
     state: &mut State,
     sql: &str,
 ) {
+    declare(manager, server, state, SubscriptionSpec::new(sql)).await;
+}
+
+async fn subscribe_scalar(
+    manager: &Manager,
+    server: &mut LoopbackTransport,
+    state: &mut State,
+    sql: &str,
+) {
+    let spec = SubscriptionSpec::new(sql).with_shape(SubscriptionShape::Scalar);
+    declare(manager, server, state, spec).await;
+}
+
+async fn declare(
+    manager: &Manager,
+    server: &mut LoopbackTransport,
+    state: &mut State,
+    spec: SubscriptionSpec,
+) {
     manager
         .handle_control(
             server,
             ControlMessage::Subscribe(Subscribe {
                 snapshot_complete: true,
                 sub_id: LABEL.to_owned(),
-                spec: SubscriptionSpec::new(sql),
+                spec,
             }),
             state,
         )
@@ -263,7 +282,7 @@ async fn a_queued_rebootstrap_cannot_resurrect_an_unsubscribed_label() {
     let manager = manager(&fixture).await;
     let mut state = state();
     let (mut server, mut client) = loopback();
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -284,7 +303,7 @@ async fn a_queued_rebootstrap_cannot_replace_a_new_subscription_using_the_label(
     let manager = manager(&fixture).await;
     let mut state = state();
     let (mut server, mut client) = loopback();
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -296,7 +315,7 @@ async fn a_queued_rebootstrap_cannot_replace_a_new_subscription_using_the_label(
     swap(&manager, &mut state, "key:b").await;
     let job = queued(&mut state.outbound_rx).await;
     unsubscribe(&manager, &mut server, &mut state).await;
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -328,7 +347,7 @@ async fn repeated_key_changes_replace_a_pending_statistic_once_under_the_current
     let manager = manager(&fixture).await;
     let mut state = state();
     let (mut server, mut client) = loopback();
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -364,7 +383,7 @@ async fn a_failed_rebootstrap_releases_its_label_for_a_new_subscription() {
     let manager = manager(&fixture).await;
     let mut state = state();
     let (mut server, mut client) = loopback();
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -392,7 +411,7 @@ async fn a_failed_rebootstrap_releases_its_label_for_a_new_subscription() {
     fixture
         .exec("GRANT SELECT ON notes TO rebootstrap_reader")
         .await;
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -625,7 +644,7 @@ async fn a_queued_answer_cannot_reach_a_new_statistic_using_the_label() {
     let manager = manager_for(&fixture, TierLimits::anonymous(), Some(CALLER)).await;
     let mut state = identified(state());
     let (mut server, mut client) = loopback();
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -650,7 +669,7 @@ async fn a_queued_answer_cannot_reach_a_new_statistic_using_the_label() {
     let job = next_job(&mut state).await;
     assert!(matches!(job, Outbound::Aggregate { .. }));
     unsubscribe(&manager, &mut server, &mut state).await;
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -696,7 +715,7 @@ async fn a_queued_refusal_cannot_end_a_new_statistic_using_the_label() {
     let manager = manager(&fixture).await;
     let mut state = state();
     let (mut server, mut client) = loopback();
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,
@@ -711,7 +730,7 @@ async fn a_queued_refusal_cannot_end_a_new_statistic_using_the_label() {
         detail: SUBSCRIPTION_REFUSED,
     };
     unsubscribe(&manager, &mut server, &mut state).await;
-    subscribe(
+    subscribe_scalar(
         &manager,
         &mut server,
         &mut state,

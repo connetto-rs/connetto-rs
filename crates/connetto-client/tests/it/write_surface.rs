@@ -468,45 +468,38 @@ super::support::live_spec!(
     )
 );
 
+/// Offline, a declared shape the query lacks is stored, since only the server's catalog can classify it.
 #[tokio::test]
-async fn mismatched_live_shapes_refuse_without_storing_declarations() {
-    use connetto_client::{ClientError, Lifetime};
+async fn mismatched_live_shapes_are_stored_offline() {
+    use connetto_client::Lifetime;
 
     let client = offline_client().await;
     let client = client.client();
-    let refusals = [
-        (
-            client.live(ScalarAsGroups, Lifetime::Kept).await.err(),
-            "scalar aggregate: use `Scalar`, there is no group to key on",
-        ),
-        (
-            client.live(GroupedScalar, Lifetime::Kept).await.err(),
-            "grouped aggregate: use `Groups`, one scalar cannot carry a keyed result",
-        ),
-        (
-            client.live(UngroupedRows, Lifetime::Kept).await.err(),
-            "not a grouped statistic: `Groups` needs a plain-column GROUP BY projected in full beside exactly one aggregate",
-        ),
-        (
-            client.live(BoxedGroupedRows, Lifetime::Kept).await.err(),
-            "grouped statistic: use `Groups`, the replica cannot answer a global statistic as rows",
-        ),
-        (
-            client.live(ScalarComputedRows, Lifetime::Kept).await.err(),
-            "scalar aggregate: use `Scalar`, an answer row cannot carry it",
-        ),
-        (
-            client.live(GroupedComputedRows, Lifetime::Kept).await.err(),
-            "grouped statistic: use `Groups`, the keyed map is its shape",
-        ),
-    ];
-    for (error, expected) in refusals {
-        assert!(
-            matches!(&error, Some(ClientError::Session(detail)) if detail == expected),
-            "{error:?}"
-        );
-    }
-    assert_eq!(client.declarations().await.expect("declarations"), []);
+    let _groups = client
+        .live(ScalarAsGroups, Lifetime::Kept)
+        .await
+        .expect("scalar declared as groups");
+    let _scalar = client
+        .live(GroupedScalar, Lifetime::Kept)
+        .await
+        .expect("groups declared as scalar");
+    let _ungrouped = client
+        .live(UngroupedRows, Lifetime::Kept)
+        .await
+        .expect("rows declared as groups");
+    let _boxed = client
+        .live(BoxedGroupedRows, Lifetime::Kept)
+        .await
+        .expect("groups declared as rows");
+    let _scalar_rows = client
+        .live(ScalarComputedRows, Lifetime::Kept)
+        .await
+        .expect("scalar declared as computed rows");
+    let _grouped_rows = client
+        .live(GroupedComputedRows, Lifetime::Kept)
+        .await
+        .expect("groups declared as computed rows");
+    assert_eq!(client.declarations().await.expect("declarations").len(), 6);
 }
 
 #[tokio::test]
@@ -558,6 +551,17 @@ async fn insert_live_constraint_failure_preserves_the_row_and_declarations() {
     );
 }
 
+super::support::live_spec!(
+    UnparsedRows,
+    i64,
+    connetto_client::LiveQuery<i64>,
+    connetto_client::Boxed::new(|| {
+        orders::table
+            .select(diesel::dsl::sql::<diesel::sql_types::BigInt>("count("))
+            .into_boxed()
+    })
+);
+
 #[tokio::test]
 async fn insert_live_keeps_the_insert_when_its_spec_is_refused() {
     let client = offline_client().await;
@@ -570,12 +574,12 @@ async fn insert_live_keeps_the_insert_when_its_spec_is_refused() {
                 quantity: 2,
                 status: "inserted".to_owned(),
             },
-            |_: &Order| ScalarComputedRows,
+            |_: &Order| UnparsedRows,
             connetto_client::Lifetime::Kept,
         )
         .await
         .err()
-        .expect("aggregate cannot be computed rows");
+        .expect("unparsed SQL cannot go live");
     assert!(matches!(error, connetto_client::ClientError::Session(_)));
     let rows = client
         .with_conn(|connection| orders::table.load::<Order>(connection.conn()))

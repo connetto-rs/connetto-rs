@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use connetto_core::messages::{ControlMessage, PauseCause, SUBSCRIPTION_REFUSED};
+use connetto_core::messages::{
+    ControlMessage, PauseCause, SUBSCRIPTION_REFUSED, SubscriptionShape, SubscriptionSpec,
+};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_server::{
     AbuseConfig, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource, ReconnectEvent,
@@ -135,7 +137,12 @@ async fn seeded(
             &format!("user:{}", connetto_test_harness::ids::user(label)),
         )
         .await;
-    client.subscribe(label, sql).await;
+    client
+        .subscribe_spec(
+            label,
+            SubscriptionSpec::new(sql).with_shape(SubscriptionShape::Scalar),
+        )
+        .await;
     client.expect_aggregate_columns(label).await;
     let ControlMessage::AggregateUpdate(update) = client.next_control().await else {
         panic!("expected the {label} seed");

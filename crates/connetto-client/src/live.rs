@@ -30,9 +30,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock, RwLockRea
 
 use connetto_core::auth::{CapabilityKey, CapabilitySubject};
 use connetto_core::messages::{
-    AggregateChange, ContentVerb, FatalErrorReason, Grant, Lifetime, Retirement,
-    SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA, ShareKeyChange, SqliteValue,
-    SubscriptionSpec,
+    AggregateChange, ContentVerb, FatalErrorReason, Grant, Lifetime, Retirement, ShareKeyChange,
+    SqliteValue, SubscriptionShape, SubscriptionSpec, refuses_subscription,
 };
 use connetto_core::traits::{MaybeSend, Transport};
 use connetto_core::{Major, quote_ident};
@@ -50,7 +49,7 @@ use diesel::result::QueryResult;
 use diesel::sql_types::SqlType;
 use diesel::sqlite::{OwnedSqliteBindValue, Sqlite, SqliteBindCollector, SqliteQueryBuilder};
 use diesel::{Insertable, SqliteConnection};
-use sqlparser::ast::{Expr, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
+use sqlparser::ast::{SetExpr, Statement, TableFactor};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use sqlparser_walk::walk_relations;
@@ -102,89 +101,8 @@ pub fn render_query<Q: QueryFragment<Sqlite>>(
     Ok((sql, binds))
 }
 
-/// Which answer path a subscription query rides client-side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueryShape {
-    /// A row projection: answered from the replica, refreshed on table changes.
-    Rows,
-    /// A single ungrouped scalar aggregate: answered by server pushes.
-    Aggregate,
-    /// A grouped aggregate projecting its group columns and one aggregate:
-    /// answered by server pushes keyed by group (R84).
-    Grouped,
-}
-
-/// What the client needs from a rendered subscription query: the tables it
-/// reads (for targeted refresh), its shape (for answer-path routing), and
-/// whether its select list reads as a keyed map, every item but the last one
-/// of its plain `GROUP BY` columns and the last one the value.
-struct ParsedSubscription {
-    tables: HashSet<String>,
-    shape: QueryShape,
-    keyed: bool,
-}
-
-/// Whether a rendered subscription query is answered by server-pushed
-/// aggregate frames rather than from the replica: a scalar aggregate or a
-/// grouped statistic (R84), whose keyed frames ride the same path.
-///
-/// The same shape classification the pump uses to route a query to
-/// a [`LiveValue`] or a [`LiveGroups`],
-/// exposed so a relay serving the wire protocol from a worker-held connection
-/// can route a tab `Subscribe` to the aggregate path instead of a row
-/// snapshot, matching the direct client.
-///
-/// This classifies from the rendered SQL by function name, so it recognizes
-/// only the built-in scalar aggregate family (`COUNT`, `SUM`, `AVG`, the
-/// extremes, and the variance and stddev functions). It cannot recognize a
-/// custom aggregate: a text classifier cannot tell a user aggregate
-/// `my_agg(x)` from a user scalar function `my_func(x)` without a name
-/// registry, which would misclassify the scalar. Custom aggregates are
-/// supported only through the typed [`live()`](crate::dsl::Watchable::live)
-/// path, which classifies by diesel's `IsAggregate` type marker. A relay
-/// forwarding raw tab SQL therefore serves the built-in family only.
-///
-/// # Errors
-///
-/// [`ClientError::Session`] when the SQL cannot be parsed.
-pub fn subscription_is_aggregate(sql: &str) -> Result<bool, ClientError> {
-    Ok(parse_subscription(sql)?.shape != QueryShape::Rows)
-}
-
-/// The scalar aggregate functions the server maintains, lowercased.
-///
-/// This is the built-in family the SQL-text classification recognizes. It is
-/// deliberately a fixed set, not a registry of arbitrary user aggregate
-/// names: see [`subscription_is_aggregate`] for why a name-based classifier
-/// cannot admit custom aggregates without misclassifying scalar functions.
-const AGGREGATE_FUNCTIONS: &[&str] = &[
-    "avg",
-    "count",
-    "max",
-    "min",
-    "stddev_pop",
-    "stddev_samp",
-    "sum",
-    "total",
-    "var_pop",
-    "var_samp",
-];
-
-/// Whether a value watch already knows it faces an aggregate.
-#[derive(Clone, Copy)]
-enum ShapeSource {
-    /// The typed [`live()`](crate::dsl::Watchable::live) dispatch proved the
-    /// aggregate shape through diesel's `IsAggregate` marker, so the SQL-text
-    /// classification is bypassed. This is the only path that admits a custom
-    /// aggregate, whose function name is absent from [`AGGREGATE_FUNCTIONS`].
-    Marker,
-    /// A dynamic caller with no type-level marker, classified from the
-    /// rendered SQL by function name against the built-in family.
-    Sql,
-}
-
-/// Parse a rendered subscription query into its table set and shape.
-fn parse_subscription(sql: &str) -> Result<ParsedSubscription, ClientError> {
+/// Parse a rendered subscription query into the lowercased tables it reads.
+fn parse_subscription(sql: &str) -> Result<HashSet<String>, ClientError> {
     let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
         .map_err(|e| ClientError::Session(e.to_string()))?;
     let mut tables = HashSet::new();
@@ -197,166 +115,7 @@ fn parse_subscription(sql: &str) -> Result<ParsedSubscription, ClientError> {
         }
         core::ops::ControlFlow::<()>::Continue(())
     });
-    let (shape, keyed) = match statements.as_slice() {
-        [Statement::Query(query)] => query_shape(query),
-        _ => (QueryShape::Rows, false),
-    };
-    Ok(ParsedSubscription {
-        tables,
-        shape,
-        keyed,
-    })
-}
-
-/// Whether `expr` is a call to one of the built-in aggregate functions.
-fn is_aggregate_call(expr: &Expr) -> bool {
-    let Expr::Function(function) = expr else {
-        return false;
-    };
-    function
-        .name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .is_some_and(|ident| AGGREGATE_FUNCTIONS.contains(&ident.value.to_lowercase().as_str()))
-}
-
-/// The lowercased column name of a plain identifier expression, unqualified
-/// or table-qualified, or `None` for anything else.
-fn plain_column(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Identifier(ident) => Some(ident.value.to_lowercase()),
-        Expr::CompoundIdentifier(parts) => parts.last().map(|ident| ident.value.to_lowercase()),
-        _ => None,
-    }
-}
-
-/// A query is aggregate-shaped when it projects exactly one ungrouped call to
-/// a known scalar aggregate, mirroring the server's classification closely
-/// enough to route the client's answer path. It is grouped when a plain-column
-/// `GROUP BY` is projected in full alongside exactly one such call, in any
-/// order (R84). Anything else, a `GROUP BY` over expressions or one whose
-/// columns the projection hides included, stays a row query. The second
-/// answer says whether the select list reads as a keyed map: the `GROUP BY`
-/// columns in any order and then one item that is not a plain column, the
-/// only order a keyed handle splits each answer row by position in.
-fn query_shape(query: &sqlparser::ast::Query) -> (QueryShape, bool) {
-    let rows = (QueryShape::Rows, false);
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return rows;
-    };
-    let group_exprs = match &select.group_by {
-        GroupByExpr::Expressions(exprs, mods) if mods.is_empty() => exprs,
-        GroupByExpr::Expressions(..) | GroupByExpr::All(_) => return rows,
-    };
-    let mut items = Vec::with_capacity(select.projection.len());
-    for item in &select.projection {
-        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
-            return rows;
-        };
-        items.push(expr);
-    }
-    if group_exprs.is_empty() {
-        return match items.as_slice() {
-            [expr] if is_aggregate_call(expr) => (QueryShape::Aggregate, false),
-            _ => rows,
-        };
-    }
-    let Some(mut wanted) = group_exprs
-        .iter()
-        .map(plain_column)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return rows;
-    };
-    wanted.sort_unstable();
-    // Grouped: the projection is exactly the group columns plus one
-    // aggregate call, in any order.
-    let mut aggregates = 0_usize;
-    let mut projected: Vec<String> = Vec::new();
-    for expr in &items {
-        if is_aggregate_call(expr) {
-            aggregates += 1;
-        } else if let Some(column) = plain_column(expr) {
-            projected.push(column);
-        } else {
-            return rows;
-        }
-    }
-    projected.sort_unstable();
-    let shape = if aggregates == 1 && projected == wanted {
-        QueryShape::Grouped
-    } else {
-        QueryShape::Rows
-    };
-    let keyed = items.split_last().is_some_and(|(last, init)| {
-        plain_column(last).is_none()
-            && init
-                .iter()
-                .map(|expr| plain_column(expr))
-                .collect::<Option<Vec<_>>>()
-                .is_some_and(|mut columns| {
-                    columns.sort_unstable();
-                    columns == wanted
-                })
-    });
-    (shape, keyed)
-}
-
-/// Refuse a scalar value watch whose rendered SQL is not a scalar aggregate,
-/// naming the right method, unless a type-level marker already proved the
-/// shape.
-fn require_scalar_shape(
-    shape: ShapeSource,
-    parsed: &ParsedSubscription,
-) -> Result<(), ClientError> {
-    if matches!(shape, ShapeSource::Marker) {
-        return Ok(());
-    }
-    match parsed.shape {
-        QueryShape::Aggregate => Ok(()),
-        QueryShape::Grouped => Err(ClientError::Session(
-            "grouped aggregate: use `Groups`, one scalar cannot carry a keyed result".to_owned(),
-        )),
-        QueryShape::Rows => Err(ClientError::Session(
-            "row query: use it unwrapped, a row projection is answered from the replica".to_owned(),
-        )),
-    }
-}
-
-/// Refuse a grouped watch unless the select list reads as a keyed map, and,
-/// without a type-level marker, unless the rendered SQL proves the grouped
-/// shape. A keyed handle splits each answer row by position, the group
-/// columns first and the value last.
-fn require_grouped_shape(
-    shape: ShapeSource,
-    parsed: &ParsedSubscription,
-) -> Result<(), ClientError> {
-    if matches!(shape, ShapeSource::Sql) {
-        match parsed.shape {
-            QueryShape::Grouped => {}
-            QueryShape::Aggregate => {
-                return Err(ClientError::Session(
-                    "scalar aggregate: use `Scalar`, there is no group to key on".to_owned(),
-                ));
-            }
-            QueryShape::Rows => {
-                return Err(ClientError::Session(
-                    "not a grouped statistic: `Groups` needs a plain-column GROUP BY \
-                     projected in full beside exactly one aggregate"
-                        .to_owned(),
-                ));
-            }
-        }
-    }
-    if parsed.keyed {
-        Ok(())
-    } else {
-        Err(ClientError::Session(
-            "grouped statistic: select the plain GROUP BY columns first and the aggregate last"
-                .to_owned(),
-        ))
-    }
+    Ok(tables)
 }
 
 /// The wire subscription specs backing a row handle, by tier. All tables
@@ -415,19 +174,19 @@ fn read_beyond<T: Transport>(
 /// rests in its own `_connetto_stat_<query_id>` table. A membership term's
 /// `IN (SELECT ...)` table is no table of the subscription's rows.
 pub(crate) fn row_tables(spec: &SubscriptionSpec) -> Result<Option<HashSet<String>>, ClientError> {
-    let sql = inline_binds(&spec.query, &spec.binds)?;
-    let parsed = parse_subscription(&sql)?;
-    if matches!(parsed.shape, QueryShape::Aggregate | QueryShape::Grouped) {
+    if spec.shape != SubscriptionShape::Rows {
         return Ok(None);
     }
+    let sql = inline_binds(&spec.query, &spec.binds)?;
+    let tables = parse_subscription(&sql)?;
     let statements = Parser::parse_sql(&SQLiteDialect {}, &sql)
         .map_err(|err| ClientError::Session(err.to_string()))?;
     Ok(Some(match statements.as_slice() {
         [Statement::Query(query)] => match query.body.as_ref() {
             SetExpr::Select(select) => outer_tables(select),
-            _ => parsed.tables,
+            _ => tables,
         },
-        _ => parsed.tables,
+        _ => tables,
     }))
 }
 
@@ -438,7 +197,7 @@ pub(crate) fn row_tables(spec: &SubscriptionSpec) -> Result<Option<HashSet<Strin
 /// while dropping one too early empties the term's local answer.
 pub(crate) fn membership_tables(spec: &SubscriptionSpec) -> Result<HashSet<String>, ClientError> {
     let sql = inline_binds(&spec.query, &spec.binds)?;
-    let mut tables = parse_subscription(&sql)?.tables;
+    let mut tables = parse_subscription(&sql)?;
     let statements = Parser::parse_sql(&SQLiteDialect {}, &sql)
         .map_err(|err| ClientError::Session(err.to_string()))?;
     if let [Statement::Query(query)] = statements.as_slice()
@@ -1993,33 +1752,10 @@ where
             return Err(ClientError::Locked);
         }
         let (sql, binds) = render_query(&build())?;
-        let parsed = parse_subscription(&sql)?;
-        if parsed.shape == QueryShape::Aggregate {
-            return Err(ClientError::Session(
-                "aggregate query: use `Scalar`, the replica cannot answer a global statistic"
-                    .to_owned(),
-            ));
-        }
-        // A grouped statistic over complete local tables is an ordinary row
-        // query the replica answers exactly, so only the synced case routes
-        // away.
-        if parsed.shape == QueryShape::Grouped
-            && parsed
-                .tables
-                .intersection(state.conn.local_tables())
-                .count()
-                != parsed.tables.len()
-        {
-            return Err(ClientError::Session(
-                "grouped statistic: use `Groups`, the replica cannot answer a global \
-                 statistic as rows"
-                    .to_owned(),
-            ));
-        }
+        let mut tables = parse_subscription(&sql)?;
         // Refused before the first local read, which the replica would fail
         // on a table this kind's copy lacks.
-        state.conn.refuse_withheld(&parsed.tables)?;
-        let mut tables = parsed.tables;
+        state.conn.refuse_withheld(&tables)?;
         let beyond = read_beyond(&mut state.conn, &sql, &binds, &tables)?;
         let seq = self.shared.next_live.fetch_add(1, Ordering::Relaxed);
         let sub_id = format!("live-{seq}");
@@ -2241,9 +1977,8 @@ where
     /// Watch a server-maintained scalar aggregate, decoding each value
     /// through diesel into `V`, exactly as `get_result` would load the query.
     ///
-    /// The query must be a single ungrouped aggregate of the built-in family
-    /// (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, or the variance and stddev
-    /// family), classified from the rendered SQL by function name. It
+    /// The query must be ungrouped and aggregated, which the server checks
+    /// against its catalog, custom aggregates included. It
     /// registers like any subscription, but the answer path is inverted: no
     /// local read happens (the replica holds only this client's authorized
     /// subset), and every value, the bootstrap included, arrives as a server
@@ -2253,64 +1988,28 @@ where
     /// replica, which holds everything its caller sees, re-executes the
     /// query against itself on every change instead.
     ///
-    /// This classification recognizes only the built-in family. A custom
-    /// aggregate must be driven through the typed
-    /// [`live()`](crate::dsl::Watchable::live) path, which classifies by
-    /// diesel's `IsAggregate` marker instead.
-    ///
     /// # Errors
     ///
-    /// [`ClientError`] when the query cannot be rendered, is not
-    /// aggregate-shaped, or the subscribe frame cannot be sent. A server-side
-    /// refusal (for example an aggregate on an RLS table) arrives later as
-    /// [`ClientEvent::NonFatal`] on [`events`](Self::events).
+    /// [`ClientError`] when the query cannot be rendered or the subscribe
+    /// frame cannot be sent. A server-side refusal, a query that is no
+    /// ungrouped aggregate or an aggregate on an RLS table among them, arrives
+    /// later as [`ClientEvent::NonFatal`] on [`events`](Self::events).
     pub(crate) async fn watch_value<Q, V>(&self, query: Q) -> Result<LiveValue<V>, ClientError>
     where
         Q: Query + QueryFragment<Sqlite>,
         V: Loadable<Q::SqlType> + Clone + PartialEq + Send + Sync,
     {
-        let rendered = render_query(&query)?;
-        self.watch_value_core::<Q::SqlType, V>(rendered, ShapeSource::Sql)
-            .await
-    }
-
-    /// The typed `live()` entry: the aggregate shape is already proven by
-    /// diesel's `IsAggregate` marker, so the SQL-text classification is
-    /// bypassed and a custom aggregate name is accepted.
-    pub(crate) async fn watch_value_typed<Q, V>(
-        &self,
-        query: Q,
-    ) -> Result<LiveValue<V>, ClientError>
-    where
-        Q: Query + QueryFragment<Sqlite>,
-        V: Loadable<Q::SqlType> + Clone + PartialEq + Send + Sync,
-    {
-        let rendered = render_query(&query)?;
-        self.watch_value_core::<Q::SqlType, V>(rendered, ShapeSource::Marker)
-            .await
-    }
-
-    /// The core behind every value watch, over the query rendered to its SQL
-    /// and binds. `shape` says whether the aggregate shape is trusted from a
-    /// type-level marker or must be classified from the rendered SQL.
-    async fn watch_value_core<ST, V>(
-        &self,
-        (sql, binds): (String, Vec<SqliteValue>),
-        shape: ShapeSource,
-    ) -> Result<LiveValue<V>, ClientError>
-    where
-        V: Loadable<ST> + Clone + PartialEq + Send + Sync,
-    {
+        let (sql, binds) = render_query(&query)?;
         self.refuse_if_locked().await?;
-        let parsed = parse_subscription(&sql)?;
-        require_scalar_shape(shape, &parsed)?;
+        let tables = parse_subscription(&sql)?;
         let (handle, value) = self
             .watch_computed(
                 sql,
                 binds,
-                parsed,
-                load_whole::<ST, V>,
-                ComputedTier::Local(run_local_scalar::<ST, V>),
+                tables,
+                SubscriptionShape::Scalar,
+                load_whole::<Q::SqlType, V>,
+                ComputedTier::Local(run_local_scalar::<Q::SqlType, V>),
             )
             .await?;
         Ok(LiveValue { handle, value })
@@ -2328,10 +2027,10 @@ where
     ///
     /// # Errors
     ///
-    /// [`ClientError`] when the query cannot be rendered, is not
-    /// grouped-aggregate-shaped, reads both local and synced tables, or the
-    /// subscribe frame cannot be sent. A server-side refusal arrives later as
-    /// [`ClientEvent::NonFatal`] on [`events`](Self::events).
+    /// [`ClientError`] when the query cannot be rendered, reads both local
+    /// and synced tables, or the subscribe frame cannot be sent. A
+    /// server-side refusal, a select list out of that order among them,
+    /// arrives later as [`ClientEvent::NonFatal`] on [`events`](Self::events).
     pub(crate) async fn watch_groups<Q, K, V>(
         &self,
         query: Q,
@@ -2342,57 +2041,29 @@ where
         K: Loadable<<Q::SqlType as SplitLast>::Init> + Eq + core::hash::Hash + Clone + Send + Sync,
         V: Loadable<<Q::SqlType as SplitLast>::Last> + Clone + PartialEq + Send + Sync,
     {
-        let rendered = render_query(&query)?;
-        self.watch_groups_core::<<Q::SqlType as SplitLast>::Init, <Q::SqlType as SplitLast>::Last, K, V>(
-            rendered,
-            ShapeSource::Sql,
-        )
-        .await
-    }
-
-    /// The typed `live()` grouped entry: diesel proved the grouped aggregate
-    /// shape, so only the column order a keyed row splits by remains a
-    /// runtime check.
-    pub(crate) async fn watch_groups_typed<Q, K, V>(
-        &self,
-        query: Q,
-    ) -> Result<LiveGroups<K, V>, ClientError>
-    where
-        Q: Query + QueryFragment<Sqlite>,
-        Q::SqlType: SplitLast,
-        K: Loadable<<Q::SqlType as SplitLast>::Init> + Eq + core::hash::Hash + Clone + Send + Sync,
-        V: Loadable<<Q::SqlType as SplitLast>::Last> + Clone + PartialEq + Send + Sync,
-    {
-        let rendered = render_query(&query)?;
-        self.watch_groups_core::<<Q::SqlType as SplitLast>::Init, <Q::SqlType as SplitLast>::Last, K, V>(
-            rendered,
-            ShapeSource::Marker,
-        )
-        .await
-    }
-
-    /// The core behind every grouped watch, over the query rendered to its
-    /// SQL and binds, with the key columns' SQL type `KS` and the value's
-    /// `VS`.
-    async fn watch_groups_core<KS, VS, K, V>(
-        &self,
-        (sql, binds): (String, Vec<SqliteValue>),
-        shape: ShapeSource,
-    ) -> Result<LiveGroups<K, V>, ClientError>
-    where
-        K: Loadable<KS> + Eq + core::hash::Hash + Clone + Send + Sync,
-        V: Loadable<VS> + Clone + PartialEq + Send + Sync,
-    {
+        let (sql, binds) = render_query(&query)?;
         self.refuse_if_locked().await?;
-        let parsed = parse_subscription(&sql)?;
-        require_grouped_shape(shape, &parsed)?;
+        let tables = parse_subscription(&sql)?;
         let (handle, state) = self
             .watch_computed(
                 sql,
                 binds,
-                parsed,
-                load_groups::<KS, VS, K, V>,
-                ComputedTier::Local(run_local_groups::<KS, VS, K, V>),
+                tables,
+                SubscriptionShape::Groups,
+                load_groups::<
+                    <Q::SqlType as SplitLast>::Init,
+                    <Q::SqlType as SplitLast>::Last,
+                    K,
+                    V,
+                >,
+                ComputedTier::Local(
+                    run_local_groups::<
+                        <Q::SqlType as SplitLast>::Init,
+                        <Q::SqlType as SplitLast>::Last,
+                        K,
+                        V,
+                    >,
+                ),
             )
             .await?;
         Ok(LiveGroups { handle, state })
@@ -2413,12 +2084,12 @@ where
     ///
     /// # Errors
     ///
-    /// [`ClientError`] when the query cannot be rendered, is
-    /// aggregate-shaped (use [`watch_value`](Self::watch_value) or
-    /// [`watch_groups`](Self::watch_groups)), reads a local table (a
-    /// complete local tier answers it through [`watch`](Self::watch)), or
-    /// the subscribe frame cannot be sent. A server-side refusal arrives
-    /// later as [`ClientEvent::NonFatal`] on [`events`](Self::events).
+    /// [`ClientError`] when the query cannot be rendered, reads a local table
+    /// (a complete local tier answers it through [`watch`](Self::watch)), or
+    /// the subscribe frame cannot be sent. A server-side refusal, a scalar or
+    /// grouped statistic among them (use [`watch_value`](Self::watch_value)
+    /// or [`watch_groups`](Self::watch_groups)), arrives later as
+    /// [`ClientEvent::NonFatal`] on [`events`](Self::events).
     pub(crate) async fn watch_rows<Q, R>(&self, query: Q) -> Result<LiveRows<R>, ClientError>
     where
         Q: Query + QueryFragment<Sqlite>,
@@ -2426,25 +2097,13 @@ where
     {
         let (sql, binds) = render_query(&query)?;
         self.refuse_if_locked().await?;
-        let parsed = parse_subscription(&sql)?;
-        match parsed.shape {
-            QueryShape::Rows => {}
-            QueryShape::Aggregate => {
-                return Err(ClientError::Session(
-                    "scalar aggregate: use `Scalar`, an answer row cannot carry it".to_owned(),
-                ));
-            }
-            QueryShape::Grouped => {
-                return Err(ClientError::Session(
-                    "grouped statistic: use `Groups`, the keyed map is its shape".to_owned(),
-                ));
-            }
-        }
+        let tables = parse_subscription(&sql)?;
         let (handle, state) = self
             .watch_computed(
                 sql,
                 binds,
-                parsed,
+                tables,
+                SubscriptionShape::Rows,
                 load_whole::<Q::SqlType, R>,
                 ComputedTier::Refused {
                     kind: "query",
@@ -2473,7 +2132,8 @@ where
         &self,
         sql: String,
         binds: Vec<SqliteValue>,
-        parsed: ParsedSubscription,
+        mut tables: HashSet<String>,
+        shape: SubscriptionShape,
         load: LoadAnswer<X>,
         tier: ComputedTier<X>,
     ) -> Result<(LiveHandleCore, Arc<RwLock<Answer<X>>>), ClientError>
@@ -2486,13 +2146,10 @@ where
         let (tx, mut rx) = watch::channel(0_u64);
 
         let mut state = self.shared.lock_interrupting().await;
-        state.conn.refuse_withheld(&parsed.tables)?;
+        state.conn.refuse_withheld(&tables)?;
 
         let standalone = state.conn.has_no_server();
-        let local_count = parsed
-            .tables
-            .intersection(state.conn.local_tables())
-            .count();
+        let local_count = tables.intersection(state.conn.local_tables()).count();
         if standalone || local_count > 0 {
             let (kind, refusal, run_local) = match tier {
                 ComputedTier::Local(run_local) => ("aggregate", None, run_local),
@@ -2503,7 +2160,7 @@ where
                 } => (kind, Some(local), run_local),
             };
             if !standalone {
-                if local_count != parsed.tables.len() {
+                if local_count != tables.len() {
                     return Err(ClientError::Session(format!(
                         "mixed-tier {kind}: a computed answer cannot span local and synced tables"
                     )));
@@ -2512,7 +2169,6 @@ where
                     return Err(ClientError::Session(refusal.to_owned()));
                 }
             }
-            let mut tables = parsed.tables;
             tables.extend(read_beyond(&mut state.conn, &sql, &binds, &tables)?);
             let inlined = inline_binds(&sql, &binds)?;
             let mut local = local_answer(inlined, run_local, Arc::clone(&answer));
@@ -2520,7 +2176,9 @@ where
             let wire_ids = attach_mirror_tables(&mut state, &self.shared, &sub_id, &tables).await?;
             state.registry.push(LiveEntry {
                 sub_id: sub_id.clone(),
-                query: SubscriptionSpec::new(sql).with_binds(binds),
+                query: SubscriptionSpec::new(sql)
+                    .with_binds(binds)
+                    .with_shape(shape),
                 tables,
                 refresh: local_refresh(local, tx),
                 wire_ids,
@@ -2529,7 +2187,6 @@ where
         }
 
         let local = if state.conn.is_relay_mirror() {
-            let mut tables = parsed.tables;
             tables.extend(read_beyond(&mut state.conn, &sql, &binds, &tables)?);
             let (query, query_binds, publish, changed) =
                 (sql.clone(), binds.clone(), Arc::clone(&answer), tx.clone());
@@ -2556,7 +2213,9 @@ where
         let mut apply = answer_apply(load, sql.clone(), binds.clone(), Arc::clone(&answer), tx);
         apply(state.conn.conn(), Moved::All)?;
         rx.borrow_and_update();
-        let spec = SubscriptionSpec::new(sql).with_binds(binds);
+        let spec = SubscriptionSpec::new(sql)
+            .with_binds(binds)
+            .with_shape(shape);
         // No grace for a computed answer. The grace exists so a re-watch does
         // not re-pay a snapshot, but a computed handle holds no replica rows
         // and its answer rests durably, so keeping the subscription alive
@@ -4546,7 +4205,7 @@ where
                 related_to: Some(wire_id),
                 detail,
             } = &event
-                && (detail == SUBSCRIPTION_REFUSED || detail == SUBSCRIPTION_REFUSED_SCHEMA)
+                && refuses_subscription(detail)
             {
                 note_wire_outcome(state, &shared.reaper, wire_id, Some(&Refused::Fixed));
             }
@@ -5180,78 +4839,7 @@ mod tests {
             "SELECT `orders`.`id` FROM `orders` WHERE (`orders`.`quantity` > ?1)",
         )
         .expect("parse");
-        assert_eq!(parsed.tables, HashSet::from(["orders".to_owned()]));
-        assert_eq!(parsed.shape, QueryShape::Rows);
-    }
-
-    // Shape classification routes scalar aggregates to watch_value, grouped
-    // statistics to watch_groups, and rows to watch.
-    #[test]
-    fn shape_classifies_aggregates_and_rows() {
-        let agg = parse_subscription("SELECT COUNT(*) FROM `orders`").expect("parse");
-        assert_eq!(agg.shape, QueryShape::Aggregate);
-        let rows = parse_subscription("SELECT * FROM orders WHERE quantity > 0").expect("parse");
-        assert_eq!(rows.shape, QueryShape::Rows);
-        let grouped = parse_subscription("SELECT status, COUNT(*) FROM orders GROUP BY status")
-            .expect("parse");
-        assert_eq!(grouped.shape, QueryShape::Grouped);
-        assert!(grouped.keyed);
-    }
-
-    // The grouped shape needs its group columns projected and plain: an
-    // expression GROUP BY, a hidden group column, or a second aggregate all
-    // stay row queries, which watch then refuses or serves as such. A keyed
-    // handle also needs the aggregate last, since it splits each row by
-    // position.
-    #[test]
-    fn grouped_shape_requires_projected_plain_columns_and_one_aggregate() {
-        let quoted = parse_subscription(
-            "SELECT `orders`.`status`, count(*) FROM `orders` GROUP BY `orders`.`status`",
-        )
-        .expect("parse");
-        assert_eq!(quoted.shape, QueryShape::Grouped);
-        assert!(quoted.keyed);
-        let composite = parse_subscription(
-            "SELECT status, region, COUNT(*) FROM orders GROUP BY region, status",
-        )
-        .expect("parse");
-        assert_eq!(composite.shape, QueryShape::Grouped);
-        assert!(composite.keyed, "the key columns may come in any order");
-        let leading = parse_subscription("SELECT COUNT(*), status FROM orders GROUP BY status")
-            .expect("parse");
-        assert_eq!(leading.shape, QueryShape::Grouped);
-        assert!(
-            !leading.keyed,
-            "an aggregate ahead of the key splits wrongly"
-        );
-        for hidden in [
-            "SELECT COUNT(*) FROM orders GROUP BY status",
-            "SELECT upper(status), COUNT(*) FROM orders GROUP BY upper(status)",
-            "SELECT status, COUNT(*), SUM(quantity) FROM orders GROUP BY status",
-            "SELECT status, quantity, COUNT(*) FROM orders GROUP BY status",
-        ] {
-            let parsed = parse_subscription(hidden).expect("parse");
-            assert_eq!(parsed.shape, QueryShape::Rows, "not grouped: {hidden}");
-            assert!(!parsed.keyed, "not keyed: {hidden}");
-        }
-    }
-
-    // The public aggregate-shape classifier is the relay's way to route a tab
-    // Subscribe to the aggregate path instead of a row snapshot, matching the
-    // client's own routing. A grouped statistic rides the aggregate path too:
-    // its frames are aggregate frames.
-    #[test]
-    fn subscription_is_aggregate_classifies_shape() {
-        assert!(subscription_is_aggregate("SELECT COUNT(*) FROM `orders`").expect("parse"));
-        assert!(subscription_is_aggregate("SELECT MIN(quantity) FROM orders").expect("parse"));
-        assert!(
-            !subscription_is_aggregate("SELECT * FROM orders WHERE quantity > 0").expect("parse")
-        );
-        assert!(
-            subscription_is_aggregate("SELECT status, COUNT(*) FROM orders GROUP BY status")
-                .expect("parse")
-        );
-        assert!(subscription_is_aggregate("NOT SQL AT ALL (").is_err());
+        assert_eq!(parsed, HashSet::from(["orders".to_owned()]));
     }
 
     // A membership term reads a second table inside `IN (SELECT ...)`. Refresh
@@ -5265,9 +4853,8 @@ mod tests {
                      (SELECT project_id FROM project_members WHERE user_id = current_app_user())";
         let parsed = parse_subscription(query).expect("parse");
         assert!(
-            parsed.tables.contains("project_members"),
-            "refresh routing must still watch the membership table, got {:?}",
-            parsed.tables
+            parsed.contains("project_members"),
+            "refresh routing must still watch the membership table, got {parsed:?}",
         );
         assert_eq!(
             membership_tables(&SubscriptionSpec::new(query)).expect("tables"),

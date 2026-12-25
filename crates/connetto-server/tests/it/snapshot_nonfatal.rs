@@ -15,7 +15,7 @@ use std::time::Duration;
 use connetto_core::codec::encode_control;
 use connetto_core::messages::{
     AckCredits, ControlMessage, FullResyncReason, Handshake, Ping, SUBSCRIPTION_REFUSED, Subscribe,
-    SubscriptionSpec,
+    SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -169,11 +169,20 @@ async fn snapshot_failure_is_nonfatal_and_the_session_survives() {
 /// Subscribe under `sub_id` to `query` and return the first control frame the
 /// server answers with.
 async fn first_reply<T: Transport>(client: &mut T, sub_id: &str, query: &str) -> ControlMessage {
+    first_spec_reply(client, sub_id, SubscriptionSpec::new(query)).await
+}
+
+/// Subscribe under `sub_id` with `spec` and return the first control frame the server answers with.
+async fn first_spec_reply<T: Transport>(
+    client: &mut T,
+    sub_id: &str,
+    spec: SubscriptionSpec,
+) -> ControlMessage {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: sub_id.to_owned(),
-            spec: SubscriptionSpec::new(query),
+            spec,
         }))
         .await
         .expect("send subscribe");
@@ -235,7 +244,9 @@ async fn refusals_are_byte_identical_across_causes() {
             )
             .await;
             let broken = first_reply(&mut client, "probe", QUERY).await;
-            let aggregate = first_reply(&mut client, "probe", "SELECT COUNT(*) FROM orders").await;
+            let count = SubscriptionSpec::new("SELECT COUNT(*) FROM orders")
+                .with_shape(SubscriptionShape::Scalar);
+            let aggregate = first_spec_reply(&mut client, "probe", count).await;
 
             for refusal in [&unknown, &broken, &aggregate] {
                 let ControlMessage::NonFatalError(err) = refusal else {

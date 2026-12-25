@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub use connetto_core::messages::{
-    DurableAlert, DurableCause, DurableRefusal, Lifetime, Retirement,
+    DurableAlert, DurableCause, DurableRefusal, Lifetime, Retirement, SubscriptionShape,
 };
 pub use connetto_core::messages::{
     FileState, FullResyncReason, Grant, KeyValue, PauseCause, RowOp, SharedStoreUse, StorageUse,
@@ -27,11 +27,11 @@ use connetto_core::messages::{
     AckCredits, BulkMessage, ConflictRow, ContentTicketRequest, ContentVerb, ControlMessage,
     CourierNotice, CourierNoticeAck, CourierNoticeRow, FatalErrorReason, GateState, Handshake,
     HeldWork, MutationHeader, MutationPatch, MutationReject, MutationRejectReason, Ping,
-    PriorRefusal, Provenance, ReplaceShareKeys, RetireWriter, SUBSCRIPTION_REFUSED,
-    SUBSCRIPTION_REFUSED_SCHEMA, ShareKeyChange, SqliteValue, Subscribe, SubscriptionSpec,
-    TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabIdentity, TabReset, TabResetAnswer,
-    TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer,
-    TabStorageOutcome, TabStorageUse, Unsubscribe, WriterAnswer,
+    PriorRefusal, Provenance, ReplaceShareKeys, RetireWriter, ShareKeyChange, SqliteValue,
+    Subscribe, SubscriptionSpec, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal,
+    TabIdentity, TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange,
+    TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse, Unsubscribe,
+    WriterAnswer, refuses_subscription,
 };
 #[cfg(feature = "device-identity")]
 use connetto_core::messages::{BindDevice, WriterOutcome, writer_bind_message};
@@ -194,7 +194,6 @@ pub use keyring::{Backend, KeyFile, LinuxStore};
 pub use keyring::{HelloCancellation, HelloOwner, HelloWindow};
 pub use live::{
     ConnettoClient, LiveGroups, LiveHandle, LiveQuery, LiveRows, LiveUnsynced, LiveValue, Loadable,
-    subscription_is_aggregate,
 };
 pub use live_source::{LiveSnapshot, LiveSource, follow};
 pub use live_spec::{KeyedSpec, LiveSpec, Unsynced};
@@ -5928,6 +5927,7 @@ fn install_replica_metadata(
     if config.standalone.is_some() {
         standalone::mark_standalone(db)?;
     }
+    subscriptions::install(db)?;
     let added = [
         "ALTER TABLE _connetto_meta ADD COLUMN cursor_subjects BLOB",
         "ALTER TABLE _connetto_pending ADD COLUMN major INTEGER",
@@ -5936,6 +5936,7 @@ fn install_replica_metadata(
         "ALTER TABLE _connetto_derived ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
         acked::VERSION_COLUMN,
         acked::DISMISSED_COLUMN,
+        "ALTER TABLE _connetto_subscription ADD COLUMN shape INTEGER NOT NULL DEFAULT 0",
     ]
     .into_iter();
     #[cfg(feature = "peer")]
@@ -5948,7 +5949,6 @@ fn install_replica_metadata(
             Err(error) => return Err(error.into()),
         }
     }
-    subscriptions::install(db)?;
     db.batch_execute(holdings::HOLDING_DDL)?;
     // Each statistic's resting table is created when its columns arrive.
     db.batch_execute(aggregates::LEGACY_DDL)?;
@@ -12309,14 +12309,13 @@ where
         self.config.custody = custody;
     }
 
-    /// Declare a subscription from a SQLite-dialect `SELECT`, the same dialect
-    /// used against the local replica. The server reverse-translates it to
-    /// Postgres and classifies it: a row projection streams patchsets into the
-    /// local replica (observe [`ClientEvent::LivePatch`] and read rows with
-    /// diesel), while a single scalar aggregate pushes each value as a
-    /// [`ClientEvent::Aggregate`] and leaves the replica untouched. A query that
-    /// cannot be translated or that `subql` rejects surfaces as a
-    /// [`ClientEvent::NonFatal`] with the session intact.
+    /// Declare a row subscription from a SQLite-dialect `SELECT`, whose
+    /// patchsets stream into the local replica (observe
+    /// [`ClientEvent::LivePatch`] and read rows with diesel). An aggregate
+    /// declares its shape through [`subscribe_spec`](Self::subscribe_spec). A
+    /// query that cannot be translated, that `subql` rejects or that is no
+    /// row query surfaces as a [`ClientEvent::NonFatal`] with the session
+    /// intact.
     ///
     /// # Errors
     ///
@@ -12400,7 +12399,7 @@ where
     ) -> Result<(), ClientError> {
         // A computed declaration carries no coverage to prove it, so it owes
         // its replay until a fence or a swap settles it (R95).
-        let computed = crate::live::row_tables(&spec).is_ok_and(|tables| tables.is_none());
+        let computed = spec.shape != SubscriptionShape::Rows;
         self.invalidate_coverage()?;
         if computed {
             if self.unfenced_computed.insert(sub_id.to_owned()) {
@@ -13819,8 +13818,7 @@ where
             })),
             ControlMessage::NonFatalError(err) => {
                 if let Some(id) = &err.related_to
-                    && (err.detail == SUBSCRIPTION_REFUSED
-                        || err.detail == SUBSCRIPTION_REFUSED_SCHEMA)
+                    && refuses_subscription(&err.detail)
                 {
                     self.refused.insert(id.clone(), Refused::Fixed);
                 }

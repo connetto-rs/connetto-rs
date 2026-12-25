@@ -2279,10 +2279,20 @@ impl Client {
     ///
     /// Panics when sending the `Subscribe` frame fails on the transport.
     pub async fn subscribe(&mut self, sub_id: &str, query: &str) {
+        self.subscribe_spec(sub_id, SubscriptionSpec::new(query))
+            .await;
+    }
+
+    /// Subscribe with a full spec, its binds and declared shape included.
+    ///
+    /// # Panics
+    ///
+    /// Panics when sending the `Subscribe` frame fails on the transport.
+    pub async fn subscribe_spec(&mut self, sub_id: &str, spec: SubscriptionSpec) {
         self.transport
             .send_control(ControlMessage::Subscribe(Subscribe {
                 sub_id: sub_id.to_owned(),
-                spec: SubscriptionSpec::new(query),
+                spec,
                 snapshot_complete: true,
             }))
             .await

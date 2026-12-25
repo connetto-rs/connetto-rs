@@ -27,7 +27,7 @@
 
 use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection};
 use connetto_core::Transport;
-use connetto_core::messages::{AggregateChange, SqliteValue};
+use connetto_core::messages::{AggregateChange, SqliteValue, SubscriptionShape, SubscriptionSpec};
 use connetto_wasm_smoke::build::{self, Once};
 use connetto_wasm_smoke::leader::Membership;
 use connetto_wasm_smoke::locks::HeldLock;
@@ -358,14 +358,15 @@ impl ParityFixture {
             "direct and relay mirrors diverged: the relay is not transparent"
         );
     }
-    /// Subscribe both clients to the aggregate `query` under `sub_id`.
+    /// Subscribe both clients to the scalar aggregate `query` under `sub_id`.
     pub async fn subscribe_aggregate(&mut self, sub_id: &str, query: &str) {
+        let spec = SubscriptionSpec::new(query).with_shape(SubscriptionShape::Scalar);
         self.direct
-            .subscribe(sub_id, query)
+            .subscribe_spec(sub_id, spec.clone())
             .await
             .expect("direct aggregate subscribe");
         self.relay
-            .subscribe(sub_id, query)
+            .subscribe_spec(sub_id, spec)
             .await
             .expect("relay aggregate subscribe");
     }
