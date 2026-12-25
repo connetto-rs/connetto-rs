@@ -5,8 +5,8 @@
 //! typed [`SqliteValue`]s in placeholder order. The server substitutes the binds
 //! into the parsed statement, reverse-translates it to Postgres, and hands that
 //! to `subql` for parsing (Q4.1). Row-level and aggregate subscriptions share
-//! this envelope. The server classifies each subscription from its SQL, so the
-//! envelope carries no kind discriminant.
+//! this envelope, which carries the shape the caller declared. The server
+//! classifies the query itself and refuses a declaration that disagrees.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,28 +32,64 @@ pub enum SqliteValue {
     Blob(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
+/// The answer layout a subscription's caller reads, declared with the
+/// subscription and checked by the server against the query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubscriptionShape {
+    /// Rows: a projection the replica holds, or rows the server computes.
+    #[default]
+    Rows,
+    /// One aggregated answer row with no `GROUP BY`.
+    Scalar,
+    /// A keyed map: the `GROUP BY` expressions as the leading select items
+    /// and the aggregate as the last one.
+    Groups,
+}
+
+impl SubscriptionShape {
+    /// The lowercase name a refusal detail calls the shape by.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rows => "rows",
+            Self::Scalar => "scalar",
+            Self::Groups => "groups",
+        }
+    }
+}
+
 /// The observation contract handed to `subql` at registration time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubscriptionSpec {
-    /// Full `SELECT` in the client's SQLite dialect, either a row projection or
-    /// a single scalar aggregate. The server reverse-translates it to Postgres,
-    /// classifies it from the SQL, and rejects untranslatable or unsupported
-    /// syntax at registration time.
+    /// Full `SELECT` in the client's SQLite dialect. The server
+    /// reverse-translates it to Postgres, classifies its shape, and rejects
+    /// untranslatable or unsupported syntax, or a shape other than
+    /// [`shape`](Self::shape), at registration time.
     pub query: String,
     /// Values for the `?` placeholders in `query`, in placeholder order. Empty
     /// when the query has no placeholders.
     #[serde(default)]
     pub binds: Vec<SqliteValue>,
+    /// The answer layout the caller reads.
+    #[serde(default)]
+    pub shape: SubscriptionShape,
 }
 
 impl SubscriptionSpec {
-    /// Build a subscription. The server decides from the query whether it is a
-    /// row or an aggregate subscription.
+    /// Build a row subscription.
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
             binds: Vec::new(),
+            shape: SubscriptionShape::Rows,
         }
+    }
+
+    /// Declare the answer layout the caller reads.
+    #[must_use]
+    pub const fn with_shape(mut self, shape: SubscriptionShape) -> Self {
+        self.shape = shape;
+        self
     }
 
     /// Attach the values for the query's `?` placeholders, in placeholder order.

@@ -81,19 +81,19 @@ use connetto_client::{
     AffectedRow, ClientError, ClientEvent, Colleague, ConnettoConnection, DrainTimer, ExportScope,
     GateAskOutcome, GateController, GateSink, ImportChoices, ImportOutcome, KeepaliveTimer,
     PolicyTables, Refused, RelayNotice, ResendTimer, ShareKeyTimer, SystemClock, WriterGrant,
-    WriterRequest, replay_aborting, replica_schema, subscription_is_aggregate, subscription_tables,
+    WriterRequest, replay_aborting, replica_schema, subscription_tables,
 };
 use connetto_core::messages::{
     AggregateChange, AggregateColumns, AggregateUpdate, BulkMessage, ConflictRow, ControlMessage,
     CourierAuditRequest, CourierNotice, FatalError, FatalErrorReason, FullResyncReason,
     FullResyncRequired, GateState, HandshakeAck, LivePatch, MutationApplied, MutationConflict,
     MutationReject, MutationRejectReason, NonFatalError, Pong, RateLimited, SUBSCRIPTION_REFUSED,
-    SnapshotBegin, SnapshotEnd, SnapshotPatch, Subscribe, SubscriptionNotGranted, SubscriptionSpec,
-    SyncStatus, TabDeclaration, TabDeclarationConflict, TabDeclare, TabDeclareAnswer,
-    TabDeclareOutcome, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal, TabRelease,
-    TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange,
-    TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse, UnsyncedWork,
-    WriterRef, WritesSettled,
+    SnapshotBegin, SnapshotEnd, SnapshotPatch, Subscribe, SubscriptionNotGranted,
+    SubscriptionShape, SubscriptionSpec, SyncStatus, TabDeclaration, TabDeclarationConflict,
+    TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabDismissAnswer, TabDismissOutcome,
+    TabDismissRefusal, TabRelease, TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer,
+    TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse,
+    UnsyncedWork, WriterRef, WritesSettled,
 };
 use connetto_core::traits::MaybeSend;
 use connetto_core::{Cursor, IncomingFrame, Major, Transport};
@@ -1422,7 +1422,7 @@ where
     };
     if let Some(driver) = reconnect {
         for (sub_id, spec) in &driver.upstream {
-            if let Ok(false) = subscription_is_aggregate(&spec.query)
+            if spec.shape == SubscriptionShape::Rows
                 && let Ok(tables) = subscription_tables(&spec.query)
             {
                 state.resync_tables.insert(sub_id.clone(), tables);
@@ -3749,51 +3749,44 @@ where
     U: Transport,
     U::Error: core::fmt::Display,
 {
-    match subscription_is_aggregate(&subscribe.spec.query) {
+    if subscribe.spec.shape != SubscriptionShape::Rows {
+        return register_tab_aggregate(worker, agg_routes, tab, id, subscribe).await;
+    }
+    let tables = match subscription_tables(&subscribe.spec.query) {
+        Ok(tables) => tables,
         Err(err) => {
             tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab subscription refused");
             send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
-            Ok(())
+            return Ok(());
         }
-        Ok(true) => register_tab_aggregate(worker, agg_routes, tab, id, subscribe).await,
-        Ok(false) => {
-            let tables = match subscription_tables(&subscribe.spec.query) {
-                Ok(tables) => tables,
-                Err(err) => {
-                    tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab subscription refused");
-                    send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
-                    return Ok(());
-                }
-            };
-            // The server itself refuses any subscription reading a table it
-            // cannot serve, so the hub answers what the server answered and no
-            // snapshot, rather than an empty one.
-            if let Some(refused) = tables.iter().find_map(|table| refused_tables.get(table)) {
-                tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, "tab subscription reads a fully refused upstream");
-                send_tab_refusal(tab, &subscribe.sub_id, refused);
-                return Ok(());
-            }
-            if let Err(err) = serve_snapshot(
-                worker,
-                blank,
-                local_tables,
-                tab,
-                &subscribe.sub_id,
-                &tables,
-                None,
-            ) {
-                tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab snapshot failed");
-                send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
-                return Ok(());
-            }
-            tab.subs.retain(|sub| sub.sub_id != subscribe.sub_id);
-            tab.subs.push(TabSub {
-                sub_id: subscribe.sub_id,
-                tables,
-            });
-            Ok(())
-        }
+    };
+    // The server itself refuses any subscription reading a table it cannot
+    // serve, so the hub answers what the server answered and no snapshot,
+    // rather than an empty one.
+    if let Some(refused) = tables.iter().find_map(|table| refused_tables.get(table)) {
+        tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, "tab subscription reads a fully refused upstream");
+        send_tab_refusal(tab, &subscribe.sub_id, refused);
+        return Ok(());
     }
+    if let Err(err) = serve_snapshot(
+        worker,
+        blank,
+        local_tables,
+        tab,
+        &subscribe.sub_id,
+        &tables,
+        None,
+    ) {
+        tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab snapshot failed");
+        send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
+        return Ok(());
+    }
+    tab.subs.retain(|sub| sub.sub_id != subscribe.sub_id);
+    tab.subs.push(TabSub {
+        sub_id: subscribe.sub_id,
+        tables,
+    });
+    Ok(())
 }
 
 /// The tables whose covering upstream subscriptions the server has all

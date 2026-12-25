@@ -78,6 +78,7 @@ pub mod served;
 pub mod session;
 pub mod slot;
 pub mod snapshot;
+mod subscription_shape;
 pub mod throttle;
 pub mod timeline;
 pub mod write_target;

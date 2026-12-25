@@ -22,10 +22,10 @@
 //!
 //! Boxed queries (`.into_boxed()`) erase their select clause into a trait
 //! object, so no type-level marker survives boxing. A spec wraps a dynamic
-//! query in the runtime-guarded [`Boxed`], [`Scalar`] or [`Groups`] instead,
-//! and a row query the server computes by re-execution in [`Rows`]. A row
-//! query Diesel's DSL cannot express yet goes live as SQL through
-//! [`RawSql`].
+//! query in [`Boxed`], [`Scalar`] or [`Groups`] instead, whose shape the
+//! server checks, and a row query the server computes by re-execution in
+//! [`Rows`]. A row query Diesel's DSL cannot express yet goes live as SQL
+//! through [`RawSql`].
 
 use core::future::Future;
 
@@ -49,7 +49,7 @@ use crate::live::{
 pub struct Sealed(pub(crate) ());
 
 /// Compile-time dispatch marker for a grouped query, carrying its `GROUP BY`
-/// expression's SQL type.
+/// expression.
 pub struct Grouped<G>(core::marker::PhantomData<G>);
 /// The selection expression and aggregation marker of a built select
 /// statement, projected purely at the type level.
@@ -78,16 +78,15 @@ where
     S::Selection: ValidGrouping<G>,
 {
     type Selection = S::Selection;
-    type Marker = Grouped<G::SqlType>;
+    type Marker = Grouped<G>;
 }
 
-/// The SQL type of a grouped selection split into its key columns and its
+/// A grouped selection, or its SQL type, split into its key columns and its
 /// last column, the aggregate a keyed map holds as its value.
 pub trait SplitLast {
-    /// The SQL type of every column but the last: the bare type for one, a
-    /// tuple for several.
+    /// Every column but the last, bare for one and a tuple for several.
     type Init;
-    /// The SQL type of the last column.
+    /// The last column.
     type Last;
 }
 
@@ -173,7 +172,7 @@ where
     where
         Self: 'a,
     {
-        client.watch_value_typed(self)
+        client.watch_value(self)
     }
 }
 
@@ -183,6 +182,12 @@ where
     T::Error: core::fmt::Display,
     Q: AsQuery + Query + QueryFragment<Sqlite> + Send + 'static,
     Q::Query: SelectionMarker,
+    <Q::Query as SelectionMarker>::Selection: SplitLast,
+    <<Q::Query as SelectionMarker>::Selection as SplitLast>::Init:
+        ValidGrouping<(), IsAggregate = is_aggregate::No>,
+    <<Q::Query as SelectionMarker>::Selection as SplitLast>::Last:
+        ValidGrouping<(), IsAggregate = is_aggregate::Yes>,
+    G: ValidGrouping<<<Q::Query as SelectionMarker>::Selection as SplitLast>::Init>,
     <Q as Query>::SqlType: SplitLast,
     K: Loadable<<<Q as Query>::SqlType as SplitLast>::Init>
         + Eq
@@ -201,7 +206,7 @@ where
     where
         Self: 'a,
     {
-        client.watch_groups_typed(self)
+        client.watch_groups(self)
     }
 }
 
@@ -212,6 +217,72 @@ where
 /// projections produce a [`LiveQuery`], scalar aggregates a [`LiveValue`]
 /// and grouped aggregates a [`LiveGroups`]. Annotate the row, value or key
 /// and value types on the binding, as with diesel's `load`.
+///
+/// A grouped query selects every `GROUP BY` column first and one aggregate
+/// last, the order its keyed map splits each row by.
+///
+/// ```
+/// # use connetto_client::Watchable;
+/// # use connetto_core::LoopbackTransport;
+/// # use diesel::prelude::*;
+/// # diesel::table! { orders (id) { id -> Integer, status -> Text, region -> Text, } }
+/// fn grouped<K, Q: Watchable<LoopbackTransport, (K, i64)>>(_: Q) {}
+/// grouped::<String, _>(
+///     orders::table
+///         .group_by(orders::status)
+///         .select((orders::status, diesel::dsl::count_star())),
+/// );
+/// grouped::<(String, String), _>(
+///     orders::table
+///         .group_by((orders::region, orders::status))
+///         .select((orders::status, orders::region, diesel::dsl::count_star())),
+/// );
+/// ```
+///
+/// The aggregate ahead of its group column does not compile.
+///
+/// ```compile_fail
+/// # use connetto_client::Watchable;
+/// # use connetto_core::LoopbackTransport;
+/// # use diesel::prelude::*;
+/// # diesel::table! { orders (id) { id -> Integer, status -> Text, region -> Text, } }
+/// fn grouped<Q: Watchable<LoopbackTransport, (i64, String)>>(_: Q) {}
+/// grouped(
+///     orders::table
+///         .group_by(orders::status)
+///         .select((diesel::dsl::count_star(), orders::status)),
+/// );
+/// ```
+///
+/// Nor does a `GROUP BY` column left out of the selection.
+///
+/// ```compile_fail
+/// # use connetto_client::Watchable;
+/// # use connetto_core::LoopbackTransport;
+/// # use diesel::prelude::*;
+/// # diesel::table! { orders (id) { id -> Integer, status -> Text, region -> Text, } }
+/// fn grouped<Q: Watchable<LoopbackTransport, (String, i64)>>(_: Q) {}
+/// grouped(
+///     orders::table
+///         .group_by((orders::status, orders::region))
+///         .select((orders::status, diesel::dsl::count_star())),
+/// );
+/// ```
+///
+/// Nor does a second aggregate in the key.
+///
+/// ```compile_fail
+/// # use connetto_client::Watchable;
+/// # use connetto_core::LoopbackTransport;
+/// # use diesel::prelude::*;
+/// # diesel::table! { orders (id) { id -> Integer, status -> Text, region -> Text, } }
+/// fn grouped<Q: Watchable<LoopbackTransport, ((String, i64), i64)>>(_: Q) {}
+/// grouped(
+///     orders::table
+///         .group_by(orders::status)
+///         .select((orders::status, diesel::dsl::count_star(), diesel::dsl::count_star())),
+/// );
+/// ```
 pub trait Watchable<T: Transport, R>: Sized {
     /// The live handle this query produces.
     type Handle: LiveHandle;
@@ -344,10 +415,9 @@ where
     }
 }
 
-/// A scalar aggregate checked at run time, for a boxed query that carries no
-/// compile-time aggregation marker. The query must be one ungrouped
-/// aggregate of the built-in family (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, or
-/// the variance and stddev family), classified from the rendered SQL.
+/// A scalar aggregate checked by the server, for a boxed query that carries
+/// no compile-time aggregation marker. The query must be ungrouped and
+/// aggregated, custom aggregates included.
 pub struct Scalar<Q>(Q);
 
 impl<Q> Scalar<Q> {
@@ -378,9 +448,9 @@ where
     }
 }
 
-/// A grouped aggregate checked at run time, for a boxed query that carries
-/// no compile-time aggregation marker. The query selects its plain group
-/// columns first and exactly one aggregate last.
+/// A grouped aggregate checked by the server, for a boxed query that carries
+/// no compile-time aggregation marker. The query selects exactly its `GROUP
+/// BY` expressions first, in any order, and one aggregate last.
 pub struct Groups<Q>(Q);
 
 impl<Q> Groups<Q> {

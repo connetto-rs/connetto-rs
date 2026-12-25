@@ -28,8 +28,8 @@ use connetto_core::{
         NonFatalError, PauseCause, Ping, Pong, Presence, Provenance, ProvisionalStatus,
         ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter,
         RevocationUpdate, RevokeDeviceRequest, ShareKeysReplaced, SignedList, SnapshotBegin,
-        SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe, SubscriptionSpec, TabReset,
-        TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant,
+        SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe, SubscriptionShape, SubscriptionSpec,
+        TabReset, TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant,
         WriterOutcome, WriterRef, WriterRequest, WriterSecret, WritesSettled,
     },
     version::PROTOCOL_VERSION,
@@ -288,7 +288,8 @@ fn subscription_lifecycle_round_trips() {
     }));
     round_trip_control(&ControlMessage::Subscribe(Subscribe {
         sub_id: "sub-count".into(),
-        spec: SubscriptionSpec::new("SELECT region, COUNT(*) FROM orders GROUP BY region"),
+        spec: SubscriptionSpec::new("SELECT region, COUNT(*) FROM orders GROUP BY region")
+            .with_shape(SubscriptionShape::Groups),
         snapshot_complete: false,
     }));
     round_trip_control(&ControlMessage::Unsubscribe(Unsubscribe {

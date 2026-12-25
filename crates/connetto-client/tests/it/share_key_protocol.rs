@@ -19,7 +19,8 @@ use connetto_core::auth::CapabilitySubject;
 use connetto_core::messages::{
     AggregateChange, AggregateColumns, AggregateUpdate, ColumnType, ControlMessage,
     FullResyncReason, FullResyncRequired, Handshake, HandshakeAck, Pong, RateLimited,
-    ReplaceShareKeys, ShareKeysReplaced, SnapshotBegin, SnapshotEnd, SqliteValue, WriterGrant,
+    ReplaceShareKeys, ShareKeysReplaced, SnapshotBegin, SnapshotEnd, SqliteValue,
+    SubscriptionShape, SubscriptionSpec, WriterGrant,
 };
 use connetto_core::traits::{IncomingFrame, Transport as _};
 use diesel::prelude::*;
@@ -469,9 +470,12 @@ async fn a_computed_declaration_is_fenced_before_publication() {
         .await
         .expect("declare rows");
     first_sync(&mut conn, &script).await;
-    conn.subscribe("agg", "SELECT COUNT(*) FROM notes")
-        .await
-        .expect("declare the computed subscription");
+    conn.subscribe_spec(
+        "agg",
+        SubscriptionSpec::new("SELECT COUNT(*) FROM notes").with_shape(SubscriptionShape::Scalar),
+    )
+    .await
+    .expect("declare the computed subscription");
 
     // The synchronous bootstrap arrives, and the fence goes with it.
     bootstrap_aggregate(&mut conn, &script).await;
@@ -818,9 +822,12 @@ async fn a_replacement_answer_does_not_settle_a_later_computed_declaration() {
         .expect("add");
     step_or_idle(&mut conn).await;
     let request_id = replacement(&script).request_id;
-    conn.subscribe("agg", "SELECT COUNT(*) FROM notes")
-        .await
-        .expect("subscribe computed");
+    conn.subscribe_spec(
+        "agg",
+        SubscriptionSpec::new("SELECT COUNT(*) FROM notes").with_shape(SubscriptionShape::Scalar),
+    )
+    .await
+    .expect("subscribe computed");
     step_or_idle(&mut conn).await;
     let nonce = *script.pings().last().expect("declaration fence sent");
     script.say(IncomingFrame::Control(ControlMessage::ShareKeysReplaced(
@@ -852,9 +859,13 @@ async fn refused_computed_declarations_keep_coverage_unknown_until_retired() {
             .await
             .expect("subscribe rows");
         first_sync(&mut conn, &script).await;
-        conn.subscribe("agg", "SELECT COUNT(*) FROM notes")
-            .await
-            .expect("subscribe computed");
+        conn.subscribe_spec(
+            "agg",
+            SubscriptionSpec::new("SELECT COUNT(*) FROM notes")
+                .with_shape(SubscriptionShape::Scalar),
+        )
+        .await
+        .expect("subscribe computed");
         script.say(IncomingFrame::Control(response));
         pump(&mut conn, Duration::from_secs(5)).await;
         let nonce = *script.pings().last().expect("declaration fence sent");
@@ -888,9 +899,12 @@ async fn an_elapsed_retry_waits_for_the_declaration_fence_without_spinning() {
         },
     )));
     pump(&mut conn, Duration::from_secs(5)).await;
-    conn.subscribe("agg", "SELECT COUNT(*) FROM notes")
-        .await
-        .expect("subscribe computed");
+    conn.subscribe_spec(
+        "agg",
+        SubscriptionSpec::new("SELECT COUNT(*) FROM notes").with_shape(SubscriptionShape::Scalar),
+    )
+    .await
+    .expect("subscribe computed");
     bootstrap_aggregate(&mut conn, &script).await;
     let nonce = *script.pings().last().expect("declaration fence");
     tokio::time::sleep(
@@ -1011,9 +1025,13 @@ async fn unanswered_request_disconnects(computed: bool) {
         .expect("subscribe rows");
     first_sync(&mut conn, &script).await;
     if computed {
-        conn.subscribe("agg", "SELECT COUNT(*) FROM notes")
-            .await
-            .expect("subscribe computed");
+        conn.subscribe_spec(
+            "agg",
+            SubscriptionSpec::new("SELECT COUNT(*) FROM notes")
+                .with_shape(SubscriptionShape::Scalar),
+        )
+        .await
+        .expect("subscribe computed");
     } else {
         conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
             .await

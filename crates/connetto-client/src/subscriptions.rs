@@ -10,7 +10,7 @@
 //! Normalised into three tables so a query shared by several subscriptions is
 //! stored once. R15 reads this same set to decide which rows are still covered.
 
-use connetto_core::messages::{SqliteValue, SubscriptionSpec};
+use connetto_core::messages::{SqliteValue, SubscriptionShape, SubscriptionSpec};
 use core::time::Duration;
 
 use diesel::prelude::*;
@@ -26,7 +26,7 @@ pub(crate) const SUBSCRIPTION_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_
     (id INTEGER PRIMARY KEY, sql TEXT NOT NULL UNIQUE); \
     CREATE TABLE IF NOT EXISTS _connetto_subscription \
     (id TEXT PRIMARY KEY, query_id INTEGER NOT NULL REFERENCES _connetto_query(id), \
-    stopped_at INTEGER, grace_secs INTEGER NOT NULL); \
+    stopped_at INTEGER, grace_secs INTEGER NOT NULL, shape INTEGER NOT NULL DEFAULT 0); \
     CREATE TABLE IF NOT EXISTS _connetto_bind \
     (subscription_id TEXT NOT NULL REFERENCES _connetto_subscription(id) ON DELETE CASCADE, \
     position INTEGER NOT NULL, kind INTEGER NOT NULL, value BLOB, \
@@ -71,6 +71,8 @@ diesel::table! {
         /// How long after `stopped_at` the subscription stays live. Unused
         /// while a stored declaration holds it, which has no clock.
         grace_secs -> BigInt,
+        /// The declared [`SubscriptionShape`], as [`shape_code`] stores it.
+        shape -> Integer,
     }
 }
 
@@ -132,6 +134,27 @@ pub(crate) fn encode_binds(binds: &[SqliteValue]) -> Vec<u8> {
     out
 }
 
+/// The stored form of a declared shape.
+const fn shape_code(shape: SubscriptionShape) -> i32 {
+    match shape {
+        SubscriptionShape::Rows => 0,
+        SubscriptionShape::Scalar => 1,
+        SubscriptionShape::Groups => 2,
+    }
+}
+
+/// The declared shape `code` stores.
+fn shape_of(code: i32) -> Result<SubscriptionShape, ClientError> {
+    match code {
+        0 => Ok(SubscriptionShape::Rows),
+        1 => Ok(SubscriptionShape::Scalar),
+        2 => Ok(SubscriptionShape::Groups),
+        _ => Err(ClientError::Session(
+            "a persisted subscription shape is malformed".to_owned(),
+        )),
+    }
+}
+
 /// Rebuild a bind value from its stored discriminant and bytes.
 fn decode_bind(kind: i32, value: Option<Vec<u8>>) -> Result<SqliteValue, ClientError> {
     let malformed = || ClientError::Session("a persisted bind value is malformed".to_owned());
@@ -170,8 +193,8 @@ pub const DEFAULT_GRACE: Duration = Duration::from_mins(5);
 pub const MAX_GRACE: Duration = Duration::from_mins(10);
 
 /// One row of the join behind [`declared`]: id, query text, stop moment,
-/// grace.
-type DeclaredRow = (String, String, Option<i64>, i64);
+/// grace, shape.
+type DeclaredRow = (String, String, Option<i64>, i64, i32);
 
 /// One persisted subscription and what keeps it alive.
 pub(crate) struct Declared {
@@ -216,6 +239,7 @@ pub(crate) fn remember(
                 subscription::query_id.eq(query_id),
                 subscription::stopped_at.eq(None::<i64>),
                 subscription::grace_secs.eq(grace_secs),
+                subscription::shape.eq(shape_code(spec.shape)),
             ))
             .on_conflict(subscription::id)
             .do_update()
@@ -223,6 +247,7 @@ pub(crate) fn remember(
                 subscription::query_id.eq(query_id),
                 subscription::stopped_at.eq(None::<i64>),
                 subscription::grace_secs.eq(grace_secs),
+                subscription::shape.eq(shape_code(spec.shape)),
             ))
             .execute(conn)?;
 
@@ -369,12 +394,13 @@ pub(crate) fn declared(db: &mut SqliteConnection) -> Result<Vec<Declared>, Clien
             query_text::sql,
             subscription::stopped_at,
             subscription::grace_secs,
+            subscription::shape,
         ))
         .order(subscription::id)
         .load(db)?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (sub_id, sql, stopped_at, grace_secs) in rows {
+    for (sub_id, sql, stopped_at, grace_secs, shape) in rows {
         let stored: Vec<(i32, Option<Vec<u8>>)> = bind::table
             .filter(bind::subscription_id.eq(&sub_id))
             .order(bind::position)
@@ -392,7 +418,9 @@ pub(crate) fn declared(db: &mut SqliteConnection) -> Result<Vec<Declared>, Clien
             || stopped_at.is_none_or(|stopped| now < stopped.saturating_add(grace_secs));
         out.push(Declared {
             sub_id,
-            spec: SubscriptionSpec { query: sql, binds },
+            spec: SubscriptionSpec::new(sql)
+                .with_binds(binds)
+                .with_shape(shape_of(shape)?),
             live,
         });
     }
@@ -541,19 +569,53 @@ mod tests {
     #[test]
     fn every_bind_kind_round_trips() {
         let mut db = replica();
-        let spec = SubscriptionSpec {
-            query: "SELECT * FROM orders WHERE a = ? AND b = ? AND c = ? AND d = ? AND e = ?"
-                .to_owned(),
-            binds: vec![
-                SqliteValue::Null,
-                SqliteValue::Integer(-9_007_199_254_740_993),
-                SqliteValue::Real(0.1 + 0.2),
-                SqliteValue::Text("caf\u{e9}".to_owned()),
-                SqliteValue::Blob(vec![0, 255, 128]),
-            ],
-        };
+        let spec = SubscriptionSpec::new(
+            "SELECT * FROM orders WHERE a = ? AND b = ? AND c = ? AND d = ? AND e = ?",
+        )
+        .with_binds(vec![
+            SqliteValue::Null,
+            SqliteValue::Integer(-9_007_199_254_740_993),
+            SqliteValue::Real(0.1 + 0.2),
+            SqliteValue::Text("caf\u{e9}".to_owned()),
+            SqliteValue::Blob(vec![0, 255, 128]),
+        ]);
         watch(&mut db, "wire-0", &spec);
         assert_eq!(listed(&mut db), vec![("wire-0".to_owned(), spec)]);
+    }
+
+    /// A replayed record declares the shape it was declared with, since the
+    /// server refuses a computed watch replayed as rows.
+    #[test]
+    fn every_declared_shape_round_trips() {
+        let mut db = replica();
+        let specs = [
+            SubscriptionSpec::new("SELECT * FROM orders"),
+            SubscriptionSpec::new("SELECT COUNT(*) FROM orders")
+                .with_shape(SubscriptionShape::Scalar),
+            SubscriptionSpec::new("SELECT status, COUNT(*) FROM orders GROUP BY status")
+                .with_shape(SubscriptionShape::Groups),
+        ];
+        for (position, spec) in specs.iter().enumerate() {
+            watch(&mut db, &format!("wire-{position}"), spec);
+        }
+        let replayed: Vec<SubscriptionSpec> =
+            listed(&mut db).into_iter().map(|(_, spec)| spec).collect();
+        assert_eq!(replayed, specs);
+    }
+
+    /// A stored shape no declaration writes fails the replay instead of
+    /// replaying the watch under a guessed shape.
+    #[test]
+    fn an_unknown_stored_shape_fails_the_replay() {
+        let mut db = replica();
+        watch(
+            &mut db,
+            "wire-0",
+            &SubscriptionSpec::new("SELECT * FROM orders"),
+        );
+        db.batch_execute("UPDATE _connetto_subscription SET shape = 3")
+            .expect("corrupt the shape");
+        assert!(matches!(declared(&mut db), Err(ClientError::Session(_))));
     }
 
     /// Two subscriptions differing only in a bind value share one row of query
@@ -566,10 +628,7 @@ mod tests {
             watch(
                 &mut db,
                 id,
-                &SubscriptionSpec {
-                    query: sql.to_owned(),
-                    binds: vec![SqliteValue::Integer(customer)],
-                },
+                &SubscriptionSpec::new(sql).with_binds(vec![SqliteValue::Integer(customer)]),
             );
         }
         let texts: i64 = query_text::table
@@ -616,15 +675,11 @@ mod tests {
         watch(
             &mut db,
             "wire-0",
-            &SubscriptionSpec {
-                query: "SELECT * FROM orders WHERE a = ? AND b = ?".to_owned(),
-                binds: vec![SqliteValue::Integer(1), SqliteValue::Integer(2)],
-            },
+            &SubscriptionSpec::new("SELECT * FROM orders WHERE a = ? AND b = ?")
+                .with_binds(vec![SqliteValue::Integer(1), SqliteValue::Integer(2)]),
         );
-        let narrowed = SubscriptionSpec {
-            query: "SELECT * FROM orders WHERE a = ?".to_owned(),
-            binds: vec![SqliteValue::Integer(1)],
-        };
+        let narrowed = SubscriptionSpec::new("SELECT * FROM orders WHERE a = ?")
+            .with_binds(vec![SqliteValue::Integer(1)]);
         watch(&mut db, "wire-0", &narrowed);
         assert_eq!(listed(&mut db), vec![("wire-0".to_owned(), narrowed)]);
     }
