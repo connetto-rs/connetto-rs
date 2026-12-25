@@ -509,7 +509,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#78c5c4dbae8320bb8b2c8bb2624eb9e6b03997f2"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -962,7 +962,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2385,7 +2385,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0580acf3f056a9b8b7b26bd06a90fa8a61f644ef"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2402,7 +2402,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0580acf3f056a9b8b7b26bd06a90fa8a61f644ef"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -2674,7 +2674,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3069,7 +3069,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3369,7 +3369,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#cb3a23b023bdebcf9d424d23eb38a36627f0256e"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#96a605e3de420bb0b45e24cc557699b582d0ab90"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -4316,7 +4316,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
