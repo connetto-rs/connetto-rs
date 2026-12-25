@@ -25,6 +25,8 @@ pub(crate) type PeerOp<'a> = ChangesetOp<'a, TableSchema<String>, String, Vec<u8
 pub(crate) type PeerChangeset = DiffSet<ChangesetFormat, TableSchema<String>, String, Vec<u8>>;
 
 use crate::ClientError;
+#[cfg(feature = "peer")]
+use crate::authorizer::Refusals;
 use crate::quote_ident;
 
 /// Savepoint bounding one replay, mirroring the native apply's
@@ -710,10 +712,14 @@ diesel::define_sql_function! {
     fn total_changes() -> BigInt;
 }
 
-/// Run one peer statement, `false` when a constraint or a policy guard
-/// refused it.
+/// Run one peer statement, `false` when a constraint, a policy guard or one
+/// of `refusals` refused it.
 #[cfg(feature = "peer")]
-fn execute_peer(conn: &mut SqliteConnection, (sql, binds): Rendered) -> Result<bool, ClientError> {
+fn execute_peer(
+    conn: &mut SqliteConnection,
+    refusals: &Refusals,
+    (sql, binds): Rendered,
+) -> Result<bool, ClientError> {
     let before = diesel::select(total_changes()).get_result::<i64>(conn)?;
     let mut query = diesel::sql_query(sql).into_boxed::<diesel::sqlite::Sqlite>();
     for value in &binds {
@@ -721,7 +727,7 @@ fn execute_peer(conn: &mut SqliteConnection, (sql, binds): Rendered) -> Result<b
     }
     match query.execute(conn) {
         Ok(_) => Ok(diesel::select(total_changes()).get_result::<i64>(conn)? > before),
-        Err(err) if omit_on_constraint(&err) => Ok(false),
+        Err(err) if omit_on_constraint(&err) || refusals.refusal(&err).is_some() => Ok(false),
         Err(diesel::result::Error::DatabaseError(_, info))
             if pg2sqlite_runtime::write_guard::guard_refusal(info.message()).is_some() =>
         {
@@ -808,6 +814,7 @@ impl<'a> ViewWrite<'a> {
 #[cfg(feature = "peer")]
 fn write_through_view(
     conn: &mut SqliteConnection,
+    refusals: &Refusals,
     target: &Target,
     table: &str,
     backing: Backing<'_>,
@@ -820,18 +827,18 @@ fn write_through_view(
         ViewWrite::Insert(values) => {
             let key_vals = pk_values_by_column(section_pk, |i| values[i].clone());
             if !key_vals.is_empty()
-                && !execute_peer(conn, render_key_delete(target, table, &key_vals))?
+                && !execute_peer(conn, refusals, render_key_delete(target, table, &key_vals))?
                 && backing_row_matches(conn, target, backing, &key_vals)?
             {
                 return Ok(PeerVerdict::Refused);
             }
-            if !execute_peer(conn, render_insert(target, table, values))? {
+            if !execute_peer(conn, refusals, render_insert(target, table, values))? {
                 return Ok(PeerVerdict::Refused);
             }
             (values.iter().cloned().enumerate().collect(), true)
         }
         ViewWrite::Update(pairs) => {
-            if !execute_peer(conn, render_update(target, table, pairs)?)? {
+            if !execute_peer(conn, refusals, render_update(target, table, pairs)?)? {
                 return Ok(PeerVerdict::Refused);
             }
             let after = pairs
@@ -849,7 +856,7 @@ fn write_through_view(
             (after, true)
         }
         ViewWrite::Delete(old_values) => {
-            if !execute_peer(conn, render_delete(target, table, old_values))? {
+            if !execute_peer(conn, refusals, render_delete(target, table, old_values))? {
                 return Ok(PeerVerdict::Refused);
             }
             (
@@ -907,6 +914,7 @@ fn shared_write_keys(
 #[cfg(feature = "peer")]
 fn write_with_shared_scope(
     database: &mut SqliteConnection,
+    refusals: &Refusals,
     target: &Target,
     table: &str,
     backing: Backing<'_>,
@@ -914,7 +922,9 @@ fn write_with_shared_scope(
     write: &ViewWrite<'_>,
 ) -> Result<PeerVerdict, ClientError> {
     let Some(scope) = backing.shared_write else {
-        return write_through_view(database, target, table, backing, section_pk, write);
+        return write_through_view(
+            database, refusals, target, table, backing, section_pk, write,
+        );
     };
     let old_keys = write.key_values(section_pk, false)?;
     let changed_key = match write {
@@ -931,7 +941,9 @@ fn write_with_shared_scope(
         if let Some(keys) = &new_keys {
             shared_write_keys(database, target, scope, keys, true)?;
         }
-        let verdict = write_through_view(database, target, table, backing, section_pk, write)?;
+        let verdict = write_through_view(
+            database, refusals, target, table, backing, section_pk, write,
+        )?;
         shared_write_keys(database, target, scope, &old_keys, false)?;
         if let Some(keys) = &new_keys {
             shared_write_keys(database, target, scope, keys, false)?;
@@ -947,6 +959,7 @@ fn write_with_shared_scope(
 #[cfg(feature = "peer")]
 pub(crate) fn apply_peer_op(
     conn: &mut SqliteConnection,
+    refusals: &Refusals,
     table: &str,
     backing: Backing<'_>,
     op: &PeerOp,
@@ -959,13 +972,22 @@ pub(crate) fn apply_peer_op(
         }
     }
     let write = ViewWrite::of(op);
-    write_with_shared_scope(conn, &target, table, backing, op.table().pk_flags(), &write)
+    write_with_shared_scope(
+        conn,
+        refusals,
+        &target,
+        table,
+        backing,
+        op.table().pk_flags(),
+        &write,
+    )
 }
 
 /// Restore one peer row under the caller's write exemption.
 #[cfg(feature = "peer")]
 pub(crate) fn undo_peer_op(
     conn: &mut SqliteConnection,
+    refusals: &Refusals,
     table: &str,
     backing: Backing<'_>,
     op: &PeerOp,
@@ -980,6 +1002,7 @@ pub(crate) fn undo_peer_op(
     let write = ViewWrite::undoing(op);
     write_with_shared_scope(
         conn,
+        refusals,
         &target,
         destination,
         backing,
@@ -1202,7 +1225,14 @@ mod tests {
             shared_write: None,
         };
         assert_eq!(
-            undo_peer_op(&mut database, "notes", backing, &operation).expect("undo the update"),
+            undo_peer_op(
+                &mut database,
+                &Refusals::new(pg2sqlite_runtime::statement_refusals::StatementRefusals::default()),
+                "notes",
+                backing,
+                &operation
+            )
+            .expect("undo the update"),
             PeerVerdict::Landed
         );
         assert_eq!(

@@ -732,6 +732,9 @@ pub(crate) struct OpsContext<'a> {
     pub(crate) receiver: Uuid,
     /// The wall clock the entry is received at, in seconds.
     pub(crate) now: i64,
+    /// The writes the receiver's role may not make, a write they refuse
+    /// being refused as a guard refuses it.
+    pub(crate) refusals: &'a crate::authorizer::Refusals,
 }
 
 /// The key the row `op` writes, in key order, the order every provenance
@@ -777,7 +780,8 @@ pub(crate) fn apply_ops<'d>(
             }
         } else {
             let backing = crate::peer_backing(cx.config, &table);
-            let verdict = crate::replay::apply_peer_op(db, &table_logical, backing, &op)?;
+            let verdict =
+                crate::replay::apply_peer_op(db, cx.refusals, &table_logical, backing, &op)?;
             if verdict == crate::replay::PeerVerdict::Refused {
                 return Ok(Err(PeerRefusal::Policy));
             }

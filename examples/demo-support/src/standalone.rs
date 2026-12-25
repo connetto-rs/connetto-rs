@@ -70,7 +70,9 @@ pub fn team_identity() -> TeamIdentity {
 }
 
 /// The snapshot the demo boots from, two orders of the visitor, the team
-/// holding the visitor and the teammate, and the teammate's welcome note.
+/// holding the visitor and the teammate, and the teammate's welcome note. The
+/// accounts and the team are written as the tables' owner, since the
+/// deployment grants no caller a write to their names.
 ///
 /// # Errors
 ///
@@ -85,7 +87,7 @@ pub fn snapshot() -> Result<Snapshot, ClientError> {
         let team = team_identity();
         let founder = identity("demo-organization-founder");
         let organization = identity("demo-organization");
-        connection.write_as(&Colleague::person(&founder), |connection| {
+        connection.write_as_owner(|connection| {
             for (account, namespace, name) in [
                 (founder, team.namespace_id, "demo-organization-founder"),
                 (visitor, identity(&format!("namespace:{visitor}")), VISITOR),

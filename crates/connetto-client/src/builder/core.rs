@@ -42,7 +42,7 @@ use crate::share_keys::{
     ErasedShareKeyStore, ShareKeyPersistence, ShareKeySet, ShareKeyStore, share_key_record,
 };
 use crate::standalone::Found;
-use crate::standalone::{Snapshot, StandaloneRefusal};
+use crate::standalone::{Snapshot, SnapshotSeed, StandaloneRefusal};
 use crate::{AccessTokenSource, ClientConfig, ClientError, ConnettoConnection, ContentHooks};
 use crate::{GateAskOutcome, GateMechanism};
 
@@ -706,10 +706,10 @@ where
     /// acting as `user_id`, seeded with the rows `seed` writes (R121).
     ///
     /// `seed` runs on a standalone replica of this build opened in memory with
-    /// no row and writes through
-    /// [`ConnettoConnection::write_as`], as many colleagues as the seed
-    /// names, so the schema's triggers stamp and derive the rows as the
-    /// server would. Every row it leaves in a synced table becomes the
+    /// no row. It writes through [`SnapshotSeed::write_as`], as many colleagues
+    /// as the seed names, and through [`SnapshotSeed::write_as_owner`] the
+    /// rows no caller may write, so the schema's triggers stamp and derive the
+    /// rows as the server would. Every row it leaves in a synced table becomes the
     /// snapshot's seed under its logical table name.
     ///
     /// # Errors
@@ -723,7 +723,7 @@ where
         seed: F,
     ) -> Result<Snapshot, ClientError>
     where
-        F: FnOnce(&mut ConnettoConnection<T>) -> Result<(), ClientError>,
+        F: FnOnce(&mut SnapshotSeed<'_, T>) -> Result<(), ClientError>,
     {
         let bundle = self.base.schema.version();
         let empty = zstd::encode_all(&[][..], crate::ZSTD_LEVEL)?;
@@ -979,7 +979,7 @@ where
         );
         let config = fold_config_aspects(config, base.share_keys)
             .with_optional_content_hooks(base.content_hooks)
-            .with_standalone(seed);
+            .with_standalone(seed, &base.schema);
         Ok((base.schema, config))
     }
 }
