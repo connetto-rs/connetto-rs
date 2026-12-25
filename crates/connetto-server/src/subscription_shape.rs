@@ -233,6 +233,8 @@ mod tests {
                 Rows,
             ),
             ("SELECT status, count(*) FROM orders GROUP BY 3", Rows),
+            ("SELECT status, count(*) FROM orders GROUP BY 0", Rows),
+            ("SELECT status, count(*) FROM orders GROUP BY 1.5", Rows),
             (
                 "SELECT status, count(*) FROM orders GROUP BY 'status'",
                 Rows,

@@ -603,6 +603,21 @@ mod tests {
         assert_eq!(replayed, specs);
     }
 
+    /// A stored shape no declaration writes fails the replay instead of
+    /// replaying the watch under a guessed shape.
+    #[test]
+    fn an_unknown_stored_shape_fails_the_replay() {
+        let mut db = replica();
+        watch(
+            &mut db,
+            "wire-0",
+            &SubscriptionSpec::new("SELECT * FROM orders"),
+        );
+        db.batch_execute("UPDATE _connetto_subscription SET shape = 3")
+            .expect("corrupt the shape");
+        assert!(matches!(declared(&mut db), Err(ClientError::Session(_))));
+    }
+
     /// Two subscriptions differing only in a bind value share one row of query
     /// text, which is the reason the schema is normalised at all.
     #[test]
