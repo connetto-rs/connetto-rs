@@ -34,7 +34,7 @@ fn cross_base() -> String {
     format!("http://localhost:{port}")
 }
 
-const PROVIDER: &str = "dev-idp";
+const PROVIDER: &str = "dev_idp";
 const CROSS_DB: &str = "r90-cross-site.sqlite";
 
 /// An authenticator over the cross-site host that tries `account`.

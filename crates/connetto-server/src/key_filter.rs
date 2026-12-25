@@ -21,7 +21,8 @@ use diesel::sql_types::{BigInt, Binary, Bool, Date, Double, Text, Time, Timestam
 use sql_traits::prelude::DataTypeLike as _;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::{
-    ColumnId, ColumnLike as _, DatabaseLike, TableId, TableLike as _, ValueError, catalog_helpers,
+    ColumnId, ColumnLike as _, DatabaseLike as _, PgDieselDatabase, TableId, TableLike as _,
+    ValueError, catalog_helpers,
 };
 
 /// A key column could not be read, or carried a type the filter cannot bind.
@@ -95,14 +96,13 @@ impl KeyFilter {
     /// [`None`] where no row can be named at all: a table with no primary key,
     /// or a key cell carrying no value. Every caller treats that as a denial,
     /// which is what asking the database would have returned.
-    pub(crate) fn build<DB, F>(
-        catalog: &DB,
+    pub(crate) fn build<F>(
+        catalog: &PgDieselDatabase,
         table_id: TableId,
         table: &str,
         value_at: F,
     ) -> Result<Option<Self>, KeyError>
     where
-        DB: DatabaseLike,
         F: FnMut(usize, ColumnId) -> Result<Value<Postgres>, ValueError>,
     {
         let Some((columns, binds)) = Self::collect(catalog, table_id, table, value_at)? else {
@@ -119,8 +119,8 @@ impl KeyFilter {
     ///
     /// An image naming no row on the terms of [`build`](Self::build) is
     /// skipped, and [`None`] means no image named one.
-    pub(crate) fn any_of<DB: DatabaseLike>(
-        catalog: &DB,
+    pub(crate) fn any_of(
+        catalog: &PgDieselDatabase,
         table_id: TableId,
         table: &str,
         rows: &[&[Value<Postgres>]],
@@ -159,15 +159,14 @@ impl KeyFilter {
     /// descent whatever the key's arity.
     ///
     /// [`None`] on the same terms as [`build`](Self::build).
-    pub(crate) fn after<DB, F>(
-        catalog: &DB,
+    pub(crate) fn after<F>(
+        catalog: &PgDieselDatabase,
         table_id: TableId,
         table: &str,
         first: usize,
         value_at: F,
     ) -> Result<Option<Self>, KeyError>
     where
-        DB: DatabaseLike,
         F: FnMut(usize, ColumnId) -> Result<Value<Postgres>, ValueError>,
     {
         let Some((columns, binds)) = Self::collect(catalog, table_id, table, value_at)? else {
@@ -195,14 +194,13 @@ impl KeyFilter {
     /// [`None`] where no row can be named at all: a table with no primary
     /// key, a key cell carrying no value, or a key column the catalog cannot
     /// name.
-    fn collect<DB, F>(
-        catalog: &DB,
+    fn collect<F>(
+        catalog: &PgDieselDatabase,
         table_id: TableId,
         table: &str,
         mut value_at: F,
     ) -> Result<Option<CollectedKey>, KeyError>
     where
-        DB: DatabaseLike,
         F: FnMut(usize, ColumnId) -> Result<Value<Postgres>, ValueError>,
     {
         let columns = catalog_helpers::primary_key_columns(catalog, table_id).unwrap_or_default();
@@ -232,8 +230,7 @@ impl KeyFilter {
                     });
                 }
             };
-            let Some(name) = catalog_helpers::column_name::<Pg18, _>(catalog, table_id, column)
-            else {
+            let Some(name) = catalog_helpers::column_name::<Pg18>(catalog, table_id, column) else {
                 return Ok(None);
             };
             keys.push(KeyColumn {
@@ -288,8 +285,8 @@ fn push_equalities(predicate: &mut String, columns: &[KeyColumn], first: usize) 
 /// The declared type of `column` when it is a date, a time or a decimal,
 /// which the placeholder casts to, and [`None`] for every other type, whose
 /// bind already carries it.
-fn declared_cast<DB: DatabaseLike>(
-    catalog: &DB,
+fn declared_cast(
+    catalog: &PgDieselDatabase,
     table_id: TableId,
     column: ColumnId,
 ) -> Option<String> {

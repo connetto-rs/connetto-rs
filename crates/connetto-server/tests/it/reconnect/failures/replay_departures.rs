@@ -155,7 +155,7 @@ async fn shared_replay_departure_is_one_marked_notice_for_every_window_left() {
             events.extend(drive(&mut source, &manager, [table.update(&before, &after)]).await);
             let (insert5, update5) = (&events[3], &events[4]);
 
-            let applier = Materializer::builder(PG_DDL)
+            let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
                 .build()
                 .expect("build the applier");
             let resume = cursor_of(&events[2]);
@@ -257,7 +257,7 @@ async fn a_replayed_update_crossing_the_policy_ceiling_withdraws_unmarked() {
             );
             let (insert6, update6) = (&events[3], &events[4]);
 
-            let applier = Materializer::builder(PG_DDL)
+            let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
                 .build()
                 .expect("build the applier");
             let resume = cursor_of(&events[2]);

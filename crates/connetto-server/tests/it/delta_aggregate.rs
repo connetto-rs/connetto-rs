@@ -14,7 +14,7 @@ const PG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, ts 
 
 #[test]
 fn register_classifies_fold_aggregate_and_row() {
-    let mut mat = Materializer::builder(PG_DDL)
+    let mut mat = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
 
@@ -47,7 +47,7 @@ fn register_classifies_fold_aggregate_and_row() {
 
 #[tokio::test]
 async fn install_fold_seed_delivers_initial_computed_value() {
-    let mut mat = Materializer::builder(PG_DDL)
+    let mut mat = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let Registration::Computed(cap) = mat
@@ -105,7 +105,7 @@ async fn install_fold_seed_delivers_initial_computed_value() {
 async fn a_seed_past_the_group_budget_demotes_to_a_whole_read() {
     const GROUPED_DDL: &str =
         "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);";
-    let mut mat = Materializer::builder(GROUPED_DDL)
+    let mut mat = Materializer::builder(connetto_test_harness::catalog(GROUPED_DDL))
         .build()
         .expect("build materializer");
     let Registration::Computed(cap) = mat
@@ -153,7 +153,7 @@ fn orders_insert(columns: &[(&str, &str)], ordinal: u64) -> subql::PgChangeEvent
 /// the catchup refuses against, and the dispatch never fails on it.
 #[tokio::test]
 async fn an_event_that_cannot_be_encoded_is_applied_without_a_patch() {
-    let mut mat = Materializer::builder(PG_DDL)
+    let mut mat = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let Registration::Computed(cap) = mat
@@ -224,7 +224,9 @@ fn grouped_seeds_preserve_uuid_and_invalid_utf8_bytes() {
         ),
     ] {
         let ddl = format!("CREATE TABLE orders (id INT PRIMARY KEY, category {column_type});");
-        let mut materializer = Materializer::builder(&ddl).build().expect("materializer");
+        let mut materializer = Materializer::builder(connetto_test_harness::catalog(&ddl))
+            .build()
+            .expect("materializer");
         let Registration::Computed(registration) = materializer
             .register(1, "SELECT category, COUNT(*) FROM orders GROUP BY category")
             .expect("register")

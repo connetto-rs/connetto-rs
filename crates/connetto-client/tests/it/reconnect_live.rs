@@ -201,7 +201,7 @@ async fn fence(client: &ConnettoClient<LoopbackTransport>, nonce: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let tables = connetto_test_harness::served_tables(materializer.catalog());
@@ -211,8 +211,10 @@ async fn live_query_resumes_from_cursor_without_a_second_snapshot() {
         RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
     let mut source = ChangeFeed::default();
@@ -325,7 +327,7 @@ async fn offline_write_reflushes_after_resume() {
         .await;
     // Writes need an explicitly writable table: a default materializer
     // rejects every client mutation.
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
         .build()
         .expect("build materializer");
@@ -336,8 +338,10 @@ async fn offline_write_reflushes_after_resume() {
         RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
     let slot: ServeSlot = Arc::new(Mutex::new(None));
@@ -450,7 +454,7 @@ async fn a_deferred_write_stays_local_and_lands_after_the_outage() {
         )
         .await
         .expect("build the write pool");
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::builder().writable("orders").build())
         .build()
         .expect("build materializer");
@@ -461,7 +465,7 @@ async fn a_deferred_write_stays_local_and_lands_after_the_outage() {
         RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(writes.clone(), PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(writes.clone(), connetto_test_harness::catalog(PG_DDL)),
     )
     .with_session(SessionConfig::default().with_write_retry_budget(Duration::from_millis(200)))
     .build();
@@ -538,7 +542,7 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
     let dir = tempfile::tempdir().expect("data dir");
     let credential = super::support::held("token");
 
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let tables = connetto_test_harness::served_tables(materializer.catalog());
@@ -548,8 +552,10 @@ async fn persisted_replica_resumes_across_restarts_without_a_snapshot() {
         RosterAuth::granting("token", tables).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
     let mut source = ChangeFeed::default();

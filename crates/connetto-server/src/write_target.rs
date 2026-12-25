@@ -100,16 +100,17 @@ mod visibility {
     }
 }
 
+use std::sync::Arc;
+
 use connetto_core::auth::Principal;
 use connetto_core::messages::{ConflictRow, WriterSecret};
 use diesel::pg::Pg;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use sqlite_diff_rs::{Adapter, Binder, Value};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Pg18;
 use subql::patchset::{ApplyError, PgAdapter, apply_diffset_bytes_async_with_catalog};
-use subql::{NoRefusals, ParserDB, catalog_helpers};
+use subql::{NoRefusals, PgDieselDatabase, catalog_helpers};
 
 use crate::capability::{BindingSettings, CallerBinding, ServiceRole, act_as};
 use crate::schema::ConnettoSchema;
@@ -275,13 +276,13 @@ pub(crate) struct SettleSpec {
 
 /// A Postgres write target that applies under the caller's RLS context.
 ///
-/// Holds the pool and the parsed catalog. `commit` applies the changeset through
+/// Holds the pool and the served catalog. `commit` applies the changeset through
 /// subql's catalog-only entry point, so the catalog is shared by reference
-/// across the apply `await` (`ParserDB` is `Sync`) with no per-write engine to
+/// across the apply `await` (`PgDieselDatabase` is `Sync`) with no per-write engine to
 /// build.
 pub struct PgWriteTarget<D> {
     pool: Pool<AsyncPgConnection>,
-    catalog: ParserDB,
+    catalog: Arc<PgDieselDatabase>,
     /// How a policy reads the caller.
     binding: BindingSettings,
     /// The deployment's writer schema, carried only in the type system so
@@ -290,23 +291,18 @@ pub struct PgWriteTarget<D> {
     _writers: PhantomData<fn() -> D>,
 }
 
-/// Build a Postgres write target over a pool and the catalog DDL.
-///
-/// # Errors
-///
-/// [`MaterializerError::Catalog`] when the DDL does not parse.
+/// Build a Postgres write target over a pool and the served catalog.
+#[must_use]
 pub fn pg_write_target<D: ConnettoSchema>(
     pool: Pool<AsyncPgConnection>,
-    pg_ddl: &str,
-) -> Result<PgWriteTarget<D>, MaterializerError> {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, pg_ddl)
-        .map_err(|err| MaterializerError::Catalog(format!("{err:?}")))?;
-    Ok(PgWriteTarget {
+    catalog: Arc<PgDieselDatabase>,
+) -> PgWriteTarget<D> {
+    PgWriteTarget {
         binding: BindingSettings::default(),
         pool,
         catalog,
         _writers: PhantomData,
-    })
+    }
 }
 
 /// A failure inside the apply transaction, mapped to a [`WriteError`] after the
@@ -340,7 +336,7 @@ impl From<ApplyError> for CommitError {
 ///
 /// No drift guard refuses tables on this path, so the view refuses none.
 async fn apply_upload(
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     plan: &WritePlan,
     bytes: &[u8],
     conn: &mut AsyncPgConnection,
@@ -351,21 +347,19 @@ async fn apply_upload(
             .map_err(|e| CommitError::Probe(MaterializerError::Catalog(e.to_string())))?,
         unassigned: &unassigned,
     };
-    Ok(
-        apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _, _>(
-            catalog,
-            bytes,
-            &NoRefusals,
-            conn,
-            &adapter,
-        )
-        .await?,
+    Ok(apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _>(
+        catalog,
+        bytes,
+        &NoRefusals,
+        conn,
+        &adapter,
     )
+    .await?)
 }
 
 /// The column ordinals each table's inserts in `plan` leave unassigned,
 /// sorted, keyed by the table's catalog name.
-fn unassigned_columns(catalog: &ParserDB, plan: &WritePlan) -> HashMap<String, Vec<usize>> {
+fn unassigned_columns(catalog: &PgDieselDatabase, plan: &WritePlan) -> HashMap<String, Vec<usize>> {
     let mut unassigned: HashMap<String, Vec<usize>> = HashMap::new();
     for op in &plan.ops {
         let PlannedWrite::Insert { new, assigned } = &op.write else {
@@ -374,7 +368,7 @@ fn unassigned_columns(catalog: &ParserDB, plan: &WritePlan) -> HashMap<String, V
         if assigned.len() == new.len() {
             continue;
         }
-        let Some(table) = catalog_helpers::table_name::<Pg18, _>(catalog, op.table_id) else {
+        let Some(table) = catalog_helpers::table_name::<Pg18>(catalog, op.table_id) else {
             continue;
         };
         let left_out = unassigned.entry(table).or_default();
@@ -395,7 +389,7 @@ fn unassigned_columns(catalog: &ParserDB, plan: &WritePlan) -> HashMap<String, V
 /// column the write plan left unassigned, so the row takes the column's
 /// default and the caller's role needs no `INSERT` on it (R108 decision 8).
 struct UnassignedNulls<'plan, 'db> {
-    inner: PgAdapter<'db, ParserDB>,
+    inner: PgAdapter<'db>,
     unassigned: &'plan HashMap<String, Vec<usize>>,
 }
 

@@ -32,7 +32,7 @@ type Manager =
     Arc<SessionManager<PgSnapshotSource, SessionPolicy, ConnettoDefaults, PgReadConnector>>;
 type State = SessionState<String>;
 
-async fn manager(fixture: &Fixture) -> Manager {
+pub(super) async fn manager(fixture: &Fixture) -> Manager {
     manager_for(fixture, TierLimits::anonymous(), None).await
 }
 
@@ -61,19 +61,23 @@ async fn manager_for(
         "rebootstrap_reader",
     ))
     .await;
-    let materializer = Materializer::builder(DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(PgReadConnector::with_session_setup(reader.clone()))
         .build()
         .expect("materializer");
-    let policy = SessionPolicy::new(materializer.catalog(), caller);
+    let policy = SessionPolicy::new(materializer.catalog().as_ref(), caller);
     ManagerBuilder::new(
         materializer,
-        PgSnapshotSource::from_ddl(reader.clone(), DDL).expect("snapshot source"),
+        PgSnapshotSource::new(reader.clone(), connetto_test_harness::catalog(DDL))
+            .expect("snapshot source"),
         policy,
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(reader),
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), DDL).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(DDL),
+        ),
     )
     .with_guard(Arc::new(RequestGuard::new(
         ThrottleConfig::default().with_anonymous(reads),
@@ -519,10 +523,7 @@ async fn an_initial_read_ending_under_changed_rules_is_replaced() {
         !state.paging.is_empty(),
         "the read is still arriving in pages"
     );
-    let rules = Arc::new(
-        subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL)
-            .expect("rules catalog"),
-    );
+    let rules = connetto_test_harness::catalog(DDL);
     manager.materializer.lock().await.follow_access_rules(rules);
     paged_row_snapshot(&manager, &mut server, &mut client, &mut state).await;
     let job = tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())
@@ -594,10 +595,7 @@ async fn a_queued_rules_resend_cannot_replace_a_new_subscription_using_the_label
         !state.paging.is_empty(),
         "the read is still arriving in pages"
     );
-    let rules = Arc::new(
-        subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL)
-            .expect("rules catalog"),
-    );
+    let rules = connetto_test_harness::catalog(DDL);
     manager.materializer.lock().await.follow_access_rules(rules);
     paged_row_snapshot(&manager, &mut server, &mut client, &mut state).await;
     let job = tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())

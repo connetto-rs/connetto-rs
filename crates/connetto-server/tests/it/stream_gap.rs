@@ -45,7 +45,7 @@ const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
 
 fn records() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let mut feed = ChangeFeed::default();
@@ -131,12 +131,11 @@ async fn a_recreated_slot_resumes_past_what_was_delivered() {
                 "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
                  WHERE slot_name = '{SLOT}'"
             ),
-            &format!("SELECT connetto_oplog_drop_major({OPLOG})"),
             "CREATE TABLE IF NOT EXISTS gap_churn (id BIGINT PRIMARY KEY, body TEXT)",
         ])
         .await;
-    let oplog = PgOplog::new(admin.clone(), OPLOG, OplogConfig::default());
-    oplog.provision_major().await.expect("provision the oplog");
+    connetto_test_harness::standard_schema::drop_major(admin, OPLOG).await;
+    connetto_test_harness::standard_schema::add_major(admin, OPLOG).await;
 
     fixture
         .setup(&[&format!(
@@ -213,15 +212,14 @@ async fn a_recreated_slot_resumes_past_what_was_delivered() {
     fixture
         .setup(&[
             &format!("SELECT pg_drop_replication_slot('{SLOT}')"),
-            &format!("SELECT connetto_oplog_drop_major({OPLOG})"),
             "DROP TABLE IF EXISTS gap_churn",
         ])
         .await;
+    connetto_test_harness::standard_schema::drop_major(admin, OPLOG).await;
 }
 
-/// Provision `probe`'s major and log [`records`], returning the first and last record positions and the commits.
+/// Log [`records`] into `probe`'s provisioned major, returning the first and last record positions and the commits.
 async fn seed(probe: &PgOplog) -> (PgCommitPosition, PgCommitPosition, Vec<PgCommit>) {
-    probe.provision_major().await.expect("provision the oplog");
     let (records, commits) = records();
     let first = records[0].position();
     let last = records[2].position();
@@ -239,9 +237,8 @@ async fn seed(probe: &PgOplog) -> (PgCommitPosition, PgCommitPosition, Vec<PgCom
 async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     let fixture = Fixture::acquire().await;
     let admin = fixture.admin();
-    fixture
-        .setup(&[&format!("SELECT connetto_oplog_drop_major({OPLOG})")])
-        .await;
+    connetto_test_harness::standard_schema::drop_major(admin, OPLOG).await;
+    connetto_test_harness::standard_schema::add_major(admin, OPLOG).await;
     // Two handles over one table: the manager owns its own, and the probe is
     // how the test sees what the manager did to it.
     let probe = PgOplog::new(admin.clone(), OPLOG, OplogConfig::default());
@@ -253,7 +250,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     );
 
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         NoSnapshot,
@@ -261,7 +258,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         connetto_server::NoConnector,
-        pg_write_target::<ConnettoDefaults>(admin.clone(), PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(admin.clone(), connetto_test_harness::catalog(PG_DDL)),
     )
     .with_oplog(PgOplog::new(admin.clone(), OPLOG, OplogConfig::default()))
     .build();
@@ -334,9 +331,7 @@ async fn declaring_an_epoch_trims_the_log_and_closes_every_connection() {
     );
     session.await.expect("join session").expect("session ok");
 
-    fixture
-        .setup(&[&format!("SELECT connetto_oplog_drop_major({OPLOG})")])
-        .await;
+    connetto_test_harness::standard_schema::drop_major(fixture.admin(), OPLOG).await;
 }
 
 /// Handshake as `gap-client` and read the server's challenge and acknowledgement.

@@ -31,11 +31,8 @@ mod app {
     pub struct AppSchema;
 
     impl ConnettoSchema for AppSchema {
-        type Auth = ConnettoAuthSchema;
         type Audit = ConnettoAudit;
-        type Bans = ConnettoBans;
         type Push = ConnettoPush;
-        type Enrolments = ConnettoEnrolments;
         type Bots = ConnettoBots;
         type Files = connetto_file_server::DefaultFileSchema;
     }
@@ -50,14 +47,20 @@ struct UuidHooks;
 impl AuthHooks<app::AppSchema> for UuidHooks {
     fn user_for<'a>(
         &'a self,
-        _transaction: &'a mut AsyncPgConnection,
+        transaction: &'a mut AsyncPgConnection,
         claims: &'a VerifiedClaims,
     ) -> HookFuture<'a, rosetta_uuid::Uuid> {
         let id = uuid::Uuid::new_v5(
             &NS,
             format!("{}|{}", claims.issuer, claims.subject).as_bytes(),
         );
-        Box::pin(async move { Ok(id.into()) })
+        Box::pin(async move {
+            let id = id.into();
+            connetto_test_harness::ensure_core_user(transaction, &id)
+                .await
+                .map_err(|error| connetto_server::HookError::Backend(error.to_string()))?;
+            Ok(id)
+        })
     }
 }
 
@@ -96,16 +99,6 @@ async fn a_deployment_schema_of_its_own_serves_through_the_builder() {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     for stmt in [
-        "CREATE TABLE connetto_sessions (\
-         session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
-         current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
-         absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
-         created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \
-         provider TEXT NOT NULL, issuer TEXT NOT NULL)",
-        "CREATE TABLE connetto_provider_tokens (\
-         session_id UUID PRIMARY KEY REFERENCES connetto_sessions (session_id) ON DELETE CASCADE, \
-         issuer TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT, \
-         expires_at TIMESTAMPTZ)",
         "DROP TABLE connetto_installation_optional_tables",
         "DROP TABLE connetto_installations",
         "DROP TABLE connetto_bot_lists",
@@ -134,8 +127,8 @@ async fn a_deployment_schema_of_its_own_serves_through_the_builder() {
     wait_ready(&base).await;
 
     let (token, user_id, _refresh) = mint_tokens(&base, "uuid-user").await;
-    let stored: rosetta_uuid::Uuid = app::connetto_sessions::table
-        .select(app::connetto_sessions::user_id)
+    let stored: rosetta_uuid::Uuid = connetto_schema::login_sessions::table
+        .select(connetto_schema::login_sessions::user_id)
         .first(&mut pool.get().await.expect("a connection"))
         .await
         .expect("the login stored its session");

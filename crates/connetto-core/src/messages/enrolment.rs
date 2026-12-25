@@ -32,9 +32,6 @@ pub struct EnrolRequest {
     pub csr: Vec<u8>,
     /// The lifetime the application asks for, the server's default when `None`.
     pub lifetime_secs: Option<u64>,
-    /// The application's device descriptor, `MessagePack`, at most 4096 bytes.
-    #[serde(with = "serde_bytes")]
-    pub descriptor: Vec<u8>,
     /// The platform's evidence about the device, sent while the device holds
     /// no certificate. The server reads it on a key's first enrolment only
     /// (R74 decision 13).
@@ -109,9 +106,6 @@ pub struct DeviceSummary {
     pub last_seen_secs: u64,
     /// When the key was revoked, in seconds since the Unix epoch.
     pub revoked_at_secs: Option<u64>,
-    /// The application's descriptor as the device last sent it, `MessagePack`.
-    #[serde(with = "serde_bytes")]
-    pub descriptor: Vec<u8>,
 }
 
 /// Server answers with the caller's devices.
@@ -157,7 +151,7 @@ pub enum EnrolRefusal {
     IssuerUnavailable,
     /// No unused, unexpired nonce matches the request.
     ChallengeExpired,
-    /// The request is malformed, its key is not P-256, or its descriptor is too large.
+    /// The request is malformed or its key is not P-256.
     InvalidRequest,
     /// The requested lifetime is over the server's ceiling, never shortened.
     OverCeiling {

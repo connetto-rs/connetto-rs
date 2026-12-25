@@ -14,7 +14,7 @@ use connetto_core::messages::{
     SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys};
+use connetto_server::builder::{Database, OidcProvider, ServerBuilder, TokenKeys};
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET, MOCK_OAUTH_PROVIDER, MockOauth,
@@ -34,6 +34,19 @@ use connetto_test_harness::server_fixture::{
 
 /// How long the readiness probe and the frame waits give the server.
 pub(super) const BOUND: Duration = Duration::from_secs(30);
+
+/// The artifact of `ddl` and `policies` under the fixture's roles.
+pub(super) fn fixture_artifact(ddl: &str, policies: &str) -> connetto_translate::Artifact {
+    connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            ddl,
+            policies,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+    )
+    .expect("the fixture's documents translate")
+}
 
 /// The one-construction-path server over `fixture`, the way `demo-server`
 /// translates its environment: the owner and reader roles, the schema
@@ -61,20 +74,19 @@ pub(super) async fn builder_over(
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
     );
-    let builder = ServerBuilder::new(
+    let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        ServerSchema::new(
-            PG_DDL,
-            NO_POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        fixture_artifact(PG_DDL, NO_POLICIES),
         token,
     )
+    .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
     .slot(SLOT)
     .publication(PUBLICATION)
     .oidc_providers(vec![provider])
     .writable(RuntimeWritableCatalog::builder().writable("orders").build());
+    if let Some(certificate) = idp.root_certificate() {
+        builder = builder.identity_provider_root_certificate(certificate.to_vec());
+    }
     (builder, idp, keys)
 }
 
@@ -113,20 +125,19 @@ pub(super) async fn builder_over_schema(
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
     );
-    let builder = ServerBuilder::new(
+    let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        ServerSchema::new(
-            ddl,
-            policies,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        fixture_artifact(ddl, policies),
         token,
     )
+    .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
     .slot(SLOT)
     .publication(PUBLICATION)
     .oidc_providers(vec![provider])
     .writable(RuntimeWritableCatalog::builder().writable("owned").build());
+    if let Some(certificate) = idp.root_certificate() {
+        builder = builder.identity_provider_root_certificate(certificate.to_vec());
+    }
     (builder, idp, keys)
 }
 
@@ -442,7 +453,7 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
     ] {
         exec(&pool, stmt).await;
     }
-    exec(&pool, "GRANT connetto_sync_service TO app_reader").await;
+    exec(&pool, "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader").await;
     provision_cap_policies(&pool, OWNED_PG_DDL, OWNED_POLICIES).await;
     exec(
         &pool,

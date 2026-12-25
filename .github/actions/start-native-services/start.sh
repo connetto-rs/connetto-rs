@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # Starts Postgres and the mock identity provider as plain processes
 # under DIR, for a macOS arm64 machine that cannot run Docker, and names them
-# in the CONNETTO_STACK_* variables connetto-demo-stack reads. For test
-# fixtures that start clusters of their own it also names the directory of
-# pg_ctl in CONNETTO_POSTGRES_BIN and a stopped template cluster to copy in
-# CONNETTO_POSTGRES_TEMPLATE, made here since initdb cannot run inside the
-# iOS simulator. The variables go to GITHUB_ENV when it is set and to
+# in the CONNETTO_STACK_* variables connetto-demo-stack reads. For the pool
+# test fixtures lease clusters from, it also names the directory of pg_ctl in
+# PG_DIESEL_TESTDB_BIN. The variables go to GITHUB_ENV when it is set and to
 # standard output otherwise. Every PID is written to DIR/pids.
 #
 #   start.sh DIR
@@ -17,7 +15,7 @@ dir=$1
 here=$(cd "$(dirname "$0")" && pwd)
 config="$here/../../../crates/connetto-test-harness/mock-oauth-config.json"
 
-postgres=16.15.0
+postgres=18.7.0
 mock_oauth=ghcr.io/navikt/mock-oauth2-server:6.0.2
 crane=v0.20.3
 
@@ -47,7 +45,6 @@ curl -fsSL --retry 3 "$base/$pg.tar.gz.sha256" \
   | fetch_checked "$base/$pg.tar.gz"
 tar xzf "$pg.tar.gz"
 "$pg/bin/initdb" -D pgdata -U postgres --auth=trust > logs/initdb.log
-"$pg/bin/initdb" -D template -U postgres --auth=trust --no-sync > logs/initdb-template.log
 "$pg/bin/pg_ctl" -D pgdata -l logs/postgres.log -w \
   -o "-c wal_level=logical -c fsync=off -c port=$pg_port -c listen_addresses=127.0.0.1" \
   start > /dev/null
@@ -83,8 +80,7 @@ done
 variables=(
   "CONNETTO_STACK_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:$pg_port/postgres"
   "CONNETTO_STACK_ISSUER=http://127.0.0.1:$oauth_port/default"
-  "CONNETTO_POSTGRES_BIN=$PWD/$pg/bin"
-  "CONNETTO_POSTGRES_TEMPLATE=$PWD/template"
+  "PG_DIESEL_TESTDB_BIN=$PWD/$pg/bin"
 )
 if [ -n "${GITHUB_ENV:-}" ]; then
   printf '%s\n' "${variables[@]}" >> "$GITHUB_ENV"

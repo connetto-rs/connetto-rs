@@ -1,9 +1,7 @@
 //! Needs Docker: the fixture starts its own Postgres.
 //!
-//! A server the builder assembles with device identity enrols a signed-in
-//! device into the deployment's own enrolment tables (R74 step 3).
+//! A server with device identity enrols a signed-in device through core's service functions.
 
-use chrono::Utc;
 use connetto_core::device_cert::{AttestationLevel, CertificateRequest, DeviceCertificate, KeyId};
 use connetto_core::messages::{
     ControlMessage, DevicesList, DevicesRequest, EnrolChallenge, EnrolChallengeRequest, EnrolGrant,
@@ -14,8 +12,7 @@ use connetto_server::defaults::ConnettoDefaults;
 use connetto_server::device_cert::{AndroidStatus, DeviceCertConfig};
 use connetto_server::{CommittedNotice, WebSocketTransport};
 use connetto_test_harness::{Fixture, isolated_session_keyring};
-use diesel::QueryableByName;
-use diesel::{ExpressionMethods as _, OptionalExtension as _, QueryDsl as _};
+use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::RunQueryDsl as _;
 use rcgen::PublicKeyData as _;
 use tokio::net::{TcpListener, TcpStream};
@@ -24,25 +21,8 @@ use super::enrolment::{android_evidence, chip_attestation, device_key, rooted_is
 use super::lifecycle::{admin_pool, builder_over, live_session, next_control, wait_ready};
 use connetto_test_harness::server_fixture::{PG_SERIAL, mint_token, reset_fixture};
 
-#[derive(QueryableByName)]
-struct Count {
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    n: i64,
-}
-
-// The deployment's enrolment table as this test reads and seeds it.
-diesel::table! {
-    connetto_device_enrolments (key_id) {
-        key_id -> Binary,
-        user_id -> rosetta_uuid::sql_types::Uuid,
-        session_id -> Uuid,
-        enrolled_at -> Timestamptz,
-        last_seen -> Timestamptz,
-        revoked_at -> Nullable<Timestamptz>,
-        public_key -> Binary,
-        attestation -> Text,
-    }
-}
+use connetto_schema::authz_device_attestation::DeviceAttestation as StoredAttestation;
+use connetto_schema::device_enrolments;
 
 /// The next control frame that is not a pushed revocation list.
 pub(super) async fn reply(client: &mut WebSocketTransport<TcpStream>) -> ControlMessage {
@@ -82,7 +62,6 @@ pub(super) async fn enrol_request(
             request_id: "e".into(),
             csr: CertificateRequest::build(key, &nonce).expect("csr"),
             lifetime_secs: None,
-            descriptor: rmp_serde::to_vec_named(&()).expect("encode"),
             attestation,
         }))
         .await
@@ -98,7 +77,6 @@ async fn a_built_server_enrols_a_device_into_the_deployment_tables() {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(&fixture).await;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -137,7 +115,6 @@ async fn a_built_server_enrols_a_device_into_the_deployment_tables() {
             request_id: "e".into(),
             csr: CertificateRequest::build(&key, &nonce).expect("csr"),
             lifetime_secs: None,
-            descriptor: rmp_serde::to_vec_named(&()).expect("encode"),
             attestation: None,
         }))
         .await
@@ -150,30 +127,31 @@ async fn a_built_server_enrols_a_device_into_the_deployment_tables() {
     }
 
     let mut conn = pool.get().await.expect("a connection");
-    let enrolled: Count = diesel::sql_query(
-        "SELECT count(*) AS n FROM connetto_device_enrolments WHERE user_id = $1 AND key_id = $2",
-    )
-    .bind::<rosetta_uuid::sql_types::Uuid, _>(&user_id)
-    .bind::<diesel::sql_types::Bytea, _>(
-        KeyId::of_public_key(&key.subject_public_key_info())
-            .as_bytes()
-            .to_vec(),
-    )
-    .get_result(&mut conn)
-    .await
-    .expect("read the enrolment");
+    let enrolled = device_enrolments::table
+        .filter(device_enrolments::user_id.eq(user_id))
+        .filter(
+            device_enrolments::id.eq(KeyId::of_public_key(&key.subject_public_key_info())
+                .as_bytes()
+                .as_slice()),
+        )
+        .count()
+        .get_result::<i64>(&mut conn)
+        .await
+        .expect("read the enrolment");
     assert_eq!(
-        enrolled.n, 1,
+        enrolled, 1,
         "the key is enrolled under the signed-in account"
     );
-    let numbered: Count =
-        diesel::sql_query("SELECT last_number AS n FROM connetto_device_lists WHERE issuer = $1")
-            .bind::<diesel::sql_types::Bytea, _>(issuer_key.as_bytes().to_vec())
-            .get_result(&mut conn)
-            .await
-            .expect("read the list number");
+    let numbered = connetto_schema::device_certificate_numbers::table
+        .filter(
+            connetto_schema::device_certificate_numbers::id.eq(issuer_key.as_bytes().as_slice()),
+        )
+        .select(connetto_schema::device_certificate_numbers::last_number)
+        .get_result::<i64>(&mut conn)
+        .await
+        .expect("read the list number");
     assert_eq!(
-        numbered.n, 1,
+        numbered, 1,
         "the published list took the issuer's first number"
     );
 
@@ -207,7 +185,6 @@ async fn a_built_server_tells_the_application_of_a_first_enrolment() {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(&fixture).await;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -218,7 +195,9 @@ async fn a_built_server_tells_the_application_of_a_first_enrolment() {
     let (told, mut notices) = crate::auth_hooks::Told::<ConnettoDefaults>::channel();
     let parts = builder
         .device_identity(Some(DeviceCertConfig::new(issuer)))
-        .auth_hooks(told)
+        .auth_hooks(std::sync::Arc::new(
+            connetto_test_harness::FixtureAuthHooks::new(told),
+        ))
         .build()
         .await
         .expect("the deployment with device identity assembles");
@@ -253,7 +232,6 @@ async fn a_built_server_tells_the_application_of_a_first_enrolment() {
     let CommittedNotice::DeviceEnrolled {
         session,
         key: enrolled,
-        device,
         ..
     } = enrolled
     else {
@@ -268,11 +246,6 @@ async fn a_built_server_tells_the_application_of_a_first_enrolment() {
         enrolled,
         KeyId::of_public_key(&key.subject_public_key_info())
     );
-    assert_eq!(
-        device,
-        rmp_serde::to_vec_named(&()).expect("encode"),
-        "the device's own descriptor"
-    );
     stream.abort();
     http.abort();
 }
@@ -285,7 +258,6 @@ async fn a_chip_proven_enrolment_records_its_level_and_a_renewal_keeps_it() {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(&fixture).await;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -318,21 +290,27 @@ async fn a_chip_proven_enrolment_records_its_level_and_a_renewal_keeps_it() {
     // refused, no attestation sent to try again.
     let seeded = device_key();
     let mut conn = pool.get().await.expect("a connection");
-    diesel::insert_into(connetto_device_enrolments::table)
-        .values((
-            connetto_device_enrolments::key_id.eq(KeyId::of_public_key(
-                &seeded.subject_public_key_info(),
-            )
-            .as_bytes()
-            .to_vec()),
-            connetto_device_enrolments::user_id.eq(&user_id),
-            connetto_device_enrolments::session_id.eq(uuid::Uuid::nil()),
-            connetto_device_enrolments::enrolled_at.eq(Utc::now()),
-            connetto_device_enrolments::last_seen.eq(Utc::now()),
-            connetto_device_enrolments::public_key.eq(seeded.subject_public_key_info()),
-            connetto_device_enrolments::attestation.eq(AttestationLevel::Unproven.as_str()),
-        ))
-        .execute(&mut conn)
+    let session = connetto_schema::login_sessions::table
+        .filter(connetto_schema::login_sessions::user_id.eq(user_id))
+        .select(connetto_schema::login_sessions::id)
+        .first::<rosetta_uuid::Uuid>(&mut conn)
+        .await
+        .expect("the signed-in session");
+    connetto_server::device_cert::EnrolmentStore
+        .record(
+            &mut conn,
+            connetto_server::device_cert::Enrolment {
+                user: user_id,
+                key: KeyId::of_public_key(&seeded.subject_public_key_info()),
+                serial: *uuid::Uuid::new_v4().as_bytes(),
+                issuer: KeyId::from_bytes([9; 32]),
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                session: connetto_core::SessionId::from_uuid(session.into()),
+                public_key: seeded.subject_public_key_info(),
+                attestation: AttestationLevel::Unproven,
+                bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
+            },
+        )
         .await
         .expect("seed the stored level");
     let nonce = challenge_nonce(&mut client).await;
@@ -355,8 +333,7 @@ async fn a_chip_proven_enrolment_records_its_level_and_a_renewal_keeps_it() {
         other => panic!("an unattested enrolment was answered {other:?}"),
     }
 
-    // A fresh key with a chip-proven chain: granted, and recorded as
-    // `chip-proven` in the deployment's own table.
+    // A chip-proven chain records its attestation level.
     let nonce = challenge_nonce(&mut client).await;
     let reply = enrol_request(&mut client, &key, nonce, Some(android_evidence(chain))).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain: granted, .. }) = reply else {
@@ -364,21 +341,15 @@ async fn a_chip_proven_enrolment_records_its_level_and_a_renewal_keeps_it() {
     };
     let leaf = DeviceCertificate::parse(&granted[0]).expect("the leaf meets the profile");
     assert_eq!(leaf.attestation(), AttestationLevel::ChipProven);
-    let stored: Option<String> = connetto_device_enrolments::table
-        .select(connetto_device_enrolments::attestation)
-        .filter(connetto_device_enrolments::user_id.eq(&user_id))
-        .filter(
-            connetto_device_enrolments::key_id.eq(KeyId::of_public_key(
-                &key.subject_public_key_info(),
-            )
-            .as_bytes()
-            .to_vec()),
-        )
+    let stored_key = KeyId::of_public_key(&key.subject_public_key_info());
+    let stored: StoredAttestation = device_enrolments::table
+        .select(device_enrolments::attestation)
+        .filter(device_enrolments::user_id.eq(&user_id))
+        .filter(device_enrolments::id.eq(stored_key.as_bytes().as_slice()))
         .first(&mut conn)
         .await
-        .optional()
         .expect("read the stored level");
-    assert_eq!(stored.as_deref(), Some("chip-proven"));
+    assert_eq!(stored, StoredAttestation::ChipProven);
 
     // A renewal of the chip key that attests nothing: the recorded level
     // stands and the enrolment is still granted.

@@ -130,7 +130,23 @@ pub enum Artifact<'a> {
         /// Whether the service deletes rows.
         delete: bool,
     },
+    /// Every partition of a schema major, which the deployment creates with
+    /// connetto-schema's `privileged/add-major.sql`.
+    MajorPartitions(u32),
 }
+
+const MAJOR_PARTITIONED: [&str; 10] = [
+    "connetto_oplog_entries",
+    "connetto_oplog_commits",
+    "connetto_oplog_xids",
+    "connetto_oplog_refusals",
+    "connetto_oplog_rules",
+    "connetto_durable_receipts",
+    "connetto_durable_instances",
+    "connetto_durable_retirements",
+    "connetto_durable_unread_changes",
+    "connetto_durable_failures",
+];
 
 /// Why a kind role cannot be acted as, each named as the deployment would fix
 /// it.
@@ -203,6 +219,8 @@ enum Found {
     OwnerPrivileges { role: String, owner: String },
     /// The kind role is there and unfit to act as.
     KindUnfit(Vec<KindRoleFault>),
+    /// A partition of the schema major is absent, naming both.
+    MissingPartition { major: u32, partition: String },
 }
 
 impl Artifact<'_> {
@@ -220,24 +238,26 @@ impl Artifact<'_> {
             Self::PublishedTable { .. } => "replicated table",
             Self::CappedTable(_) => "synced table",
             Self::TableColumn { .. } => "column",
+            Self::MajorPartitions(_) => "schema major",
         }
     }
 
     /// The name the deployment gave it.
-    const fn name(&self) -> &str {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::ReplicationSlot(name)
             | Self::Publication(name)
             | Self::Table(name)
             | Self::ActingRole(name)
-            | Self::KindRole(name) => name,
+            | Self::KindRole(name) => (*name).into(),
             Self::PublishedTable { table, .. }
             | Self::CappedTable(table)
             | Self::ReadInFull(table)
             | Self::PolicyBoundTable { table, .. }
             | Self::ServiceAccess { table, .. }
-            | Self::TableColumn { table, .. } => table,
-            Self::PreviousImages { publication } => publication,
+            | Self::TableColumn { table, .. } => (*table).into(),
+            Self::PreviousImages { publication } => (*publication).into(),
+            Self::MajorPartitions(major) => major.to_string().into(),
         }
     }
 
@@ -267,6 +287,22 @@ impl Artifact<'_> {
     #[expect(clippy::too_many_lines, reason = "one probe arm per artifact variant")]
     async fn probe(&self, conn: &mut AsyncPgConnection) -> Result<Found, diesel::result::Error> {
         let probe = match self {
+            Self::MajorPartitions(major) => {
+                for parent in MAJOR_PARTITIONED {
+                    let partition = format!("{parent}_{major}");
+                    let present: bool =
+                        diesel::select(to_regclass(format!("public.{partition}")).is_not_null())
+                            .get_result(conn)
+                            .await?;
+                    if !present {
+                        return Ok(Found::MissingPartition {
+                            major: *major,
+                            partition,
+                        });
+                    }
+                }
+                return Ok(Found::Fit);
+            }
             Self::PublishedTable { publication, table } => {
                 let present: bool = diesel::select(diesel::dsl::exists(
                     pg_publication_tables::table
@@ -319,7 +355,7 @@ impl Artifact<'_> {
                       AND p.tablename = c.relname \
                      WHERE c.oid = to_regclass($1)",
                 )
-                .bind::<Text, _>(self.name())
+                .bind::<Text, _>(&*self.name())
                 .load(conn)
                 .await?;
                 let Some(capped) = capped.into_iter().next() else {
@@ -518,7 +554,7 @@ impl Artifact<'_> {
             Self::Table(_) => "SELECT to_regclass($1) IS NOT NULL AS present",
         };
         let rows: Vec<Present> = sql_query(probe)
-            .bind::<Text, _>(self.name())
+            .bind::<Text, _>(&*self.name())
             .load(conn)
             .await?;
         Ok(if rows.into_iter().next().is_some_and(|row| row.present) {
@@ -631,6 +667,18 @@ pub enum PreflightError {
         name: String,
         /// The underlying failure.
         source: diesel::result::Error,
+    },
+    /// A partition of the schema major is absent.
+    #[error(
+        "partition {partition} of schema major {major} does not exist. connetto creates no \
+         server objects, so the deployment must run connetto-schema's \
+         privileged/add-major.sql for major {major} before the server will start"
+    )]
+    MissingMajor {
+        /// The schema major the server serves.
+        major: u32,
+        /// The first absent partition.
+        partition: String,
     },
     /// The artifact is absent. The deployment owns creating it.
     #[error(
@@ -885,7 +933,7 @@ pub async fn require(
             .await
             .map_err(|source| PreflightError::Probe {
                 noun: artifact.noun(),
-                name: artifact.name().to_owned(),
+                name: artifact.name().into_owned(),
                 source,
             })?;
         match found {
@@ -893,18 +941,18 @@ pub async fn require(
             Found::Absent => {
                 return Err(PreflightError::Missing {
                     noun: artifact.noun(),
-                    name: artifact.name().to_owned(),
+                    name: artifact.name().into_owned(),
                 });
             }
             Found::Unfit(tables) => {
                 return Err(PreflightError::PreviousImage {
-                    publication: artifact.name().to_owned(),
+                    publication: artifact.name().into_owned(),
                     tables: tables.join(", "),
                 });
             }
             Found::Uncapped(missing) => {
                 return Err(PreflightError::Uncapped {
-                    table: artifact.name().to_owned(),
+                    table: artifact.name().into_owned(),
                     missing: missing.join(", "),
                 });
             }
@@ -913,19 +961,19 @@ pub async fn require(
             }
             Found::Filtered(role) => {
                 return Err(PreflightError::ReadFiltered {
-                    table: artifact.name().to_owned(),
+                    table: artifact.name().into_owned(),
                     role,
                 });
             }
             Found::ReadDenied(role) => {
                 return Err(PreflightError::ReadDenied {
-                    table: artifact.name().to_owned(),
+                    table: artifact.name().into_owned(),
                     role,
                 });
             }
             Found::ServiceDenied(role) => {
                 return Err(PreflightError::ServiceAccess {
-                    table: artifact.name().to_owned(),
+                    table: artifact.name().into_owned(),
                     role,
                 });
             }
@@ -934,23 +982,26 @@ pub async fn require(
                 current_user,
             } => {
                 return Err(PreflightError::ActingAs {
-                    expected: artifact.name().to_owned(),
+                    expected: artifact.name().into_owned(),
                     session_user,
                     current_user,
                 });
             }
             Found::OwnerPrivileges { role, owner } => {
                 return Err(PreflightError::OwnerPrivileges {
-                    table: artifact.name().to_owned(),
+                    table: artifact.name().into_owned(),
                     role,
                     owner,
                 });
             }
             Found::KindUnfit(faults) => {
                 return Err(PreflightError::KindRole {
-                    role: artifact.name().to_owned(),
+                    role: artifact.name().into_owned(),
                     faults,
                 });
+            }
+            Found::MissingPartition { major, partition } => {
+                return Err(PreflightError::MissingMajor { major, partition });
             }
         }
     }

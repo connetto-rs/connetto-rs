@@ -67,12 +67,17 @@ fn manager(fixture: &Fixture, source: &HeldPage, credits: u32) -> Manager {
         .with_reserved(1)
         .gate();
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL).build().expect("materializer"),
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
+            .build()
+            .expect("materializer"),
         source.clone(),
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL).expect("write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_guard(Arc::new(
         RequestGuard::new(

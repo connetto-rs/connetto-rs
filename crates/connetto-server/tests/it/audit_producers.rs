@@ -6,12 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use connetto_core::Subject;
 use connetto_core::messages::Grant;
+use connetto_schema::{account_events, authz_account_operation::AccountOperation};
 use connetto_server::audit::{AuditHook, AuthEvent, AuthOp};
 use connetto_server::{
     AuthConfig, AuthHooks, AuthService, CommittedNotice, DefaultAuthHooks, RequestGuard,
     ResolvedIdentity, SessionOrigin, TokenAuthority, TokenPair,
 };
 use connetto_test_harness::{ConnettoDefaults, Fixture};
+use diesel::{ExpressionMethods as _, QueryDsl as _};
+use diesel_async::RunQueryDsl as _;
 
 use crate::auth_hooks::Told;
 
@@ -29,20 +32,11 @@ impl Captured {
         self.0.lock().expect("sink").iter().map(|e| e.op).collect()
     }
 
-    /// The one event after the login row the fixture's sign-in recorded.
+    /// The sole event emitted by connetto.
     fn only(&self) -> AuthEvent {
         let events = self.0.lock().expect("sink");
-        assert_eq!(
-            events.first().map(|e| e.op),
-            Some(AuthOp::LoggedIn),
-            "the sign-in recorded its login first"
-        );
-        assert_eq!(
-            events.len(),
-            2,
-            "expected exactly one event after the login, got {events:?}"
-        );
-        events[1].clone()
+        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
+        events[0].clone()
     }
 }
 
@@ -110,7 +104,6 @@ async fn login(service: &AuthService<ConnettoDefaults>, subject: &str) -> TokenP
             &identity(subject),
             SessionOrigin {
                 provider: "google".to_owned(),
-                description: (),
             },
         )
         .await
@@ -122,21 +115,30 @@ async fn login(service: &AuthService<ConnettoDefaults>, subject: &str) -> TokenP
 /// gone.
 #[tokio::test]
 async fn a_login_records_its_provider_and_issuer() {
-    let (authority, svc, captured, _fixture) = service().await;
+    let (authority, svc, captured, fixture) = service().await;
     let pair = login(&svc, "erin").await;
-
-    let events = captured.0.lock().expect("sink").clone();
-    let [event] = events.as_slice() else {
-        panic!("expected exactly the login row, got {events:?}");
-    };
-    assert_eq!(event.op, AuthOp::LoggedIn);
+    let session = rosetta_uuid::Uuid::from(*session_of(&authority, &pair.access_token).as_uuid());
+    let events: Vec<(Option<rosetta_uuid::Uuid>, Option<String>, Option<String>)> =
+        account_events::table
+            .filter(account_events::session_id.eq(session))
+            .filter(account_events::operation.eq(AccountOperation::LoggedIn))
+            .select((
+                account_events::user_id,
+                account_events::provider,
+                account_events::issuer,
+            ))
+            .load(&mut fixture.admin().get().await.expect("connection"))
+            .await
+            .expect("login events");
     assert_eq!(
-        event.session,
-        Some(session_of(&authority, &pair.access_token))
+        events,
+        vec![(
+            Some(pair.user_id),
+            Some("google".to_owned()),
+            Some("https://issuer.example".to_owned())
+        )]
     );
-    assert_eq!(event.user_id.as_ref(), Some(&pair.user_id));
-    assert_eq!(event.provider.as_deref(), Some("google"));
-    assert_eq!(event.issuer.as_deref(), Some("https://issuer.example"));
+    assert_eq!(captured.ops(), [] as [connetto_server::audit::AuthOp; 0]);
 }
 
 /// The application's hooks hear of each committed sign-in with the session it
@@ -192,15 +194,21 @@ async fn logout_records_logged_out() {
 /// The application revoking a login itself is `session_revoked`.
 #[tokio::test]
 async fn an_application_revoke_records_session_revoked() {
-    let (authority, svc, captured, _fixture) = service().await;
+    let (authority, svc, captured, fixture) = service().await;
     let pair = login(&svc, "bob").await;
     let session = session_of(&authority, &pair.access_token);
 
     svc.revoke(session).await.expect("revoke");
 
-    let event = captured.only();
-    assert_eq!(event.op, AuthOp::SessionRevoked);
-    assert_eq!(event.session, Some(session));
+    let count: i64 = account_events::table
+        .filter(account_events::session_id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())))
+        .filter(account_events::operation.eq(AccountOperation::SessionRevoked))
+        .count()
+        .get_result(&mut fixture.admin().get().await.expect("connection"))
+        .await
+        .expect("revocation events");
+    assert_eq!(count, 1);
+    assert_eq!(captured.ops(), [] as [connetto_server::audit::AuthOp; 0]);
 }
 
 /// The theft defence is `token_replayed`, and that is the whole point of the
@@ -244,7 +252,7 @@ async fn a_logout_that_revoked_nothing_records_nothing() {
 
     assert_eq!(
         captured.ops(),
-        [AuthOp::LoggedIn],
+        [],
         "nothing changed after the login, so nothing more is recorded"
     );
 }
@@ -260,7 +268,7 @@ async fn denials_never_reach_the_audit_table() {
     let pair = login(&svc, "dave").await;
     svc.logout(&pair.refresh_token).await.expect("logout");
     let before = captured.ops();
-    assert_eq!(before, vec![AuthOp::LoggedIn, AuthOp::LoggedOut]);
+    assert_eq!(before, vec![AuthOp::LoggedOut]);
 
     // Every refusal available on this surface: a rotated token for a dead
     // session, a refresh of a token that never existed, and a second logout.

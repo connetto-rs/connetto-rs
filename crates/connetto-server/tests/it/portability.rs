@@ -10,13 +10,12 @@ use std::time::Duration;
 
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ControlMessage, FatalError, FatalErrorReason, SqliteValue};
-use connetto_schema_sync::connetto_sync_events;
-use connetto_server::audit::{AuthOp, SyncOp};
+use connetto_schema::{account_events, authz_account_operation::AccountOperation, login_sessions};
+use connetto_schema_sync::{connetto_sync_event_downloads, connetto_sync_events};
+use connetto_server::audit::SyncOp;
 use connetto_server::builder::{
-    BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec,
-    TokenKeys,
+    BuildError, ContentSettings, Database, OidcProvider, ServerBuilder, StoreSpec, TokenKeys,
 };
-use connetto_server::defaults::auth_events;
 use connetto_server::device_cert::DeviceCertConfig;
 use connetto_server::portability::{
     DataRequestError, DataRequester, PersonEnded, PortabilityBind, PortabilityError,
@@ -32,12 +31,11 @@ use connetto_test_harness::{
 };
 use diesel::sqlite::SqliteConnection;
 use diesel::{
-    Connection as _, ExpressionMethods, NullableExpressionMethods as _, QueryDsl as _, Queryable,
-    QueryableByName,
+    Connection as _, ExpressionMethods, JoinOnDsl as _, NullableExpressionMethods as _,
+    QueryDsl as _, Queryable, QueryableByName,
 };
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as _, SimpleAsyncConnection as _};
-use futures_util::FutureExt as _;
 use rcgen::PublicKeyData as _;
 use serde_json::json;
 use tempfile::{NamedTempFile, TempDir};
@@ -133,32 +131,7 @@ diesel::table! {
     }
 }
 
-diesel::table! {
-    connetto_sessions (session_id) {
-        session_id -> diesel::sql_types::Uuid,
-        user_id -> rosetta_uuid::sql_types::Uuid,
-        current_refresh_hash -> Binary,
-        idle_deadline -> Timestamptz,
-        absolute_deadline -> Timestamptz,
-        revoked -> Bool,
-        created_at -> Timestamptz,
-        provider -> Text,
-        issuer -> Text,
-    }
-}
-
-diesel::table! {
-    connetto_device_enrolments (key_id) {
-        key_id -> Binary,
-        user_id -> rosetta_uuid::sql_types::Uuid,
-        session_id -> Uuid,
-        enrolled_at -> Timestamptz,
-        last_seen -> Timestamptz,
-        revoked_at -> Nullable<Timestamptz>,
-        public_key -> Binary,
-        attestation -> Text,
-    }
-}
+use connetto_schema::device_enrolments;
 
 /// The download's registered queries: the person's records minus the secret
 /// column, and the person's notes through an owner-declared query.
@@ -206,7 +179,7 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
         "GRANT SELECT ON records, mod_notes, stamps, amounts, media TO app_reader",
     )
     .await;
-    exec(pool, "GRANT connetto_sync_service TO app_reader").await;
+    exec(pool, "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader").await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
@@ -301,16 +274,12 @@ async fn portability_builder_base(
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
     );
-    let builder = ServerBuilder::new(
+    let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        ServerSchema::new(
-            PG_DDL,
-            POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        super::lifecycle::fixture_artifact(PG_DDL, POLICIES),
         token,
     )
+    .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
     .slot(SLOT)
     .publication(PUBLICATION)
     .oidc_providers(vec![provider])
@@ -320,6 +289,9 @@ async fn portability_builder_base(
             .build(),
     )
     .portability(list);
+    if let Some(certificate) = idp.root_certificate() {
+        builder = builder.identity_provider_root_certificate(certificate.to_vec());
+    }
     (builder, idp, keys)
 }
 
@@ -327,19 +299,25 @@ async fn portability_builder_base(
 async fn live_session(pool: &Pool<AsyncPgConnection>, user_id: &str) -> SessionId {
     let user_id = connetto_test_harness::ids::user(user_id);
     let session_id = SessionId::from_uuid(Uuid::new_v4());
-    let now = chrono::Utc::now();
+    let now = rosetta_utc::TimestampUTC::now();
+    let mut idle_deadline = now;
+    *idle_deadline.as_mut() += Duration::from_secs(3600);
+    let mut absolute_deadline = now;
+    *absolute_deadline.as_mut() += Duration::from_hours(720);
     let mut conn = pool.get().await.expect("a connection");
-    diesel::insert_into(connetto_sessions::table)
+    connetto_test_harness::ensure_core_user(&mut conn, &user_id)
+        .await
+        .expect("core user");
+    diesel::insert_into(login_sessions::table)
         .values((
-            connetto_sessions::session_id.eq(session_id),
-            connetto_sessions::user_id.eq(user_id),
-            connetto_sessions::current_refresh_hash.eq(b"refresh-secret"),
-            connetto_sessions::idle_deadline.eq(now + chrono::Duration::hours(1)),
-            connetto_sessions::absolute_deadline.eq(now + chrono::Duration::days(30)),
-            connetto_sessions::revoked.eq(false),
-            connetto_sessions::created_at.eq(now),
-            connetto_sessions::provider.eq(MOCK_OAUTH_PROVIDER),
-            connetto_sessions::issuer.eq("https://issuer.example"),
+            login_sessions::id.eq(rosetta_uuid::Uuid::from(*session_id.as_uuid())),
+            login_sessions::user_id.eq(user_id),
+            login_sessions::current_refresh_hash.eq(vec![1_u8; 32]),
+            login_sessions::idle_deadline.eq(idle_deadline),
+            login_sessions::absolute_deadline.eq(absolute_deadline),
+            login_sessions::created_at.eq(now),
+            login_sessions::provider.eq(MOCK_OAUTH_PROVIDER),
+            login_sessions::issuer.eq("https://issuer.example"),
         ))
         .execute(&mut conn)
         .await
@@ -570,12 +548,16 @@ fn assert_manifest(manifest: &serde_json::Value, query_list_hash: &str) {
 async fn audit_rows(pool: &Pool<AsyncPgConnection>) -> Vec<AuditRow> {
     let mut conn = pool.get().await.expect("a connection");
     connetto_sync_events::table
+        .left_join(
+            connetto_sync_event_downloads::table
+                .on(connetto_sync_event_downloads::id.eq(connetto_sync_events::id)),
+        )
         .select((
             connetto_sync_events::session_id,
             connetto_sync_events::user_id,
             connetto_sync_events::operation,
-            connetto_sync_events::query_list_hash,
-            connetto_sync_events::archive_size,
+            connetto_sync_event_downloads::query_list_hash.nullable(),
+            connetto_sync_event_downloads::archive_size.nullable(),
             connetto_sync_events::operator_id,
         ))
         .load(&mut conn)
@@ -586,16 +568,13 @@ async fn audit_rows(pool: &Pool<AsyncPgConnection>) -> Vec<AuditRow> {
 /// The sessions a `session_revoked` audit row names, ordered.
 async fn revoked_sessions(pool: &Pool<AsyncPgConnection>) -> Vec<uuid::Uuid> {
     let mut connection = pool.get().await.expect("a connection");
-    let sessions: Vec<SessionId> = auth_events::table
-        .filter(auth_events::op.eq(AuthOp::SessionRevoked))
-        .select(auth_events::session.assume_not_null())
+    let sessions: Vec<rosetta_uuid::Uuid> = account_events::table
+        .filter(account_events::operation.eq(AccountOperation::SessionRevoked))
+        .select(account_events::session_id.assume_not_null())
         .load(&mut connection)
         .await
         .expect("read session revocations");
-    let mut sessions: Vec<uuid::Uuid> = sessions
-        .into_iter()
-        .map(|session| *session.as_uuid())
-        .collect();
+    let mut sessions: Vec<uuid::Uuid> = sessions.into_iter().map(uuid::Uuid::from).collect();
     sessions.sort();
     sessions
 }
@@ -604,9 +583,9 @@ async fn revoked_sessions(pool: &Pool<AsyncPgConnection>) -> Vec<uuid::Uuid> {
 async fn session_revoked(pool: &Pool<AsyncPgConnection>, session: SessionId) -> bool {
     let mut conn = pool.get().await.expect("a connection");
     diesel::select(diesel::dsl::exists(
-        connetto_sessions::table
-            .filter(connetto_sessions::session_id.eq(session))
-            .filter(connetto_sessions::revoked.eq(true)),
+        login_sessions::table
+            .filter(login_sessions::id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())))
+            .filter(login_sessions::revoked_at.is_not_null()),
     ))
     .get_result(&mut conn)
     .await
@@ -617,9 +596,9 @@ async fn session_revoked(pool: &Pool<AsyncPgConnection>, session: SessionId) -> 
 async fn device_revoked(pool: &Pool<AsyncPgConnection>, key: KeyId) -> bool {
     let mut conn = pool.get().await.expect("a connection");
     diesel::select(diesel::dsl::exists(
-        connetto_device_enrolments::table
-            .filter(connetto_device_enrolments::key_id.eq(key.as_bytes().to_vec()))
-            .filter(connetto_device_enrolments::revoked_at.is_not_null()),
+        device_enrolments::table
+            .filter(device_enrolments::id.eq(key.as_bytes().to_vec()))
+            .filter(device_enrolments::revoked_at.is_not_null()),
     ))
     .get_result(&mut conn)
     .await
@@ -704,9 +683,9 @@ async fn a_download_refuses_a_session_the_store_no_longer_holds() {
     fixture.provision_auth_tables().await;
     let revoked = live_session(&pool, "alice").await;
     let mut conn = pool.get().await.expect("a connection");
-    diesel::update(connetto_sessions::table)
-        .filter(connetto_sessions::session_id.eq(revoked))
-        .set(connetto_sessions::revoked.eq(true))
+    diesel::update(login_sessions::table)
+        .filter(login_sessions::id.eq(rosetta_uuid::Uuid::from(*revoked.as_uuid())))
+        .set(login_sessions::revoked_at.eq(Some(rosetta_utc::TimestampUTC::now())))
         .execute(&mut conn)
         .await
         .expect("the revocation lands");
@@ -791,7 +770,11 @@ async fn a_download_fails_when_the_audit_table_is_gone() {
 
     let (builder, _idp, _keys) = portability_builder(&fixture, record_list()).await;
     let parts = builder.build().await.expect("the deployment assembles");
-    exec(&pool, "DROP TABLE connetto_sync_events").await;
+    exec(
+        &pool,
+        "DROP TABLE connetto_sync_event_downloads, connetto_sync_event_writes, connetto_sync_events",
+    )
+    .await;
     let mut sink = BytesSink::default();
     let err = parts
         .handle
@@ -822,7 +805,7 @@ async fn a_download_fails_when_the_session_store_cannot_answer() {
 
     let (builder, _idp, _keys) = portability_builder(&fixture, record_list()).await;
     let parts = builder.build().await.expect("the deployment assembles");
-    exec(&pool, "DROP TABLE connetto_sessions CASCADE").await;
+    fixture.break_auth_store().await;
     let mut sink = BytesSink::default();
     let err = parts
         .handle
@@ -948,22 +931,21 @@ async fn a_download_refuses_when_no_query_is_registered() {
     assert!(sink.bytes.is_empty(), "no archive was written");
 }
 
-/// A server over unreachable collaborators, refusing at registration before
-/// it would connect to any.
-fn unconnected_builder(list: PortabilityList, content: Option<ContentSettings>) -> ServerBuilder {
+/// A server that reaches its catalog on `fixture` and no other collaborator,
+/// refusing before it would connect to any.
+fn catalog_only_builder(
+    fixture: &Fixture,
+    list: PortabilityList,
+    content: Option<ContentSettings>,
+) -> ServerBuilder {
     let keys = TempDir::new().expect("a key dir");
     let (private, public) = signing_keys(&keys);
     ServerBuilder::new(
         Database::new(
-            "postgres://connetto:connetto@127.0.0.1:1/connetto",
+            fixture.admin_url(),
             "postgres://connetto:connetto@127.0.0.1:1/connetto",
         ),
-        ServerSchema::new(
-            PG_DDL,
-            "",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
+        super::lifecycle::fixture_artifact(PG_DDL, ""),
         TokenKeys::from_pem(
             std::fs::read(&private).expect("read the private half"),
             std::fs::read(&public).expect("read the public half"),
@@ -979,10 +961,9 @@ fn unconnected_builder(list: PortabilityList, content: Option<ContentSettings>) 
     .portability(list)
 }
 
-/// The build's refusal, which comes before its first await, so one poll
-/// settles it.
-fn refused(builder: ServerBuilder, what: &str) -> BuildError {
-    match builder.build().now_or_never().expect(what) {
+/// The build's refusal.
+async fn refused(builder: ServerBuilder, what: &str) -> BuildError {
+    match Box::pin(builder.build()).await {
         Ok(_) => panic!("{what}"),
         Err(err) => err,
     }
@@ -990,7 +971,11 @@ fn refused(builder: ServerBuilder, what: &str) -> BuildError {
 
 #[tokio::test]
 async fn a_bad_query_refuses_the_build_naming_it() {
-    let builder = unconnected_builder;
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let pool = admin_pool(&fixture).await;
+    reset_portability_fixture(&pool, &fixture).await;
+    let builder = |list, content| catalog_only_builder(&fixture, list, content);
     let unknown_table = builder(
         PortabilityList::new("d").query(PortabilityQuery::new(
             "SELECT * FROM nowhere",
@@ -998,7 +983,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(unknown_table, "an unknown table refuses");
+    let err = refused(unknown_table, "an unknown table refuses").await;
     assert!(
         matches!(&err, BuildError::Portability { name, .. } if name == "the missing table"),
         "the refusal names the query: {err}"
@@ -1010,7 +995,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(no_key, "a column list without the key refuses");
+    let err = refused(no_key, "a column list without the key refuses").await;
     assert!(
         matches!(&err, BuildError::Portability { name, .. } if name == "the keyless list"),
         "the refusal names the query: {err}"
@@ -1024,7 +1009,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
             .query(PortabilityQuery::new("SELECT * FROM records", "second")),
         None,
     );
-    let err = refused(duplicate, "two queries on one table refuse");
+    let err = refused(duplicate, "two queries on one table refuse").await;
     assert!(
         matches!(&err, BuildError::Portability { name, .. } if name == "second"),
         "the refusal names the second query: {err}"
@@ -1036,7 +1021,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(count, "an aggregate reads no rows and refuses");
+    let err = refused(count, "an aggregate reads no rows and refuses").await;
     assert!(
         matches!(
             &err,
@@ -1052,7 +1037,7 @@ async fn a_bad_query_refuses_the_build_naming_it() {
         )),
         None,
     );
-    let err = refused(two, "a query holding two statements refuses");
+    let err = refused(two, "a query holding two statements refuses").await;
     assert!(
         matches!(
             &err,
@@ -1469,6 +1454,10 @@ async fn a_row_over_the_ceiling_fails_the_download() {
 
 #[tokio::test]
 async fn a_bad_file_column_refuses_the_build_naming_it() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let pool = admin_pool(&fixture).await;
+    reset_portability_fixture(&pool, &fixture).await;
     let store = TempDir::new().expect("a store directory");
     let media_files = |file: PortabilityFile| {
         PortabilityList::new("d").query(
@@ -1477,21 +1466,28 @@ async fn a_bad_file_column_refuses_the_build_naming_it() {
         )
     };
     let err = refused(
-        unconnected_builder(media_files(PortabilityFile::new("content_id")), None),
+        catalog_only_builder(
+            &fixture,
+            media_files(PortabilityFile::new("content_id")),
+            None,
+        ),
         "files without a content store refuse",
-    );
+    )
+    .await;
     assert!(
         matches!(&err, BuildError::Portability { name, source: PortabilityError::NoContentStore }
             if name == "photos"),
         "the refusal names the query: {err}"
     );
     let err = refused(
-        unconnected_builder(
+        catalog_only_builder(
+            &fixture,
             media_files(PortabilityFile::new("owner").named_by("title")),
             Some(content_settings(store.path())),
         ),
         "a text column cannot hold a file id",
-    );
+    )
+    .await;
     assert!(
         matches!(&err, BuildError::Portability {
             source: PortabilityError::FileColumnType { column, .. }, ..
@@ -1499,12 +1495,14 @@ async fn a_bad_file_column_refuses_the_build_naming_it() {
         "the refusal names the column: {err}"
     );
     let err = refused(
-        unconnected_builder(
+        catalog_only_builder(
+            &fixture,
             media_files(PortabilityFile::new("content_id").named_by("caption")),
             Some(content_settings(store.path())),
         ),
         "a name column the query does not read refuses",
-    );
+    )
+    .await;
     assert!(
         matches!(&err, BuildError::Portability {
             source: PortabilityError::FileColumn { column }, ..
@@ -2052,7 +2050,6 @@ async fn end_person_revokes_the_persons_device_keys() {
     let pool = admin_pool(&fixture).await;
     reset_portability_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(&fixture).await;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -2112,7 +2109,7 @@ async fn end_person_fails_when_the_session_store_cannot_answer() {
 
     let (builder, _idp, _keys) = portability_builder(&fixture, record_list()).await;
     let parts = builder.build().await.expect("the deployment assembles");
-    exec(&pool, "DROP TABLE connetto_sessions CASCADE").await;
+    fixture.break_auth_store().await;
     let err = parts
         .handle
         .end_person(&connetto_test_harness::ids::user("alice"))
@@ -2135,7 +2132,6 @@ async fn end_person_fails_when_the_enrolments_cannot_be_read() {
     let pool = admin_pool(&fixture).await;
     reset_portability_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(&fixture).await;
     let session = live_session(&pool, "alice").await;
 
     let (builder, _idp, _keys) = portability_builder(&fixture, record_list()).await;
@@ -2145,7 +2141,7 @@ async fn end_person_fails_when_the_enrolments_cannot_be_read() {
         .build()
         .await
         .expect("the deployment with device identity assembles");
-    exec(&pool, "DROP TABLE connetto_device_enrolments CASCADE").await;
+    exec(&pool, "DROP TABLE device_enrolments CASCADE").await;
     let err = parts
         .handle
         .end_person(&connetto_test_harness::ids::user("alice"))

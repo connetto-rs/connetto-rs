@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use connetto_core::SessionId;
-use connetto_server::defaults::{ConnettoDefaults, connetto_sessions};
+use connetto_schema::login_sessions;
+use connetto_server::defaults::ConnettoDefaults;
 use connetto_server::{
     AuthConfig, AuthError, AuthHooks, CommittedNotice, DbAuthStore, EndCause, HookError,
-    HookFuture, NewBan, SessionsEnded, VerifiedClaims, pg_ban_store,
+    HookFuture, SessionsEnded, VerifiedClaims, pg_ban_store,
 };
 use connetto_test_harness::Fixture;
 use connetto_test_harness::ids;
@@ -38,7 +39,7 @@ struct EndingHooks {
 
 impl EndingHooks {
     /// The hooks and their committed notices.
-    fn channel() -> (Arc<Self>, mpsc::UnboundedReceiver<Notice<ConnettoDefaults>>) {
+    fn channel() -> (Arc<Self>, mpsc::UnboundedReceiver<Notice>) {
         let (told, notices) = Told::channel();
         (
             Arc::new(Self {
@@ -75,9 +76,12 @@ impl AuthHooks<ConnettoDefaults> for EndingHooks {
             ));
             assert_ne!(ended.sessions.len(), 0, "an end names its sessions");
             for session in ended.sessions {
-                let (owner, revoked): (rosetta_uuid::Uuid, bool) = connetto_sessions::table
-                    .find(session.as_uuid())
-                    .select((connetto_sessions::user_id, connetto_sessions::revoked))
+                let (owner, revoked): (rosetta_uuid::Uuid, bool) = login_sessions::table
+                    .find(rosetta_uuid::Uuid::from(*session.as_uuid()))
+                    .select((
+                        login_sessions::user_id,
+                        login_sessions::revoked_at.is_not_null(),
+                    ))
                     .first(transaction)
                     .await
                     .map_err(|error| HookError::Backend(error.to_string()))?;
@@ -106,18 +110,18 @@ impl AuthHooks<ConnettoDefaults> for EndingHooks {
         person: &'a rosetta_uuid::Uuid,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
-            use connetto_server::defaults::connetto_device_enrolments;
-            let live: i64 = connetto_sessions::table
-                .filter(connetto_sessions::user_id.eq(person))
-                .filter(connetto_sessions::revoked.eq(false))
+            use connetto_schema::device_enrolments;
+            let live: i64 = login_sessions::table
+                .filter(login_sessions::user_id.eq(person))
+                .filter(login_sessions::revoked_at.is_null())
                 .count()
                 .get_result(transaction)
                 .await
                 .map_err(|error| HookError::Backend(error.to_string()))?;
             assert_eq!(live, 0);
-            let live_keys: i64 = connetto_device_enrolments::table
-                .filter(connetto_device_enrolments::user_id.eq(person))
-                .filter(connetto_device_enrolments::revoked_at.is_null())
+            let live_keys: i64 = device_enrolments::table
+                .filter(device_enrolments::user_id.eq(person))
+                .filter(device_enrolments::revoked_at.is_null())
                 .count()
                 .get_result(transaction)
                 .await
@@ -130,7 +134,7 @@ impl AuthHooks<ConnettoDefaults> for EndingHooks {
         })
     }
 
-    fn committed(&self, notice: Notice<ConnettoDefaults>) {
+    fn committed(&self, notice: Notice) {
         self.told.committed(notice);
     }
 }
@@ -143,9 +147,7 @@ async fn provision(fixture: &Fixture) {
 }
 
 /// Receive exactly one committed event within the failure bound.
-async fn notice(
-    notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults>>,
-) -> Notice<ConnettoDefaults> {
+async fn notice(notices: &mut mpsc::UnboundedReceiver<Notice>) -> Notice {
     tokio::time::timeout(BOUND, notices.recv())
         .await
         .expect("event bound")
@@ -153,7 +155,7 @@ async fn notice(
 }
 
 /// Extract the session created by the preceding login.
-async fn signed_in(notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults>>) -> SessionId {
+async fn signed_in(notices: &mut mpsc::UnboundedReceiver<Notice>) -> SessionId {
     let CommittedNotice::SignedIn { session, .. } = notice(notices).await else {
         panic!("expected sign-in");
     };
@@ -162,7 +164,7 @@ async fn signed_in(notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults
 
 /// Assert one account's ended-session notice without depending on row order.
 async fn ended_notice(
-    notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults>>,
+    notices: &mut mpsc::UnboundedReceiver<Notice>,
     owner: &rosetta_uuid::Uuid,
     expected: &[SessionId],
     expected_cause: EndCause,
@@ -185,7 +187,6 @@ async fn ended_notice(
 enum ServicePath {
     Logout,
     OtherAccount,
-    Banned,
     Replayed,
 }
 
@@ -200,15 +201,6 @@ async fn service_path(path: ServicePath, cause: EndCause) {
         .await
         .expect("login");
     let session = signed_in(&mut notices).await;
-    if matches!(path, ServicePath::Banned) {
-        pg_ban_store::<ConnettoDefaults>()
-            .impose(
-                &mut fixture.admin().get().await.expect("owner connection"),
-                NewBan::starting_now(login.user_id, session, "test ban".to_owned(), None),
-            )
-            .await
-            .expect("ban");
-    }
     if matches!(path, ServicePath::Replayed) {
         service.refresh(&login.refresh_token).await.expect("rotate");
     }
@@ -217,9 +209,7 @@ async fn service_path(path: ServicePath, cause: EndCause) {
         let result = match path {
             ServicePath::Logout => service.logout(&login.refresh_token).await.map(|_| ()),
             ServicePath::OtherAccount => service.revoke(session).await,
-            ServicePath::Banned | ServicePath::Replayed => {
-                service.refresh(&login.refresh_token).await.map(|_| ())
-            }
+            ServicePath::Replayed => service.refresh(&login.refresh_token).await.map(|_| ()),
         };
         if refused {
             assert!(
@@ -230,7 +220,7 @@ async fn service_path(path: ServicePath, cause: EndCause) {
             assert!(notices.try_recv().is_err());
         } else {
             match path {
-                ServicePath::Banned | ServicePath::Replayed => assert!(result.is_err()),
+                ServicePath::Replayed => assert!(result.is_err()),
                 _ => result.expect("accepted end"),
             }
             assert!(!service.session_is_live(session).await.expect("session"));
@@ -253,11 +243,6 @@ async fn logout_is_transactional() {
 #[tokio::test]
 async fn another_accounts_cookie_revocation_is_transactional() {
     service_path(ServicePath::OtherAccount, EndCause::Revoked).await;
-}
-
-#[tokio::test]
-async fn banned_refresh_is_transactional() {
-    service_path(ServicePath::Banned, EndCause::Banned).await;
 }
 
 #[tokio::test]
@@ -313,28 +298,32 @@ async fn database_restore_ends_once_per_account_in_one_transaction() {
     assert!(notices.try_recv().is_err());
 }
 
-/// Enrol one device key per session in `sessions` for `owner`, straight into
-/// the enrolment table.
+/// Enrols one device key per session.
 async fn seed_devices(
     pool: &diesel_async::pooled_connection::bb8::Pool<AsyncPgConnection>,
     owner: &rosetta_uuid::Uuid,
     sessions: [SessionId; 2],
 ) {
-    use connetto_server::defaults::connetto_device_enrolments;
+    use connetto_core::device_cert::{AttestationLevel, KeyId};
+    use connetto_server::device_cert::{Enrolment, EnrolmentStore};
     let mut connection = pool.get().await.expect("owner connection");
-    for (key, session) in [1_u8, 2].into_iter().zip(sessions) {
-        diesel::insert_into(connetto_device_enrolments::table)
-            .values((
-                connetto_device_enrolments::key_id.eq(vec![key; 32]),
-                connetto_device_enrolments::user_id.eq(owner),
-                connetto_device_enrolments::session_id.eq(session.as_uuid()),
-                connetto_device_enrolments::enrolled_at.eq(diesel::dsl::now),
-                connetto_device_enrolments::last_seen.eq(diesel::dsl::now),
-                connetto_device_enrolments::public_key.eq(vec![key; 32]),
-                connetto_device_enrolments::attestation
-                    .eq(connetto_core::device_cert::AttestationLevel::Unproven.as_str()),
-            ))
-            .execute(&mut connection)
+    for (number, session) in [1_u8, 2].into_iter().zip(sessions) {
+        let public_key = vec![number; 32];
+        EnrolmentStore
+            .record(
+                &mut connection,
+                Enrolment {
+                    user: *owner,
+                    key: KeyId::of_public_key(&public_key),
+                    serial: *uuid::Uuid::new_v4().as_bytes(),
+                    issuer: KeyId::from_bytes([9; 32]),
+                    expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                    session,
+                    public_key,
+                    attestation: AttestationLevel::Unproven,
+                    bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
+                },
+            )
             .await
             .expect("seed device");
     }
@@ -352,7 +341,7 @@ enum HandlePath {
 async fn handle_path(path: HandlePath, cause: EndCause) {
     use super::enrolment::rooted_issuer;
     use super::lifecycle::{admin_pool, builder_over};
-    use connetto_server::defaults::connetto_device_enrolments;
+    use connetto_schema::device_enrolments;
     use connetto_server::device_cert::DeviceCertConfig;
     use connetto_test_harness::isolated_session_keyring;
     use connetto_test_harness::server_fixture::{PG_SERIAL, reset_fixture};
@@ -363,7 +352,6 @@ async fn handle_path(path: HandlePath, cause: EndCause) {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(&fixture).await;
     provision(&fixture).await;
     let (hooks, mut notices) = EndingHooks::channel();
     let (builder, _identity_provider, _keys) = builder_over(&fixture, 18080).await;
@@ -434,8 +422,8 @@ async fn handle_path(path: HandlePath, cause: EndCause) {
         if matches!(path, HandlePath::Erasure) {
             let live = count(
                 &fixture,
-                connetto_device_enrolments::table
-                    .filter(connetto_device_enrolments::revoked_at.is_null())
+                device_enrolments::table
+                    .filter(device_enrolments::revoked_at.is_null())
                     .count(),
             )
             .await;
@@ -458,7 +446,7 @@ async fn handle_path(path: HandlePath, cause: EndCause) {
 async fn assert_accepted(
     fixture: &Fixture,
     store: &DbAuthStore<ConnettoDefaults>,
-    notices: &mut mpsc::UnboundedReceiver<Notice<ConnettoDefaults>>,
+    notices: &mut mpsc::UnboundedReceiver<Notice>,
     owner: &rosetta_uuid::Uuid,
     sessions: [SessionId; 2],
     expected: &[SessionId],
@@ -527,10 +515,6 @@ async fn guard_ban_and_session_ends_share_the_transaction() {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    fixture.setup(&[
-        "DROP TABLE IF EXISTS connetto_bans",
-        "CREATE TABLE connetto_bans (user_id UUID PRIMARY KEY, session UUID NOT NULL, reason TEXT NOT NULL, banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
-    ]).await;
     provision(&fixture).await;
     let (hooks, mut notices) = EndingHooks::channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -577,9 +561,9 @@ async fn guard_ban_and_session_ends_share_the_transaction() {
         let mut connection = pool.get().await.expect("owner connection");
         let revoked: bool = tokio::time::timeout(
             BOUND,
-            connetto_sessions::table
-                .find(first.as_uuid())
-                .select(connetto_sessions::revoked)
+            login_sessions::table
+                .find(rosetta_uuid::Uuid::from(*first.as_uuid()))
+                .select(login_sessions::revoked_at.is_not_null())
                 .for_update()
                 .first(&mut connection),
         )
@@ -591,7 +575,7 @@ async fn guard_ban_and_session_ends_share_the_transaction() {
             store.session_is_live(second).await.expect("second session"),
             refused
         );
-        let ban = pg_ban_store::<ConnettoDefaults>()
+        let ban = pg_ban_store()
             .check(&mut connection, &owner)
             .await
             .expect("ban read");

@@ -48,8 +48,7 @@ use axum::routing::{get, post};
 use connetto_core::auth::CapabilitySubject;
 use connetto_demo_tools::users::DemoHooks;
 use connetto_server::builder::{
-    ContentSettings, Database, OidcProvider, ServerBuilder, ServerHandle, ServerSchema, StoreSpec,
-    TokenKeys,
+    ContentSettings, Database, OidcProvider, ServerBuilder, ServerHandle, StoreSpec, TokenKeys,
 };
 use connetto_server::{CookieSameSite, RuntimeWritableCatalog};
 use connetto_test_harness::stack::{
@@ -58,6 +57,7 @@ use connetto_test_harness::stack::{
     wait_for_tcp, wait_until_closed,
 };
 use connetto_test_harness::{Fixture, MockOauth, PUBLICATION, SLOT, with_user};
+use connetto_translate::Artifact;
 use diesel_async::AsyncPgConnection;
 use tokio::process::Command;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
@@ -74,7 +74,7 @@ const RESTART_PATH: &str = "/dev/restart";
 /// The longest outage a restart request may ask for, so a stray request cannot
 /// hold the stack down past a suite's deadline.
 const MAX_DOWN: Duration = Duration::from_secs(30);
-const BROWSER_PROVIDER: &str = "dev-idp";
+const BROWSER_PROVIDER: &str = "dev_idp";
 /// The port the wasm-bindgen-test runner's content server listens on unless
 /// `CONNETTO_STACK_PAGE_PORT` moves it, the origin the server lists for
 /// credentialed logins.
@@ -101,6 +101,7 @@ struct Services {
     envs: Vec<(String, String)>,
     addresses: Addresses,
     share: Arc<Share>,
+    _browser_home: tempfile::TempDir,
 }
 
 /// Every address one run binds and hands its suites, from its two ports. The
@@ -146,9 +147,10 @@ impl Addresses {
 /// restart rebuilds from the same deployment.
 struct ServerConfig {
     database: Database,
-    schema: ServerSchema,
+    artifact: Artifact,
     keys: TokenKeys,
     provider: OidcProvider,
+    provider_root: Option<Vec<u8>>,
     writable: RuntimeWritableCatalog,
     content: ContentSettings,
     page_origin: String,
@@ -157,26 +159,31 @@ struct ServerConfig {
 impl ServerConfig {
     /// The builder this deployment assembles, ready for `build()`.
     fn builder(&self) -> ServerBuilder {
-        ServerBuilder::new(
+        let builder = ServerBuilder::new(
             self.database.clone(),
-            self.schema.clone(),
+            self.artifact.clone(),
             self.keys.clone(),
-        )
-        .slot(SLOT)
-        .publication(PUBLICATION)
-        .slot_lag_watch(Duration::ZERO)
-        .oidc_providers(vec![self.provider.clone()])
-        .writable(self.writable.clone())
-        .content(Some(self.content.clone()))
-        // The suites' page is the only client of the login endpoints, and its
-        // runner picks a port this stack pins, so one listed origin suffices.
-        // The suites also walk the login with a `fetch`, and the browser presents
-        // `Origin: null` on every cross-origin redirect hop of that walk, so the
-        // callback hop is answered under that origin too. The cookies are
-        // `SameSite: Strict`, so a null-origin request carries none.
-        .cors_origins(vec![self.page_origin.clone(), "null".to_owned()])
-        .cookie_same_site(CookieSameSite::Strict)
-        .auth_hooks(Arc::new(DemoHooks))
+        );
+        let builder = match self.provider_root.as_deref() {
+            Some(root) => builder.identity_provider_root_certificate(root),
+            None => builder,
+        };
+        builder
+            .slot(SLOT)
+            .publication(PUBLICATION)
+            .slot_lag_watch(Duration::ZERO)
+            .oidc_providers(vec![self.provider.clone()])
+            .writable(self.writable.clone())
+            .content(Some(self.content.clone()))
+            // The suites' page is the only client of the login endpoints, and its
+            // runner picks a port this stack pins, so one listed origin suffices.
+            // The suites also walk the login with a `fetch`, and the browser presents
+            // `Origin: null` on every cross-origin redirect hop of that walk, so the
+            // callback hop is answered under that origin too. The cookies are
+            // `SameSite: Strict`, so a null-origin request carries none.
+            .cors_origins(vec![self.page_origin.clone(), "null".to_owned()])
+            .cookie_same_site(CookieSameSite::Strict)
+            .auth_hooks(Arc::new(DemoHooks))
     }
 }
 
@@ -233,17 +240,7 @@ impl InProcServer {
                         DEMO_DEPLOYMENT.reader_role,
                     ),
                 ),
-                schema: ServerSchema::new(
-                    DEMO_DEPLOYMENT.schema,
-                    DEMO_DEPLOYMENT.policies,
-                    DEMO_DEPLOYMENT.roles,
-                    DEMO_DEPLOYMENT.reader_role,
-                )
-                .with_core(if DEMO_DEPLOYMENT.core {
-                    connetto_schema::SQL
-                } else {
-                    ""
-                }),
+                artifact: DEMO_DEPLOYMENT.read_artifact()?,
                 keys: TokenKeys::from_pem(
                     fs::read(&keys.private)
                         .with_context(|| format!("reading {}", keys.private.display()))?,
@@ -255,6 +252,7 @@ impl InProcServer {
                         .idp
                         .oidc_config(BROWSER_PROVIDER, &services.addresses.callback),
                 ),
+                provider_root: services.idp.root_certificate().map(<[u8]>::to_vec),
                 writable: writable_catalog(DEMO_DEPLOYMENT.writable),
                 content,
                 page_origin: format!("http://{}", services.addresses.page_bind),
@@ -630,21 +628,11 @@ async fn prepare_services(server_bin: PathBuf, addresses: Addresses) -> Result<S
     let provisioned = provision(&DEMO_DEPLOYMENT, "connetto-browser-stack", None).await?;
     let share = seed_share(&provisioned.fixture, &provisioned.keys).await?;
     let idp = MockOauth::start().await;
-    let schema_file = repo_path(&["examples", "deployment", "schema.sql"])?;
-    let policies_file = repo_path(&["examples", "deployment", "policies.sql"])?;
 
     let mut envs = addresses.suite_env().to_vec();
     envs.extend(
         [
             ("CONNETTO_TEST_PROVIDER", BROWSER_PROVIDER.to_owned()),
-            (
-                "CONNETTO_TEST_PG_DDL_FILE",
-                schema_file.display().to_string(),
-            ),
-            (
-                "CONNETTO_TEST_PG_POLICIES_FILE",
-                policies_file.display().to_string(),
-            ),
             ("CONNETTO_SERVER_BIN", server_bin.display().to_string()),
         ]
         .map(|(key, value)| (key.to_owned(), value)),
@@ -653,6 +641,23 @@ async fn prepare_services(server_bin: PathBuf, addresses: Addresses) -> Result<S
     // single-port contract the in-process server builds from.
     envs.extend(provisioned.server_env(&DEMO_DEPLOYMENT, &addresses.bind, &addresses.base));
     envs.extend(idp.env_pairs(BROWSER_PROVIDER, &addresses.callback));
+    let browser_home = browser_trust(&envs).await?;
+    let original_home = std::env::var_os("HOME").context("HOME is unset")?;
+    for (variable, fallback) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+        let path = std::env::var_os(variable)
+            .map_or_else(|| Path::new(&original_home).join(fallback), PathBuf::from);
+        envs.push((variable.to_owned(), path.to_string_lossy().into_owned()));
+    }
+    for (variable, directory) in [
+        ("HOME", ""),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        let path = browser_home.path().join(directory);
+        fs::create_dir_all(&path)?;
+        envs.push((variable.to_owned(), path.to_string_lossy().into_owned()));
+    }
 
     Ok(Services {
         provisioned,
@@ -660,7 +665,53 @@ async fn prepare_services(server_bin: PathBuf, addresses: Addresses) -> Result<S
         envs,
         addresses,
         share: Arc::new(share),
+        _browser_home: browser_home,
     })
+}
+
+/// Imports the provider CA into the run's isolated Chromium trust database.
+async fn browser_trust(envs: &[(String, String)]) -> Result<tempfile::TempDir> {
+    let directory = repo_path(&["target", "browser-trust"])?;
+    fs::create_dir_all(&directory)?;
+    let home = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(directory)?;
+    let database = home.path().join(".pki/nssdb");
+    fs::create_dir_all(&database)?;
+    let database = format!("sql:{}", database.display());
+    let root = envs
+        .iter()
+        .find(|(name, _)| name == "CONNETTO_IDENTITY_PROVIDER_ROOT_CERTIFICATE")
+        .map(|(_, path)| path.as_str())
+        .context("the browser provider has no root certificate")?;
+    for arguments in [
+        &["-N", "--empty-password", "-d", database.as_str()][..],
+        &[
+            "-A",
+            "-d",
+            database.as_str(),
+            "-n",
+            "connetto identity provider",
+            "-t",
+            "C,,",
+            "-i",
+            root,
+        ][..],
+    ] {
+        let mut command = Command::new("certutil");
+        command.args(arguments).kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+            .await
+            .context("certutil exceeded its deadline")?
+            .context("starting certutil from libnss3-tools")?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "certutil failed with {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    Ok(home)
 }
 
 /// The verified-topology run, or with `run` false the build of the binary it runs.

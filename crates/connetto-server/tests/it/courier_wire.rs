@@ -922,7 +922,6 @@ async fn courier_over_socket(on: bool) -> (HandshakeAck, CourierAnswer, i64) {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(&fixture).await;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a listener");

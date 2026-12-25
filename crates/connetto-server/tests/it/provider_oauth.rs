@@ -17,6 +17,7 @@ use connetto_server::{
 use connetto_test_harness::server_fixture::{PG_SERIAL, reset_fixture};
 use connetto_test_harness::{
     ConnettoDefaults, Fixture, MOCK_OAUTH_CLIENT_ID, MOCK_OAUTH_CLIENT_SECRET, MockOauth,
+    loopback_tls_front,
 };
 use openidconnect::reqwest;
 use serde_json::json;
@@ -32,8 +33,20 @@ const ISSUER_LABEL: &str = "https://github.example";
 
 /// The mock's plain OAuth face, its user endpoint read for the numeric `id`.
 fn provider(idp: &MockOauth, user_url: String) -> OAuthProvider {
-    OAuthProvider::new(idp.oauth_config(PROVIDER, ISSUER_LABEL, CALLBACK, user_url, "/id"))
-        .expect("build the provider")
+    OAuthProvider::new_with_root_certificates(
+        idp.oauth_config(PROVIDER, ISSUER_LABEL, CALLBACK, user_url, "/id"),
+        &roots(idp, None),
+    )
+    .expect("build the provider")
+}
+
+/// The mock's root, with `extra` when a stand-in serves under another.
+fn roots(idp: &MockOauth, extra: Option<&[u8]>) -> Vec<Vec<u8>> {
+    idp.root_certificate()
+        .into_iter()
+        .chain(extra)
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 async fn router(
@@ -80,10 +93,7 @@ fn query_value(location: &str, key: &str) -> String {
 /// Sign in at the provider as `username` whose user endpoint reports `claims`,
 /// and answer the code the provider redirected back with.
 async fn authorize(authorize_url: &str, username: &str, claims: &serde_json::Value) -> String {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build the http client");
+    let client = connetto_test_harness::mock_oauth_http_client();
     let response = client
         .post(authorize_url)
         .form(&[("username", username), ("claims", &claims.to_string())])
@@ -275,7 +285,7 @@ async fn the_email_and_name_come_from_the_user_endpoint() {
 #[tokio::test]
 async fn a_provider_naming_no_email_signs_in_without_one() {
     let idp = MockOauth::start().await;
-    let provider = OAuthProvider::new(
+    let provider = OAuthProvider::new_with_root_certificates(
         OAuthProviderConfig::new(
             PROVIDER,
             MOCK_OAUTH_CLIENT_ID,
@@ -290,6 +300,10 @@ async fn a_provider_naming_no_email_signs_in_without_one() {
         )
         .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned()))
         .with_scopes(["openid"]),
+        &idp.root_certificate()
+            .map(<[u8]>::to_vec)
+            .into_iter()
+            .collect::<Vec<_>>(),
     )
     .expect("build the provider");
 
@@ -372,15 +386,17 @@ async fn log_in(
 async fn the_email_list_decides_the_email_and_never_the_login() {
     let idp = MockOauth::start().await;
     let (at, server) = stand_in().await;
+    let (front, root) = loopback_tls_front(&at.to_string()).await;
 
     for (list, expected) in [
         ("emails", Some("main@example.com")),
         ("forbidden", None),
         ("missing", None),
     ] {
-        let provider = OAuthProvider::new(
+        let provider = OAuthProvider::new_with_root_certificates(
             idp.oauth_config(PROVIDER, ISSUER_LABEL, CALLBACK, idp.user_url(), "/id")
-                .with_verified_email_list(format!("http://{at}/{list}")),
+                .with_verified_email_list(format!("https://{}/{list}", front.address())),
+            &roots(&idp, Some(&root)),
         )
         .expect("build the provider");
         let login = log_in(&provider, &json!({ "id": 583_231 }))
@@ -404,13 +420,22 @@ async fn a_user_endpoint_answering_nothing_usable_refuses_the_login() {
     let idp = MockOauth::start().await;
     let (at, server) = stand_in().await;
     let (cut_at, cut) = truncating().await;
+    let (front, root) = loopback_tls_front(&at.to_string()).await;
+    let (cut_front, _) = loopback_tls_front(&cut_at.to_string()).await;
 
     for (user_url, detail) in [
-        (format!("http://{at}/not-json"), "answered no JSON"),
-        ("http://127.0.0.1:1/user".to_owned(), "reading"),
-        (format!("http://{cut_at}/user"), "reading"),
+        (
+            format!("https://{}/not-json", front.address()),
+            "answered no JSON",
+        ),
+        ("https://127.0.0.1:1/user".to_owned(), "reading"),
+        (format!("https://{}/user", cut_front.address()), "reading"),
     ] {
-        let provider = provider(&idp, user_url.clone());
+        let provider = OAuthProvider::new_with_root_certificates(
+            idp.oauth_config(PROVIDER, ISSUER_LABEL, CALLBACK, user_url.clone(), "/id"),
+            &roots(&idp, Some(&root)),
+        )
+        .expect("build the provider");
         let refused = log_in(&provider, &json!({ "id": 583_231 }))
             .await
             .err()
@@ -493,16 +518,15 @@ async fn a_provider_handed_to_the_builder_serves_a_login() {
     let port = listener.local_addr().expect("local address").port();
     let base = format!("http://127.0.0.1:{port}");
     let (builder, idp, _keys) = builder_over(&fixture, port).await;
-    let github = OAuthProvider::new(idp.oauth_config(
+    let github = idp.oauth_config(
         PROVIDER,
         ISSUER_LABEL,
         &format!("{base}/auth/callback"),
         idp.user_url(),
         "/id",
-    ))
-    .expect("build the provider");
+    );
     let parts = builder
-        .identity_provider(Arc::new(github))
+        .oauth_provider(github)
         .build()
         .await
         .expect("the deployment assembles");
@@ -510,10 +534,7 @@ async fn a_provider_handed_to_the_builder_serves_a_login() {
     let http = tokio::spawn(async move { axum::serve(listener, parts.router).await });
     wait_ready(&base).await;
 
-    let agent = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build the http client");
+    let agent = connetto_test_harness::mock_oauth_http_client();
     let start = agent
         .get(format!("{base}/auth/login?provider={PROVIDER}"))
         .send()

@@ -54,19 +54,14 @@ async fn provider_tokens(
     pool: &Pool<AsyncPgConnection>,
     session: connetto_server::SessionId,
 ) -> i64 {
-    #[derive(QueryableByName)]
-    struct Count {
-        #[diesel(sql_type = diesel::sql_types::BigInt)]
-        n: i64,
-    }
-    let count: Count = diesel::sql_query(
-        "SELECT count(*) AS n FROM connetto_provider_tokens WHERE session_id = $1",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(session.as_uuid())
-    .get_result(&mut pool.get().await.expect("a connection"))
-    .await
-    .expect("count the provider tokens");
-    count.n
+    use connetto_schema::login_provider_tokens;
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+    login_provider_tokens::table
+        .filter(login_provider_tokens::id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())))
+        .count()
+        .get_result(&mut pool.get().await.expect("a connection"))
+        .await
+        .expect("count the provider tokens")
 }
 /// A server with device identity, serving on its own port, and the admin
 /// pool to read its tables.
@@ -90,7 +85,6 @@ async fn served(fixture: &Fixture) -> Served {
     let pool = admin_pool(fixture).await;
     reset_fixture(&pool, fixture).await;
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(fixture).await;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a listener");
@@ -233,7 +227,7 @@ async fn ending_a_device_entry_revokes_its_key_and_spares_the_others() {
         "a device entry closes as a revoked device, so the device deletes its replica"
     );
     let key_revoked: Revoked = diesel::sql_query(
-        "SELECT revoked_at IS NOT NULL AS revoked FROM connetto_device_enrolments WHERE key_id = $1",
+        "SELECT revoked_at IS NOT NULL AS revoked FROM device_enrolments WHERE id = $1",
     )
     .bind::<diesel::sql_types::Bytea, _>(key_id.as_bytes().to_vec())
     .get_result(&mut served.pool.get().await.expect("a connection"))
@@ -334,7 +328,7 @@ async fn ending_the_others_and_then_all_ends_sessions_and_revokes_no_key() {
     );
 
     let key_revoked: Revoked = diesel::sql_query(
-        "SELECT revoked_at IS NOT NULL AS revoked FROM connetto_device_enrolments WHERE key_id = $1",
+        "SELECT revoked_at IS NOT NULL AS revoked FROM device_enrolments WHERE id = $1",
     )
     .bind::<diesel::sql_types::Bytea, _>(
         KeyId::of_public_key(&key.subject_public_key_info())

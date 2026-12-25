@@ -16,7 +16,7 @@ use connetto_file_client::{
 };
 
 /// The OIDC provider the dev stack registers.
-pub const AUTH_PROVIDER: &str = "dev-idp";
+pub const AUTH_PROVIDER: &str = "dev_idp";
 /// The status line while the sign-in browser page opens.
 pub const SIGN_IN_OPEN: &str = "the browser page is open";
 /// How long the app may be away before it asks for Face ID, a fingerprint or

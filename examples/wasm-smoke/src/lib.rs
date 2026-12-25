@@ -339,7 +339,7 @@ pub mod workers {
         connetto_web::logging::init_console();
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-upstream", DEMO_QUERY)
-            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
+            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev_idp"))
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
@@ -366,7 +366,7 @@ pub mod workers {
                 "SELECT content_id FROM photos WHERE content_state = 'lost'",
                 "content_id",
             )
-            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
+            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev_idp"))
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
@@ -406,7 +406,7 @@ pub mod workers {
                 "content_id",
             )
             .with_share_keys(share_keys)
-            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
+            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev_idp"))
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
@@ -559,7 +559,7 @@ pub mod workers {
                 "content_id",
             )
             .with_connect_gate(PHOTO_CONNECT_CHANNEL)
-            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
+            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev_idp"))
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-auth.sqlite")
             .durable(DB_NAME)
@@ -582,7 +582,7 @@ pub mod workers {
         connetto_web::logging::init_console();
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-unlock-upstream", DEMO_QUERY)
-            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
+            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev_idp"))
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-unlock-auth.sqlite")
             .durable(UNLOCK_DB_NAME)
@@ -615,7 +615,7 @@ pub mod workers {
         });
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-gate-upstream", DEMO_QUERY)
-            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
+            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev_idp"))
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-gate-auth.sqlite")
             .durable(GATE_DB_NAME)
@@ -638,7 +638,7 @@ pub mod workers {
         connetto_web::logging::init_console();
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-gate-upstream", DEMO_QUERY)
-            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev-idp"))
+            .signed_in(connetto_client::Auth::new(crate::AUTH_BASE, "dev_idp"))
             .with_redirect_uri(crate::auth_landing())
             .with_auth_db_name("connetto-gate-auth.sqlite")
             .durable(GATE_DB_NAME)

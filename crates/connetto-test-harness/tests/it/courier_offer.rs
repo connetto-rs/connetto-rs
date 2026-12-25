@@ -20,12 +20,11 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
 
 use connetto_client::{ClientEvent, CourierCandidate, provisional::ProvisionalState};
-use connetto_schema_sync::connetto_sync_events;
+use connetto_schema_sync::{connetto_sync_event_writes, connetto_sync_events};
 use connetto_server::audit::SyncOp;
 use connetto_server::authn::identity::deterministic_uuid;
 use connetto_test_harness::stack::{
-    DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, provision_enrolment_tables,
-    spawn_server, wait_until_closed,
+    DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, spawn_server, wait_until_closed,
 };
 use connetto_test_harness::{MockOauth, isolated_session_keyring};
 use diesel::prelude::*;
@@ -97,7 +96,6 @@ async fn run_courier() {
     let provisioned = provision(&DEMO_DEPLOYMENT, "courier-offer", None)
         .await
         .expect("provision");
-    provision_enrolment_tables(&provisioned.fixture).await;
     let device_ca = demo_device_ca(SystemTime::now()).expect("the demo CA");
     let root = std::fs::read(&device_ca.root).expect("the demo root");
     let idp = MockOauth::start().await;
@@ -320,6 +318,10 @@ async fn run_courier() {
     let couriered: Vec<(Option<rosetta_uuid::Uuid>, Option<rosetta_uuid::Uuid>)> =
         diesel_async::RunQueryDsl::load(
             connetto_sync_events::table
+                .inner_join(
+                    connetto_sync_event_writes::table
+                        .on(connetto_sync_event_writes::id.eq(connetto_sync_events::id)),
+                )
                 .filter(connetto_sync_events::operation.eq(SyncOp::WriteCouriered))
                 .select((
                     connetto_sync_events::user_id,

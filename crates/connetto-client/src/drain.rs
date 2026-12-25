@@ -458,7 +458,7 @@ where
         if *held.leaf.identity().key().as_bytes() != key_id {
             return Ok(Some(crate::issue_request()));
         }
-        let standing = crate::enrolment::Standing::of(Some(&held), std::time::SystemTime::now());
+        let standing = crate::enrolment::Standing::of(Some(&held), (self.device_clock)());
         let bindable = self.writer_keys.is_some()
             && matches!(
                 standing,

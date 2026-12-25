@@ -22,8 +22,8 @@ connetto-core = { workspace = true, features = [
   "device-cert",
 ] }
 connetto-server = { path = "../../crates/connetto-server", features = ["test-seams"] }
-# connetto-schema's core SQL, which every demo replica holds beneath its tables.
-connetto-schema = { workspace = true }
+# The artifact the browser stack's in-process server serves.
+connetto-translate = { workspace = true }
 connetto-client = { path = "../../crates/connetto-client", features = ["peer"] }
 connetto-file-core = { path = "../../crates/connetto-file-core" }
 connetto-file-server = { path = "../../crates/connetto-file-server" }
@@ -50,8 +50,6 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "serde"] }
 parking_lot = "0.12"
-
-[dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]

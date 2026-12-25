@@ -1,46 +1,57 @@
-//! The auth store: identity mapping, connetto's sessions, and the rotating
-//! refresh tokens, held in Postgres through typed diesel queries over the
-//! deployment's [`ConnettoStoreSchema`](crate::authn::schema::ConnettoStoreSchema).
-//! See `docs/architecture/11-authentication.md`.
-//!
-//! The refresh token is `"<session_id>.<secret>"`. Only the SHA-256 of the
-//! secret is stored, and every rotation replaces it. A presented secret whose
-//! hash is not the current one is treated as reuse of a rotated-out token
-//! (theft) and revokes the session.
+//! Sessions and rotating refresh credentials through the core account service.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use connetto_core::SessionId;
 use connetto_core::auth::AuthContext;
+use connetto_schema::authz_login_refresh::LoginRefresh;
+use connetto_schema::login_provider_tokens_model::{
+    GetLoginProviderTokenAccessToken as _, GetLoginProviderTokenExpiresAt as _,
+    GetLoginProviderTokenRefreshToken as _, GetLoginProviderTokenTokenIssuer as _,
+    LoginProviderToken,
+};
+use connetto_schema::login_sessions_model::{
+    GetLoginSessionAbsoluteDeadline as _, GetLoginSessionCurrentRefreshHash as _,
+    GetLoginSessionIdleDeadline as _, GetLoginSessionRevokedAt as _, GetLoginSessionUserId as _,
+    LoginSession,
+};
+use diesel::OptionalExtension as _;
+use diesel_async::pooled_connection::bb8::Pool;
+use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
+use futures_util::TryStreamExt as _;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::authn::hooks::HookError;
-use crate::authn::identity::VerifiedClaims;
-use crate::ban::BanError;
+use super::hooks::{AuthHooks, CommittedNotice, EndCause, HookError, SessionsEnded, SignedIn};
+use super::identity::VerifiedClaims;
+use super::provider::{RetainedProviderToken, StoredProviderToken};
+use super::schema::{self, SessionRecord, identifier, instant, interval, session_id};
+use super::token::RefreshLifetimes;
+use crate::ban::{BanError, BanStore, lock_account};
+use crate::capability::{ServiceRole, act_as, reset_role};
+use crate::schema::ConnettoSchema;
 
-/// A caller identity resolved from a verified credential, ready to mint a
-/// session for. Human-readable fields never serve as identity: only the
-/// issuer and subject do, per the identity-mapping rule.
+/// The verified provider identity used to resolve an account.
 #[derive(Debug, Clone)]
 pub struct ResolvedIdentity {
-    /// The `iss` claim of the credential the identity was verified from.
+    /// The verified issuer.
     pub issuer: String,
-    /// The `sub` claim, locally unique within the issuer.
+    /// The issuer-local subject.
     pub subject: String,
-    /// The verified `email` claim, if the provider asserted one.
+    /// The verified email address.
     pub email: Option<String>,
-    /// The `name` claim, if present.
+    /// The provider's display name.
     pub name: Option<String>,
-    /// The `amr` claim: the authentication methods used.
+    /// The authentication methods used.
     pub amr: Vec<String>,
-    /// The `acr` claim: the authentication context class reference.
+    /// The authentication context class.
     pub acr: Option<String>,
 }
 
 impl ResolvedIdentity {
-    /// The verified provider claims to hand
-    /// [`AuthHooks::user_for`](crate::authn::hooks::AuthHooks::user_for).
+    /// Build the verified claims supplied to the account hook.
     #[must_use]
     pub fn verified_claims(&self) -> VerifiedClaims {
         VerifiedClaims {
@@ -54,81 +65,63 @@ impl ResolvedIdentity {
     }
 }
 
-/// Where a sign-in came from, beside the identity it verified: the
-/// configured provider it came through and the application's description of
-/// it.
+/// The configured provider that verified a sign-in.
 #[derive(Debug, Clone)]
-pub struct SessionOrigin<Desc> {
-    /// The configured provider name, such as `google`.
+pub struct SessionOrigin {
+    /// The configured provider name.
     pub provider: String,
-    /// The application's description, which its describe callback returned.
-    pub description: Desc,
 }
 
-/// A newly minted session: its id, the identity it carries, and the first
-/// refresh token to hand the client.
+/// A new session and its first refresh credential.
 #[derive(Debug, Clone)]
 pub struct IssuedSession {
-    /// The connetto-minted session id, named by the access token's `sid`.
+    /// The session identifier.
     pub session_id: SessionId,
-    /// The identity the session's access tokens carry.
+    /// The account carried by access tokens.
     pub context: AuthContext,
-    /// The refresh token to hand the client. Presented back to rotate.
+    /// The initial refresh token.
     pub refresh_token: String,
-    /// When this session stops being refreshable if never used again: the
-    /// smaller of the idle deadline and the absolute ceiling. The client
-    /// keeps it to warn before an offline session lapses with unsynced data.
+    /// The earlier of the idle and absolute deadlines.
     pub session_expires_at: SystemTime,
-    /// When the session began, by the store's clock.
+    /// The database creation time.
     pub created_at: SystemTime,
 }
 
-/// The result of a successful refresh: the rotated token plus the identity to
-/// mint the new access token from.
+/// A rotated refresh credential and its account.
 #[derive(Debug, Clone)]
 pub struct RefreshOutcome {
-    /// The session that was refreshed.
+    /// The refreshed session.
     pub session_id: SessionId,
-    /// The identity to mint the new access token from.
+    /// The account carried by access tokens.
     pub context: AuthContext,
-    /// The rotated refresh token, replacing the presented one.
+    /// The replacement refresh token.
     pub refresh_token: String,
-    /// When this session stops being refreshable if never used again, the
-    /// smaller of the (freshly slid) idle deadline and the absolute ceiling.
+    /// The earlier of the idle and absolute deadlines.
     pub session_expires_at: SystemTime,
 }
 
-/// Failure surfaced by a [`DbAuthStore`].
+/// A refused authentication operation or storage failure.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthStoreError {
-    /// No session matched, or the presented token was malformed.
+    /// The session is unknown, revoked or malformed.
     #[error("no such session")]
     NotFound,
-    /// The refresh token is past its idle window or absolute ceiling.
+    /// A session deadline has passed.
     #[error("refresh token expired")]
     Expired,
-    /// A rotated-out refresh token was presented for a live session. The
-    /// session was revoked as a theft response.
-    ///
-    /// It names the session so the layer holding the revocation observer can
-    /// close whatever connection that session still has open. Without the id
-    /// the theft response could only refuse the next handshake, leaving the
-    /// live socket streaming, which is the opposite of what a stolen
-    /// credential warrants.
+    /// A rotated-out credential revoked its session.
     #[error("refresh token reuse detected, session revoked")]
     Reuse {
-        /// The session the replayed token named, now revoked.
+        /// The revoked session.
         session_id: SessionId,
     },
-    /// The application's hook refused the sign-in or failed, which rolled it
-    /// back.
+    /// An application hook refused the transaction.
     #[error(transparent)]
     Hook(#[from] HookError),
-    /// The identity is banned, read inside the sign-in's transaction.
+    /// The account is blocked.
     #[error("the identity is banned")]
     Banned,
-    /// The ban list could not be read, so the sign-in is refused rather than
-    /// let through.
+    /// The ban list could not be read.
     #[error("the ban list could not be read: {0}")]
     BanList(#[from] BanError),
     /// The backing store failed.
@@ -137,12 +130,17 @@ pub enum AuthStoreError {
 }
 
 impl From<diesel::result::Error> for AuthStoreError {
-    fn from(err: diesel::result::Error) -> Self {
-        Self::Backend(err.to_string())
+    fn from(error: diesel::result::Error) -> Self {
+        backend(error)
     }
 }
 
-/// A fresh 256-bit refresh secret as hex.
+/// Convert a backend failure to the public error.
+fn backend(error: impl core::fmt::Display) -> AuthStoreError {
+    AuthStoreError::Backend(error.to_string())
+}
+
+/// Generate a fresh refresh secret.
 fn new_refresh_secret() -> String {
     format!(
         "{}{}",
@@ -151,698 +149,753 @@ fn new_refresh_secret() -> String {
     )
 }
 
-/// SHA-256 of a refresh secret, the only form stored.
+/// Hash a refresh secret for storage.
 fn hash_secret(secret: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(secret.as_bytes());
-    hasher.finalize().into()
+    Sha256::digest(secret.as_bytes()).into()
 }
 
-/// Constant-time equality of two refresh-secret hashes, so the comparison
-/// cannot leak how many leading bytes matched through timing.
-fn hashes_match(a: &[u8], b: &[u8]) -> bool {
+/// Compare refresh hashes without a data-dependent early exit.
+fn hashes_match(presented: &[u8], stored: &[u8]) -> bool {
     use subtle::ConstantTimeEq as _;
-    a.ct_eq(b).into()
+    presented.ct_eq(stored).into()
 }
 
-/// Mint a fresh session id. connetto-core carries no random number generator,
-/// so the randomness belongs here, at the login that owns the session.
-fn new_session_id() -> SessionId {
-    SessionId::from_uuid(Uuid::new_v4())
+/// Encode a refresh credential for the wire.
+fn format_refresh(session: SessionId, secret: &str) -> String {
+    format!("{session}.{secret}")
 }
 
-/// Assemble the wire refresh token from a session id and secret.
-///
-/// One of the two sanctioned textual edges for a session id (the other is the
-/// JWT `sid` claim). Everywhere else it moves as bytes.
-fn format_refresh(session_id: SessionId, secret: &str) -> String {
-    format!("{session_id}.{secret}")
-}
-
-/// Split a wire refresh token into its session id and secret.
-///
-/// A malformed id half is not found rather than an error shape of its own: a
-/// caller may present anything here, and an unparseable id names no session.
+/// Decode a wire refresh credential.
 pub(crate) fn split_refresh(token: &str) -> Option<(SessionId, &str)> {
-    let (id, secret) = token.split_once('.')?;
-    Some((id.parse().ok()?, secret))
+    let (identifier, secret) = token.split_once('.')?;
+    Some((identifier.parse().ok()?, secret))
 }
 
-pub use db::DbAuthStore;
+/// Judge a stored session against the transaction's database clock.
+fn live(session: &LoginSession, now: schema::Instant) -> Result<bool, AuthStoreError> {
+    let now = SystemTime::from(now);
+    Ok(session.revoked_at().is_none()
+        && instant(*session.idle_deadline())? > now
+        && instant(*session.absolute_deadline())? > now)
+}
 
-mod db {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
+/// Read the earlier session deadline.
+fn expiry(session: &LoginSession) -> Result<SystemTime, AuthStoreError> {
+    Ok(instant(
+        *session.idle_deadline().min(session.absolute_deadline()),
+    )?)
+}
 
-    use connetto_core::SessionId;
-    use connetto_core::auth::AuthContext;
-    use diesel_async::pooled_connection::bb8::Pool;
-    use diesel_async::{AsyncConnection, AsyncPgConnection};
+/// The core account store with deployment hooks and push cleanup.
+pub struct DbAuthStore<D: ConnettoSchema> {
+    pool: Pool<AsyncPgConnection>,
+    lifetimes: RefreshLifetimes,
+    hooks: Arc<dyn AuthHooks<D>>,
+    push: bool,
+}
 
-    use super::{
-        AuthStoreError, IssuedSession, RefreshOutcome, ResolvedIdentity, SessionOrigin,
-        format_refresh, hash_secret, hashes_match, new_refresh_secret, new_session_id,
-        split_refresh,
-    };
-    use crate::authn::hooks::{AuthHooks, CommittedNotice, EndCause, SessionsEnded, SignedIn};
-    use crate::authn::provider::RetainedProviderToken;
-    use crate::authn::schema::{
-        ConnettoStoreSchema, Desc, NewSession, SessionRecord, SessionRow, SessionStamps,
-    };
-    use crate::authn::token::RefreshLifetimes;
-    use crate::ban::{BanStore, lock_account};
-    use crate::schema::ConnettoSchema;
-
-    /// The Postgres auth store, generic over the deployment's schema. Durable
-    /// across restart and the only variant a promoted standby carries.
-    pub struct DbAuthStore<D: ConnettoSchema> {
+impl<D: ConnettoSchema> DbAuthStore<D> {
+    /// Build an account store over its login pool and application hooks.
+    #[must_use]
+    pub fn new(
         pool: Pool<AsyncPgConnection>,
         lifetimes: RefreshLifetimes,
         hooks: Arc<dyn AuthHooks<D>>,
-        push: bool,
+    ) -> Self {
+        Self {
+            pool,
+            lifetimes,
+            hooks,
+            push: false,
+        }
     }
 
-    impl<D: ConnettoSchema> DbAuthStore<D> {
-        /// Build over a connection pool, running the application's `hooks`
-        /// inside the transactions that record its auth events.
-        #[must_use]
-        pub fn new(
-            pool: Pool<AsyncPgConnection>,
-            lifetimes: RefreshLifetimes,
-            hooks: Arc<dyn AuthHooks<D>>,
-        ) -> Self {
-            Self {
-                pool,
-                lifetimes,
-                hooks,
-                push: false,
-            }
-        }
+    /// Enable push-binding cleanup when sessions end.
+    #[must_use]
+    pub fn with_push(mut self, enabled: bool) -> Self {
+        self.push = enabled;
+        self
+    }
 
-        /// Deletes push bindings in every session-ending transaction when enabled.
-        #[must_use]
-        pub fn with_push(mut self, enabled: bool) -> Self {
-            self.push = enabled;
-            self
-        }
+    /// Return the application's transactional hooks.
+    #[must_use]
+    pub fn hooks(&self) -> &dyn AuthHooks<D> {
+        &*self.hooks
+    }
 
-        /// The application's hooks, which a caller tells once an event's
-        /// transaction committed.
-        #[must_use]
-        pub fn hooks(&self) -> &dyn AuthHooks<D> {
-            &*self.hooks
-        }
+    /// Return the pool for operations spanning application tables.
+    pub(crate) fn pool(&self) -> &Pool<AsyncPgConnection> {
+        &self.pool
+    }
 
-        /// The owner pool the store's transactions run on, for a caller that
-        /// owns a transaction spanning the store and its own tables.
-        pub(crate) fn pool(&self) -> &Pool<AsyncPgConnection> {
-            &self.pool
+    /// Clean up push bindings and notify hooks for sessions already revoked by core.
+    pub(crate) async fn ended_in(
+        &self,
+        connection: &mut AsyncPgConnection,
+        user: &rosetta_uuid::Uuid,
+        sessions: &[SessionId],
+        cause: EndCause,
+    ) -> Result<(), AuthStoreError> {
+        if sessions.is_empty() {
+            return Ok(());
         }
-
-        /// Delete the retained provider tokens of `sessions`, which were just
-        /// revoked in the same transaction (R105 decision 5).
-        async fn forget(
-            conn: &mut AsyncPgConnection,
-            sessions: Vec<SessionId>,
-        ) -> Result<(), AuthStoreError> {
-            <D::Auth as ConnettoStoreSchema>::forget_provider_tokens(conn, sessions)
-                .await
-                .map_err(backend)
+        if self.push {
+            <D::Push as crate::push::ConnettoPushSchema>::forget(connection, sessions).await?;
         }
+        self.hooks
+            .sessions_ended(
+                connection,
+                &SessionsEnded {
+                    user_id: user,
+                    sessions,
+                    cause,
+                },
+            )
+            .await?;
+        Ok(())
+    }
 
-        /// Finish ending `sessions` of `user` inside the transaction that
-        /// revoked them: forget their provider tokens and run
-        /// [`sessions_ended`](AuthHooks::sessions_ended). Nothing when no
-        /// session ended.
-        async fn ended_in(
-            &self,
-            conn: &mut AsyncPgConnection,
-            user: &rosetta_uuid::Uuid,
-            sessions: &[SessionId],
-            cause: EndCause,
-        ) -> Result<(), AuthStoreError> {
-            if sessions.is_empty() {
-                return Ok(());
-            }
-            Self::forget(conn, sessions.to_vec()).await?;
-            if self.push {
-                <D::Push as crate::push::ConnettoPushSchema>::forget(conn, sessions)
-                    .await
-                    .map_err(backend)?;
-            }
-            self.hooks
-                .sessions_ended(
-                    conn,
-                    &SessionsEnded {
-                        user_id: user,
-                        sessions,
-                        cause,
-                    },
-                )
-                .await?;
-            Ok(())
-        }
+    /// Complete a device revocation whose session core already ended.
+    pub(crate) async fn device_ended_in(
+        &self,
+        connection: &mut AsyncPgConnection,
+        user: &rosetta_uuid::Uuid,
+        session: SessionId,
+    ) -> Result<(), AuthStoreError> {
+        self.ended_in(connection, user, &[session], EndCause::Revoked)
+            .await
+    }
 
-        /// Tell [`committed`](AuthHooks::committed) that `sessions` of `user`
-        /// ended, once their transaction committed. Nothing when none did.
-        pub(crate) fn tell_ended(
-            &self,
-            user: &rosetta_uuid::Uuid,
-            sessions: &[SessionId],
-            cause: EndCause,
-        ) {
-            if sessions.is_empty() {
-                return;
-            }
+    /// Deliver the post-commit notice for ended sessions.
+    pub(crate) fn tell_ended(
+        &self,
+        user: &rosetta_uuid::Uuid,
+        sessions: &[SessionId],
+        cause: EndCause,
+    ) {
+        if !sessions.is_empty() {
             self.hooks.committed(CommittedNotice::SessionsEnded {
                 user_id: *user,
                 sessions: sessions.to_vec(),
                 cause,
             });
         }
-
-        /// Revoke every live session of `user` but `keep` on `conn`, inside
-        /// the caller's transaction, running
-        /// [`sessions_ended`](AuthHooks::sessions_ended) with `cause`.
-        /// Answers the sessions it revoked, which the caller tells
-        /// [`tell_ended`](Self::tell_ended) once it commits.
-        pub(crate) async fn end_all_of_in(
-            &self,
-            conn: &mut AsyncPgConnection,
-            user: &rosetta_uuid::Uuid,
-            keep: Option<SessionId>,
-            cause: EndCause,
-        ) -> Result<Vec<SessionId>, AuthStoreError> {
-            let ended = <D::Auth as ConnettoStoreSchema>::end_all_of(conn, *user, keep)
-                .await
-                .map_err(backend)?;
-            self.ended_in(conn, user, &ended, cause).await?;
-            Ok(ended)
-        }
-
-        /// End `user`'s live session `session` on `conn`, inside the caller's
-        /// transaction, running [`sessions_ended`](AuthHooks::sessions_ended)
-        /// with `cause`. Answers whether it was `user`'s and live, which the
-        /// caller tells [`tell_ended`](Self::tell_ended) once it commits.
-        pub(crate) async fn end_owned_in(
-            &self,
-            conn: &mut AsyncPgConnection,
-            user: &rosetta_uuid::Uuid,
-            session: SessionId,
-            cause: EndCause,
-        ) -> Result<bool, AuthStoreError> {
-            let ended = <D::Auth as ConnettoStoreSchema>::end_owned(conn, *user, session)
-                .await
-                .map_err(backend)?;
-            if ended {
-                self.ended_in(conn, user, &[session], cause).await?;
-            }
-            Ok(ended)
-        }
-
-        /// Revoke `session` on `conn` when it is not yet, inside the caller's
-        /// transaction, running [`sessions_ended`](AuthHooks::sessions_ended)
-        /// with `cause`. Answers its account when it was live, which the
-        /// caller tells [`tell_ended`](Self::tell_ended) once it commits.
-        pub(crate) async fn revoke_in(
-            &self,
-            conn: &mut AsyncPgConnection,
-            session: SessionId,
-            cause: EndCause,
-        ) -> Result<Option<rosetta_uuid::Uuid>, AuthStoreError> {
-            let user = <D::Auth as ConnettoStoreSchema>::revoke_update(conn, session)
-                .await
-                .map_err(backend)?;
-            if let Some(user) = &user {
-                self.ended_in(conn, user, &[session], cause).await?;
-            }
-            Ok(user)
-        }
     }
 
-    fn backend<E: core::fmt::Display>(err: E) -> AuthStoreError {
-        AuthStoreError::Backend(err.to_string())
+    /// End an account's sessions inside the caller's transaction.
+    pub(crate) async fn end_all_of_in(
+        &self,
+        connection: &mut AsyncPgConnection,
+        user: &rosetta_uuid::Uuid,
+        keep: Option<SessionId>,
+        cause: EndCause,
+    ) -> Result<Vec<SessionId>, AuthStoreError> {
+        let live = Self::live_sessions_in(connection, user)
+            .await?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        act_as(connection, ServiceRole::Account).await?;
+        // Core also revokes lapsed sessions, which were never live to end.
+        let sessions = diesel::select(schema::revoke_login_sessions(*user, keep.map(identifier)))
+            .load_stream::<rosetta_uuid::Uuid>(connection)
+            .await?
+            .map_ok(session_id)
+            .try_filter(|session| std::future::ready(live.contains(session)))
+            .try_collect::<Vec<_>>()
+            .await?;
+        reset_role(connection).await?;
+        self.ended_in(connection, user, &sessions, cause).await?;
+        Ok(sessions)
     }
 
-    impl<D: ConnettoSchema> DbAuthStore<D> {
-        /// The description every session carries when the deployment declares
-        /// none, `None` when a describe callback must supply one.
-        #[must_use]
-        pub fn undescribed() -> Option<Desc<D>> {
-            <D::Auth as ConnettoStoreSchema>::undescribed()
-        }
+    /// The account's unrevoked and unexpired sessions, read in the caller's
+    /// transaction.
+    pub(crate) async fn live_sessions_in(
+        connection: &mut AsyncPgConnection,
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<SessionId>, AuthStoreError> {
+        act_as(connection, ServiceRole::Account).await?;
+        let live = diesel::select(schema::login_sessions_of(*user))
+            .load_stream::<schema::SessionRow>(connection)
+            .await?
+            .and_then(async |row| {
+                schema::model::<connetto_schema::login_sessions::SqlType, LoginSession>(row)
+                    .map(|session| session_id(*diesel::Identifiable::id(&session)))
+            })
+            .try_collect::<Vec<_>>()
+            .await?;
+        reset_role(connection).await?;
+        Ok(live)
+    }
 
-        /// Sign `identity` in as one transaction: the application's
-        /// [`user_for`](AuthHooks::user_for) answers the user id, the account's
-        /// lock is taken, `bans` is read, the session row and `retained` are
-        /// written, and [`signed_in`](AuthHooks::signed_in) runs. Any error
-        /// rolls every write back, the hooks' own included.
-        ///
-        /// Answers the session with its first refresh token, and its row.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Hook`] when a hook refuses or fails,
-        /// [`AuthStoreError::Banned`] when `bans` holds a ban that applies,
-        /// [`AuthStoreError::BanList`] when it cannot be read, and
-        /// [`AuthStoreError::Backend`] when a write fails.
-        pub async fn sign_in(
-            &self,
-            identity: &ResolvedIdentity,
-            origin: SessionOrigin<Desc<D>>,
-            retained: Option<&RetainedProviderToken>,
-            bans: Option<&dyn BanStore>,
-        ) -> Result<(IssuedSession, SessionRecord<Desc<D>>), AuthStoreError> {
-            let claims = &identity.verified_claims();
-            let secret = new_refresh_secret();
-            let current_refresh_hash = hash_secret(&secret).to_vec();
-            let session_id = new_session_id();
-            let hooks = &*self.hooks;
-            let lifetimes = &self.lifetimes;
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            let (record, expires_at) = conn
-                .transaction::<_, AuthStoreError, _>(async move |conn| {
-                    let user_id = hooks.user_for(conn, claims).await?;
-                    lock_account(conn, &user_id).await?;
-                    if let Some(bans) = bans
-                        && bans
-                            .check(conn, &user_id)
-                            .await?
-                            .is_some_and(|ban| ban.applies)
-                    {
-                        return Err(AuthStoreError::Banned);
+    /// Revoke a session and check its owner under the revocation's lock.
+    async fn end_in(
+        &self,
+        connection: &mut AsyncPgConnection,
+        session: SessionId,
+        owner: Option<&rosetta_uuid::Uuid>,
+        cause: EndCause,
+    ) -> Result<Option<rosetta_uuid::Uuid>, AuthStoreError> {
+        let result = connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let changed = diesel::select(schema::revoke_login_session(identifier(session)))
+                    .get_result::<bool>(connection)
+                    .await?;
+                let user = if changed {
+                    let row = schema::session(connection, session)
+                        .await?
+                        .ok_or(AuthStoreError::NotFound)?;
+                    if owner.is_some_and(|owner| row.user_id() != owner) {
+                        return Err(AuthStoreError::NotFound);
                     }
-                    // The creation time and the deadlines are stamped by the
-                    // database's clock, not this process's (chapter 21).
-                    let SessionStamps {
-                        created_at,
-                        idle_deadline,
-                        absolute_deadline,
-                    } = <D::Auth as ConnettoStoreSchema>::new_session(
-                        conn,
-                        NewSession {
-                            session_id,
-                            user_id,
-                            current_refresh_hash,
-                            idle_window: lifetimes.idle_window(),
-                            absolute_ceiling: lifetimes.absolute_ceiling(),
-                            provider: origin.provider.clone(),
-                            issuer: identity.issuer.clone(),
-                            description: origin.description.clone(),
+                    Some(*row.user_id())
+                } else {
+                    None
+                };
+                reset_role(connection).await?;
+                if let Some(user) = &user {
+                    self.ended_in(connection, user, &[session], cause).await?;
+                }
+                Ok(user)
+            })
+            .await;
+        match result {
+            Err(AuthStoreError::NotFound) => Ok(None),
+            result => result,
+        }
+    }
+
+    /// End a session only when its locked owner matches the caller.
+    pub(crate) async fn end_owned_in(
+        &self,
+        connection: &mut AsyncPgConnection,
+        user: &rosetta_uuid::Uuid,
+        session: SessionId,
+        cause: EndCause,
+    ) -> Result<bool, AuthStoreError> {
+        Ok(self
+            .end_in(connection, session, Some(user), cause)
+            .await?
+            .is_some())
+    }
+
+    /// End a session inside the caller's transaction.
+    pub(crate) async fn revoke_in(
+        &self,
+        connection: &mut AsyncPgConnection,
+        session: SessionId,
+        cause: EndCause,
+    ) -> Result<Option<rosetta_uuid::Uuid>, AuthStoreError> {
+        self.end_in(connection, session, None, cause).await
+    }
+
+    /// Read a session record inside the caller's transaction.
+    pub(crate) async fn session_record_in(
+        connection: &mut AsyncPgConnection,
+        session: SessionId,
+    ) -> Result<Option<SessionRecord>, AuthStoreError> {
+        connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let record = schema::session(connection, session)
+                    .await?
+                    .as_ref()
+                    .map(schema::record)
+                    .transpose()?;
+                reset_role(connection).await?;
+                Ok(record)
+            })
+            .await
+    }
+
+    /// Read session liveness without extending its lifetime.
+    pub(crate) async fn session_live_in(
+        connection: &mut AsyncPgConnection,
+        session: SessionId,
+    ) -> Result<bool, AuthStoreError> {
+        connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let row = diesel::select((
+                    schema::login_session(identifier(session)),
+                    schema::database_now(),
+                ))
+                .get_result::<(schema::SessionRow, schema::Instant)>(connection)
+                .await
+                .optional()?;
+                let alive = match row {
+                    Some((row, now)) => live(
+                        &schema::model::<connetto_schema::login_sessions::SqlType, LoginSession>(
+                            row,
+                        )?,
+                        now,
+                    )?,
+                    None => false,
+                };
+                reset_role(connection).await?;
+                Ok(alive)
+            })
+            .await
+    }
+
+    /// Check session liveness while retaining its lock in the caller's transaction.
+    pub(crate) async fn locked_session_live_in(
+        connection: &mut AsyncPgConnection,
+        session: SessionId,
+    ) -> Result<bool, AuthStoreError> {
+        connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let alive = diesel::select(schema::lock_login_session(identifier(session)))
+                    .get_result::<bool>(connection)
+                    .await?;
+                reset_role(connection).await?;
+                Ok(alive)
+            })
+            .await
+    }
+
+    /// Create a session and run the sign-in hook in one transaction.
+    ///
+    /// # Errors
+    /// Returns an error when the account, service or application hook refuses the sign-in.
+    pub async fn sign_in(
+        &self,
+        identity: &ResolvedIdentity,
+        origin: SessionOrigin,
+        retained: Option<&RetainedProviderToken>,
+        bans: Option<&dyn BanStore>,
+    ) -> Result<(IssuedSession, SessionRecord), AuthStoreError> {
+        let claims = identity.verified_claims();
+        let secret = new_refresh_secret();
+        let current_refresh_hash = hash_secret(&secret);
+        let session = SessionId::from_uuid(Uuid::new_v4());
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        let (record, expires_at) = connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                let user = self.hooks.user_for(connection, &claims).await?;
+                lock_account(connection, &user).await?;
+                if let Some(bans) = bans
+                    && bans
+                        .check(connection, &user)
+                        .await?
+                        .is_some_and(|ban| ban.applies)
+                {
+                    return Err(AuthStoreError::Banned);
+                }
+                act_as(connection, ServiceRole::Account).await?;
+                diesel::select(schema::create_login_session(
+                    identifier(session),
+                    user,
+                    current_refresh_hash.as_slice(),
+                    schema::deadline(
+                        schema::database_now(),
+                        interval(
+                            self.lifetimes
+                                .idle_window()
+                                .min(self.lifetimes.absolute_ceiling()),
+                        )?,
+                    ),
+                    schema::deadline(
+                        schema::database_now(),
+                        interval(self.lifetimes.absolute_ceiling())?,
+                    ),
+                    &origin.provider,
+                    &identity.issuer,
+                ))
+                .execute(connection)
+                .await?;
+                let row = schema::session(connection, session)
+                    .await?
+                    .ok_or(AuthStoreError::NotFound)?;
+                let record = schema::record(&row)?;
+                let expires_at = expiry(&row)?;
+                reset_role(connection).await?;
+                if let Some(token) = retained {
+                    Self::retain(connection, session, token).await?;
+                }
+                self.hooks
+                    .signed_in(
+                        connection,
+                        &SignedIn {
+                            user_id: &record.user_id,
+                            claims: &claims,
+                            session: &record,
                         },
                     )
-                    .await
-                    .map_err(backend)?;
-                    if let Some(token) = retained {
-                        Self::retain(conn, session_id, token).await?;
-                    }
-                    let record = SessionRecord {
-                        session_id,
-                        user_id,
-                        provider: origin.provider,
-                        issuer: identity.issuer.clone(),
-                        description: origin.description,
-                        created_at: created_at.into(),
-                        refreshed_at: None,
-                    };
-                    hooks
-                        .signed_in(
-                            conn,
-                            &SignedIn {
-                                user_id: &record.user_id,
-                                claims,
-                                session: &record,
-                            },
-                        )
-                        .await?;
-                    Ok((record, idle_deadline.min(absolute_deadline)))
-                })
-                .await?;
-            let issued = IssuedSession {
-                session_id,
+                    .await?;
+                Ok((record, expires_at))
+            })
+            .await?;
+        Ok((
+            IssuedSession {
+                session_id: session,
                 context: AuthContext {
                     user_id: record.user_id,
                 },
-                refresh_token: format_refresh(session_id, &secret),
-                session_expires_at: expires_at.into(),
+                refresh_token: format_refresh(session, &secret),
+                session_expires_at: expires_at,
                 created_at: record.created_at,
-            };
-            Ok((issued, record))
-        }
+            },
+            record,
+        ))
+    }
 
-        /// How the session began and when it last refreshed, `None` when the
-        /// id names no session.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Backend`] when the read fails.
-        pub async fn session_record(
-            &self,
-            session_id: SessionId,
-        ) -> Result<Option<SessionRecord<Desc<D>>>, AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            <D::Auth as ConnettoStoreSchema>::session_record(&mut conn, session_id)
-                .await
-                .map_err(backend)
-        }
+    /// Read a session's origin and refresh history.
+    ///
+    /// # Errors
+    /// Returns an error when the core reader fails.
+    pub async fn session_record(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<SessionRecord>, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        Self::session_record_in(&mut connection, session).await
+    }
 
-        /// Every live session of `user`, oldest first: not revoked, and
-        /// neither deadline passed.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Backend`] when the read fails.
-        pub async fn sessions_of(
-            &self,
-            user: &rosetta_uuid::Uuid,
-        ) -> Result<Vec<SessionRecord<Desc<D>>>, AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            <D::Auth as ConnettoStoreSchema>::sessions_of(&mut conn, *user)
-                .await
-                .map_err(backend)
-        }
-
-        /// Revoke `session` when it is `user`'s and not yet revoked, running
-        /// [`sessions_ended`](AuthHooks::sessions_ended) with `cause` in the
-        /// same transaction, answering whether it was.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Hook`] when the hook refuses or fails, which
-        /// leaves the session standing, and [`AuthStoreError::Backend`] when
-        /// the update fails.
-        pub async fn end_owned(
-            &self,
-            user: &rosetta_uuid::Uuid,
-            session: SessionId,
-            cause: EndCause,
-        ) -> Result<bool, AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            let ended = conn
-                .transaction::<_, AuthStoreError, _>(async move |conn| {
-                    self.end_owned_in(conn, user, session, cause).await
-                })
-                .await?;
-            if ended {
-                self.tell_ended(user, &[session], cause);
-            }
-            Ok(ended)
-        }
-
-        /// Revoke every live session of `user` but `keep`, running
-        /// [`sessions_ended`](AuthHooks::sessions_ended) with `cause` in the
-        /// same transaction, answering the ones it revoked.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Hook`] when the hook refuses or fails, which
-        /// leaves every session standing, and [`AuthStoreError::Backend`]
-        /// when the update fails.
-        pub async fn end_all_of(
-            &self,
-            user: &rosetta_uuid::Uuid,
-            keep: Option<SessionId>,
-            cause: EndCause,
-        ) -> Result<Vec<SessionId>, AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            let ended = conn
-                .transaction::<_, AuthStoreError, _>(async move |conn| {
-                    self.end_all_of_in(conn, user, keep, cause).await
-                })
-                .await?;
-            self.tell_ended(user, &ended, cause);
-            Ok(ended)
-        }
-
-        /// Whether the session still exists, is not revoked, and is within
-        /// both its idle window and its absolute ceiling. This is the
-        /// handshake liveness check that makes revocation authoritative.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Backend`] when the read fails.
-        pub async fn session_is_live(&self, session_id: SessionId) -> Result<bool, AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            let live = <D::Auth as ConnettoStoreSchema>::live_session(&mut conn, session_id)
-                .await
-                .map_err(backend)?;
-            Ok(live.is_some_and(|revoked| !revoked))
-        }
-
-        /// Validate the presented refresh token, rotate it, extend the idle
-        /// window, and return the rotated token plus the identity to re-mint
-        /// access from.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::NotFound`] for an unknown or revoked session,
-        /// [`AuthStoreError::Expired`] past a deadline,
-        /// [`AuthStoreError::Reuse`] for a rotated-out secret, which revokes
-        /// the session with [`EndCause::TokenReplayed`],
-        /// [`AuthStoreError::Hook`] when that revocation's hook refuses or
-        /// fails, which leaves the session standing, and
-        /// [`AuthStoreError::Backend`] when a statement fails.
-        pub async fn rotate_refresh(
-            &self,
-            refresh_token: &str,
-        ) -> Result<RefreshOutcome, AuthStoreError> {
-            let (session_id, secret) =
-                split_refresh(refresh_token).ok_or(AuthStoreError::NotFound)?;
-            let presented_hash = hash_secret(secret).to_vec();
-            let new_secret = new_refresh_secret();
-            let new_hash = hash_secret(&new_secret).to_vec();
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            let outcome = {
-                conn.transaction::<_, AuthStoreError, _>(async move |conn| {
-                    // The lapsed verdict is the database's, judged in the
-                    // statement (chapter 21).
-                    let row: Option<SessionRow> =
-                        <D::Auth as ConnettoStoreSchema>::session_row_for_update(conn, session_id)
-                            .await
-                            .map_err(backend)?;
-                    let SessionRow {
-                        user_id,
-                        current_refresh_hash,
-                        revoked,
-                        idle_lapsed,
-                        absolute_lapsed,
-                    } = row.ok_or(AuthStoreError::NotFound)?;
-                    if revoked {
-                        return Err(AuthStoreError::NotFound);
-                    }
-                    if absolute_lapsed || idle_lapsed {
-                        return Err(AuthStoreError::Expired);
-                    }
-                    if !hashes_match(&presented_hash, &current_refresh_hash) {
-                        // Reuse of a rotated-out token signals theft, but the
-                        // error rolls this transaction back, so the revoke
-                        // lands below in its own committed statement.
-                        return Err(AuthStoreError::Reuse { session_id });
-                    }
-                    let (idle_deadline, absolute_deadline) =
-                        <D::Auth as ConnettoStoreSchema>::rotation_update(
-                            conn,
-                            session_id,
-                            new_hash,
-                            self.lifetimes.idle_window(),
-                        )
-                        .await
-                        .map_err(backend)?;
-                    let context = AuthContext { user_id };
-                    Ok(RefreshOutcome {
-                        session_id,
-                        context,
-                        refresh_token: format_refresh(session_id, &new_secret),
-                        session_expires_at: idle_deadline.min(absolute_deadline).into(),
+    /// List an account's live sessions in creation order.
+    ///
+    /// # Errors
+    /// Returns an error when the core reader fails.
+    pub async fn sessions_of(
+        &self,
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Vec<SessionRecord>, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let records = diesel::select(schema::login_sessions_of(*user))
+                    .load_stream::<schema::SessionRow>(connection)
+                    .await?
+                    .and_then(async |row| {
+                        schema::record(&schema::model::<
+                            connetto_schema::login_sessions::SqlType,
+                            LoginSession,
+                        >(row)?)
                     })
-                })
-                .await
-            };
-            if matches!(outcome, Err(AuthStoreError::Reuse { .. })) {
-                let cause = EndCause::TokenReplayed;
-                let ended = conn
-                    .transaction::<_, AuthStoreError, _>(async move |conn| {
-                        self.revoke_in(conn, session_id, cause).await
-                    })
+                    .try_collect()
                     .await?;
-                if let Some(user) = ended {
-                    self.tell_ended(&user, &[session_id], cause);
-                }
-            }
-            outcome
-        }
-
-        /// Revoke the session, refusing it on the next handshake even while
-        /// its access token is still time-valid, running
-        /// [`sessions_ended`](AuthHooks::sessions_ended) with `cause` in the
-        /// same transaction when it was live. Answers its account when it was.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Hook`] when the hook refuses or fails, which
-        /// leaves the session standing, and [`AuthStoreError::Backend`] when
-        /// the update fails.
-        pub async fn revoke_session(
-            &self,
-            session_id: SessionId,
-            cause: EndCause,
-        ) -> Result<Option<rosetta_uuid::Uuid>, AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            let ended = conn
-                .transaction::<_, AuthStoreError, _>(async move |conn| {
-                    self.revoke_in(conn, session_id, cause).await
-                })
-                .await?;
-            if let Some(user) = &ended {
-                self.tell_ended(user, &[session_id], cause);
-            }
-            Ok(ended)
-        }
-
-        /// Revoke every session still live, the answer to a restore that
-        /// revived rotated refresh tokens, running
-        /// [`sessions_ended`](AuthHooks::sessions_ended) once per account with
-        /// [`EndCause::DatabaseRestored`] in the same transaction. Answers
-        /// how many sessions were live.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Hook`] when a hook refuses or fails, which leaves
-        /// every session standing, and [`AuthStoreError::Backend`] when the
-        /// update fails.
-        pub async fn revoke_every_session(&self) -> Result<u64, AuthStoreError> {
-            let cause = EndCause::DatabaseRestored;
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            let accounts = conn
-                .transaction::<_, AuthStoreError, _>(async move |conn| {
-                    let revoked = <D::Auth as ConnettoStoreSchema>::revoke_every_update(conn)
-                        .await
-                        .map_err(backend)?;
-                    <D::Auth as ConnettoStoreSchema>::forget_every_provider_token(conn)
-                        .await
-                        .map_err(backend)?;
-                    if self.push {
-                        <D::Push as crate::push::ConnettoPushSchema>::forget_every(conn)
-                            .await
-                            .map_err(backend)?;
-                    }
-                    let mut accounts: BTreeMap<rosetta_uuid::Uuid, Vec<SessionId>> =
-                        BTreeMap::new();
-                    for (user, session) in revoked {
-                        accounts.entry(user).or_default().push(session);
-                    }
-                    for (user, sessions) in &accounts {
-                        self.hooks
-                            .sessions_ended(
-                                conn,
-                                &SessionsEnded {
-                                    user_id: user,
-                                    sessions,
-                                    cause,
-                                },
-                            )
-                            .await?;
-                    }
-                    Ok(accounts)
-                })
-                .await?;
-            let mut revoked = 0_usize;
-            for (user, sessions) in &accounts {
-                revoked += sessions.len();
-                self.tell_ended(user, sessions, cause);
-            }
-            Ok(u64::try_from(revoked).unwrap_or(u64::MAX))
-        }
-
-        /// The session a presented refresh token names, once its secret is
-        /// verified, or `None` when no live session matches.
-        ///
-        /// This is the authentication a logout needs, since the caller holds
-        /// the credential it wants torn down and nothing else identifies the
-        /// session to revoke. Unlike [`rotate_refresh`](Self::rotate_refresh)
-        /// it does not rotate, and a mismatched secret is `None` rather than a
-        /// theft signal, because an endpoint whose only effect is revocation
-        /// must not become an oracle for guessed session ids.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Backend`] when the read fails.
-        pub async fn session_for_refresh(
-            &self,
-            refresh_token: &str,
-        ) -> Result<Option<SessionId>, AuthStoreError> {
-            let Some((session_id, secret)) = split_refresh(refresh_token) else {
-                return Ok(None);
-            };
-            let presented_hash = hash_secret(secret).to_vec();
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            // The rotation read already selects the refresh hash and the
-            // revoked flag, and its row lock serializes a logout against a
-            // refresh landing at the same moment.
-            let Some(SessionRow {
-                current_refresh_hash,
-                revoked,
-                ..
-            }) = <D::Auth as ConnettoStoreSchema>::session_row_for_update(&mut conn, session_id)
-                .await
-                .map_err(backend)?
-            else {
-                return Ok(None);
-            };
-            if revoked || !hashes_match(&presented_hash, &current_refresh_hash) {
-                return Ok(None);
-            }
-            Ok(Some(session_id))
-        }
-
-        /// Store the retained provider tokens for a session, replacing any
-        /// existing.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Backend`] when the write fails.
-        pub async fn set_retained_provider_token(
-            &self,
-            session_id: SessionId,
-            token: &RetainedProviderToken,
-        ) -> Result<(), AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            Self::retain(&mut conn, session_id, token).await
-        }
-
-        /// Write `session_id`'s retained provider tokens on `conn`, replacing
-        /// any existing.
-        async fn retain(
-            conn: &mut AsyncPgConnection,
-            session_id: SessionId,
-            token: &RetainedProviderToken,
-        ) -> Result<(), AuthStoreError> {
-            <D::Auth as ConnettoStoreSchema>::set_provider_token(
-                conn,
-                session_id,
-                token.issuer.clone(),
-                token.access_token.clone(),
-                token.refresh_token.clone(),
-                token.expires_in,
-            )
+                reset_role(connection).await?;
+                Ok(records)
+            })
             .await
-            .map_err(backend)
-        }
+    }
 
-        /// Read a session's retained provider tokens, if any were stored, with
-        /// the store's verdict on the access token's lifetime.
-        ///
-        /// # Errors
-        ///
-        /// [`AuthStoreError::Backend`] when the read fails.
-        pub async fn retained_provider_token(
-            &self,
-            session_id: SessionId,
-        ) -> Result<Option<crate::authn::provider::StoredProviderToken>, AuthStoreError> {
-            let mut conn = self.pool.get().await.map_err(backend)?;
-            <D::Auth as ConnettoStoreSchema>::provider_token(&mut conn, session_id)
-                .await
-                .map_err(backend)
+    /// End a session owned by the account and notify its hooks.
+    ///
+    /// # Errors
+    /// Returns an error when revocation or a hook fails.
+    pub async fn end_owned(
+        &self,
+        user: &rosetta_uuid::Uuid,
+        session: SessionId,
+        cause: EndCause,
+    ) -> Result<bool, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        let ended = self
+            .end_owned_in(&mut connection, user, session, cause)
+            .await?;
+        if ended {
+            self.tell_ended(user, &[session], cause);
         }
+        Ok(ended)
+    }
+
+    /// End an account's sessions except the exemption and notify its hooks.
+    ///
+    /// # Errors
+    /// Returns an error when revocation or a hook fails.
+    pub async fn end_all_of(
+        &self,
+        user: &rosetta_uuid::Uuid,
+        keep: Option<SessionId>,
+        cause: EndCause,
+    ) -> Result<Vec<SessionId>, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        let ended = connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                self.end_all_of_in(connection, user, keep, cause).await
+            })
+            .await?;
+        self.tell_ended(user, &ended, cause);
+        Ok(ended)
+    }
+
+    /// Check a session against revocation and database deadlines.
+    ///
+    /// # Errors
+    /// Returns an error when the core reader fails.
+    pub async fn session_is_live(&self, session: SessionId) -> Result<bool, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        Self::session_live_in(&mut connection, session).await
+    }
+
+    /// Rotate a refresh credential, committing replay revocation before reporting reuse.
+    ///
+    /// # Errors
+    /// Returns the core refusal mapped to its authentication error or a storage or hook failure.
+    pub async fn rotate_refresh(
+        &self,
+        refresh_token: &str,
+    ) -> Result<RefreshOutcome, AuthStoreError> {
+        let (session, secret) = split_refresh(refresh_token).ok_or(AuthStoreError::NotFound)?;
+        let presented_hash = hash_secret(secret);
+        let next_secret = new_refresh_secret();
+        let next_hash = hash_secret(&next_secret);
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        let (outcome, replayed_user) = connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let result = diesel::select(schema::refresh_login_session(
+                    identifier(session),
+                    presented_hash.as_slice(),
+                    next_hash.as_slice(),
+                    schema::deadline(
+                        schema::database_now(),
+                        interval(self.lifetimes.idle_window())?,
+                    ),
+                ))
+                .get_result::<LoginRefresh>(connection)
+                .await?;
+                match result {
+                    LoginRefresh::Rotated => {
+                        let row = schema::session(connection, session)
+                            .await?
+                            .ok_or(AuthStoreError::NotFound)?;
+                        reset_role(connection).await?;
+                        Ok((
+                            Ok(RefreshOutcome {
+                                session_id: session,
+                                context: AuthContext {
+                                    user_id: *row.user_id(),
+                                },
+                                refresh_token: format_refresh(session, &next_secret),
+                                session_expires_at: expiry(&row)?,
+                            }),
+                            None,
+                        ))
+                    }
+                    LoginRefresh::Replayed => {
+                        let row = schema::session(connection, session)
+                            .await?
+                            .ok_or(AuthStoreError::NotFound)?;
+                        let user = *row.user_id();
+                        reset_role(connection).await?;
+                        self.ended_in(connection, &user, &[session], EndCause::TokenReplayed)
+                            .await?;
+                        Ok((
+                            Err(AuthStoreError::Reuse {
+                                session_id: session,
+                            }),
+                            Some(user),
+                        ))
+                    }
+                    LoginRefresh::Lapsed
+                    | LoginRefresh::Blocked
+                    | LoginRefresh::Unknown
+                    | LoginRefresh::Revoked => {
+                        reset_role(connection).await?;
+                        let error = match result {
+                            LoginRefresh::Lapsed => AuthStoreError::Expired,
+                            LoginRefresh::Blocked => AuthStoreError::Banned,
+                            _ => AuthStoreError::NotFound,
+                        };
+                        Ok((Err(error), None))
+                    }
+                }
+            })
+            .await?;
+        if let Some(user) = replayed_user {
+            self.tell_ended(&user, &[session], EndCause::TokenReplayed);
+        }
+        outcome
+    }
+
+    /// Revoke one session and notify its hooks.
+    ///
+    /// # Errors
+    /// Returns an error when revocation or a hook fails.
+    pub async fn revoke_session(
+        &self,
+        session: SessionId,
+        cause: EndCause,
+    ) -> Result<Option<rosetta_uuid::Uuid>, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        let user = self.revoke_in(&mut connection, session, cause).await?;
+        if let Some(user) = &user {
+            self.tell_ended(user, &[session], cause);
+        }
+        Ok(user)
+    }
+
+    /// Revoke all sessions and erase provider tokens after a database restore.
+    ///
+    /// # Errors
+    /// Returns an error when revocation or a hook fails.
+    pub async fn revoke_every_session(&self) -> Result<u64, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        let cause = EndCause::DatabaseRestored;
+        let accounts = connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let accounts = diesel::select(schema::revoke_every_login_session())
+                    .load_stream::<(rosetta_uuid::Uuid, rosetta_uuid::Uuid)>(connection)
+                    .await?
+                    .try_fold(
+                        BTreeMap::<_, Vec<_>>::new(),
+                        async |mut accounts, (user, session)| {
+                            accounts.entry(user).or_default().push(session_id(session));
+                            Ok(accounts)
+                        },
+                    )
+                    .await?;
+                reset_role(connection).await?;
+                if self.push {
+                    <D::Push as crate::push::ConnettoPushSchema>::forget_every(connection).await?;
+                }
+                for (user, sessions) in &accounts {
+                    self.hooks
+                        .sessions_ended(
+                            connection,
+                            &SessionsEnded {
+                                user_id: user,
+                                sessions,
+                                cause,
+                            },
+                        )
+                        .await?;
+                }
+                Ok(accounts)
+            })
+            .await?;
+        let mut total = 0;
+        for (user, sessions) in &accounts {
+            total += u64::try_from(sessions.len()).map_err(backend)?;
+            self.tell_ended(user, sessions, cause);
+        }
+        Ok(total)
+    }
+
+    /// Authenticate a refresh credential for logout without rotating it.
+    ///
+    /// # Errors
+    /// Returns an error when the core reader fails.
+    pub async fn session_for_refresh(
+        &self,
+        refresh_token: &str,
+    ) -> Result<Option<SessionId>, AuthStoreError> {
+        let Some((session, secret)) = split_refresh(refresh_token) else {
+            return Ok(None);
+        };
+        let hash = hash_secret(secret);
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let found = schema::session(connection, session)
+                    .await?
+                    .is_some_and(|row| {
+                        row.revoked_at().is_none()
+                            && hashes_match(&hash, row.current_refresh_hash())
+                    });
+                reset_role(connection).await?;
+                Ok(found.then_some(session))
+            })
+            .await
+    }
+
+    /// Store the provider credentials for a live session.
+    ///
+    /// # Errors
+    /// Returns an error when the core service refuses the credentials.
+    pub async fn set_retained_provider_token(
+        &self,
+        session: SessionId,
+        token: &RetainedProviderToken,
+    ) -> Result<(), AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        Self::retain(&mut connection, session, token).await
+    }
+
+    /// Store provider credentials in the caller's transaction.
+    async fn retain(
+        connection: &mut AsyncPgConnection,
+        session: SessionId,
+        token: &RetainedProviderToken,
+    ) -> Result<(), AuthStoreError> {
+        connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let expires: Option<schema::Instant> = match token.expires_in {
+                    Some(duration) => Some(
+                        diesel::select(schema::deadline(
+                            schema::database_now(),
+                            interval(duration)?,
+                        ))
+                        .get_result(connection)
+                        .await?,
+                    ),
+                    None => None,
+                };
+                diesel::select(schema::store_provider_tokens(
+                    identifier(session),
+                    &token.issuer,
+                    &token.access_token,
+                    token.refresh_token.as_deref(),
+                    expires,
+                ))
+                .execute(connection)
+                .await?;
+                reset_role(connection).await?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Read stored provider credentials and their database-clock validity.
+    ///
+    /// # Errors
+    /// Returns an error when the core reader fails.
+    pub async fn retained_provider_token(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<StoredProviderToken>, AuthStoreError> {
+        let mut connection = self.pool.get().await.map_err(backend)?;
+        connection
+            .transaction::<_, AuthStoreError, _>(async |connection| {
+                act_as(connection, ServiceRole::Account).await?;
+                let row = diesel::select((
+                    schema::provider_tokens(identifier(session)),
+                    schema::database_now(),
+                ))
+                .get_result::<(schema::ProviderRow, schema::Instant)>(connection)
+                .await
+                .optional()?;
+                let token = if let Some((row, now)) = row {
+                    let row = schema::model::<
+                        connetto_schema::login_provider_tokens::SqlType,
+                        LoginProviderToken,
+                    >(row)?;
+                    let still_valid = if let Some(expires_at) = row.expires_at() {
+                        instant(*expires_at)?
+                            > SystemTime::from(now) + crate::authn::provider::PROVIDER_TOKEN_MARGIN
+                    } else {
+                        true
+                    };
+                    Some(StoredProviderToken {
+                        issuer: row.token_issuer().clone(),
+                        access_token: row.access_token().clone(),
+                        refresh_token: row.refresh_token().clone(),
+                        still_valid,
+                    })
+                } else {
+                    None
+                };
+                reset_role(connection).await?;
+                Ok(token)
+            })
+            .await
     }
 }

@@ -134,21 +134,21 @@ type Manager = SessionManager<EmptySnapshot, RosterAuth, ConnettoDefaults, NoCon
 
 /// A manager over a fresh log table, and a second handle on that table for the test to read it through.
 async fn manager(fixture: &Fixture) -> (Arc<Manager>, PgOplog) {
-    fixture
-        .setup(&[&format!("SELECT connetto_oplog_drop_major({OPLOG})")])
-        .await;
+    connetto_test_harness::standard_schema::drop_major(fixture.admin(), OPLOG).await;
+    connetto_test_harness::standard_schema::add_major(fixture.admin(), OPLOG).await;
     let probe = PgOplog::new(fixture.admin().clone(), OPLOG, OplogConfig::default());
-    probe.provision_major().await.expect("provision the log");
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         EmptySnapshot,
         RosterAuth::granting("alice", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_oplog(PgOplog::new(
         fixture.admin().clone(),

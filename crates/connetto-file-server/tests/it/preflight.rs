@@ -628,7 +628,7 @@ async fn serve_refuses_bypassrls_reader_role() {
     .execute(&mut admin_conn)
     .await
     .expect("create bypassrls role");
-    diesel::sql_query("GRANT CONNECT ON DATABASE test TO cfs_bypassrls_test")
+    diesel::sql_query("GRANT CONNECT ON DATABASE postgres TO cfs_bypassrls_test")
         .execute(&mut admin_conn)
         .await
         .expect("grant connect");
@@ -689,7 +689,7 @@ async fn serve_refuses_table_owner_reader_role() {
     .execute(&mut admin_conn)
     .await
     .expect("create owner role");
-    diesel::sql_query("GRANT CONNECT ON DATABASE test TO cfs_owner_test")
+    diesel::sql_query("GRANT CONNECT ON DATABASE postgres TO cfs_owner_test")
         .execute(&mut admin_conn)
         .await
         .expect("grant connect");

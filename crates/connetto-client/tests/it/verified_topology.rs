@@ -37,7 +37,7 @@ fn ws_url() -> String {
 
 /// The provider name `dev_idp` registers.
 fn provider() -> String {
-    std::env::var("CONNETTO_TEST_PROVIDER").unwrap_or_else(|_| "dev-idp".to_owned())
+    std::env::var("CONNETTO_TEST_PROVIDER").unwrap_or_else(|_| "dev_idp".to_owned())
 }
 
 fn bind_from_ws(url: &str) -> String {
@@ -81,15 +81,8 @@ async fn maybe_spawn_server() -> Option<ServerGuard> {
         .env("CONNETTO_BIND", &bind)
         .env("CONNETTO_AUTH", "database")
         .env("CONNETTO_WRITABLE", "orders,photos,team_notes")
-        .env("CONNETTO_CORE", "on")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    if let Ok(path) = std::env::var("CONNETTO_TEST_PG_DDL_FILE") {
-        command.env("CONNETTO_PG_DDL_FILE", path);
-    }
-    if let Ok(path) = std::env::var("CONNETTO_TEST_PG_POLICIES_FILE") {
-        command.env("CONNETTO_PG_POLICIES_FILE", path);
-    }
     let mut child = command
         .spawn()
         .unwrap_or_else(|err| panic!("spawning demo-server at {bin}: {err}"));
@@ -97,38 +90,25 @@ async fn maybe_spawn_server() -> Option<ServerGuard> {
     Some(ServerGuard(child))
 }
 
-/// The upstream bundle, derived the way the server derives its schema, from
-/// the very files the server was started with, the schema and the policies
-/// both. A client whose version is not the upstream's is refused rather than
+/// The upstream bundle, read from the very artifact the server was started
+/// with. A client whose version is not the upstream's is refused rather than
 /// waved through, which is right, since not knowing its schema is not
 /// evidence of being current.
 fn upstream_bundle() -> connetto_core::schema::SchemaBundle {
-    fn source(var: &str, fallback: &str) -> String {
-        let path = std::env::var(var).unwrap_or_else(|_| fallback.to_owned());
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("reading the upstream source at {path}: {err}"))
-    }
-
-    let ddl = source(
-        "CONNETTO_TEST_PG_DDL_FILE",
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../examples/deployment/schema.sql"
-        ),
+    let path = std::env::var("CONNETTO_ARTIFACT_FILE").map_or_else(
+        |_| {
+            connetto_test_harness::stack::DEMO_DEPLOYMENT
+                .artifact_path()
+                .expect("the repository root resolves")
+        },
+        std::path::PathBuf::from,
     );
-    let policies = source(
-        "CONNETTO_TEST_PG_POLICIES_FILE",
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../examples/deployment/policies.sql"
-        ),
-    );
-    let demo = connetto_test_harness::stack::DEMO_DEPLOYMENT;
-    connetto_translate::translate::<String>(
-        connetto_translate::Documents::new(&ddl, &policies, demo.roles, demo.reader_role)
-            .with_core(connetto_schema::SQL),
-    )
-    .unwrap_or_else(|err| panic!("translating the upstream schema: {err}"))
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|err| panic!("reading the artifact at {}: {err}", path.display()));
+    connetto_translate::Artifact::from_bytes(&bytes)
+        .unwrap_or_else(|err| panic!("decoding the artifact at {}: {err}", path.display()))
+        .bundle()
+        .clone()
 }
 
 /// A high-entropy value for the PKCE verifier and the CSRF state, both of which
@@ -173,10 +153,7 @@ async fn log_in() -> String {
     let state = random_token();
 
     let redirect = "http://127.0.0.1:1/cb";
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build the HTTP client");
+    let http = connetto_test_harness::mock_oauth_http_client();
     let login = format!(
         "{}/auth/login?provider={}&redirect_uri={}&code_challenge={challenge}&state={state}",
         auth_base(),

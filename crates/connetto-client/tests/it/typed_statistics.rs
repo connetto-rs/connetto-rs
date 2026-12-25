@@ -339,13 +339,17 @@ async fn typed_statistics_decode_on_subscribe_reconnect_and_restart() {
         rows: 3,
     };
 
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let tables = connetto_test_harness::served_tables(materializer.catalog());
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url()),
-        PgSnapshotSource::from_ddl(fixture.admin().clone(), PG_DDL).expect("snapshot source"),
+        PgSnapshotSource::new(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        )
+        .expect("snapshot source"),
         HarnessAuth::roster(RosterAuth::granting("token", tables)),
         fixture.admin().clone(),
         fixture.admin().clone(),

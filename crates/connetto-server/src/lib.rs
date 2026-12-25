@@ -74,6 +74,7 @@ pub mod reserve;
 pub mod row_view;
 pub mod rules;
 pub mod schema;
+pub mod served;
 pub mod session;
 pub mod slot;
 pub mod snapshot;
@@ -87,7 +88,7 @@ pub use abuse::{
     EnforcementFuture, EnforcementPolicy, PersonLimits, Signal,
 };
 pub use auth::{Authorization, Watcher, WatcherContext};
-pub use ban::{Ban, BanError, BanFuture, BanStore, ConnettoBanSchema, NewBan, pg_ban_store};
+pub use ban::{Ban, BanError, BanFuture, BanStore, NewBan, pg_ban_store};
 pub use capability::{CapabilityIssuer, IssuedCapability, ShareError, ShareLevel};
 pub use connetto_core::auth::CapabilityKey;
 pub use courier::CourierEntry;
@@ -105,6 +106,7 @@ pub use subql::visibility::WriteOp;
 // `$crate::SessionId` in a consumer's crate, which need not depend on
 // connetto-core directly.
 pub use audit::MintedKey;
+pub use authn::DbAuthStore;
 pub use authn::http::{
     BROWSER_CLIENT, CLIENT_KIND_HEADER, CookieSameSite, RedirectPolicy, auth_router,
     is_loopback_host,
@@ -113,14 +115,13 @@ pub use authn::{
     AssuranceRequirement, AuthCodes, AuthConfig, AuthError, AuthHooks, AuthService, AuthStoreError,
     CommittedNotice, ConnettoHandshakeAuthority, DefaultAuthHooks, DeviceEnrolled, DeviceRevoked,
     EndCause, GenericOidcProvider, HookError, HookFuture, IdentityProvider, IssuedAuthCode,
-    IssuedSession, LivenessError, LoginRedirect, LoginRequest, OAuthEndpoints, OAuthProvider,
+    IssuedSession, LivenessError, LoginRedirect, OAuthEndpoints, OAuthProvider,
     OAuthProviderConfig, OidcProviderConfig, PendingLogin, PendingLogins, ProviderError,
     ProviderRegistry, RefreshLifetimes, RefreshOutcome, ResolvedIdentity, RetainedProviderToken,
-    SessionDescriber, SessionOrigin, SessionRecord, SessionRow, SessionsEnded, SignedIn,
-    StoredProviderToken, TokenAuthority, TokenError, TokenPair, VerifiedClaims, VerifiedLogin,
-    VerifiedSession, deterministic_uuid,
+    SessionOrigin, SessionRecord, SessionsEnded, SignedIn, StoredProviderToken, TokenAuthority,
+    TokenError, TokenPair, VerifiedClaims, VerifiedLogin, VerifiedSession, deterministic_uuid,
+    provision_user,
 };
-pub use authn::{ConnettoStoreSchema, DbAuthStore};
 pub use bots::InstalledApp;
 pub use builder::Ended;
 pub use builder::{

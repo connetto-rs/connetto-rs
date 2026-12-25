@@ -453,7 +453,7 @@ async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
     // `roles.sql` grants the tables to the kind roles alone, so every caller
     // path acts as its kind's role, as the server builder wires it.
     let kind_roles = KindRoles::defaults();
-    let snapshot = PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl)
+    let snapshot = PgSnapshotSource::new(writer_pool.clone(), connetto_test_harness::catalog(&engine_ddl))
         .expect("snapshot source")
         .with_kind_roles(kind_roles.clone());
     let auth = HarnessAuth::from_deployment(

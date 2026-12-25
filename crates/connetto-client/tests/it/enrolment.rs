@@ -41,7 +41,6 @@ use connetto_test_harness::native_client;
 use connetto_test_harness::{Client, Fixture, MOCK_OAUTH_PROVIDER, MockOauth, RosterAuth};
 use diesel::insert_into;
 use diesel::prelude::*;
-use openidconnect::reqwest;
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData};
 use tempfile::tempdir;
 
@@ -101,25 +100,15 @@ const APP_PEER_B: &str = "r76-peer-b";
 const APP_PEER_C: &str = "r76-peer-c";
 
 mod schema {
-    #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct Descriptor {
-        pub name: String,
-        pub city: String,
-    }
-
     connetto_server::connetto_schema! {
         pub struct EnrolmentSchema;
 
         audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
         audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
-        device_descriptor: Descriptor {
-            name: diesel::sql_types::Text,
-            city: diesel::sql_types::Text,
-        },
     }
 }
 
-use schema::{Descriptor, EnrolmentSchema};
+use schema::EnrolmentSchema;
 
 /// Re-run `phase` in a child process whose keyring auto-detection resolves to
 /// sealed files, and fail this test, with the child's output, unless it
@@ -298,23 +287,19 @@ async fn spawn_auth_with(
     let idp = MockOauth::start().await;
     let provider = GenericOidcProvider::discover(
         idp.oidc_config(MOCK_OAUTH_PROVIDER, callback),
-        reqwest::Client::new(),
+        idp.http_client(),
     )
     .await
     .expect("discover the provider");
 
     fixture.provision_auth_tables().await;
-    connetto_test_harness::stack::provision_enrolment_tables(fixture).await;
-    fixture
-        .exec("ALTER TABLE connetto_device_enrolments ADD COLUMN name TEXT NOT NULL DEFAULT '', ADD COLUMN city TEXT NOT NULL DEFAULT ''")
-        .await;
     let config = AuthConfig::default();
     let service = Arc::new(AuthService::new(
         Arc::new(TokenAuthority::generate(&config).expect("token authority")),
         Arc::new(DbAuthStore::new(
             fixture.admin().clone(),
             config.refresh_lifetimes(),
-            hooks,
+            Arc::new(connetto_test_harness::FixtureAuthHooks::new(hooks)),
         )),
         Arc::new(RequestGuard::default()),
     ));
@@ -343,7 +328,7 @@ fn manager(fixture: &Fixture, service: &Arc<AuthService<EnrolmentSchema>>) -> Ar
     ));
     let pool = fixture.admin().clone();
     let authority: Arc<dyn HandshakeAuthority> = Arc::new(service.handshake_authority());
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
         .build()
@@ -351,12 +336,13 @@ fn manager(fixture: &Fixture, service: &Arc<AuthService<EnrolmentSchema>>) -> Ar
     let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
         materializer,
-        PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(PG_DDL))
+            .expect("snapshot source"),
         // No RLS in the fixture DDL, so the snapshot never asks the policy.
         RosterAuth::granting_nobody(tables),
         authority,
         PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<EnrolmentSchema>(pool, PG_DDL).expect("build write target"),
+        pg_write_target::<EnrolmentSchema>(pool, connetto_test_harness::catalog(PG_DDL)),
     )
     .with_guard(guard)
     .build()
@@ -471,7 +457,6 @@ fn signed_in(
         dir,
         vec![root()],
     )
-    .with_device_descriptor(&Descriptor::default())
 }
 
 /// Await an event matching `is` within `deadline`, skipping every other event.
@@ -522,60 +507,43 @@ struct RecordedCertificate {
     key: KeyId,
     serial: Vec<u8>,
     issuer: KeyId,
-    descriptor: Vec<u8>,
 }
 
-/// One issued certificate as Postgres holds it, with the account, the key, the
-/// serial, the issuer, and the device's name and city.
-type CertificateRow = (
-    rosetta_uuid::Uuid,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    String,
-    String,
-);
+/// One issued certificate with its account, device key, serial and issuer.
+type CertificateRow = (rosetta_uuid::Uuid, Vec<u8>, Vec<u8>, Vec<u8>);
 
-/// Read issued certificates and their device descriptors from Postgres.
+/// Reads issued certificates.
 async fn records(fixture: &Fixture) -> Vec<RecordedCertificate> {
-    use schema::{
-        connetto_device_certificates as certificates, connetto_device_enrolments as devices,
-    };
+    use connetto_schema::{device_certificates as certificates, device_enrolments as devices};
 
     let mut connection = fixture.admin().get().await.expect("admin connection");
     let query = certificates::table
-        .inner_join(devices::table.on(devices::key_id.eq(certificates::key_id)))
+        .inner_join(devices::table.on(devices::id.eq(certificates::enrolment_id)))
         .order(certificates::expires_at.asc())
         .select((
             devices::user_id,
-            devices::key_id,
-            certificates::serial,
+            devices::id,
+            certificates::id,
             certificates::issuer,
-            devices::name,
-            devices::city,
         ));
     let rows: Vec<CertificateRow> = diesel_async::RunQueryDsl::load(query, &mut *connection)
         .await
         .expect("read issued certificates");
     rows.into_iter()
-        .map(
-            |(user, key, serial, issuer, name, city)| RecordedCertificate {
-                user,
-                key: KeyId::from_bytes(key.try_into().expect("device key")),
-                serial,
-                issuer: KeyId::from_bytes(issuer.try_into().expect("issuer key")),
-                descriptor: rmp_serde::to_vec_named(&Descriptor { name, city })
-                    .expect("descriptor"),
-            },
-        )
+        .map(|(user, key, serial, issuer)| RecordedCertificate {
+            user,
+            key: KeyId::from_bytes(key.try_into().expect("device key")),
+            serial,
+            issuer: KeyId::from_bytes(issuer.try_into().expect("issuer key")),
+        })
         .collect()
 }
 
 /// Mark a key revoked without pushing a notification to its connected device.
 async fn revoke_key(fixture: &Fixture, key: KeyId) {
     let mut connection = fixture.admin().get().await.expect("admin connection");
-    let revoked = EnrolmentStore::<EnrolmentSchema>::default()
-        .revoke(&mut connection, None, key, SystemTime::now())
+    let revoked = EnrolmentStore
+        .revoke(&mut connection, None, key)
         .await
         .expect("revoke the key");
     assert!(matches!(
@@ -738,7 +706,7 @@ fn retiree_manager(fixture: &Fixture) -> Arc<Manager> {
     ));
     let pool = fixture.admin().clone();
     let authority: Arc<dyn HandshakeAuthority> = Arc::new(TestGrantChecker);
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
         .build()
@@ -746,11 +714,12 @@ fn retiree_manager(fixture: &Fixture) -> Arc<Manager> {
     let tables = connetto_test_harness::served_tables(materializer.catalog());
     ManagerBuilder::new(
         materializer,
-        PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("the snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(PG_DDL))
+            .expect("the snapshot source"),
         RosterAuth::granting_nobody(tables),
         authority,
         PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<EnrolmentSchema>(pool, PG_DDL).expect("build the write target"),
+        pg_write_target::<EnrolmentSchema>(pool, connetto_test_harness::catalog(PG_DDL)),
     )
     .with_guard(guard)
     .build()
@@ -778,10 +747,9 @@ async fn retire_device(
         .await
 }
 
-/// A first connect enrols the device, and the server's record names the
-/// certificate's key and carries the descriptor as sent.
+/// A first connect records the certificate's device key.
 #[test]
-fn a_first_connect_enrols_and_records_the_descriptor() {
+fn a_first_connect_enrols_and_records_the_device_key() {
     run_phase("first");
 }
 
@@ -790,10 +758,6 @@ async fn first_connect() {
     let (base, service, _idp) = spawn_auth(&fixture).await;
     let (addr, _server) = sync_server(&fixture, &service, DeviceCertConfig::new(issuer())).await;
     let dir = tempdir().expect("a data directory");
-    let descriptor = Descriptor {
-        name: "pippo".into(),
-        city: "Milan".into(),
-    };
 
     let client = Box::pin(
         signed_in(
@@ -801,7 +765,6 @@ async fn first_connect() {
             fresh_login(&base, APP_ENROL, "enrol-user"),
             dir.path(),
         )
-        .with_device_descriptor(&descriptor)
         .connect(),
     )
     .await
@@ -831,10 +794,6 @@ async fn first_connect() {
     assert_eq!(&records[0].user, session.user_id());
     assert_eq!(records[0].key, cert.identity().key());
     assert_eq!(&records[0].serial[..], cert.serial());
-    assert_eq!(
-        records[0].descriptor,
-        rmp_serde::to_vec_named(&descriptor).expect("serializes")
-    );
     assert_eq!(&cert.identity().account(), session.user_id());
     assert_eq!(
         client.device_key_home(),
@@ -862,7 +821,7 @@ impl AuthHooks<EnrolmentSchema> for RefuseEnrolment {
     fn device_enrolled<'a>(
         &'a self,
         _transaction: &'a mut diesel_async::AsyncPgConnection,
-        _enrolled: &'a DeviceEnrolled<'a, ()>,
+        _enrolled: &'a DeviceEnrolled<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Err(HookError::Refused("device registration is closed".into())) })
     }
@@ -1741,7 +1700,7 @@ async fn wait_for_listed(
 
 /// A device reports another of the account's devices lost: the reported one
 /// is closed, deletes its key and says so, the reporter keeps a list naming
-/// it, and the device list shows it revoked with the descriptors read back.
+/// it, and the device list shows it revoked.
 #[test]
 fn reporting_a_device_lost_revokes_it_everywhere() {
     run_phase("report");
@@ -1752,17 +1711,12 @@ async fn report() {
     let (base, service, _idp) = spawn_auth(&fixture).await;
     let (addr, _server) = sync_server(&fixture, &service, DeviceCertConfig::new(issuer())).await;
     let (phone_dir, laptop_dir) = (tempdir().expect("dir"), tempdir().expect("dir"));
-    let phone_name = Descriptor {
-        name: "phone".into(),
-        city: "Milan".into(),
-    };
     let phone = Box::pin(
         signed_in(
             addr,
             fresh_login(&base, APP_PHONE, "enrol-user"),
             phone_dir.path(),
         )
-        .with_device_descriptor(&phone_name)
         .connect(),
     )
     .await
@@ -1820,16 +1774,12 @@ async fn report() {
         wait_for_listed(&laptop, phone_cert.serial(), BOUND).await,
         "the laptop keeps a list naming the phone"
     );
-    let devices = laptop
-        .devices::<Descriptor>()
-        .await
-        .expect("the device list");
+    let devices = laptop.devices().await.expect("the device list");
     let listed = devices
         .iter()
         .find(|device| device.key == phone_cert.identity().key())
         .expect("the phone is listed");
     assert!(listed.revoked_at.is_some());
-    assert_eq!(listed.descriptor.as_ref(), Some(&phone_name));
     assert!(
         devices.iter().any(|device| device.revoked_at.is_none()),
         "the laptop stays"
@@ -1928,7 +1878,6 @@ async fn untrusted() {
         NativeClientBuilder::new(format!("ws://{addr}/"), super::support::bundle(SQLITE_DDL))
             .signed_in(fresh_login(&base, APP_UNTRUSTED, "enrol-user"))
             .durable(dir.path())
-            .with_device_descriptor(&Descriptor::default())
             .with_deployment_roots([stranger.certificate().to_vec()])
             .connect(),
     )
@@ -2159,7 +2108,7 @@ async fn clock_behind() {
 }
 
 /// A device whose clock runs ahead of the server's is told so when its grant
-/// is already past its end.
+/// is already past its end by the device's clock.
 #[test]
 fn a_clock_ahead_of_the_server_is_told() {
     run_phase("clock-ahead");
@@ -2168,19 +2117,17 @@ fn a_clock_ahead_of_the_server_is_told() {
 async fn clock_ahead() {
     let fixture = Fixture::acquire().await;
     let (base, service, _idp) = spawn_auth(&fixture).await;
-    let (behind, _server) = skewed_server(&fixture, &service, || {
-        SystemTime::now() - Duration::from_hours(3)
-    })
-    .await;
+    let (addr, _server) = sync_server(&fixture, &service, DeviceCertConfig::new(issuer())).await;
     let dir = tempdir().expect("a data directory");
 
     let (client, pump) = Box::pin(
         signed_in(
-            behind,
+            addr,
             fresh_login(&base, APP_CLOCK_AHEAD, "enrol-user"),
             dir.path(),
         )
         .with_certificate_lifetime(Duration::from_hours(1))
+        .with_certificate_clock(|| SystemTime::now() + Duration::from_hours(3))
         .connect_with_pump(),
     )
     .await

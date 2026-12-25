@@ -10,13 +10,19 @@ fn main() {
         ("core_slices.sql", connetto_schema_source::slices()),
         ("layer_roles.sql", connetto_schema_source::layer_bootstrap()),
         ("layer_slices.sql", connetto_schema_source::layer_slices()),
-        ("layer_install.sql", connetto_schema_source::layer_install()),
     ];
     for (name, document) in documents {
         let document =
             document.unwrap_or_else(|err| panic!("reading connetto-schema's {name}: {err}"));
         std::fs::write(out.join(name), document)
             .unwrap_or_else(|err| panic!("writing {name}: {err}"));
+    }
+    let privileged = connetto_schema_source::root().join("layers/connetto/privileged");
+    let embedded = out.join("privileged");
+    std::fs::create_dir_all(&embedded).expect("creating the privileged script directory");
+    for script in ["install.sql", "add-major.sql", "drop-major.sql"] {
+        std::fs::copy(privileged.join(script), embedded.join(script))
+            .unwrap_or_else(|err| panic!("copying privileged/{script}: {err}"));
     }
     println!("cargo:rerun-if-changed=build.rs");
 }

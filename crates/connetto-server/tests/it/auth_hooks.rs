@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use connetto_core::SessionId;
-use connetto_server::defaults::{ConnettoDefaults, connetto_provider_tokens, connetto_sessions};
+use connetto_schema::{login_provider_tokens, login_sessions};
+use connetto_server::defaults::ConnettoDefaults;
 use connetto_server::schema::ConnettoSchema;
 use connetto_server::{
-    AuthConfig, AuthError, AuthHooks, AuthService, AuthStoreError, CommittedNotice,
-    ConnettoStoreSchema, DbAuthStore, DefaultAuthHooks, HookError, HookFuture, NewBan,
-    RequestGuard, ResolvedIdentity, RetainedProviderToken, SessionOrigin, SignedIn, TokenAuthority,
-    VerifiedClaims, deterministic_uuid, pg_ban_store,
+    AuthConfig, AuthError, AuthHooks, AuthService, AuthStoreError, CommittedNotice, DbAuthStore,
+    DefaultAuthHooks, HookError, HookFuture, NewBan, RequestGuard, ResolvedIdentity,
+    RetainedProviderToken, SessionOrigin, SignedIn, TokenAuthority, VerifiedClaims,
+    deterministic_uuid, pg_ban_store,
 };
 use connetto_test_harness::Fixture;
 use diesel::{ExpressionMethods as _, QueryDsl as _};
@@ -25,21 +26,20 @@ const BOUND: Duration = Duration::from_secs(30);
 
 const ISSUER: &str = "https://issuer.example";
 
-/// The session description type of the deployment `D`.
-type Descriptor<D> = <<D as ConnettoSchema>::Auth as ConnettoStoreSchema>::Descriptor;
-
-/// A committed notice of the deployment `D`.
-pub(super) type Notice<D> = CommittedNotice<Descriptor<D>>;
+pub(super) type Notice = CommittedNotice;
 
 /// Hooks answering the default user id that send every committed notice to
 /// the test.
-pub(super) struct Told<D: ConnettoSchema>(mpsc::UnboundedSender<Notice<D>>);
+pub(super) struct Told<D: ConnettoSchema>(
+    mpsc::UnboundedSender<Notice>,
+    std::marker::PhantomData<D>,
+);
 
 impl<D: ConnettoSchema> Told<D> {
     /// The hooks and the receiving end of their notices.
-    pub(super) fn channel() -> (Arc<Self>, mpsc::UnboundedReceiver<Notice<D>>) {
+    pub(super) fn channel() -> (Arc<Self>, mpsc::UnboundedReceiver<Notice>) {
         let (sender, receiver) = mpsc::unbounded_channel();
-        (Arc::new(Self(sender)), receiver)
+        (Arc::new(Self(sender, std::marker::PhantomData)), receiver)
     }
 }
 
@@ -52,7 +52,7 @@ impl<D: ConnettoSchema> AuthHooks<D> for Told<D> {
         AuthHooks::<D>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
-    fn committed(&self, notice: Notice<D>) {
+    fn committed(&self, notice: Notice) {
         self.0.send(notice).expect("the test keeps the receiver");
     }
 }
@@ -87,7 +87,7 @@ impl AuthHooks<ConnettoDefaults> for RegisterThenRefuse {
     fn signed_in<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _signed_in: &'a SignedIn<'a, ()>,
+        _signed_in: &'a SignedIn<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async { Err(HookError::Refused("registrations are closed".to_owned())) })
     }
@@ -113,11 +113,13 @@ impl AuthHooks<ConnettoDefaults> for Witness {
     fn signed_in<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        signed_in: &'a SignedIn<'a, ()>,
+        signed_in: &'a SignedIn<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
-            let rows: i64 = connetto_sessions::table
-                .filter(connetto_sessions::session_id.eq(signed_in.session.session_id.as_uuid()))
+            let rows: i64 = login_sessions::table
+                .filter(login_sessions::id.eq(rosetta_uuid::Uuid::from(
+                    *signed_in.session.session_id.as_uuid(),
+                )))
                 .count()
                 .get_result(transaction)
                 .await
@@ -152,7 +154,7 @@ impl AuthHooks<ConnettoDefaults> for Gate {
     fn signed_in<'a>(
         &'a self,
         _transaction: &'a mut AsyncPgConnection,
-        _signed_in: &'a SignedIn<'a, ()>,
+        _signed_in: &'a SignedIn<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             let entered = self.entered.lock().expect("entered").take();
@@ -177,25 +179,20 @@ pub(super) fn identity(subject: &str) -> ResolvedIdentity {
     }
 }
 
-pub(super) fn origin() -> SessionOrigin<()> {
+pub(super) fn origin() -> SessionOrigin {
     SessionOrigin {
         provider: "google".to_owned(),
-        description: (),
     }
 }
 
-/// An auth service over a store running `hooks`, refusing what the ban table
-/// holds.
+/// An auth service over a store running `hooks`, refusing what core's blocks
+/// hold.
 pub(super) async fn service(
     fixture: &Fixture,
     hooks: Arc<dyn AuthHooks<ConnettoDefaults>>,
 ) -> Arc<AuthService<ConnettoDefaults>> {
     fixture
         .setup(&[
-            "DROP TABLE IF EXISTS connetto_bans",
-            "CREATE TABLE connetto_bans (\
-             user_id UUID PRIMARY KEY, session UUID NOT NULL, reason TEXT NOT NULL, \
-             banned_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ)",
             "DROP TABLE IF EXISTS hook_users",
             "CREATE TABLE hook_users (subject TEXT PRIMARY KEY)",
         ])
@@ -204,8 +201,7 @@ pub(super) async fn service(
     let store = fixture
         .auth_store_with(config.refresh_lifetimes(), hooks)
         .await;
-    let guard = RequestGuard::default()
-        .with_bans(fixture.admin().clone(), pg_ban_store::<ConnettoDefaults>());
+    let guard = RequestGuard::default().with_bans(fixture.admin().clone(), pg_ban_store());
     Arc::new(AuthService::new(
         Arc::new(TokenAuthority::generate(&config).expect("generate keypair")),
         store,
@@ -236,7 +232,9 @@ async fn a_refusing_hook_rolls_back_the_sign_in_and_its_own_write() {
     let store = DbAuthStore::<ConnettoDefaults>::new(
         fixture.admin().clone(),
         AuthConfig::default().refresh_lifetimes(),
-        Arc::new(RegisterThenRefuse),
+        Arc::new(connetto_test_harness::FixtureAuthHooks::new(Arc::new(
+            RegisterThenRefuse,
+        ))),
     );
     let token = RetainedProviderToken {
         issuer: ISSUER.to_owned(),
@@ -261,9 +259,9 @@ async fn a_refusing_hook_rolls_back_the_sign_in_and_its_own_write() {
         "the service answers the hook's reason, got {refused:?}"
     );
 
-    assert_eq!(count(&fixture, connetto_sessions::table.count()).await, 0);
+    assert_eq!(count(&fixture, login_sessions::table.count()).await, 0);
     assert_eq!(
-        count(&fixture, connetto_provider_tokens::table.count()).await,
+        count(&fixture, login_provider_tokens::table.count()).await,
         0
     );
     assert_eq!(
@@ -346,7 +344,7 @@ async fn a_ban_waits_for_a_sign_in_in_flight_and_refuses_the_next() {
         .expect("the sign-in reaches signed_in within the bound")
         .expect("the gate signals");
 
-    let bans = pg_ban_store::<ConnettoDefaults>();
+    let bans = pg_ban_store();
     let mut connection = fixture.admin().get().await.expect("owner connection");
     // The sign-in holds the account until released, so any wait for the lock
     // outlasts this timeout.
@@ -381,7 +379,7 @@ async fn a_ban_waits_for_a_sign_in_in_flight_and_refuses_the_next() {
         "the next sign-in reads the ban, got {refused:?}"
     );
     assert_eq!(
-        count(&fixture, connetto_sessions::table.count()).await,
+        count(&fixture, login_sessions::table.count()).await,
         1,
         "the refused sign-in wrote no session"
     );

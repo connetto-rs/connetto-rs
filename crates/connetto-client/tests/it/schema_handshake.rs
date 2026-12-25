@@ -49,7 +49,7 @@ async fn the_handshake_gate_hashes_the_same_bundle_on_both_sides() {
             PG_DDL,
             POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
-            "GRANT connetto_sync_service TO app_writer",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_writer",
         ])
         .await;
@@ -57,8 +57,11 @@ async fn the_handshake_gate_hashes_the_same_bundle_on_both_sides() {
     // The one catalog the server parts read, the way the harness appends it
     // inside `spawn_server` (R77 decision 11).
     let engine_ddl = engine_ddl(PG_DDL);
-    let snapshot =
-        PgSnapshotSource::from_ddl(writer_pool.clone(), &engine_ddl).expect("snapshot source");
+    let snapshot = PgSnapshotSource::new(
+        writer_pool.clone(),
+        connetto_test_harness::catalog(&engine_ddl),
+    )
+    .expect("snapshot source");
     let auth = super::support::shipped_auth(&fixture, PG_DDL, POLICIES).await;
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())

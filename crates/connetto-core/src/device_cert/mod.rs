@@ -33,18 +33,6 @@ pub use revocation::{
 };
 pub use serial::CertificateSerial;
 
-/// What an application tells the lost-device list about a device, a tuple or a
-/// struct it defines, sent at enrolment in `MessagePack` of at most 4096 bytes.
-pub trait DeviceDescriptor:
-    serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static
-{
-}
-
-impl<D> DeviceDescriptor for D where
-    D: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static
-{
-}
-
 #[cfg(test)]
 use request::challenge_attribute;
 

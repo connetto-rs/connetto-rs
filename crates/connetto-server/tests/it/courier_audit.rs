@@ -10,7 +10,7 @@ use connetto_core::messages::{
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport as _};
 use connetto_core::version::PROTOCOL_VERSION;
-use connetto_schema_sync::{connetto_sync_events, connetto_writers};
+use connetto_schema_sync::{connetto_sync_event_writes, connetto_sync_events, connetto_writers};
 use connetto_server::audit::{SyncEvent, SyncOp, SyncStore};
 use connetto_server::writer_schema::SettlePath;
 use connetto_server::{
@@ -18,13 +18,11 @@ use connetto_server::{
     ReconnectEvent, ReconnectPolicy, ResumePoint, SessionManager, loopback, pg_write_target,
 };
 use connetto_test_harness::{
-    ConnettoDefaults, Fixture, PUBLICATION, RosterAuth, SLOT, engine_ddl, provision_audit,
+    ConnettoDefaults, Fixture, RosterAuth, SLOT, engine_ddl, provision_audit,
 };
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, bb8::Pool};
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::{ParserDB, PgStreamingCdcSource, PgStreamingConfig};
+use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -85,20 +83,23 @@ impl Harness {
             let reads = isolated_pool(fixture.admin_url()).await;
             let receipts_pool = isolated_pool(fixture.admin_url()).await;
             let manager = ManagerBuilder::new(
-                Materializer::builder(&ddl)
+                Materializer::builder(connetto_test_harness::catalog(&ddl))
                     .with_write_catalog(writable_catalog())
                     .with_read_connector(PgReadConnector::with_session_setup(reads.clone()))
                     .build()
                     .expect("build audit materializer"),
-                PgSnapshotSource::from_ddl(pool.clone(), &ddl).expect("snapshot source"),
+                PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(&ddl))
+                    .expect("snapshot source"),
                 RosterAuth::granting("alice", crate::served_tables(&ddl))
                     .and("bob")
                     .and("mallory")
                     .and_the_unnamed_caller(),
                 Arc::new(TestGrantChecker),
                 PgReadConnector::with_session_setup(reads.clone()),
-                pg_write_target::<ConnettoDefaults>(receipts_pool.clone(), &ddl)
-                    .expect("write target"),
+                pg_write_target::<ConnettoDefaults>(
+                    receipts_pool.clone(),
+                    connetto_test_harness::catalog(&ddl),
+                ),
             )
             .build();
             let (events, reconnects) = mpsc::unbounded_channel();
@@ -124,17 +125,9 @@ impl Harness {
                                     .await
                                     .expect("stream permit")
                                     .forget();
-                                let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl)
-                                    .map_err(|err| format!("{err:?}"))?;
-                                let source = PgStreamingCdcSource::connect(
-                                    PgStreamingConfig::new(url, SLOT, PUBLICATION)
-                                        .start(resume.get()),
-                                    catalog,
-                                )
-                                .await
-                                .map_err(|err| err.to_string())?;
+                                let source = crate::change_stream(url, ddl, resume).await?;
                                 let _ = connected.send("audit-stream-connected");
-                                Ok::<_, String>(source)
+                                Ok::<_, subql::PgStreamingError>(source)
                             }
                         },
                         &policy,
@@ -382,10 +375,18 @@ async fn deleted_partial_evidence_must_exist_again_before_confirmation() {
     let mut client = h.client("deleted", Some("alice")).await;
     register(&mut client, request("deleted", &[1, 2], 1_000)).await;
     let mut connection = h.fixture.admin().get().await.expect("admin connection");
-    diesel::delete(connetto_sync_events::table.filter(connetto_sync_events::seq.eq(1)))
-        .execute(&mut connection)
-        .await
-        .expect("delete receipt");
+    diesel::delete(
+        connetto_sync_events::table.filter(
+            connetto_sync_events::id.eq_any(
+                connetto_sync_event_writes::table
+                    .filter(connetto_sync_event_writes::seq.eq(1))
+                    .select(connetto_sync_event_writes::id),
+            ),
+        ),
+    )
+    .execute(&mut connection)
+    .await
+    .expect("delete receipt");
     drop(connection);
     h.receipt(2, "bob").await;
     expect_answer(&mut client, "deleted", CourierAuditOutcome::Expired).await;
@@ -596,25 +597,47 @@ async fn the_connection_sequence_cap_preserves_other_questions_and_cancel_frees_
     assert_eq!(last, 8_192);
     let mut connection = h.fixture.admin().get().await.expect("admin connection");
     let session = rosetta_uuid::Uuid::from(uuid::Uuid::new_v4());
-    let receipts: Vec<_> = (1..last)
-        .map(|sequence| {
+    let events: Vec<_> = (1..last)
+        .map(|_| {
             (
                 connetto_sync_events::session_id.eq(session),
                 connetto_sync_events::user_id.eq(connetto_test_harness::ids::user("alice")),
                 connetto_sync_events::operation.eq(SyncOp::WriteCouriered),
-                connetto_sync_events::writer_id.eq(h.writer),
-                connetto_sync_events::seq.eq(i64::try_from(sequence).expect("sequence fits")),
-                connetto_sync_events::path.eq(SettlePath::Courier),
-                connetto_sync_events::other_path.eq(SettlePath::Courier),
                 connetto_sync_events::courier_user_id.eq(connetto_test_harness::ids::user("bob")),
             )
         })
         .collect();
-    diesel::insert_into(connetto_sync_events::table)
-        .values(receipts)
-        .execute(&mut connection)
+    let writer = h.writer;
+    // The layer checks at commit that every write event carries its details.
+    connection
+        .transaction::<_, diesel::result::Error, _>(async move |connection| {
+            let event_ids: Vec<i64> = diesel::insert_into(connetto_sync_events::table)
+                .values(events)
+                .returning(connetto_sync_events::id)
+                .get_results(connection)
+                .await?;
+            let receipts: Vec<_> = event_ids
+                .into_iter()
+                .zip(1..last)
+                .map(|(event_id, sequence)| {
+                    (
+                        connetto_sync_event_writes::id.eq(event_id),
+                        connetto_sync_event_writes::operation.eq(SyncOp::WriteCouriered),
+                        connetto_sync_event_writes::writer_id.eq(writer),
+                        connetto_sync_event_writes::seq
+                            .eq(i64::try_from(sequence).expect("sequence fits")),
+                        connetto_sync_event_writes::path.eq(SettlePath::Courier),
+                        connetto_sync_event_writes::other_path.eq(SettlePath::Courier),
+                    )
+                })
+                .collect();
+            diesel::insert_into(connetto_sync_event_writes::table)
+                .values(receipts)
+                .execute(connection)
+                .await
+        })
         .await
-        .expect("insert receipts");
+        .expect("insert receipt events with their details");
     drop(connection);
     let mut client = h.client("capacity", Some("alice")).await;
     let seqs: Vec<_> = (1..=last).collect();
@@ -872,10 +895,18 @@ async fn a_reread_observes_evidence_deleted_since_the_initial_read() {
     )
     .await;
     let mut connection = h.fixture.admin().get().await.expect("admin connection");
-    diesel::delete(connetto_sync_events::table.filter(connetto_sync_events::seq.eq(1)))
-        .execute(&mut connection)
-        .await
-        .expect("delete receipt");
+    diesel::delete(
+        connetto_sync_events::table.filter(
+            connetto_sync_events::id.eq_any(
+                connetto_sync_event_writes::table
+                    .filter(connetto_sync_event_writes::seq.eq(1))
+                    .select(connetto_sync_event_writes::id),
+            ),
+        ),
+    )
+    .execute(&mut connection)
+    .await
+    .expect("delete receipt");
     drop(connection);
     h.receipt(2, "bob").await;
     register(&mut client, request("replacement-evidence", &[1, 2], 9_000)).await;

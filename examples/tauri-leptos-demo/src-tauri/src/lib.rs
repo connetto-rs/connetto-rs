@@ -44,7 +44,7 @@ const DEVICE_ROOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/device-root
 const DEFAULT_WS: &str = "ws://127.0.0.1:7777/sync";
 const DEFAULT_AUTH_ORIGIN: &str = "http://127.0.0.1:7777";
 const DEFAULT_PG: &str = "postgres://postgres:postgres@127.0.0.1:55456/postgres";
-const AUTH_PROVIDER: &str = "dev-idp";
+const AUTH_PROVIDER: &str = "dev_idp";
 /// The keyring service the demo stores its secrets under, a separate name in
 /// an unattended build so a replica key or refresh token a gated earlier run
 /// left in the keychain, which survives a reinstall, cannot meet the

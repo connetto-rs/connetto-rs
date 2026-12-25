@@ -15,7 +15,7 @@ use connetto_core::messages::{
     EnrolRefusal, EnrolRefused, EnrolRequest,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_server::defaults::{connetto_device_certificates, connetto_device_enrolments};
+use connetto_schema::{device_certificates, device_enrolments};
 use connetto_server::device_cert::{
     AndroidStatus, DeviceCertConfig, DeviceEnrolment, EnrolmentStore, RandomSource, StatusList,
 };
@@ -47,15 +47,15 @@ struct CertificateRow {
 
 /// Read every recorded certificate with its enrolling account and key.
 async fn records(fixture: &Fixture) -> Vec<CertificateRow> {
-    connetto_device_enrolments::table
+    device_enrolments::table
         .inner_join(
-            connetto_device_certificates::table
-                .on(connetto_device_certificates::key_id.eq(connetto_device_enrolments::key_id)),
+            device_certificates::table
+                .on(device_certificates::enrolment_id.eq(device_enrolments::id)),
         )
         .select((
-            connetto_device_enrolments::user_id,
-            connetto_device_enrolments::key_id,
-            connetto_device_certificates::serial,
+            device_enrolments::user_id,
+            device_enrolments::id,
+            device_certificates::id,
         ))
         .load(&mut *fixture.admin().get().await.expect("connection"))
         .await
@@ -84,7 +84,7 @@ impl AuthHooks<ConnettoDefaults> for RecordThenRefuse {
     fn device_enrolled<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
-        enrolled: &'a DeviceEnrolled<'a, ()>,
+        enrolled: &'a DeviceEnrolled<'a>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             diesel::insert_into(enrolment_hook_writes::table)
@@ -98,7 +98,7 @@ impl AuthHooks<ConnettoDefaults> for RecordThenRefuse {
         })
     }
 
-    fn committed(&self, notice: Notice<ConnettoDefaults>) {
+    fn committed(&self, notice: Notice) {
         self.notices.committed(notice);
     }
 }
@@ -125,7 +125,7 @@ async fn a_refused_enrolment_rolls_back_the_device_and_the_hooks_write() {
     let key = device_key();
     let handed = nonce(&mut client).await;
     assert_eq!(
-        enrol(&mut client, &key, handed, None, vec![0xc0]).await,
+        enrol(&mut client, &key, handed, None).await,
         refused(
             EnrolRefusal::Refused {
                 reason: "device registration is closed".to_owned()
@@ -135,7 +135,7 @@ async fn a_refused_enrolment_rolls_back_the_device_and_the_hooks_write() {
     );
     let mut connection = fixture.admin().get().await.expect("connection");
     assert!(
-        EnrolmentStore::<ConnettoDefaults>::default()
+        EnrolmentStore
             .key_record(
                 &mut connection,
                 None,
@@ -300,9 +300,8 @@ pub(super) async fn enrol(
     key: &KeyPair,
     nonce: [u8; 32],
     lifetime_secs: Option<u64>,
-    descriptor: Vec<u8>,
 ) -> ControlMessage {
-    enrol_attested(client, key, nonce, lifetime_secs, descriptor, None).await
+    enrol_attested(client, key, nonce, lifetime_secs, None).await
 }
 
 pub(super) async fn enrol_attested(
@@ -310,7 +309,6 @@ pub(super) async fn enrol_attested(
     key: &KeyPair,
     nonce: [u8; 32],
     lifetime_secs: Option<u64>,
-    descriptor: Vec<u8>,
     attestation: Option<DeviceAttestation>,
 ) -> ControlMessage {
     ask(
@@ -319,7 +317,6 @@ pub(super) async fn enrol_attested(
             request_id: "e".into(),
             csr: CertificateRequest::build(key, &nonce).expect("csr"),
             lifetime_secs,
-            descriptor,
             attestation,
         }),
     )
@@ -434,7 +431,7 @@ async fn a_signed_in_device_enrols_and_is_recorded() {
     let key = device_key();
     let handed = nonce(&mut client).await;
 
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     let ControlMessage::EnrolGrant(EnrolGrant {
         request_id, chain, ..
     }) = reply
@@ -462,14 +459,14 @@ async fn a_signed_in_device_enrols_and_is_recorded() {
     assert_eq!(records[0].user, connetto_test_harness::ids::user("alice"));
     assert_eq!(records[0].key_id.as_slice(), key_id.as_bytes());
     assert_eq!(records[0].serial.as_slice(), leaf.serial());
-    let devices = EnrolmentStore::<ConnettoDefaults>::default()
+    let devices = EnrolmentStore
         .devices(
             &mut fixture.admin().get().await.expect("connection"),
             &connetto_test_harness::ids::user("alice"),
         )
         .await
         .expect("devices");
-    assert_eq!(devices[0].descriptor, vec![0xc0]);
+    assert_eq!(devices[0].key, key_id);
 }
 
 /// A session of the fixture user `bot` presenting a bot login grant binding
@@ -513,7 +510,7 @@ async fn an_enrolled_certificate_carries_the_sessions_bot_list() {
     let key = device_key();
     let mut person = connect(&fixture, &manager, Some("alice")).await;
     let handed = nonce(&mut person).await;
-    let reply = enrol(&mut person, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut person, &key, handed, None).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
         panic!("expected a grant, got {reply:?}");
     };
@@ -527,7 +524,7 @@ async fn an_enrolled_certificate_carries_the_sessions_bot_list() {
     let key = device_key();
     let mut bot = connect_granted(&fixture, &manager, "alice", "orders:read").await;
     let handed = nonce(&mut bot).await;
-    let reply = enrol(&mut bot, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut bot, &key, handed, None).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
         panic!("expected a grant, got {reply:?}");
     };
@@ -558,7 +555,7 @@ async fn a_renewal_carries_the_changed_bot_list_and_keeps_the_level() {
 
     let mut first = connect_granted(&fixture, &manager, "alice", "orders:read").await;
     let handed = nonce(&mut first).await;
-    let reply = enrol(&mut first, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut first, &key, handed, None).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
         panic!("expected a grant, got {reply:?}");
     };
@@ -572,7 +569,7 @@ async fn a_renewal_carries_the_changed_bot_list_and_keeps_the_level() {
     let mut second =
         connect_granted(&fixture, &manager, "alice", "orders:read,orders:insert").await;
     let handed = nonce(&mut second).await;
-    let reply = enrol(&mut second, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut second, &key, handed, None).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
         panic!("the renewal is a grant, got {reply:?}");
     };
@@ -603,7 +600,7 @@ async fn only_a_keys_first_enrolment_tells_the_application() {
     let key = device_key();
 
     let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     assert!(matches!(reply, ControlMessage::EnrolGrant(_)), "{reply:?}");
     let notice = notices
         .try_recv()
@@ -611,7 +608,6 @@ async fn only_a_keys_first_enrolment_tells_the_application() {
     let CommittedNotice::DeviceEnrolled {
         session,
         key: enrolled_key,
-        device,
         ..
     } = notice
     else {
@@ -622,8 +618,7 @@ async fn only_a_keys_first_enrolment_tells_the_application() {
         enrolled_key,
         KeyId::of_public_key(&key.subject_public_key_info())
     );
-    assert_eq!(device, vec![0xc0]);
-    let devices = EnrolmentStore::<ConnettoDefaults>::default()
+    let devices = EnrolmentStore
         .devices(
             &mut fixture.admin().get().await.expect("connection"),
             &connetto_test_harness::ids::user("alice"),
@@ -637,7 +632,7 @@ async fn only_a_keys_first_enrolment_tells_the_application() {
     ));
 
     let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     assert!(matches!(reply, ControlMessage::EnrolGrant(_)), "{reply:?}");
     assert!(matches!(
         notices.try_recv(),
@@ -686,7 +681,7 @@ async fn a_held_zero_leading_draw_is_redrawn_and_recorded_as_issued() {
     let mut client = connect(&fixture, &manager, Some("alice")).await;
     let key = device_key();
     let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
         panic!("expected a grant, got {reply:?}");
     };
@@ -714,7 +709,7 @@ async fn an_anonymous_caller_cannot_enrol() {
         challenge(&mut client).await,
         refused(EnrolRefusal::Unidentified, "c")
     );
-    let reply = enrol(&mut client, &device_key(), [0; 32], None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &device_key(), [0; 32], None).await;
     assert_eq!(reply, refused(EnrolRefusal::Unidentified, "e"));
     assert_eq!(records(&fixture).await, Vec::new());
 }
@@ -761,14 +756,7 @@ async fn an_issuer_expiring_before_the_certificate_refuses() {
     )
     .await;
     let handed = nonce(&mut client).await;
-    let reply = enrol(
-        &mut client,
-        &device_key(),
-        handed,
-        Some(7 * DAY.as_secs()),
-        Vec::new(),
-    )
-    .await;
+    let reply = enrol(&mut client, &device_key(), handed, Some(7 * DAY.as_secs())).await;
     assert_eq!(reply, refused(EnrolRefusal::IssuerUnavailable, "e"));
     assert_eq!(records(&fixture).await, Vec::new());
 }
@@ -785,7 +773,7 @@ async fn a_nonce_serves_one_request_only() {
     )
     .await;
     let key = device_key();
-    let reply = enrol(&mut client, &key, [9; 32], None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, [9; 32], None).await;
     assert_eq!(
         reply,
         refused(EnrolRefusal::ChallengeExpired, "e"),
@@ -793,13 +781,13 @@ async fn a_nonce_serves_one_request_only() {
     );
 
     let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, [9; 32], None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, [9; 32], None).await;
     assert_eq!(
         reply,
         refused(EnrolRefusal::ChallengeExpired, "e"),
         "a nonce the server never handed"
     );
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     assert_eq!(
         reply,
         refused(EnrolRefusal::ChallengeExpired, "e"),
@@ -808,10 +796,10 @@ async fn a_nonce_serves_one_request_only() {
 
     let handed = nonce(&mut client).await;
     assert!(matches!(
-        enrol(&mut client, &key, handed, None, vec![0xc0]).await,
+        enrol(&mut client, &key, handed, None).await,
         ControlMessage::EnrolGrant(_)
     ));
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     assert_eq!(
         reply,
         refused(EnrolRefusal::ChallengeExpired, "e"),
@@ -827,7 +815,7 @@ async fn an_expired_nonce_is_refused() {
     let config = DeviceCertConfig::new(issuer().1).with_challenge_window(Duration::ZERO);
     let mut client = session(&fixture, Some("alice"), Some(config), &auth).await;
     let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &device_key(), handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &device_key(), handed, None).await;
     assert_eq!(reply, refused(EnrolRefusal::ChallengeExpired, "e"));
 }
 
@@ -840,7 +828,7 @@ async fn a_lifetime_over_the_ceiling_is_refused_and_one_under_it_granted() {
     let key = device_key();
     let nonce_one = nonce(&mut client).await;
     let over = 7 * 86_400 + 1;
-    let reply = enrol(&mut client, &key, nonce_one, Some(over), Vec::new()).await;
+    let reply = enrol(&mut client, &key, nonce_one, Some(over)).await;
     assert_eq!(
         reply,
         refused(
@@ -852,7 +840,7 @@ async fn a_lifetime_over_the_ceiling_is_refused_and_one_under_it_granted() {
     );
 
     let nonce_two = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, nonce_two, Some(7 * 86_400), vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, nonce_two, Some(7 * 86_400)).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
         panic!("expected a grant, got {reply:?}");
     };
@@ -878,20 +866,19 @@ async fn a_revoked_key_is_refused() {
     .await;
     let handed = nonce(&mut client).await;
     assert!(matches!(
-        enrol(&mut client, &key, handed, None, vec![0xc0]).await,
+        enrol(&mut client, &key, handed, None).await,
         ControlMessage::EnrolGrant(_)
     ));
-    EnrolmentStore::<ConnettoDefaults>::default()
+    EnrolmentStore
         .revoke(
             &mut fixture.admin().get().await.expect("connection"),
             None,
             KeyId::of_public_key(&key.subject_public_key_info()),
-            SystemTime::now(),
         )
         .await
         .expect("revoke");
     let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     assert_eq!(reply, refused(EnrolRefusal::Revoked, "e"));
     assert_eq!(
         records(&fixture).await.len(),
@@ -901,7 +888,7 @@ async fn a_revoked_key_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_malformed_request_or_oversized_descriptor_is_refused() {
+async fn a_malformed_request_is_refused() {
     let fixture = Fixture::acquire().await;
     let auth = fixture.enrolment_auth(Arc::new(DefaultAuthHooks)).await;
     let mut client = session(
@@ -919,16 +906,12 @@ async fn a_malformed_request_or_oversized_descriptor_is_refused() {
             request_id: "e".into(),
             csr: b"not a request".to_vec(),
             lifetime_secs: None,
-            descriptor: Vec::new(),
             attestation: None,
         }),
     )
     .await;
     assert_eq!(reply, refused(EnrolRefusal::InvalidRequest, "e"));
 
-    let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &device_key(), handed, None, vec![0; 4097]).await;
-    assert_eq!(reply, refused(EnrolRefusal::InvalidRequest, "e"));
     assert_eq!(records(&fixture).await, Vec::new());
 }
 
@@ -949,7 +932,6 @@ async fn an_app_attestation_that_does_not_parse_is_refused() {
         &device_key(),
         handed,
         None,
-        Vec::new(),
         Some(DeviceAttestation::AppleAppAttest {
             key_id: vec![1; 32],
             attestation: b"not an attestation object".to_vec(),
@@ -984,7 +966,6 @@ async fn a_renewal_keeps_the_attestation_level_the_first_enrolment_recorded() {
         &key,
         handed,
         None,
-        vec![0xc0],
         Some(android_evidence(chain)),
     )
     .await;
@@ -1002,7 +983,7 @@ async fn a_renewal_keeps_the_attestation_level_the_first_enrolment_recorded() {
 
     // A renewal without any attestation keeps the recorded level.
     let handed = nonce(&mut client).await;
-    let reply = enrol(&mut client, &key, handed, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &key, handed, None).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain: renewed, .. }) = reply else {
         panic!("a renewal keeps the stored level, got {reply:?}");
     };

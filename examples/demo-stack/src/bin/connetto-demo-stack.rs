@@ -44,15 +44,15 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use connetto_test_harness::relay::Relay;
 use connetto_test_harness::stack::{
     DEMO_DEPLOYMENT, DemoDeviceCa, PUBLIC_HOST_VAR, RunningServices, SYNC_PORT_VAR, TLS_CERT_VAR,
-    TLS_KEY_VAR, demo_device_ca, ensure_server_bin, ports, provision, provision_enrolment_tables,
-    require_free, run_process, spawn_server,
+    TLS_KEY_VAR, demo_device_ca, ensure_server_bin, ports, provision, require_free, run_process,
+    spawn_server,
 };
 use connetto_test_harness::{MockOauth, with_host};
 
 /// The port the demo dials unless told otherwise, which a phone keeps. The
 /// server serves sync, login and files on it all.
 const DEMO_SYNC_PORT: u16 = 7777;
-const PROVIDER: &str = "dev-idp";
+const PROVIDER: &str = "dev_idp";
 /// The port in the demo's default `CONNETTO_DEMO_PG`.
 const DEMO_PG_PORT: u16 = 55456;
 /// The demos' redirects on a phone, each bundle identifier as the scheme:
@@ -102,7 +102,6 @@ async fn main() -> Result<()> {
     }
     let server_bin = ensure_server_bin().await?;
     let provisioned = provision(&DEMO_DEPLOYMENT, "connetto-demo-stack", running.as_ref()).await?;
-    provision_enrolment_tables(&provisioned.fixture).await;
     let device_ca = demo_device_ca(std::time::SystemTime::now())?;
     let idp = identity_provider(running, public_host.as_deref(), tls.as_ref()).await?;
     let mut envs = provisioned.server_env(&DEMO_DEPLOYMENT, &server_bind, &base);
@@ -224,7 +223,7 @@ async fn identity_provider(
         (None, Some(host), Some((cert, key))) => {
             MockOauth::start_tls(host, pkcs12(cert, key).await?).await
         }
-        (None, Some(host), None) => MockOauth::start().await.advertised_on(host),
+        (None, Some(host), None) => MockOauth::start_on(host).await,
         (None, None, _) => MockOauth::start().await,
     })
 }

@@ -38,7 +38,7 @@ wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 /// The provider the stack registers, and the landing route it serves so the
 /// worker can read the delivered code from the final URL.
-const PROVIDER: &str = "dev-idp";
+const PROVIDER: &str = "dev_idp";
 
 /// A store of its own for the two-account exercise, so neither account's rows can
 /// be confused with another test's.

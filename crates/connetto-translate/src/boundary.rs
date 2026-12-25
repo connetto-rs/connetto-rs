@@ -1320,6 +1320,20 @@ pub(crate) fn tier_history(
     build: Major,
     current_ddl: &str,
 ) -> Result<TierHistory, SchemaError> {
+    history_between(dir, &tier_exports(dir, build, current_ddl)?)
+}
+
+/// Every export `dir` holds from its oldest major up to `build`, by major,
+/// none missing between them.
+///
+/// # Errors
+///
+/// As [`tier_history`], minus the boundary generation's own.
+pub(crate) fn tier_exports(
+    dir: &Path,
+    build: Major,
+    current_ddl: &str,
+) -> Result<BTreeMap<Major, String>, SchemaError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1329,7 +1343,7 @@ pub(crate) fn tier_history(
         }
         Err(err) => return Err(err.into()),
     };
-    let mut exports: BTreeMap<u32, String> = BTreeMap::new();
+    let mut exports: BTreeMap<Major, String> = BTreeMap::new();
     for entry in entries {
         let path = entry.map_err(SchemaError::from)?.path();
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1341,9 +1355,11 @@ pub(crate) fn tier_history(
         let Some(major) = major_text.parse::<u32>().ok().and_then(Major::new) else {
             continue;
         };
-        exports.insert(major.get(), std::fs::read_to_string(&path)?);
+        if major <= build {
+            exports.insert(major, std::fs::read_to_string(&path)?);
+        }
     }
-    let Some(current) = exports.get(&build.get()) else {
+    let Some(current) = exports.get(&build) else {
         return Err(SchemaError::MissingExport {
             major: build.get(),
             path: dir.join(format!("{build}.sql")),
@@ -1357,28 +1373,44 @@ pub(crate) fn tier_history(
             dir: dir.to_path_buf(),
         });
     }
-    // The current export just proved the map holds a major.
-    let lowest = *exports
-        .keys()
-        .next()
-        .expect("the current export holds a major");
-    for major in (lowest + 1)..=build.get() {
-        if !exports.contains_key(&major) {
+    let lowest = lowest_export(&exports).get();
+    for (missing, held) in (lowest..).zip(exports.keys()) {
+        if held.get() != missing {
             return Err(SchemaError::HistoryGap {
                 dir: dir.to_path_buf(),
-                missing: major,
+                missing,
                 lowest,
                 build: build.get(),
             });
         }
     }
+    Ok(exports)
+}
+
+/// The oldest major `exports` hold, which [`tier_exports`] never answers
+/// empty.
+fn lowest_export(exports: &BTreeMap<Major, String>) -> Major {
+    *exports
+        .keys()
+        .next()
+        .expect("the current export holds a major")
+}
+
+/// The generated step of every boundary between two of `exports`, read with
+/// the declarations `dir` holds.
+///
+/// # Errors
+///
+/// The errors the boundary generation between two exports carries.
+pub(crate) fn history_between(
+    dir: &Path,
+    exports: &BTreeMap<Major, String>,
+) -> Result<TierHistory, SchemaError> {
     let mut boundaries = Vec::new();
     let mut first_with_tier: Option<Major> = None;
     let mut previous: Option<LoadedExport> = None;
-    for major in lowest..=build.get() {
-        // The major passed the parse check above.
-        let major = Major::new(major).expect("the major passed the parse check");
-        let export = load_export(major, &exports[&major.get()])?;
+    for (&major, ddl) in exports {
+        let export = load_export(major, ddl)?;
         if first_with_tier.is_none() && !export.shape.tables.is_empty() {
             first_with_tier = Some(major);
         }
@@ -1394,7 +1426,7 @@ pub(crate) fn tier_history(
         previous = Some(export);
     }
     Ok(TierHistory::new(
-        Major::new(lowest).expect("the major passed the parse check"),
+        lowest_export(exports),
         first_with_tier,
         boundaries,
     ))
@@ -2462,6 +2494,31 @@ mod tests {
             SchemaError::HistoryGap { missing, .. } => assert_eq!(missing, 2),
             other => panic!("the gap must name the missing major, got {other}"),
         }
+    }
+
+    /// An export of a later major is not read, and an export that cannot be
+    /// read or loaded is an error.
+    #[test]
+    fn a_history_reads_the_exports_up_to_the_build() {
+        const DDL: &str = "CREATE TABLE a (x INTEGER PRIMARY KEY);";
+        let dir = tempfile::tempdir().expect("make the history directory");
+        let build = Major::new(2).expect("major 2");
+        std::fs::write(dir.path().join("2.sql"), DDL).expect("write the current export");
+        std::fs::write(dir.path().join("3.sql"), "a later export").expect("write a later export");
+        let exports = tier_exports(dir.path(), build, DDL).expect("read the exports");
+        assert_eq!(exports, BTreeMap::from([(build, DDL.to_owned())]));
+
+        let older = dir.path().join("1.sql");
+        std::fs::write(&older, "not an export").expect("write a broken export");
+        let exports = tier_exports(dir.path(), build, DDL).expect("read the exports");
+        history_between(dir.path(), &exports).expect_err("the broken export does not load");
+
+        std::fs::remove_file(&older).expect("remove the broken export");
+        std::fs::create_dir(&older).expect("make a directory in its place");
+        assert!(matches!(
+            tier_exports(dir.path(), build, DDL),
+            Err(SchemaError::Io(_))
+        ));
     }
 
     /// A history without its current export is an error naming the command

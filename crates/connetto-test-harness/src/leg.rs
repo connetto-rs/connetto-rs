@@ -123,7 +123,7 @@ const LEG_EXECUTABLE: &str = "ConnettoProofLeg";
 /// The account the leg signs in as, beside the phone's own.
 const LEG_USER: &str = "bob";
 /// The provider name the demo stack registers.
-const PROVIDER: &str = "dev-idp";
+const PROVIDER: &str = "dev_idp";
 
 /// The proof's side of the leg, which is the child process, its command
 /// stream and the waits the walk drives over it.
@@ -198,23 +198,7 @@ pub async fn run_leg() -> Result<()> {
     let root = tokio::fs::read(&root_path)
         .await
         .with_context(|| format!("reading the demo's device root {root_path}"))?;
-    let demo = crate::stack::repo_path(&["examples", "deployment"])?;
-    let schema_sql = tokio::fs::read_to_string(demo.join("schema.sql"))
-        .await
-        .context("reading the demo schema")?;
-    let policies_sql = tokio::fs::read_to_string(demo.join("policies.sql"))
-        .await
-        .context("reading the demo policies")?;
-    let roles_sql = tokio::fs::read_to_string(demo.join("roles.sql"))
-        .await
-        .context("reading the demo roles")?;
-    let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
-        &schema_sql,
-        &policies_sql,
-        &roles_sql,
-        crate::stack::DEMO_DEPLOYMENT.reader_role,
-    ))
-    .map_err(|err| anyhow!("the demo schema does not translate: {err}"))?;
+    let artifact = crate::stack::DEMO_DEPLOYMENT.read_artifact()?;
 
     tokio::fs::create_dir_all(&data_dir)
         .await
@@ -224,7 +208,7 @@ pub async fn run_leg() -> Result<()> {
         .with_account(AccountChoice::New)
         .keyring(LEG_SERVICE)
         .with_browser_opener(fake_browser(LEG_USER, Arc::clone(&failure)));
-    let connect = NativeClientBuilder::new(ws_url, SyncSchema::new(bundle))
+    let connect = NativeClientBuilder::new(ws_url, SyncSchema::new(artifact.bundle().clone()))
         .signed_in(sign_in)
         .durable(data_dir.as_str())
         // The leg runs unattended, so its secrets stand ungated on every
@@ -718,13 +702,10 @@ fn nearby_entries(hosts: &[connetto_client::NearbyHost]) -> Vec<serde_json::Valu
 /// loopback listener takes the code. A broken chain records its failure,
 /// which the sign-in's error carries.
 fn fake_browser(subject: &str, failure: Arc<Lock<Option<String>>>) -> BrowserOpener {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("a plain http client");
     let subject = subject.to_owned();
     Arc::new(move |login_url: &str| {
-        let http = http.clone();
+        // Built at the login, once the fixture provider has minted the root it serves under.
+        let http = crate::mock_oauth_http_client();
         let subject = subject.clone();
         let failure = Arc::clone(&failure);
         let login_url = login_url.to_owned();

@@ -26,8 +26,7 @@ use connetto_schema_sync::public_connetto_settle_outcome::ConnettoSettleOutcome;
 use connetto_schema_sync::{connetto_settlements, connetto_writers};
 use connetto_server::authn::identity::deterministic_uuid;
 use connetto_test_harness::stack::{
-    DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, provision_enrolment_tables,
-    spawn_server, wait_until_closed,
+    DEMO_DEPLOYMENT, demo_device_ca, ensure_server_bin, provision, spawn_server, wait_until_closed,
 };
 use connetto_test_harness::{MockOauth, isolated_session_keyring};
 use diesel::prelude::*;
@@ -175,7 +174,6 @@ async fn run_adjudication() {
     let provisioned = provision(&DEMO_DEPLOYMENT, "provisional-adjudication", None)
         .await
         .expect("provision");
-    provision_enrolment_tables(&provisioned.fixture).await;
     let device_ca = demo_device_ca(SystemTime::now()).expect("the demo CA");
     let root = std::fs::read(&device_ca.root).expect("the demo root");
     let idp = MockOauth::start().await;
@@ -586,8 +584,7 @@ async fn run_adjudication() {
     provisioned
         .fixture
         .exec(&format!(
-            "UPDATE connetto_device_enrolments SET revoked_at = now() \
-             WHERE key_id = '\\x{hex}'"
+            "SET ROLE enrolment_service; SELECT authz.revoke_device('\\x{hex}'); RESET ROLE"
         ))
         .await;
 

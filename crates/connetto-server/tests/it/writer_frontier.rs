@@ -264,35 +264,21 @@ impl Enrolments {
         (Signer(key), key_id)
     }
 
-    /// Enrol `user` under the fixed key `key_id`, with the public key as
-    /// stored, for the cases where the stored public key is not the key that
-    /// signs.
-    async fn enrol_with(
-        &self,
-        user: &str,
-        key_id: [u8; 32],
-        public_key: Vec<u8>,
-        expires_at: SystemTime,
-    ) -> KeyId {
-        let key = KeyId::from_bytes(key_id);
+    /// Enrols the supplied public-key bytes.
+    async fn enrol_with(&self, user: &str, public_key: Vec<u8>, expires_at: SystemTime) -> KeyId {
+        let key = KeyId::of_public_key(&public_key);
         let record = Enrolment {
             user: connetto_test_harness::ids::user(user),
             key,
             serial: *uuid::Uuid::new_v4().as_bytes(),
             issuer: KeyId::from_bytes([9; 32]),
-            issued_at: SystemTime::now(),
             expires_at,
             session: SessionId::from_uuid(uuid::Uuid::new_v4()),
             public_key,
-            descriptor: vec![0xc0],
             attestation: AttestationLevel::Unproven,
             bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
         };
-        let mut connection = self.pool.get().await.expect("admin connection");
-        self.store
-            .record(&mut connection, record)
-            .await
-            .expect("record the certificate");
+        self.record(record).await;
         key
     }
 }
@@ -347,7 +333,7 @@ where
         > + 'static,
     Policy::Error: std::fmt::Display + connetto_server::FailedAuthorization,
 {
-    let materializer = Materializer::builder(catalog)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(catalog))
         .with_write_catalog(writable_catalog())
         .build()
         .expect("build materializer");
@@ -362,7 +348,7 @@ where
         authorization,
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool.clone(), catalog).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool.clone(), connetto_test_harness::catalog(catalog)),
     )
     .with_watchers(watchers)
     .with_session(session)
@@ -379,14 +365,12 @@ where
 }
 
 fn streaming_writer_catalog() -> String {
-    connetto_server::builder::ServerSchema::new(
+    connetto_server::schema::catalog::<ConnettoDefaults>(connetto_translate::Documents::new(
         PG_DDL,
         "",
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
-    )
-    .with_devices(true)
-    .catalog::<ConnettoDefaults>()
+    ))
     .expect("streaming catalog")
 }
 
@@ -3076,7 +3060,7 @@ async fn a_conflict_re_answer_reads_the_current_row_fresh() {
     guard.set_sync_hook(hook);
     let _ = captured;
     let manager = ManagerBuilder::new(
-        Materializer::builder(MULTI_DDL)
+        Materializer::builder(connetto_test_harness::catalog(MULTI_DDL))
             .with_write_catalog(
                 RuntimeWritableCatalog::builder()
                     .versioned("multi", "edited_at")
@@ -3090,8 +3074,10 @@ async fn a_conflict_re_answer_reads_the_current_row_fresh() {
             .withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), MULTI_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(MULTI_DDL),
+        ),
     )
     .build();
 
@@ -4147,8 +4133,7 @@ async fn a_bind_of_a_key_with_an_unreadable_public_key_is_not_enrolled() {
     let key_id = enrolments
         .enrol_with(
             "alice",
-            [41; 32],
-            Vec::new(),
+            vec![0],
             SystemTime::now() + Duration::from_hours(24),
         )
         .await
@@ -4682,7 +4667,7 @@ pub(super) fn accept_manager(
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     let version = accept_bundle().version();
     ManagerBuilder::new(
-        Materializer::builder(ACCEPT_DDL)
+        Materializer::builder(connetto_test_harness::catalog(ACCEPT_DDL))
             .with_write_catalog(writable_catalog())
             .build()
             .expect("build materializer"),
@@ -4690,7 +4675,10 @@ pub(super) fn accept_manager(
         RosterAuth::granting("alice", crate::served_tables(ACCEPT_DDL)),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool.clone(), ACCEPT_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            pool.clone(),
+            connetto_test_harness::catalog(ACCEPT_DDL),
+        ),
     )
     .with_session(
         SessionConfig::default()
@@ -4916,16 +4904,18 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
             panic!("expected fresh apply");
         };
         assert_eq!(applied.client_seq, 1);
-        let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
-            .expect("catalog");
+        let catalog = connetto_test_harness::catalog(&catalog);
         let configuration = subql::PgStreamingConfig::new(
             fixture.admin_url(),
             connetto_test_harness::SLOT,
             connetto_test_harness::PUBLICATION,
         );
-        let mut source = subql::PgStreamingCdcSource::connect(configuration, catalog)
-            .await
-            .expect("stream");
+        let mut source = subql::PgStreamingCdcSource::connect(
+            configuration,
+            subql::PgDieselDatabase::clone(&catalog),
+        )
+        .await
+        .expect("stream");
         let ingest_manager = manager.clone();
         let mut ingest =
             tokio::spawn(async move { ingest_manager.ingest(&mut source, &mut |_| {}).await });
@@ -5047,16 +5037,18 @@ async fn patchless_commit(published: &[&str]) {
             .await;
         author.upload(1, insert_changeset(2, "two", "t1")).await;
         expect_applied(&mut author, 1).await;
-        let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
-            .expect("catalog");
+        let catalog = connetto_test_harness::catalog(&catalog);
         let configuration = subql::PgStreamingConfig::new(
             fixture.admin_url(),
             connetto_test_harness::SLOT,
             connetto_test_harness::PUBLICATION,
         );
-        let mut source = subql::PgStreamingCdcSource::connect(configuration, catalog)
-            .await
-            .expect("stream");
+        let mut source = subql::PgStreamingCdcSource::connect(
+            configuration,
+            subql::PgDieselDatabase::clone(&catalog),
+        )
+        .await
+        .expect("stream");
         let ingest_manager = manager.clone();
         let mut ingest =
             tokio::spawn(async move { ingest_manager.ingest(&mut source, &mut |_| {}).await });
@@ -5097,17 +5089,22 @@ async fn snapshot_frontier(device_writer: bool) {
             .await;
         let catalog = streaming_writer_catalog();
         let manager = ManagerBuilder::new(
-            Materializer::builder(&catalog)
+            Materializer::builder(connetto_test_harness::catalog(&catalog))
                 .with_write_catalog(writable_catalog())
                 .build()
                 .expect("materializer"),
-            connetto_server::PgSnapshotSource::from_ddl(fixture.admin().clone(), &catalog)
-                .expect("snapshot source"),
+            connetto_server::PgSnapshotSource::new(
+                fixture.admin().clone(),
+                connetto_test_harness::catalog(&catalog),
+            )
+            .expect("snapshot source"),
             RosterAuth::granting("alice", crate::served_tables(&catalog)),
             test_verifier(),
             NoConnector,
-            pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), &catalog)
-                .expect("write target"),
+            pg_write_target::<ConnettoDefaults>(
+                fixture.admin().clone(),
+                connetto_test_harness::catalog(&catalog),
+            ),
         )
         .build();
         assert!(
@@ -5378,16 +5375,18 @@ async fn an_offline_provenance_writer_does_not_interrupt_another_sessions_live_p
             .await
             .expect("carrier task")
             .expect("carrier session");
-        let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog)
-            .expect("catalog");
+        let catalog = connetto_test_harness::catalog(&catalog);
         let configuration = subql::PgStreamingConfig::new(
             fixture.admin_url(),
             connetto_test_harness::SLOT,
             connetto_test_harness::PUBLICATION,
         );
-        let mut source = subql::PgStreamingCdcSource::connect(configuration, catalog)
-            .await
-            .expect("stream");
+        let mut source = subql::PgStreamingCdcSource::connect(
+            configuration,
+            subql::PgDieselDatabase::clone(&catalog),
+        )
+        .await
+        .expect("stream");
         let ingest_manager = manager.clone();
         let mut ingest =
             tokio::spawn(async move { ingest_manager.ingest(&mut source, &mut |_| {}).await });

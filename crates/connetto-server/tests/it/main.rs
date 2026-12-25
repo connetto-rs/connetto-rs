@@ -109,9 +109,49 @@ fn upserted_ids(patchset_zstd: &[u8]) -> std::collections::BTreeSet<i64> {
 }
 
 fn served_tables(catalog_sql: &str) -> std::sync::Arc<[subql::TableId]> {
-    let catalog = subql::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_sql)
-        .expect("test catalog");
-    connetto_test_harness::served_tables(&catalog)
+    let catalog = connetto_test_harness::catalog(catalog_sql);
+    connetto_test_harness::served_tables(catalog.as_ref())
+}
+
+/// The change stream of the fixture's slot and publication at `url`, resuming
+/// at `resume`, with the catalog `catalog_sql` declares.
+async fn change_stream(
+    url: String,
+    catalog_sql: String,
+    resume: connetto_server::ResumePoint,
+) -> Result<subql::PgStreamingCdcSource, subql::PgStreamingError> {
+    use connetto_test_harness::{PUBLICATION, SLOT};
+    let catalog = connetto_test_harness::catalog(&catalog_sql);
+    let config = subql::PgStreamingConfig::new(url, SLOT, PUBLICATION).start(resume.get());
+    subql::PgStreamingCdcSource::connect(config, subql::PgDieselDatabase::clone(&catalog)).await
+}
+
+/// Feed `manager` the change stream at `url`, reconnecting with a brisk
+/// backoff, `catalog_sql` declaring every table the publication carries.
+async fn reconnecting_ingest<Snapshot>(
+    manager: std::sync::Arc<
+        connetto_server::SessionManager<
+            Snapshot,
+            connetto_test_harness::RosterAuth,
+            connetto_test_harness::ConnettoDefaults,
+        >,
+    >,
+    url: String,
+    catalog_sql: String,
+) where
+    Snapshot: connetto_server::SnapshotSource + 'static,
+{
+    use std::time::Duration;
+    let policy = connetto_server::ReconnectPolicy::new()
+        .with_initial_backoff(Duration::from_millis(100))
+        .with_max_backoff(Duration::from_secs(2))
+        .with_max_attempts(Some(50))
+        .with_healthy_after(Duration::from_secs(1));
+    let connect = |resume| change_stream(url.clone(), catalog_sql.clone(), resume);
+    manager
+        .ingest_with_reconnect(connect, &policy, |_| {})
+        .await
+        .expect("ingest");
 }
 
 mod abuse;

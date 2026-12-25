@@ -20,16 +20,18 @@ bb8 = "0.9"
 connetto-core = { workspace = true, features = ["native-transport", "diesel-pg", "device-cert"] }
 # Derives the schema version it presents at handshake, hashing the translated
 # bundle rather than the source documents alone.
-connetto-translate = { workspace = true }
-# Each `postgres-N` compiles one server major's catalog into the drift guard's
-# live reader, which reads with the one matching the server it reaches.
-subql = { workspace = true, features = ["apply-patchset-sqlite", "pgoutput-emit", "apply-patchset-postgres-async", "executor-diesel-async-postgres", "pg-streaming", "visibility-postgres", "membership-term", "postgres-14", "postgres-15", "postgres-16", "postgres-17", "postgres-18"] }
+connetto-translate = { workspace = true, features = ["postgres"] }
+# `postgres-18` compiles that server major's catalog into the drift guard's live
+# reader, the one major connetto serves.
+subql = { workspace = true, features = ["apply-patchset-sqlite", "pgoutput-emit", "apply-patchset-postgres-async", "executor-diesel-async-postgres", "pg-streaming", "visibility-postgres", "membership-term", "postgres-18"] }
 # Reverse translation of the client's SQLite-dialect subscription query into the
 # Postgres SQL subql parses, placeholder syntax included (? and ?N become $N).
 # Tracks the branch rather than a revision, matching subql, which takes the
 # same crate that way. A revision here put two copies of it in one graph,
 # because cargo treats a rev source and a branch source as different packages.
 pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", default-features = false, features = ["std"] }
+# The boot read of the served catalog.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18"] }
 # `DataTypeLike`, which subql does not re-export, from subql's own branch source.
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
 # Read local attestation status lists.

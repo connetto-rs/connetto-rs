@@ -1,7 +1,7 @@
 //! Shared fixtures and helpers for the writer write-path test modules.
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use connetto_core::SessionId;
 use connetto_core::device_cert::{AttestationLevel, KeyId};
@@ -127,7 +127,7 @@ pub(super) async fn writer_for_key(pool: &Pool<AsyncPgConnection>, key_id: [u8; 
 
 /// The device enrolments installed on a test's managers.
 pub(super) struct Enrolments {
-    pub(super) store: EnrolmentStore<ConnettoDefaults>,
+    pub(super) store: EnrolmentStore,
     pub(super) pool: Pool<AsyncPgConnection>,
     auth: Arc<AuthService<ConnettoDefaults>>,
 }
@@ -136,7 +136,7 @@ impl Enrolments {
     /// Provision the fixture's enrolment and auth tables.
     pub(super) async fn new(fixture: &Fixture) -> Self {
         Self {
-            store: EnrolmentStore::default(),
+            store: EnrolmentStore,
             pool: fixture.admin().clone(),
             auth: fixture.enrolment_auth(Arc::new(DefaultAuthHooks)).await,
         }
@@ -164,32 +164,47 @@ impl Enrolments {
             key: KeyId::from_bytes(key_id),
             serial: *uuid::Uuid::new_v4().as_bytes(),
             issuer: KeyId::from_bytes([9; 32]),
-            issued_at: SystemTime::now(),
             expires_at,
             session: SessionId::from_uuid(uuid::Uuid::new_v4()),
             public_key: key.subject_public_key_info().clone(),
-            descriptor: vec![0xc0],
             attestation: AttestationLevel::Unproven,
             bot_list: bot_list.to_owned(),
         };
+        self.record(record).await;
+        (key, key_id)
+    }
+
+    /// Issues a certificate before applying its fixture expiry.
+    pub(super) async fn record(&self, mut record: Enrolment) {
+        use connetto_schema::device_certificates;
+        let expires_at = record.expires_at;
+        let serial = record.serial;
+        record.expires_at = expires_at.max(SystemTime::now() + Duration::from_secs(3600));
+        let age = record.expires_at != expires_at;
+        connetto_test_harness::live_session_on(&self.pool, &record.user, record.session).await;
         let mut connection = self.pool.get().await.expect("admin connection");
         self.store
             .record(&mut connection, record)
             .await
             .expect("record the certificate");
-        (key, key_id)
+        if age {
+            let mut expires = rosetta_utc::TimestampUTC::now();
+            *expires.as_mut() = expires_at.try_into().expect("timestamp");
+            diesel::update(
+                device_certificates::table.filter(device_certificates::id.eq(serial.as_slice())),
+            )
+            .set(device_certificates::expires_at.eq(expires))
+            .execute(&mut connection)
+            .await
+            .expect("age the certificate");
+        }
     }
 
     /// Revoke `key_id` whoever enrolled it, as an operator would.
     pub(super) async fn revoke(&self, key_id: [u8; 32]) {
         let mut connection = self.pool.get().await.expect("admin connection");
         self.store
-            .revoke(
-                &mut connection,
-                None,
-                KeyId::from_bytes(key_id),
-                SystemTime::now(),
-            )
+            .revoke(&mut connection, None, KeyId::from_bytes(key_id))
             .await
             .expect("revoke the device");
     }

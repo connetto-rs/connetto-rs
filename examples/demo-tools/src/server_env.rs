@@ -10,15 +10,10 @@
 //!   security. Every read a caller touches and every replica snapshot goes
 //!   through this role, so connetto never serves reads or writes from the
 //!   owner pool.
-//! - `CONNETTO_PG_DDL` or `CONNETTO_PG_DDL_FILE`: the catalog DDL.
-//! - `CONNETTO_PG_POLICIES` or `CONNETTO_PG_POLICIES_FILE`: the read
-//!   policies. Both are translated and hashed into the schema version the
-//!   server presents at handshake.
-//! - `CONNETTO_PG_ROLES` or `CONNETTO_PG_ROLES_FILE`: the roles document,
-//!   creating the reader role and granting it the synced tables, which the
-//!   translations read beside the other two.
-//! - `CONNETTO_READER_ROLE`: the role the roles document creates and
-//!   `CONNETTO_READER_URL` logs in as.
+//! - `CONNETTO_ARTIFACT_FILE`: the file the translation step wrote for the
+//!   deployment, the one its clients were built from. It holds the schema
+//!   version the server presents at handshake, the catalog the live database
+//!   is judged against, and the role `CONNETTO_READER_URL` logs in as.
 //! - `CONNETTO_WRITABLE`: the tables clients may write, one per entry, each
 //!   `table` or `table:version_column` for conflict-checked updates.
 //! - `CONNETTO_SLOT` (default `connetto_slot`) and `CONNETTO_PUBLICATION`
@@ -67,12 +62,11 @@
 //! - `CONNETTO_USERS`: set to `database` to register each account in core's
 //!   `users` and the demo deployment's `profiles`, inside its sign-in's
 //!   transaction, through [`DemoHooks`].
-//! - `CONNETTO_CORE` (default `off`): `on` holds connetto-schema's core tables
-//!   on every replica beneath the catalog DDL, for policies that read core.
 //! - `CONNETTO_AUTH_COOKIE_SAMESITE` (default `strict`, or `none` for a
 //!   cross-origin deployment): the session cookie's same-site policy.
 //! - `CONNETTO_AUTH_REDIRECT_ALLOWLIST`: a comma-separated list of exact
 //!   redirect URIs the deployment serves beyond the providers'.
+//! - `CONNETTO_IDENTITY_PROVIDER_ROOT_CERTIFICATE` adds a PEM or DER root file to system trust.
 //! - `CONNETTO_AUTH_CORS_ORIGINS`: a comma-separated list of origins whose
 //!   login requests carry credentials.
 //! - `CONNETTO_CONTENT_URL` (unset serving no files): the address the file
@@ -128,7 +122,7 @@ use connetto_core::device_cert::layout::{ISSUER_CERTIFICATE, ISSUER_KEY};
 use connetto_core::device_cert::{AttestationLevel, DeviceIssuer};
 use connetto_core::messages::SignedList;
 use connetto_server::builder::{
-    ContentSettings, Database, OidcProvider, ServerBuilder, ServerSchema, StoreSpec, TokenKeys,
+    ContentSettings, Database, OidcProvider, ServerBuilder, StoreSpec, TokenKeys,
 };
 use connetto_server::device_cert::{AndroidStatus, AppAttestEnvironment, DeviceCertConfig};
 use connetto_server::{
@@ -136,7 +130,7 @@ use connetto_server::{
     OidcProviderConfig, ReaderReserve, RuntimeWritableCatalog, SessionConfig,
 };
 
-use crate::env::{read_ddl, var_or};
+use crate::env::{read_artifact, var_or};
 use crate::users::DemoHooks;
 
 /// Read a `u32` from `<key>`, or `default` when unset.
@@ -229,7 +223,7 @@ fn parse_switch(key: &str, text: Option<&str>) -> Result<bool> {
 
 /// The environment prefix a provider's settings live under: the name upper-cased
 /// with everything outside `A-Z0-9` turned into an underscore, so a name like
-/// `dev-idp` reads `CONNETTO_OIDC_DEV_IDP_*`.
+/// `dev_idp` reads `CONNETTO_OIDC_DEV_IDP_*`.
 fn env_prefix(name: &str) -> String {
     name.chars()
         .map(|ch| {
@@ -347,9 +341,9 @@ const PROVIDER_KINDS: &str = "google, microsoft, generic, oauth or github";
 
 /// The identity providers `CONNETTO_OIDC_PROVIDERS` names, each from its own
 /// `CONNETTO_OIDC_<NAME>_*` settings, the OIDC ones as configurations the
-/// build discovers and the plain OAuth ones built here, since they publish
-/// nothing to discover.
-fn identity_providers() -> Result<(Vec<OidcProvider>, Vec<OAuthProvider>)> {
+/// build discovers and the plain OAuth ones built here trusting `roots`, since
+/// they publish nothing to discover.
+fn identity_providers(roots: &[Vec<u8>]) -> Result<(Vec<OidcProvider>, Vec<OAuthProvider>)> {
     let names = comma_list(&var_or("CONNETTO_OIDC_PROVIDERS", ""));
     if names.is_empty() {
         return Err(anyhow!(
@@ -374,8 +368,14 @@ fn identity_providers() -> Result<(Vec<OidcProvider>, Vec<OAuthProvider>)> {
             "google" => discovered.push(OidcProvider::Google(settings.oidc(&config))),
             "microsoft" => discovered.push(OidcProvider::Microsoft(settings.oidc(&config))),
             "generic" => discovered.push(OidcProvider::Generic(settings.oidc(&config))),
-            "oauth" => built.push(OAuthProvider::new(settings.oauth()?)?),
-            "github" => built.push(OAuthProvider::new(settings.github())?),
+            "oauth" => built.push(OAuthProvider::new_with_root_certificates(
+                settings.oauth()?,
+                roots,
+            )?),
+            "github" => built.push(OAuthProvider::new_with_root_certificates(
+                settings.github(),
+                roots,
+            )?),
             "" => {
                 return Err(anyhow!(
                     "set CONNETTO_OIDC_{prefix}_KIND for provider {name:?} to {PROVIDER_KINDS}"
@@ -650,19 +650,12 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
             )
         })?,
     );
-    let schema = ServerSchema::new(
-        read_ddl("CONNETTO_PG_DDL")?,
-        read_ddl("CONNETTO_PG_POLICIES")?,
-        read_ddl("CONNETTO_PG_ROLES")?,
-        std::env::var("CONNETTO_READER_ROLE")
-            .context("set CONNETTO_READER_ROLE to the role the roles document creates")?,
-    );
-    let schema = if parse_switch("CONNETTO_CORE", var_nonempty("CONNETTO_CORE").as_deref())? {
-        schema.with_core(connetto_schema::SQL)
-    } else {
-        schema
+    let artifact = read_artifact()?;
+    let roots = match var_nonempty("CONNETTO_IDENTITY_PROVIDER_ROOT_CERTIFICATE") {
+        Some(path) => vec![std::fs::read(&path).with_context(|| format!("reading {path}"))?],
+        None => Vec::new(),
     };
-    let (discovered, built) = identity_providers()?;
+    let (discovered, built) = identity_providers(&roots)?;
     let keys = jwt_keys()?;
     let content = content_settings().await?;
     let device_identity = device_certs()?;
@@ -672,7 +665,7 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
         "CONNETTO_COURIER",
         var_nonempty("CONNETTO_COURIER").as_deref(),
     )?;
-    let builder = ServerBuilder::new(database, schema, keys)
+    let builder = ServerBuilder::new(database, artifact, keys)
         .slot(var_or("CONNETTO_SLOT", "connetto_slot"))
         .publication(var_or("CONNETTO_PUBLICATION", "connetto_pub"))
         .owner_pool_size(env_u32("CONNETTO_OWNER_POOL_SIZE", 10)?)
@@ -700,6 +693,9 @@ pub async fn builder_from_env() -> Result<ServerBuilder> {
     let builder = built.into_iter().fold(builder, |builder, provider| {
         builder.identity_provider(Arc::new(provider))
     });
+    let builder = roots
+        .into_iter()
+        .fold(builder, ServerBuilder::identity_provider_root_certificate);
     Ok(if users {
         builder.auth_hooks(Arc::new(DemoHooks))
     } else {

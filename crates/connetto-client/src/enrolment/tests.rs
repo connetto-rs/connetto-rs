@@ -873,11 +873,11 @@ async fn a_refused_attestation_is_raised_once_and_asks_again_only_on_the_next_co
     let (enroller, _handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -972,11 +972,11 @@ async fn a_task_that_ends_unrevoked_never_asks_for_a_wipe() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1028,11 +1028,11 @@ async fn a_clock_behind_grant_asks_again_only_on_the_next_connection() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1141,11 +1141,11 @@ async fn a_renewal_sends_no_attestation() {
     let (enroller, _handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1224,11 +1224,11 @@ async fn a_grant_keeps_its_lists_before_publishing_the_certificate() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1303,11 +1303,11 @@ async fn a_grant_listing_its_own_certificate_revokes_the_device_unpublished() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1384,11 +1384,11 @@ async fn a_grant_with_a_revoked_issuer_completes_as_withdrawn() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1441,11 +1441,11 @@ async fn a_reissue_refused_as_revoked_deletes_the_key_and_reports_revoked() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1524,11 +1524,11 @@ async fn a_revoked_device_stays_spectator_when_its_pump_says_connected_again() {
             records: Arc::clone(&records),
         }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1626,11 +1626,11 @@ async fn a_reissue_refused_over_the_ceiling_reports_the_ceiling() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1683,11 +1683,11 @@ async fn a_reissue_refused_for_another_reason_reports_that_reason() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1739,11 +1739,11 @@ async fn a_reissue_with_no_answer_is_offline() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1797,11 +1797,11 @@ async fn a_reissue_lost_on_the_wire_is_offline() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1866,11 +1866,11 @@ async fn a_connection_lost_before_enrolment_publishes_no_decision() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -1918,11 +1918,11 @@ async fn a_reissue_violating_the_protocol_is_a_device_error() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         #[cfg(feature = "peer")]
         peer,
         #[cfg(feature = "peer")]
@@ -2103,11 +2103,11 @@ async fn a_fresh_device_serves_its_peer_listener_at_open() {
         let (enroller, handle) = Enroller::new(
             Arc::new(RunKeys { der }),
             Some(HOUR),
-            Vec::new(),
             vec![authority.root.clone()],
             Some(held),
             Vec::new(),
             inbox(),
+            SystemTime::now,
             peer,
             hotspot_tx,
             bluetooth_tx,
@@ -2171,11 +2171,11 @@ async fn an_expired_device_refuses_to_link_and_raises_the_event() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -2246,11 +2246,11 @@ async fn a_clock_off_device_refuses_to_link_outside_its_window() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -2328,11 +2328,11 @@ async fn a_grant_past_its_window_refuses_the_dial_as_a_window() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -2404,11 +2404,11 @@ async fn a_certificate_less_device_refuses_to_link() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -2473,11 +2473,11 @@ async fn a_look_at_the_expiry_closes_the_live_peer_links() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         hotspot_tx,
         bluetooth_tx,
@@ -2589,11 +2589,11 @@ async fn a_wake_past_the_expiry_closes_the_live_peer_links() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         hotspot_tx,
         bluetooth_tx,
@@ -2673,11 +2673,11 @@ async fn a_granted_renewal_keeps_the_peer_port_and_the_live_link() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -2761,11 +2761,11 @@ async fn the_off_standing_refuses_the_call_and_closes_the_live_links() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         hotspot_tx,
         bluetooth_tx,
@@ -2887,11 +2887,11 @@ async fn the_off_standing_survives_a_renewals_re_serve() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         hotspot_tx,
         bluetooth_tx,
@@ -3205,11 +3205,11 @@ async fn offering_device(
     let (enroller, handle) = Enroller::new(
         keys,
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         hotspot_tx,
         bluetooth_tx,
@@ -3259,7 +3259,7 @@ async fn a_linked_peer_gets_the_signed_offer_and_a_fresh_one_on_change() {
         .steering()
         .send(super::Command::OfferChanged)
         .expect("the run steers");
-    let _ = handle.devices::<()>().await;
+    let _ = handle.devices().await;
     state.lock().offer = Some(offer_at(3));
     handle
         .steering()
@@ -3476,7 +3476,7 @@ async fn changes_during_a_signature_fold_into_one_fresh_offer() {
     }
     // The run takes its commands in order, so this answer comes after it
     // read every change.
-    let _ = handle.devices::<()>().await;
+    let _ = handle.devices().await;
     assert_eq!(
         state.lock().offer_reads,
         1,
@@ -3616,7 +3616,7 @@ async fn a_retired_writer_stops_offering() {
         .send(super::Command::OfferChanged)
         .expect("the run steers");
     // The run takes its commands in order, so this answer comes after both.
-    let _ = handle.devices::<()>().await;
+    let _ = handle.devices().await;
     assert_eq!(
         state.lock().offer_reads,
         1,
@@ -3680,11 +3680,11 @@ async fn a_peer_list_revoking_the_own_serial_revokes_the_device() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -3817,11 +3817,11 @@ async fn a_stale_peer_list_changes_nothing() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         vec![kept],
         inbox(),
+        SystemTime::now,
         peer,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -3941,11 +3941,11 @@ async fn two_clients_discover_each_other_and_autolink() {
     let (enroller_a, _handle_a) = Enroller::new(
         Arc::new(RunKeys { der: der_a }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held_a),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer_a,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -3959,11 +3959,11 @@ async fn two_clients_discover_each_other_and_autolink() {
     let (enroller_b, _handle_b) = Enroller::new(
         Arc::new(RunKeys { der: der_b }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held_b),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer_b,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -4043,11 +4043,11 @@ async fn clients_without_autolink_report_and_link_only_on_the_call() {
     let (enroller_a, handle_a) = Enroller::new(
         Arc::new(RunKeys { der: der_a }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held_a),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer_a,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -4061,11 +4061,11 @@ async fn clients_without_autolink_report_and_link_only_on_the_call() {
     let (enroller_b, _handle_b) = Enroller::new(
         Arc::new(RunKeys { der: der_b }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held_b),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer_b,
         #[cfg(feature = "peer")]
         hotspot_tx,
@@ -4148,11 +4148,11 @@ async fn handle_with_machines() -> (
     let (_, handle) = Enroller::new(
         Arc::new(RefusingKeys),
         None,
-        Vec::new(),
         vec![authority.root.clone()],
         None,
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer(&authority),
         hotspot_tx,
         bluetooth_tx,
@@ -4494,11 +4494,11 @@ async fn a_device_without_a_usable_key_serves_no_peer_listener() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RefusingKeys),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         hotspot_tx,
         bluetooth_tx,
@@ -4580,11 +4580,11 @@ async fn a_peer_listener_that_will_not_bind_reports_the_failure() {
     let (enroller, handle) = Enroller::new(
         Arc::new(RunKeys { der }),
         Some(HOUR),
-        Vec::new(),
         vec![authority.root.clone()],
         Some(held),
         Vec::new(),
         inbox(),
+        SystemTime::now,
         peer,
         hotspot_tx,
         bluetooth_tx,

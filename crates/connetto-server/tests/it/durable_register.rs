@@ -18,10 +18,9 @@ use connetto_server::{
 };
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth};
 use diesel_async::SimpleAsyncConnection;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::{
-    CdcSource, DurableError, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
+    CdcSource, DurableError, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
     PgStreamingCdcSource, PgStreamingConfig, ReplayAnswer, ReplayTable, SubscriptionRequest,
     catalog_helpers,
 };
@@ -32,9 +31,9 @@ use super::durable_store::{commit, declaration, fresh, major_of, owner, registra
 
 /// The rows of `items` at the boundary, one row `(1, 5)`.
 fn items() -> Vec<ReplayTable<Pg18>> {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ITEMS).expect("catalog");
+    let catalog = connetto_test_harness::catalog(ITEMS);
     vec![ReplayTable {
-        table_id: catalog_helpers::table_id::<Postgres, _>(&catalog, "items").expect("items"),
+        table_id: catalog_helpers::table_id::<Postgres>(&catalog, "items").expect("items"),
         rows: vec![vec![Value::Int(1), Value::Int(5)]],
     }]
 }
@@ -231,15 +230,21 @@ pub(super) async fn unhosted(
         .await;
     let (oplog, store) = fresh(fixture, log, start()).await;
     let manager = ManagerBuilder::new(
-        Materializer::builder(&ddl)
+        Materializer::builder(connetto_test_harness::catalog(&ddl))
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(fixture.admin().clone(), &ddl).expect("snapshot source"),
+        PgSnapshotSource::new(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(&ddl),
+        )
+        .expect("snapshot source"),
         RosterAuth::granting("alice", crate::served_tables(&ddl)),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), &ddl)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(&ddl),
+        ),
     )
     .with_oplog(PgOplog::new(
         fixture.admin().clone(),
@@ -300,14 +305,14 @@ pub(super) async fn feed_with(
 ) {
     let (manager, oplog) = hosting_with(fixture, log, host).await;
     let ddl = format!("CREATE TABLE {log}_items (id INT PRIMARY KEY, cost INT);");
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("catalog");
+    let catalog = connetto_test_harness::catalog(&ddl);
     let mut source = PgStreamingCdcSource::connect(
         PgStreamingConfig::new(
             fixture.admin_url(),
             format!("{log}_slot"),
             format!("{log}_pub"),
         ),
-        catalog,
+        subql::PgDieselDatabase::clone(&catalog),
     )
     .await
     .expect("connect the feed");
@@ -629,8 +634,8 @@ fn costs_of(log: &str) -> SubscriptionRequest<subql::DefaultIds, Pg18> {
 /// The id the manager's catalog gives `{log}_items`.
 pub(super) fn items_of(log: &str) -> subql::TableId {
     let ddl = format!("CREATE TABLE {log}_items (id INT PRIMARY KEY, cost INT);");
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("catalog");
-    catalog_helpers::table_id::<Postgres, _>(&catalog, &format!("{log}_items")).expect("items")
+    let catalog = connetto_test_harness::catalog(&ddl);
+    catalog_helpers::table_id::<Postgres>(&catalog, &format!("{log}_items")).expect("items")
 }
 
 /// A registration over a table drift refused before its admission is refused, and nothing is stored for it.

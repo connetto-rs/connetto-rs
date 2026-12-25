@@ -21,7 +21,6 @@ use connetto_server::{
 use connetto_test_harness::{
     ConnettoDefaults, Fixture, MOCK_OAUTH_PROVIDER, MockOauth, RosterAuth, WITHHELD_ID,
 };
-use openidconnect::reqwest;
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -95,10 +94,9 @@ fn identity(subject: &str) -> ResolvedIdentity {
 }
 
 /// A sign-in through the provider configured as `test`.
-fn origin() -> connetto_server::SessionOrigin<()> {
+fn origin() -> connetto_server::SessionOrigin {
     connetto_server::SessionOrigin {
         provider: "test".to_owned(),
-        description: (),
     }
 }
 
@@ -121,15 +119,17 @@ fn manager_with(
 ) -> Arc<SessionManager<CapturingSnapshot, RosterAuth, ConnettoDefaults>> {
     // Rows come from a snapshot stub, not the change path. The policy is never consulted.
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         snapshot,
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         authority,
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build()
 }
@@ -448,7 +448,7 @@ async fn refresh_rotates_and_reusing_the_old_token_revokes_the_session() {
 /// access token still verifies, as a refresh of it would be.
 #[tokio::test]
 async fn a_session_past_its_idle_window_is_refused_at_the_handshake() {
-    use connetto_server::defaults::connetto_sessions;
+    use connetto_schema::login_sessions;
     use diesel::ExpressionMethods as _;
     use diesel_async::RunQueryDsl as _;
 
@@ -471,11 +471,15 @@ async fn a_session_past_its_idle_window_is_refused_at_the_handshake() {
     );
 
     let mut connection = fixture.admin().get().await.expect("connection");
-    diesel::update(connetto_sessions::table)
-        .set(
-            connetto_sessions::idle_deadline
-                .eq(connetto_server::authn::schema::Instant::UNIX_EPOCH),
-        )
+    diesel::update(login_sessions::table)
+        .set((
+            login_sessions::created_at.eq(diesel::dsl::sql::<
+                rosetta_utc::diesel_impls::TimestampUTC,
+            >("now() - interval '2 minutes'")),
+            login_sessions::idle_deadline.eq(diesel::dsl::sql::<
+                rosetta_utc::diesel_impls::TimestampUTC,
+            >("now() - interval '1 minute'")),
+        ))
         .execute(&mut connection)
         .await
         .expect("expire the session idle deadline");
@@ -668,7 +672,7 @@ async fn oidc_registry() -> (MockOauth, Arc<ProviderRegistry>) {
     let idp = MockOauth::start().await;
     let provider = GenericOidcProvider::discover(
         idp.oidc_config(MOCK_OAUTH_PROVIDER, CALLBACK),
-        reqwest::Client::new(),
+        idp.http_client(),
     )
     .await
     .expect("discover provider");
@@ -678,11 +682,12 @@ async fn oidc_registry() -> (MockOauth, Arc<ProviderRegistry>) {
 }
 
 /// POST the username to the provider and read the redirected `code` and `state`.
-async fn authorize_hop(authorize_url: &str, subject: &str) -> (String, String) {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build http client");
+async fn authorize_hop(
+    identity_provider: &MockOauth,
+    authorize_url: &str,
+    subject: &str,
+) -> (String, String) {
+    let client = identity_provider.http_client();
     let resp = client
         .post(authorize_url)
         .form(&[("username", subject)])
@@ -705,7 +710,7 @@ async fn authorize_hop(authorize_url: &str, subject: &str) -> (String, String) {
 async fn http_oauth_flow_then_refresh_roundtrip() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -730,7 +735,7 @@ async fn http_oauth_flow_then_refresh_roundtrip() {
     let state = query_value(&idp_authorize_url, "state");
 
     // Authorize hop: POST the username to obtain the real code.
-    let (code, _) = authorize_hop(&idp_authorize_url, "erin").await;
+    let (code, _) = authorize_hop(&identity_provider, &idp_authorize_url, "erin").await;
 
     // Callback: connetto exchanges the real code with the provider and mints its
     // own tokens. No provider token reaches the response.
@@ -834,7 +839,11 @@ async fn location_of(router: &axum::Router, uri: &str) -> String {
 }
 
 /// Drive the loopback halves and return the one-time connetto code.
-async fn loopback_code(router: &axum::Router, subject: &str) -> String {
+async fn loopback_code(
+    identity_provider: &MockOauth,
+    router: &axum::Router,
+    subject: &str,
+) -> String {
     let idp_authorize_url = location_of(
         router,
         &format!(
@@ -844,7 +853,7 @@ async fn loopback_code(router: &axum::Router, subject: &str) -> String {
     )
     .await;
     let connetto_state = query_value(&idp_authorize_url, "state");
-    let (code, _) = authorize_hop(&idp_authorize_url, subject).await;
+    let (code, _) = authorize_hop(identity_provider, &idp_authorize_url, subject).await;
     let client_redirect = location_of(
         router,
         &format!("/auth/callback?code={code}&state={connetto_state}"),
@@ -859,7 +868,7 @@ async fn loopback_code(router: &axum::Router, subject: &str) -> String {
 async fn loopback_code_exchange_with_pkce() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -867,7 +876,7 @@ async fn loopback_code_exchange_with_pkce() {
         CookieSameSite::default(),
     );
 
-    let code = loopback_code(&router, "frank").await;
+    let code = loopback_code(&identity_provider, &router, "frank").await;
     let (status, body) = post_json(
         router.clone(),
         "/auth/token",
@@ -902,7 +911,7 @@ async fn loopback_code_exchange_with_pkce() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "code cannot be reused");
 
     // A fresh code with the wrong PKCE verifier is refused.
-    let fresh = loopback_code(&router, "frank").await;
+    let fresh = loopback_code(&identity_provider, &router, "frank").await;
     let (status, _) = post_json(
         router,
         "/auth/token",
@@ -1018,8 +1027,12 @@ const MARKED: [(&str, &str); 1] = [("x-connetto-client", "browser")];
 /// Drive a marked loopback login and return the `name=value` pair the
 /// `Set-Cookie` header carried together with the `user_id` the body returned,
 /// because the cookie name derives from that id and a test cannot guess it.
-async fn marked_login(router: &axum::Router, subject: &str) -> (String, String) {
-    let code = loopback_code(router, subject).await;
+async fn marked_login(
+    identity_provider: &MockOauth,
+    router: &axum::Router,
+    subject: &str,
+) -> (String, String) {
+    let code = loopback_code(identity_provider, router, subject).await;
     let response = post_marked(
         router.clone(),
         "/auth/token",
@@ -1048,7 +1061,7 @@ async fn marked_login(router: &axum::Router, subject: &str) -> (String, String) 
 async fn marked_login_sets_the_prefixed_cookie_and_hides_the_body_token() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -1056,7 +1069,7 @@ async fn marked_login_sets_the_prefixed_cookie_and_hides_the_body_token() {
         CookieSameSite::default(),
     );
 
-    let code = loopback_code(&router, "erin").await;
+    let code = loopback_code(&identity_provider, &router, "erin").await;
     let response = post_marked(
         router.clone(),
         "/auth/token",
@@ -1075,7 +1088,7 @@ async fn marked_login_sets_the_prefixed_cookie_and_hides_the_body_token() {
         "the marked body carries no refresh token",
     );
 
-    let code2 = loopback_code(&router, "erin").await;
+    let code2 = loopback_code(&identity_provider, &router, "erin").await;
     let response = post_marked(
         router,
         "/auth/token",
@@ -1101,7 +1114,7 @@ async fn marked_login_sets_the_prefixed_cookie_and_hides_the_body_token() {
 async fn native_paths_never_see_a_set_cookie() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -1109,7 +1122,7 @@ async fn native_paths_never_see_a_set_cookie() {
         CookieSameSite::default(),
     );
 
-    let code = loopback_code(&router, "erin").await;
+    let code = loopback_code(&identity_provider, &router, "erin").await;
     let response = post_marked(
         router.clone(),
         "/auth/token",
@@ -1136,7 +1149,7 @@ async fn native_paths_never_see_a_set_cookie() {
 async fn marked_refresh_rotates_through_the_cookie() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -1144,7 +1157,7 @@ async fn marked_refresh_rotates_through_the_cookie() {
         CookieSameSite::default(),
     );
 
-    let (cookie, user_id) = marked_login(&router, "gina").await;
+    let (cookie, user_id) = marked_login(&identity_provider, &router, "gina").await;
     let (name, first) = cookie.split_once('=').expect("name=value");
 
     let response = post_marked(
@@ -1202,7 +1215,7 @@ async fn marked_requests_without_the_cookie_are_401() {
 async fn mixed_contracts_are_400() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -1210,7 +1223,7 @@ async fn mixed_contracts_are_400() {
         CookieSameSite::default(),
     );
 
-    let (cookie, hugo) = marked_login(&router, "hugo").await;
+    let (cookie, hugo) = marked_login(&identity_provider, &router, "hugo").await;
     let cookie_headers = [
         ("x-connetto-client", "browser"),
         ("cookie", cookie.as_str()),
@@ -1268,7 +1281,7 @@ async fn mixed_contracts_are_400() {
 async fn marked_logout_revokes_and_clears_only_that_cookie() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -1276,8 +1289,8 @@ async fn marked_logout_revokes_and_clears_only_that_cookie() {
         CookieSameSite::default(),
     );
 
-    let (hugo, hugo_id) = marked_login(&router, "hugo").await;
-    let (anna, anna_id) = marked_login(&router, "anna").await;
+    let (hugo, hugo_id) = marked_login(&identity_provider, &router, "hugo").await;
+    let (anna, anna_id) = marked_login(&identity_provider, &router, "anna").await;
 
     let response = post_marked(
         router.clone(),
@@ -1320,7 +1333,7 @@ async fn marked_logout_revokes_and_clears_only_that_cookie() {
 async fn cookie_name_mismatch_revokes_the_borrowed_session() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -1330,9 +1343,9 @@ async fn cookie_name_mismatch_revokes_the_borrowed_session() {
 
     // erin logs in marked. frank logs in natively, so the test holds frank's
     // token as a string and can hand it under erin's cookie name.
-    let (erin, erin_id) = marked_login(&router, "erin").await;
+    let (erin, erin_id) = marked_login(&identity_provider, &router, "erin").await;
     let (erin_name, _) = erin.split_once('=').expect("erin cookie");
-    let frank_code = loopback_code(&router, "frank").await;
+    let frank_code = loopback_code(&identity_provider, &router, "frank").await;
     let (status, frank_body) = post_json(
         router.clone(),
         "/auth/token",
@@ -1376,7 +1389,7 @@ async fn cookie_name_mismatch_revokes_the_borrowed_session() {
 async fn samesite_none_setting_renders_none() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
@@ -1384,7 +1397,7 @@ async fn samesite_none_setting_renders_none() {
         CookieSameSite::None,
     );
 
-    let code = loopback_code(&router, "gina").await;
+    let code = loopback_code(&identity_provider, &router, "gina").await;
     let response = post_marked(
         router,
         "/auth/token",
@@ -1414,14 +1427,14 @@ async fn a_failed_marked_revoke_still_clears_the_cookie() {
         Arc::clone(&store),
         Arc::new(RequestGuard::default()),
     ));
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
         RedirectPolicy::default(),
         CookieSameSite::default(),
     );
-    let (cookie, user_id) = marked_login(&router, "ines").await;
+    let (cookie, user_id) = marked_login(&identity_provider, &router, "ines").await;
 
     fixture.break_auth_store().await;
     let response = post_marked(
@@ -1496,14 +1509,14 @@ fn assert_lives_until(max_age: u64, lapses_at: u64, what: &str) {
 async fn the_refresh_cookie_lives_until_the_session_lapses() {
     let fixture = Fixture::acquire().await;
     let (_authority, svc) = service(&fixture).await;
-    let (_idp, registry) = oidc_registry().await;
+    let (identity_provider, registry) = oidc_registry().await;
     let router = auth_router(
         svc,
         registry,
         RedirectPolicy::default(),
         CookieSameSite::default(),
     );
-    let code = loopback_code(&router, "jana").await;
+    let code = loopback_code(&identity_provider, &router, "jana").await;
     let login = post_marked(
         router.clone(),
         "/auth/token",

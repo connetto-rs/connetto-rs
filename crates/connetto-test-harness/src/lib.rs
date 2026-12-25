@@ -41,15 +41,16 @@ use subql::visibility::{
 use subql::{ColumnId, TableId};
 use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgStreamingConfig, PgXid};
 use testcontainers::core::logs::LogFrame;
-use testcontainers::core::wait::HttpWaitStrategy;
-use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor};
+use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::task::JoinHandle;
 
 pub mod android_phone;
+mod auth_fixtures;
 pub mod change_feed;
+pub use auth_fixtures::{FixtureAuthHooks, ensure_core_user};
 pub mod demo;
 pub mod events;
 pub mod fanout;
@@ -71,11 +72,12 @@ pub mod standby;
 pub mod star;
 pub mod wire_tables;
 
+mod mock_oauth_tls;
+pub use mock_oauth_tls::{loopback_tls_front, mock_oauth_http_client};
 mod container_slot;
 pub use container_slot::{CONTAINER_SLOTS, ContainerSlot, container_slot};
-mod native;
-use native::NativeCluster;
-pub use native::{POSTGRES_BIN_VAR, POSTGRES_TEMPLATE_VAR};
+mod cluster;
+pub use cluster::{LeasedCluster, OWNER, artifact, artifact_over, catalog, run_step};
 
 pub use roster::{RosterAuth, WITHHELD_ID, served_tables};
 
@@ -94,9 +96,15 @@ pub const FIXTURE_ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
      CREATE ROLE bot NOLOGIN;\n\
      CREATE ROLE delegated NOLOGIN;\n\
      CREATE ROLE connetto_sync_service NOLOGIN;\n\
+     CREATE ROLE account_service NOLOGIN;\n\
+     CREATE ROLE enrolment_service NOLOGIN;\n\
+     CREATE ROLE account_auditor NOLOGIN;\n\
+     CREATE ROLE abuse_service NOLOGIN;\n\
+     CREATE ROLE identity_writer NOLOGIN;\n\
      GRANT anon, authenticated, bot_installation, bot, delegated TO app_reader \
        WITH INHERIT FALSE, SET TRUE;\n\
-     GRANT connetto_sync_service TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
+     GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer \
+       TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
        TO anon, authenticated, bot_installation, bot, delegated;";
@@ -165,22 +173,16 @@ pub const fn issue_writer() -> WriterRequest {
 
 /// The images a fixture starts, pinned rather than floating: a test that cannot
 /// say which server it ran against proves less than it appears to.
-const POSTGRES_IMAGE: &str = "postgres";
-const POSTGRES_TAG: &str = "16";
 const MOCK_OAUTH_IMAGE: &str = "ghcr.io/navikt/mock-oauth2-server";
 const MOCK_OAUTH_TAG: &str = "6.0.2";
 
-const POSTGRES_PORT: u16 = 5432;
-/// Where a second cluster inside a restorable fixture's container listens, so a
-/// test can restore a backup beside the cluster it was taken from.
-const SPARE_PORT: u16 = 5433;
 const MOCK_OAUTH_PORT: u16 = 8080;
 const MOCK_OAUTH_ISSUER_ID: &str = "default";
 /// Where a provider serving TLS reads its keystore in its container.
 const MOCK_OAUTH_KEYSTORE: &str = "/tls/issuer.p12";
 
 /// The provider name tests and demos select through connetto.
-pub const MOCK_OAUTH_PROVIDER: &str = "mock-idp";
+pub const MOCK_OAUTH_PROVIDER: &str = "mock_idp";
 /// Static client id accepted by the mock provider.
 pub const MOCK_OAUTH_CLIENT_ID: &str = "connetto";
 /// Static client secret accepted by the mock provider.
@@ -189,10 +191,6 @@ pub const MOCK_OAUTH_CLIENT_SECRET: &str = "connetto-secret";
 /// The provider's `JSON_CONFIG`, shared with the CI action that starts it
 /// without Docker.
 const MOCK_OAUTH_CONFIG: &str = include_str!("../mock-oauth-config.json");
-
-/// What Postgres logs once it serves. The temporary server `initdb` runs logs
-/// the same line to stdout first, so the wait watches stderr alone.
-const POSTGRES_READY: &str = "database system is ready to accept connections";
 
 /// Marks every container this harness starts, and records the second it
 /// started, so the sweep can tell one an killed test abandoned from one a
@@ -230,24 +228,6 @@ fn container_labels(role: &str) -> [(String, String); 2] {
 /// testcontainers probes with a client that has no timeout, so one probe that
 /// connects and never gets an answer would hold the whole startup budget.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Ready once `path` on `port` answers `200`, each probe bounded by [`PROBE_TIMEOUT`].
-///
-/// # Panics
-///
-/// When the probe client cannot be built, which is a test setup failure.
-fn http_ready(path: &str, port: u16) -> WaitFor {
-    let client = reqwest::Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .build()
-        .expect("a readiness probe client");
-    WaitFor::http(
-        HttpWaitStrategy::new(path)
-            .with_port(port.tcp())
-            .with_client(client)
-            .with_expected_status_code(200_u16),
-    )
-}
 
 /// What a container printed until it was ready, so a startup failure can show it.
 #[derive(Clone, Default)]
@@ -523,16 +503,31 @@ pub struct MockOauth {
     /// Held to keep a containerised provider alive, absent for a running one.
     _container: Option<ContainerAsync<GenericImage>>,
     issuer: String,
+    root_certificate: Option<Vec<u8>>,
+    root_file: Option<tempfile::NamedTempFile>,
 }
 
 impl MockOauth {
     /// A provider something else started, configured as [`Self::start`]
     /// configures its container, at `issuer`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the issuer is not HTTPS or its configured root cannot be read.
     #[must_use]
     pub fn running(issuer: impl Into<String>) -> Self {
+        let issuer = issuer.into();
+        assert!(
+            issuer.starts_with("https://"),
+            "the mock issuer requires HTTPS"
+        );
+        let root_certificate = mock_oauth_tls::external_root();
+        let root_file = mock_oauth_tls::root_file(root_certificate.as_deref());
         Self {
             _container: None,
-            issuer: issuer.into(),
+            issuer,
+            root_certificate,
+            root_file,
         }
     }
 
@@ -546,23 +541,22 @@ impl MockOauth {
         if let Ok(issuer) = std::env::var(stack::ISSUER_VAR) {
             return Self::running(issuer);
         }
-        sweep_abandoned_containers();
-        let request = GenericImage::new(MOCK_OAUTH_IMAGE, MOCK_OAUTH_TAG)
-            .with_exposed_port(MOCK_OAUTH_PORT.tcp())
-            .with_wait_for(http_ready("/isalive", MOCK_OAUTH_PORT))
-            .with_env_var("JSON_CONFIG", MOCK_OAUTH_CONFIG)
-            .with_labels(container_labels("oauth"))
-            .with_startup_timeout(STARTUP_TIMEOUT);
-        let container = start_logged(request, "identity provider").await;
-        let host = container.get_host().await.expect("the docker host");
-        let port = container
-            .get_host_port_ipv4(MOCK_OAUTH_PORT.tcp())
-            .await
-            .expect("the mapped oauth port");
-        Self {
-            _container: Some(container),
-            issuer: format!("http://{host}:{port}/{MOCK_OAUTH_ISSUER_ID}"),
-        }
+        Self::start_on("localhost").await
+    }
+
+    /// Start a fixture provider whose certificate covers `host`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when certificate generation or provider startup fails.
+    pub async fn start_on(host: &str) -> Self {
+        let certificates = mock_oauth_tls::certificates().await;
+        Self::start_tls_with_root(
+            host,
+            mock_oauth_tls::keystore(host).await,
+            Some(certificates.root.clone()),
+        )
+        .await
     }
 
     /// Start one provider serving HTTPS as `host`, with the PKCS #12
@@ -579,6 +573,14 @@ impl MockOauth {
     /// unavailable, or when the provider does not answer over TLS on `host`
     /// within the startup timeout, all of which are setup failures.
     pub async fn start_tls(host: &str, keystore: Vec<u8>) -> Self {
+        Self::start_tls_with_root(host, keystore, mock_oauth_tls::external_root()).await
+    }
+
+    async fn start_tls_with_root(
+        host: &str,
+        keystore: Vec<u8>,
+        root_certificate: Option<Vec<u8>>,
+    ) -> Self {
         sweep_abandoned_containers();
         let mut config: serde_json::Value =
             serde_json::from_str(MOCK_OAUTH_CONFIG).expect("the provider config is JSON");
@@ -604,9 +606,10 @@ impl MockOauth {
             .await
             .expect("the mapped oauth port");
         let alive = format!("https://{host}:{port}/isalive");
+        let client = mock_oauth_tls::http_client(root_certificate.as_deref());
         let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
         loop {
-            let probe = tokio::time::timeout(PROBE_TIMEOUT, openidconnect::reqwest::get(&alive));
+            let probe = tokio::time::timeout(PROBE_TIMEOUT, client.get(&alive).send());
             if let Ok(Ok(response)) = probe.await
                 && response.status().is_success()
             {
@@ -618,10 +621,29 @@ impl MockOauth {
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        let root_file = mock_oauth_tls::root_file(root_certificate.as_deref());
         Self {
             _container: Some(container),
             issuer: format!("https://{host}:{port}/{MOCK_OAUTH_ISSUER_ID}"),
+            root_certificate,
+            root_file,
         }
+    }
+
+    /// The additional trusted root of this provider.
+    #[must_use]
+    pub fn root_certificate(&self) -> Option<&[u8]> {
+        self.root_certificate.as_deref()
+    }
+
+    /// An HTTP client trusting this provider's root without following redirects.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the root or HTTP client cannot be constructed.
+    #[must_use]
+    pub fn http_client(&self) -> openidconnect::reqwest::Client {
+        mock_oauth_tls::http_client(self.root_certificate())
     }
 
     /// This provider with its issuer on `host`, for clients on other
@@ -695,7 +717,7 @@ impl MockOauth {
     #[must_use]
     pub fn env_pairs(&self, name: &str, redirect_url: &str) -> Vec<(String, String)> {
         let prefix = env_prefix(name);
-        vec![
+        let mut pairs = vec![
             ("CONNETTO_OIDC_PROVIDERS".to_owned(), name.to_owned()),
             (format!("CONNETTO_OIDC_{prefix}_KIND"), "generic".to_owned()),
             (
@@ -714,7 +736,14 @@ impl MockOauth {
                 format!("CONNETTO_OIDC_{prefix}_REDIRECT_URL"),
                 redirect_url.to_owned(),
             ),
-        ]
+        ];
+        if let Some(root_file) = &self.root_file {
+            pairs.push((
+                "CONNETTO_IDENTITY_PROVIDER_ROOT_CERTIFICATE".to_owned(),
+                root_file.path().to_string_lossy().into_owned(),
+            ));
+        }
+        pairs
     }
 }
 
@@ -878,22 +907,6 @@ pub fn committed_at(event: PgChangeEvent, at: (PgLsn, PgXid)) -> PgChangeEvent {
 /// Must match the fixture schema's major version.
 pub const OPLOG_MAJOR: u32 = 1;
 
-/// Provision the fixture's oplog partitions.
-///
-/// # Panics
-///
-/// Panics when partition provisioning fails.
-pub async fn provision_oplog(pool: &Pool<AsyncPgConnection>) {
-    connetto_server::PgOplog::new(
-        pool.clone(),
-        OPLOG_MAJOR,
-        connetto_server::OplogConfig::default(),
-    )
-    .provision_major()
-    .await
-    .expect("provisioning the oplog partitions");
-}
-
 /// Apply a deployment's roles document as admin over `pool`, skipping a
 /// `CREATE ROLE` whose role the cluster already holds.
 ///
@@ -945,25 +958,12 @@ pub async fn setup_roles(pool: &Pool<AsyncPgConnection>, roles: &str) {
 pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str]) {
     drop_slot(pool).await;
     exec(pool, &format!("DROP PUBLICATION IF EXISTS {PUBLICATION}")).await;
-    // The enrolment base table must exist for the publication to name it,
-    // created idempotently so a test that provisions it with its own typed
-    // DDL beside is unaffected.
-    exec(
-        pool,
-        "CREATE TABLE IF NOT EXISTS connetto_device_enrolments \
-         (key_id BYTEA PRIMARY KEY, user_id UUID NOT NULL, session_id UUID NOT NULL, \
-          enrolled_at TIMESTAMPTZ NOT NULL, last_seen TIMESTAMPTZ NOT NULL, \
-          revoked_at TIMESTAMPTZ, public_key BYTEA NOT NULL, attestation TEXT NOT NULL, \
-          bot_list TEXT)",
-    )
-    .await;
-    exec(pool, &standard_schema::install(PUBLICATION, 1)).await;
+    standard_schema::install(pool, PUBLICATION, OPLOG_MAJOR).await;
     let mut published: Vec<&str> = Vec::with_capacity(tables.len());
     for table in tables
         .iter()
         .copied()
         .chain(connetto_core::bots::REGISTRY_TABLES.iter().copied())
-        .chain(std::iter::once("connetto_device_enrolments"))
         .chain(
             <connetto_server::defaults::ConnettoAudit as
                 connetto_server::audit::ConnettoAuditSchema>::TABLES
@@ -978,7 +978,6 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
     for table in &published {
         exec(pool, &format!("ALTER TABLE {table} REPLICA IDENTITY FULL")).await;
     }
-    provision_oplog(pool).await;
     let added: Vec<&str> = published
         .iter()
         .copied()
@@ -1011,52 +1010,33 @@ pub struct Fixture {
     admin: Pool<AsyncPgConnection>,
     /// Held to keep the database alive.
     postgres: Cluster,
-    /// The admin conninfo on the mapped spare port, present on a restorable fixture only.
-    spare_url: Option<String>,
     _shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
     _exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
 }
 
 /// What keeps a fixture's Postgres alive.
 enum Cluster {
-    /// A container, the target of [`Fixture::shell`] inside it, dropped before the slot that admitted it.
-    Container {
-        container: Box<ContainerAsync<GenericImage>>,
-        _slot: ContainerSlot,
-    },
-    /// A cluster started as plain processes, see [`native::POSTGRES_BIN_VAR`],
-    /// the target of [`Fixture::shell`] with its own programs.
-    Native { cluster: NativeCluster },
+    /// A cluster of the pool, the target of [`Fixture::shell`].
+    Leased(LeasedCluster),
     /// A cluster something else started and keeps running.
     Running,
 }
 
 impl Fixture {
-    /// Start this test's own `Postgres` and create the writer tables.
-    ///
-    /// The cluster is a container, or where [`native::POSTGRES_BIN_VAR`] and
-    /// [`native::POSTGRES_TEMPLATE_VAR`] are set a copy of the template
-    /// started as the fixture's own.
+    /// Lease this test's own `Postgres` from the pool and create the writer tables.
     ///
     /// # Panics
     ///
-    /// Panics when the Docker daemon is unreachable, when the container host address or mapped port cannot be resolved, or when writer provisioning fails, all of which are test setup failures.
+    /// Panics when no cluster comes free or writer provisioning fails, both test setup failures.
     pub async fn acquire() -> Self {
         let scope = COUNTER_SCOPE.read().await;
-        Self::acquire_with(Some(scope), None, false).await
+        Self::acquire_with(Some(scope), None).await
     }
 
     /// Start a fixture isolated from shared fixtures for process-global counter measurements.
     pub async fn acquire_exclusive() -> Self {
         let scope = COUNTER_SCOPE.write().await;
-        Self::acquire_with(None, Some(scope), false).await
-    }
-
-    /// Start a fixture whose container also publishes port 5433, where a test restores a backup
-    /// as a second cluster ([`Self::spare_url`]) using the tools [`Self::shell`] reaches.
-    pub async fn acquire_restorable() -> Self {
-        let scope = COUNTER_SCOPE.read().await;
-        Self::acquire_with(Some(scope), None, true).await
+        Self::acquire_with(None, Some(scope)).await
     }
 
     /// A fixture over an existing PostgreSQL cluster with `wal_level=logical`.
@@ -1066,20 +1046,12 @@ impl Fixture {
     /// Panics when the cluster does not answer or writer provisioning fails, both setup failures.
     pub async fn on_cluster(admin_url: &str) -> Self {
         let scope = COUNTER_SCOPE.read().await;
-        Self::provisioned(
-            admin_url.to_owned(),
-            Cluster::Running,
-            None,
-            Some(scope),
-            None,
-        )
-        .await
+        Self::provisioned(admin_url.to_owned(), Cluster::Running, Some(scope), None).await
     }
 
     async fn acquire_with(
         shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
         exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
-        restorable: bool,
     ) -> Self {
         if let Some(directives) = std::env::var("CONNETTO_TEST_LOG")
             .ok()
@@ -1090,69 +1062,10 @@ impl Fixture {
                 .with_writer(std::io::stderr)
                 .try_init();
         }
-        if let Some(programs) = native::NativePrograms::from_lookup(|name| std::env::var_os(name)) {
-            assert!(
-                !restorable,
-                "a restorable fixture needs the container's spare cluster and shell"
-            );
-            return Self::on_native(&programs, shared_counter_scope, exclusive_counter_scope).await;
-        }
-        let slot = container_slot().await.expect("a container slot");
-        sweep_abandoned_containers();
-        let mut image = GenericImage::new(POSTGRES_IMAGE, POSTGRES_TAG)
-            .with_exposed_port(POSTGRES_PORT.tcp())
-            .with_wait_for(WaitFor::message_on_stderr(POSTGRES_READY));
-        if restorable {
-            image = image.with_exposed_port(SPARE_PORT.tcp());
-        }
-        let request = image
-            .with_env_var("POSTGRES_PASSWORD", "postgres")
-            .with_cmd(["-c", "wal_level=logical", "-c", "fsync=off"])
-            .with_labels(container_labels("postgres"))
-            .with_startup_timeout(STARTUP_TIMEOUT);
-        let postgres = start_logged(request, "postgres").await;
-        let host = postgres.get_host().await.expect("the docker host");
-        let port = postgres
-            .get_host_port_ipv4(POSTGRES_PORT.tcp())
-            .await
-            .expect("the mapped postgres port");
-        let spare_url = if restorable {
-            let spare = postgres
-                .get_host_port_ipv4(SPARE_PORT.tcp())
-                .await
-                .expect("the mapped spare port");
-            Some(format!(
-                "postgres://postgres:postgres@{host}:{spare}/postgres"
-            ))
-        } else {
-            None
-        };
-        let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+        let cluster = LeasedCluster::lease().await;
         Self::provisioned(
-            admin_url,
-            Cluster::Container {
-                container: Box::new(postgres),
-                _slot: slot,
-            },
-            spare_url,
-            shared_counter_scope,
-            exclusive_counter_scope,
-        )
-        .await
-    }
-
-    /// A fixture on a cluster of its own copied from `programs`' template.
-    pub(crate) async fn on_native(
-        programs: &native::NativePrograms,
-        shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
-        exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
-    ) -> Self {
-        let template = native::primed_template(&programs.bin, &programs.template).await;
-        let cluster = NativeCluster::start(&programs.bin, &template).await;
-        Self::provisioned(
-            cluster.admin_url(),
-            Cluster::Native { cluster },
-            None,
+            cluster.admin_url().to_owned(),
+            Cluster::Leased(cluster),
             shared_counter_scope,
             exclusive_counter_scope,
         )
@@ -1163,7 +1076,6 @@ impl Fixture {
     async fn provisioned(
         admin_url: String,
         postgres: Cluster,
-        spare_url: Option<String>,
         shared_counter_scope: Option<RwLockReadGuard<'static, ()>>,
         exclusive_counter_scope: Option<RwLockWriteGuard<'static, ()>>,
     ) -> Self {
@@ -1175,64 +1087,32 @@ impl Fixture {
             admin_url,
             admin,
             postgres,
-            spare_url,
             _shared_counter_scope: shared_counter_scope,
             _exclusive_counter_scope: exclusive_counter_scope,
         }
     }
 
-    /// Run a `bash` script against the fixture's own cluster and return its
-    /// standard output, inside the container as the `postgres` user, or for a
-    /// native cluster with the programs beside its `pg_ctl` and `PGHOST`,
-    /// `PGPORT` and `PGUSER` naming it. `DUMP_DIR` names a directory only this
-    /// cluster uses, `/tmp` inside the container.
+    /// Run a script against the fixture's own cluster, as
+    /// [`LeasedCluster::shell`] runs it.
     ///
     /// # Panics
     ///
-    /// Panics when the fixture runs over a cluster it did not start, when the
-    /// script cannot start, or when it exits nonzero, printing the script's
-    /// standard error.
+    /// As [`LeasedCluster::shell`] and [`Self::cluster`].
     pub async fn shell(&self, script: &str) -> String {
-        let (code, stdout, stderr) = match &self.postgres {
-            Cluster::Container {
-                container: postgres,
-                ..
-            } => {
-                let exported = format!("export DUMP_DIR=/tmp\n{script}");
-                let mut run = postgres
-                    .exec(
-                        ExecCommand::new([
-                            "gosu", "postgres", "bash", "-euo", "pipefail", "-c", &exported,
-                        ])
-                        .with_cmd_ready_condition(CmdWaitFor::exit()),
-                    )
-                    .await
-                    .unwrap_or_else(|err| panic!("starting `{script}` in the container: {err}"));
-                let stdout = run.stdout_to_vec().await.expect("read the script's stdout");
-                let stderr = run.stderr_to_vec().await.expect("read the script's stderr");
-                let code = run.exit_code().await.expect("read the script's exit code");
-                (code, stdout, stderr)
-            }
-            Cluster::Native { cluster } => {
-                let output =
-                    cluster.shell(script).output().await.unwrap_or_else(|err| {
-                        panic!("starting `{script}` beside the cluster: {err}")
-                    });
-                (
-                    output.status.code().map(i64::from),
-                    output.stdout,
-                    output.stderr,
-                )
-            }
-            Cluster::Running => panic!("a shell needs a cluster the fixture started"),
-        };
-        assert_eq!(
-            code,
-            Some(0),
-            "`{script}` failed on the fixture's cluster: {}",
-            String::from_utf8_lossy(&stderr)
-        );
-        String::from_utf8(stdout).expect("the script printed UTF-8")
+        self.cluster().shell(script).await
+    }
+
+    /// The leased cluster the fixture runs on.
+    ///
+    /// # Panics
+    ///
+    /// When the fixture runs over a cluster it did not lease.
+    #[must_use]
+    pub fn cluster(&self) -> &LeasedCluster {
+        match &self.postgres {
+            Cluster::Leased(cluster) => cluster,
+            Cluster::Running => panic!("the fixture runs over a cluster it did not lease"),
+        }
     }
 
     /// Take the deployment's backup, the globals and a custom dump of the
@@ -1264,18 +1144,6 @@ impl Fixture {
                  -c \"SELECT 1 FROM pg_publication WHERE pubname = '{PUBLICATION}'\""
             ))
             .await;
-    }
-
-    /// The admin conninfo of the second cluster a restorable fixture's test starts on port 5433.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a fixture not acquired through [`Self::acquire_restorable`].
-    #[must_use]
-    pub fn spare_url(&self) -> &str {
-        self.spare_url
-            .as_deref()
-            .expect("only a restorable fixture publishes the spare port")
     }
 
     /// The admin pool. It bypasses RLS, so read-backs through it see every row.
@@ -1371,22 +1239,9 @@ impl Fixture {
         setup_roles(&self.admin, roles).await;
     }
 
-    /// Create the database auth store's tables in the reference shape
-    /// (`11-authentication.md`), for a server run with `CONNETTO_AUTH=database`.
+    /// Provision core's account services.
     pub async fn provision_auth_tables(&self) {
-        self.setup(&[
-            "CREATE TABLE connetto_sessions (\
-             session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
-             current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
-             absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
-             created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \
-             provider TEXT NOT NULL, issuer TEXT NOT NULL)",
-            "CREATE TABLE connetto_provider_tokens (\
-             session_id UUID PRIMARY KEY REFERENCES connetto_sessions (session_id) ON DELETE CASCADE, \
-             issuer TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT, \
-             expires_at TIMESTAMPTZ)",
-        ])
-        .await;
+        standard_schema::provision(&self.admin).await;
     }
 
     /// Create the auth tables and build the database auth store over them in
@@ -1407,7 +1262,11 @@ impl Fixture {
         hooks: Arc<dyn AuthHooks<ConnettoDefaults>>,
     ) -> Arc<DbAuthStore<ConnettoDefaults>> {
         self.provision_auth_tables().await;
-        Arc::new(DbAuthStore::new(self.admin.clone(), lifetimes, hooks))
+        Arc::new(DbAuthStore::new(
+            self.admin.clone(),
+            lifetimes,
+            Arc::new(FixtureAuthHooks::new(hooks)),
+        ))
     }
 
     /// Create the auth and enrolment tables and an auth service over them
@@ -1425,7 +1284,6 @@ impl Fixture {
         let store = self
             .auth_store_with(config.refresh_lifetimes(), hooks)
             .await;
-        stack::provision_enrolment_tables(self).await;
         Arc::new(AuthService::new(
             Arc::new(TokenAuthority::generate(&config).expect("generate the token keypair")),
             store,
@@ -1433,29 +1291,62 @@ impl Fixture {
         ))
     }
 
-    /// Record `session` as a live session of `user`, the session a device
-    /// enrolling during it names, without a sign-in.
+    /// Record `session` as a live session of `user`, without a sign-in.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture cannot create the user or session.
     pub async fn live_session(&self, user: &rosetta_uuid::Uuid, session: connetto_core::SessionId) {
-        self.exec(&format!(
-            "INSERT INTO connetto_sessions (session_id, user_id, current_refresh_hash, \
-             idle_deadline, absolute_deadline, created_at, provider, issuer) \
-             VALUES ('{session}', '{user}', '\\x00', now() + interval '1 day', \
-             now() + interval '30 days', now(), 'test', 'https://issuer.example')",
-            session = session.as_uuid(),
-        ))
-        .await;
+        live_session_on(&self.admin, user, session).await;
     }
 
-    /// Fail every later statement of the auth store, the way a database
-    /// outage does, by moving its sessions table out of reach.
+    /// Refuse subsequent account-service calls.
     pub async fn break_auth_store(&self) {
-        self.exec("ALTER TABLE connetto_sessions RENAME TO connetto_sessions_unreachable")
+        self.exec("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM account_service")
             .await;
     }
 
     /// Put each published table in full previous-image mode, then create the publication, slot and oplog table.
     pub async fn start_replication(&self, tables: &[&str]) {
         start_replication_on(&self.admin, tables).await;
+    }
+}
+
+/// Record `session` as a live session of `user` over the superuser `pool`, without a sign-in.
+///
+/// # Panics
+///
+/// Panics if the user or session cannot be created.
+pub async fn live_session_on(
+    pool: &Pool<AsyncPgConnection>,
+    user: &rosetta_uuid::Uuid,
+    session: connetto_core::SessionId,
+) {
+    {
+        use connetto_schema::login_sessions;
+        use diesel::ExpressionMethods as _;
+
+        let mut connection = pool.get().await.expect("admin connection");
+        ensure_core_user(&mut connection, user)
+            .await
+            .expect("core user");
+        let mut idle_deadline = rosetta_utc::TimestampUTC::now();
+        *idle_deadline.as_mut() += Duration::from_hours(24);
+        let mut absolute_deadline = rosetta_utc::TimestampUTC::now();
+        *absolute_deadline.as_mut() += Duration::from_hours(720);
+        diesel::insert_into(login_sessions::table)
+            .values((
+                login_sessions::id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())),
+                login_sessions::user_id.eq(user),
+                login_sessions::current_refresh_hash.eq(vec![0_u8; 32]),
+                login_sessions::idle_deadline.eq(idle_deadline),
+                login_sessions::absolute_deadline.eq(absolute_deadline),
+                login_sessions::provider.eq("test"),
+                login_sessions::issuer.eq("https://issuer.example"),
+            ))
+            .execute(&mut *connection)
+            .await
+            .expect("live core session");
     }
 }
 
@@ -1530,7 +1421,7 @@ impl HarnessAuth {
         documents: connetto_translate::Documents<'_>,
         pool: Pool<AsyncPgConnection>,
     ) -> Self {
-        let rules = connetto_server::rules::Rules::of::<String, ConnettoDefaults>(documents, true)
+        let rules = document_rules::<ConnettoDefaults>(documents)
             .expect("the fixture documents resolve to a policy generation");
         Self::shipped(
             connetto_server::Authorization::new(&rules, pool).expect("the fixture authorization"),
@@ -1976,10 +1867,36 @@ impl Server {
     }
 }
 
+/// The policy generation of the catalog `documents` compose for the
+/// deployment `D`, read off a scratch cluster.
+///
+/// # Errors
+///
+/// [`SetupError`](connetto_server::rules::SetupError) when the documents do
+/// not compose or declare no deployment.
+///
+/// # Panics
+///
+/// As [`catalog`].
+pub fn document_rules<D: connetto_server::schema::ConnettoSchema>(
+    documents: connetto_translate::Documents<'_>,
+) -> Result<connetto_server::rules::Rules, connetto_server::rules::SetupError> {
+    let ddl = connetto_server::schema::catalog::<D>(documents)
+        .map_err(|error| connetto_server::rules::SetupError::Catalog(error.to_string()))?;
+    let catalog = catalog(&ddl);
+    connetto_server::rules::Rules::of::<String>(
+        Arc::clone(&catalog),
+        catalog,
+        documents.reader_role(),
+        documents.kind_roles(),
+        documents.unset_settings(),
+    )
+}
+
 /// The default deployment's complete server catalog.
 #[must_use]
 pub fn engine_ddl(pg_ddl: &str) -> String {
-    connetto_server::schema::engine_ddl::<ConnettoDefaults>(pg_ddl, true)
+    connetto_server::schema::engine_ddl::<ConnettoDefaults>(pg_ddl)
 }
 
 /// Wire a harness server: build the materializer, write target, and re-execution
@@ -2026,18 +1943,16 @@ pub async fn spawn_server(
         Box::pin(start_replication_on(&admin_pool, &table_refs)).await;
     }
     let engine_connector = PgReadConnector::with_session_setup(connector_pool.clone());
-    let base_ddl = engine_ddl(&pg_ddl);
-    let materializer_ddl = connetto_server::schema::catalog::<ConnettoDefaults>(
-        connetto_translate::Documents::new(
+    let materializer_ddl =
+        connetto_server::schema::catalog::<ConnettoDefaults>(connetto_translate::Documents::new(
             &pg_ddl,
             policies.as_deref().unwrap_or_default(),
             &roles,
             &reader,
-        ),
-        true,
-    )
-    .expect("fixture materializer catalog");
-    let mut materializer_builder = Materializer::builder(&materializer_ddl)
+        ))
+        .expect("fixture materializer catalog");
+    let served = catalog(&materializer_ddl);
+    let mut materializer_builder = Materializer::builder(Arc::clone(&served))
         .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .with_write_catalog(writable)
         .with_read_connector(engine_connector)
@@ -2049,8 +1964,7 @@ pub async fn spawn_server(
         materializer_builder = materializer_builder.with_caller(caller);
     }
     let materializer = materializer_builder.build().expect("build materializer");
-    let write =
-        pg_write_target::<ConnettoDefaults>(write_pool, &base_ddl).expect("build write target");
+    let write = pg_write_target::<ConnettoDefaults>(write_pool, Arc::clone(&served));
     let write = match kind_roles {
         Some(kind_roles) => write.with_kind_roles(kind_roles),
         None => write,
@@ -2062,8 +1976,8 @@ pub async fn spawn_server(
         Arc::new(connetto_core::test_support::TestGrantChecker);
     // Move-out withdrawals read on the admin pool, keys only (R27 decision 6),
     // against the same catalog the materializer classifies.
-    let withdrawals =
-        PgSnapshotSource::from_ddl(withdrawal_pool, &base_ddl).expect("build withdrawal source");
+    let withdrawals = PgSnapshotSource::new(withdrawal_pool, Arc::clone(&served))
+        .expect("build withdrawal source");
     let watchers = WatcherContext::new(
         materializer.catalog(),
         connetto_core::KindRoles::defaults().clone(),
@@ -2081,7 +1995,7 @@ pub async fn spawn_server(
     let restarts = Arc::new(AtomicU64::new(0));
     let ingest = spawn_ingest_task(
         admin_url,
-        &pg_ddl,
+        served,
         Arc::clone(&manager),
         Arc::clone(&restarts),
         drift_reconciliation,
@@ -2096,14 +2010,15 @@ pub async fn spawn_server(
 /// Spawn the CDC ingest loop that drives `manager` from the replication stream.
 fn spawn_ingest_task(
     admin_url: String,
-    pg_ddl: &str,
+    served: Arc<subql::PgDieselDatabase>,
     manager: Arc<HarnessManager>,
     restarts: Arc<AtomicU64>,
     drift_reconciliation: Option<Duration>,
 ) -> JoinHandle<()> {
-    let guard = Arc::new(connetto_server::drift::GuardCatalog::parse(&engine_ddl(
-        pg_ddl,
-    )));
+    let guard = Arc::new(connetto_server::drift::GuardCatalog::new(
+        Arc::clone(&served),
+        served,
+    ));
     tokio::spawn(async move {
         let connect = |resume: connetto_server::ResumePoint| {
             let (url, guard, manager) =
@@ -3082,7 +2997,7 @@ mod sweep_tests {
             &format!("{CONTAINER_LABEL}=postgres"),
             "--label",
             &format!("{STARTED_LABEL}={started}"),
-            &format!("{}:{}", super::POSTGRES_IMAGE, super::POSTGRES_TAG),
+            super::standby::POSTGRES_IMAGE,
         ]);
         assert!(
             out.status.success(),
@@ -3189,7 +3104,21 @@ mod startup_tests {
     use testcontainers::core::IntoContainerPort;
     use testcontainers::{GenericImage, ImageExt};
 
-    use super::{container_labels, http_ready, start_logged};
+    use super::{PROBE_TIMEOUT, container_labels, start_logged};
+
+    /// Wait for an HTTP response with each probe bounded by `PROBE_TIMEOUT`.
+    fn http_ready(path: &str, port: u16) -> testcontainers::core::WaitFor {
+        let client = reqwest::Client::builder()
+            .timeout(PROBE_TIMEOUT)
+            .build()
+            .expect("a readiness probe client");
+        testcontainers::core::WaitFor::http(
+            testcontainers::core::wait::HttpWaitStrategy::new(path)
+                .with_port(port.tcp())
+                .with_client(client)
+                .with_expected_status_code(200_u16),
+        )
+    }
 
     const PYTHON_IMAGE: &str = "python";
     const PYTHON_TAG: &str = "3.12-slim-bookworm";

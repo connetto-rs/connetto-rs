@@ -161,7 +161,7 @@ fn writing_manager(
     session: SessionConfig,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_write_catalog(writable_catalog())
             .build()
             .expect("build materializer"),
@@ -169,7 +169,7 @@ fn writing_manager(
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).and_the_unnamed_caller(),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool.clone(), PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool.clone(), connetto_test_harness::catalog(PG_DDL)),
     )
     .with_session(session)
     .with_guard(guard)

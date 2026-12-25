@@ -236,6 +236,11 @@ impl GenericOidcProvider {
     ) -> Result<Self, ProviderError> {
         let issuer_url = IssuerUrl::new(config.issuer.clone())
             .map_err(|err| ProviderError::Config(err.to_string()))?;
+        if issuer_url.url().scheme() != "https" {
+            return Err(ProviderError::Config(
+                "the issuer requires HTTPS".to_owned(),
+            ));
+        }
         let metadata = CoreProviderMetadata::discover_async(issuer_url, &http)
             .await
             .map_err(|err| ProviderError::Config(err.to_string()))?;
@@ -244,6 +249,11 @@ impl GenericOidcProvider {
             .token_endpoint()
             .ok_or_else(|| ProviderError::Config("provider has no token endpoint".to_owned()))?
             .clone();
+        if auth_url.url().scheme() != "https" || token_url.url().scheme() != "https" {
+            return Err(ProviderError::Config(
+                "provider endpoints require HTTPS".to_owned(),
+            ));
+        }
         let issuer = metadata.issuer().clone();
         let jwks = metadata.jwks().clone();
         let client = CoreClient::new(ClientId::new(config.client_id.clone()), issuer, jwks);
@@ -283,6 +293,15 @@ impl GenericOidcProvider {
     ) -> Result<Self, ProviderError> {
         let issuer = IssuerUrl::new(config.issuer.clone())
             .map_err(|err| ProviderError::Config(err.to_string()))?;
+        for endpoint in [config.issuer.as_str(), auth_url, token_url] {
+            let endpoint = url::Url::parse(endpoint)
+                .map_err(|error| ProviderError::Config(error.to_string()))?;
+            if endpoint.scheme() != "https" {
+                return Err(ProviderError::Config(
+                    "provider endpoints require HTTPS".to_owned(),
+                ));
+            }
+        }
         let client = CoreClient::new(ClientId::new(config.client_id.clone()), issuer, jwks);
         let client = match &config.client_secret {
             Some(secret) => client.set_client_secret(ClientSecret::new(secret.clone())),

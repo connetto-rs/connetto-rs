@@ -451,11 +451,6 @@ pub enum ClientError {
     #[cfg(feature = "device-identity")]
     #[error(transparent)]
     DeviceChip(device_key::ChipError),
-    /// The device descriptor cannot be sent, since it does not serialize or
-    /// is over the 4096 bytes the server accepts (R74).
-    #[cfg(feature = "device-identity")]
-    #[error("the device descriptor cannot be sent: {0}")]
-    DeviceDescriptor(String),
     /// A device wipe a revoked key left pending could not complete at this
     /// start, so nothing was opened (R105 decision 10). The start completes
     /// it once every part can run.
@@ -5675,6 +5670,10 @@ pub struct ConnettoConnection<T: Transport> {
     /// The device's keys, opened at a bind to sign it, device identity only.
     #[cfg(feature = "device-identity")]
     writer_keys: Option<Arc<dyn crate::enrolment::DeviceKeys>>,
+    /// The wall clock the device certificate's window is judged by, device
+    /// identity only.
+    #[cfg(feature = "device-identity")]
+    device_clock: fn() -> std::time::SystemTime,
     /// The device keys a completed retirement excluded from writer
     /// selection, held so a not-yet-cleared certificate cannot take new
     /// writes and a fresh one cannot reactivate the retired writer.
@@ -6330,6 +6329,8 @@ where
             #[cfg(feature = "device-identity")]
             writer_keys: None,
             #[cfg(feature = "device-identity")]
+            device_clock: std::time::SystemTime::now,
+            #[cfg(feature = "device-identity")]
             retired_keys,
             dirty,
             derived_settlements: Vec::new(),
@@ -6562,10 +6563,10 @@ where
         self
     }
 
-    /// Give this connection the device's keys and the enrolment task's
-    /// steering, device identity only. A restarted device reached
-    /// its server before the keys were handed over, so the bind it owed at the
-    /// handshake arms here, on the live wire, once they arrive.
+    /// Give this connection the device's keys, the enrolment task's steering
+    /// and the device's certificate clock, device identity only. A restarted
+    /// device reached its server before the keys were handed over, so the bind
+    /// it owed at the handshake arms here, on the live wire, once they arrive.
     ///
     /// # Errors
     ///
@@ -6575,9 +6576,11 @@ where
         &mut self,
         keys: Arc<dyn crate::enrolment::DeviceKeys>,
         steering: tokio::sync::mpsc::UnboundedSender<crate::enrolment::Command>,
+        clock: fn() -> std::time::SystemTime,
     ) -> Result<(), ClientError> {
         self.writer_keys = Some(keys);
         self.steering = Some(steering);
+        self.device_clock = clock;
         if self.wire.is_some() {
             self.plan_bind().await?;
             self.flush_writer_tasks().await?;
@@ -7042,7 +7045,7 @@ where
                 return Ok(false);
             }
             Ok(matches!(
-                crate::enrolment::Standing::of(Some(&held), std::time::SystemTime::now()),
+                crate::enrolment::Standing::of(Some(&held), (self.device_clock)()),
                 crate::enrolment::Standing::Fresh | crate::enrolment::Standing::Aging
             ))
         }

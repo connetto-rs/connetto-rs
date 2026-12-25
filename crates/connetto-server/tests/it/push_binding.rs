@@ -7,9 +7,8 @@ use connetto_core::messages::{
     ControlMessage, Grant, Handshake, HandshakeAck, Ping, Presence, PushBinding,
 };
 use connetto_core::traits::Transport;
-use connetto_server::defaults::{
-    connetto_push_bindings as bindings, connetto_sessions as sessions,
-};
+use connetto_schema::login_sessions as sessions;
+use connetto_server::defaults::connetto_push_bindings as bindings;
 use connetto_server::{PushConfig, ServerHandle, ServerParts, WebSocketTransport};
 use connetto_test_harness::Fixture;
 use connetto_test_harness::server_fixture::{
@@ -351,23 +350,37 @@ async fn expired_and_revoked_sessions_cannot_bind() {
     for ending in ["idle", "absolute", "revoked"] {
         let (grant, account, _) = mint_tokens(&served.base, ending).await;
         let (mut client, acknowledgement) = attach(&served, Some(&grant), None).await;
-        let session = acknowledgement.session_token.parse().expect("session");
+        let session: connetto_core::SessionId =
+            acknowledgement.session_token.parse().expect("session");
+        let mut expired = rosetta_utc::TimestampUTC::now();
+        *expired.as_mut() -= Duration::from_secs(60);
         match ending {
             "idle" => {
-                diesel::update(sessions::table.filter(sessions::session_id.eq(session)))
-                    .set(sessions::idle_deadline.eq(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH))
-                    .execute(&mut served.pool.get().await.expect("connection"))
-                    .await
-                    .expect("expire idle");
+                diesel::update(
+                    sessions::table
+                        .filter(sessions::id.eq(rosetta_uuid::Uuid::from(*session.as_uuid()))),
+                )
+                .set((
+                    sessions::created_at.eq(expired),
+                    sessions::idle_deadline.eq(expired),
+                ))
+                .execute(&mut served.pool.get().await.expect("connection"))
+                .await
+                .expect("expire idle");
             }
             "absolute" => {
-                diesel::update(sessions::table.filter(sessions::session_id.eq(session)))
-                    .set(
-                        sessions::absolute_deadline.eq(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH),
-                    )
-                    .execute(&mut served.pool.get().await.expect("connection"))
-                    .await
-                    .expect("expire absolute");
+                diesel::update(
+                    sessions::table
+                        .filter(sessions::id.eq(rosetta_uuid::Uuid::from(*session.as_uuid()))),
+                )
+                .set((
+                    sessions::created_at.eq(expired),
+                    sessions::idle_deadline.eq(expired),
+                    sessions::absolute_deadline.eq(expired),
+                ))
+                .execute(&mut served.pool.get().await.expect("connection"))
+                .await
+                .expect("expire absolute");
             }
             _ => {
                 served

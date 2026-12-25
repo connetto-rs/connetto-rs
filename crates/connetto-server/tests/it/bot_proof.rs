@@ -90,14 +90,13 @@ async fn row_exists(pool: &Pool<AsyncPgConnection>, id: i32) -> bool {
 }
 
 fn shipped_rules() -> connetto_server::rules::Rules {
-    connetto_server::rules::Rules::of::<String, connetto_server::defaults::ConnettoDefaults>(
+    connetto_test_harness::document_rules::<connetto_server::defaults::ConnettoDefaults>(
         connetto_translate::Documents::new(
             PG_DDL,
             NO_POLICIES,
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ),
-        true,
     )
     .expect("fixture rules")
 }
@@ -138,7 +137,7 @@ async fn stack(fixture: &Fixture) -> (Server, Pool<AsyncPgConnection>) {
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
     fixture
-        .exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service TO bp_reader WITH INHERIT FALSE, SET TRUE")
+        .exec("GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO bp_reader WITH INHERIT FALSE, SET TRUE")
         .await;
     let reader = pool_for(&with_user(fixture.admin_url(), READER, READER)).await;
     let engine_ddl = connetto_test_harness::engine_ddl(PG_DDL);
@@ -146,9 +145,10 @@ async fn stack(fixture: &Fixture) -> (Server, Pool<AsyncPgConnection>) {
     let auth = HarnessAuth::shipped(
         connetto_server::Authorization::new(&rules, reader.clone()).expect("authorization"),
     );
-    let snapshot = PgSnapshotSource::from_ddl(reader.clone(), &engine_ddl)
-        .expect("snapshot source")
-        .with_publication(PUBLICATION);
+    let snapshot =
+        PgSnapshotSource::new(reader.clone(), connetto_test_harness::catalog(&engine_ddl))
+            .expect("snapshot source")
+            .with_publication(PUBLICATION);
     let config = ServerConfig::new(PG_DDL, fixture.admin_url())
         .with_writable(RuntimeWritableCatalog::builder().writable("t").build())
         .with_deployment(rules.deployment().clone(), None)

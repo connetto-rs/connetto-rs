@@ -27,7 +27,7 @@
 //! `CONNETTO_AUTH_CORS_ORIGINS=http://127.0.0.1:9911`, the
 //! OIDC provider vars from `target/dev-idp.env`, `CONNETTO_READER_URL`,
 //! `DATABASE_URL`, `CONNETTO_WRITABLE`, and
-//! `CONNETTO_PG_DDL_FILE`, then `trunk serve` from this directory and open
+//! `CONNETTO_ARTIFACT_FILE`, then `trunk serve` from this directory and open
 //! the served URL in several windows.
 
 use std::cell::{Cell, RefCell};

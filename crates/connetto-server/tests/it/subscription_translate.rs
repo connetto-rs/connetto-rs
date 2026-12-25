@@ -35,7 +35,7 @@ fn person() -> RequestCaller<'static> {
 }
 
 fn materializer() -> Materializer {
-    Materializer::builder(PG_DDL)
+    Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer")
 }
@@ -207,19 +207,20 @@ fn register_sqlite_accepts_a_blob_bind() {
 #[test]
 fn register_sqlite_reads_a_uuid_blob_bind_as_the_uuid() {
     const DDL: &str = "CREATE TABLE u (id UUID PRIMARY KEY, name TEXT);";
-    let mut mat: Materializer<_, _, NoConnector> = Materializer::builder(DDL)
-        .with_write_catalog(RuntimeWritableCatalog::default())
-        .with_caller(
-            CallerMappings::of::<String>(
-                connetto_test_harness::FIXTURE_READER,
-                connetto_core::KindRoles::defaults(),
-                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+    let mut mat: Materializer<_, NoConnector> =
+        Materializer::builder(connetto_test_harness::catalog(DDL))
+            .with_write_catalog(RuntimeWritableCatalog::default())
+            .with_caller(
+                CallerMappings::of::<String>(
+                    connetto_test_harness::FIXTURE_READER,
+                    connetto_core::KindRoles::defaults(),
+                    connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+                )
+                .expect("the deployment description builds"),
             )
-            .expect("the deployment description builds"),
-        )
-        .with_read_connector(NoConnector)
-        .build()
-        .expect("the catalog parses");
+            .with_read_connector(NoConnector)
+            .build()
+            .expect("the catalog parses");
     let id = uuid::Uuid::from_u128(7);
     let row = mat
         .register_sqlite(
@@ -290,7 +291,7 @@ fn registers_the_exact_shape_diesel_renders() {
 /// a read-tier computed subscription (`SeedPlan::Snapshot`), never as `Row`.
 #[test]
 fn latest_n_row_query_registers_as_snapshot_not_row() {
-    let mut mat = Materializer::builder(PG_DDL)
+    let mut mat = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let reg = mat
@@ -359,19 +360,20 @@ fn every_aggregate_survives_the_reverse_translation() {
 #[test]
 fn the_subject_set_reach_reverses_to_the_membership_it_came_from() {
     const DDL: &str = "CREATE TABLE members (member TEXT NOT NULL);";
-    let materializer: Materializer<_, _, NoConnector> = Materializer::builder(DDL)
-        .with_write_catalog(RuntimeWritableCatalog::default())
-        .with_caller(
-            CallerMappings::of::<String>(
-                connetto_test_harness::FIXTURE_READER,
-                connetto_core::KindRoles::defaults(),
-                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+    let materializer: Materializer<_, NoConnector> =
+        Materializer::builder(connetto_test_harness::catalog(DDL))
+            .with_write_catalog(RuntimeWritableCatalog::default())
+            .with_caller(
+                CallerMappings::of::<String>(
+                    connetto_test_harness::FIXTURE_READER,
+                    connetto_core::KindRoles::defaults(),
+                    connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+                )
+                .expect("the deployment description builds"),
             )
-            .expect("the deployment description builds"),
-        )
-        .with_read_connector(NoConnector)
-        .build()
-        .expect("the catalog parses");
+            .with_read_connector(NoConnector)
+            .build()
+            .expect("the catalog parses");
     let reach = subject_set_reach("current_app_subjects", "member", ',');
     let pg = materializer
         .translate_subscription(&format!("SELECT * FROM members WHERE {reach}"), None)

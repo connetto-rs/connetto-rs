@@ -99,7 +99,7 @@ async fn async_pg_apply_inserts_row() {
         .await
         .expect("create table");
 
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let payload =
@@ -176,7 +176,8 @@ async fn async_pg_snapshot_reads_rows() {
             .expect("seed rows");
     }
 
-    let source = PgSnapshotSource::from_ddl(pool, ORDERS_PG_DDL).expect("build source");
+    let source = PgSnapshotSource::new(pool, connetto_test_harness::catalog(ORDERS_PG_DDL))
+        .expect("build source");
     let page = source
         .snapshot_page(
             "SELECT * FROM orders WHERE quantity > 0",
@@ -201,7 +202,7 @@ async fn async_pg_snapshot_reads_rows() {
     let mut replica = SqliteConnection::establish(":memory:").expect("open sqlite");
     diesel::RunQueryDsl::execute(sql_query(ORDERS_SQLITE_DDL), &mut replica)
         .expect("create replica");
-    let applier = Materializer::builder(ORDERS_PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(ORDERS_PG_DDL))
         .build()
         .expect("build applier");
     let compressed = zstd::encode_all(page.patchset.as_slice(), 3).expect("compress");
@@ -268,7 +269,8 @@ async fn async_pg_snapshot_uuid_is_blob16() {
             .expect("seed row");
     }
 
-    let source = PgSnapshotSource::from_ddl(pool, THINGS_PG_DDL).expect("build source");
+    let source = PgSnapshotSource::new(pool, connetto_test_harness::catalog(THINGS_PG_DDL))
+        .expect("build source");
     let page = source
         .snapshot_page(
             "SELECT * FROM things",
@@ -376,13 +378,15 @@ async fn async_pg_reexec_bootstraps_min() {
             .expect("seed rows");
     }
 
-    let materializer = Materializer::builder(AGGS_PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(AGGS_PG_DDL))
         .with_write_catalog(RuntimeWritableCatalog::default())
         .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
         .build()
         .expect("build materializer");
-    let target =
-        pg_write_target::<ConnettoDefaults>(pool.clone(), AGGS_PG_DDL).expect("build write target");
+    let target = pg_write_target::<ConnettoDefaults>(
+        pool.clone(),
+        connetto_test_harness::catalog(AGGS_PG_DDL),
+    );
     let session = ManagerBuilder::new(
         materializer,
         NoSnapshot,
@@ -464,17 +468,11 @@ async fn pg_oplog_appends_and_reads_back() {
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
     let pool = Pool::builder().build(manager).await.expect("build pool");
 
-    {
-        let mut conn = pool.get().await.expect("get connection");
-        sql_query("SELECT connetto_oplog_drop_major(2)")
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
-    }
+    connetto_test_harness::standard_schema::drop_major(&pool, 2).await;
+    connetto_test_harness::standard_schema::add_major(&pool, 2).await;
     let oplog = PgOplog::new(pool.clone(), 2, OplogConfig::default());
-    oplog.provision_major().await.expect("provision major");
 
-    let mat = Materializer::builder(ORDERS_PG_DDL)
+    let mat = Materializer::builder(connetto_test_harness::catalog(ORDERS_PG_DDL))
         .build()
         .expect("build materializer");
     let mut feed = ChangeFeed::default();
@@ -613,10 +611,7 @@ async fn pg_oplog_appends_and_reads_back() {
         "a verb outside the set is refused, which is what the enum buys over text",
     );
 
-    sql_query("SELECT connetto_oplog_drop_major(2)")
-        .execute(&mut *conn)
-        .await
-        .expect("drop oplog major");
+    connetto_test_harness::standard_schema::drop_major(&pool, 2).await;
 }
 
 /// A two-column key survives the oplog, and two rows differing only in the
@@ -636,17 +631,11 @@ async fn pg_oplog_round_trips_a_composite_key() {
     let url = fixture.admin_url();
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
     let pool = Pool::builder().build(manager).await.expect("build pool");
-    {
-        let mut conn = pool.get().await.expect("get connection");
-        sql_query("SELECT connetto_oplog_drop_major(3)")
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
-    }
+    connetto_test_harness::standard_schema::drop_major(&pool, 3).await;
+    connetto_test_harness::standard_schema::add_major(&pool, 3).await;
     let oplog = PgOplog::new(pool.clone(), 3, OplogConfig::default());
-    oplog.provision_major().await.expect("provision major");
 
-    let mat = Materializer::builder(PAIRS_DDL)
+    let mat = Materializer::builder(connetto_test_harness::catalog(PAIRS_DDL))
         .build()
         .expect("build materializer");
     let mut feed = ChangeFeed::default();
@@ -684,11 +673,7 @@ async fn pg_oplog_round_trips_a_composite_key() {
         "three different key pairs must encode to three different keys, got {read_back:?}"
     );
 
-    let mut conn = pool.get().await.expect("get connection");
-    sql_query("SELECT connetto_oplog_drop_major(3)")
-        .execute(&mut *conn)
-        .await
-        .expect("drop oplog major");
+    connetto_test_harness::standard_schema::drop_major(&pool, 3).await;
 }
 
 /// Postgres counts an entry's bytes exactly as `ChangeRecord::stored_bytes` does, so a budget of the two newest rows keeps both and one byte less keeps only the newest, as the in-memory log would.
@@ -776,7 +761,7 @@ async fn each_bound_names_itself_when_it_takes_over_pruning() {
 
 /// Two transactions with their row records and commits.
 fn two_transactions() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
-    let mat = Materializer::builder(ORDERS_PG_DDL)
+    let mat = Materializer::builder(connetto_test_harness::catalog(ORDERS_PG_DDL))
         .build()
         .expect("build materializer");
     let mut feed = ChangeFeed::default();
@@ -826,16 +811,9 @@ fn two_transactions() -> (Vec<ChangeRecord>, Vec<PgCommit>) {
 
 /// A fresh `PgOplog` for `major`, retaining what `config` allows.
 async fn fresh_oplog(pool: &Pool<AsyncPgConnection>, major: u32, config: OplogConfig) -> PgOplog {
-    let mut connection = pool.get().await.expect("get connection");
-    // Partition removal is a deployment function.
-    sql_query("SELECT connetto_oplog_drop_major($1)")
-        .bind::<diesel::sql_types::BigInt, _>(i64::from(major))
-        .execute(&mut *connection)
-        .await
-        .expect("drop oplog major");
-    let oplog = PgOplog::new(pool.clone(), major, config);
-    oplog.provision_major().await.expect("provision major");
-    oplog
+    connetto_test_harness::standard_schema::drop_major(pool, major).await;
+    connetto_test_harness::standard_schema::add_major(pool, major).await;
+    PgOplog::new(pool.clone(), major, config)
 }
 
 /// Rows of one transaction share its commit LSN in Postgres too, so every read, trim and prune orders by the commit and then the ordinal.
@@ -943,13 +921,8 @@ async fn pg_oplog_orders_the_rows_of_one_transaction_by_their_ordinal() {
         "forgetting one major preserves the other major's entries"
     );
 
-    let mut conn = pool.get().await.expect("get connection");
     for major in [5, 6] {
-        sql_query("SELECT connetto_oplog_drop_major($1)")
-            .bind::<diesel::sql_types::BigInt, _>(major)
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
+        connetto_test_harness::standard_schema::drop_major(&pool, major).await;
     }
 }
 
@@ -978,11 +951,7 @@ async fn pg_oplog_keeps_the_later_of_two_recorded_commits() {
         "an older commit recorded after a newer one leaves the newer in place"
     );
 
-    let mut conn = pool.get().await.expect("get connection");
-    sql_query("SELECT connetto_oplog_drop_major(7)")
-        .execute(&mut *conn)
-        .await
-        .expect("drop oplog major");
+    connetto_test_harness::standard_schema::drop_major(&pool, 7).await;
 }
 
 /// Rules records land where the change stream resumes, carrying their own verb,
@@ -1103,12 +1072,8 @@ async fn pg_oplog_records_rules_at_the_resume_position_and_upserts_fingerprints(
         other.refusals().await.expect("read the other refusals"),
         ["orders"]
     );
-    for major in [i64::from(MAJOR), 14] {
-        sql_query("SELECT connetto_oplog_drop_major($1)")
-            .bind::<diesel::sql_types::BigInt, _>(major)
-            .execute(&mut *conn)
-            .await
-            .expect("drop oplog major");
+    for major in [MAJOR, 14] {
+        connetto_test_harness::standard_schema::drop_major(&pool, major).await;
     }
 }
 
@@ -1275,17 +1240,19 @@ async fn async_pg_delta_aggregate_bootstraps_family() {
             .expect("seed rows");
     }
 
-    let materializer =
-        Materializer::builder("CREATE TABLE agg_family (id INT PRIMARY KEY, amount BIGINT);")
-            .with_write_catalog(RuntimeWritableCatalog::default())
-            .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
-            .build()
-            .expect("build materializer");
+    let materializer = Materializer::builder(connetto_test_harness::catalog(
+        "CREATE TABLE agg_family (id INT PRIMARY KEY, amount BIGINT);",
+    ))
+    .with_write_catalog(RuntimeWritableCatalog::default())
+    .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
+    .build()
+    .expect("build materializer");
     let target = pg_write_target::<ConnettoDefaults>(
         pool.clone(),
-        "CREATE TABLE agg_family (id INT PRIMARY KEY, amount BIGINT);",
-    )
-    .expect("build write target");
+        connetto_test_harness::catalog(
+            "CREATE TABLE agg_family (id INT PRIMARY KEY, amount BIGINT);",
+        ),
+    );
     let session = ManagerBuilder::new(
         materializer,
         NoSnapshot,
@@ -1400,7 +1367,7 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
 
     // Register the diesel-rendered SQLite shape with a typed bind and keep
     // the translation the registration used.
-    let mut materializer = Materializer::builder(TRANSLATED_PG_DDL)
+    let mut materializer = Materializer::builder(connetto_test_harness::catalog(TRANSLATED_PG_DDL))
         .build()
         .expect("build materializer");
     let binds = vec![connetto_core::messages::SqliteValue::Integer(0)];
@@ -1427,7 +1394,8 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
     );
 
     // Snapshot with the translated SQL plus the same binds, on real Postgres.
-    let source = PgSnapshotSource::from_ddl(pool, TRANSLATED_PG_DDL).expect("build source");
+    let source = PgSnapshotSource::new(pool, connetto_test_harness::catalog(TRANSLATED_PG_DDL))
+        .expect("build source");
     let page = source
         .snapshot_page(
             &reg.pg_sql,
@@ -1449,7 +1417,7 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
     let mut replica = SqliteConnection::establish(":memory:").expect("open sqlite");
     diesel::RunQueryDsl::execute(sql_query(TRANSLATED_SQLITE_DDL), &mut replica)
         .expect("create replica");
-    let applier = Materializer::builder(TRANSLATED_PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(TRANSLATED_PG_DDL))
         .build()
         .expect("build applier");
     let compressed = zstd::encode_all(page.patchset.as_slice(), 3).expect("compress");
@@ -1505,19 +1473,21 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
         .await
         .expect("seed rows");
     }
-    let materializer: Materializer<_, _, connetto_server::NoConnector> = Materializer::builder(DDL)
-        .with_write_catalog(RuntimeWritableCatalog::default())
-        .with_caller(
-            connetto_server::CallerMappings::of::<String>(
-                connetto_test_harness::FIXTURE_READER,
-                connetto_core::KindRoles::defaults(),
-                connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+    let materializer: Materializer<_, connetto_server::NoConnector> =
+        Materializer::builder(connetto_test_harness::catalog(DDL))
+            .with_write_catalog(RuntimeWritableCatalog::default())
+            .with_caller(
+                connetto_server::CallerMappings::of::<String>(
+                    connetto_test_harness::FIXTURE_READER,
+                    connetto_core::KindRoles::defaults(),
+                    connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
+                )
+                .expect("the deployment description builds"),
             )
-            .expect("the deployment description builds"),
-        )
-        .build()
-        .expect("the catalog parses");
-    let source = PgSnapshotSource::from_ddl(pool, DDL).expect("build source");
+            .build()
+            .expect("the catalog parses");
+    let source =
+        PgSnapshotSource::new(pool, connetto_test_harness::catalog(DDL)).expect("build source");
     let caller = connetto_core::Principal::<String>::unidentified(
         connetto_core::SessionId::from_token_hash("test-user"),
     );
@@ -1629,7 +1599,8 @@ async fn a_page_cursor_fences_the_snapshot_it_was_read_under() {
         .expect("insert");
     let running = own_xid(&mut running_conn).await;
 
-    let source = PgSnapshotSource::from_ddl(pool.clone(), DDL).expect("build source");
+    let source = PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(DDL))
+        .expect("build source");
     let page = source
         .snapshot_page(
             "SELECT * FROM fenced",
@@ -1698,7 +1669,8 @@ async fn a_page_cursor_never_falls_behind_a_commit_made_before_the_read() {
         ])
         .await;
     let pool = fixture.admin().clone();
-    let source = PgSnapshotSource::from_ddl(pool.clone(), DDL).expect("build source");
+    let source = PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(DDL))
+        .expect("build source");
     let read = || async {
         let page = source
             .snapshot_page(

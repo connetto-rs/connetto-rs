@@ -275,7 +275,7 @@ fn manager(
     enrolment: Option<DeviceEnrolment<ConnettoDefaults>>,
 ) -> Arc<SessionManager<NoSnapshot, RosterAuth, ConnettoDefaults>> {
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_write_catalog(writable_catalog())
             .build()
             .expect("build materializer"),
@@ -286,7 +286,7 @@ fn manager(
             .withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(pool.clone(), PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool.clone(), connetto_test_harness::catalog(PG_DDL)),
     )
     .with_session(SessionConfig::default())
     .with_guard(guard)

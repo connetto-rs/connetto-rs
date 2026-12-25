@@ -56,7 +56,7 @@ fn verified(lists: &[SignedList], root: &[u8]) -> RevocationList {
 async fn enrolled(client: &mut LoopbackTransport, key: &KeyPair) -> DeviceCertificate {
     let nonce = nonce(client).await;
     let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) =
-        enrol(client, key, nonce, None, vec![0xc0]).await
+        enrol(client, key, nonce, None).await
     else {
         panic!("expected a grant");
     };
@@ -65,6 +65,16 @@ async fn enrolled(client: &mut LoopbackTransport, key: &KeyPair) -> DeviceCertif
 
 fn key_id(key: &KeyPair) -> KeyId {
     KeyId::of_public_key(&key.subject_public_key_info())
+}
+
+/// The session that enrolled alice's first listed device.
+async fn alice_enrolling_session(fixture: &Fixture) -> connetto_core::SessionId {
+    let mut connection = fixture.admin().get().await.expect("admin connection");
+    EnrolmentStore
+        .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
+        .await
+        .expect("devices")[0]
+        .session
 }
 
 /// The reason `client` is closed with, within the bound.
@@ -88,6 +98,8 @@ async fn closed_by(client: &mut LoopbackTransport) -> FatalErrorReason {
 #[derive(Default)]
 struct RevokedSessions {
     sessions: Mutex<Vec<connetto_core::SessionId>>,
+    ended: Mutex<Vec<connetto_core::SessionId>>,
+    devices: Mutex<Vec<KeyId>>,
     committed: tokio::sync::Notify,
 }
 
@@ -113,7 +125,25 @@ impl AuthHooks<ConnettoDefaults> for RevokedSessions {
         AuthHooks::<ConnettoDefaults>::user_for(&DefaultAuthHooks, transaction, claims)
     }
 
-    fn committed(&self, notice: CommittedNotice<()>) {
+    fn sessions_ended<'a>(
+        &'a self,
+        _transaction: &'a mut AsyncPgConnection,
+        ended: &'a SessionsEnded<'a>,
+    ) -> HookFuture<'a, ()> {
+        self.ended.lock().extend_from_slice(ended.sessions);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn device_revoked<'a>(
+        &'a self,
+        _transaction: &'a mut AsyncPgConnection,
+        revoked: &'a DeviceRevoked<'a>,
+    ) -> HookFuture<'a, ()> {
+        self.devices.lock().push(revoked.key);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn committed(&self, notice: CommittedNotice) {
         if let CommittedNotice::SessionsEnded {
             sessions,
             cause: EndCause::Revoked,
@@ -144,9 +174,9 @@ async fn revoking_manager(
 /// Fail one list-number statement using a sequence that survives rollback.
 async fn fail_next_list_number(fixture: &Fixture) {
     fixture.setup(&[
-        "CREATE SEQUENCE fail_list_once",
-        "CREATE FUNCTION fail_list_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('fail_list_once') = 1 THEN RAISE EXCEPTION 'list publication refused'; END IF; RETURN NEW; END $$",
-        "CREATE TRIGGER fail_list_once BEFORE INSERT ON connetto_device_lists FOR EACH ROW EXECUTE FUNCTION fail_list_once()",
+        "CREATE SEQUENCE public.fail_list_once",
+        "CREATE FUNCTION public.fail_list_once() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$ BEGIN IF nextval('public.fail_list_once') = 1 THEN RAISE EXCEPTION 'list publication refused'; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER fail_list_once BEFORE INSERT ON public.device_certificate_numbers FOR EACH ROW EXECUTE FUNCTION public.fail_list_once()",
     ]).await;
 }
 
@@ -159,7 +189,7 @@ async fn a_handshake_and_a_grant_carry_the_current_list() {
     let list = verified(&next_lists(&mut client).await, &root);
     assert!(list.number() >= 1);
     let nonce = nonce(&mut client).await;
-    let reply = enrol(&mut client, &device_key(), nonce, None, vec![0xc0]).await;
+    let reply = enrol(&mut client, &device_key(), nonce, None).await;
     let ControlMessage::EnrolGrant(grant) = reply else {
         panic!("expected a grant, got {reply:?}");
     };
@@ -262,7 +292,6 @@ async fn reporting_a_device_lost_closes_it_lists_it_and_revokes_its_session() {
         .find(|device| device.key_id == *key_id(&phone_key).as_bytes())
         .expect("the phone is listed");
     assert!(phone_entry.revoked_at_secs.is_some());
-    assert_eq!(phone_entry.descriptor, vec![0xc0]);
     let laptop_entry = devices
         .iter()
         .find(|device| device.key_id == *key_id(&laptop_key).as_bytes())
@@ -272,7 +301,7 @@ async fn reporting_a_device_lost_closes_it_lists_it_and_revokes_its_session() {
     let mut thief = connect(&fixture, &manager, Some("alice")).await;
     let nonce = nonce(&mut thief).await;
     assert_eq!(
-        enrol(&mut thief, &phone_key, nonce, None, vec![0xc0]).await,
+        enrol(&mut thief, &phone_key, nonce, None).await,
         refused(EnrolRefusal::Revoked, "e"),
         "the revoked key cannot renew"
     );
@@ -313,10 +342,42 @@ async fn only_the_owner_revokes_and_an_unknown_key_is_refused() {
     assert!(revoked_sessions.sessions.lock().is_empty());
     let nonce = nonce(&mut bob).await;
     assert_eq!(
-        enrol(&mut bob, &alice_key, nonce, None, vec![0xc0]).await,
+        enrol(&mut bob, &alice_key, nonce, None).await,
         refused(EnrolRefusal::InvalidRequest, "e"),
         "a key enrolled under one account is refused to another"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_a_device_after_its_session_ended_does_not_repeat_the_session_hook() {
+    let fixture = Fixture::acquire().await;
+    let hooks = Arc::new(RevokedSessions::default());
+    let auth = fixture.enrolment_auth(hooks.clone()).await;
+    let (_, _, issuer) = rooted_issuer();
+    let manager = enrolling_manager(
+        &fixture,
+        Some(DeviceEnrolment::new(
+            DeviceCertConfig::new(issuer),
+            Arc::clone(&auth),
+        )),
+    )
+    .await;
+    let mut device = connect(&fixture, &manager, Some("alice")).await;
+    let key = device_key();
+    enrolled(&mut device, &key).await;
+    let session = alice_enrolling_session(&fixture).await;
+
+    auth.revoke(session).await.expect("end session");
+    assert_eq!(*hooks.ended.lock(), vec![session]);
+    assert!(
+        manager
+            .revoke_device(key_id(&key))
+            .await
+            .expect("revoke device")
+    );
+    assert_eq!(*hooks.ended.lock(), vec![session]);
+    assert_eq!(*hooks.sessions.lock(), vec![session]);
+    assert_eq!(*hooks.devices.lock(), vec![key_id(&key)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -632,7 +693,7 @@ impl AuthHooks<ConnettoDefaults> for BlockedRevocation {
         })
     }
 
-    fn committed(&self, notice: CommittedNotice<()>) {
+    fn committed(&self, notice: CommittedNotice) {
         if let CommittedNotice::SessionsEnded { sessions, .. } = notice {
             assert_eq!(sessions.len(), 1);
             *self.committed.lock() = Some(sessions[0]);
@@ -756,7 +817,7 @@ async fn refused_self_revocation(hook: RefusedHook, reason: &str) {
     let mut device = connect(&fixture, &manager, Some("alice")).await;
     let key = device_key();
     enrolled(&mut device, &key).await;
-    let store = EnrolmentStore::<ConnettoDefaults>::default();
+    let store = EnrolmentStore;
     let session = {
         let mut connection = fixture.admin().get().await.expect("admin connection");
         let devices = store
@@ -846,14 +907,7 @@ async fn revocation_commits_the_device_then_its_last_enrolling_session() {
     };
     let mut renewed = connect(&fixture, &manager, Some("alice")).await;
     enrolled(&mut renewed, &key).await;
-    let last_session = {
-        let mut connection = fixture.admin().get().await.expect("admin connection");
-        EnrolmentStore::<ConnettoDefaults>::default()
-            .devices(&mut connection, &connetto_test_harness::ids::user("alice"))
-            .await
-            .expect("devices")[0]
-            .session
-    };
+    let last_session = alice_enrolling_session(&fixture).await;
     assert_ne!(first_session, last_session);
     assert!(manager.revoke_device(key_id(&key)).await.expect("revoke"));
     match tokio::time::timeout(BOUND, notices.recv())

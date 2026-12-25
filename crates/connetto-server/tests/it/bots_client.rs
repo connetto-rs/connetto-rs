@@ -121,7 +121,7 @@ async fn setup(fixture: &Fixture) -> (Pool<AsyncPgConnection>, Pool<AsyncPgConne
             "GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO app_writer"
         ));
     }
-    out.push("GRANT connetto_sync_service TO app_writer".to_owned());
+    out.push("GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer".to_owned());
     let refs: Vec<&str> = out.iter().map(String::as_str).collect();
     fixture.setup(&refs).await;
     (
@@ -138,7 +138,7 @@ fn manager(
     registry: Pool<AsyncPgConnection>,
 ) -> Arc<Manager> {
     ManagerBuilder::new(
-        Materializer::builder(&SERVER_DDL)
+        Materializer::builder(connetto_test_harness::catalog(&SERVER_DDL))
             .with_write_catalog(
                 RuntimeWritableCatalog::builder()
                     .writable("membership")
@@ -147,11 +147,12 @@ fn manager(
             .with_read_connector(PgReadConnector::with_session_setup(read.clone()))
             .build()
             .expect("build materializer"),
-        PgSnapshotSource::from_ddl(read.clone(), &SERVER_DDL).expect("snapshot source"),
+        PgSnapshotSource::new(read.clone(), connetto_test_harness::catalog(&SERVER_DDL))
+            .expect("snapshot source"),
         RosterAuth::granting("alice", crate::served_tables(&SERVER_DDL)),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(read),
-        pg_write_target::<ConnettoDefaults>(write, &SERVER_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(write, connetto_test_harness::catalog(&SERVER_DDL)),
     )
     .with_session(SessionConfig::new())
     .with_bot_registry(pg_bot_registry::<ConnettoDefaults>(registry))

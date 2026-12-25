@@ -26,7 +26,7 @@ pub const LEADER_LOCK: &str = "connetto-demo-leader";
 /// The channel the page uses to answer the worker's provider query at each boot.
 pub const DEMO_PROVIDER_CHANNEL: &str = "connetto-demo-provider";
 /// The OIDC provider the dev stack registers, the fallback a silent page answers with.
-pub const AUTH_PROVIDER: &str = "dev-idp";
+pub const AUTH_PROVIDER: &str = "dev_idp";
 /// The file name the export download is offered under.
 pub const EXPORT_FILE_NAME: &str = "connetto-local-data.zip";
 /// The `localStorage` key holding the account the last successful sign-in used.

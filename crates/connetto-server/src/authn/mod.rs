@@ -20,13 +20,13 @@ pub mod provider_oauth;
 pub mod provider_oidc;
 pub mod schema;
 pub mod service;
-pub mod sign_in;
+
 pub mod store;
 pub mod token;
 
 pub use hooks::{
     AuthHooks, CommittedNotice, DefaultAuthHooks, DeviceEnrolled, DeviceRevoked, EndCause,
-    HookError, HookFuture, SessionsEnded, SignedIn,
+    HookError, HookFuture, SessionsEnded, SignedIn, provision_user,
 };
 pub use identity::{VerifiedClaims, deterministic_uuid};
 pub use provider::{
@@ -37,9 +37,9 @@ pub use provider::{
 pub use provider_oauth::{OAuthEndpoints, OAuthProvider, OAuthProviderConfig};
 pub use provider_oidc::{GenericOidcProvider, OidcProviderConfig};
 pub use service::{AuthError, AuthService, ConnettoHandshakeAuthority, LivenessError, TokenPair};
-pub use sign_in::{LoginRequest, SessionDescriber};
+
 pub use store::{AuthStoreError, IssuedSession, RefreshOutcome, ResolvedIdentity, SessionOrigin};
 pub use token::{AuthConfig, RefreshLifetimes, TokenAuthority, TokenError, VerifiedSession};
 
-pub use schema::{ConnettoStoreSchema, SessionRecord, SessionRow};
+pub use schema::SessionRecord;
 pub use store::DbAuthStore;

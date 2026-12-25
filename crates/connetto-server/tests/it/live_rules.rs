@@ -9,7 +9,7 @@ use connetto_core::messages::{
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
-use connetto_server::builder::{Database, OidcProvider, ServerBuilder, ServerSchema, TokenKeys};
+use connetto_server::builder::{Database, OidcProvider, ServerBuilder, TokenKeys};
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use connetto_test_harness::server_fixture::{
     PG_DDL, PG_SERIAL, exec, mint_token, reset_fixture, served_major, signing_keys, with_user_url,
@@ -91,22 +91,26 @@ impl Running {
         let keys = TempDir::new().expect("key directory");
         let (private, public) = signing_keys(&keys);
         let policies = policies(helper);
-        let builder = ServerBuilder::new(
+        let mut builder = ServerBuilder::new(
             Database::new(
                 owner_url.to_owned(),
                 with_user_url(fixture.admin_url(), "app_reader", "app_reader"),
             ),
-            ServerSchema::new(
-                format!("{PG_DDL}\n{KEEP_DDL}"),
-                policies,
-                roles.to_owned(),
-                FIXTURE_READER,
-            ),
+            connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
+                connetto_translate::Documents::new(
+                    &format!("{PG_DDL}\n{KEEP_DDL}"),
+                    &policies,
+                    roles,
+                    FIXTURE_READER,
+                ),
+            )
+            .expect("the documents translate"),
             TokenKeys::from_pem(
                 std::fs::read(private).expect("private key"),
                 std::fs::read(public).expect("public key"),
             ),
         )
+        .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
         .slot(SLOT)
         .publication(PUBLICATION)
         .writable(RuntimeWritableCatalog::builder().writable("orders").build())
@@ -119,6 +123,9 @@ impl Running {
             )
             .with_client_secret(Some(MOCK_OAUTH_CLIENT_SECRET.to_owned())),
         )]);
+        if let Some(certificate) = identity_provider.root_certificate() {
+            builder = builder.identity_provider_root_certificate(certificate.to_vec());
+        }
         let builder = match interval {
             Some(every) => builder.drift_reconciliation(every),
             None => builder,

@@ -14,6 +14,12 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The translation step over a PostgreSQL 18 server, and the catalog an artifact
+# holds. Off by default, since `pg_diesel` links libpq and a client's build
+# script needs neither.
+postgres = ["dep:pg_diesel", "pg2sqlite/postgres", "diesel/postgres"]
+
 [dependencies]
 # The shape reader the generated boundaries are diffed with needs SQLite, and
 # the validation connection registers the `jsonb` set every replica has.
@@ -35,9 +41,20 @@ thiserror.workspace = true
 # The boundary declaration files a tier history ships beside its exports.
 toml = "0.8"
 serde = { workspace = true }
+# The artifact's encoding, `postcard` in `lz4` frames.
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+lz4 = "1.24"
+# The catalog the step reads from the server its DDL runs on.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "serde"], optional = true }
+
+[[test]]
+name = "server_step"
+required-features = ["postgres"]
 
 [dev-dependencies]
 connetto-schema-source.workspace = true
 connetto-demo-deployment = { path = "../../examples/deployment" }
+# The PostgreSQL 18 clusters the step's tests lease.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["test-support"] }
 # The history directories the boundary and emit tests keep.
 tempfile = "3"

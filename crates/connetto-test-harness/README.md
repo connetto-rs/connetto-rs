@@ -7,7 +7,7 @@
 
 In-process integration fixtures that drive the production PostgreSQL write, snapshot, CDC and aggregate-read paths. `HarnessAuth` selects roster or PostgreSQL authorization.
 
-`Fixture` manages isolated databases and role-specific connection pools. Container-backed fixtures require Docker, with OIDC test services started as needed. Fixture setup handles schema and replication statements, and read-back assertions use Diesel's typed DSL.
+`Fixture` manages isolated databases and role-specific connection pools. Each one leases a PostgreSQL 18 cluster from `pg_diesel`'s test pool, native where `PG_DIESEL_TESTDB_BIN` names its programs and a container otherwise. OIDC test services start in Docker as needed. Fixture setup handles schema and replication statements, and read-back assertions use Diesel's typed DSL.
 
 `with_user` and `with_host` derive connection strings for a role or reachable host without changing which database is addressed.
 

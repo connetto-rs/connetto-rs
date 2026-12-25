@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use connetto_core::SessionId;
 use connetto_core::auth::{AuthContext, Principal, Subject, UnsetSettings, VerifiedSession};
-use connetto_server::rules::Rules;
 use connetto_server::{
     AuthConfig, Authorization, CapabilityIssuer, PgSnapshotSource, ShareError, ShareLevel,
     TokenAuthority, WatcherContext,
@@ -92,9 +91,8 @@ async fn issuer(fixture: &Fixture) -> Issuer {
         .await
         .expect("seed the ledger");
     drop(connection);
-    let rules = Rules::of::<String, ConnettoDefaults>(
+    let rules = connetto_test_harness::document_rules::<ConnettoDefaults>(
         connetto_translate::Documents::new(CATALOG_DDL, POLICIES, FIXTURE_ROLES, FIXTURE_READER),
-        true,
     )
     .expect("fixture rules");
     let watchers = WatcherContext::new(
@@ -106,8 +104,11 @@ async fn issuer(fixture: &Fixture) -> Issuer {
         Authorization::new(&rules, fixture.admin().clone()).expect("fixture authorization"),
     );
     let rows = Arc::new(
-        PgSnapshotSource::from_ddl(fixture.admin().clone(), &engine_ddl(CATALOG_DDL))
-            .expect("build snapshot source"),
+        PgSnapshotSource::new(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(&engine_ddl(CATALOG_DDL)),
+        )
+        .expect("build snapshot source"),
     );
     let authority = Arc::new(TokenAuthority::generate(&AuthConfig::default()).expect("keypair"));
     CapabilityIssuer::new(

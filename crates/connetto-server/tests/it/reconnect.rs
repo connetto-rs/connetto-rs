@@ -21,12 +21,11 @@ use connetto_test_harness::change_feed::{Change, ChangeFeed, FeedTable};
 use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, SeedSnapshot, WITHHELD_ID};
 use diesel::prelude::*;
 use diesel::sql_query;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, Pg18, Postgres};
 use subql::visibility::VisibilityPolicy;
 use subql::{
-    CdcSource, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation, PgXid,
-    SourceItem, catalog_helpers,
+    CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation, PgXid, SourceItem,
+    catalog_helpers,
 };
 
 mod failures;
@@ -230,7 +229,7 @@ async fn subscribe<T: Transport>(client: &mut T) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catchup_within_window_streams_missed_ops() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let manager = ManagerBuilder::new(
@@ -239,8 +238,10 @@ async fn catchup_within_window_streams_missed_ops() {
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
 
@@ -340,7 +341,7 @@ async fn catchup_within_window_streams_missed_ops() {
     assert_eq!(events.len(), 5, "one CDC event per statement");
 
     // Build the client's replica as of the second event (the synced prefix).
-    let applier = Materializer::builder(PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build applier");
     let mut replica = client_replica();
@@ -741,15 +742,17 @@ where
 {
     let script = Arc::new(std::sync::Mutex::new(Script::default()));
     let manager = ManagerBuilder::new(
-        Materializer::builder(ddl)
+        Materializer::builder(connetto_test_harness::catalog(ddl))
             .build()
             .expect("build materializer"),
         SeedSnapshot,
         auth,
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), ddl)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(ddl),
+        ),
     )
     .with_oplog(ScriptedOplog {
         inner: InMemoryOplog::new(OplogConfig::default()),
@@ -917,15 +920,17 @@ type RestartManager =
 /// A manager over the existing restart log table, as a restarted process builds it.
 fn restarted_manager(fixture: &Fixture) -> Arc<RestartManager> {
     ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         SeedSnapshot,
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_oplog(PgOplog::new(
         fixture.admin().clone(),
@@ -969,19 +974,8 @@ async fn open_restarted_session(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running() {
     let fixture = Fixture::acquire().await;
-    fixture
-        .setup(&[&format!(
-            "SELECT connetto_oplog_drop_major({RESTART_OPLOG})"
-        )])
-        .await;
-    PgOplog::new(
-        fixture.admin().clone(),
-        RESTART_OPLOG,
-        OplogConfig::default(),
-    )
-    .provision_major()
-    .await
-    .expect("provision the log");
+    connetto_test_harness::standard_schema::drop_major(fixture.admin(), RESTART_OPLOG).await;
+    connetto_test_harness::standard_schema::add_major(fixture.admin(), RESTART_OPLOG).await;
 
     // Four inserts reach the log, and the process stops before any is acknowledged.
     let before = restarted_manager(&fixture);
@@ -1068,18 +1062,13 @@ async fn a_restarted_feed_replaying_rows_a_caught_up_client_holds_keeps_running(
 
 /// An empty restart log, with no refusal recorded.
 async fn fresh_restart_log(fixture: &Fixture) -> PgOplog {
-    fixture
-        .setup(&[&format!(
-            "SELECT connetto_oplog_drop_major({RESTART_OPLOG})"
-        )])
-        .await;
-    let log = PgOplog::new(
+    connetto_test_harness::standard_schema::drop_major(fixture.admin(), RESTART_OPLOG).await;
+    connetto_test_harness::standard_schema::add_major(fixture.admin(), RESTART_OPLOG).await;
+    PgOplog::new(
         fixture.admin().clone(),
         RESTART_OPLOG,
         OplogConfig::default(),
-    );
-    log.provision_major().await.expect("provision the log");
-    log
+    )
 }
 
 /// Two committed inserts dispatched through `manager` and recorded in `log`.
@@ -1150,8 +1139,8 @@ async fn a_refusal_whose_record_failed_completes_on_the_retry() {
         panic!("expected the caught up subscription's completion");
     };
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("catalog");
-    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
+    let catalog = connetto_test_harness::catalog(PG_DDL);
+    let orders = catalog_helpers::table_id::<Postgres>(&catalog, "orders").expect("orders");
     fixture
         .exec(&format!(
             "CREATE OR REPLACE FUNCTION restart_refusal_fail() RETURNS trigger LANGUAGE plpgsql \
@@ -1297,15 +1286,17 @@ where
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     ManagerBuilder::new(
-        Materializer::builder(ddl)
+        Materializer::builder(connetto_test_harness::catalog(ddl))
             .build()
             .expect("build materializer"),
         seed,
         auth,
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), ddl)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(ddl),
+        ),
     )
     .with_session(config)
     .build()
@@ -1409,7 +1400,7 @@ async fn a_snapshot_replays_a_transaction_it_missed_that_was_dispatched_before_i
         panic!("expected snapshot begin");
     };
     let mut replica = client_replica();
-    let applier = Materializer::builder(PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build applier");
     let BulkMessage::SnapshotPatch(page) = next_bulk(&mut client).await else {
@@ -1490,7 +1481,7 @@ async fn a_fenced_snapshot_replays_a_missed_delete_as_its_own_patch() {
         panic!("expected snapshot begin");
     };
     let mut replica = client_replica();
-    let applier = Materializer::builder(PG_DDL)
+    let applier = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
         .build()
         .expect("build applier");
     let BulkMessage::SnapshotPatch(page) = next_bulk(&mut client).await else {
@@ -1559,7 +1550,7 @@ async fn a_fenced_snapshot_that_missed_an_unencodable_transaction_is_refused() {
     let missed = stamp(&mut source, &table, 2, "infinity");
     // The value the wire cannot carry, so the fold owes no patch for it and
     // the oplog keeps the event as a marker without a payload.
-    let probe = Materializer::builder(STAMPS_PG)
+    let probe = Materializer::builder(connetto_test_harness::catalog(STAMPS_PG))
         .build()
         .expect("build probe");
     assert!(
@@ -1916,15 +1907,17 @@ async fn pruned_fenced_manager(
     seed: FencedSeed,
 ) -> (Arc<FencedManager>, [PgChangeEvent; 3]) {
     let manager: Arc<FencedManager> = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
         seed,
         RosterAuth::granting("client-a", crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         test_verifier(),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .with_oplog(InMemoryOplog::new(
         OplogConfig::default().with_max_entries(2),

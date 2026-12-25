@@ -158,13 +158,17 @@ async fn a_refusal_the_model_fixes_ends_ingest_instead_of_retrying() {
 
     let fixture = Fixture::acquire().await;
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL).build().expect("materializer"),
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
+            .build()
+            .expect("materializer"),
         EmptySnapshot,
         UnnameableRows,
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(
+            fixture.admin().clone(),
+            connetto_test_harness::catalog(PG_DDL),
+        ),
     )
     .build();
 
@@ -293,18 +297,19 @@ async fn an_auth_outage_retry_folds_the_held_event_once() {
     fixture.exec(PG_DDL).await;
     let pool = fixture.admin().clone();
     let manager = ManagerBuilder::new(
-        Materializer::builder(PG_DDL)
+        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
             .build()
             .expect("materializer"),
-        PgSnapshotSource::from_ddl(pool.clone(), PG_DDL).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(PG_DDL))
+            .expect("snapshot source"),
         FailsFirstSee {
             failed: std::sync::atomic::AtomicBool::new(false),
             naming: None,
         },
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<ConnettoDefaults>(pool, PG_DDL).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(PG_DDL)),
     )
     .build();
     let connect = || {
@@ -376,18 +381,19 @@ async fn an_auth_outage_during_the_refusal_verdict_refuses_once_and_folds_once()
     fixture.exec(STAMPS_PG).await;
     let pool = fixture.admin().clone();
     let manager = ManagerBuilder::new(
-        Materializer::builder(STAMPS_PG)
+        Materializer::builder(connetto_test_harness::catalog(STAMPS_PG))
             .with_read_connector(PgReadConnector::with_session_setup(pool.clone()))
             .build()
             .expect("materializer"),
-        PgSnapshotSource::from_ddl(pool.clone(), STAMPS_PG).expect("snapshot source"),
+        PgSnapshotSource::new(pool.clone(), connetto_test_harness::catalog(STAMPS_PG))
+            .expect("snapshot source"),
         FailsFirstSee {
             failed: std::sync::atomic::AtomicBool::new(false),
             naming: Some("rows"),
         },
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(pool.clone()),
-        pg_write_target::<ConnettoDefaults>(pool, STAMPS_PG).expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(pool, connetto_test_harness::catalog(STAMPS_PG)),
     )
     .build();
     let connect = || {

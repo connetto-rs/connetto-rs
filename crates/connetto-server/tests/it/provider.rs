@@ -17,7 +17,9 @@ use connetto_server::{
     RequestGuard, ResolvedIdentity, RetainedProviderToken, SessionId, TokenAuthority,
     VerifiedLogin,
 };
-use connetto_test_harness::{ConnettoDefaults, Fixture, MOCK_OAUTH_PROVIDER, MockOauth};
+use connetto_test_harness::{
+    ConnettoDefaults, Fixture, MOCK_OAUTH_PROVIDER, MockOauth, loopback_tls_front,
+};
 use openidconnect::core::{
     CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
     CoreRsaPrivateSigningKey,
@@ -27,6 +29,8 @@ use openidconnect::{
     Audience, AuthenticationContextClass, AuthenticationMethodReference, EmptyAdditionalClaims,
     EndUserEmail, IssuerUrl, Nonce, PrivateSigningKey, StandardClaims, SubjectIdentifier,
 };
+use serde_json::json;
+use tokio::net::TcpListener;
 
 const TEST_ISSUER: &str = "https://issuer.example";
 const TEST_CLIENT: &str = "connetto-test-client";
@@ -66,10 +70,9 @@ fn signing_key() -> CoreRsaPrivateSigningKey {
 }
 
 /// A sign-in through the mock identity provider.
-fn origin() -> connetto_server::SessionOrigin<()> {
+fn origin() -> connetto_server::SessionOrigin {
     connetto_server::SessionOrigin {
         provider: MOCK_OAUTH_PROVIDER.to_owned(),
-        description: (),
     }
 }
 
@@ -188,15 +191,12 @@ async fn service_with_real_provider() -> (
     let idp = MockOauth::start().await;
     let provider = GenericOidcProvider::discover(
         idp.oidc_config(MOCK_OAUTH_PROVIDER, CALLBACK),
-        reqwest::Client::new(),
+        idp.http_client(),
     )
     .await
     .expect("discover provider");
     let redirect = provider.begin_login().expect("begin login");
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build http client");
+    let http = idp.http_client();
     let resp = http
         .post(&redirect.authorize_url)
         .form(&[("username", "provider-user")])
@@ -233,6 +233,104 @@ async fn service_with_real_provider() -> (
     )
     .with_registry(Arc::new(registry));
     (authority, service, login, idp, fixture)
+}
+
+/// A provider built from parts refuses an issuer, authorization endpoint or
+/// token endpoint over plain HTTP.
+#[test]
+fn endpoints_built_from_parts_require_https() {
+    for (issuer, authorization, token) in [
+        (
+            "http://issuer.example",
+            "https://issuer.example/auth",
+            "https://issuer.example/token",
+        ),
+        (
+            TEST_ISSUER,
+            "http://issuer.example/auth",
+            "https://issuer.example/token",
+        ),
+        (
+            TEST_ISSUER,
+            "https://issuer.example/auth",
+            "http://issuer.example/token",
+        ),
+    ] {
+        let config =
+            OidcProviderConfig::new("test", TEST_CLIENT, issuer, "https://app.example/callback");
+        let jwks = CoreJsonWebKeySet::new(vec![signing_key().as_verification_key()]);
+        let refused =
+            GenericOidcProvider::from_parts(config, authorization, token, jwks, http()).err();
+        assert!(
+            matches!(&refused, Some(ProviderError::Config(text)) if text == "provider endpoints require HTTPS"),
+            "{issuer}, {authorization} and {token} are refused, got {refused:?}"
+        );
+    }
+}
+
+/// Discovery refuses an HTTPS issuer whose metadata names a plain HTTP
+/// authorization or token endpoint.
+#[tokio::test]
+async fn discovery_refuses_plain_http_endpoints() {
+    for (authorization, token) in [("http", "https"), ("https", "http")] {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stand-in issuer");
+        let at = listener.local_addr().expect("local address");
+        let (front, root) = loopback_tls_front(&at.to_string()).await;
+        let host = front.address();
+        let issuer = format!("https://{host}");
+        let metadata = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{authorization}://{host}/auth"),
+            "token_endpoint": format!("{token}://{host}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        });
+        let routes = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(move || std::future::ready(axum::Json(metadata.clone()))),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get(|| async { axum::Json(json!({ "keys": [] })) }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, routes)
+                .await
+                .expect("serve the stand-in issuer");
+        });
+        let http = reqwest::ClientBuilder::new()
+            .add_root_certificate(reqwest::Certificate::from_pem(&root).expect("the fixture root"))
+            .build()
+            .expect("build http client");
+        let config =
+            OidcProviderConfig::new("test", TEST_CLIENT, issuer, "https://app.example/callback");
+        let refused = GenericOidcProvider::discover(config, http).await.err();
+        assert!(
+            matches!(&refused, Some(ProviderError::Config(text)) if text == "provider endpoints require HTTPS"),
+            "an {authorization} authorization and {token} token endpoint are refused, got {refused:?}"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn discovery_refuses_an_untrusted_provider_certificate() {
+    let identity_provider = MockOauth::start().await;
+    assert!(identity_provider.issuer().starts_with("https://"));
+    let result = GenericOidcProvider::discover(
+        identity_provider.oidc_config(MOCK_OAUTH_PROVIDER, "http://127.0.0.1:1/auth/callback"),
+        reqwest::Client::new(),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "discovery requires the provider certificate authority"
+    );
 }
 
 #[tokio::test]
@@ -402,7 +500,6 @@ async fn expired_session(
     };
     let origin = connetto_server::SessionOrigin {
         provider: provider.to_owned(),
-        description: (),
     };
     let pair = service
         .login_with_provider(&login, origin)

@@ -25,8 +25,8 @@ use diesel_async::{AsyncConnection as _, AsyncPgConnection};
 use crate::abuse::{
     AbuseConfig, Caller, Crossing, Enforcement, EnforcementPolicy, Reaction, Signal,
 };
-use crate::audit::{AuditHook, AuthEvent, AuthOp};
-use crate::ban::{Ban, BanError, BanFuture, BanStore, NewBan};
+use crate::audit::{AuditHook, AuthEvent};
+use crate::ban::{Ban, BanError, BanFuture, BanStore, NewBan, lock_account};
 use crate::reserve::{ReaderGate, ReaderPermit};
 use crate::throttle::{AuthThrottle, ByteThrottle, Counters, HandleThrottle, ThrottleConfig, Tier};
 
@@ -37,17 +37,26 @@ use crate::throttle::{AuthThrottle, ByteThrottle, Counters, HandleThrottle, Thro
 /// [`SessionRevocationHook`](crate::authn::service::SessionRevocationHook) does.
 pub type PersonCloseHook = Arc<dyn Fn(rosetta_uuid::Uuid) + Send + Sync>;
 
-/// Ends a banned identity's sessions inside the ban's own transaction, and
-/// closes them once it commits, so the server ends every session of it
-/// (R105 decision 8). The deployment points it at its auth service.
+/// Finishes the sessions a ban's block ended inside the ban's own transaction,
+/// and closes them once it commits, so the server ends every session of the
+/// banned identity (R105 decision 8). Core's block trigger revokes the
+/// sessions. The deployment points this at its auth service.
 pub trait BannedSessions: Send + Sync {
-    /// End every live session of `user_id` on `transaction`, the ban's,
-    /// answering the sessions ended. An error rolls the ban back.
-    fn end<'a>(
+    /// The live sessions of `user_id` on `transaction`, the ban's.
+    fn live<'a>(
         &'a self,
         transaction: &'a mut AsyncPgConnection,
         user_id: &'a rosetta_uuid::Uuid,
     ) -> BanFuture<'a, Vec<SessionId>>;
+
+    /// The block ended `sessions` of `user_id` on `transaction`, the ban's.
+    /// An error rolls the ban back.
+    fn end<'a>(
+        &'a self,
+        transaction: &'a mut AsyncPgConnection,
+        user_id: &'a rosetta_uuid::Uuid,
+        sessions: &'a [SessionId],
+    ) -> BanFuture<'a, ()>;
 
     /// The ban's transaction committed, with `sessions` of `user_id` ended.
     fn ended(&self, user_id: &rosetta_uuid::Uuid, sessions: &[SessionId]);
@@ -143,9 +152,12 @@ impl BanList {
         self.pool.get().await.map_err(BanError::new)
     }
 
-    /// Write `ban` on an owner connection of its own, ending the identity's
-    /// sessions through `banned` in the same transaction. Answers the
+    /// Write `ban` on an owner connection of its own and finish the sessions
+    /// its block ended through `banned` in the same transaction. Answers the
     /// sessions ended.
+    ///
+    /// The account lock taken first keeps a sign-in from adding a session
+    /// between the two reads of the live sessions.
     async fn impose(
         &self,
         ban: NewBan,
@@ -155,11 +167,20 @@ impl BanList {
         let mut connection = self.connection().await?;
         connection
             .transaction::<_, BanError, _>(async move |connection| {
+                lock_account(connection, &user_id).await?;
+                let Some(banned) = banned else {
+                    self.store.impose(connection, ban).await?;
+                    return Ok(Vec::new());
+                };
+                let before = banned.live(connection, &user_id).await?;
                 self.store.impose(connection, ban).await?;
-                match banned {
-                    Some(banned) => banned.end(connection, &user_id).await,
-                    None => Ok(Vec::new()),
-                }
+                let after = banned.live(connection, &user_id).await?;
+                let ended = before
+                    .into_iter()
+                    .filter(|session| !after.contains(session))
+                    .collect::<Vec<_>>();
+                banned.end(connection, &user_id, &ended).await?;
+                Ok(ended)
             })
             .await
     }
@@ -168,10 +189,9 @@ impl BanList {
 /// Owns every counter connetto keeps about a caller.
 ///
 /// Built before the session manager and the auth service and handed to both.
-/// The ban list, the enforcement policy and the audit sink are all optional:
-/// without a ban list connetto has no table to write, since the table is the
-/// deployment's and connetto emits no DDL, so a crossing is logged and nothing
-/// else. The per-connection close needs no table and works regardless.
+/// The ban list, the enforcement policy and the audit sink are all optional.
+/// Without a ban list a crossing is logged and nothing else. The
+/// per-connection close needs no table and works regardless.
 pub struct RequestGuard {
     handles: HandleThrottle,
     auth: AuthThrottle,
@@ -292,7 +312,8 @@ impl RequestGuard {
         crate::reexec::ReadBudget::new(self.handles.reexec_timeout())
     }
 
-    /// Attach the audit sink, once, so an impose and a lift reach `auth_events`.
+    /// Attach the audit sink, once, for the access changes the session
+    /// manager records.
     ///
     /// A second call is ignored, matching the sink on
     /// [`AuthService`](crate::AuthService).
@@ -458,11 +479,12 @@ impl RequestGuard {
         self.bans.as_ref().map(|bans| &*bans.store)
     }
 
-    /// Lift the ban on `user_id`, recording it, and report whether there was one.
+    /// Lift the ban on `user_id` and report whether there was one.
     ///
-    /// The only way a ban ends with a trace. An expiry that passes stops
-    /// applying immediately and leaves its row behind, so a deployment wanting
-    /// rows cleared schedules its own task calling this.
+    /// The only way a ban ends with a trace, which core records as
+    /// `ban_lifted`. An expiry that passes stops applying immediately and
+    /// leaves its row behind, so a deployment wanting rows cleared schedules
+    /// its own task calling this.
     ///
     /// # Errors
     ///
@@ -472,21 +494,11 @@ impl RequestGuard {
             return Ok(false);
         };
         let mut connection = bans.connection().await?;
-        let Some(ban) = bans.store.check(&mut connection, user_id).await? else {
-            return Ok(false);
-        };
-        if !bans.store.lift(&mut connection, user_id).await? {
-            return Ok(false);
+        let lifted = bans.store.lift(&mut connection, user_id).await?;
+        if lifted {
+            tracing::info!(user = %user_id, "ban lifted");
         }
-        tracing::info!(user = %user_id, reason = %ban.reason, "ban lifted");
-        if let Some(audit) = self.audit.get() {
-            audit(AuthEvent::new(
-                ban.session,
-                Some(*user_id),
-                AuthOp::BanLifted,
-            ));
-        }
-        Ok(true)
+        Ok(lifted)
     }
 
     /// The account `session` belongs to, when this process has seen it succeed.
@@ -602,7 +614,6 @@ impl RequestGuard {
             return;
         };
         let policy = self.enforcement.clone();
-        let audit = self.audit.get().cloned();
         let close = self.close.get().cloned();
         let banned = self.banned.get().cloned();
         tokio::spawn(async move {
@@ -649,13 +660,6 @@ impl RequestGuard {
                 permanent = ttl.is_none(),
                 "identity banned"
             );
-            if let Some(audit) = audit {
-                audit(AuthEvent::new(
-                    crossing.session,
-                    Some(crossing.user_id),
-                    AuthOp::Banned,
-                ));
-            }
             if let Some(banned) = banned {
                 banned.ended(&crossing.user_id, &ended);
             }

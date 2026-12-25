@@ -82,7 +82,7 @@ async fn server(fixture: &Fixture) -> Server {
             PG_DDL,
             POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
-            "GRANT connetto_sync_service TO app_writer",
+            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
             "GRANT SELECT ON folders TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app_writer",
         ])
@@ -98,7 +98,8 @@ async fn server(fixture: &Fixture) -> Server {
     // inside `spawn_server` (R77 decision 11).
     let engine_ddl = engine_ddl(PG_DDL);
     let snapshot =
-        PgSnapshotSource::from_ddl(writer.clone(), &engine_ddl).expect("snapshot source");
+        PgSnapshotSource::new(writer.clone(), connetto_test_harness::catalog(&engine_ddl))
+            .expect("snapshot source");
     let auth = super::support::shipped_auth(fixture, PG_DDL, POLICIES).await;
     spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())

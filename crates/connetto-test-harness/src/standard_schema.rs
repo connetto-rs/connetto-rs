@@ -140,37 +140,246 @@ impl Organization<'_> {
     }
 }
 
-/// `privileged/install.sql` for the publication `publication` and the schema
-/// major `major`, its `psql` variables substituted, run in one transaction.
+/// Run `privileged/install.sql` for the publication `publication` and the
+/// schema major `major` in one transaction, as a superuser.
 ///
 /// # Panics
 ///
-/// When the file holds `psql` syntax beyond its two variables and
-/// `ON_ERROR_STOP`, which the substitution would pass on unread.
-#[must_use]
-pub fn install(publication: &str, major: u32) -> String {
-    let text = document!("layer_install.sql");
-    let mut sql = String::with_capacity(text.len() + 16);
-    sql.push_str("BEGIN;\n");
-    for line in text.lines() {
-        if line.starts_with('\\') {
-            assert_eq!(
-                line, "\\set ON_ERROR_STOP 1",
-                "install.sql holds a psql command the harness does not run"
+/// When a statement fails or the script holds `psql` syntax this runner does
+/// not run.
+pub async fn install(pool: &Pool<AsyncPgConnection>, publication: &str, major: u32) {
+    run_script(
+        pool,
+        "install.sql",
+        &[("publication", publication), ("major", &major.to_string())],
+    )
+    .await;
+}
+
+/// Run `privileged/add-major.sql`, creating the partitions of schema major
+/// `major`, in one transaction, as a superuser.
+///
+/// # Panics
+///
+/// When a statement fails.
+pub async fn add_major(pool: &Pool<AsyncPgConnection>, major: u32) {
+    run_script(pool, "add-major.sql", &[("major", &major.to_string())]).await;
+}
+
+/// Run `privileged/drop-major.sql`, dropping the partitions of schema major
+/// `major` it finds, in one transaction, as a superuser.
+///
+/// # Panics
+///
+/// When a statement fails.
+pub async fn drop_major(pool: &Pool<AsyncPgConnection>, major: u32) {
+    run_script(pool, "drop-major.sql", &[("major", &major.to_string())]).await;
+}
+
+/// The embedded privileged script at `path`, relative to `privileged/`.
+fn privileged(path: &str) -> &'static str {
+    match path {
+        "install.sql" => document!("privileged/install.sql"),
+        "add-major.sql" => document!("privileged/add-major.sql"),
+        "drop-major.sql" => document!("privileged/drop-major.sql"),
+        other => panic!("privileged/{other} is not embedded"),
+    }
+}
+
+/// The lines of the privileged script `path`, each `\ir` replaced by the
+/// lines of the script it names relative to the including script.
+fn expanded(path: &str, lines: &mut Vec<&'static str>) {
+    let directory = std::path::Path::new(path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    for line in privileged(path).lines() {
+        if let Some(included) = line.strip_prefix("\\ir ") {
+            let included = directory.join(included.trim());
+            expanded(
+                included
+                    .to_str()
+                    .unwrap_or_else(|| panic!("include {} is no UTF-8 path", included.display())),
+                lines,
             );
+        } else {
+            lines.push(line);
+        }
+    }
+}
+
+/// Whether `value` is a `psql` boolean that reads true.
+fn psql_true(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => true,
+        "f" | "false" | "n" | "no" | "off" | "0" => false,
+        other => panic!("{other} is no psql boolean"),
+    }
+}
+
+/// `text` with each `:name`, `:'name'` and `:"name"` of a set variable
+/// substituted as `psql` does outside quoted strings.
+fn interpolated(text: &str, variables: &std::collections::BTreeMap<String, String>) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut quoted = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '\'' {
+            quoted = !quoted;
+        }
+        let colon = character == ':'
+            && !quoted
+            && characters.get(index + 1) != Some(&':')
+            && (index == 0 || characters[index - 1] != ':');
+        if colon {
+            let quote = characters
+                .get(index + 1)
+                .copied()
+                .filter(|next| *next == '\'' || *next == '"');
+            let start = index + 1 + usize::from(quote.is_some());
+            let mut end = start;
+            while characters
+                .get(end)
+                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
+            {
+                end += 1;
+            }
+            let name: String = characters[start..end].iter().collect();
+            let closed = quote.is_none_or(|quote| characters.get(end) == Some(&quote));
+            if end > start && closed {
+                if let Some(value) = variables.get(&name) {
+                    match quote {
+                        Some('\'') => {
+                            out.push('\'');
+                            out.push_str(&value.replace('\'', "''"));
+                            out.push('\'');
+                        }
+                        Some(_) => {
+                            out.push('"');
+                            out.push_str(&value.replace('"', "\"\""));
+                            out.push('"');
+                        }
+                        None => out.push_str(value),
+                    }
+                    index = end + usize::from(quote.is_some());
+                    continue;
+                }
+                assert!(
+                    quote.is_none(),
+                    "the script reads the unset psql variable {name}"
+                );
+            }
+        }
+        out.push(character);
+        index += 1;
+    }
+    out
+}
+
+/// Run the privileged script `path` in one transaction with `variables` set,
+/// following `\ir`, `\set`, `\gset`, `\if`, `\elif`, `\else` and `\endif` as
+/// `psql` does.
+///
+/// # Panics
+///
+/// When a statement fails or the script holds another `psql` command.
+async fn run_script(pool: &Pool<AsyncPgConnection>, path: &str, variables: &[(&str, &str)]) {
+    let mut lines = Vec::new();
+    expanded(path, &mut lines);
+    let mut variables: std::collections::BTreeMap<String, String> = variables
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    let mut conn = pool.get().await.expect("admin connection");
+    conn.batch_execute("BEGIN").await.expect("begin the script");
+    // Each open `\if` as whether its branch runs and whether one already ran.
+    let mut branches: Vec<(bool, bool)> = Vec::new();
+    let mut pending = String::new();
+    for line in lines {
+        let active = branches.iter().all(|(running, _)| *running);
+        let Some(command) = line.strip_prefix('\\') else {
+            if !active {
+                continue;
+            }
+            if let Some(query) = line.strip_suffix(" \\gset") {
+                assert!(
+                    pending.trim().is_empty(),
+                    "privileged/{path} sets variables from a query spanning lines"
+                );
+                // The scripts read one boolean, `SELECT <expression> AS <variable>`.
+                let (expression, variable) = query
+                    .strip_prefix("SELECT ")
+                    .and_then(|selected| selected.rsplit_once(" AS "))
+                    .unwrap_or_else(|| panic!("privileged/{path} sets variables from {query}"));
+                let value = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                    &interpolated(expression, &variables),
+                ))
+                .get_result::<bool>(&mut *conn)
+                .await
+                .unwrap_or_else(|err| panic!("privileged/{path}: {query}: {err}"));
+                variables.insert(
+                    variable.trim().to_owned(),
+                    if value { "t" } else { "f" }.to_owned(),
+                );
+                continue;
+            }
+            pending.push_str(&interpolated(line, &variables));
+            pending.push('\n');
+            continue;
+        };
+        let (name, argument) = command.split_once(' ').unwrap_or((command, ""));
+        match name {
+            "if" => {
+                let taken = active && psql_true(&interpolated(argument, &variables));
+                branches.push((taken, taken));
+                continue;
+            }
+            "elif" | "else" => {
+                let enclosing = branches.len().saturating_sub(1);
+                let parent = branches[..enclosing].iter().all(|(running, _)| *running);
+                let (running, ran) = branches.last_mut().expect("\\elif or \\else inside \\if");
+                let holds = name == "else" || psql_true(&interpolated(argument, &variables));
+                *running = parent && !*ran && holds;
+                *ran |= *running;
+                continue;
+            }
+            "endif" => {
+                branches.pop().expect("\\endif closes an \\if");
+                continue;
+            }
+            _ => {}
+        }
+        if !active {
             continue;
         }
-        sql.push_str(
-            &line
-                .replace(":\"publication\"", &format!("\"{publication}\""))
-                .replace(":'major'", &format!("'{major}'")),
-        );
-        sql.push('\n');
+        if !pending.trim().is_empty() {
+            conn.batch_execute(&pending)
+                .await
+                .unwrap_or_else(|err| panic!("privileged/{path}: {pending}: {err}"));
+        }
+        pending.clear();
+        match name {
+            "set" if argument == "ON_ERROR_STOP 1" => {}
+            "set" => {
+                let (variable, value) = argument.split_once(' ').unwrap_or((argument, ""));
+                let value: String = value
+                    .split_whitespace()
+                    .map(|token| interpolated(token, &variables))
+                    .collect();
+                variables.insert(variable.to_owned(), value);
+            }
+            other => panic!("privileged/{path} runs the psql command \\{other}"),
+        }
     }
-    assert!(
-        !sql.contains(":\"") && !sql.contains(":'"),
-        "install.sql holds a psql variable the harness does not substitute"
-    );
-    sql.push_str("COMMIT;\n");
-    sql
+    assert!(branches.is_empty(), "privileged/{path} leaves an \\if open");
+    if !pending.trim().is_empty() {
+        conn.batch_execute(&pending)
+            .await
+            .unwrap_or_else(|err| panic!("privileged/{path}: {pending}: {err}"));
+    }
+    conn.batch_execute("COMMIT")
+        .await
+        .expect("commit the script");
 }

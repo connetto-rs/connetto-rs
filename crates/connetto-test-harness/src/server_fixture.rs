@@ -1,5 +1,6 @@
 //! Shared server documents, database setup and login fixtures.
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
 
@@ -7,7 +8,6 @@ use diesel::QueryableByName;
 use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use openidconnect::reqwest;
 use tempfile::TempDir;
 
 use crate::{Fixture, MOCK_OAUTH_PROVIDER, provision_cap_policies};
@@ -79,11 +79,44 @@ impl Authorization {
         }
     }
 
-    /// The policy document as a server setting.
+    /// The policy document.
     #[must_use]
-    pub fn env_pairs(&self) -> [(&str, &str); 1] {
-        [("CONNETTO_PG_POLICIES", self.policies.as_str())]
+    pub fn policies(&self) -> &str {
+        &self.policies
     }
+}
+
+/// A file holding the artifact of `schema` and `policies` over the fixture's
+/// roles, as a server and its clients read it from `CONNETTO_ARTIFACT_FILE`.
+///
+/// The file is named by the artifact's version and stays in the target
+/// directory, where the processes of a run share it.
+///
+/// # Panics
+///
+/// When the documents do not translate or the file cannot be written, both
+/// setup failures.
+#[must_use]
+pub fn artifact_file(schema: &str, policies: &str) -> PathBuf {
+    let artifact = crate::artifact::<crate::ConnettoDefaults>(connetto_translate::Documents::new(
+        schema,
+        policies,
+        crate::FIXTURE_ROLES,
+        crate::FIXTURE_READER,
+    ))
+    .expect("the fixture's documents translate");
+    let directory = crate::stack::target_dir()
+        .expect("the target directory resolves")
+        .join("test-artifacts");
+    std::fs::create_dir_all(&directory).expect("a directory for the artifacts");
+    let path = directory.join(format!("{}.artifact", artifact.version()));
+    // Renamed into place, so a process reading the file never sees half of it.
+    let mut staged = tempfile::NamedTempFile::new_in(&directory).expect("a staging file");
+    std::io::Write::write_all(&mut staged, &artifact.to_bytes()).expect("the artifact writes");
+    staged
+        .persist(&path)
+        .expect("the artifact moves into place");
+    path
 }
 
 /// Run a single DDL/DML statement in its own transaction (autocommit).
@@ -184,10 +217,7 @@ pub fn signing_keys(dir: &TempDir) -> (String, String) {
 ///
 /// When any step of the dance fails or answers other than a redirect.
 pub async fn token_body(auth_base: &str, subject: &str) -> serde_json::Value {
-    let agent = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build token-mint HTTP client");
+    let agent = crate::mock_oauth_http_client();
 
     let login = agent
         .get(format!("{auth_base}/auth/login"))

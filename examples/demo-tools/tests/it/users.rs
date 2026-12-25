@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use connetto_demo_tools::users::profiles;
+use connetto_schema::users;
 use connetto_server::deterministic_uuid;
 use connetto_test_harness::server_fixture::mint_tokens;
 use connetto_test_harness::stack::{DEMO_DEPLOYMENT, provision, spawn_server};
@@ -94,7 +95,15 @@ async fn a_sign_in_registers_its_account_once_and_teammates_read_it() {
     assert_eq!(rows, expected, "one row per account, named by its subject");
     drop(connection);
 
-    let namespace = connetto_test_harness::ids::user(&format!("namespace:{alice}")).to_string();
+    let mut connection = provisioned.fixture.admin().get().await.expect("the owner");
+    let namespace: rosetta_uuid::Uuid = users::table
+        .find(alice)
+        .select(users::owned_namespace_id)
+        .first(&mut connection)
+        .await
+        .expect("alice's namespace");
+    drop(connection);
+    let namespace = namespace.to_string();
     let organization_id = connetto_test_harness::ids::user("profile-test-organization").to_string();
     let crew_team = connetto_test_harness::ids::user("crew").to_string();
     let solo_team = connetto_test_harness::ids::user("solo").to_string();

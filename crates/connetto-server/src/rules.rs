@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use connetto_core::auth::{CapabilityKey, KindRoles};
+use connetto_core::auth::{CapabilityKey, KindRoles, UnsetSettings};
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use sha2::{Digest, Sha256};
@@ -12,34 +12,22 @@ use sql_traits::structs::{Deployment, TargetName};
 use subql::backend::{Backend, Postgres};
 use subql::drift::TableRules;
 use subql::visibility::JudgeError;
-use subql::{ParserDB, TableId};
+use subql::{PgDieselDatabase, TableId};
 
 use crate::auth::Authorization;
-use crate::schema::ConnettoSchema;
-
-/// The database read by the PostgreSQL drift reader.
-pub type LiveDatabase = <subql::drift::PgLiveCatalog as subql::drift::LiveCatalog>::Database;
 
 /// The access rules of each table a database holds, by catalog identity.
 pub type RulesByTable = BTreeMap<TableId, TableRules>;
 
 /// One read of the live database and the access rules it answered for each table.
 pub(crate) struct LiveRead {
-    pub(crate) database: Arc<LiveDatabase>,
+    pub(crate) database: Arc<PgDieselDatabase>,
     pub(crate) tables: RulesByTable,
 }
 
 impl LiveRead {
-    /// The read of one load of every catalog table, whose rules the load already answered.
-    pub(crate) fn of(live: &subql::LiveRules<LiveDatabase>) -> Self {
-        Self {
-            database: Arc::clone(live.database()),
-            tables: live.rules().clone(),
-        }
-    }
-
     /// The read of `database`, answering the rules of each `catalog` table from it.
-    pub(crate) fn reading(catalog: &ParserDB, database: Arc<LiveDatabase>) -> Self {
+    pub(crate) fn reading(catalog: &PgDieselDatabase, database: Arc<PgDieselDatabase>) -> Self {
         let tables = rules_by_table(catalog, database.as_ref());
         Self { database, tables }
     }
@@ -58,44 +46,38 @@ pub enum SetupError {
 
 /// A policy generation under the served catalog's identifiers.
 pub struct Rules {
-    catalog: Arc<ParserDB>,
+    catalog: Arc<PgDieselDatabase>,
     deployment: Deployment,
-    database: Option<Arc<LiveDatabase>>,
+    database: Arc<PgDieselDatabase>,
 }
 
 impl Rules {
-    /// Resolve the served policy generation, which [`Authorization::new`]
-    /// plans.
+    /// The policy generation `declared` holds, under the identifiers of
+    /// `catalog`, the served one, and the roles and settings the deployment
+    /// declares, which [`Authorization::new`] plans.
     ///
     /// # Errors
     /// Returns a catalog refusal.
-    pub fn of<Key: CapabilityKey, D: ConnettoSchema>(
-        documents: connetto_translate::Documents<'_>,
-        devices: bool,
+    pub fn of<Key: CapabilityKey>(
+        catalog: Arc<PgDieselDatabase>,
+        declared: Arc<PgDieselDatabase>,
+        reader_role: &str,
+        kind_roles: &KindRoles,
+        unset: UnsetSettings,
     ) -> Result<Self, SetupError> {
-        let sql = crate::schema::catalog::<D>(documents, devices)
+        let deployment = connetto_translate::deployment::<Key>(reader_role, kind_roles, unset)
             .map_err(|error| SetupError::Catalog(error.to_string()))?;
-        let catalog = Arc::new(
-            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &sql)
-                .map_err(|error| SetupError::Catalog(error.to_string()))?,
-        );
-        let deployment = connetto_translate::deployment::<Key>(
-            documents.reader_role(),
-            documents.kind_roles(),
-            documents.unset_settings(),
-        )
-        .map_err(|error| SetupError::Catalog(error.to_string()))?;
-        warn_outside_policies(&catalog, documents.kind_roles());
+        warn_outside_policies(&declared, kind_roles);
         Ok(Self {
             catalog,
             deployment,
-            database: None,
+            database: declared,
         })
     }
 
     /// The served table and column numbering.
     #[must_use]
-    pub fn catalog_arc(&self) -> Arc<ParserDB> {
+    pub fn catalog_arc(&self) -> Arc<PgDieselDatabase> {
         Arc::clone(&self.catalog)
     }
 
@@ -105,18 +87,19 @@ impl Rules {
         &self.deployment
     }
 
-    pub(crate) fn live_database(&self) -> Option<Arc<LiveDatabase>> {
-        self.database.clone()
+    /// The database the policies are read from, the declared or the live one.
+    pub(crate) fn database(&self) -> Arc<PgDieselDatabase> {
+        Arc::clone(&self.database)
     }
 
     /// The live rules under the served identifiers, which
     /// [`Authorization::new`] plans.
     #[must_use]
-    pub fn follow(&self, database: Arc<LiveDatabase>) -> Self {
+    pub fn follow(&self, database: Arc<PgDieselDatabase>) -> Self {
         Self {
             catalog: Arc::clone(&self.catalog),
             deployment: self.deployment.clone(),
-            database: Some(database),
+            database,
         }
     }
 
@@ -131,9 +114,10 @@ impl Rules {
         fingerprints(&self.catalog, tables)
     }
 
-    /// The access rules the documents declare for each served table.
-    fn document_rules(&self) -> RulesByTable {
-        rules_by_table(&self.catalog, self.catalog.as_ref())
+    /// The access rules this generation's database holds for each served
+    /// table.
+    fn tables(&self) -> RulesByTable {
+        rules_by_table(&self.catalog, &self.database)
     }
 }
 
@@ -154,7 +138,7 @@ pub trait RulesFollower: Send + Sync {
     /// Returns a catalog or policy refusal.
     fn translate(
         &self,
-        database: Arc<LiveDatabase>,
+        database: Arc<PgDieselDatabase>,
         changed: &[String],
     ) -> Result<(Rules, Box<dyn RulesSwap>), SetupError>;
     /// Remember the installed generation and the rules of each table it was translated from.
@@ -190,13 +174,13 @@ impl Coordinator {
 /// The rules and refusals a boot settles before delivery.
 pub(crate) enum BootRules {
     Followed {
-        database: Arc<LiveDatabase>,
+        database: Arc<PgDieselDatabase>,
         fingerprints: BTreeMap<String, String>,
         documents: BTreeMap<String, String>,
     },
     Unplannable {
         changed: Vec<String>,
-        database: Arc<LiveDatabase>,
+        database: Arc<PgDieselDatabase>,
     },
 }
 
@@ -211,7 +195,7 @@ impl BootRules {
     ) -> Result<(Rules, Authorization, RulesByTable, Self), SetupError> {
         let LiveRead { database, tables } = read;
         let followed = documents.follow(Arc::clone(&database));
-        let declared = documents.document_rules();
+        let declared = documents.tables();
         match Authorization::new(&followed, pool.clone()) {
             Ok(auth) => {
                 let boot = Self::Followed {
@@ -258,7 +242,7 @@ impl RulesFollower for Coordinator {
 
     fn translate(
         &self,
-        database: Arc<LiveDatabase>,
+        database: Arc<PgDieselDatabase>,
         _changed: &[String],
     ) -> Result<(Rules, Box<dyn RulesSwap>), SetupError> {
         let rules = self
@@ -292,25 +276,37 @@ fn target(table: &impl TableLike) -> TargetName<'_> {
         None => target,
     }
 }
+
+/// The `database` table the name of `table`, a table of another catalog,
+/// resolves to.
+pub(crate) fn named_like<'db>(
+    table: &<PgDieselDatabase as DatabaseLike>::Table,
+    database: &'db PgDieselDatabase,
+) -> Option<&'db <PgDieselDatabase as DatabaseLike>::Table> {
+    database
+        .resolve_target_table(
+            target(table),
+            <Postgres as Backend>::WRITTEN_TABLE_NAME_CASE,
+        )
+        .ok()
+        .flatten()
+}
 /// The rules `database` holds for each `catalog` table it resolves.
-fn rules_by_table<Database: DatabaseLike>(catalog: &ParserDB, database: &Database) -> RulesByTable {
+fn rules_by_table(catalog: &PgDieselDatabase, database: &PgDieselDatabase) -> RulesByTable {
     (0..)
         .zip(catalog.tables())
         .filter_map(|(id, table)| {
-            database
-                .resolve_target_table(
-                    target(table),
-                    <Postgres as Backend>::WRITTEN_TABLE_NAME_CASE,
-                )
-                .ok()
-                .flatten()
-                .map(|found| (id, TableRules::of(found, database)))
+            named_like(table, database).map(|found| (id, TableRules::of(found, database)))
         })
         .collect()
 }
 
 /// The names of the `catalog` tables whose rules differ between `baseline` and `live`.
-fn changed_tables(catalog: &ParserDB, baseline: &RulesByTable, live: &RulesByTable) -> Vec<String> {
+fn changed_tables(
+    catalog: &PgDieselDatabase,
+    baseline: &RulesByTable,
+    live: &RulesByTable,
+) -> Vec<String> {
     (0..)
         .zip(catalog.tables())
         .filter(|(id, _)| baseline.get(id) != live.get(id))
@@ -319,7 +315,7 @@ fn changed_tables(catalog: &ParserDB, baseline: &RulesByTable, live: &RulesByTab
 }
 
 fn fingerprints(
-    served: &ParserDB,
+    served: &PgDieselDatabase,
     tables: &RulesByTable,
 ) -> Result<BTreeMap<String, String>, SetupError> {
     (0..)
@@ -342,7 +338,7 @@ fn fingerprints(
         .collect()
 }
 
-fn warn_outside_policies(catalog: &ParserDB, kind_roles: &KindRoles) {
+fn warn_outside_policies(catalog: &PgDieselDatabase, kind_roles: &KindRoles) {
     use sql_traits::prelude::{DatabaseLike as _, PolicyLike as _};
 
     let roles: Vec<_> = kind_roles
@@ -354,13 +350,13 @@ fn warn_outside_policies(catalog: &ParserDB, kind_roles: &KindRoles) {
             .iter()
             .any(|role| policy.applies_to_role(role, catalog))
     }) {
+        let table = policy.table().table_name();
         tracing::warn!(
             subject = %policy.name(),
-            table = %policy.table_name,
-            "policy {} on table {} applies to no role connetto acts as, so it serves none of \
+            table = %table,
+            "policy {} on table {table} applies to no role connetto acts as, so it serves none of \
              connetto's callers and the model and the replica leave it out",
             policy.name(),
-            policy.table_name,
         );
     }
 }
@@ -383,11 +379,14 @@ pub fn changed_fingerprints(
 #[cfg(test)]
 mod tests {
     use super::{changed_tables, rules_by_table};
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::ParserDB;
+    use subql::PgDieselDatabase;
 
     /// The `catalog` tables whose rules `baseline` and `live` answer differently.
-    fn changed(catalog: &ParserDB, baseline: &ParserDB, live: &ParserDB) -> Vec<String> {
+    fn changed(
+        catalog: &PgDieselDatabase,
+        baseline: &PgDieselDatabase,
+        live: &PgDieselDatabase,
+    ) -> Vec<String> {
         changed_tables(
             catalog,
             &rules_by_table(catalog, baseline),
@@ -415,36 +414,52 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_rules_have_no_changed_tables() {
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+    fn two_kinds_acting_as_one_role_are_refused() {
+        use connetto_core::KindRoles;
+        use connetto_core::auth::{CallerKind, UnsetSettings};
+
+        let catalog =
+            connetto_test_harness::catalog("CREATE TABLE items (id INTEGER PRIMARY KEY);");
+        let shared = KindRoles::defaults().clone().with_role(
+            CallerKind::Bot,
+            KindRoles::defaults().role(CallerKind::Authenticated),
+        );
+        let refused = super::Rules::of::<String>(
+            std::sync::Arc::clone(&catalog),
+            catalog,
+            "reader",
+            &shared,
+            UnsetSettings::ALWAYS_BOUND,
         )
-        .expect("catalog");
+        .err()
+        .expect("one role for two kinds is refused");
+        assert!(
+            matches!(refused, super::SetupError::Catalog(_)),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn unchanged_rules_have_no_changed_tables() {
+        let catalog =
+            connetto_test_harness::catalog("CREATE TABLE items (id INTEGER PRIMARY KEY);");
         assert_eq!(changed(&catalog, &catalog, &catalog), Vec::<String>::new());
     }
 
     #[test]
     fn policy_change_names_only_its_served_table() {
         let documents = "CREATE ROLE reader; CREATE TABLE items (id INTEGER PRIMARY KEY); CREATE TABLE other (id INTEGER PRIMARY KEY); ALTER TABLE items ENABLE ROW LEVEL SECURITY; CREATE POLICY visible ON items TO reader USING (id > 1);";
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, documents).expect("catalog");
-        let live = ParserDB::parse(
-            &PostgreSqlDialect {},
-            &documents.replace("id > 1", "id > 2"),
-        )
-        .expect("live catalog");
+        let catalog = connetto_test_harness::catalog(documents);
+        let live = connetto_test_harness::catalog(&documents.replace("id > 1", "id > 2"));
         assert_eq!(changed(&catalog, &catalog, &live), vec!["items"]);
         assert_eq!(changed(&catalog, &live, &live), Vec::<String>::new());
     }
 
     #[test]
     fn missing_live_table_is_changed() {
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE items (id INTEGER PRIMARY KEY);",
-        )
-        .expect("catalog");
-        let live = ParserDB::parse(&PostgreSqlDialect {}, "").expect("live catalog");
+        let catalog =
+            connetto_test_harness::catalog("CREATE TABLE items (id INTEGER PRIMARY KEY);");
+        let live = connetto_test_harness::catalog("");
         assert_eq!(changed(&catalog, &catalog, &live), vec!["items"]);
     }
 }

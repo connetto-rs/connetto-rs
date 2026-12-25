@@ -29,12 +29,11 @@ use connetto_server::{
     AuthConfig, Authorization, CapabilityIssuer, Materializer, PgSnapshotSource, RowSource,
     ShareError, ShareLevel, SnapshotSource, SourceRow, TokenAuthority,
 };
-use connetto_test_harness::{Fixture, RosterAuth, WITHHELD_ID, pool_for, with_user};
+use connetto_test_harness::{Fixture, RosterAuth, WITHHELD_ID, catalog, pool_for, with_user};
 use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl as AsyncRunQueryDsl};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres as PgValues, Value};
 use subql::catalog_helpers;
 use subql::testing::TestEvent;
@@ -62,14 +61,13 @@ CREATE POLICY shares_insert ON paper_shares FOR INSERT WITH CHECK (
 CREATE POLICY shares_delete ON paper_shares FOR DELETE USING (true);";
 
 fn rules() -> connetto_server::rules::Rules {
-    connetto_server::rules::Rules::of::<String, connetto_test_harness::ConnettoDefaults>(
+    connetto_test_harness::document_rules::<connetto_test_harness::ConnettoDefaults>(
         connetto_translate::Documents::new(
             CATALOG_DDL,
             POLICIES,
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
         ),
-        true,
     )
     .expect("fixture rules")
 }
@@ -190,7 +188,7 @@ const PAPERS: [(i32, &str, &str); 3] = [
 async fn visible_on_change_path(auth: &Authorization<String>, caller: &Principal) -> Vec<i32> {
     let rules = rules();
     let catalog = rules.catalog_arc();
-    let table = catalog_helpers::table_id::<PgValues, _>(catalog.as_ref(), "papers")
+    let table = catalog_helpers::table_id::<PgValues>(catalog.as_ref(), "papers")
         .expect("papers is in the catalog");
     let watchers = [watchers().watcher(Arc::new(caller.clone()))];
     let mut verdicts = Vec::new();
@@ -237,7 +235,7 @@ async fn visible_in_snapshot(source: &PgSnapshotSource, caller: &Principal) -> V
     let mut replica = SqliteConnection::establish(":memory:").expect("open replica");
     diesel::RunQueryDsl::execute(sql_query(REPLICA_DDL), &mut replica).expect("replica ddl");
     let compressed = zstd::encode_all(page.patchset.as_slice(), 3).expect("compress");
-    Materializer::builder(CATALOG_DDL)
+    Materializer::builder(catalog(CATALOG_DDL))
         .build()
         .expect("applier")
         .apply_diffset(&compressed, &mut replica)
@@ -254,9 +252,11 @@ async fn a_capability_grants_exactly_its_relations_and_nothing_else() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
     let auth = authorization(reader.clone());
-    let source =
-        PgSnapshotSource::from_ddl(reader, &connetto_test_harness::engine_ddl(CATALOG_DDL))
-            .expect("build snapshot source");
+    let source = PgSnapshotSource::new(
+        reader,
+        catalog(&connetto_test_harness::engine_ddl(CATALOG_DDL)),
+    )
+    .expect("build snapshot source");
 
     // No identity and no key: the deployment's policy shows a stranger nothing.
     let stranger = caller(None, &[]);
@@ -291,9 +291,11 @@ async fn a_signed_in_caller_holding_a_key_sees_exactly_the_union() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
     let auth = authorization(reader.clone());
-    let source =
-        PgSnapshotSource::from_ddl(reader, &connetto_test_harness::engine_ddl(CATALOG_DDL))
-            .expect("build snapshot source");
+    let source = PgSnapshotSource::new(
+        reader,
+        catalog(&connetto_test_harness::engine_ddl(CATALOG_DDL)),
+    )
+    .expect("build snapshot source");
 
     // Alice alone sees her own paper.
     let alone = caller(Some("alice"), &[]);
@@ -317,9 +319,9 @@ async fn deleting_the_relation_removes_the_access() {
     let fixture = Fixture::acquire().await;
     let reader = setup(&fixture).await;
     let auth = authorization(reader.clone());
-    let source = PgSnapshotSource::from_ddl(
+    let source = PgSnapshotSource::new(
         reader.clone(),
-        &connetto_test_harness::engine_ddl(CATALOG_DDL),
+        catalog(&connetto_test_harness::engine_ddl(CATALOG_DDL)),
     )
     .expect("build source");
     let bearer = caller(None, &[SHARED_KEY]);
@@ -355,7 +357,7 @@ async fn a_caller_cannot_mint_a_capability_over_a_resource_it_cannot_read() {
     let reader = setup(&fixture).await;
     let auth = Arc::new(authorization(reader.clone()));
     let ddl = connetto_test_harness::engine_ddl(CATALOG_DDL);
-    let rows = Arc::new(PgSnapshotSource::from_ddl(reader, &ddl).expect("build snapshot source"));
+    let rows = Arc::new(PgSnapshotSource::new(reader, catalog(&ddl)).expect("snapshot source"));
     let authority = Arc::new(TokenAuthority::generate(&AuthConfig::default()).expect("keypair"));
     // Every successful mint is recorded, every refusal is not. The refusals
     // below are authorization denials, which go to the log by the split in
@@ -536,9 +538,8 @@ async fn an_expired_capability_is_refused() {
 
 /// The catalog of the row sources below, whose rows no array column decodes
 /// against.
-static NO_TABLES: std::sync::LazyLock<subql::ParserDB> = std::sync::LazyLock::new(|| {
-    subql::ParserDB::parse(&PostgreSqlDialect {}, "").expect("the empty catalog parses")
-});
+static NO_TABLES: std::sync::LazyLock<Arc<subql::PgDieselDatabase>> =
+    std::sync::LazyLock::new(|| catalog(""));
 
 /// A row source that always finds the row, so the lifetime assertions need no
 /// database.
@@ -546,9 +547,8 @@ struct AlwaysFound;
 
 impl RowSource for AlwaysFound {
     type Error = std::convert::Infallible;
-    type Catalog = subql::ParserDB;
 
-    fn catalog(&self) -> &subql::ParserDB {
+    fn catalog(&self) -> &subql::PgDieselDatabase {
         &NO_TABLES
     }
 
@@ -576,9 +576,8 @@ struct FixedRow(i64);
 
 impl RowSource for FixedRow {
     type Error = std::convert::Infallible;
-    type Catalog = subql::ParserDB;
 
-    fn catalog(&self) -> &subql::ParserDB {
+    fn catalog(&self) -> &subql::PgDieselDatabase {
         &NO_TABLES
     }
 

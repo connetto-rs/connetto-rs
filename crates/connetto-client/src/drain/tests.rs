@@ -2080,7 +2080,7 @@ pub(crate) mod r78_4c {
         // The keys arrive and the main wire's bind lands, flushing the held
         // call.
         let (steering, _steering_rx) = tokio::sync::mpsc::unbounded_channel();
-        conn.with_device_writer(keys, steering)
+        conn.with_device_writer(keys, steering, std::time::SystemTime::now)
             .await
             .expect("the keys arrive");
         let frame = next(&mut main).await;

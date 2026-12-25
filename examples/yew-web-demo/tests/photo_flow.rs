@@ -72,7 +72,7 @@ impl connetto_client::LiveSpec for PhotosById {
     }
 }
 
-const AUTH_PROVIDER: &str = "dev-idp";
+const AUTH_PROVIDER: &str = "dev_idp";
 const AUTH_USERNAME: &str = "startup";
 
 const SUITE_LOCK_ALIGN: &str = "connetto-yew-photo-suite-align";

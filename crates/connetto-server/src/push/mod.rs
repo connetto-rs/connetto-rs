@@ -26,7 +26,7 @@ pub use credentials::{
 pub use sender::{PushWaker, Wake};
 
 use crate::authn::{
-    ConnettoStoreSchema,
+    DbAuthStore,
     schema::{Instant, Statement},
 };
 use crate::schema::ConnettoSchema;
@@ -318,15 +318,12 @@ impl<D: ConnettoSchema> PushStore for PgPushStore<D> {
                 .map_err(|error| PushError(error.to_string()))?;
             connection
                 .transaction::<(), PushError, _>(async move |connection| {
-                    if binding.user.is_some() {
-                        let Some(session) =
-                            D::Auth::session_row_for_update(connection, binding.session).await?
-                        else {
-                            return Ok(());
-                        };
-                        if session.revoked || session.idle_lapsed || session.absolute_lapsed {
-                            return Ok(());
-                        }
+                    if binding.user.is_some()
+                        && !DbAuthStore::<D>::locked_session_live_in(connection, binding.session)
+                            .await
+                            .map_err(|error| PushError(error.to_string()))?
+                    {
+                        return Ok(());
                     }
                     D::Push::bind(connection, binding).await?;
                     Ok(())
@@ -384,9 +381,9 @@ impl<D: ConnettoSchema> WakeStore for PgPushStore<D> {
                 return Ok(None);
             };
             let live = match state.run {
-                BindingRun::SignedIn => {
-                    D::Auth::live_session(&mut connection, session).await? == Some(false)
-                }
+                BindingRun::SignedIn => DbAuthStore::<D>::session_live_in(&mut connection, session)
+                    .await
+                    .map_err(|error| PushError(error.to_string()))?,
                 BindingRun::Anonymous => true,
                 BindingRun::AnonymousLapsed => false,
             };

@@ -6,40 +6,17 @@
 
 use std::time::Duration;
 
+use connetto_schema::{login_sessions, users};
 use connetto_server::{
     AuthConfig, AuthStoreError, DbAuthStore, DefaultAuthHooks, EndCause, IssuedSession,
     ResolvedIdentity, RetainedProviderToken, SessionOrigin,
 };
 use connetto_test_harness::Fixture;
-use diesel::sql_query;
+use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
-// The default schema over `Id = String`, a Text `user_id`.
 use connetto_server::defaults::ConnettoDefaults;
-
-/// Reset the deployment-owned auth tables. connetto emits no DDL, so the test
-/// owns the migration. `CREATE TABLE` and `DROP TABLE` are DDL the typed DSL
-/// cannot express, the documented `sql_query` exception; the reference SQL
-/// mirrors `docs/architecture/11-authentication.md`.
-async fn reset_auth_tables(pool: &Pool<AsyncPgConnection>) {
-    let mut conn = pool.get().await.expect("connection");
-    for stmt in [
-        "DROP TABLE IF EXISTS connetto_provider_tokens",
-        "DROP TABLE IF EXISTS connetto_sessions",
-        "CREATE TABLE connetto_sessions (\
-            session_id UUID PRIMARY KEY, user_id UUID NOT NULL, \
-            current_refresh_hash BYTEA NOT NULL, idle_deadline TIMESTAMPTZ NOT NULL, \
-            absolute_deadline TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, \
-            created_at TIMESTAMPTZ NOT NULL, refreshed_at TIMESTAMPTZ, \
-            provider TEXT NOT NULL, issuer TEXT NOT NULL)",
-        "CREATE TABLE connetto_provider_tokens (\
-            session_id UUID PRIMARY KEY, issuer TEXT NOT NULL, access_token TEXT NOT NULL, \
-            refresh_token TEXT, expires_at TIMESTAMPTZ)",
-    ] {
-        sql_query(stmt).execute(&mut conn).await.expect("ddl");
-    }
-}
 
 /// Build the default-schema store with deterministic UUID v5 identity resolution.
 fn build_store(pool: &Pool<AsyncPgConnection>) -> DbAuthStore<ConnettoDefaults> {
@@ -62,10 +39,9 @@ fn identity(subject: &str) -> ResolvedIdentity {
 }
 
 /// A sign-in through the provider configured as `google`.
-fn origin() -> SessionOrigin<()> {
+fn origin() -> SessionOrigin {
     SessionOrigin {
         provider: "google".to_owned(),
-        description: (),
     }
 }
 
@@ -79,13 +55,35 @@ async fn sign_in(store: &DbAuthStore<ConnettoDefaults>, subject: &str) -> Issued
         .0
 }
 
+/// The default hooks provision core's `users` row of an account signing in
+/// for the first time, so a deployment on them needs no hooks of its own.
+#[tokio::test]
+async fn default_hooks_sign_a_new_account_in() {
+    let fixture = Fixture::acquire().await;
+    let store = build_store(fixture.admin());
+    let first = sign_in(&store, "newcomer").await;
+    let again = sign_in(&store, "newcomer").await;
+    let account = connetto_server::deterministic_uuid("https://issuer.example", "newcomer");
+    assert_eq!(
+        (first.context.user_id, again.context.user_id),
+        (account, account)
+    );
+    let mut connection = fixture.admin().get().await.expect("connection");
+    let registered: i64 = users::table
+        .filter(users::id.eq(account))
+        .count()
+        .get_result(&mut connection)
+        .await
+        .expect("read users");
+    assert_eq!(registered, 1, "one users row for the account");
+}
+
 /// Every way a session is revoked forgets its retained provider tokens, the
 /// only copy connetto can reach (R105 decision 5).
 #[tokio::test]
 async fn db_store_forgets_the_provider_tokens_of_every_revoked_session() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_auth_tables(fixture.admin()).await;
     let store = build_store(fixture.admin());
     let token = RetainedProviderToken {
         issuer: "https://issuer.example".to_owned(),
@@ -169,7 +167,6 @@ async fn db_store_forgets_the_provider_tokens_of_every_revoked_session() {
 async fn db_store_lists_and_ends_one_persons_sessions() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_auth_tables(fixture.admin()).await;
     let store = build_store(fixture.admin());
     let mut frank = Vec::new();
     for _ in 0..4 {
@@ -177,11 +174,19 @@ async fn db_store_lists_and_ends_one_persons_sessions() {
     }
     let grace = sign_in(&store, "grace").await;
     let mut conn = fixture.admin().get().await.expect("connection");
-    sql_query(
-        "UPDATE connetto_sessions SET idle_deadline = now() - interval '1 minute' \
-         WHERE session_id = $1",
+    diesel::update(
+        login_sessions::table.find(rosetta_uuid::Uuid::from(*frank[3].session_id.as_uuid())),
     )
-    .bind::<diesel::sql_types::Uuid, _>(frank[3].session_id.as_uuid())
+    .set((
+        login_sessions::created_at.eq(diesel::dsl::sql::<rosetta_utc::diesel_impls::TimestampUTC>(
+            "now() - interval '2 minutes'",
+        )),
+        login_sessions::idle_deadline.eq(
+            diesel::dsl::sql::<rosetta_utc::diesel_impls::TimestampUTC>(
+                "now() - interval '1 minute'",
+            ),
+        ),
+    ))
     .execute(&mut conn)
     .await
     .expect("lapse a session");
@@ -205,7 +210,6 @@ async fn db_store_lists_and_ends_one_persons_sessions() {
 async fn db_store_records_how_a_session_began_and_when_it_last_refreshed() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_auth_tables(fixture.admin()).await;
     let store = build_store(fixture.admin());
     let issued = sign_in(&store, "iris").await;
 
@@ -246,8 +250,6 @@ async fn db_store_records_how_a_session_began_and_when_it_last_refreshed() {
     );
 }
 
-// The two tests share one set of auth tables, so their `CREATE TABLE`s race on
-// `pg_type_typname_nsp_index` when run concurrently. Serialize them.
 static PG_SERIAL: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -255,7 +257,6 @@ static PG_SERIAL: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 async fn db_store_creates_resolves_rotates_and_revokes() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_auth_tables(fixture.admin()).await;
     let store = build_store(fixture.admin());
 
     // Two logins for the same (issuer, subject) resolve to one deployment-owned
@@ -320,7 +321,6 @@ async fn db_store_creates_resolves_rotates_and_revokes() {
 async fn db_store_retains_and_replaces_provider_tokens() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_auth_tables(fixture.admin()).await;
     let store = build_store(fixture.admin());
     let issued = sign_in(&store, "grace").await;
 
@@ -404,21 +404,26 @@ async fn db_store_retains_and_replaces_provider_tokens() {
 async fn db_store_refuses_a_session_whose_deadline_lapsed_in_the_database() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_auth_tables(fixture.admin()).await;
     let store = build_store(fixture.admin());
     let issued = sign_in(&store, "harry").await;
 
-    // Backdate both deadlines a minute into the past, the way only the
-    // database clock can. The clock expression is SQL the typed DSL cannot
-    // express, the documented exception.
     let mut conn = fixture.admin().get().await.expect("connection");
-    sql_query(
-        "UPDATE connetto_sessions \
-         SET idle_deadline = now() - interval '1 minute', \
-             absolute_deadline = now() - interval '1 minute' \
-         WHERE session_id = $1",
+    diesel::update(
+        login_sessions::table.find(rosetta_uuid::Uuid::from(*issued.session_id.as_uuid())),
     )
-    .bind::<diesel::sql_types::Uuid, _>(issued.session_id.as_uuid())
+    .set((
+        login_sessions::created_at.eq(diesel::dsl::sql::<rosetta_utc::diesel_impls::TimestampUTC>(
+            "now() - interval '2 minutes'",
+        )),
+        login_sessions::idle_deadline.eq(
+            diesel::dsl::sql::<rosetta_utc::diesel_impls::TimestampUTC>(
+                "now() - interval '1 minute'",
+            ),
+        ),
+        login_sessions::absolute_deadline.eq(diesel::dsl::sql::<
+            rosetta_utc::diesel_impls::TimestampUTC,
+        >("now() - interval '1 minute'")),
+    ))
     .execute(&mut conn)
     .await
     .expect("backdate the deadlines");
@@ -444,15 +449,22 @@ async fn db_store_refuses_a_session_whose_deadline_lapsed_in_the_database() {
 async fn db_store_holds_a_session_past_its_idle_deadline_dead() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_auth_tables(fixture.admin()).await;
     let store = build_store(fixture.admin());
     let issued = sign_in(&store, "iris").await;
     let mut conn = fixture.admin().get().await.expect("connection");
-    sql_query(
-        "UPDATE connetto_sessions SET idle_deadline = now() - interval '1 minute' \
-         WHERE session_id = $1",
+    diesel::update(
+        login_sessions::table.find(rosetta_uuid::Uuid::from(*issued.session_id.as_uuid())),
     )
-    .bind::<diesel::sql_types::Uuid, _>(issued.session_id.as_uuid())
+    .set((
+        login_sessions::created_at.eq(diesel::dsl::sql::<rosetta_utc::diesel_impls::TimestampUTC>(
+            "now() - interval '2 minutes'",
+        )),
+        login_sessions::idle_deadline.eq(
+            diesel::dsl::sql::<rosetta_utc::diesel_impls::TimestampUTC>(
+                "now() - interval '1 minute'",
+            ),
+        ),
+    ))
     .execute(&mut conn)
     .await
     .expect("lapse the idle deadline");
@@ -464,4 +476,55 @@ async fn db_store_holds_a_session_past_its_idle_deadline_dead() {
             .expect("live"),
         "a lapsed idle deadline is not live"
     );
+    assert!(matches!(
+        store.rotate_refresh(&issued.refresh_token).await,
+        Err(AuthStoreError::Expired)
+    ));
+}
+
+#[tokio::test]
+async fn db_store_refuses_refresh_for_an_unknown_session() {
+    let fixture = Fixture::acquire().await;
+    let store = build_store(fixture.admin());
+    let issued = sign_in(&store, "unknown").await;
+    diesel::delete(
+        login_sessions::table.find(rosetta_uuid::Uuid::from(*issued.session_id.as_uuid())),
+    )
+    .execute(&mut fixture.admin().get().await.expect("connection"))
+    .await
+    .expect("delete session");
+    assert!(matches!(
+        store.rotate_refresh(&issued.refresh_token).await,
+        Err(AuthStoreError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn db_store_refuses_refresh_for_a_blocked_account() {
+    use connetto_schema::platform_user_blocks;
+
+    let fixture = Fixture::acquire().await;
+    let store = build_store(fixture.admin());
+    let issued = sign_in(&store, "blocked").await;
+    let mut connection = fixture.admin().get().await.expect("connection");
+    diesel::insert_into(platform_user_blocks::table)
+        .values((
+            platform_user_blocks::id.eq(issued.context.user_id),
+            platform_user_blocks::reason.eq("abuse"),
+        ))
+        .execute(&mut connection)
+        .await
+        .expect("block user");
+    diesel::update(
+        login_sessions::table.find(rosetta_uuid::Uuid::from(*issued.session_id.as_uuid())),
+    )
+    .set(login_sessions::revoked_at.eq(None::<rosetta_utc::TimestampUTC>))
+    .execute(&mut connection)
+    .await
+    .expect("restore session beneath block");
+    drop(connection);
+    assert!(matches!(
+        store.rotate_refresh(&issued.refresh_token).await,
+        Err(AuthStoreError::Banned)
+    ));
 }

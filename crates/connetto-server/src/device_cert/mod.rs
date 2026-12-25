@@ -34,12 +34,7 @@ pub use enrolment::{
     Revocation, RevokeError,
 };
 pub(crate) use enrolment::{KeyRevoked, PendingChallenge};
-#[doc(hidden)]
-pub use schema::__key_id;
-pub use schema::{
-    ConnettoEnrolmentSchema, DeviceRow, EnrolmentStore, KeyFacts, NewCertificate, NewEnrolment,
-    Renewal, Statement,
-};
+pub use schema::EnrolmentStore;
 
 /// The issuer, the lifetimes it grants, and the attestation the server
 /// verifies into a level (R74 step 4).

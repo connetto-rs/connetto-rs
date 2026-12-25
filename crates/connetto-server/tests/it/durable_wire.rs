@@ -258,21 +258,21 @@ async fn a_retirement_the_store_failed_completes_when_the_refusal_is_handled_aga
 
     fixture
         .setup(&[
-            &format!("DROP TRIGGER IF EXISTS {log}_kept ON connetto_durable_instances"),
+            &format!("DROP TRIGGER IF EXISTS {log}_kept ON connetto_durable_retirements"),
             &format!(
                 "CREATE OR REPLACE FUNCTION {log}_kept() RETURNS trigger LANGUAGE plpgsql \
                  AS $$ BEGIN RAISE EXCEPTION 'the retirement is refused'; END $$"
             ),
             &format!(
-                "CREATE TRIGGER {log}_kept BEFORE UPDATE ON connetto_durable_instances \
-                 FOR EACH ROW WHEN (OLD.major = {major}) EXECUTE FUNCTION {log}_kept()"
+                "CREATE TRIGGER {log}_kept BEFORE INSERT ON connetto_durable_retirements \
+                 FOR EACH ROW WHEN (NEW.major = {major}) EXECUTE FUNCTION {log}_kept()"
             ),
         ])
         .await;
     let failed = manager.refuse_table(items_of(log), Vec::new()).await;
     fixture
         .setup(&[
-            &format!("DROP TRIGGER {log}_kept ON connetto_durable_instances"),
+            &format!("DROP TRIGGER {log}_kept ON connetto_durable_retirements"),
             &format!("DROP FUNCTION {log}_kept()"),
         ])
         .await;

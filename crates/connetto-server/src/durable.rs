@@ -8,18 +8,18 @@ use std::sync::Arc;
 use connetto_schema_sync::public_connetto_retirement_cause::ConnettoRetirementCause;
 use connetto_schema_sync::{
     connetto_durable_failures as failures, connetto_durable_instances as instances,
-    connetto_durable_receipts as receipts, connetto_durable_unread_changes as unread,
-    connetto_oplog_commits as commits,
+    connetto_durable_receipts as receipts, connetto_durable_retirements as retirements,
+    connetto_durable_unread_changes as unread, connetto_oplog_commits as commits,
 };
 use diesel::prelude::*;
-use diesel::{QueryableByName, sql_query};
+use diesel::{IntoSql, QueryableByName, sql_query};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use subql::backend::{CdcEvent, Pg18, RowKind};
 use subql::{
     BoundedCdcSource, DatabaseLike, DefaultIds, DurableAuthorizationError, DurableCommit,
     DurableContext, DurableEngine, DurableError, DurableFailure, DurableOperation,
-    DurableRefusalCause, ParserDB, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
+    DurableRefusalCause, PgChangeEvent, PgCommit, PgCommitPosition, PgDieselDatabase, PgLsn,
     PgStreamingError, PgXid, ReplayTable, SubscriptionEngine, SubscriptionRequest, TableId,
     TableLike,
 };
@@ -621,12 +621,17 @@ impl PgDurableStore {
             .transaction::<_, DurableStoreError, _>(async move |conn| {
                 act_as(conn, ServiceRole::Log).await?;
                 Ok(instances::table
+                    .left_join(
+                        retirements::table.on(retirements::major
+                            .eq(instances::major)
+                            .and(retirements::instance.eq(instances::instance))),
+                    )
                     .filter(instances::major.eq(major))
                     .order(instances::instance)
                     .select((
                         instances::instance,
                         instances::owner,
-                        instances::retired_cause,
+                        retirements::cause.nullable(),
                     ))
                     .load::<(i64, rosetta_uuid::Uuid, Option<ConnettoRetirementCause>)>(conn)
                     .await?)
@@ -656,7 +661,11 @@ impl PgDurableStore {
             Ok(instances::table
                 .filter(instances::major.eq(major))
                 .filter(instances::instance.eq(instance))
-                .filter(instances::retired_at.is_null())
+                .filter(diesel::dsl::not(diesel::dsl::exists(
+                    retirements::table
+                        .filter(retirements::major.eq(instances::major))
+                        .filter(retirements::instance.eq(instances::instance)),
+                )))
                 .select(instances::owner)
                 .first::<rosetta_uuid::Uuid>(conn)
                 .await
@@ -681,7 +690,11 @@ impl PgDurableStore {
             act_as(conn, ServiceRole::Log).await?;
             Ok(instances::table
                 .filter(instances::major.eq(major))
-                .filter(instances::retired_at.is_null())
+                .filter(diesel::dsl::not(diesel::dsl::exists(
+                    retirements::table
+                        .filter(retirements::major.eq(instances::major))
+                        .filter(retirements::instance.eq(instances::instance)),
+                )))
                 .filter(instances::tables.overlaps_with(tables))
                 .order(instances::instance)
                 .select((instances::instance, instances::owner))
@@ -787,7 +800,11 @@ impl PgDurableStore {
                     .filter(instances::owner.eq(owner_column(owner)))
                     .filter(instances::name.eq(name))
                     .filter(instances::binds.eq(binds))
-                    .filter(instances::retired_at.is_null())
+                    .filter(diesel::dsl::not(diesel::dsl::exists(
+                        retirements::table
+                            .filter(retirements::major.eq(instances::major))
+                            .filter(retirements::instance.eq(instances::instance)),
+                    )))
                     .order(instances::instance.desc())
                     .select((instances::instance, instances::query, instances::alert))
                     .load::<(i64, String, serde_json::Value)>(conn)
@@ -822,17 +839,20 @@ impl PgDurableStore {
             .transaction::<_, DurableStoreError, _>(async move |conn| {
                 act_as(conn, ServiceRole::Log).await?;
                 Ok(instances::table
+                    .inner_join(
+                        retirements::table.on(retirements::major
+                            .eq(instances::major)
+                            .and(retirements::instance.eq(instances::instance))),
+                    )
                     .filter(instances::major.eq(major))
                     .filter(instances::owner.eq(owner_column(owner)))
                     .filter(instances::name.eq(name))
                     .filter(instances::binds.eq(binds))
-                    .filter(instances::retired_at.is_not_null())
                     .order(instances::instance.desc())
-                    .select(instances::retired_cause)
-                    .first::<Option<ConnettoRetirementCause>>(conn)
+                    .select(retirements::cause)
+                    .first::<ConnettoRetirementCause>(conn)
                     .await
-                    .optional()?
-                    .flatten())
+                    .optional()?)
             })
             .await?;
         Ok(cause.map(Retirement::from))
@@ -852,7 +872,11 @@ impl PgDurableStore {
                 Ok(instances::table
                     .filter(instances::major.eq(major))
                     .filter(instances::owner.eq(owner_column(owner)))
-                    .filter(instances::retired_at.is_null())
+                    .filter(diesel::dsl::not(diesel::dsl::exists(
+                        retirements::table
+                            .filter(retirements::major.eq(instances::major))
+                            .filter(retirements::instance.eq(instances::instance)),
+                    )))
                     .count()
                     .get_result::<i64>(conn)
                     .await?)
@@ -1018,16 +1042,24 @@ async fn retire(
 ) -> Result<(), DurableStoreError> {
     let instance = bigint(instance)?;
     drop_evidence(conn, major, Some(instance)).await?;
-    // The layer stamps `retired_at` from the cause.
-    diesel::update(
-        instances::table
-            .filter(instances::major.eq(major))
-            .filter(instances::instance.eq(instance))
-            .filter(instances::retired_at.is_null()),
-    )
-    .set(instances::retired_cause.eq(ConnettoRetirementCause::from(cause)))
-    .execute(conn)
-    .await?;
+    diesel::insert_into(retirements::table)
+        .values(
+            instances::table
+                .filter(instances::major.eq(major))
+                .filter(instances::instance.eq(instance))
+                .select((
+                    instances::major,
+                    instances::instance,
+                    ConnettoRetirementCause::from(cause).into_sql::<
+                        connetto_schema_sync::public_connetto_retirement_cause::sql_types::ConnettoRetirementCause,
+                    >(),
+                )),
+        )
+        .into_columns((retirements::major, retirements::instance, retirements::cause))
+        .on_conflict((retirements::major, retirements::instance))
+        .do_nothing()
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -1038,27 +1070,47 @@ async fn retire_live(
     cause: Retirement,
 ) -> Result<Vec<(u64, SessionId)>, DurableStoreError> {
     drop_evidence(conn, major, None).await?;
-    Ok(diesel::update(
-        instances::table
-            .filter(instances::major.eq(major))
-            .filter(instances::retired_at.is_null()),
-    )
-    .set(instances::retired_cause.eq(ConnettoRetirementCause::from(cause)))
-    .returning((instances::instance, instances::owner))
-    .get_results::<(i64, rosetta_uuid::Uuid)>(conn)
-    .await?
-    .into_iter()
-    .map(|(instance, owner)| (unsigned(instance), session(owner)))
-    .collect())
+    let retired = diesel::insert_into(retirements::table)
+        .values(
+            instances::table
+                .filter(instances::major.eq(major))
+                .filter(diesel::dsl::not(diesel::dsl::exists(
+                    retirements::table
+                        .filter(retirements::major.eq(instances::major))
+                        .filter(retirements::instance.eq(instances::instance)),
+                )))
+                .select((
+                    instances::major,
+                    instances::instance,
+                    ConnettoRetirementCause::from(cause).into_sql::<
+                        connetto_schema_sync::public_connetto_retirement_cause::sql_types::ConnettoRetirementCause,
+                    >(),
+                )),
+        )
+        .into_columns((retirements::major, retirements::instance, retirements::cause))
+        .on_conflict((retirements::major, retirements::instance))
+        .do_nothing()
+        .returning(retirements::instance)
+        .get_results::<i64>(conn)
+        .await?;
+    Ok(instances::table
+        .filter(instances::major.eq(major))
+        .filter(instances::instance.eq_any(retired))
+        .select((instances::instance, instances::owner))
+        .load::<(i64, rosetta_uuid::Uuid)>(conn)
+        .await?
+        .into_iter()
+        .map(|(instance, owner)| (unsigned(instance), session(owner)))
+        .collect())
 }
 
 /// [`DurableContext::authority`] of every engine, which only a change of authorization mechanism changes.
 pub const AUTHORITY: &[u8] = b"postgresql-row-level-security";
 
 /// The compiler a durable engine verifies and folds instances with.
-pub type DurableCompiler = SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB>;
+pub type DurableCompiler = SubscriptionEngine<PgChangeEvent, DefaultIds>;
 
-type Engine = DurableEngine<PgChangeEvent, DefaultIds, ParserDB>;
+type Engine = DurableEngine<PgChangeEvent, DefaultIds>;
 
 /// Whether an instance's owner may still hold it.
 pub trait DurableOwners: Send + Sync {
@@ -1462,9 +1514,9 @@ impl DurableHost {
     /// # Errors
     ///
     /// [`DurableHostError::Unsettled`] before the first settle, and [`DurableHostError::Engine`] for an inconsistent instance record.
-    pub fn follow_dependencies<R: DatabaseLike + 'static>(
+    pub fn follow_dependencies(
         &mut self,
-        rules: Arc<R>,
+        rules: Arc<PgDieselDatabase>,
     ) -> Result<Vec<TableId>, DurableHostError> {
         let engine = self
             .engine
@@ -1495,16 +1547,15 @@ impl DurableHost {
     /// # Errors
     ///
     /// [`DurableHostError`] when the owners, the store or the engine fail, transiently when [`DurableStoreError::is_transient`] says so.
-    pub async fn follow<R, F>(
+    pub async fn follow<F>(
         &mut self,
-        rules: Arc<R>,
+        rules: Arc<PgDieselDatabase>,
         tables: Vec<ReplayTable<Pg18>>,
         generation: u64,
         judge: DurableCompiler,
         compiler: impl FnOnce() -> F,
     ) -> Result<Followed, DurableHostError>
     where
-        R: DatabaseLike + 'static,
         F: Future<Output = DurableCompiler>,
     {
         if generation != self.generation {
@@ -1546,7 +1597,7 @@ impl DurableHost {
                     dependencies
                         .into_iter()
                         .filter_map(|table| {
-                            subql::catalog_helpers::table_name::<Pg18, _>(catalog, table)
+                            subql::catalog_helpers::table_name::<Pg18>(catalog, table)
                         })
                         .collect::<Vec<String>>(),
                 );
@@ -2107,7 +2158,7 @@ impl AlignedFeed for crate::drift::GuardedSource {
         tables: &[(&str, &str)],
     ) -> impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>> + Send + 'static
     {
-        self.inner().capture_aligned(tables)
+        self.stream().capture_aligned(tables)
     }
 }
 
@@ -2117,7 +2168,7 @@ impl AlignedFeed for crate::drift::GuardedSource {
 ///
 /// [`CaptureError::Catalog`] for a table `catalog` does not know.
 pub fn capture_names(
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     tables: &[TableId],
 ) -> Result<Vec<(String, String)>, CaptureError> {
     tables
@@ -2144,7 +2195,7 @@ pub fn capture_names(
 /// [`CaptureError`] when the capture or its copy fails, a table is unknown, a cell does not decode, or a row belongs to no table asked for.
 pub async fn read_capture(
     capture: impl Future<Output = Result<pg_walstream::AlignedSnapshot, PgStreamingError>>,
-    catalog: &ParserDB,
+    catalog: &PgDieselDatabase,
     tables: &[TableId],
 ) -> Result<Captured, CaptureError> {
     let mut snapshot = capture.await?;

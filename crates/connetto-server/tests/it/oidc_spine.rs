@@ -59,10 +59,7 @@ const CLIENT_REDIRECT: &str = "http://127.0.0.1:1/callback";
 /// One HTTP client for the whole test, with redirect following off so every hop
 /// of the dance can be asserted rather than silently collapsed into its result.
 fn user_agent() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build the user agent")
+    connetto_test_harness::mock_oauth_http_client()
 }
 
 /// The `Location` of a response that must be a redirect.
@@ -121,7 +118,7 @@ impl Stack {
             // for assurance it cannot express would test the bar rather than
             // the spine. The bar itself is covered by `provider.rs`.
             idp.oidc_config(PROVIDER, connetto_callback.clone()),
-            reqwest::Client::new(),
+            idp.http_client(),
         )
         .await
         .expect("discover the provider over real HTTP");

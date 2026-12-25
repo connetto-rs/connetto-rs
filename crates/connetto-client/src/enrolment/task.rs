@@ -16,8 +16,8 @@ use connetto_core::clock::DEVICE_SKEW;
 #[cfg(feature = "peer")]
 use connetto_core::device_cert::DeviceIdentity;
 use connetto_core::device_cert::{
-    CertificateRequest, CertificateSigner, DeviceCertificate, DeviceDescriptor, DeviceKey, KeyHome,
-    KeyId, RevocationList, certificate_key_id, certificate_serial, key_id, verify_chain,
+    CertificateRequest, CertificateSigner, DeviceCertificate, DeviceKey, KeyHome, KeyId,
+    RevocationList, certificate_key_id, certificate_serial, key_id, verify_chain,
 };
 #[cfg(feature = "peer")]
 use connetto_core::exchange::{Frontier, ManifestRow, Offer, SignedOffer};
@@ -242,7 +242,7 @@ pub(crate) trait Link: Clone + Send + Sync + 'static {
 
 /// One enrolled device of the account, as the lost-device list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceEntry<D> {
+pub struct DeviceEntry {
     /// The device key, which its certificate's identity names.
     pub key: KeyId,
     /// When the key first enrolled.
@@ -251,12 +251,9 @@ pub struct DeviceEntry<D> {
     pub last_seen: SystemTime,
     /// When the key was reported lost.
     pub revoked_at: Option<SystemTime>,
-    /// What the device described itself as, `None` when it sent nothing this
-    /// build's descriptor type reads.
-    pub descriptor: Option<D>,
 }
 
-impl<D: DeviceDescriptor> DeviceEntry<D> {
+impl DeviceEntry {
     fn of(summary: &DeviceSummary) -> Self {
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         Self {
@@ -264,7 +261,6 @@ impl<D: DeviceDescriptor> DeviceEntry<D> {
             enrolled_at: at(summary.enrolled_at_secs),
             last_seen: at(summary.last_seen_secs),
             revoked_at: summary.revoked_at_secs.map(at),
-            descriptor: rmp_serde::from_slice(&summary.descriptor).ok(),
         }
     }
 }
@@ -386,7 +382,6 @@ pub(crate) struct Enroller {
     kept: Vec<KeptList>,
     lists: super::ListInbox,
     lifetime: Option<Duration>,
-    descriptor: Vec<u8>,
     commands: mpsc::UnboundedReceiver<Command>,
     published: watch::Sender<Option<DeviceCertificate>>,
     decisions: watch::Sender<Option<EnrolmentDecision>>,
@@ -398,6 +393,8 @@ pub(crate) struct Enroller {
     /// (decision 29), shared with the handle so a dial reads the standing the
     /// task does (R76).
     clock_off: Arc<AtomicBool>,
+    /// The wall clock the held certificate's window is judged by.
+    clock: fn() -> SystemTime,
     #[cfg(feature = "peer")]
     /// The fingerprint the device serves, its standing the peer node
     /// reports (R76).
@@ -424,6 +421,9 @@ pub(crate) struct EnrolHandle {
     /// is set (R76).
     clock_off: Arc<AtomicBool>,
     #[cfg(feature = "peer")]
+    /// The wall clock a dial judges the held certificate's window by.
+    clock: fn() -> SystemTime,
+    #[cfg(feature = "peer")]
     peer: connetto_peer::Node,
     #[cfg(feature = "peer")]
     /// The hotspot machine's commands, until it ends with the client (R76).
@@ -440,26 +440,22 @@ pub(crate) struct EnrolHandle {
 }
 
 impl Enroller {
-    /// A task enrolling `keys` at `lifetime`, the server's default when
-    /// `None`, sending `descriptor`, verifying against `roots`, starting
-    /// from the certificate `held` and the lists `kept` the replica holds and
-    /// taking pushed `lists`, steering the peer node `peer` (R76), and the
-    /// handle that steers it.
+    /// Creates the enrolment task and its handle.
     #[cfg_attr(
         feature = "peer",
         expect(
             clippy::too_many_arguments,
-            reason = "the peer node and its hotspot and Bluetooth channels join the seven enrolment inputs and a config struct would hide the same arity behind another type"
+            reason = "the peer node and its hotspot and Bluetooth channels join the enrolment inputs and a config struct would hide the same arity behind another type"
         )
     )]
     pub(crate) fn new(
         keys: Arc<dyn DeviceKeys>,
         lifetime: Option<Duration>,
-        descriptor: Vec<u8>,
         roots: Vec<Vec<u8>>,
         held: Option<Held>,
         kept: Vec<KeptList>,
         lists: super::ListInbox,
+        clock: fn() -> SystemTime,
         #[cfg(feature = "peer")] peer: Peer,
         #[cfg(feature = "peer")] hotspot: mpsc::UnboundedSender<crate::hotspot::Command>,
         #[cfg(feature = "peer")] bluetooth: mpsc::UnboundedSender<crate::bluetooth::Command>,
@@ -484,13 +480,13 @@ impl Enroller {
                 kept,
                 lists,
                 lifetime,
-                descriptor,
                 commands,
                 published,
                 decisions,
                 home,
                 revoked,
                 clock_off: Arc::clone(&clock_off),
+                clock,
                 #[cfg(feature = "peer")]
                 peer_serving,
                 #[cfg(feature = "peer")]
@@ -507,6 +503,8 @@ impl Enroller {
                 revoked: revoked_rx,
                 #[cfg(feature = "peer")]
                 clock_off,
+                #[cfg(feature = "peer")]
+                clock,
                 #[cfg(feature = "peer")]
                 peer: peer_node,
                 #[cfg(feature = "peer")]
@@ -540,9 +538,7 @@ impl EnrolHandle {
     }
 
     /// The account's devices.
-    pub(crate) async fn devices<D: DeviceDescriptor>(
-        &self,
-    ) -> Result<Vec<DeviceEntry<D>>, CertificateError> {
+    pub(crate) async fn devices(&self) -> Result<Vec<DeviceEntry>, CertificateError> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Devices { reply })
@@ -615,7 +611,7 @@ impl EnrolHandle {
     pub(crate) async fn link_peer(&self, addr: SocketAddr) -> Result<DeviceIdentity, PeerError> {
         // A copy, so no watch guard is held across the dial.
         let held = self.published.borrow().clone();
-        match Standing::of_leaf(held.as_ref(), SystemTime::now()) {
+        match Standing::of_leaf(held.as_ref(), (self.clock)()) {
             Standing::NoKey => Err(PeerError::NoIdentity),
             Standing::Expired if self.clock_off.load(Ordering::Acquire) => {
                 Err(PeerError::ClockOutsideWindow)
@@ -1024,7 +1020,6 @@ impl<L: Link> Run<L> {
                     request_id: id,
                     csr,
                     lifetime_secs: lifetime.map(|lifetime| lifetime.as_secs()),
-                    descriptor: self.enroller.descriptor.clone(),
                     attestation,
                 }),
             )
@@ -1123,7 +1118,7 @@ impl<L: Link> Run<L> {
             .store(held.clone())
             .await
             .map_err(CertificateError::Device)?;
-        let standing = Standing::of(Some(&held), SystemTime::now());
+        let standing = Standing::of(Some(&held), (self.enroller.clock)());
         #[cfg(feature = "peer")]
         let fresh_key = self
             .held
@@ -1327,7 +1322,7 @@ impl<L: Link> Run<L> {
     /// cross the row the standing crossed (R76).
     #[cfg(feature = "peer")]
     async fn stand_by(&mut self) -> Standing {
-        let standing = self.standing(SystemTime::now());
+        let standing = self.standing((self.enroller.clock)());
         self.peer_transition(standing).await;
         standing
     }
@@ -1336,7 +1331,7 @@ impl<L: Link> Run<L> {
     /// the peer link.
     #[cfg(not(feature = "peer"))]
     fn stand_by(&mut self) -> std::future::Ready<Standing> {
-        std::future::ready(self.standing(SystemTime::now()))
+        std::future::ready(self.standing((self.enroller.clock)()))
     }
 
     /// Serve or stop the peer listener as the standing the task crossed says
@@ -1575,7 +1570,7 @@ pub(crate) async fn run<L: Link>(link: L, mut enroller: Enroller) {
             run.on_connected(by_look).await;
         }
         by_look = false;
-        let now = SystemTime::now();
+        let now = (run.enroller.clock)();
         // Re-check only the crossing that stops the peer link, so a crossed window closes it at the wake (R76).
         #[cfg(feature = "peer")]
         if matches!(run.peer_standing, Standing::Fresh | Standing::Aging)

@@ -103,20 +103,19 @@ async fn stack(fixture: &Fixture) -> Server {
     // inside `spawn_server`, so the numbering matches the materializer's
     // and the auth's (R77 decision 11).
     let engine_ddl = engine_ddl(PG_DDL);
-    let snapshot = PgSnapshotSource::from_ddl(admin.clone(), &engine_ddl)
-        .expect("snapshot source")
-        .with_publication(PUBLICATION);
-    let rules =
-        connetto_server::rules::Rules::of::<String, connetto_test_harness::ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                PG_DDL,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            true,
-        )
-        .expect("fixture rules");
+    let snapshot =
+        PgSnapshotSource::new(admin.clone(), connetto_test_harness::catalog(&engine_ddl))
+            .expect("snapshot source")
+            .with_publication(PUBLICATION);
+    let rules = connetto_test_harness::document_rules::<connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            PG_DDL,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+    )
+    .expect("fixture rules");
     let auth = HarnessAuth::shipped(
         connetto_server::Authorization::new(&rules, admin.clone()).expect("authorization"),
     );

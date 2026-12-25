@@ -26,7 +26,7 @@ use connetto_server::{
     pg_write_target,
 };
 use connetto_test_harness::change_feed::ChangeFeed;
-use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID};
+use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, WITHHELD_ID, catalog};
 use subql::backend::CdcEvent;
 use tracing::Instrument;
 
@@ -85,7 +85,7 @@ async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_failure_is_nonfatal_and_the_session_survives() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(catalog(PG_DDL))
         .build()
         .expect("build materializer");
     // Rows come from a snapshot stub, not the change path. The policy is never consulted.
@@ -95,8 +95,7 @@ async fn snapshot_failure_is_nonfatal_and_the_session_survives() {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), catalog(PG_DDL)),
     )
     .build();
 
@@ -187,7 +186,7 @@ async fn refusals_are_byte_identical_across_causes() {
         "refusals_are_byte_identical_across_causes",
         |logs| async move {
             let fixture = Fixture::acquire().await;
-            let materializer = Materializer::builder(PG_DDL)
+            let materializer = Materializer::builder(catalog(PG_DDL))
                 .build()
                 .expect("build materializer");
             let manager = ManagerBuilder::new(
@@ -196,8 +195,7 @@ async fn refusals_are_byte_identical_across_causes() {
                 RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
                 Arc::new(TestGrantChecker),
                 NoConnector,
-                pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-                    .expect("build write target"),
+                pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), catalog(PG_DDL)),
             )
             .build();
 
@@ -310,15 +308,14 @@ async fn a_capture_reads_only_the_records_its_own_test_provoked() {
         |logs| async move {
             let fixture = Fixture::acquire().await;
             let manager = ManagerBuilder::new(
-                Materializer::builder(PG_DDL)
+                Materializer::builder(catalog(PG_DDL))
                     .build()
                     .expect("build materializer"),
                 BrokenSnapshot,
                 RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
                 Arc::new(TestGrantChecker),
                 NoConnector,
-                pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-                    .expect("build write target"),
+                pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), catalog(PG_DDL)),
             )
             .build();
 
@@ -379,7 +376,7 @@ async fn a_capture_reads_only_the_records_its_own_test_provoked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resuming_refusal_is_as_bare_as_a_fresh_one() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(catalog(PG_DDL))
         .build()
         .expect("build materializer");
     // A tiny window: after four inserts the oldest two are pruned, so a
@@ -396,8 +393,7 @@ async fn a_resuming_refusal_is_as_bare_as_a_fresh_one() {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), catalog(PG_DDL)),
     )
     .with_oplog(oplog)
     .build();
@@ -637,7 +633,7 @@ async fn drain_until_pong<T: Transport>(client: &mut T, nonce: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mid_read_page_failure_causes_exactly_one_restart_then_refuses() {
     let fixture = Fixture::acquire().await;
-    let materializer = Materializer::builder(PG_DDL)
+    let materializer = Materializer::builder(catalog(PG_DDL))
         .build()
         .expect("build materializer");
     let manager = ManagerBuilder::new(
@@ -646,8 +642,7 @@ async fn a_mid_read_page_failure_causes_exactly_one_restart_then_refuses() {
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
-        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), PG_DDL)
-            .expect("build write target"),
+        pg_write_target::<ConnettoDefaults>(fixture.admin().clone(), catalog(PG_DDL)),
     )
     .build();
     let (server_end, mut client) = loopback();
