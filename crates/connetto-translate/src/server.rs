@@ -192,7 +192,7 @@ impl<'a> ServerStep<'a> {
         let report = assembled(
             synced.schema,
             synced.policies,
-            documents.unset_settings,
+            documents,
             &shared,
             tier.as_ref().map(|(_, translated)| translated),
             translations,
@@ -213,7 +213,6 @@ impl<'a> ServerStep<'a> {
             server_version,
             extensions,
             reader_role: documents.reader_role.to_owned(),
-            kind_roles: documents.kind_roles.clone(),
             schemas: self.schemas.iter().map(ToString::to_string).collect(),
             schema_sql: with_registry(documents.schema),
             cap_policies: synced.cap,

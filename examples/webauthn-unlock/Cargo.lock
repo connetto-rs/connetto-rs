@@ -194,7 +194,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1747,7 +1747,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#bdbbc420289380d896817f129c564292506bc11d"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",

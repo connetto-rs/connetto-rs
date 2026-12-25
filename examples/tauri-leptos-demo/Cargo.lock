@@ -1164,7 +1164,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -2009,7 +2009,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2453,7 +2453,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4341,7 +4341,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#bdbbc420289380d896817f129c564292506bc11d"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -4358,7 +4358,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#bdbbc420289380d896817f129c564292506bc11d"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -4731,7 +4731,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5263,7 +5263,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys 2.17.0",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6467,7 +6467,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7457,7 +7457,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

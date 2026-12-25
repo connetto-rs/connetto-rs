@@ -1988,7 +1988,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -2003,12 +2003,12 @@ dependencies = [
 [[package]]
 name = "connetto-schema-source"
 version = "0.0.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 
 [[package]]
 name = "connetto-schema-sync"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "connetto-schema",
  "diesel",
@@ -3869,7 +3869,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5180,7 +5180,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -6784,7 +6784,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "thiserror 2.0.24",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -7771,7 +7771,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#bdbbc420289380d896817f129c564292506bc11d"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
@@ -7790,7 +7790,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#bdbbc420289380d896817f129c564292506bc11d"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c4a5efe1e83546522610966857f540a2988db415"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -8793,7 +8793,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9658,7 +9658,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys 2.17.0",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10502,7 +10502,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10785,7 +10785,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11396,7 +11396,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12089,7 +12089,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12741,7 +12741,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12762,7 +12762,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "raw-window-handle 0.6.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "windows-version",
 ]
 

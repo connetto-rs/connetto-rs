@@ -32,7 +32,7 @@ use std::sync::Arc;
 pub use pg2sqlite_runtime::HelperFunction;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{CallerKind, UnsetSettings};
+use crate::auth::{CallerKind, KindRoles, UnsetSettings};
 
 mod record;
 
@@ -283,6 +283,7 @@ pub struct SchemaBundle {
     major: Major,
     tier_history: TierHistory,
     unset_settings: UnsetSettings,
+    kind_roles: Option<KindRoles>,
 }
 
 /// What one kind of caller's replica holds: the translated replica DDL, the
@@ -481,6 +482,7 @@ impl SchemaBundle {
             copies: CallerKind::ALL.map(|_| Arc::clone(&copy)),
             major,
             unset_settings: UnsetSettings::ALWAYS_BOUND,
+            kind_roles: None,
         })
     }
 
@@ -537,6 +539,23 @@ impl SchemaBundle {
     #[must_use]
     pub const fn unset_settings(&self) -> UnsetSettings {
         self.unset_settings
+    }
+
+    /// Return a copy of this bundle naming the role each kind acts as, the
+    /// roles its copies record their statement refusals for. A client loads
+    /// the refusals of its own kind's role when it opens the replica. The
+    /// copies hold the names, so the version covers them already.
+    #[must_use]
+    pub fn with_kind_roles(mut self, kind_roles: KindRoles) -> Self {
+        self.kind_roles = Some(kind_roles);
+        self
+    }
+
+    /// The role each kind acts as, `None` for a bundle whose copies record no
+    /// statement refusals.
+    #[must_use]
+    pub const fn kind_roles(&self) -> Option<&KindRoles> {
+        self.kind_roles.as_ref()
     }
 
     /// Return a copy of this bundle carrying the local tier's history, the
