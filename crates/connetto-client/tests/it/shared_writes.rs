@@ -20,18 +20,15 @@ CREATE TABLE colours (id INT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL);";
 
 fn schema() -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate_shared::<String>(
-            connetto_translate::Documents::new(
-                SCHEMA,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            &["tags", "colours"],
-        )
-        .expect("translate the shared tables"),
-    )
+    SyncSchema::new(connetto_test_harness::bundle_sharing(
+        connetto_translate::Documents::new(
+            SCHEMA,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &["tags", "colours"],
+    ))
 }
 
 async fn open(

@@ -47,18 +47,15 @@ diesel::table! {
 }
 
 fn schema() -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate_shared::<String>(
-            connetto_translate::Documents::new(
-                SCHEMA,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            &["effects"],
-        )
-        .expect("translate shared effects"),
-    )
+    SyncSchema::new(connetto_test_harness::bundle_sharing(
+        connetto_translate::Documents::new(
+            SCHEMA,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &["effects"],
+    ))
 }
 
 async fn open(
@@ -270,18 +267,15 @@ async fn derived_shared_insert_update_delete_are_identity_local_and_before_trigg
 async fn before_trigger_writes_report_only_the_application_table() {
     let server = Script::default();
     server.say(support::handshake_ack());
-    let schema = SyncSchema::new(
-        connetto_translate::translate_shared::<String>(
-            connetto_translate::Documents::new(
-                SCHEMA,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            &[],
-        )
-        .expect("translate before trigger"),
-    );
+    let schema = SyncSchema::new(connetto_test_harness::bundle_sharing(
+        connetto_translate::Documents::new(
+            SCHEMA,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &[],
+    ));
     let mut connection = ClientBuilder::new(schema, support::Once::new(server))
         .signed_in(support::held("alice"))
         .connect_driven()
@@ -1096,18 +1090,15 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
         policies: &str,
     ) -> (ConnettoConnection<Script>, Script) {
         let definition = format!("{SCHEMA}\nALTER TABLE effects ENABLE ROW LEVEL SECURITY;");
-        let schema = SyncSchema::new(
-            connetto_translate::translate_shared::<String>(
-                connetto_translate::Documents::new(
-                    &definition,
-                    policies,
-                    connetto_test_harness::FIXTURE_ROLES,
-                    connetto_test_harness::FIXTURE_READER,
-                ),
-                &["effects"],
-            )
-            .unwrap(),
-        );
+        let schema = SyncSchema::new(connetto_test_harness::bundle_sharing(
+            connetto_translate::Documents::new(
+                &definition,
+                policies,
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ),
+            &["effects"],
+        ));
         let server = Script::default();
         server.say(support::handshake_ack());
         let connection = ClientBuilder::new(schema, support::Once::new(server.clone()))

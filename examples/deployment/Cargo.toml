@@ -9,5 +9,8 @@ publish = false
 repository = "https://github.com/connetto-rs/connetto-rs"
 
 
+[build-dependencies]
+connetto-artifact-key = { path = "../../crates/connetto-artifact-key" }
+
 [lints.rust]
 missing_docs = "deny"

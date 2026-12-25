@@ -89,33 +89,28 @@ impl Authorization {
 /// A file holding the artifact of `schema` and `policies` over the fixture's
 /// roles, as a server and its clients read it from `CONNETTO_ARTIFACT_FILE`.
 ///
-/// The file is named by the artifact's version and stays in the target
-/// directory, where the processes of a run share it.
+/// The file is the one [`artifact`](crate::artifact) shares between the
+/// processes of a run.
 ///
 /// # Panics
 ///
-/// When the documents do not translate or the file cannot be written, both
-/// setup failures.
+/// When the documents do not translate, and as [`artifact`](crate::artifact),
+/// all setup failures.
 #[must_use]
 pub fn artifact_file(schema: &str, policies: &str) -> PathBuf {
-    let artifact = crate::artifact::<crate::ConnettoDefaults>(connetto_translate::Documents::new(
+    let documents = connetto_translate::Documents::new(
         schema,
         policies,
         crate::FIXTURE_ROLES,
         crate::FIXTURE_READER,
-    ))
+    );
+    let (_, path) = crate::cluster::shared_artifact::<crate::ConnettoDefaults>(
+        documents,
+        &connetto_server::served::DEFAULT_SCHEMAS,
+        &[],
+        &connetto_translate::Acknowledgements::new(),
+    )
     .expect("the fixture's documents translate");
-    let directory = crate::stack::target_dir()
-        .expect("the target directory resolves")
-        .join("test-artifacts");
-    std::fs::create_dir_all(&directory).expect("a directory for the artifacts");
-    let path = directory.join(format!("{}.artifact", artifact.version()));
-    // Renamed into place, so a process reading the file never sees half of it.
-    let mut staged = tempfile::NamedTempFile::new_in(&directory).expect("a staging file");
-    std::io::Write::write_all(&mut staged, &artifact.to_bytes()).expect("the artifact writes");
-    staged
-        .persist(&path)
-        .expect("the artifact moves into place");
     path
 }
 

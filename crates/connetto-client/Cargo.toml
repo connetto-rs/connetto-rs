@@ -316,6 +316,7 @@ connetto-test-harness = { path = "../connetto-test-harness" }
 # The loop and handshake tests derive the schema version the server compares
 # against, through the same translated-bundle step the server itself runs.
 connetto-translate = { workspace = true }
+connetto-demo-deployment = { path = "../../examples/deployment" }
 # The write-path loop tests read the server's Postgres target back through a
 # typed diesel-async query, so the async DSL must be nameable directly.
 diesel-async = { version = "0.10", default-features = false, features = [

@@ -43,18 +43,15 @@ fn schema() -> SyncSchema {
 }
 
 fn schema_at(major: u32) -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate_shared::<String>(
-            connetto_translate::Documents::new(
-                &format!("{} {major}\n{SCHEMA}", connetto_core::MAJOR_DIRECTIVE),
-                POLICIES,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-            &["vocabulary"],
-        )
-        .expect("translate the shared vocabulary"),
-    )
+    SyncSchema::new(connetto_test_harness::bundle_sharing(
+        connetto_translate::Documents::new(
+            &format!("{} {major}\n{SCHEMA}", connetto_core::MAJOR_DIRECTIVE),
+            POLICIES,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &["vocabulary"],
+    ))
 }
 
 fn payload(owner: &str, vocabulary_id: i64) -> Vec<u8> {
