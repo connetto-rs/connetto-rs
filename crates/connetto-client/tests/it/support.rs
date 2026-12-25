@@ -156,7 +156,7 @@ pub fn bundle(ddl: &str) -> SyncSchema {
 
 /// A translated before trigger with its helper inventory.
 pub fn helper_bundle() -> SchemaBundle {
-    connetto_translate::translate_shared::<String>(
+    connetto_test_harness::bundle_sharing(
         connetto_translate::Documents::new(
             "-- connetto:major 1
              CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL);
@@ -170,7 +170,6 @@ pub fn helper_bundle() -> SchemaBundle {
         ),
         &[],
     )
-    .expect("translate helper fixture")
 }
 
 /// A held credential for `user_id`, minting the standard `user:<user_id>` grant.
@@ -626,15 +625,14 @@ CREATE POLICY notes_select ON notes
 
 /// The schema the translation of `document` builds.
 pub fn translated(document: &str) -> SyncSchema {
-    SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
             document,
             "",
             connetto_test_harness::FIXTURE_ROLES,
             connetto_test_harness::FIXTURE_READER,
-        ))
-        .expect("translate the sources"),
-    )
+        ),
+    ))
 }
 
 /// One `(id, team_id)` row of a [`TEAM_NOTES`] table, as a snapshot inserts it.

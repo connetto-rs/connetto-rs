@@ -23,7 +23,7 @@ pub enum ArtifactFileError {
         #[source]
         source: std::io::Error,
     },
-    /// The file holds no artifact this build reads.
+    /// The file holds no artifact made from this build's sources.
     #[error("decoding {path}, which {ARTIFACT_VAR} names")]
     Decode {
         /// The path of the file.
@@ -46,7 +46,7 @@ pub const ARTIFACT_VAR: &str = "CONNETTO_ARTIFACT_FILE";
 pub fn read_artifact() -> Result<Artifact, ArtifactFileError> {
     let path = std::env::var(ARTIFACT_VAR).map_err(|_| ArtifactFileError::Unset)?;
     match std::fs::read(&path) {
-        Ok(bytes) => Artifact::from_bytes(&bytes)
+        Ok(bytes) => Artifact::from_bytes(&bytes, connetto_demo_deployment::ARTIFACT_KEY)
             .map_err(|source| ArtifactFileError::Decode { path, source }),
         Err(source) => Err(ArtifactFileError::Read { path, source }),
     }

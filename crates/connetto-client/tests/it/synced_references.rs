@@ -61,13 +61,12 @@ diesel::table! {
 
 /// The client's schema, translated from the server's as a build bakes it.
 fn schema() -> connetto_core::schema::SchemaBundle {
-    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    connetto_test_harness::bundle(connetto_translate::Documents::new(
         PG_DDL,
         POLICIES,
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     ))
-    .expect("translate the sources")
 }
 
 /// Bob's folder with one of Alice's notes in it, and the server wired to serve

@@ -1521,6 +1521,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "connetto-artifact-key"
+version = "0.0.0"
+dependencies = [
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "connetto-auth-session"
 version = "0.0.0"
 dependencies = [
@@ -1559,6 +1569,7 @@ dependencies = [
  "chacha20poly1305",
  "connetto-app-attest",
  "connetto-core",
+ "connetto-demo-deployment",
  "connetto-exchange",
  "connetto-peer",
  "connetto-peer-android",
@@ -1660,6 +1671,9 @@ dependencies = [
 [[package]]
 name = "connetto-demo-deployment"
 version = "0.0.0"
+dependencies = [
+ "connetto-artifact-key",
+]
 
 [[package]]
 name = "connetto-demo-stack"
@@ -1733,6 +1747,7 @@ dependencies = [
  "connetto-ca",
  "connetto-client",
  "connetto-core",
+ "connetto-demo-deployment",
  "connetto-file-server",
  "connetto-schema",
  "connetto-server",
@@ -1744,6 +1759,7 @@ dependencies = [
  "linux-keyutils-keyring-store",
  "openidconnect",
  "rcgen",
+ "reqwest 0.13.5",
  "ring",
  "rosetta-uuid",
  "rpassword",
@@ -1972,7 +1988,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -1987,12 +2003,12 @@ dependencies = [
 [[package]]
 name = "connetto-schema-source"
 version = "0.0.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 
 [[package]]
 name = "connetto-schema-sync"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#4265acb4a27731b85b4bd2f1d95252d72ddb7be8"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8e86643ae30011f463625319a223aef3df1368e4"
 dependencies = [
  "connetto-schema",
  "diesel",
@@ -2101,6 +2117,7 @@ dependencies = [
  "connetto-ca",
  "connetto-client",
  "connetto-core",
+ "connetto-demo-deployment",
  "connetto-demo-support",
  "connetto-file-client",
  "connetto-peer-apple",
@@ -3852,7 +3869,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5163,7 +5180,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -6767,7 +6784,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "thiserror 2.0.24",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6937,7 +6954,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7754,7 +7771,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#683f84dbd73009a5d776b52e8b6fd290e6ba22f3"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
@@ -7773,7 +7790,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#0b39193ef6d97fe812f1fe175ad7ab5af0240325"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#683f84dbd73009a5d776b52e8b6fd290e6ba22f3"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -7783,7 +7800,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
 dependencies = [
  "diesel",
  "libc",
@@ -7799,7 +7816,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7816,7 +7833,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7827,7 +7844,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7838,7 +7855,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7849,7 +7866,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -7860,7 +7877,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#308536fc758b73309c23ba934ef703cfce88083b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -8776,7 +8793,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9641,7 +9658,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys 2.17.0",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10485,7 +10502,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10567,7 +10584,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#96a605e3de420bb0b45e24cc557699b582d0ab90"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#726102e3fd4a108d502902510cd27ad76207bff4"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -10768,7 +10785,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11379,7 +11396,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12072,7 +12089,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12724,7 +12741,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12745,7 +12762,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "raw-window-handle 0.6.2",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "windows-version",
 ]
 
@@ -13261,7 +13278,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

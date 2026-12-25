@@ -786,7 +786,7 @@ fn split_grants_bundle() -> connetto_core::schema::SchemaBundle {
          REVOKE INSERT, UPDATE, DELETE ON memos FROM authenticated;",
         connetto_test_harness::FIXTURE_ROLES
     );
-    connetto_translate::translate::<String>(connetto_translate::Documents::new(
+    connetto_test_harness::bundle(connetto_translate::Documents::new(
         "-- connetto:major 1
 CREATE TABLE notes (id BIGINT PRIMARY KEY);
 CREATE TABLE memos (id BIGINT PRIMARY KEY);
@@ -795,7 +795,6 @@ CREATE TABLE tags (id BIGINT PRIMARY KEY, label TEXT);",
         &roles,
         connetto_test_harness::FIXTURE_READER,
     ))
-    .expect("translate the sources")
 }
 
 fn insert_note(connection: &mut SqliteConnection, id: i64) -> diesel::QueryResult<usize> {
