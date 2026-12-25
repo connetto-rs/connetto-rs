@@ -473,14 +473,8 @@ where
                 ));
             }
         };
-        let tables = match self.subscription_tables(&spec) {
-            Ok(tables) => tables,
-            // Only a declaration opening its own subscription is refused for
-            // reading a table this kind's copy lacks.
-            Err(ClientError::NotGranted { .. }) if !matches!(holds, Holds::Own) => HashSet::new(),
-            Err(err) => return Err(err),
-        };
-        let reads_local = tables
+        let reads_local = self
+            .subscription_tables(&spec)?
             .iter()
             .any(|table| self.local_tables().contains(table));
         if alert.is_some() && reads_local {
