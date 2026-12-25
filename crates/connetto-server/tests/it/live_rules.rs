@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use connetto_core::messages::{
     AckCredits, BulkMessage, ControlMessage, FullResyncReason, Grant, Handshake, Subscribe,
-    SubscriptionSpec,
+    SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
@@ -460,7 +460,8 @@ async fn policy_tightening_answers_a_computed_subscription_again_under_new_rules
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: "count".to_owned(),
-            spec: SubscriptionSpec::new("SELECT COUNT(*) FROM orders"),
+            spec: SubscriptionSpec::new("SELECT COUNT(*) FROM orders")
+                .with_shape(SubscriptionShape::Scalar),
         }))
         .await
         .expect("subscribe");

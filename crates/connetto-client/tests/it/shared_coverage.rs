@@ -7,7 +7,8 @@ use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, DataDir, S
 use connetto_core::Cursor;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, LivePatch, MutationApplied,
-    MutationReject, MutationRejectReason, SnapshotEnd, SnapshotPatch, SubscriptionSpec,
+    MutationReject, MutationRejectReason, SnapshotEnd, SnapshotPatch, SubscriptionShape,
+    SubscriptionSpec,
 };
 use connetto_core::test_support::FakeTransport;
 use connetto_core::traits::IncomingFrame;
@@ -421,7 +422,11 @@ async fn an_aggregate_subscription_covers_no_shared_row() {
     let keys = super::support::SharedKeys::default();
     let mut alice = connect(directory.path(), keys.clone(), "alice", Vec::new()).await;
     alice
-        .subscribe_spec("count", SubscriptionSpec::new("SELECT count(*) FROM tags"))
+        .subscribe_spec(
+            "count",
+            SubscriptionSpec::new("SELECT count(*) FROM tags")
+                .with_shape(SubscriptionShape::Scalar),
+        )
         .await
         .expect("subscribe the aggregate");
     let mut bob = connect(directory.path(), keys, "bob", vec![snapshot("b", &[1])]).await;

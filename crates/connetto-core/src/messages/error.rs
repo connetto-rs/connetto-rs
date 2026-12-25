@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::SubscriptionShape;
 use crate::schema::Major;
 
 /// The one detail text a refused subscription carries.
@@ -23,6 +24,42 @@ pub const SUBSCRIPTION_REFUSED: &str = "subscription refused";
 /// A fixed phrase like [`SUBSCRIPTION_REFUSED`], so it names neither the table
 /// nor the change. The reasons go to the structured log.
 pub const SUBSCRIPTION_REFUSED_SCHEMA: &str = "subscription refused, schema changed";
+
+/// How the detail of a subscription refused for its declared shape opens.
+const SHAPE_REFUSAL: &str = "subscription refused, declared ";
+
+/// The detail a subscription carries when its query has the `classified`
+/// shape and the caller `declared` another.
+///
+/// It names what the translated query already settled, which tells a caller
+/// nothing about tables or columns.
+#[must_use]
+pub fn subscription_refused_shape(
+    declared: SubscriptionShape,
+    classified: SubscriptionShape,
+) -> String {
+    let layout = match declared {
+        SubscriptionShape::Groups => {
+            ", a groups query selects exactly its GROUP BY expressions and then one aggregate"
+        }
+        SubscriptionShape::Rows | SubscriptionShape::Scalar => "",
+    };
+    format!(
+        "{SHAPE_REFUSAL}{} but the query is {}{layout}",
+        declared.name(),
+        classified.name()
+    )
+}
+
+/// Whether `detail` refuses the subscription it relates to for good, as
+/// [`SUBSCRIPTION_REFUSED`], [`SUBSCRIPTION_REFUSED_SCHEMA`] and
+/// [`subscription_refused_shape`] do.
+#[must_use]
+pub fn refuses_subscription(detail: &str) -> bool {
+    detail == SUBSCRIPTION_REFUSED
+        || detail == SUBSCRIPTION_REFUSED_SCHEMA
+        || detail.starts_with(SHAPE_REFUSAL)
+}
 
 /// The one detail text a refused content ticket carries.
 ///

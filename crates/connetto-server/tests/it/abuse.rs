@@ -31,7 +31,7 @@ use connetto_core::SessionId;
 use connetto_core::auth::Principal;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, Grant, Handshake, SUBSCRIPTION_REFUSED, Subscribe,
-    SubscriptionSpec,
+    SubscriptionShape, SubscriptionSpec, subscription_refused_shape,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -405,11 +405,20 @@ async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
 /// Subscribe and read until the subscription resolves, returning the frame that
 /// settled it.
 async fn subscribe(client: &mut LoopbackTransport, sub_id: &str, query: &str) -> ControlMessage {
+    subscribe_spec(client, sub_id, SubscriptionSpec::new(query)).await
+}
+
+/// Subscribe with a full spec and read until the subscription resolves.
+async fn subscribe_spec(
+    client: &mut LoopbackTransport,
+    sub_id: &str,
+    spec: SubscriptionSpec,
+) -> ControlMessage {
     client
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: sub_id.to_owned(),
-            spec: SubscriptionSpec::new(query),
+            spec,
         }))
         .await
         .expect("send subscribe");
@@ -912,6 +921,70 @@ async fn filtered_reads_drive_no_counter() {
         ban_row(fixture.admin(), "grace").await.is_none(),
         "a read must never reach a threshold, whatever the policy withheld"
     );
+
+    live.client.close().await.expect("close");
+    live.server.await.expect("join server");
+}
+
+/// A declared shape the query lacks is refused naming both shapes, and names nothing that does not resolve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mismatched_shape_is_refused_without_a_counter() {
+    let fixture = Fixture::acquire().await;
+    reset_tables(&fixture).await;
+    let guard = guard(&fixture, limits(2, 1), None);
+    let manager = manager(&fixture, silent_policy(), &guard);
+
+    let mut live = connect(
+        &manager,
+        "reader",
+        &[&format!(
+            "user:{}#one",
+            connetto_test_harness::ids::user("heidi")
+        )],
+    )
+    .await;
+    let mismatches = [
+        (
+            "SELECT COUNT(*) FROM orders",
+            SubscriptionShape::Rows,
+            SubscriptionShape::Scalar,
+        ),
+        (QUERY, SubscriptionShape::Scalar, SubscriptionShape::Rows),
+        (
+            "SELECT status, COUNT(*) FROM orders GROUP BY status",
+            SubscriptionShape::Scalar,
+            SubscriptionShape::Groups,
+        ),
+        (
+            "SELECT COUNT(*), status FROM orders GROUP BY status",
+            SubscriptionShape::Groups,
+            SubscriptionShape::Rows,
+        ),
+    ];
+    for (nth, (query, declared, classified)) in mismatches.into_iter().enumerate() {
+        let sub_id = format!("sub-{nth}");
+        let settled = subscribe_spec(
+            &mut live.client,
+            &sub_id,
+            SubscriptionSpec::new(query).with_shape(declared),
+        )
+        .await;
+        let ControlMessage::NonFatalError(refusal) = settled else {
+            panic!("{query} declared {declared:?} is refused, got {settled:?}");
+        };
+        assert_eq!(refusal.related_to.as_deref(), Some(sub_id.as_str()));
+        assert_eq!(
+            refusal.detail,
+            subscription_refused_shape(declared, classified)
+        );
+    }
+
+    let settled = subscribe(&mut live.client, "rows", QUERY).await;
+    assert!(
+        matches!(settled, ControlMessage::SnapshotEnd(_)),
+        "the connection stays open past its one-refusal threshold, got {settled:?}"
+    );
+    assert!(ban_row(fixture.admin(), "heidi").await.is_none());
 
     live.client.close().await.expect("close");
     live.server.await.expect("join server");

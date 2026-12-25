@@ -571,7 +571,9 @@ mod aggregates {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use connetto_core::messages::{ControlMessage, SUBSCRIPTION_REFUSED};
+    use connetto_core::messages::{
+        ControlMessage, SUBSCRIPTION_REFUSED, SubscriptionShape, SubscriptionSpec,
+    };
     use connetto_core::test_support::TestGrantChecker;
     use connetto_server::{
         AbuseConfig, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource, RequestGuard,
@@ -665,7 +667,11 @@ mod aggregates {
             )
             .await;
         client
-            .subscribe("cheapest", "SELECT MIN(n) FROM counts")
+            .subscribe_spec(
+                "cheapest",
+                SubscriptionSpec::new("SELECT MIN(n) FROM counts")
+                    .with_shape(SubscriptionShape::Scalar),
+            )
             .await;
 
         let ControlMessage::NonFatalError(refusal) = client.next_control().await else {
@@ -702,7 +708,11 @@ mod aggregates {
                     )
                     .await;
                 client
-                    .subscribe("cheapest", "SELECT MIN(n) FROM counts")
+                    .subscribe_spec(
+                        "cheapest",
+                        SubscriptionSpec::new("SELECT MIN(n) FROM counts")
+                            .with_shape(SubscriptionShape::Scalar),
+                    )
                     .await;
                 client.expect_aggregate_columns("cheapest").await;
                 let ControlMessage::AggregateUpdate(seeded) = client.next_control().await else {

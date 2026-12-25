@@ -19,8 +19,8 @@
 use connetto_client::reconnect::ReconnectPolicy;
 use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection};
 use connetto_core::messages::{
-    ControlMessage, HandshakeAck, NonFatalError, SUBSCRIPTION_REFUSED, SubscriptionSpec,
-    WriterGrant,
+    ControlMessage, HandshakeAck, NonFatalError, SUBSCRIPTION_REFUSED, SubscriptionShape,
+    SubscriptionSpec, WriterGrant,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, LoopbackError, LoopbackTransport, loopback};
@@ -218,9 +218,12 @@ async fn aggregate_upstream_nonfatal_reaches_the_tab() {
 
     // The tab's aggregate registers a private upstream sub the fake server
     // rejects. The worker's NonFatal for it must map back to this tab's sub id.
-    tab.subscribe("tab-agg", AGG_QUERY)
-        .await
-        .expect("aggregate subscribe");
+    tab.subscribe_spec(
+        "tab-agg",
+        SubscriptionSpec::new(AGG_QUERY).with_shape(SubscriptionShape::Scalar),
+    )
+    .await
+    .expect("aggregate subscribe");
     let related = loop {
         match tab.pump_one().await.expect("tab pump") {
             ClientEvent::NonFatal { related_to, .. } => break related_to,

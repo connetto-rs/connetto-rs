@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use connetto_core::PROTOCOL_VERSION;
-use connetto_core::messages::{ControlMessage, Handshake, Subscribe, SubscriptionSpec};
+use connetto_core::messages::{
+    ControlMessage, Handshake, Subscribe, SubscriptionShape, SubscriptionSpec,
+};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_schema_sync::connetto_oplog_entries;
@@ -424,7 +426,8 @@ async fn async_pg_reexec_bootstraps_min() {
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: "cheapest".to_owned(),
-            spec: SubscriptionSpec::new("SELECT MIN(amount) FROM aggs"),
+            spec: SubscriptionSpec::new("SELECT MIN(amount) FROM aggs")
+                .with_shape(SubscriptionShape::Scalar),
         }))
         .await
         .expect("send subscribe");
@@ -1191,7 +1194,7 @@ async fn bootstrap_agg<T: Transport>(
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: sub_id.to_owned(),
-            spec: SubscriptionSpec::new(query),
+            spec: SubscriptionSpec::new(query).with_shape(SubscriptionShape::Scalar),
         }))
         .await
         .expect("send subscribe");

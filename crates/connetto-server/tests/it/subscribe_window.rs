@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use connetto_core::Cursor;
-use connetto_core::messages::{AggregateChange, BulkMessage, ControlMessage, SqliteValue};
+use connetto_core::messages::{
+    AggregateChange, BulkMessage, ControlMessage, SqliteValue, SubscriptionShape, SubscriptionSpec,
+};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::IncomingFrame;
 use connetto_server::{
@@ -297,7 +299,11 @@ async fn a_change_during_an_aggregate_bootstrap_is_counted() {
         )
         .await;
     client
-        .subscribe("count", "SELECT COUNT(*) FROM orders")
+        .subscribe_spec(
+            "count",
+            SubscriptionSpec::new("SELECT COUNT(*) FROM orders")
+                .with_shape(SubscriptionShape::Scalar),
+        )
         .await;
 
     gate.entered.notified().await;

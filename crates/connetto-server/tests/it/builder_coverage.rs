@@ -16,7 +16,7 @@ use connetto_core::codec::{TAG_BULK, TAG_CONTROL, encode_bulk, encode_control};
 use connetto_core::messages::{
     AckCredits, AggregateUpdate, BulkMessage, ControlMessage, FatalError, FatalErrorReason, Grant,
     Handshake, HandshakeAck, NonFatalError, Ping, RateLimited, SnapshotPatch, Subscribe,
-    SubscriptionSpec,
+    SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_schema::{account_events, authz_account_operation::AccountOperation};
@@ -195,7 +195,7 @@ async fn first_count(client: &mut WebSocketTransport<TcpStream>, sub_id: &str, q
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: sub_id.to_owned(),
-            spec: SubscriptionSpec::new(query),
+            spec: SubscriptionSpec::new(query).with_shape(SubscriptionShape::Scalar),
         }))
         .await
         .expect("send the subscription");

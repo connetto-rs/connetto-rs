@@ -7,7 +7,7 @@ use std::time::Duration;
 use connetto_core::auth::Principal;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, Handshake, PauseCause, SUBSCRIPTION_REFUSED, Subscribe,
-    SubscriptionSpec,
+    SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -333,7 +333,11 @@ async fn an_auth_outage_retry_folds_the_held_event_once() {
         )
         .await;
     counter
-        .subscribe("count", "SELECT COUNT(*) FROM items")
+        .subscribe_spec(
+            "count",
+            SubscriptionSpec::new("SELECT COUNT(*) FROM items")
+                .with_shape(SubscriptionShape::Scalar),
+        )
         .await;
     counter.expect_aggregate_columns("count").await;
     let ControlMessage::AggregateUpdate(seed) = counter.next_control().await else {
@@ -417,7 +421,11 @@ async fn an_auth_outage_during_the_refusal_verdict_refuses_once_and_folds_once()
         )
         .await;
     counter
-        .subscribe("count", "SELECT COUNT(*) FROM stamps")
+        .subscribe_spec(
+            "count",
+            SubscriptionSpec::new("SELECT COUNT(*) FROM stamps")
+                .with_shape(SubscriptionShape::Scalar),
+        )
         .await;
     counter.expect_aggregate_columns("count").await;
     let ControlMessage::AggregateUpdate(seed) = counter.next_control().await else {

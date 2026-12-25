@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use connetto_core::PROTOCOL_VERSION;
 use connetto_core::messages::{
-    AggregateChange, ControlMessage, Handshake, SqliteValue, Subscribe, SubscriptionSpec,
+    AggregateChange, ControlMessage, Handshake, SqliteValue, Subscribe, SubscriptionShape,
+    SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -224,7 +225,8 @@ async fn reexec_bootstraps_folds_and_retriggers() {
         .send_control(ControlMessage::Subscribe(Subscribe {
             snapshot_complete: true,
             sub_id: "cheapest".to_owned(),
-            spec: SubscriptionSpec::new("SELECT MIN(amount) FROM orders"),
+            spec: SubscriptionSpec::new("SELECT MIN(amount) FROM orders")
+                .with_shape(SubscriptionShape::Scalar),
         }))
         .await
         .expect("send subscribe");
@@ -295,7 +297,11 @@ async fn maximum_timestamptz_uses_replica_text() {
         )
         .await;
     client
-        .subscribe("latest", "SELECT MAX(observed) FROM aggregate_stamps")
+        .subscribe_spec(
+            "latest",
+            SubscriptionSpec::new("SELECT MAX(observed) FROM aggregate_stamps")
+                .with_shape(SubscriptionShape::Scalar),
+        )
         .await;
     let columns = client.expect_aggregate_columns("latest").await;
     assert_eq!(columns.columns.len(), 1);

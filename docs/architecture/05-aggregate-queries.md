@@ -1,6 +1,6 @@
 # 05: Aggregate Queries
 
-Aggregate queries answer over rows the caller may not hold, and they split by where the data lives. This chapter covers the two answer paths, the server-side delta family and its grouped folds, the client's answer-path classifier, the client resting table, per-viewer re-execution on row-level-secured tables, and the client live handles. Row subscriptions are [04-subscriptions.md](04-subscriptions.md), the server mechanics and the re-execution failure classes are [10-subscription-materializer.md](10-subscription-materializer.md), the client-query mechanism is [13-client-connection.md](13-client-connection.md), and the `subql` capabilities the paths follow are [subql.md](subql.md).
+Aggregate queries answer over rows the caller may not hold, and they split by where the data lives. This chapter covers the two answer paths, the server-side delta family and its grouped folds, the declared shape, the client resting table, per-viewer re-execution on row-level-secured tables, and the client live handles. Row subscriptions are [04-subscriptions.md](04-subscriptions.md), the server mechanics and the re-execution failure classes are [10-subscription-materializer.md](10-subscription-materializer.md), the client-query mechanism is [13-client-connection.md](13-client-connection.md), and the `subql` capabilities the paths follow are [subql.md](subql.md).
 
 ## Two answer paths
 
@@ -20,9 +20,9 @@ A subscription whose groups outgrow the group budget, which defaults to 1024 gro
 
 Multi-table aggregates, aggregates that `JOIN` several tables, have no in-process maintenance and ride the same re-execution tier. `subql` tracks the tables a query touches and re-reads it when a change lands on any of them.
 
-## The client's answer-path classifier
+## The declared shape
 
-The client's classifier is deliberately broader than the server-side family. `AGGREGATE_FUNCTIONS` in [live.rs](../../crates/connetto-client/src/live.rs) recognizes the delta family plus `MIN`, `MAX`, and SQLite's `TOTAL`. It decides only which path a query rides, never what the server maintains. Anything aggregate-shaped must reach the server path, because running it as a row query against a partial replica would return a wrong answer silently. `MIN` and `MAX` are then served by re-execution.
+The method or wrapper a caller watches through declares the subscription's shape, rows, a scalar aggregate or a grouped aggregate, and `SubscriptionSpec.shape` carries it on the wire and in the stored subscription record. The server classifies the translated query over its served catalog, where a call aggregates when the catalog's functions of its name are aggregates, custom aggregates included, and refuses a declaration of another shape with a `NonFatal` naming both. A scalar query is one `SELECT` with no `GROUP BY` that aggregates in its select items or `HAVING`. A grouped query selects exactly its `GROUP BY` expressions first and one aggregate last. Every other query is rows, which `Rows` serves. A typed diesel query's shape comes from its type, so a grouped selection out of that layout does not compile, and offline a boxed query is stored as declared until the server checks it on reconnect.
 
 `TOTAL` has no server-side variant at all. `subql` has no `AggSpec` member for it and no re-execution class, so it rides the registration-refusal path and surfaces as `NonFatal`, loud rather than silently wrong, though that exact fate is untested end to end.
 

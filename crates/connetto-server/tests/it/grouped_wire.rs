@@ -10,7 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use connetto_core::messages::{AggregateChange, ControlMessage, SqliteValue};
+use connetto_core::messages::{
+    AggregateChange, ControlMessage, SqliteValue, SubscriptionShape, SubscriptionSpec,
+};
 use connetto_core::test_support::TestGrantChecker;
 use connetto_server::{
     AbuseConfig, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource, RequestGuard,
@@ -118,9 +120,10 @@ async fn a_grouped_subscription_delivers_per_group_deltas_with_the_key_populated
         )
         .await;
     client
-        .subscribe(
+        .subscribe_spec(
             "by-status",
-            "SELECT status, COUNT(*) FROM orders GROUP BY status",
+            SubscriptionSpec::new("SELECT status, COUNT(*) FROM orders GROUP BY status")
+                .with_shape(SubscriptionShape::Groups),
         )
         .await;
 
@@ -215,9 +218,10 @@ async fn a_demoted_subscription_answers_whole_and_logs_the_transition() {
             let mut client = connect(&manager);
             client.handshake_with("wide", &format!("user:{}", connetto_test_harness::ids::user("wide"))).await;
             client
-                .subscribe(
+                .subscribe_spec(
                     "by-status",
-                    "SELECT status, COUNT(*) FROM orders GROUP BY status",
+                    SubscriptionSpec::new("SELECT status, COUNT(*) FROM orders GROUP BY status")
+                        .with_shape(SubscriptionShape::Groups),
                 )
                 .await;
 
@@ -271,9 +275,10 @@ async fn binary_groups_keep_their_cells_and_distinct_keys_on_the_wire() {
             )
             .await;
         client
-            .subscribe(
+            .subscribe_spec(
                 "groups",
-                "SELECT category, COUNT(*) FROM orders GROUP BY category",
+                SubscriptionSpec::new("SELECT category, COUNT(*) FROM orders GROUP BY category")
+                    .with_shape(SubscriptionShape::Groups),
             )
             .await;
         let columns = client.expect_aggregate_columns("groups").await;
@@ -315,9 +320,10 @@ async fn empty_grouped_answer_declares_columns_before_a_group_is_born() {
         )
         .await;
     client
-        .subscribe(
+        .subscribe_spec(
             "groups",
-            "SELECT status, COUNT(*) FROM orders GROUP BY status",
+            SubscriptionSpec::new("SELECT status, COUNT(*) FROM orders GROUP BY status")
+                .with_shape(SubscriptionShape::Groups),
         )
         .await;
     let columns = client.expect_aggregate_columns("groups").await;
