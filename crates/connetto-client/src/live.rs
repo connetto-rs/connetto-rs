@@ -124,19 +124,6 @@ struct ParsedSubscription {
     keyed: bool,
 }
 
-/// The lowercased names of every table a subscription query reads.
-///
-/// The same extraction the pump uses to route refreshes, exposed so a relay
-/// serving the wire protocol from a worker-held replica can route snapshots
-/// and live patches by table.
-///
-/// # Errors
-///
-/// [`ClientError::Session`] when the SQL cannot be parsed.
-pub fn subscription_tables(sql: &str) -> Result<HashSet<String>, ClientError> {
-    Ok(parse_subscription(sql)?.tables)
-}
-
 /// Whether a rendered subscription query is answered by server-pushed
 /// aggregate frames rather than from the replica: a scalar aggregate or a
 /// grouped statistic (R84), whose keyed frames ride the same path.
@@ -533,7 +520,7 @@ fn bind_literal(bind: &SqliteValue) -> Result<String, ClientError> {
 /// a literal, skipping quoted regions. Local re-execution has no bind API for
 /// a raw SQL string with a dynamic bind list, and the values are the client's
 /// own typed data, escaped per storage class.
-fn inline_binds(sql: &str, binds: &[SqliteValue]) -> Result<String, ClientError> {
+pub(crate) fn inline_binds(sql: &str, binds: &[SqliteValue]) -> Result<String, ClientError> {
     let mut out = String::with_capacity(sql.len());
     let mut remaining = binds.iter();
     let mut in_quote: Option<char> = None;
@@ -5249,10 +5236,10 @@ mod tests {
         }
     }
 
-    // The public aggregate-shape classifier mirrors subscription_tables: it is
-    // the relay's way to route a tab Subscribe to the aggregate path instead of
-    // a row snapshot, matching the client's own routing. A grouped statistic
-    // rides the aggregate path too: its frames are aggregate frames.
+    // The public aggregate-shape classifier is the relay's way to route a tab
+    // Subscribe to the aggregate path instead of a row snapshot, matching the
+    // client's own routing. A grouped statistic rides the aggregate path too:
+    // its frames are aggregate frames.
     #[test]
     fn subscription_is_aggregate_classifies_shape() {
         assert!(subscription_is_aggregate("SELECT COUNT(*) FROM `orders`").expect("parse"));

@@ -81,7 +81,7 @@ use connetto_client::{
     AffectedRow, ClientError, ClientEvent, Colleague, ConnettoConnection, DrainTimer, ExportScope,
     GateAskOutcome, GateController, GateSink, ImportChoices, ImportOutcome, KeepaliveTimer,
     PolicyTables, Refused, RelayNotice, ResendTimer, ShareKeyTimer, SystemClock, WriterGrant,
-    WriterRequest, replay_aborting, replica_schema, subscription_is_aggregate, subscription_tables,
+    WriterRequest, replay_aborting, replica_schema, subscription_is_aggregate,
 };
 use connetto_core::messages::{
     AggregateChange, AggregateColumns, AggregateUpdate, BulkMessage, ConflictRow, ControlMessage,
@@ -979,7 +979,7 @@ impl RelayHub {
                 let mut worker = worker;
                 worker.track_relay_notices();
                 let state = initial_hub_state(
-                    &worker,
+                    &mut worker,
                     reconnect.as_ref(),
                     local_tables,
                     standalone_tables,
@@ -1396,7 +1396,7 @@ async fn shovel<D>(
 }
 
 fn initial_hub_state<U, F, S>(
-    worker: &ConnettoConnection<U>,
+    worker: &mut ConnettoConnection<U>,
     reconnect: Option<&HubReconnect<F, S>>,
     local_tables: HashSet<String>,
     standalone_tables: Option<Vec<String>>,
@@ -1423,7 +1423,7 @@ where
     if let Some(driver) = reconnect {
         for (sub_id, spec) in &driver.upstream {
             if let Ok(false) = subscription_is_aggregate(&spec.query)
-                && let Ok(tables) = subscription_tables(&spec.query)
+                && let Ok(tables) = worker.subscription_tables(spec)
             {
                 state.resync_tables.insert(sub_id.clone(), tables);
             }
@@ -3757,7 +3757,7 @@ where
         }
         Ok(true) => register_tab_aggregate(worker, agg_routes, tab, id, subscribe).await,
         Ok(false) => {
-            let tables = match subscription_tables(&subscribe.spec.query) {
+            let tables = match worker.subscription_tables(&subscribe.spec) {
                 Ok(tables) => tables,
                 Err(err) => {
                     tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab subscription refused");
