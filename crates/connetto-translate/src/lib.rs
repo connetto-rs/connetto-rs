@@ -1516,14 +1516,7 @@ fn probe(tier: &'static str) -> Result<SqliteConnection, SchemaError> {
     let refused = |detail: String| SchemaError::Sqlite { tier, detail };
     let mut probe =
         SqliteConnection::establish(":memory:").map_err(|err| refused(err.to_string()))?;
-    connetto_core::schema::jsonb_functions()
-        .register(&mut probe)
-        .map_err(|err| refused(err.to_string()))?;
-    connetto_core::schema::case_fold_functions()
-        .register(&mut probe)
-        .map_err(|err| refused(err.to_string()))?;
-    connetto_core::schema::regex_functions()
-        .register(&mut probe)
+    connetto_core::schema::register_replica_functions(&mut probe)
         .map_err(|err| refused(err.to_string()))?;
     Ok(probe)
 }
@@ -3871,15 +3864,8 @@ mod tests {
             },
         )
         .expect("register the derived write function");
-        connetto_core::schema::jsonb_functions()
-            .register(conn)
-            .expect("register the jsonb functions");
-        connetto_core::schema::case_fold_functions()
-            .register(conn)
-            .expect("register the case folds");
-        connetto_core::schema::regex_functions()
-            .register(conn)
-            .expect("register the regular expression match");
+        connetto_core::schema::register_replica_functions(conn)
+            .expect("register the replica functions");
         exemption
     }
 
