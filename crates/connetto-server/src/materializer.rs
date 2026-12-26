@@ -46,8 +46,9 @@ use sqlite_diff_rs::{
     PatchDelete, PatchSet, PatchsetFormat, PatchsetOp, SchemaWithPK, TableSchema, Update, Value,
 };
 use sqlparser::ast::{
-    BinaryOperator, Distinct, Expr, GroupByExpr, Ident, ObjectNamePart, Select, SelectItem,
-    SetExpr, Statement, TableFactor, TableWithJoins, WildcardAdditionalOptions,
+    BinaryOperator, CastKind, DataType, Distinct, Expr, GroupByExpr, Ident, ObjectNamePart, Select,
+    SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value as SqlValue,
+    WildcardAdditionalOptions,
 };
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -418,7 +419,8 @@ pub(crate) enum ConflictProbe {
 pub struct SqliteRegistration {
     /// The classified registration.
     pub registration: Registration,
-    /// The subscription query reverse translated to Postgres.
+    /// The subscription query reverse translated to Postgres, as a read runs
+    /// it on the database.
     pub pg_sql: String,
     /// The client's binds as the Postgres values `pg_sql`'s placeholders take.
     pub binds: Vec<PgValue<Postgres>>,
@@ -876,7 +878,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
         )?;
         Ok(SqliteRegistration {
             registration,
-            pg_sql: translated.sql,
+            pg_sql: translated.read_sql,
             binds,
         })
     }
@@ -915,11 +917,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
         };
         widen_column_subset(&self.catalog, &self.shapes, &mut statement, kind, version)
             .map_err(MaterializerError::NotGranted)?;
-        Ok(TranslatedQuery {
-            sql: statement.to_string(),
-            parameters,
-            shape,
-        })
+        Ok(TranslatedQuery::new(statement, parameters, shape))
     }
 
     /// The durable request for the translated waking query `pg_sql` with `binds`, read as `caller` and stating `seed`, whose read rule subql folds into its filter (R101).
@@ -1103,8 +1101,13 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
 /// what each of its placeholders takes.
 #[derive(Debug, Clone)]
 pub struct TranslatedQuery {
-    /// The Postgres statement, each SQLite bind index kept as `$N`.
+    /// The Postgres statement subql registers, each SQLite bind index kept as
+    /// `$N`, whose type subql infers from what it meets.
     pub sql: String,
+    /// The Postgres statement a read runs on the database, each `$N` whose
+    /// bind is text Postgres does not compare with its column cast to the
+    /// column's type, since a bind reaches Postgres already typed.
+    pub read_sql: String,
     /// What `$N` takes, keyed by `N`, for each placeholder pg2sqlite could
     /// pair with one column.
     pub parameters: BTreeMap<u32, ParameterType>,
@@ -1113,45 +1116,102 @@ pub struct TranslatedQuery {
 }
 
 impl TranslatedQuery {
+    /// The translation of `statement`, whose placeholders take `parameters`
+    /// and whose answer has `shape`.
+    pub(crate) fn new(
+        statement: Statement,
+        parameters: BTreeMap<u32, ParameterType>,
+        shape: SubscriptionShape,
+    ) -> Self {
+        let sql = statement.to_string();
+        let mut read = statement;
+        cast_text_parameters(&mut read, &parameters);
+        Self {
+            sql,
+            read_sql: read.to_string(),
+            parameters,
+            shape,
+        }
+    }
+
     /// The client's `binds` as the Postgres values `sql`'s placeholders take.
     ///
     /// A client binds a value in the shape its replica stores it, so a bind
     /// meeting a column the replica stores differently is read back: sixteen
-    /// bytes for a `uuid`, an integer of minor units for a
-    /// `NUMERIC`. Every other bind keeps its wire type, and one that does not
-    /// read back is left for the engine or the database to refuse.
+    /// bytes for a `uuid`, an integer of minor units for a `NUMERIC` and an
+    /// integer for a `boolean`. A text bind the statement casts keeps its
+    /// text. Every other bind keeps its wire type, and one that does not read
+    /// back is left for the engine or the database to refuse.
     #[must_use]
     pub fn binds(&self, binds: &[SqliteValue]) -> Vec<PgValue<Postgres>> {
         (1..)
             .zip(binds)
-            .map(|(number, bind)| {
-                pg_bind(
-                    bind,
-                    self.parameters
-                        .get(&number)
-                        .map(|parameter| &parameter.storage),
-                )
-            })
+            .map(|(number, bind)| pg_bind(bind, self.parameters.get(&number)))
             .collect()
     }
 }
 
-/// `bind` as the Postgres value it stands for in a column stored as
-/// `storage`.
-fn pg_bind(bind: &SqliteValue, storage: Option<&ColumnStorage>) -> PgValue<Postgres> {
-    match (bind, storage) {
-        (SqliteValue::Blob(bytes), Some(ColumnStorage::UuidBlob)) => {
+/// `bind` as the Postgres value it stands for in the column `parameter`
+/// meets.
+fn pg_bind(bind: &SqliteValue, parameter: Option<&ParameterType>) -> PgValue<Postgres> {
+    let storage = parameter.map(|parameter| &parameter.storage);
+    let data_type = parameter.map(|parameter| &parameter.data_type);
+    match (bind, storage, data_type) {
+        (SqliteValue::Blob(bytes), Some(ColumnStorage::UuidBlob), _) => {
             crate::pk::uuid_from_blob(bytes)
         }
-        (SqliteValue::Integer(units), Some(ColumnStorage::MinorUnits { scale })) => {
+        (SqliteValue::Integer(units), Some(ColumnStorage::MinorUnits { scale }), _) => {
             crate::pk::decimal_from_minor_units(*units, *scale)
         }
-        (SqliteValue::Null, _) => PgValue::Null,
-        (SqliteValue::Integer(value), _) => PgValue::Int(*value),
-        (SqliteValue::Real(value), _) => PgValue::Float(*value),
-        (SqliteValue::Text(value), _) => PgValue::String(value.clone()),
-        (SqliteValue::Blob(bytes), _) => PgValue::Bytes(bytes.clone()),
+        (SqliteValue::Integer(value), _, Some(DataType::Bool | DataType::Boolean)) => {
+            PgValue::Bool(*value != 0)
+        }
+        (SqliteValue::Null, ..) => PgValue::Null,
+        (SqliteValue::Integer(value), ..) => PgValue::Int(*value),
+        (SqliteValue::Real(value), ..) => PgValue::Float(*value),
+        (SqliteValue::Text(value), ..) => PgValue::String(value.clone()),
+        (SqliteValue::Blob(bytes), ..) => PgValue::Bytes(bytes.clone()),
     }
+}
+
+/// Casts each `$N` of `statement` whose column the replica stores as text
+/// but Postgres compares only with its own type, an enum, a domain, a
+/// temporal, an interval, a JSON or a text `uuid`, to that column's type, so
+/// the text the client binds reads as the column's value.
+fn cast_text_parameters(statement: &mut Statement, parameters: &BTreeMap<u32, ParameterType>) {
+    let _: core::ops::ControlFlow<()> = sqlparser_walk::walk_expressions_mut(statement, |expr| {
+        if let Expr::Value(value) = expr
+            && let SqlValue::Placeholder(token) = &value.value
+            && let Some(parameter) = token
+                .strip_prefix('$')
+                .and_then(|number| number.parse().ok())
+                .and_then(|number: u32| parameters.get(&number))
+            && matches!(
+                parameter.storage,
+                ColumnStorage::Direct | ColumnStorage::UuidText
+            )
+            && matches!(
+                parameter.data_type,
+                DataType::Custom(..)
+                    | DataType::Date
+                    | DataType::Time(..)
+                    | DataType::Timestamp(..)
+                    | DataType::Interval { .. }
+                    | DataType::JSON
+                    | DataType::JSONB
+                    | DataType::Uuid
+            )
+        {
+            let placeholder = core::mem::replace(expr, Expr::value(SqlValue::Null));
+            *expr = Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(placeholder),
+                data_type: parameter.data_type.clone(),
+                format: None,
+            };
+        }
+        core::ops::ControlFlow::Continue(())
+    });
 }
 
 /// One term's seed: the compared columns and the value rows the caller's

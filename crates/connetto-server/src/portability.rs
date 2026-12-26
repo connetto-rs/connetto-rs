@@ -590,11 +590,8 @@ fn validate_query(
         statement,
         parameters,
     } = translate_select(catalog, Some(caller), &query.sql).map_err(PortabilityError::Translate)?;
-    let translated = TranslatedQuery {
-        shape: crate::subscription_shape::classify(catalog, &statement),
-        sql: statement.to_string(),
-        parameters,
-    };
+    let shape = crate::subscription_shape::classify(catalog, &statement);
+    let translated = TranslatedQuery::new(statement, parameters, shape);
     // Stand-ins only fix each placeholder's type for the compile, the read binds the real values.
     let standins = translated.binds(&bind_values(&query.binds, &uuid::Uuid::nil().into()));
     let compiled =
@@ -1048,7 +1045,7 @@ impl PortabilityState {
                 None => None,
             };
             let sql = page_sql(
-                &query.translated.sql,
+                &query.translated.read_sql,
                 &query.key_names,
                 resume.as_ref().map(KeyFilter::predicate),
                 PAGE_ROWS + 1,

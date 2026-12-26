@@ -11604,6 +11604,7 @@ where
         }
         let binds: std::sync::Arc<[PgValue<Postgres>]> = translated.binds(&sub.spec.binds).into();
         let pg_sql = translated.sql;
+        let read_sql = translated.read_sql;
         // The rule's caller-reading term only describes when the caller is stated.
         let subscriber = state
             .principal
@@ -11643,7 +11644,7 @@ where
         )?;
         Ok(Registered {
             registration,
-            pg_sql,
+            pg_sql: read_sql,
             binds,
             member_tables,
             term_tables,
