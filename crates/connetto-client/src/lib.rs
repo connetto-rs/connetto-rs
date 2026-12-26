@@ -958,6 +958,7 @@ struct CopyFacts {
     helpers: Vec<(String, String)>,
     /// Per lowercased logical table, the columns the kind may `INSERT` into,
     /// for each table where that is not every column.
+    #[cfg(feature = "peer")]
     insert_columns: HashMap<String, Vec<String>>,
 }
 
