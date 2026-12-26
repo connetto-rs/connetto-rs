@@ -353,11 +353,7 @@ fn policy_tables_of(
     );
     tables.helper_tables = copy.helper_tables().to_vec();
     tables.facts = Arc::new(crate::CopyFacts {
-        helpers: copy
-            .helper_functions()
-            .iter()
-            .map(|function| (function.name.clone(), function.body.clone()))
-            .collect(),
+        helpers: copy.helper_functions().to_vec(),
         #[cfg(feature = "peer")]
         insert_columns: role
             .into_iter()

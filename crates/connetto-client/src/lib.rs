@@ -949,13 +949,12 @@ pub struct PolicyTables {
     facts: Arc<CopyFacts>,
 }
 
-/// What a kind's copy says about its policy helpers and the columns the kind
-/// may insert.
+/// The replica's policy helpers and the columns the connection's kind may
+/// insert.
 #[derive(Debug, Default)]
 struct CopyFacts {
-    /// Each policy helper the copy's views call, by name, with the body it
-    /// runs.
-    helpers: Vec<(String, String)>,
+    /// Each policy helper the copy's views call.
+    helpers: Vec<connetto_core::schema::HelperFunction<String>>,
     /// Per lowercased logical table, the columns the kind may `INSERT` into,
     /// for each table where that is not every column.
     #[cfg(feature = "peer")]
@@ -13578,14 +13577,15 @@ where
             next += 1;
             let Some(index) = helpers
                 .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(&read.relation))
+                .position(|helper| helper.name.eq_ignore_ascii_case(&read.relation))
             else {
                 continue;
             };
             if core::mem::replace(&mut called[index], true) {
                 continue;
             }
-            for read in self.reads_with(&helpers[index].1, 0)? {
+            let helper = &helpers[index];
+            for read in self.reads_with(&helper.body, helper.parameters.len())? {
                 if !reads.contains(&read) {
                     reads.push(read);
                 }

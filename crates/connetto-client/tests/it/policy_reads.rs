@@ -44,6 +44,53 @@ async fn a_row_watch_answers_once_the_table_its_policy_helper_reads_arrives() {
     notes_answer_once_members_arrive(TEAM_NOTES_THROUGH_HELPER).await;
 }
 
+/// [`TEAM_NOTES_THROUGH_HELPER`] with a helper taking the note's team as its
+/// argument.
+const TEAM_NOTES_THROUGH_ARGUMENT: &str = "-- connetto:major 1
+CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+
+CREATE TABLE members (
+    id BIGINT PRIMARY KEY,
+    team_id TEXT NOT NULL
+);
+
+ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY members_select ON members FOR SELECT USING (true);
+
+CREATE POLICY members_insert ON members FOR INSERT WITH CHECK (true);
+
+CREATE TABLE notes (
+    id BIGINT PRIMARY KEY,
+    team_id TEXT NOT NULL
+);
+
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION has_member(team TEXT) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT EXISTS (SELECT 1 FROM public.members m WHERE m.team_id = team)
+$$;
+
+ALTER FUNCTION has_member(TEXT) OWNER TO helper_owner;
+
+GRANT SELECT ON members TO helper_owner;
+
+CREATE POLICY notes_select ON notes
+    FOR SELECT
+    USING (has_member(team_id));
+";
+
+#[tokio::test]
+async fn a_row_watch_answers_once_the_table_its_policy_helper_with_an_argument_reads_arrives() {
+    let bundle = translated(TEAM_NOTES_THROUGH_ARGUMENT);
+    assert!(
+        bundle.replica_ddl().contains("has_member"),
+        "the policy calls the helper rather than holding its body"
+    );
+    notes_answer_once_members_arrive(TEAM_NOTES_THROUGH_ARGUMENT).await;
+}
+
 super::support::live_spec!(
     Notes,
     (i64, String),

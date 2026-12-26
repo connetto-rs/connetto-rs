@@ -56,7 +56,7 @@ use connetto_core::{
 pub use connetto_core::{CallerKind, KindRoles};
 use diesel::connection::SimpleConnection;
 use diesel::{Connection, SqliteConnection};
-use pg2sqlite::manifest::WrapperKind;
+use pg2sqlite::manifest::{TableManifestEntry, WrapperKind};
 use pg2sqlite::prelude::{
     ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, TranslationWarning,
     UuidRepresentation,
@@ -870,7 +870,9 @@ fn replica_copy(
                 .flat_map(|entry| entry.markers.iter().cloned()),
         )
         .with_helper_tables(
-            helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
+            unread_tables(&manifest.tables)
+                .chain(helper_tables(manifest.helpers, "main"))
+                .chain(tier_helpers.iter().cloned()),
         )
         .with_connection_ddl(connection_ddl)
         .with_before_commit(before_commit(&report.script))
@@ -878,6 +880,7 @@ fn replica_copy(
         .with_function_args(widest_call(&report.script))
         .with_shared_tables(shared.iter().cloned());
     if let Some((shared_report, manifest)) = shared_translation {
+        let unread = unread_tables(&manifest.tables).collect::<Vec<_>>();
         let overlays = manifest.tables.into_iter().filter_map(|entry| {
             entry
                 .overlay
@@ -890,7 +893,10 @@ fn replica_copy(
         let layout = shared_layout(&shared_report.script, &functions, role)?
             .with_overlays(overlays)
             .with_helper_tables(
-                helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
+                unread
+                    .into_iter()
+                    .chain(helper_tables(manifest.helpers, "main"))
+                    .chain(tier_helpers.iter().cloned()),
             );
         copy = copy
             .with_shared_layout(layout)
@@ -928,13 +934,46 @@ fn helper_tables(
     main_schema: &'static str,
 ) -> impl Iterator<Item = (String, String)> {
     helpers.into_iter().map(move |helper| {
-        let schema = match helper.placement {
-            pg2sqlite::prelude::Placement::Main => main_schema,
-            pg2sqlite::prelude::Placement::Attached => "connetto_shared",
-            pg2sqlite::prelude::Placement::Temp => "temp",
-        };
-        (schema.to_owned(), helper.name)
+        (
+            placed_schema(helper.placement, main_schema).to_owned(),
+            helper.name,
+        )
     })
+}
+
+/// The SQLite schema holding what the translation gave `placement`.
+const fn placed_schema(
+    placement: pg2sqlite::prelude::Placement,
+    main_schema: &'static str,
+) -> &'static str {
+    match placement {
+        pg2sqlite::prelude::Placement::Main => main_schema,
+        pg2sqlite::prelude::Placement::Attached => "connetto_shared",
+        pg2sqlite::prelude::Placement::Temp => "temp",
+    }
+}
+
+/// The tables standing for the ones no caller kind may read, each with its
+/// SQLite schema. They hold no row and declare no key.
+fn unread_tables(tables: &[TableManifestEntry]) -> impl Iterator<Item = (String, String)> {
+    tables
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.wrapper,
+                WrapperKind::RlsView | WrapperKind::PrivilegeView
+            ) && !entry.permissions.is_empty()
+                && entry
+                    .permissions
+                    .iter()
+                    .all(|permissions| permissions.select.is_empty())
+        })
+        .map(|entry| {
+            (
+                placed_schema(entry.physical_placement, "main").to_owned(),
+                entry.physical.clone(),
+            )
+        })
 }
 
 /// The local tier a build translates beside its synced schema, and the
@@ -2145,6 +2184,33 @@ mod tests {
                 "the signed-in policy admits alice's row to the signed-in role alone, read as \
                  {kind:?}, and support_staff's policy admitting every row reaches no role"
             );
+        }
+    }
+
+    /// The table standing for one no caller kind may read holds no row and
+    /// declares no key, so the client counts it among the translation's own
+    /// tables and not among the tables whose writes it records.
+    #[test]
+    fn a_table_no_kind_reads_is_a_helper_table() {
+        let schema = majored(
+            "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT); \
+             CREATE TABLE secrets (id INT PRIMARY KEY, token TEXT NOT NULL);",
+        );
+        let roles = format!(
+            "{ROLES}\nREVOKE ALL ON secrets \
+             FROM anon, authenticated, bot_installation, bot, delegated;"
+        );
+        let documents = Documents::new(&schema, "", &roles, READER);
+        let bundle = translate_shared::<String>(documents, &["notes"])
+            .expect("a table no kind reads translates");
+        let replica = bundle.replica();
+        let layout = replica
+            .shared_layout()
+            .expect("a shared table has a layout");
+        let unread = ("main".to_owned(), "secrets_rls".to_owned());
+        for helpers in [replica.helper_tables(), layout.helper_tables()] {
+            assert!(helpers.contains(&unread), "{helpers:?}");
+            assert!(!helpers.iter().any(|(_, name)| name.starts_with("notes")));
         }
     }
 
