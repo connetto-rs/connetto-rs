@@ -354,11 +354,18 @@ fn policy_tables_of(copy: &ReplicaCopy) -> PolicyTables {
         copy.policy_views().iter().cloned(),
     );
     tables.helper_tables = copy.helper_tables().to_vec();
-    tables.helpers = copy
-        .helper_functions()
-        .iter()
-        .map(|function| (function.name.clone(), function.body.clone()))
-        .collect();
+    tables.facts = Arc::new(crate::CopyFacts {
+        helpers: copy
+            .helper_functions()
+            .iter()
+            .map(|function| (function.name.clone(), function.body.clone()))
+            .collect(),
+        insert_columns: copy
+            .insert_columns()
+            .iter()
+            .map(|(table, columns)| (table.to_lowercase(), columns.clone()))
+            .collect(),
+    });
     tables
 }
 

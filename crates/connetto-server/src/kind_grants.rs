@@ -2,11 +2,16 @@
 //! served table, read from the live database (R108).
 //!
 //! A subscription or a write is checked here before the database sees it,
-//! against exactly what `PostgreSQL` checks, columns included: a read needs
+//! against exactly what `PostgreSQL` checks, columns included. A read needs
 //! `SELECT` on every column the statement names, or on any column when it
 //! names none, an `INSERT` needs `INSERT` on the columns it assigns, an
 //! `UPDATE` needs `UPDATE` on the columns it assigns and `SELECT` on those
 //! it reads, and a `DELETE` needs `DELETE` and `SELECT` on what it reads.
+//!
+//! An insert leaves out every non-key column the kind holds no `INSERT` on,
+//! so the row takes the column's default. The write is then refused when a
+//! non-`NULL` value it carried there differs from the stored one, where the
+//! kind may read the column and the row (R108 decision 8).
 //!
 //! A refusal names the table and the kind only when some kind may read the
 //! table, since every application binary carries every kind's client copy
@@ -18,7 +23,7 @@ use std::collections::HashMap;
 use connetto_core::{CallerKind, KindRoles};
 use sql_traits::prelude::{ColumnLike, ColumnPrivilege, DatabaseLike, RoleLike, TableLike};
 use sql_traits::structs::{ActingRole, TargetName};
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Backend, Postgres};
 use subql::{ColumnId, PgDieselDatabase, TableId, catalog_helpers};
 
 use crate::materializer::PlannedWrite;
@@ -150,7 +155,9 @@ impl TableGrants {
     fn writes(&self, kind: CallerKind, write: &PlannedWrite) -> bool {
         let held = &self.kinds[kind.index()];
         match write {
-            PlannedWrite::Insert { assigned, .. } => held.insert.on_all(assigned),
+            PlannedWrite::Insert { assigned, .. } => {
+                held.insert.on_any() && held.insert.on_all(assigned)
+            }
             PlannedWrite::Update { assigned, read, .. } => {
                 held.update.on_all(assigned) && held.select.on_all(read)
             }
@@ -248,24 +255,34 @@ impl KindGrants {
     }
 
     /// Leave out of `write`, when it is an `INSERT` from `kind` on `table`,
-    /// every column holding `NULL` that the kind holds no `INSERT` on. Such a
-    /// `NULL` assigns nothing, so the row takes the column's default, as the
-    /// kind's replica copy stores it (R108 decision 8).
-    pub(crate) fn unassign_ungranted_nulls(
+    /// every column outside `primary_key` the kind holds no `INSERT` on, so
+    /// the row takes the column's default. Returns those of them the kind may
+    /// read, the ones the stored row is compared on.
+    pub(crate) fn unassign_ungranted_insert_columns(
         &self,
         kind: CallerKind,
         table: TableId,
+        primary_key: &[ColumnId],
         write: &mut PlannedWrite,
-    ) {
-        let (PlannedWrite::Insert { new, assigned }, Some(grants)) =
+    ) -> Vec<ColumnId> {
+        let (PlannedWrite::Insert { assigned, .. }, Some(grants)) =
             (write, self.tables.get(&table))
         else {
-            return;
+            return Vec::new();
         };
-        let insert = &grants.kinds[kind.index()].insert;
+        let held = &grants.kinds[kind.index()];
+        let mut compared = Vec::new();
         assigned.retain(|column| {
-            insert.on(*column) || !new.get(usize::from(*column)).is_some_and(Value::is_null)
+            if held.insert.on(*column) || primary_key.contains(column) {
+                true
+            } else {
+                if held.select.on(*column) {
+                    compared.push(*column);
+                }
+                false
+            }
         });
+        compared
     }
 }
 

@@ -10159,6 +10159,13 @@ where
                 self.courier_settle_refusal(author, &settle, MutationRejectReason::Unauthorized)
                     .await
             }
+            Err(WriteError::NotGranted { table }) => {
+                let reason = MutationRejectReason::NotGranted {
+                    table,
+                    kind: author.kind(),
+                };
+                self.courier_settle_refusal(author, &settle, reason).await
+            }
             Err(WriteError::Materializer(err)) => {
                 self.courier_settle_refusal(author, &settle, reject_reason(&err))
                     .await
@@ -11247,6 +11254,14 @@ where
             }
             Err(WriteError::Unauthorized) => {
                 self.settle_and_refuse(transport, settle, MutationRejectReason::Unauthorized, state)
+                    .await
+            }
+            Err(WriteError::NotGranted { table }) => {
+                let reason = MutationRejectReason::NotGranted {
+                    table,
+                    kind: state.principal.kind(),
+                };
+                self.settle_and_refuse(transport, settle, reason, state)
                     .await
             }
             Err(WriteError::Materializer(err)) => {

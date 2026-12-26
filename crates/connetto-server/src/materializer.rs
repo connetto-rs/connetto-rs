@@ -311,7 +311,7 @@ impl RuntimeWritableCatalogBuilder {
 ///
 /// The column sets are the ones the statements the write runs name, so a
 /// policy answering column privileges answers what the database will check.
-/// The apply's `INSERT` names every column and its `UPDATE` sets only the
+/// The apply's `INSERT` names granted columns and its `UPDATE` sets only the
 /// columns that change. Its `WHERE` reads the key, and the conflict probe
 /// reads the version column beside it.
 #[derive(Debug, Clone)]
@@ -387,6 +387,9 @@ pub(crate) struct PlannedConflict {
 pub(crate) struct WritePlan {
     /// Ops in upload order.
     pub ops: Vec<PlannedOp>,
+    /// Per catalog table name, the columns its inserts left out that the
+    /// caller's kind may read, compared with the stored row after the apply.
+    pub insert_comparisons: HashMap<String, Vec<ColumnId>>,
 }
 
 /// The current server row for a conflicting op.
@@ -2724,15 +2727,34 @@ where
                 }
             }
         }
+        let mut insert_comparisons = HashMap::new();
         for op in &mut ops {
-            if let Some(grants) = &self.grants {
-                grants.unassign_ungranted_nulls(kind, op.table_id, &mut op.write);
+            if let Some(grants) = &self.grants
+                && matches!(op.write, PlannedWrite::Insert { .. })
+            {
+                let primary_key = self.read_columns(op.table_id, None)?;
+                let columns = grants.unassign_ungranted_insert_columns(
+                    kind,
+                    op.table_id,
+                    &primary_key,
+                    &mut op.write,
+                );
+                if !columns.is_empty()
+                    && grants.read(kind, op.table_id, Some(&primary_key)).is_ok()
+                    && let Some(table) =
+                        catalog_helpers::table_name::<Pg18>(&self.catalog, op.table_id)
+                {
+                    insert_comparisons.entry(table).or_insert(columns);
+                }
             }
             if let Some(conflict) = &mut op.conflict {
                 conflict.select_list = Arc::clone(self.shapes.select_list_for(kind, op.table_id));
             }
         }
-        Ok(WritePlan { ops })
+        Ok(WritePlan {
+            ops,
+            insert_comparisons,
+        })
     }
 
     /// Resolve `table` in the catalog, or report the schema mismatch.

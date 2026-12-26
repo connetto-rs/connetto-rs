@@ -323,6 +323,7 @@ pub struct ReplicaCopy {
     helper_functions: Vec<HelperFunction<String>>,
     helper_tables: Vec<(String, String)>,
     function_args: usize,
+    insert_columns: Vec<(String, Vec<String>)>,
 }
 
 /// The generated structural step of one local-tier boundary, from the major
@@ -723,7 +724,33 @@ impl ReplicaCopy {
             helper_functions: Vec::new(),
             helper_tables: Vec::new(),
             function_args: 0,
+            insert_columns: Vec::new(),
         }
+    }
+
+    /// The same copy naming, per source table, the columns the kind may
+    /// `INSERT` into, for each table where that is not every column. The
+    /// version is unaffected, since the replica DDL it hashes already holds
+    /// the privileges.
+    #[must_use]
+    pub fn with_insert_columns<T, C>(mut self, tables: impl IntoIterator<Item = (T, C)>) -> Self
+    where
+        T: Into<String>,
+        C: IntoIterator,
+        C::Item: Into<String>,
+    {
+        self.insert_columns = tables
+            .into_iter()
+            .map(|(table, columns)| (table.into(), columns.into_iter().map(Into::into).collect()))
+            .collect();
+        self
+    }
+
+    /// Per source table, the columns the kind may `INSERT` into. A table
+    /// absent here admits an insert into every column.
+    #[must_use]
+    pub fn insert_columns(&self) -> &[(String, Vec<String>)] {
+        &self.insert_columns
     }
 
     /// The same copy naming every source table it carries, the ones the kind

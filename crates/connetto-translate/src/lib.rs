@@ -819,8 +819,13 @@ fn assembled(
     let tier_helpers = tier.map_or(&[][..], |tier| tier.helpers.as_slice());
     for (kind, translation) in CallerKind::ALL.into_iter().zip(translations) {
         let shared_translation = shared_translations.as_mut().and_then(Iterator::next);
-        let (copy, kind_warnings) =
-            kind_copy(translation, shared_translation, shared, tier_helpers)?;
+        let (copy, kind_warnings) = kind_copy(
+            translation,
+            shared_translation,
+            shared,
+            tier_helpers,
+            documents.kind_roles.role(kind),
+        )?;
         for warning in kind_warnings {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
@@ -858,14 +863,15 @@ type Translation = (
     pg2sqlite::manifest::TranslationManifest,
 );
 
-/// The copy one caller kind opens from its `translation`, with its shared
-/// store layout from `shared_translation` when `shared` is non-empty, and the
-/// warnings its translation raised.
+/// The copy one caller kind, acting as `role`, opens from its `translation`,
+/// with its shared store layout from `shared_translation` when `shared` is
+/// non-empty, and the warnings its translation raised.
 fn kind_copy(
     translation: Translation,
     shared_translation: Option<Translation>,
     shared: &[String],
     tier_helpers: &[(String, String)],
+    role: &str,
 ) -> Result<(ReplicaCopy, Vec<TranslationWarning>), SchemaError> {
     let (report, manifest) = translation;
     let replica_ddl = statements_to_ddl(report.script.iter());
@@ -881,6 +887,7 @@ fn kind_copy(
     let views = view_names(report.script.iter());
     let mut copy = ReplicaCopy::new(replica_ddl, pairs, views)
         .with_tables(manifest.tables.iter().map(|entry| entry.logical.clone()))
+        .with_insert_columns(insert_columns(&manifest, role))
         .with_helper_tables(
             helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
         )
@@ -911,6 +918,26 @@ fn kind_copy(
             .with_function_args(widest_call(&shared_report.script));
     }
     Ok((copy, report.warnings))
+}
+
+/// Per table of `manifest`, the columns `role` may `INSERT` into, for each
+/// table where the manifest names `role`'s privileges and they leave a
+/// column out.
+fn insert_columns<'manifest>(
+    manifest: &'manifest pg2sqlite::manifest::TranslationManifest,
+    role: &'manifest str,
+) -> impl Iterator<Item = (&'manifest str, &'manifest [String])> {
+    manifest.tables.iter().filter_map(move |entry| {
+        if entry.permissions.is_empty() {
+            return None;
+        }
+        let insert = entry
+            .permissions
+            .iter()
+            .find(|held| held.role == role)
+            .map_or(&[][..], |held| held.insert.as_slice());
+        (insert.len() < entry.columns.len()).then_some((entry.logical.as_str(), insert))
+    })
 }
 
 /// The helper inventory with each placement resolved to its SQLite schema.
@@ -1818,6 +1845,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
          .with_connection_ddl({})\n\
          .with_before_commit({})\n\
          .with_function_args({})\n\
+         .with_insert_columns([{}])\n\
          .with_helper_functions(HELPER_FUNCTIONS.iter().map(\n\
              |&(name, parameters, columns, body)| connetto_core::HelperFunction {{\n\
                  name: name.to_owned(),\n\
@@ -1836,6 +1864,15 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
         raw_literal(copy.connection_ddl()),
         raw_literal(copy.before_commit()),
         copy.function_args(),
+        copy.insert_columns()
+            .iter()
+            .map(|(table, columns)| format!(
+                "({}, <[&str]>::iter({}).copied())",
+                raw_literal(table),
+                borrowed_slice(columns)
+            ))
+            .collect::<Vec<_>>()
+            .join(", "),
     )
 }
 

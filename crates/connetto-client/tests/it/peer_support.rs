@@ -115,13 +115,33 @@ pub async fn receiver_holding(
     policies: &str,
     key: Option<(&str, &str)>,
 ) -> (ConnettoConnection<Script>, Script) {
+    receiver_built(schema, policies, connetto_test_harness::FIXTURE_ROLES, key).await
+}
+
+/// A receiver replica over the policy schema, its roles document `roles`.
+pub async fn receiver_with_roles(
+    schema: &str,
+    policies: &str,
+    roles: &str,
+) -> (ConnettoConnection<Script>, Script) {
+    receiver_built(schema, policies, roles, None).await
+}
+
+/// A receiver replica over the policy schema and `roles`, holding the share
+/// key `(grant, subject)` when one is given.
+async fn receiver_built(
+    schema: &str,
+    policies: &str,
+    roles: &str,
+    key: Option<(&str, &str)>,
+) -> (ConnettoConnection<Script>, Script) {
     let script = Script::default();
     script.say(support::handshake_ack());
     let schema = SyncSchema::new(connetto_test_harness::bundle(
         connetto_translate::Documents::new(
             schema,
             policies,
-            connetto_test_harness::FIXTURE_ROLES,
+            roles,
             connetto_test_harness::FIXTURE_READER,
         ),
     ));

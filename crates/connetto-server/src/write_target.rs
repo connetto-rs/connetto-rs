@@ -104,10 +104,14 @@ use std::sync::Arc;
 
 use connetto_core::auth::Principal;
 use connetto_core::messages::{ConflictRow, WriterSecret};
+use diesel::OptionalExtension;
 use diesel::pg::Pg;
+use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use sqlite_diff_rs::{Adapter, Binder, Value};
+use sqlite_diff_rs::{
+    Adapter, Binder, ChangesetOp, ParsedDiffSet, PatchsetOp, SchemaWithPK, TableSchema, Value,
+};
 use subql::backend::Pg18;
 use subql::patchset::{ApplyError, PgAdapter, apply_diffset_bytes_async_with_catalog};
 use subql::{NoRefusals, PgDieselDatabase, catalog_helpers};
@@ -163,6 +167,9 @@ pub(crate) enum WriteError {
     /// Row-Level Security refused the write, or fewer rows changed than the
     /// upload carried (rows the user cannot see).
     Unauthorized,
+    /// A value an insert carried in a column the kind may not `INSERT`
+    /// differs from the one the row stored.
+    NotGranted { table: String },
     /// The changeset failed to parse or apply.
     Materializer(MaterializerError),
     /// A transaction or watermark storage failure that trying again cannot clear.
@@ -178,6 +185,7 @@ impl WriteError {
     pub(crate) fn detail(&self) -> String {
         match self {
             Self::Unauthorized => "unauthorized".to_owned(),
+            Self::NotGranted { table } => format!("insert values differ on {table}"),
             Self::Materializer(err) => err.to_string(),
             Self::Backend(detail) | Self::Transient(detail) => detail.clone(),
             Self::Frontier => "the writer's frontier moved".to_owned(),
@@ -312,6 +320,11 @@ enum CommitError {
     Probe(MaterializerError),
     /// Fewer rows changed than the upload carried: RLS hid the rest.
     Denied,
+    /// A value an insert carried in a column the kind may not `INSERT`
+    /// differs from the one the row stored.
+    NotGranted {
+        table: String,
+    },
     /// The frontier did not advance because it moved: the write must re-race the record.
     Frontier,
 }
@@ -332,7 +345,9 @@ impl From<ApplyError> for CommitError {
 }
 
 /// Apply an upload's diffset bytes on `conn`, counting the rows it changed.
-/// An insert leaves out every `NULL` column `plan` left unassigned.
+/// An insert leaves out every column `plan` left unassigned, and is refused
+/// when a non-`NULL` value it carried in one `plan` compares differs from
+/// the stored row.
 ///
 /// No drift guard refuses tables on this path, so the view refuses none.
 async fn apply_upload(
@@ -342,19 +357,40 @@ async fn apply_upload(
     conn: &mut AsyncPgConnection,
 ) -> Result<usize, CommitError> {
     let unassigned = unassigned_columns(catalog, plan);
-    let adapter = UnassignedNulls {
+    let adapter = UnassignedColumns {
         inner: PgAdapter::new(catalog)
             .map_err(|e| CommitError::Probe(MaterializerError::Catalog(e.to_string())))?,
         unassigned: &unassigned,
     };
-    Ok(apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _>(
+    let affected = apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _>(
         catalog,
         bytes,
         &NoRefusals,
         conn,
         &adapter,
     )
-    .await?)
+    .await?;
+    if !plan.insert_comparisons.is_empty() {
+        let parsed = ParsedDiffSet::parse(bytes)
+            .map_err(|error| CommitError::Probe(MaterializerError::Parse(error.to_string())))?;
+        match parsed {
+            ParsedDiffSet::Changeset(changeset) => {
+                for operation in changeset.iter() {
+                    if let ChangesetOp::Insert { table, values, .. } = operation {
+                        compare_insert(table, values, plan, &adapter.inner, conn).await?;
+                    }
+                }
+            }
+            ParsedDiffSet::Patchset(patchset) => {
+                for operation in patchset.iter() {
+                    if let PatchsetOp::Insert { table, values, .. } = operation {
+                        compare_insert(table, values, plan, &adapter.inner, conn).await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(affected)
 }
 
 /// The column ordinals each table's inserts in `plan` leave unassigned,
@@ -385,15 +421,15 @@ fn unassigned_columns(catalog: &PgDieselDatabase, plan: &WritePlan) -> HashMap<S
     unassigned
 }
 
-/// The catalog's Postgres adapter, leaving out of an insert each `NULL`
-/// column the write plan left unassigned, so the row takes the column's
-/// default and the caller's role needs no `INSERT` on it (R108 decision 8).
-struct UnassignedNulls<'plan, 'db> {
+/// The catalog's Postgres adapter, leaving out of an insert each column the
+/// write plan left unassigned, so the row takes the column's default and the
+/// caller's role needs no `INSERT` on it (R108 decision 8).
+struct UnassignedColumns<'plan, 'db> {
     inner: PgAdapter<'db>,
     unassigned: &'plan HashMap<String, Vec<usize>>,
 }
 
-impl<S, B> Adapter<Pg, S, B> for UnassignedNulls<'_, '_>
+impl<S, B> Adapter<Pg, S, B> for UnassignedColumns<'_, '_>
 where
     S: AsRef<str> + Sync,
     B: AsRef<[u8]> + Sync,
@@ -415,14 +451,113 @@ where
         &self,
         table_name: &str,
         column_index: usize,
-        value: &Value<S, B>,
+        _value: &Value<S, B>,
     ) -> bool {
-        matches!(value, Value::Null)
-            && self
-                .unassigned
-                .get(table_name)
-                .is_some_and(|columns| columns.binary_search(&column_index).is_ok())
+        self.unassigned
+            .get(table_name)
+            .is_some_and(|columns| columns.binary_search(&column_index).is_ok())
     }
+}
+
+/// `SELECT NOT (column IS NOT DISTINCT FROM value AND …) FROM table WHERE
+/// key IS NOT DISTINCT FROM value AND …`, whether the row an insert wrote
+/// stores other values than it carried in the compared columns. No row when
+/// the caller cannot see it.
+struct InsertComparison<'query> {
+    table: &'query str,
+    compared: Vec<(&'query str, Box<dyn Binder<Pg> + Send + 'query>)>,
+    key: Vec<(&'query str, Box<dyn Binder<Pg> + Send + 'query>)>,
+}
+
+impl QueryId for InsertComparison<'_> {
+    type QueryId = ();
+    const HAS_STATIC_QUERY_ID: bool = false;
+}
+
+impl Query for InsertComparison<'_> {
+    type SqlType = diesel::sql_types::Bool;
+}
+
+impl<Connection> RunQueryDsl<Connection> for InsertComparison<'_> {}
+
+impl QueryFragment<Pg> for InsertComparison<'_> {
+    fn walk_ast<'query>(
+        &'query self,
+        mut output: AstPass<'_, 'query, Pg>,
+    ) -> diesel::QueryResult<()> {
+        output.unsafe_to_cache_prepared();
+        output.push_sql("SELECT NOT (");
+        for (index, (column, binder)) in self.compared.iter().enumerate() {
+            if index != 0 {
+                output.push_sql(" AND ");
+            }
+            output.push_identifier(column)?;
+            output.push_sql(" IS NOT DISTINCT FROM ");
+            binder.walk(&mut output)?;
+        }
+        output.push_sql(") FROM ");
+        output.push_identifier(self.table)?;
+        output.push_sql(" WHERE ");
+        for (index, (column, binder)) in self.key.iter().enumerate() {
+            if index != 0 {
+                output.push_sql(" AND ");
+            }
+            output.push_identifier(column)?;
+            output.push_sql(" IS NOT DISTINCT FROM ");
+            binder.walk(&mut output)?;
+        }
+        Ok(())
+    }
+}
+
+/// Refuse the insert of `values` into `table` when the row it wrote stores
+/// another value than it carried in a non-`NULL` column `plan` compares.
+async fn compare_insert(
+    table: &TableSchema<String>,
+    values: &[Value<String, Vec<u8>>],
+    plan: &WritePlan,
+    adapter: &PgAdapter<'_>,
+    connection: &mut AsyncPgConnection,
+) -> Result<(), CommitError> {
+    let Some(columns) = plan.insert_comparisons.get(table.name()) else {
+        return Ok(());
+    };
+    let mut compared = Vec::new();
+    for &column in columns {
+        let ordinal = usize::from(column);
+        if !matches!(values[ordinal], Value::Null) {
+            compared.push((
+                Adapter::<Pg, String, Vec<u8>>::column_name(adapter, table.name(), ordinal),
+                adapter.bind(table.name(), ordinal, &values[ordinal])?,
+            ));
+        }
+    }
+    if compared.is_empty() {
+        return Ok(());
+    }
+    let key = table
+        .primary_key_columns()
+        .map(|ordinal| {
+            Ok((
+                Adapter::<Pg, String, Vec<u8>>::column_name(adapter, table.name(), ordinal),
+                adapter.bind(table.name(), ordinal, &values[ordinal])?,
+            ))
+        })
+        .collect::<diesel::QueryResult<Vec<_>>>()?;
+    let differs = InsertComparison {
+        table: table.name(),
+        compared,
+        key,
+    }
+    .get_result::<bool>(connection)
+    .await
+    .optional()?;
+    if differs == Some(true) {
+        return Err(CommitError::NotGranted {
+            table: table.name().clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Whether Postgres refused a statement with `42501` (`insufficient_privilege`).
@@ -1045,6 +1180,7 @@ fn commit_failure(err: CommitError) -> WriteError {
     match err {
         CommitError::Frontier => WriteError::Frontier,
         CommitError::Denied => WriteError::Unauthorized,
+        CommitError::NotGranted { table } => WriteError::NotGranted { table },
         // The client hears only `Unauthorized`, so the log is where an operator tells a policy refusal from a missing grant.
         CommitError::Db(err) if is_insufficient_privilege(&err) => {
             tracing::warn!(error = %err, "the database refused a write for lack of privilege");
