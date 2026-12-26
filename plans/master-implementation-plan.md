@@ -76,7 +76,7 @@ Docker-gated Postgres tests and headless Chrome may both be run freely.
 | [R119](#r119-end-to-end-encryption-a-design) | not started |  | A design, end-to-end encrypted user data that only the user and the principals they share it with can read, with [chapter 22](../docs/architecture/22-end-to-end-encryption.md) as its normative record and the build phases derived from it |  |  |
 | [R120](#r120-disk-encryption-for-a-deployment) | not started |  | At-rest protection for everything a deployment holds, researched and documented in chapter 20, the recipe shipped as `examples/demo-stack` scripts a CI job runs on a VM, and a startup refusal of an unencrypted location unless the deployment acknowledges it |  |  |
 | [R121](#r121-a-standalone-replica-with-no-server) | not started |  | A replica booted from a build-time snapshot as a fixed identity with no server, its writes final where they commit, kept in OPFS with a reset, a call writing as a scripted colleague, and the native snapshot builder, for a static demo on GitHub Pages |  |  |
-| [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 3 to 5, the browser on SQLCipher under one open contract, the capability and hardening proof, and one `sqlcipher-src` release on both targets without a pin |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402), [#728](https://github.com/connetto-rs/connetto-rs/pull/728) |
+| [R21](#r21-one-page-codec-on-both-backends) | in progress |  | Slices 4 and 5, the capability and hardening proof, and `libsqlite3-sys` from a release instead of a pin |  | [#402](https://github.com/connetto-rs/connetto-rs/pull/402), [#728](https://github.com/connetto-rs/connetto-rs/pull/728), [#777](https://github.com/connetto-rs/connetto-rs/pull/777), [#433](https://github.com/connetto-rs/connetto-rs/pull/433) |
 | R117 | done |  | Aggregate values, group keys and computed rows carried and rested in the replica's storage encoding, one `STRICT` table per statistic, decoded through diesel's `FromSql` into any type a generated model loads, and grouped watches over local tables answered by re-execution | The Docker-gated [typed_statistics.rs](../crates/connetto-client/tests/it/typed_statistics.rs), a uuid group key, a `BYTEA` key whose two values differ only in invalid UTF-8 and a `max` over a `TimestampUTC` column decoding into the application's types on a fresh subscribe, after a reconnect and after an offline restart, each resting byte-identical to the replica's rows of its column | [#597](https://github.com/connetto-rs/connetto-rs/pull/597), [#604](https://github.com/connetto-rs/connetto-rs/pull/604), [#606](https://github.com/connetto-rs/connetto-rs/pull/606) |
 | R0 | done | | The always-on change-path counters in `counters.rs` and the `fanout_load` harness that priced the dispatch loop, with the ceiling measured as one sequential visibility round trip per subscriber per event and the lock wait at zero | [fanout_counters.rs](../crates/connetto-test-harness/tests/it/fanout_counters.rs), [fanout_load.rs](../crates/connetto-test-harness/tests/it/fanout_load.rs) | |
 | R1 | done | | The three permissive stand-ins reachable from configuration alone are gone, and the reference binary refuses to start without a reader role and a recognised `CONNETTO_OIDC_PROVIDER` | [e2e.rs](../examples/demo-tools/tests/it/e2e.rs) | |
@@ -217,7 +217,7 @@ A diverging note from `rls2fga` for a policy translated to no access is an upstr
 
 **No phase waits on an upstream merge.** A phase that needs a change in a dependency requests it upstream, then builds against the fork through a `[patch.crates-io]` entry pinned to a revision, and drops the entry once a release carries the change. A review that takes months therefore holds nothing, and an upstream finding lists no phase in its blockers. What follows holds only the requests still open, each checked against its upstream.
 
-1. **R21, the page codec on both backends.** Slice 5 waits on a `libsqlite3-sys` release carrying [rusqlite #2033](https://github.com/rusqlite/rusqlite/pull/2033), merged, which moves its pin to `sqlcipher-src` 422.0.0, the release `sqlite-wasm-rs` 0.7.1 builds.
+1. **R21, the page codec on both backends.** Slice 5 waits on a `libsqlite3-sys` release carrying [rusqlite #2033](https://github.com/rusqlite/rusqlite/pull/2033), merged, which moves its pin to `sqlcipher-src` 422.0.0, the release `sqlite-wasm-rs` 0.7.1 builds. Every workspace pins that merge until then.
 
 2. **R108 slices 2 to 5.** sql-traits answering the deployment's caller contract, merged as [sql-traits #213](https://github.com/connetto-rs/sql-traits/pull/213), the privileges per command and column, and the policies that apply to an acting role, with `pg2sqlite` and `rls2fga` adopting those answers. `rls2fga` #93, #94 and #95 are held and rebuilt on them. The server's live model also needs `pg_diesel` to read function `EXECUTE` (open as `pg_diesel` #21) and schema `USAGE`, which no branch reads yet.
 
@@ -1176,20 +1176,20 @@ A subql consumer on MySQL or MariaDB refuses only the tables a schema change tou
 
 ## R21: one page codec on both backends
 
-**Status.** IN PROGRESS, ten decisions below. Slices 1 and 2 are built, and the browser runs `sqlite3mc` until slice 3.
+**Status.** IN PROGRESS, ten decisions below. Slices 1 to 3 are built, and both targets run SQLCipher 4.22.0 on SQLite 3.55.0.
 
 **Blocked on nothing.** Slice 5 waits on a release of a change already merged upstream, listed under [Upstream dependencies](#upstream-dependencies).
 
-**Changes state.** Client tables: none. Server tables: none. Wire messages: none. Archive format: none. The browser's replica and tier files move from SQLite3 Multiple Ciphers' SQLCipher scheme to SQLCipher itself, in the same SQLCipher 4 format, with decision 9's cipher page size declared at every open.
+**Changes state.** Client tables: none. Server tables: none. Wire messages: none. Archive format: none. Every replica, tier and shared store file is in the SQLCipher 4 format with decision 9's cipher page size on both targets.
 
 ### Purpose
 
-Native builds compile SQLCipher from `sqlcipher-src` through `libsqlite3-sys`, and the browser still runs SQLite3 Multiple Ciphers from `sqlite-wasm-rs`. The two produce a compatible file only because `crates/connetto-client/src/cipher.rs` pins `PRAGMA cipher = 'sqlcipher'` and `PRAGMA legacy = 4` in the browser, a setting nothing obliges a future release to preserve. Moving the browser onto the same `sqlcipher-src` release removes the second codec, so one source, one explicit format and one SQL capability set hold on both targets and the pin stops being load-bearing.
+Both targets compile SQLCipher from one `sqlcipher-src` release, natively through `libsqlite3-sys` and in the browser through `sqlite-wasm-rs`, so one source, one explicit format and one SQL capability set hold on both and a file written on one opens on the other.
 
 ### Decisions
 
 1. **One codec source.** Both targets build SQLCipher from the same exact `sqlcipher-src` release, which `libsqlite3-sys` and `sqlite-wasm-rs` each pin with `=`. Native builds keep their platform crypto provider, OpenSSL, CommonCrypto, or vendored OpenSSL on Android and Windows, and the browser uses LibTomCrypt. Rejected, SQLite3MC with ChaCha20-Poly1305 on both targets, whose native half needs a `bundled-sqlite3mc` feature `rusqlite`'s maintainer declined in [discussion #1908](https://github.com/rusqlite/rusqlite/discussions/1908).
-2. **One explicit format.** Each encrypted open declares the SQLCipher 4 compatibility settings and decision 9's cipher page size after the raw key and before the first schema read. Replica, tier, existing-file and in-memory opens share that contract, and both targets prove the codec through `PRAGMA cipher_version`.
+2. **One explicit format.** Each encrypted open declares the SQLCipher 4 compatibility settings and decision 9's cipher page size after the raw key and before the first schema read, and both targets prove the codec through `PRAGMA cipher_version`. An `ATTACH` keys the database and reads its schema in one statement, with the settings SQLCipher holds as process-wide defaults, so connetto sets those defaults to SQLCipher 4 before every attach. The cost is that an application's own SQLCipher database keyed later in the same process takes SQLCipher 4 settings unless it declares others. The defaults are shared by every thread, so an application changing them between connetto's statement and its `ATTACH` can still make that attach fail. Rejected, relying on SQLCipher's built-in defaults for attachments, which an application changing them breaks.
 3. **Recovery owns unreadable files.** A file that fails the declared format reports `ReplicaUndecryptable` and takes chapter 14's recovery, and device-local rows cross a format change through the R26 export and import. No migration code ships, since no deployment exists.
 4. **Published releases first, pinned revisions meanwhile.** Native takes `libsqlite3-sys` 0.41 from crates.io with `bundled-sqlcipher`, or `bundled-sqlcipher-vendored-openssl` on Android and Windows, and the browser takes `sqlite-wasm-rs` 0.7 with `sqlcipher`. A change no release carries yet comes from a fork revision pinned through `[patch.crates-io]` in every affected workspace, and a published `connetto-client` waits for the release.
 5. **Providers own compiled APIs.** The compile options are recorded separately for each target, with the differences in platform integration, crypto provider, compiled C API surface and defaults overridden at open justified. Connetto's resulting connection behaviour is what gets verified, and matching `PRAGMA compile_options` output is not a correctness criterion.
@@ -1205,13 +1205,44 @@ Each slice is one pull request with its behaviour proof and the chapter updates 
 
 1. **The native codec from the registry**, merged as [#402](https://github.com/connetto-rs/connetto-rs/pull/402). `libsqlite3-sys` builds SQLCipher from `sqlcipher-src`, and the root `.cargo/config.toml` sets `LIBSQLITE3_FLAGS`.
 2. **The browser on `sqlite-wasm-rs` 0.7**, on `sqlite3mc`. [#728](https://github.com/connetto-rs/connetto-rs/pull/728) carries `sqlite-wasm-vfs` 0.3 with its `sahpool` feature and the file-management API in `connetto-web`, whose `storage.rs` calls the unsafe `MemVfsUtil::get` under one `expect(unsafe_code)` with its reason, the crate denying `unsafe_code` everywhere else. `SQLITE_WASM_RS_FLAGS` sits beside `LIBSQLITE3_FLAGS`, and `crates/connetto-web/tests/sql_capabilities.rs` queries each capability it adds in a browser.
-3. **One codec and one open contract.** The browser selects `sqlcipher`, both targets declare the SQLCipher 4 settings and the measured page and cache sizes at every open, the common `PRAGMA cipher_version` probe replaces the browser's, and the `multipleciphers-` VFS URL and `CIPHER_PRAGMAS` go.
+3. **One codec and one open contract.** [#433](https://github.com/connetto-rs/connetto-rs/pull/433). The browser selects `sqlcipher`. `cipher::unlock` declares the SQLCipher 4 settings and the page size on the main database of both targets, `harden.rs` sets the process-wide defaults before every attach, and every opened or attached store takes the measured cache size. One `PRAGMA cipher_version` probe serves both targets, and a database's URL names only its storage VFS. Every workspace pins `libsqlite3-sys` to the merge of [rusqlite #2033](https://github.com/rusqlite/rusqlite/pull/2033), `bf5fe478`.
 4. **The capability and hardening proof.** `CapabilityMissing` at the first open, the capability queries on both targets, extension loading denied with the native loader compiled in, private caches for main and attached databases, and R18's hardening unchanged.
-5. **Pin retirement.** `libsqlite3-sys` 0.41 builds `sqlcipher-src` 421.0.0 and `sqlite-wasm-rs` 0.7.1 builds 422.0.0. Both build 422.0.0 from releases once `libsqlite3-sys` publishes it, and any pin slice 3 takes meanwhile goes then.
+5. **Pin retirement.** The `libsqlite3-sys` pin of slice 3 goes with the first release carrying rusqlite #2033, which builds the `sqlcipher-src` 422.0.0 that `sqlite-wasm-rs` 0.7.1 builds.
 
 ### Steps
 
-1. Before slice 3, measure on real native files and browser OPFS, comparing the two page sizes and a cache sweep from SQLite's `-2000` KiB default through 4, 8, 16 and 32 MiB. Fixed schemas and query sequences run cold and warm in random order, recording median and p95 latency, cache hits, misses and spills, and memory across the replica and its attachments. The numbers are recorded in this section and never become test thresholds.
+1. Before slice 3, measure on real native files and browser OPFS. The harness lives in scratch and is never committed, and its numbers are recorded in this section and never become test thresholds. Settled with the maintainer on 2026-12-17 and 2026-12-18.
+   - **Workload.** Connetto's own SQLite operations on the demo schema, with no server. Rejected, the full demo stack, whose network and server noise swamps page-cache effects, and SQLite's speedtest1, which has no sessions or attachments.
+   - **Sizes.** Replicas of 2, 16 and 64 MiB, about 8k, 77k and 314k demo rows, below, inside and above the top of the cache sweep, with the device tier and the shared store each 1/8 of the replica. Rejected, one 16 MiB replica, and 4 and 64 MiB.
+   - **Grid.** 4096-byte and 8192-byte cipher pages against SQLite's `-2000` KiB default cache and 4, 8, 16 and 32 MiB, on both targets. `cache_size` is per schema, so the replica and each attachment get the setting.
+   - **Medium.** The grid runs on tmpfs, with native replicas and Chrome's profile, which holds OPFS, in `/dev/shm`. On the shared NVMe disk about 90% of a run waits on fsync under SQLite's default `synchronous = FULL`, a wait no page or cache size changes that varies 6 to 15% between runs. Pages written are recorded per run. After the pick, 30 NVMe runs per page size at the picked cache, for every replica size and target, are recorded beside the grid. Rejected, the grid on NVMe, and tmpfs with no disk runs.
+   - **One run.** A sync-day sequence over a copy of a fixture built once per page size and replica size. It opens and keys the replica with both attachments, applies a server changeset over 5% of the rows, and runs 1,000 writes the outbox captures and 500 live-query reads, interleaved two writes per read. Each step's time is recorded and the total is the run's latency. Rejected, separate runs per operation, and reads only.
+   - **Cold and warm.** A cold run opens a fresh native process or browser worker, so SQLite's cache starts empty while the OS file cache stays warm, since dropping that cache needs root natively and no browser can. A warm run is a second sequence on the connection the cold run left open, with its own changeset and write keys. Each cell gets 30 runs in random order, recording median and p95 latency, cache hits, misses and spills from `sqlite3_db_status`, and memory across the replica and its attachments.
+   - **The pick.** Cold and warm days are separate cells. Each cell's median is divided by the best median of its target, replica size and day. One page size wins on the geometric mean of those ratios over both targets, all three sizes and both days, because the file format must match across targets. The cache size is picked per target the same way. Settings whose bootstrap 95% confidence intervals of the median overlap are tied, and the lower memory wins a tie. Rejected, the browser alone deciding the page size, a fixed 5% tie band, cold and warm totals summed per run, and either day alone deciding.
+   - **Result, page size.** 4096 bytes, scoring 1.195 (95% interval 1.192 to 1.203) against 1.287 (1.283 to 1.296) for 8192. With each page size at its fastest cache the scores are 1.006 and 1.095. A score is the geometric mean of the ratios to the best median, so 1 is the best.
+   - **Result, cache size.** 32 MiB in the browser and 16 MiB natively, where 32 MiB ties and takes more memory. Scores at the 4096-byte page, with SQLite's default first.
+
+     | Target | 2000 KiB | 4 MiB | 8 MiB | 16 MiB | 32 MiB |
+     |---|---|---|---|---|---|
+     | Browser | 1.844 | 1.446 | 1.230 | 1.034 | 1.003 |
+     | Native | 1.280 | 1.160 | 1.068 | 1.016 | 1.016 |
+
+   - **Result, NVMe.** The page sizes tie on disk, 1.045 (1.014 to 1.091) for 4096 bytes and 1.014 (1.008 to 1.075) for 8192. The browser runs shared a heavily loaded machine. Median and p95 seconds per run at the picked caches follow.
+
+     | Target | Replica | Day | 4096 median | 4096 p95 | 8192 median | 8192 p95 |
+     |---|---|---|---|---|---|---|
+     | Browser | 2 MiB | cold | 32.3 | 61.7 | 27.4 | 75.4 |
+     | Browser | 2 MiB | warm | 33.9 | 52.5 | 29.9 | 72.4 |
+     | Browser | 16 MiB | cold | 35.2 | 85.0 | 38.2 | 65.1 |
+     | Browser | 16 MiB | warm | 37.3 | 61.1 | 35.8 | 77.6 |
+     | Browser | 64 MiB | cold | 54.6 | 76.5 | 49.2 | 83.4 |
+     | Browser | 64 MiB | warm | 51.0 | 79.8 | 49.7 | 78.6 |
+     | Native | 2 MiB | cold | 5.9 | 10.0 | 6.1 | 9.1 |
+     | Native | 2 MiB | warm | 5.9 | 10.0 | 6.0 | 10.6 |
+     | Native | 16 MiB | cold | 8.2 | 11.7 | 8.4 | 12.2 |
+     | Native | 16 MiB | warm | 8.0 | 12.2 | 8.1 | 11.6 |
+     | Native | 64 MiB | cold | 18.2 | 23.0 | 17.2 | 20.9 |
+     | Native | 64 MiB | warm | 16.6 | 21.3 | 16.4 | 20.8 |
 2. Build the slices in order with failing-before and passing-after behaviour tests, keeping the encrypted open ordering and R92's enforcement intact.
 3. Update chapters 13 and 14 with each built slice, chapter 13 showing the flag block an application copies.
 
@@ -1220,7 +1251,7 @@ Each slice is one pull request with its behaviour proof and the chapter updates 
 1. A native-written encrypted replica and tier open in the browser with identical rows, and browser-written files open natively. The browser proof uses real OPFS and its in-memory fallback, including close and reopen.
 2. The raw 32-byte key opens without a passphrase KDF, a wrong key fails the first schema read, and neither plaintext markers nor schema text appear in the encrypted file bytes.
 3. `PRAGMA cipher_version` and `sqlite_version()` match the common source on both targets, and a build on plain `bundled` reports `CodecMissing`.
-4. The cipher settings and page size agree on every encrypted open, attachments included, and the cache settings agree after create, reconnect and reopen.
+4. The cipher settings and page size agree on every encrypted open, attachments included, on both targets and after an application changed SQLCipher's process-wide defaults. The cache settings agree after create, reconnect and reopen.
 5. Extension loading stays denied on every connetto-owned connection, including a native build containing the loader, and private caches isolate main and attached databases when another consumer enables the process-global shared cache.
 6. Consumer-visible queries prove the capability set on both targets, and a build without the flag list fails its first open with `CapabilityMissing`. Target-specific `PRAGMA compile_options` expectations support diagnosis and do not replace behaviour.
 7. Session capture, `sqlite3changeset_apply_v3`, `encrypted_replica`, tier writes, recovery, export and import, and R18's hardening stay correct.
@@ -1237,7 +1268,7 @@ The local codec statements, including the device-key attach the shared store use
 
 | Owner | Required cleanup |
 |---|---|
-| `diesel-sqlite-cipher` | Replace `cipher.rs`'s `raw_key_literal`, `unlock_statement`, `CIPHER_PRAGMAS` and the raw codec probes with typed codec operations, and remove the local key formatting and the codec-specific pragma SQL. |
+| `diesel-sqlite-cipher` | Replace `cipher.rs`'s `raw_key_literal`, `unlock_statement` and the raw codec probes with typed codec operations, and remove the local key formatting. |
 | `diesel-sqlite-cipher` | Replace the raw keyed attachment statement inside `harden::attach_keyed_in_window`. Keep connetto's attachment permission window and the resealing on success and failure. |
 | Diesel | Replace the raw `journal_mode`, `case_sensitive_like` and `defer_foreign_keys` statements in `connetto-client/src/lib.rs`, and the `schema_cookie` and `harden::attached_count` pragma queries, with typed APIs. Remove the obsolete pragma result structs and formatting. |
 | Diesel | Replace `pragma_table_info` in `connetto-client/src/replay.rs`'s `table_shape`, its `defer_foreign_keys` read and writes, and the `defer_foreign_keys` statement of `connetto-web/src/relay.rs`'s local-tier transaction with typed APIs. Remove the obsolete pragma result structs and formatting. |

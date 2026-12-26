@@ -5925,6 +5925,7 @@ fn attach_shared_store<S: ReplicaStorage>(
         }
         (None, Some(_)) => return Err(ClientError::ReplicaKeyMissing),
     }
+    cipher::set_page_cache(db, Some(SHARED_SCHEMA))?;
     let fresh = diesel::sql_query(
         "SELECT 1 AS present FROM connetto_shared.sqlite_master WHERE type = 'table' LIMIT 1",
     )
@@ -6538,6 +6539,7 @@ where
             }
             Tier::Create { path, ddl } => self.create_tier(path, Some(ddl), key)?,
         }
+        cipher::set_page_cache(&mut self.db, Some(LOCAL_SCHEMA))?;
         if let Some(plan) = &self.config.tier_plan
             && !plan.before_commit.is_empty()
         {
