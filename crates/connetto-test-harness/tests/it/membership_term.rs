@@ -693,6 +693,11 @@ async fn a_membership_change_moves_rows_without_a_resync() {
     // membership subscription is gone too, so a membership change moves
     // nothing and draws no frame on either label.
     alice.unsubscribe("docs").await;
+    let closed = alice.next_control().await;
+    assert!(
+        matches!(&closed, ControlMessage::MembershipClosed(closed) if closed.sub_id == "connetto-membership:team_members"),
+        "the client is told the membership ended, got {closed:?}"
+    );
     let pong = alice.barrier(7).await;
     assert!(matches!(pong, ControlMessage::Pong(_)));
     fixture
@@ -1208,6 +1213,11 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
     assert_eq!(
         (refusal.related_to.as_deref(), refusal.detail.as_str()),
         (Some("docs"), SUBSCRIPTION_REFUSED)
+    );
+    let closed = alice.next_control().await;
+    assert!(
+        matches!(&closed, ControlMessage::MembershipClosed(closed) if closed.sub_id == "connetto-membership:team_members"),
+        "the announced membership ends with its term, got {closed:?}"
     );
     assert!(
         matches!(alice.barrier(9).await, ControlMessage::Pong(_)),

@@ -49,7 +49,6 @@ use diesel::result::QueryResult;
 use diesel::sql_types::SqlType;
 use diesel::sqlite::{OwnedSqliteBindValue, Sqlite, SqliteBindCollector, SqliteQueryBuilder};
 use diesel::{Insertable, SqliteConnection};
-use sqlparser::ast::{SetExpr, Statement, TableFactor};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use sqlparser_walk::walk_relations;
@@ -167,72 +166,6 @@ fn read_beyond<T: Transport>(
     let mut read = conn.tables_read(&inline_binds(sql, binds)?)?;
     read.retain(|table| !named.contains(table));
     Ok(read)
-}
-
-/// The lowercased tables a row subscription's rows come from, its outer
-/// query's own `FROM` and `JOIN`s, or `None` for an aggregate, whose answer
-/// rests in its own `_connetto_stat_<query_id>` table. A membership term's
-/// `IN (SELECT ...)` table is no table of the subscription's rows.
-pub(crate) fn row_tables(spec: &SubscriptionSpec) -> Result<Option<HashSet<String>>, ClientError> {
-    if spec.shape != SubscriptionShape::Rows {
-        return Ok(None);
-    }
-    let sql = inline_binds(&spec.query, &spec.binds)?;
-    let tables = parse_subscription(&sql)?;
-    let statements = Parser::parse_sql(&SQLiteDialect {}, &sql)
-        .map_err(|err| ClientError::Session(err.to_string()))?;
-    Ok(Some(match statements.as_slice() {
-        [Statement::Query(query)] => match query.body.as_ref() {
-            SetExpr::Select(select) => outer_tables(select),
-            _ => tables,
-        },
-        _ => tables,
-    }))
-}
-
-/// The lowercased tables `spec`'s query may read a membership term from
-/// (R27). A plain `SELECT` reads a term's table in an `IN (SELECT ...)`, so
-/// its own `FROM` and `JOIN`s are left out. Any other query keeps every table
-/// it reads, since keeping a membership table too long costs a few rows
-/// while dropping one too early empties the term's local answer.
-pub(crate) fn membership_tables(spec: &SubscriptionSpec) -> Result<HashSet<String>, ClientError> {
-    let sql = inline_binds(&spec.query, &spec.binds)?;
-    let mut tables = parse_subscription(&sql)?;
-    let statements = Parser::parse_sql(&SQLiteDialect {}, &sql)
-        .map_err(|err| ClientError::Session(err.to_string()))?;
-    if let [Statement::Query(query)] = statements.as_slice()
-        && let SetExpr::Select(select) = query.body.as_ref()
-    {
-        let outer = outer_tables(select);
-        tables.retain(|table| !outer.contains(table));
-    }
-    Ok(tables)
-}
-
-/// The base tables named in a query's own `FROM` and `JOIN`s, excluding any
-/// relation that appears only inside a subquery. A membership term's `IN
-/// (SELECT ... FROM member_table ...)` names `member_table`, which belongs to
-/// refresh routing but not to the set whose row departures this subscription
-/// answers for.
-fn outer_tables(select: &sqlparser::ast::Select) -> HashSet<String> {
-    let mut tables = HashSet::new();
-    for from in &select.from {
-        collect_relation(&from.relation, &mut tables);
-        for join in &from.joins {
-            collect_relation(&join.relation, &mut tables);
-        }
-    }
-    tables
-}
-
-/// Insert the lowercased base-table name a [`TableFactor`] names, if it names
-/// one. A derived table (a subquery in `FROM`) names none and is skipped.
-fn collect_relation(relation: &TableFactor, tables: &mut HashSet<String>) {
-    if let TableFactor::Table { name, .. } = relation
-        && let Some(ident) = name.0.last().and_then(|part| part.as_ident())
-    {
-        tables.insert(ident.value.to_lowercase());
-    }
 }
 
 /// One SQL literal for a wire value, so a primary key can be matched inside a
@@ -4842,29 +4775,18 @@ mod tests {
         assert_eq!(parsed, HashSet::from(["orders".to_owned()]));
     }
 
-    // A membership term reads a second table inside `IN (SELECT ...)`. Refresh
-    // routing needs both tables, so `parse_subscription` keeps them, and the
-    // hidden membership subscription's holdings live as long as some live
-    // query reads its table that way (O4), while a table read only in `FROM`
-    // keeps no membership holding alive.
+    // A membership term reads a second table inside `IN (SELECT ...)`, whose
+    // changes refresh routing watches too.
     #[test]
-    fn membership_tables_names_only_the_subquery_table() {
-        let query = "SELECT * FROM docs WHERE project_id IN \
-                     (SELECT project_id FROM project_members WHERE user_id = current_app_user())";
-        let parsed = parse_subscription(query).expect("parse");
-        assert!(
-            parsed.contains("project_members"),
-            "refresh routing must still watch the membership table, got {parsed:?}",
-        );
+    fn query_tables_include_a_membership_terms_table() {
+        let parsed = parse_subscription(
+            "SELECT * FROM docs WHERE project_id IN \
+             (SELECT project_id FROM project_members WHERE user_id = current_app_user())",
+        )
+        .expect("parse");
         assert_eq!(
-            membership_tables(&SubscriptionSpec::new(query)).expect("tables"),
-            HashSet::from(["project_members".to_owned()]),
-        );
-        assert!(
-            membership_tables(&SubscriptionSpec::new("SELECT * FROM project_members"))
-                .expect("tables")
-                .is_empty(),
-            "a table read in FROM is no membership term"
+            parsed,
+            HashSet::from(["docs".to_owned(), "project_members".to_owned()])
         );
     }
 

@@ -461,6 +461,7 @@ fn membership_server(declared: usize, steps: &'static [Step]) -> LoopbackTranspo
                     .send_control(ControlMessage::MembershipOpened(MembershipOpened {
                         sub_id: MEMBERSHIP_SUB.to_owned(),
                         member_table: "members".to_owned(),
+                        terms: vec![SUB_LOW.to_owned()],
                     }))
                     .await
                     .expect("announce");

@@ -2409,7 +2409,7 @@ pub(crate) mod r78_4c {
     async fn a_courier_frame_for_a_range_that_is_gone_drops_the_wire() {
         // A bound writer's answer for the gone range.
         {
-            let (mut conn, mut _old, _main) = bound_courier_wire().await;
+            let (mut conn, mut _old, _main) = Box::pin(bound_courier_wire()).await;
             conn.courier.open = None;
             assert_eq!(
                 conn.pump_one_or(core::future::pending::<()>())
@@ -2422,7 +2422,7 @@ pub(crate) mod r78_4c {
         }
         // A wire that names another major.
         {
-            let (mut conn, mut old, _main) = bound_courier_wire().await;
+            let (mut conn, mut old, _main) = Box::pin(bound_courier_wire()).await;
             assert_eq!(
                 conn.pump_one_or(core::future::pending::<()>())
                     .await
@@ -2449,7 +2449,7 @@ pub(crate) mod r78_4c {
         }
         // A wire that revokes the session.
         {
-            let (mut conn, mut old, _main) = bound_courier_wire().await;
+            let (mut conn, mut old, _main) = Box::pin(bound_courier_wire()).await;
             assert_eq!(
                 conn.pump_one_or(core::future::pending::<()>())
                     .await
@@ -2478,7 +2478,7 @@ pub(crate) mod r78_4c {
         }
         // A hung-up wire.
         {
-            let (mut conn, mut old, _main) = bound_courier_wire().await;
+            let (mut conn, mut old, _main) = Box::pin(bound_courier_wire()).await;
             assert_eq!(
                 conn.pump_one_or(core::future::pending::<()>())
                     .await

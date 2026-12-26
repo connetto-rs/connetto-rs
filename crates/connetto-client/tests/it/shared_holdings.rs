@@ -8,8 +8,7 @@ use connetto_client::{
     ClientBuilder, ClientEvent, ConnettoConnection, DataDir, MemoryRefreshStore, SyncSchema,
 };
 use connetto_core::messages::{
-    ControlMessage, FullResyncReason, MembershipOpened, MutationApplied, MutationReject,
-    MutationRejectReason,
+    ControlMessage, FullResyncReason, MutationApplied, MutationReject, MutationRejectReason,
 };
 use connetto_server::LoopbackTransport;
 use diesel::connection::SimpleConnection;
@@ -312,16 +311,7 @@ async fn a_shared_membership_row_is_held_under_its_identitys_label() {
     let keys = SharedKeys::default();
     let mut alice = identity(directory.path(), &keys, "alice").await;
     alice.conn.subscribe("t", TERM).await.unwrap();
-    alice
-        .control(
-            ControlMessage::MembershipOpened(MembershipOpened {
-                sub_id: LABEL.to_owned(),
-                member_table: "crew_members".to_owned(),
-            }),
-            "the membership notice",
-            |event| matches!(event, ClientEvent::MembershipOpened { .. }),
-        )
-        .await;
+    alice.membership(&["t"]).await;
     alice
         .snapshot(LABEL, vec![inserts("crew_members", &[10])])
         .await;
@@ -330,6 +320,27 @@ async fn a_shared_membership_row_is_held_under_its_identitys_label() {
         stored(&[("alice", LABEL, "crew_members", &[10])])
     );
     alice.conn.unsubscribe("t").await.unwrap();
+    assert_eq!(
+        store(&mut alice.conn),
+        stored(&[("alice", LABEL, "crew_members", &[10])]),
+        "the server says when the membership ends"
+    );
+    alice.membership_closed().await;
+    assert!(store(&mut alice.conn).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_membership_the_server_did_not_reopen_goes_after_a_reconnect() {
+    let directory = tempfile::tempdir().unwrap();
+    let keys = SharedKeys::default();
+    let mut alice = identity(directory.path(), &keys, "alice").await;
+    alice.conn.subscribe("t", TERM).await.unwrap();
+    alice.membership(&["t"]).await;
+    alice
+        .snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    let mut alice = Session::attach(alice.offline().await).await;
+    alice.answer_fence().await;
     assert!(store(&mut alice.conn).is_empty());
 }
 

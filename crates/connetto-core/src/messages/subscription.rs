@@ -146,9 +146,10 @@ pub struct SubscriptionNotGranted {
 /// with this frame, ahead of its `SnapshotBegin`. The client keeps the table
 /// out of the application-facing changed-tables signal, unconditionally. The
 /// subscription is the server's: it is counted against the caller's
-/// allowance, reopened when a term subscription registers again, and torn
-/// down with the last term subscription that needs it, so the client never
-/// re-declares it.
+/// allowance, reopened when a term subscription registers again, and closed
+/// with [`MembershipClosed`] once no term subscription needs it, so the
+/// client never re-declares it. The server sends the frame again when another
+/// term subscription joins one already open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembershipOpened {
     /// The hidden subscription's label, server-chosen and stable per
@@ -157,6 +158,18 @@ pub struct MembershipOpened {
     /// The membership table it reads, by its catalog name, which is the
     /// table the client hides from the changed-tables signal.
     pub member_table: String,
+    /// The client's own subscriptions it serves, every one of them each time
+    /// the frame is sent.
+    pub terms: Vec<String>,
+}
+
+/// Server ends a membership subscription it opened, whose rows the client
+/// then stops holding (R27). Nothing addressed to the label follows, unless
+/// the server announces it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipClosed {
+    /// The label [`MembershipOpened`] announced.
+    pub sub_id: String,
 }
 
 /// Server marks the start of an initial snapshot for a subscription.
