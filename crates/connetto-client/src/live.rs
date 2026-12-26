@@ -49,10 +49,6 @@ use diesel::result::QueryResult;
 use diesel::sql_types::SqlType;
 use diesel::sqlite::{OwnedSqliteBindValue, Sqlite, SqliteBindCollector, SqliteQueryBuilder};
 use diesel::{Insertable, SqliteConnection};
-use sqlparser::ast::{SetExpr, Statement, TableFactor};
-use sqlparser::dialect::SQLiteDialect;
-use sqlparser::parser::Parser;
-use sqlparser_walk::walk_relations;
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 use crate::away::{
@@ -101,42 +97,107 @@ pub fn render_query<Q: QueryFragment<Sqlite>>(
     Ok((sql, binds))
 }
 
-/// Parse a rendered subscription query into the lowercased tables it reads.
-fn parse_subscription(sql: &str) -> Result<HashSet<String>, ClientError> {
-    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
-        .map_err(|e| ClientError::Session(e.to_string()))?;
-    let mut tables = HashSet::new();
-    let _ = walk_relations(&statements, |name| {
-        // The ident VALUE, never its Display: a quoted identifier renders
-        // with its quote characters, which would never intersect the plain
-        // table names the change tracker reports.
-        if let Some(ident) = name.0.last().and_then(|part| part.as_ident()) {
-            tables.insert(ident.value.to_lowercase());
-        }
-        core::ops::ControlFlow::<()>::Continue(())
-    });
-    Ok(tables)
+/// Which tables a watched query reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadTier {
+    /// Synced tables alone, or no table.
+    Synced,
+    /// Device-private tables alone.
+    Local,
+    /// Both.
+    Mixed,
 }
 
-/// The wire subscription specs backing a row handle, by tier. All tables
-/// synced: the query itself rides the wire (server-side predicate pushdown).
-/// All tables local: no subscription at all. Mixed: one whole-table
-/// subscription per synced table, sorted for a deterministic order, so the
-/// synced side stays live and covering for the handle's lifetime. The caller
-/// maps each spec to a shared, ref-counted wire subscription.
-fn wire_subscriptions(
-    local: &HashSet<String>,
-    tables: &HashSet<String>,
-    query_spec: impl FnOnce() -> SubscriptionSpec,
-) -> Vec<SubscriptionSpec> {
-    let local_count = tables.intersection(local).count();
-    if local_count == 0 {
-        return vec![query_spec()];
+/// The tables a watched query reads, as SQLite reports them while it
+/// prepares it.
+struct WatchedTables {
+    /// Every relation the query names and every table it reads, whose
+    /// changes refresh the handle.
+    all: HashSet<String>,
+    /// The tables read through views and policies beyond the ones the query
+    /// names. The replica's views filter through their rows, which neither a
+    /// server nor a relay's hub serves unless a subscription names them.
+    beyond: HashSet<String>,
+    tier: ReadTier,
+}
+
+impl WatchedTables {
+    /// The tables `query` reads on `conn`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NotGranted`] when `query` reads what the connection's
+    /// kind may not, [`ClientError::Session`] when SQLite cannot prepare it,
+    /// and [`ClientError`] when the catalog cannot be read.
+    fn of<T: Transport>(
+        conn: &mut ConnettoConnection<T>,
+        query: &SubscriptionSpec,
+    ) -> Result<Self, ClientError> {
+        let mut all = conn
+            .subscription_tables(query)
+            .map_err(|error| match error {
+                ClientError::Db(error) => ClientError::Session(error.to_string()),
+                error => error,
+            })?;
+        let read = conn.tables_read(&query.query, query.binds.len())?;
+        let local = conn.local_tables();
+        let tier = if all.is_disjoint(local) && read.is_disjoint(local) {
+            ReadTier::Synced
+        } else if read.is_subset(local) {
+            ReadTier::Local
+        } else {
+            ReadTier::Mixed
+        };
+        let beyond: HashSet<String> = read.difference(&all).cloned().collect();
+        all.extend(beyond.iter().cloned());
+        Ok(Self { all, beyond, tier })
     }
-    if local_count == tables.len() {
-        return Vec::new();
+
+    /// The tables a computed `query` reads on `conn`, none when SQLite cannot
+    /// prepare it and the server can answer it, no device-private table being
+    /// there to read.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`of`](Self::of) for any other query.
+    fn of_computed<T: Transport>(
+        conn: &mut ConnettoConnection<T>,
+        query: &SubscriptionSpec,
+    ) -> Result<Self, ClientError> {
+        match Self::of(conn, query) {
+            Err(ClientError::Session(_))
+                if !conn.has_no_server()
+                    && !conn.is_relay_mirror()
+                    && conn.local_tables().is_empty() =>
+            {
+                Ok(Self {
+                    all: HashSet::new(),
+                    beyond: HashSet::new(),
+                    tier: ReadTier::Synced,
+                })
+            }
+            tables => tables,
+        }
     }
-    whole_table_specs(local, tables)
+
+    /// The wire subscriptions backing a row watch over `query`. Over synced
+    /// tables the query itself rides the wire, with the tables it reads
+    /// beyond the ones it names. Over local tables there is none. A mixed
+    /// query takes one whole-table subscription per synced table, so the
+    /// synced side stays live and covering for the handle's lifetime.
+    fn wire_subscriptions(
+        &self,
+        local: &HashSet<String>,
+        query: &SubscriptionSpec,
+    ) -> Vec<SubscriptionSpec> {
+        match self.tier {
+            ReadTier::Synced => core::iter::once(query.clone())
+                .chain(whole_table_specs(local, &self.beyond))
+                .collect(),
+            ReadTier::Local => Vec::new(),
+            ReadTier::Mixed => whole_table_specs(local, &self.all),
+        }
+    }
 }
 
 /// One whole-table subscription per synced table of `tables`, sorted for a
@@ -152,87 +213,6 @@ fn whole_table_specs(local: &HashSet<String>, tables: &HashSet<String>) -> Vec<S
         .into_iter()
         .map(|table| SubscriptionSpec::new(format!("SELECT * FROM {}", quote_ident(table))))
         .collect()
-}
-
-/// The tables a watch over `sql` reads through its views and policies beyond
-/// the `named` ones. The replica's views filter through their rows, which
-/// neither a server nor a relay's hub serves unless a subscription names
-/// them.
-fn read_beyond<T: Transport>(
-    conn: &mut ConnettoConnection<T>,
-    sql: &str,
-    binds: &[SqliteValue],
-    named: &HashSet<String>,
-) -> Result<HashSet<String>, ClientError> {
-    let mut read = conn.tables_read(&inline_binds(sql, binds)?)?;
-    read.retain(|table| !named.contains(table));
-    Ok(read)
-}
-
-/// The lowercased tables a row subscription's rows come from, its outer
-/// query's own `FROM` and `JOIN`s, or `None` for an aggregate, whose answer
-/// rests in its own `_connetto_stat_<query_id>` table. A membership term's
-/// `IN (SELECT ...)` table is no table of the subscription's rows.
-pub(crate) fn row_tables(spec: &SubscriptionSpec) -> Result<Option<HashSet<String>>, ClientError> {
-    if spec.shape != SubscriptionShape::Rows {
-        return Ok(None);
-    }
-    let sql = inline_binds(&spec.query, &spec.binds)?;
-    let tables = parse_subscription(&sql)?;
-    let statements = Parser::parse_sql(&SQLiteDialect {}, &sql)
-        .map_err(|err| ClientError::Session(err.to_string()))?;
-    Ok(Some(match statements.as_slice() {
-        [Statement::Query(query)] => match query.body.as_ref() {
-            SetExpr::Select(select) => outer_tables(select),
-            _ => tables,
-        },
-        _ => tables,
-    }))
-}
-
-/// The lowercased tables `spec`'s query may read a membership term from
-/// (R27). A plain `SELECT` reads a term's table in an `IN (SELECT ...)`, so
-/// its own `FROM` and `JOIN`s are left out. Any other query keeps every table
-/// it reads, since keeping a membership table too long costs a few rows
-/// while dropping one too early empties the term's local answer.
-pub(crate) fn membership_tables(spec: &SubscriptionSpec) -> Result<HashSet<String>, ClientError> {
-    let sql = inline_binds(&spec.query, &spec.binds)?;
-    let mut tables = parse_subscription(&sql)?;
-    let statements = Parser::parse_sql(&SQLiteDialect {}, &sql)
-        .map_err(|err| ClientError::Session(err.to_string()))?;
-    if let [Statement::Query(query)] = statements.as_slice()
-        && let SetExpr::Select(select) = query.body.as_ref()
-    {
-        let outer = outer_tables(select);
-        tables.retain(|table| !outer.contains(table));
-    }
-    Ok(tables)
-}
-
-/// The base tables named in a query's own `FROM` and `JOIN`s, excluding any
-/// relation that appears only inside a subquery. A membership term's `IN
-/// (SELECT ... FROM member_table ...)` names `member_table`, which belongs to
-/// refresh routing but not to the set whose row departures this subscription
-/// answers for.
-fn outer_tables(select: &sqlparser::ast::Select) -> HashSet<String> {
-    let mut tables = HashSet::new();
-    for from in &select.from {
-        collect_relation(&from.relation, &mut tables);
-        for join in &from.joins {
-            collect_relation(&join.relation, &mut tables);
-        }
-    }
-    tables
-}
-
-/// Insert the lowercased base-table name a [`TableFactor`] names, if it names
-/// one. A derived table (a subquery in `FROM`) names none and is skipped.
-fn collect_relation(relation: &TableFactor, tables: &mut HashSet<String>) {
-    if let TableFactor::Table { name, .. } = relation
-        && let Some(ident) = name.0.last().and_then(|part| part.as_ident())
-    {
-        tables.insert(ident.value.to_lowercase());
-    }
 }
 
 /// One SQL literal for a wire value, so a primary key can be matched inside a
@@ -279,7 +259,7 @@ fn bind_literal(bind: &SqliteValue) -> Result<String, ClientError> {
 /// a literal, skipping quoted regions. Local re-execution has no bind API for
 /// a raw SQL string with a dynamic bind list, and the values are the client's
 /// own typed data, escaped per storage class.
-pub(crate) fn inline_binds(sql: &str, binds: &[SqliteValue]) -> Result<String, ClientError> {
+fn inline_binds(sql: &str, binds: &[SqliteValue]) -> Result<String, ClientError> {
     let mut out = String::with_capacity(sql.len());
     let mut remaining = binds.iter();
     let mut in_quote: Option<char> = None;
@@ -1752,11 +1732,10 @@ where
             return Err(ClientError::Locked);
         }
         let (sql, binds) = render_query(&build())?;
-        let mut tables = parse_subscription(&sql)?;
+        let query = SubscriptionSpec::new(sql).with_binds(binds);
         // Refused before the first local read, which the replica would fail
         // on a table this kind's copy lacks.
-        state.conn.refuse_withheld(&tables)?;
-        let beyond = read_beyond(&mut state.conn, &sql, &binds, &tables)?;
+        let tables = WatchedTables::of(&mut state.conn, &query)?;
         let seq = self.shared.next_live.fetch_add(1, Ordering::Relaxed);
         let sub_id = format!("live-{seq}");
 
@@ -1788,10 +1767,7 @@ where
         // handle: the requirement is that the synced side stays live and
         // covering while the handle exists, and whole-table subscribe is the
         // disposable v1 mechanism (predicate pushdown is a later refinement).
-        let query = SubscriptionSpec::new(sql).with_binds(binds);
-        let mut specs = wire_subscriptions(state.conn.local_tables(), &tables, || query.clone());
-        specs.extend(whole_table_specs(state.conn.local_tables(), &beyond));
-        tables.extend(beyond);
+        let specs = tables.wire_subscriptions(state.conn.local_tables(), &query);
         let mut wire_ids = Vec::with_capacity(specs.len());
         for spec in specs {
             let wire_id = attach_wire(state, &self.shared, &sub_id, spec, grace).await?;
@@ -1801,7 +1777,7 @@ where
         state.registry.push(LiveEntry {
             sub_id: sub_id.clone(),
             query,
-            tables,
+            tables: tables.all,
             refresh,
             wire_ids,
         });
@@ -2001,12 +1977,10 @@ where
     {
         let (sql, binds) = render_query(&query)?;
         self.refuse_if_locked().await?;
-        let tables = parse_subscription(&sql)?;
         let (handle, value) = self
             .watch_computed(
                 sql,
                 binds,
-                tables,
                 SubscriptionShape::Scalar,
                 load_whole::<Q::SqlType, V>,
                 ComputedTier::Local(run_local_scalar::<Q::SqlType, V>),
@@ -2043,12 +2017,10 @@ where
     {
         let (sql, binds) = render_query(&query)?;
         self.refuse_if_locked().await?;
-        let tables = parse_subscription(&sql)?;
         let (handle, state) = self
             .watch_computed(
                 sql,
                 binds,
-                tables,
                 SubscriptionShape::Groups,
                 load_groups::<
                     <Q::SqlType as SplitLast>::Init,
@@ -2097,12 +2069,10 @@ where
     {
         let (sql, binds) = render_query(&query)?;
         self.refuse_if_locked().await?;
-        let tables = parse_subscription(&sql)?;
         let (handle, state) = self
             .watch_computed(
                 sql,
                 binds,
-                tables,
                 SubscriptionShape::Rows,
                 load_whole::<Q::SqlType, R>,
                 ComputedTier::Refused {
@@ -2132,7 +2102,6 @@ where
         &self,
         sql: String,
         binds: Vec<SqliteValue>,
-        mut tables: HashSet<String>,
         shape: SubscriptionShape,
         load: LoadAnswer<X>,
         tier: ComputedTier<X>,
@@ -2146,11 +2115,16 @@ where
         let (tx, mut rx) = watch::channel(0_u64);
 
         let mut state = self.shared.lock_interrupting().await;
-        state.conn.refuse_withheld(&tables)?;
-
+        let spec = SubscriptionSpec::new(sql.clone())
+            .with_binds(binds.clone())
+            .with_shape(shape);
+        let WatchedTables {
+            all: tables,
+            tier: reads,
+            ..
+        } = WatchedTables::of_computed(&mut state.conn, &spec)?;
         let standalone = state.conn.has_no_server();
-        let local_count = tables.intersection(state.conn.local_tables()).count();
-        if standalone || local_count > 0 {
+        if standalone || reads != ReadTier::Synced {
             let (kind, refusal, run_local) = match tier {
                 ComputedTier::Local(run_local) => ("aggregate", None, run_local),
                 ComputedTier::Refused {
@@ -2160,7 +2134,7 @@ where
                 } => (kind, Some(local), run_local),
             };
             if !standalone {
-                if local_count != tables.len() {
+                if reads == ReadTier::Mixed {
                     return Err(ClientError::Session(format!(
                         "mixed-tier {kind}: a computed answer cannot span local and synced tables"
                     )));
@@ -2169,16 +2143,13 @@ where
                     return Err(ClientError::Session(refusal.to_owned()));
                 }
             }
-            tables.extend(read_beyond(&mut state.conn, &sql, &binds, &tables)?);
             let inlined = inline_binds(&sql, &binds)?;
             let mut local = local_answer(inlined, run_local, Arc::clone(&answer));
             local(&mut state.conn)?;
             let wire_ids = attach_mirror_tables(&mut state, &self.shared, &sub_id, &tables).await?;
             state.registry.push(LiveEntry {
                 sub_id: sub_id.clone(),
-                query: SubscriptionSpec::new(sql)
-                    .with_binds(binds)
-                    .with_shape(shape),
+                query: spec,
                 tables,
                 refresh: local_refresh(local, tx),
                 wire_ids,
@@ -2187,7 +2158,6 @@ where
         }
 
         let local = if state.conn.is_relay_mirror() {
-            tables.extend(read_beyond(&mut state.conn, &sql, &binds, &tables)?);
             let (query, query_binds, publish, changed) =
                 (sql.clone(), binds.clone(), Arc::clone(&answer), tx.clone());
             let run_local = match tier {
@@ -2210,12 +2180,9 @@ where
             None
         };
 
-        let mut apply = answer_apply(load, sql.clone(), binds.clone(), Arc::clone(&answer), tx);
+        let mut apply = answer_apply(load, sql, binds, Arc::clone(&answer), tx);
         apply(state.conn.conn(), Moved::All)?;
         rx.borrow_and_update();
-        let spec = SubscriptionSpec::new(sql)
-            .with_binds(binds)
-            .with_shape(shape);
         // No grace for a computed answer. The grace exists so a re-watch does
         // not re-pay a snapshot, but a computed handle holds no replica rows
         // and its answer rests durably, so keeping the subscription alive
@@ -4828,43 +4795,6 @@ mod tests {
         assert!(
             matches!(&bind, ClientError::Session(message) if message.contains("unserializable value")),
             "got {bind:?}"
-        );
-    }
-
-    // Table extraction yields the bare name whatever the quote style, so it
-    // intersects the change tracker's plain table names.
-    #[test]
-    fn query_tables_unquotes_identifiers() {
-        let parsed = parse_subscription(
-            "SELECT `orders`.`id` FROM `orders` WHERE (`orders`.`quantity` > ?1)",
-        )
-        .expect("parse");
-        assert_eq!(parsed, HashSet::from(["orders".to_owned()]));
-    }
-
-    // A membership term reads a second table inside `IN (SELECT ...)`. Refresh
-    // routing needs both tables, so `parse_subscription` keeps them, and the
-    // hidden membership subscription's holdings live as long as some live
-    // query reads its table that way (O4), while a table read only in `FROM`
-    // keeps no membership holding alive.
-    #[test]
-    fn membership_tables_names_only_the_subquery_table() {
-        let query = "SELECT * FROM docs WHERE project_id IN \
-                     (SELECT project_id FROM project_members WHERE user_id = current_app_user())";
-        let parsed = parse_subscription(query).expect("parse");
-        assert!(
-            parsed.contains("project_members"),
-            "refresh routing must still watch the membership table, got {parsed:?}",
-        );
-        assert_eq!(
-            membership_tables(&SubscriptionSpec::new(query)).expect("tables"),
-            HashSet::from(["project_members".to_owned()]),
-        );
-        assert!(
-            membership_tables(&SubscriptionSpec::new("SELECT * FROM project_members"))
-                .expect("tables")
-                .is_empty(),
-            "a table read in FROM is no membership term"
         );
     }
 

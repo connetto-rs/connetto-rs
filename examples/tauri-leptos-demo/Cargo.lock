@@ -969,8 +969,6 @@ dependencies = [
  "socket2",
  "sqlite-diff-rs",
  "sqlite-wasm-rs",
- "sqlparser",
- "sqlparser-walk",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
@@ -2009,7 +2007,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2453,7 +2451,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4341,7 +4339,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#683f84dbd73009a5d776b52e8b6fd290e6ba22f3"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#aab9a688cca2b5ec7d0b203b6fa3665c2e0e7427"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -4358,7 +4356,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#683f84dbd73009a5d776b52e8b6fd290e6ba22f3"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#aab9a688cca2b5ec7d0b203b6fa3665c2e0e7427"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -4731,7 +4729,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5263,7 +5261,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys 2.17.0",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5767,7 +5765,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#726102e3fd4a108d502902510cd27ad76207bff4"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d703e90e1ee6fb3806505391ba5c60b229c3fcc9"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -5866,7 +5864,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f78255aaef8b6e28152171b3436955026004a468"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#accf82d1e589f07e2a496e2fb2fab73a520d5c63"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -6467,7 +6465,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7457,7 +7455,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

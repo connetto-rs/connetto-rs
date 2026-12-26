@@ -23,14 +23,15 @@ use connetto_core::{
         CourierRange, DeviceAttestation, DeviceRevokedAck, DeviceSummary, DevicesList,
         DevicesRequest, EnrolChallenge, EnrolChallengeRequest, EnrolGrant, EnrolRefusal,
         EnrolRefused, EnrolRequest, FatalError, FatalErrorReason, FullResyncReason,
-        FullResyncRequired, Grant, Handshake, HandshakeAck, LivePatch, MutationApplied,
-        MutationConflict, MutationHeader, MutationPatch, MutationReject, MutationRejectReason,
-        NonFatalError, PauseCause, Ping, Pong, Presence, Provenance, ProvisionalStatus,
-        ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter,
-        RevocationUpdate, RevokeDeviceRequest, ShareKeysReplaced, SignedList, SnapshotBegin,
-        SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe, SubscriptionShape, SubscriptionSpec,
-        TabReset, TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant,
-        WriterOutcome, WriterRef, WriterRequest, WriterSecret, WritesSettled,
+        FullResyncRequired, Grant, Handshake, HandshakeAck, LivePatch, MembershipClosed,
+        MembershipOpened, MutationApplied, MutationConflict, MutationHeader, MutationPatch,
+        MutationReject, MutationRejectReason, NonFatalError, PauseCause, Ping, Pong, Presence,
+        Provenance, ProvisionalStatus, ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot,
+        ReplaceShareKeys, RetireWriter, RevocationUpdate, RevokeDeviceRequest, ShareKeysReplaced,
+        SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe,
+        SubscriptionShape, SubscriptionSpec, TabReset, TabResetAnswer, TabResetOutcome,
+        Unsubscribe, Verdict, WriterAnswer, WriterGrant, WriterOutcome, WriterRef, WriterRequest,
+        WriterSecret, WritesSettled,
     },
     version::PROTOCOL_VERSION,
 };
@@ -301,6 +302,19 @@ fn subscription_lifecycle_round_trips() {
     round_trip_control(&ControlMessage::SnapshotEnd(SnapshotEnd {
         sub_id: "sub-orders".into(),
         cursor: Cursor::new(vec![9, 8, 7]),
+    }));
+}
+
+#[test]
+fn membership_frames_round_trip() {
+    let sub_id = "connetto-membership:team_members";
+    round_trip_control(&ControlMessage::MembershipOpened(MembershipOpened {
+        sub_id: sub_id.into(),
+        member_table: "team_members".into(),
+        terms: vec!["sub-docs".into(), "sub-notes".into()],
+    }));
+    round_trip_control(&ControlMessage::MembershipClosed(MembershipClosed {
+        sub_id: sub_id.into(),
     }));
 }
 

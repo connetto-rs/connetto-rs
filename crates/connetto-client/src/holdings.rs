@@ -733,9 +733,9 @@ pub(crate) fn rewrite_unsent(
 }
 
 /// Release the holdings no live holder of this identity keeps any longer:
-/// those of a subscription ended, forgotten or past its grace, and those of
-/// a membership label whose table no live subscription's query may read a
-/// membership term from (O4). An unsent write's holdings are the queue's.
+/// those of a subscription ended, forgotten or past its grace. A membership
+/// label's go when the server ends that membership, and an unsent write's
+/// holdings are the queue's.
 ///
 /// # Errors
 ///
@@ -746,6 +746,48 @@ pub(crate) fn prune(
     config: &ClientConfig,
 ) -> Result<Released, ClientError> {
     let mut released = Released::default();
+    let mut holders = subscription_holders(db, config)?;
+    holders.retain(|holder| !holder.starts_with(MEMBERSHIP_LABEL_PREFIX));
+    if holders.is_empty() {
+        return Ok(released);
+    }
+    let live: HashSet<String> = crate::subscriptions::declared(db)?
+        .into_iter()
+        .filter(|record| record.live)
+        .map(|record| record.sub_id)
+        .collect();
+    for holder in holders {
+        if !live.contains(&holder) {
+            released.absorb(release_holder(db, config, &holder)?);
+        }
+    }
+    Ok(released)
+}
+
+/// The hidden membership labels holding rows for this identity.
+///
+/// # Errors
+///
+/// [`ClientError`] when the holdings cannot be read.
+pub(crate) fn membership_holders(
+    db: &mut SqliteConnection,
+    config: &ClientConfig,
+) -> Result<Vec<String>, ClientError> {
+    let mut holders = subscription_holders(db, config)?;
+    holders.retain(|holder| holder.starts_with(MEMBERSHIP_LABEL_PREFIX));
+    Ok(holders)
+}
+
+/// Every subscription and membership label holding rows for this identity,
+/// one holding in both `main` and the shared store named twice.
+///
+/// # Errors
+///
+/// [`ClientError`] when the holdings cannot be read.
+fn subscription_holders(
+    db: &mut SqliteConnection,
+    config: &ClientConfig,
+) -> Result<Vec<String>, ClientError> {
     let mut holders: Vec<String> = holding::table
         .filter(holding::holder.ne_all(RESERVED_HOLDERS))
         .select(holding::holder)
@@ -761,27 +803,7 @@ pub(crate) fn prune(
                 .load::<String>(db)?,
         );
     }
-    if holders.is_empty() {
-        return Ok(released);
-    }
-    let mut live: HashSet<String> = HashSet::new();
-    let mut terms: HashSet<String> = HashSet::new();
-    for record in crate::subscriptions::declared(db)? {
-        if record.live {
-            terms.extend(crate::live::membership_tables(&record.spec)?);
-            live.insert(record.sub_id);
-        }
-    }
-    for holder in holders {
-        let kept = match holder.strip_prefix(MEMBERSHIP_LABEL_PREFIX) {
-            Some(table) => terms.contains(&table.to_lowercase()),
-            None => live.contains(&holder),
-        };
-        if !kept {
-            released.absorb(release_holder(db, config, &holder)?);
-        }
-    }
-    Ok(released)
+    Ok(holders)
 }
 
 /// The lowercased physical tables a pass reads (O8): every keyed application

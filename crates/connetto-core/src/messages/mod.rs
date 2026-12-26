@@ -74,8 +74,8 @@ pub use storage::{
     SharedStoreUse, StorageUse, StoreBytes, TabStorageAnswer, TabStorageOutcome, TabStorageUse,
 };
 pub use subscription::{
-    MembershipOpened, SnapshotBegin, SnapshotEnd, SqliteValue, Subscribe, SubscriptionNotGranted,
-    SubscriptionShape, SubscriptionSpec, Unsubscribe,
+    MembershipClosed, MembershipOpened, SnapshotBegin, SnapshotEnd, SqliteValue, Subscribe,
+    SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec, Unsubscribe,
 };
 pub use unsynced::{
     FileState, KeyValue, RowOp, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal,

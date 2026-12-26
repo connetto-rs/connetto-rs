@@ -115,8 +115,8 @@ use super::{
     standalone::{TabReset, TabResetAnswer},
     storage::{TabStorageAnswer, TabStorageUse},
     subscription::{
-        MembershipOpened, SnapshotBegin, SnapshotEnd, Subscribe, SubscriptionNotGranted,
-        Unsubscribe,
+        MembershipClosed, MembershipOpened, SnapshotBegin, SnapshotEnd, Subscribe,
+        SubscriptionNotGranted, Unsubscribe,
     },
     unsynced::{TabDismissAnswer, TabDismissRefusal, UnsyncedWork},
     writer::{BindDevice, RetireWriter, WriterAnswer},
@@ -180,6 +180,8 @@ pub enum ControlMessage {
     /// Server announces a membership subscription it opened on the client's
     /// behalf (R27). Precedes that subscription's `SnapshotBegin`.
     MembershipOpened(MembershipOpened),
+    /// Server ends a membership subscription it opened (R27).
+    MembershipClosed(MembershipClosed),
 
     /// Client asks for a content ticket naming one file and one verb.
     ContentTicketRequest(ContentTicketRequest),
