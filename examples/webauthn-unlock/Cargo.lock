@@ -194,7 +194,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -368,8 +368,6 @@ dependencies = [
  "socket2",
  "sqlite-diff-rs",
  "sqlite-wasm-rs",
- "sqlparser",
- "sqlparser-walk",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
@@ -1747,7 +1745,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#683f84dbd73009a5d776b52e8b6fd290e6ba22f3"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#aab9a688cca2b5ec7d0b203b6fa3665c2e0e7427"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -2576,33 +2574,6 @@ name = "sqlite3mc-src"
 version = "208.0.0+sqlite3mc-2.8.0-sqlite-3.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f66b8c77e5e072e11de15aabd96ca0569f57dd0f405cb12a63460f7e695d503d"
-
-[[package]]
-name = "sqlparser"
-version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
-dependencies = [
- "log",
- "sqlparser_derive",
-]
-
-[[package]]
-name = "sqlparser-walk"
-version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-walk?branch=main#29424188e8bebc2a510acd5919fdbbd725ac428b"
-dependencies = [
- "sqlparser",
-]
-
-[[package]]
-name = "sqlparser_derive"
-version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
 
 [[package]]
 name = "sqlstate"

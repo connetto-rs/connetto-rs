@@ -11,7 +11,7 @@
 //! the tier boundary fails the template bake) is pinned against pg2sqlite
 //! directly.
 //!
-//! Needs Docker: the fixture starts its own Postgres.
+//! Most cases need Docker: the fixture starts its own Postgres.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,6 +69,50 @@ super::support::live_spec!(
         .select((orders::id, notes::body))
         .order(orders::id)
 );
+super::support::live_spec!(
+    ServerMedian,
+    Option<f64>,
+    connetto_client::LiveValue<Option<f64>>,
+    orders::table.select(median(orders::quantity))
+);
+super::support::live_spec!(
+    MixedMedian,
+    Option<f64>,
+    connetto_client::LiveValue<Option<f64>>,
+    orders::table
+        .filter(orders::id.eq_any(notes::table.select(notes::id)))
+        .select(median(orders::quantity))
+);
+super::support::live_spec!(
+    FilteredMedian,
+    Option<f64>,
+    connetto_client::LiveValue<Option<f64>>,
+    orders::table.select(median(orders::quantity).aggregate_filter(orders::id.gt(0_i64)))
+);
+super::support::live_spec!(
+    OrdersBelowInfinity,
+    i64,
+    connetto_client::LiveValue<i64>,
+    orders::table
+        .filter(
+            f64::INFINITY
+                .into_sql::<diesel::sql_types::Double>()
+                .gt(1.0)
+        )
+        .count()
+);
+super::support::live_spec!(
+    PrivateViewCount,
+    i64,
+    connetto_client::LiveValue<i64>,
+    note_ids::table.count()
+);
+super::support::live_spec!(
+    PrivateViewRows,
+    i64,
+    connetto_client::LiveQuery<i64>,
+    note_ids::table.select(note_ids::id)
+);
 use connetto_test_harness::change_feed::ChangeFeed;
 use sqlite_diff_rs::{PatchSet, SimpleTable};
 use tokio::net::{TcpListener, TcpStream};
@@ -101,6 +145,14 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// A view over the local tier's notes.
+    note_ids (id) {
+        /// Note identifier.
+        id -> diesel::sql_types::BigInt,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(orders, notes);
 
 #[derive(Queryable, Selectable, Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
@@ -123,6 +175,12 @@ diesel::define_sql_function! {
     /// The SQLite `group_concat` aggregate as the custom [`CsvList`] type, `NULL` over no row.
     #[aggregate]
     fn group_concat(body: diesel::sql_types::Text) -> diesel::sql_types::Nullable<CsvList>;
+}
+
+diesel::define_sql_function! {
+    /// An aggregate the server computes and the replica does not have.
+    #[aggregate]
+    fn median(quantity: diesel::sql_types::BigInt) -> diesel::sql_types::Nullable<diesel::sql_types::Double>;
 }
 
 /// The application value a [`CsvList`] loads as, its items in order.
@@ -259,11 +317,9 @@ async fn spawn_server(
     (manager, seen, addr, server)
 }
 
-/// Connect a raw client with the shared tier schema and an ephemeral local
-/// tier holding `notes`.
-async fn connect_with_tier(
-    addr: std::net::SocketAddr,
-) -> ConnettoConnection<WebSocketTransport<TcpStream>> {
+/// Open an unconnected client with the shared schema and an ephemeral local
+/// tier made by `tier_ddl`, or no tier.
+fn open_client(tier_ddl: Option<&str>) -> ConnettoConnection<WebSocketTransport<TcpStream>> {
     let bundle = SyncSchema::new(
         SchemaBundle::new(
             SOURCE,
@@ -273,17 +329,25 @@ async fn connect_with_tier(
                 Vec::<(String, String)>::new(),
                 Vec::<String>::new(),
             ),
-            Some(NOTES_DDL),
+            tier_ddl,
         )
         .expect("the source declares major 1"),
     );
-    let mut conn = ClientBuilder::new(
+    ClientBuilder::new(
         bundle,
         super::support::NeverDial::<WebSocketTransport<TcpStream>>::default(),
     )
     .signed_in(super::support::held("token"))
     .open_driven()
-    .expect("open replica");
+    .expect("open replica")
+}
+
+/// Connect a raw client with the shared tier schema and an ephemeral local
+/// tier holding `notes`.
+async fn connect_with_tier(
+    addr: std::net::SocketAddr,
+) -> ConnettoConnection<WebSocketTransport<TcpStream>> {
+    let mut conn = open_client(Some(NOTES_DDL));
     let stream = TcpStream::connect(addr).await.expect("connect");
     let transport = WebSocketTransport::connect("ws://127.0.0.1/", stream)
         .await
@@ -644,6 +708,82 @@ async fn mixed_tier_aggregate_is_refused_at_registration() {
 
     drop(client);
     server.await.expect("join server");
+}
+
+/// The replica lacks `median`, and still names every table the query reads.
+#[tokio::test]
+async fn an_aggregate_only_the_server_has_is_dispatched_by_the_tables_it_reads() {
+    let (client, _pump) = ConnettoClient::with_pump(open_client(Some(NOTES_DDL)));
+    let synced = client
+        .live(ServerMedian, connetto_client::Lifetime::Element)
+        .await
+        .expect("a synced aggregate is the server's to compute");
+    assert_eq!(synced.value(), None, "no server answered yet");
+    let mixed = client
+        .live(MixedMedian, connetto_client::Lifetime::Element)
+        .await;
+    let Err(err) = mixed else {
+        panic!("an aggregate reading a device-private table must be refused");
+    };
+    assert!(
+        err.to_string().contains("mixed-tier aggregate"),
+        "got: {err}"
+    );
+}
+
+/// `FILTER` on a function SQLite does not know fails to prepare, so only a
+/// replica with nothing private leaves the query to the server.
+#[tokio::test]
+async fn a_query_sqlite_cannot_prepare_leaves_only_a_replica_without_a_tier() {
+    let (without_tier, _pump) = ConnettoClient::with_pump(open_client(None));
+    without_tier
+        .live(FilteredMedian, connetto_client::Lifetime::Element)
+        .await
+        .expect("the server answers what SQLite cannot prepare");
+    let (with_tier, _pump) = ConnettoClient::with_pump(open_client(Some(NOTES_DDL)));
+    let refused = with_tier
+        .live(FilteredMedian, connetto_client::Lifetime::Element)
+        .await;
+    let Err(err) = refused else {
+        panic!("a query whose tables are unknown must stay on the device");
+    };
+    assert!(err.to_string().contains("median"), "got: {err}");
+}
+
+/// An infinite float has no SQL literal, and a synced aggregate needs none.
+#[tokio::test]
+async fn a_synced_aggregate_takes_an_infinite_bind() {
+    let (client, _pump) = ConnettoClient::with_pump(open_client(Some(NOTES_DDL)));
+    client
+        .live(OrdersBelowInfinity, connetto_client::Lifetime::Element)
+        .await
+        .expect("the bind rides the wire as a value");
+}
+
+#[tokio::test]
+async fn a_view_over_private_tables_is_answered_on_the_device() {
+    let tier = format!("{NOTES_DDL} CREATE VIEW note_ids AS SELECT id FROM notes;");
+    let (client, _pump) = ConnettoClient::with_pump(open_client(Some(&tier)));
+    client
+        .with_conn(|conn| {
+            diesel::insert_into(notes::table)
+                .values((notes::id.eq(1_i64), notes::body.eq("a")))
+                .execute(conn.conn())
+        })
+        .await
+        .expect("gate not locked")
+        .expect("insert a note");
+    let count = client
+        .live(PrivateViewCount, connetto_client::Lifetime::Element)
+        .await
+        .expect("count the view");
+    assert_eq!(count.value(), Some(1), "the count ran on the device");
+    let rows = client
+        .live(PrivateViewRows, connetto_client::Lifetime::Element)
+        .await
+        .expect("watch the view");
+    assert_eq!(rows.rows(), [1]);
+    assert!(!rows.never_synced(), "the watch waits for no server");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

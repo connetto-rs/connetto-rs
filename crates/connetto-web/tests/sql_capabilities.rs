@@ -231,3 +231,19 @@ fn sqlite_stmt_lists_the_running_statement() {
         "got {statements:?}"
     );
 }
+
+/// Only `EXPLAIN` takes a function SQLite does not have, so running the
+/// statement still fails.
+#[wasm_bindgen_test]
+fn explain_takes_an_unknown_function() {
+    let mut connection = open();
+    diesel::sql_query("EXPLAIN SELECT absent_function(label) FROM items")
+        .execute(&mut connection)
+        .expect("explain a call SQLite cannot make");
+    assert!(
+        diesel::sql_query("SELECT absent_function(label) FROM items")
+            .execute(&mut connection)
+            .is_err(),
+        "the call itself is refused"
+    );
+}
