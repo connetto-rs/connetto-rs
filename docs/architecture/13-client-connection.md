@@ -224,7 +224,15 @@ Every replica connection is hardened in one place, [`connetto_client::harden::ha
 
 Trusted schema off means a function the application registers through `SqlFunctions` and a schema object calls, a column `DEFAULT`, a view, a trigger or a generated column, must carry `SqliteFunctionBehavior::INNOCUOUS`, or SQLite refuses the call as unsafe later than registration. connetto's own caller function already carries the flag.
 
-Native builds compile one SQL capability set into SQLCipher through `libsqlite3-sys`'s `LIBSQLITE3_FLAGS`, set in the repository's [config.toml](../../.cargo/config.toml) and read by every workspace below it. It adds the math functions, FTS3 and FTS4 with the enhanced query syntax, SOUNDEX, STAT4, `sqlite_offset`, and the `bytecode`, `tables_used`, `sqlite_dbpage` and `sqlite_stmt` tables. An application on a published `connetto-client` sets the same variable in its own `.cargo/config.toml`. Planned in [R21](../../plans/master-implementation-plan.md#r21-one-page-codec-on-both-backends), the browser build compiles the same list and the first open refuses a build missing any of it.
+Both builds compile one SQL capability set into SQLite, natively through `libsqlite3-sys`'s `LIBSQLITE3_FLAGS` and in the browser through `sqlite-wasm-rs`'s `SQLITE_WASM_RS_FLAGS`, set in the repository's [config.toml](../../.cargo/config.toml) and read by every workspace below it. The list adds the math functions, FTS3 and FTS4 with the enhanced query syntax, SOUNDEX, STAT4, `sqlite_offset`, and the `bytecode`, `tables_used`, `sqlite_dbpage` and `sqlite_stmt` tables. An application on a published `connetto-client` copies this block into its own `.cargo/config.toml`.
+
+```toml
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_ENABLE_FTS3 SQLITE_ENABLE_FTS3_PARENTHESIS SQLITE_SOUNDEX SQLITE_ENABLE_STAT4 SQLITE_ENABLE_OFFSET_SQL_FUNC SQLITE_ENABLE_BYTECODE_VTAB SQLITE_ENABLE_DBPAGE_VTAB SQLITE_ENABLE_STMTVTAB"
+SQLITE_WASM_RS_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_ENABLE_FTS3 SQLITE_ENABLE_FTS3_PARENTHESIS SQLITE_SOUNDEX SQLITE_ENABLE_STAT4 SQLITE_ENABLE_OFFSET_SQL_FUNC SQLITE_ENABLE_BYTECODE_VTAB SQLITE_ENABLE_DBPAGE_VTAB SQLITE_ENABLE_STMTVTAB"
+```
+
+Planned in [R21](../../plans/master-implementation-plan.md#r21-one-page-codec-on-both-backends), the first open refuses a build missing any of it.
 
 ## References
 
