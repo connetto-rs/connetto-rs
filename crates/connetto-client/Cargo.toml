@@ -271,15 +271,15 @@ libsqlite3-sys = { version = ">=0.41, <0.42", features = [
   "bundled-sqlcipher-vendored-openssl",
 ] }
 
-# Browser: the SQLite3 Multiple Ciphers amalgamation instead of vanilla SQLite,
-# in the same crate diesel already links on wasm, so one C library is built.
-# Declared with no code using it: the feature is the dependency, and putting it
-# here means every downstream wasm workspace inherits it without repeating it.
-# `wasm-bindgen` gives SQLite its clock, sleep and randomness from the browser.
+# Browser: SQLCipher from the same sqlcipher-src release libsqlite3-sys builds
+# natively, in the same crate diesel already links on wasm, so one C library is
+# built. `wasm-bindgen` supplies the host clock, sleep and entropy SQLite needs.
+# Declared with no code using it: the features are the dependency, and putting
+# them here means every downstream wasm workspace inherits them.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 sqlite-wasm-rs = { version = "0.7", default-features = false, features = [
   "bindings",
-  "sqlite3mc",
+  "sqlcipher",
   "wasm-bindgen",
 ] }
 # performance.now() is the browser's sleep-counting monotonic clock and

@@ -432,6 +432,167 @@ async fn a_tier_file_from_another_connection_cannot_attach_to_an_encrypted_repli
     }
 }
 
+/// Set `SQLCipher`'s process-wide defaults to version 3, as an application that
+/// opens older databases of its own in the same process may.
+fn change_the_process_defaults() {
+    SqliteConnection::establish(":memory:")
+        .expect("open a scratch connection")
+        .batch_execute("PRAGMA cipher_default_compatibility = 3")
+        .expect("change the process-wide defaults");
+}
+
+/// The value of the integer pragma `name` on `schema`.
+fn pragma(conn: &mut SqliteConnection, schema: &str, name: &str) -> i64 {
+    diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(&format!(
+        "{name} FROM pragma_{name}('{schema}')"
+    )))
+    .get_result(conn)
+    .expect("read the pragma")
+}
+
+/// Every database a client opens or attaches takes the declared format and
+/// cache, whatever the application made of the process-wide defaults, so files
+/// written under one set of defaults open under another.
+#[tokio::test]
+async fn every_database_keeps_the_declared_format_when_the_process_defaults_change() {
+    const SHARED_DDL: &str =
+        "CREATE TABLE connetto_shared.words_store (id INTEGER PRIMARY KEY, label TEXT NOT NULL);";
+    const READER: &str = "CREATE TEMP VIEW words AS SELECT * FROM connetto_shared.words_store;";
+    let schema = SyncSchema::new(
+        SchemaBundle::new(
+            SOURCE,
+            "",
+            connetto_core::ReplicaCopy::new(
+                format!(
+                    "{SQLITE_DDL}; CREATE TABLE words_store (id INTEGER PRIMARY KEY, label TEXT NOT NULL); CREATE VIEW words AS SELECT * FROM words_store;"
+                ),
+                [("words", "words_store")],
+                ["words"],
+            )
+            .with_shared_tables(["words"])
+            .with_shared_layout(connetto_core::schema::SharedLayout::new(
+                format!("{SQLITE_DDL}; {SHARED_DDL} {READER}"),
+                format!("{SQLITE_DDL}; {READER}"),
+                format!("{SHARED_DDL} {READER}"),
+                READER,
+            )),
+            Some(TIER_DDL),
+        )
+        .expect("the source declares major 1"),
+    );
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let keys = super::support::SharedKeys::default();
+    let credential = super::support::held("token");
+
+    for run in ["create", "reopen"] {
+        change_the_process_defaults();
+        let mut conn = ClientBuilder::new(
+            schema.clone(),
+            super::support::NeverDial::<FakeTransport>::default(),
+        )
+        .signed_in(credential.clone())
+        .durable(
+            DataDir::new(dir.path().to_path_buf()),
+            keys.clone(),
+            MemoryRefreshStore::default(),
+        )
+        .open_driven()
+        .await
+        .expect("open the replica, its tier and the shared store");
+        for database in ["main", "connetto_local", "connetto_shared"] {
+            assert_eq!(
+                pragma(conn.conn(), database, "page_size"),
+                4096,
+                "{database} on {run}"
+            );
+            assert_eq!(
+                pragma(conn.conn(), database, "cache_size"),
+                -16_384,
+                "{database} on {run}"
+            );
+        }
+        if run == "create" {
+            diesel::insert_into(notes::table)
+                .values((notes::id.eq(1), notes::body.eq(TIER_MARKER)))
+                .execute(conn.conn())
+                .expect("write into the tier");
+        } else {
+            let rows: Vec<Option<String>> = notes::table
+                .select(notes::body)
+                .load(conn.conn())
+                .expect("read the tier rows back");
+            assert_eq!(rows, vec![Some(TIER_MARKER.to_owned())]);
+        }
+    }
+
+    // Each file alone under its own key, as the tier migration and the logout
+    // open them.
+    change_the_process_defaults();
+    let replica = credential.replica_name();
+    let shared = connetto_client::shared_store_name(connetto_client::REPLICA_PREFIX);
+    for (file, key_name) in [
+        (replica.to_owned(), replica),
+        (format!("{replica}-tier"), replica),
+        (shared.clone(), &shared),
+    ] {
+        let key = connetto_core::traits::ReplicaKeyStore::load(&keys, key_name)
+            .await
+            .expect("read the key store")
+            .expect("the open provisioned a key");
+        let mut alone =
+            SqliteConnection::establish(&url(&dir.path().join(&file))).expect("open the file");
+        cipher::unlock(&mut alone, &key)
+            .unwrap_or_else(|err| panic!("{file} opens alone under its key: {err}"));
+    }
+}
+
+diesel::table! {
+    /// The table of the interchange files.
+    interchange (id) {
+        /// Row identifier.
+        id -> Integer,
+        /// Which target wrote the file.
+        writer -> Text,
+    }
+}
+
+/// A file written on one target opens on the other. The browser suite opens
+/// the same two files.
+#[test]
+fn an_encrypted_file_opens_whichever_target_wrote_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for writer in ["native", "browser"] {
+        let file = format!("{writer}.sqlcipher");
+        let copy = dir.path().join(&file);
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(&file),
+            &copy,
+        )
+        .expect("copy the file");
+        let key = ReplicaKey::from_bytes([0x5a; ReplicaKey::LEN]);
+        let mut opened = SqliteConnection::establish(&url(&copy)).expect("open the file");
+        cipher::unlock(&mut opened, &key).expect("the key decrypts the file");
+        let mut attached = SqliteConnection::establish(":memory:").expect("open a connection");
+        connetto_client::harden::attach_keyed_in_window(
+            &mut attached,
+            &url(&copy),
+            "connetto_local",
+            connetto_client::harden::AttachPermits::CreateAndWrite,
+            &key,
+        )
+        .expect("attach the file");
+        for conn in [&mut opened, &mut attached] {
+            let rows: Vec<String> = interchange::table
+                .select(interchange::writer)
+                .load(conn)
+                .expect("read the row");
+            assert_eq!(rows, [writer]);
+        }
+    }
+}
+
 /// The utf-8 form of a temporary path, with the same expectation spelled once.
 fn url(path: &std::path::Path) -> String {
     path.to_str().expect("a utf-8 temporary path").to_owned()

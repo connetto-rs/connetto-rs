@@ -8,7 +8,7 @@
 //! attach goes through [`attach_in_window`], which opens exactly what that site
 //! needs, attaches, and seals the connection again.
 
-use crate::cipher::{ReplicaKey, raw_key_literal};
+use crate::cipher::{ReplicaKey, raw_key_literal, reset_default_format};
 use diesel::RunQueryDsl;
 use diesel::result::QueryResult;
 use diesel::sql_types::Text;
@@ -100,10 +100,10 @@ pub fn attach_in_window(
 /// public store every identity attaches (R11). A bare attach applies the
 /// connection's own derived key, so it cannot reach a database keyed for the
 /// whole device. The key travels as the text form of its raw literal, which
-/// both codecs apply to the attached database alone, and SQLite reads the
+/// `SQLCipher` applies to the attached database alone, and SQLite reads the
 /// attached schema during the `ATTACH`, so a key the file does not decrypt
 /// under fails here rather than at the first query. In the browser `path` is a
-/// [`cipher_url`](crate::cipher::cipher_url), as a tier's is.
+/// `file:` URI naming the storage VFS, as a tier's is.
 ///
 /// # Errors
 ///
@@ -131,7 +131,8 @@ pub fn attach_keyed_in_window(
     attached.and(sealed)
 }
 
-/// Open the window: enable what `permits` names and make room for one attach.
+/// Open the window: enable what `permits` names, make room for one attach and
+/// have it apply the declared cipher format.
 fn open_window(conn: &mut SqliteConnection, permits: AttachPermits) -> QueryResult<()> {
     if permits == AttachPermits::CreateAndWrite {
         conn.set_attach_create_enabled(true)?;
@@ -139,7 +140,7 @@ fn open_window(conn: &mut SqliteConnection, permits: AttachPermits) -> QueryResu
     conn.set_attach_write_enabled(true)?;
     let room = attached_count(conn)?.saturating_add(1);
     conn.set_limit(SqliteLimit::Attached, room)?;
-    Ok(())
+    reset_default_format(conn)
 }
 
 /// Seal the connection: no attach may create or write, and the ceiling equals
