@@ -242,9 +242,10 @@ pub fn regex_functions() -> pg2sqlite_runtime::RegexFunctions {
 pub fn register_replica_functions(
     conn: &mut diesel::sqlite::SqliteConnection,
 ) -> diesel::QueryResult<()> {
-    jsonb_functions().register(conn)?;
-    case_fold_functions().register(conn)?;
-    regex_functions().register(conn)
+    jsonb_functions()
+        .register(conn)
+        .and_then(|()| case_fold_functions().register(conn))
+        .and_then(|()| regex_functions().register(conn))
 }
 
 /// The table the RLS translation's monitoring triggers write violations to.
