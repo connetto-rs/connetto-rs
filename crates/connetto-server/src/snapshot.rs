@@ -219,7 +219,7 @@ pub(crate) use pg::{BinaryRows, attach_binds};
 
 mod pg {
     use diesel::row::{Field, NamedRow, Row};
-    use diesel::sql_types::{BigInt, Binary, Double, Nullable, Numeric, Text};
+    use diesel::sql_types::{BigInt, Binary, Bool, Double, Nullable, Numeric, Text};
     use diesel::{ExpressionMethods, QueryDsl, QueryableByName, sql_query};
     use diesel_async::pooled_connection::bb8::Pool;
     use diesel_async::{AsyncConnection, AsyncConnectionCore, AsyncPgConnection, RunQueryDsl};
@@ -597,6 +597,7 @@ mod pg {
         binds.iter().try_fold(query, |query, bind| {
             Ok(match bind {
                 Value::Null => query.bind::<Nullable<Text>, _>(None::<String>),
+                Value::Bool(value) => query.bind::<Bool, _>(*value),
                 Value::Int(value) => query.bind::<BigInt, _>(*value),
                 Value::Float(value) => query.bind::<Double, _>(*value),
                 Value::String(value) => query.bind::<Text, _>(value.clone()),

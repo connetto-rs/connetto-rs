@@ -322,6 +322,8 @@ mod subscribe_window;
 
 mod subscription_translate;
 
+mod typed_binds;
+
 mod throttle;
 
 mod write_path;

@@ -1445,15 +1445,18 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
 }
 
 /// A client binds a value in the shape its replica stores it, sixteen bytes
-/// for a `uuid` and minor units for a `NUMERIC`, so the snapshot has to
-/// compare each bind as the Postgres value it stands for. A `NULL` bind and a
-/// `bytea` bind keep their own type, and a bind no client sends is refused
-/// before the read.
+/// for a `uuid`, minor units for a `NUMERIC`, an integer for a `boolean` and
+/// text for an enum, a date or a timestamp, so the snapshot has to compare
+/// each bind as the Postgres value it stands for. A `NULL` bind and a
+/// `bytea` bind keep their own type, an enum label compares in the enum's
+/// order, and a bind no client sends is refused before the read.
 #[tokio::test]
 async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
     use connetto_core::messages::SqliteValue;
-    const DDL: &str = "CREATE TABLE stored (id UUID PRIMARY KEY, amount NUMERIC(10,2) NOT NULL, \
-                       tag BYTEA NOT NULL);";
+    const DDL: &str = "CREATE TYPE stored_state AS ENUM ('draft', 'done'); \
+                       CREATE TABLE stored (id UUID PRIMARY KEY, amount NUMERIC(10,2) NOT NULL, \
+                       tag BYTEA NOT NULL, state stored_state NOT NULL, day DATE NOT NULL, \
+                       flag BOOLEAN NOT NULL, at TIMESTAMPTZ NOT NULL);";
     let first = uuid::Uuid::from_u128(1);
     let second = uuid::Uuid::from_u128(2);
     let fixture = Fixture::acquire().await;
@@ -1461,16 +1464,16 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
     let pool = Pool::builder().build(manager).await.expect("build pool");
     {
         let mut conn = pool.get().await.expect("get connection");
-        sql_query("DROP TABLE IF EXISTS stored")
-            .execute(&mut *conn)
-            .await
-            .expect("drop table");
-        sql_query(DDL)
-            .execute(&mut *conn)
-            .await
-            .expect("create table");
+        diesel_async::SimpleAsyncConnection::batch_execute(
+            &mut *conn,
+            &format!("DROP TABLE IF EXISTS stored; DROP TYPE IF EXISTS stored_state; {DDL}"),
+        )
+        .await
+        .expect("create table");
         sql_query(format!(
-            "INSERT INTO stored VALUES ('{first}', 19.99, '\\x01'), ('{second}', 20.00, '\\x02')"
+            "INSERT INTO stored VALUES \
+             ('{first}', 19.99, '\\x01', 'draft', '2026-01-02', true, '2026-01-02 03:04:05+00'), \
+             ('{second}', 20.00, '\\x02', 'done', '2026-01-03', false, '2026-01-03 03:04:05+00')"
         ))
         .execute(&mut *conn)
         .await
@@ -1516,12 +1519,42 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
             1,
         ),
         ("SELECT * FROM stored WHERE ? IS NULL", SqliteValue::Null, 2),
+        (
+            "SELECT * FROM stored WHERE state = ?",
+            SqliteValue::Text("done".to_owned()),
+            1,
+        ),
+        (
+            "SELECT * FROM stored WHERE state > ?",
+            SqliteValue::Text("draft".to_owned()),
+            1,
+        ),
+        (
+            "SELECT * FROM stored WHERE day = ?",
+            SqliteValue::Text("2026-01-03".to_owned()),
+            1,
+        ),
+        (
+            "SELECT * FROM stored WHERE flag = ?",
+            SqliteValue::Integer(1),
+            1,
+        ),
+        (
+            "SELECT * FROM stored WHERE at = ?",
+            SqliteValue::Text("2026-01-03 03:04:05.000000+00:00".to_owned()),
+            1,
+        ),
     ] {
         let translated = materializer
             .translate_subscription(sqlite_sql, None)
             .expect("the query translates");
+        let binds = translated.binds(&[bind]);
+        source
+            .estimate(&translated.read_sql, &binds, &caller)
+            .await
+            .unwrap_or_else(|err| panic!("{sqlite_sql} has to be estimated: {err}"));
         let read = source
-            .snapshot_page(&translated.sql, &translated.binds(&[bind]), &caller, &page)
+            .snapshot_page(&translated.read_sql, &binds, &caller, &page)
             .await
             .unwrap_or_else(|err| panic!("{sqlite_sql} has to read: {err}"));
         let Ok(ParsedDiffSet::Patchset(set)) = ParsedDiffSet::parse(&read.patchset) else {
@@ -1534,7 +1567,7 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
         );
     }
 
-    let flag = [subql::backend::Value::Bool(true)];
+    let missing = [subql::backend::Value::Missing];
     let unbindable = |outcome: Result<_, SnapshotError>| {
         matches!(outcome, Err(SnapshotError::Backend(message))
             if message.contains("no Postgres parameter form"))
@@ -1543,14 +1576,14 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
     assert!(
         unbindable(
             source
-                .snapshot_page(sql, &flag, &caller, &page)
+                .snapshot_page(sql, &missing, &caller, &page)
                 .await
                 .map(drop)
         ),
         "a page refuses a bind with no parameter form"
     );
     assert!(
-        unbindable(source.estimate(sql, &flag, &caller).await.map(drop)),
+        unbindable(source.estimate(sql, &missing, &caller).await.map(drop)),
         "an estimate refuses a bind with no parameter form"
     );
 }

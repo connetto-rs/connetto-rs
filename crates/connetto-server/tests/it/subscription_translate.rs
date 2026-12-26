@@ -234,6 +234,92 @@ fn register_sqlite_reads_a_uuid_blob_bind_as_the_uuid() {
     assert!(matches!(row.registration, Registration::Row(_)));
 }
 
+/// A replica stores an enum label, a date and a timestamp as text and a
+/// boolean as an integer, which is what the client binds, so a change matches
+/// a subscription by the value its bind stands for, an enum comparing in the
+/// enum's own order.
+#[test]
+fn a_change_matches_a_bind_by_the_value_its_column_stores() {
+    const DDL: &str = "CREATE TYPE typed_state AS ENUM ('draft', 'done'); \
+                       CREATE TABLE typed (id INT PRIMARY KEY, state typed_state NOT NULL, \
+                       day DATE NOT NULL, flag BOOLEAN NOT NULL, at TIMESTAMPTZ NOT NULL);";
+    let row = [
+        ("id", "1"),
+        ("state", "done"),
+        ("day", "2026-01-02"),
+        ("flag", "t"),
+        ("at", "2026-01-02 03:04:05+00"),
+    ];
+    let mut feed = connetto_test_harness::change_feed::ChangeFeed::default();
+    let table = feed.table("typed", &["id"]);
+    let event = feed.one(table.insert(&row));
+    let mut wrong = Vec::new();
+    for (sqlite_sql, bind, matches) in [
+        (
+            "SELECT * FROM typed WHERE state = ?",
+            SqliteValue::Text("done".to_owned()),
+            true,
+        ),
+        (
+            "SELECT * FROM typed WHERE state = ?",
+            SqliteValue::Text("draft".to_owned()),
+            false,
+        ),
+        (
+            "SELECT * FROM typed WHERE state > ?",
+            SqliteValue::Text("draft".to_owned()),
+            true,
+        ),
+        (
+            "SELECT * FROM typed WHERE day = ?",
+            SqliteValue::Text("2026-01-02".to_owned()),
+            true,
+        ),
+        (
+            "SELECT * FROM typed WHERE day = ?",
+            SqliteValue::Text("2026-01-03".to_owned()),
+            false,
+        ),
+        (
+            "SELECT * FROM typed WHERE flag = ?",
+            SqliteValue::Integer(1),
+            true,
+        ),
+        (
+            "SELECT * FROM typed WHERE flag = ?",
+            SqliteValue::Integer(0),
+            false,
+        ),
+        (
+            "SELECT * FROM typed WHERE at = ?",
+            SqliteValue::Text("2026-01-02 03:04:05.000000+00:00".to_owned()),
+            true,
+        ),
+    ] {
+        let mut mat: Materializer = Materializer::builder(connetto_test_harness::catalog(DDL))
+            .build()
+            .expect("the catalog parses");
+        let outcome = mat
+            .register_sqlite(
+                1,
+                person(),
+                sqlite_sql,
+                core::slice::from_ref(&bind),
+                ReadBudget::new(core::time::Duration::from_secs(5)),
+            )
+            .map_err(|err| err.to_string())
+            .and_then(|_| {
+                mat.replay_match(&event, 1)
+                    .map(|matched| matched.is_some())
+                    .map_err(|err| err.to_string())
+            });
+        if outcome != Ok(matches) {
+            wrong.push(format!("{sqlite_sql} with {bind:?}: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn register_sqlite_rejects_unparseable_query() {
     let mut mat = materializer();
