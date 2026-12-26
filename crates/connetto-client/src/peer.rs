@@ -780,8 +780,14 @@ pub(crate) fn apply_ops<'d>(
             }
         } else {
             let backing = crate::peer_backing(cx.config, &table);
-            let verdict =
-                crate::replay::apply_peer_op(db, cx.refusals, &table_logical, backing, &op)?;
+            let verdict = crate::replay::apply_peer_op(
+                db,
+                cx.refusals,
+                &table_logical,
+                backing,
+                cx.config.policy_tables.insert_columns(&table_logical),
+                &op,
+            )?;
             if verdict == crate::replay::PeerVerdict::Refused {
                 return Ok(Err(PeerRefusal::Policy));
             }

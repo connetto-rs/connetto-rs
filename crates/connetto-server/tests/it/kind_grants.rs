@@ -267,9 +267,9 @@ async fn a_write_to_a_table_no_kind_may_read_keeps_the_plain_refusal() {
     server.stop().await;
 }
 
-/// An insert's `NULL` in a column the kind holds no `INSERT` on is no
-/// assignment, so the row lands with the column's default, while a value there
-/// is refused as `PostgreSQL` refuses it.
+/// An insert's `NULL` in a column the kind holds no `INSERT` on is left out,
+/// so the row lands with the column's default, while another value there is
+/// refused, since the row would not store it.
 #[tokio::test]
 async fn a_null_in_a_column_the_kind_may_not_insert_is_left_to_its_default() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
@@ -307,6 +307,109 @@ async fn a_null_in_a_column_the_kind_may_not_insert_is_left_to_its_default() {
     );
     assert_eq!(order_status(&fixture, 103).await, None);
     drop((leaving, assigning));
+    server.stop().await;
+}
+
+/// An insert carrying a `NOT NULL` column's default in a column the kind may
+/// not `INSERT` lands, and one carrying another value is refused whole.
+#[tokio::test]
+async fn an_ungranted_not_null_insert_column_must_match_its_default() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    for statement in [
+        "UPDATE orders SET status = 'default' WHERE status IS NULL",
+        "ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'default'",
+        "ALTER TABLE orders ALTER COLUMN status SET NOT NULL",
+        "REVOKE INSERT ON orders FROM authenticated",
+        "GRANT INSERT (id, price, quantity) ON orders TO authenticated",
+    ] {
+        fixture.exec(statement).await;
+    }
+    let server = Running::start(&fixture, None, false).await;
+
+    let mut matching = server.connect_signed_in("matching-default").await;
+    let settled = insert_order(&mut matching, 104, Some("default")).await;
+    assert!(
+        matches!(settled, ControlMessage::MutationApplied(_)),
+        "the omitted value matches its default {settled:?}",
+    );
+    assert_eq!(
+        order_status(&fixture, 104).await,
+        Some(Some("default".to_owned())),
+    );
+
+    let mut differing = server.connect_signed_in("differing-default").await;
+    let ControlMessage::MutationReject(reject) =
+        insert_order(&mut differing, 105, Some("written")).await
+    else {
+        panic!("the differing value was not refused");
+    };
+    assert_eq!(
+        reject.reason,
+        MutationRejectReason::NotGranted {
+            table: "orders".to_owned(),
+            kind: CallerKind::Authenticated,
+        },
+    );
+    assert_eq!(order_status(&fixture, 105).await, None);
+    drop((matching, differing));
+    server.stop().await;
+}
+
+/// A column the kind may neither `INSERT` nor `SELECT` is left out and not
+/// compared, so the row lands with the column's default.
+#[tokio::test]
+async fn an_ungranted_insert_column_the_kind_cannot_read_is_not_compared() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    for statement in [
+        "REVOKE INSERT, SELECT ON orders FROM authenticated",
+        "GRANT INSERT (id, price, quantity), SELECT (id, price, quantity) ON orders TO authenticated",
+    ] {
+        fixture.exec(statement).await;
+    }
+    let server = Running::start(&fixture, None, false).await;
+
+    let mut client = server.connect_signed_in("unreadable-default").await;
+    let settled = insert_order(&mut client, 106, Some("written")).await;
+    assert!(
+        matches!(settled, ControlMessage::MutationApplied(_)),
+        "an unreadable omitted column does not prevent insertion {settled:?}",
+    );
+    assert_eq!(order_status(&fixture, 106).await, Some(None));
+    drop(client);
+    server.stop().await;
+}
+
+/// A row the caller cannot see after writing it is not compared, so it
+/// lands with the column's default.
+#[tokio::test]
+async fn an_ungranted_insert_column_in_an_invisible_row_is_not_compared() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    setup(&fixture, false).await;
+    for statement in [
+        "REVOKE INSERT ON orders FROM authenticated",
+        "GRANT INSERT (id, price, quantity) ON orders TO authenticated",
+        "ALTER POLICY orders_live ON orders USING (false) WITH CHECK (true)",
+    ] {
+        fixture.exec(statement).await;
+    }
+    let server = Running::start(&fixture, None, false).await;
+
+    let mut client = server.connect_signed_in("invisible-default").await;
+    let settled = insert_order(&mut client, 107, Some("written")).await;
+    assert!(
+        matches!(settled, ControlMessage::MutationApplied(_)),
+        "an invisible inserted row needs no comparison {settled:?}",
+    );
+    assert_eq!(order_status(&fixture, 107).await, Some(None));
+    drop(client);
     server.stop().await;
 }
 

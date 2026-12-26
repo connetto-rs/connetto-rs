@@ -66,7 +66,10 @@ impl SyncSchema {
     #[must_use]
     pub fn new(bundle: SchemaBundle) -> Self {
         let kind = CallerKind::Anon;
-        let policy_tables = policy_tables_of(bundle.copy(kind));
+        let policy_tables = policy_tables_of(
+            bundle.copy(kind),
+            bundle.kind_roles().map(|roles| roles.role(kind)),
+        );
         let sql_functions = connetto_installers().merged(helper_installer(&bundle));
         Self {
             bundle,
@@ -86,7 +89,10 @@ impl SyncSchema {
     #[must_use]
     pub fn acting_as(mut self, kind: CallerKind) -> Self {
         self.kind = kind;
-        self.policy_tables = policy_tables_of(self.copy());
+        self.policy_tables = policy_tables_of(
+            self.copy(),
+            self.bundle.kind_roles().map(|roles| roles.role(kind)),
+        );
         if self.relay {
             self.mirror_ddl = self.mirror_of();
         }
@@ -345,8 +351,19 @@ fn connetto_installers() -> SqlFunctions {
         .with(Arc::new(connetto_core::schema::register_replica_functions))
 }
 
-/// The RLS split `copy` renames its tables through.
-fn policy_tables_of(copy: &ReplicaCopy) -> PolicyTables {
+/// The RLS split `copy` renames its tables through, with the columns `role`
+/// may insert, none named for a bundle naming no roles.
+fn policy_tables_of(
+    copy: &ReplicaCopy,
+    #[cfg_attr(
+        not(feature = "peer"),
+        expect(
+            unused_variables,
+            reason = "only a peer replay reads the insert columns"
+        )
+    )]
+    role: Option<&str>,
+) -> PolicyTables {
     let mut tables = PolicyTables::from_translation(
         copy.policy_tables()
             .iter()
@@ -354,11 +371,19 @@ fn policy_tables_of(copy: &ReplicaCopy) -> PolicyTables {
         copy.policy_views().iter().cloned(),
     );
     tables.helper_tables = copy.helper_tables().to_vec();
-    tables.helpers = copy
-        .helper_functions()
-        .iter()
-        .map(|function| (function.name.clone(), function.body.clone()))
-        .collect();
+    tables.facts = Arc::new(crate::CopyFacts {
+        helpers: copy
+            .helper_functions()
+            .iter()
+            .map(|function| (function.name.clone(), function.body.clone()))
+            .collect(),
+        #[cfg(feature = "peer")]
+        insert_columns: role
+            .into_iter()
+            .flat_map(|role| copy.insert_columns(role))
+            .map(|(table, columns)| (table.to_lowercase(), columns.to_vec()))
+            .collect(),
+    });
     tables
 }
 

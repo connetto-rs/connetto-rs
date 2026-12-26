@@ -25,7 +25,8 @@ use sqlite_diff_rs::{ChangeSet, DiffOps, Insert, SimpleTable, Value};
 use super::peer_support::{
     _connetto_peer_entry, author, board_rows, captured, cursor_byte, drain_quiet, held_entries,
     hold_cursor, insert_order, manifest, order_rows, orders, orders_patch, orders_payload,
-    provenance_of, pump_to, receiver, receiver_holding, stored_entries, write_board,
+    provenance_of, pump_to, receiver, receiver_holding, receiver_with_roles, stored_entries,
+    write_board,
 };
 use connetto_test_harness::ids::user;
 
@@ -219,6 +220,106 @@ async fn a_write_the_author_may_not_make_is_refused_whole() {
         }
         other => panic!("the wrong event surfaced: {other:?}"),
     }
+}
+
+/// A table whose `stamp` the kinds may not insert, defaulted to `fresh`.
+const STAMPED_DDL: &str = "CREATE TABLE stamped (id INTEGER PRIMARY KEY, label TEXT NOT NULL, \
+                           stamp TEXT NOT NULL DEFAULT 'fresh');";
+
+/// The receiver's `stamped`, open to every person.
+const STAMPED_SCHEMA: &str = "-- connetto:major 1\n \
+                              CREATE TABLE stamped (id INTEGER PRIMARY KEY, label TEXT NOT NULL, \
+                              stamp TEXT NOT NULL DEFAULT 'fresh'); \
+                              ALTER TABLE stamped ENABLE ROW LEVEL SECURITY;";
+
+/// Every person reads and writes every `stamped` row.
+const STAMPED_POLICIES: &str =
+    "CREATE POLICY stamped_open ON stamped FOR ALL USING (true) WITH CHECK (true);";
+
+/// Insert one `stamped` row through the connection's capture, every column
+/// named.
+fn insert_stamped<T>(conn: &mut ConnettoConnection<T>, id: i64, label: &str, stamp: &str)
+where
+    T: connetto_core::traits::Transport,
+    T::Error: core::fmt::Display,
+{
+    diesel::sql_query("INSERT INTO stamped (id, label, stamp) VALUES (?, ?, ?)")
+        .bind::<diesel::sql_types::BigInt, _>(id)
+        .bind::<diesel::sql_types::Text, _>(label)
+        .bind::<diesel::sql_types::Text, _>(stamp)
+        .execute(conn.conn())
+        .expect("insert the stamped row");
+}
+
+/// The receiver's `stamped` rows, id order.
+fn stamped_rows<T>(conn: &mut ConnettoConnection<T>) -> Vec<(i64, String, String)>
+where
+    T: connetto_core::traits::Transport,
+    T::Error: core::fmt::Display,
+{
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        id: i64,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        label: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        stamp: String,
+    }
+    diesel::sql_query("SELECT id, label, stamp FROM stamped ORDER BY id")
+        .load::<Row>(conn.conn())
+        .expect("read the stamped rows")
+        .into_iter()
+        .map(|row| (row.id, row.label, row.stamp))
+        .collect()
+}
+
+/// A peer insert leaves out the columns the receiver's kind may not insert,
+/// so the row takes their defaults. It lands when the author sent those
+/// defaults and is refused when it sent anything else.
+#[tokio::test]
+async fn a_column_the_kind_may_not_insert_lands_only_at_its_default() {
+    let [defaulted, forged] = captured(
+        STAMPED_DDL,
+        [
+            &|conn| {
+                insert_stamped(conn, 1, "one", "fresh");
+            },
+            &|conn| {
+                insert_stamped(conn, 2, "two", "forged");
+            },
+        ],
+    )
+    .await;
+    let roles = format!(
+        "{}\nREVOKE INSERT ON stamped FROM anon, authenticated, bot_installation, bot, delegated;\n\
+         GRANT INSERT (id, label) ON stamped TO anon, authenticated, bot_installation, bot, delegated;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    let (mut recv, _) = receiver_with_roles(STAMPED_SCHEMA, STAMPED_POLICIES, &roles).await;
+    let a = author("author-a", "peer-anna", Some("*"));
+
+    let out = recv
+        .apply_peer_entry(&a, &manifest(7, &defaulted), &defaulted)
+        .expect("apply the defaulted entry");
+    assert!(
+        matches!(out, PeerApplyOutcome::Applied { .. }),
+        "the defaulted insert should land, it {out:?}"
+    );
+    let out = recv
+        .apply_peer_entry(&a, &manifest(8, &forged), &forged)
+        .expect("apply the forged entry");
+    match &out {
+        PeerApplyOutcome::Refused { cause, rows } => {
+            assert_eq!(*cause, PeerRefusal::Policy);
+            assert_eq!(rows, &vec![("stamped".to_owned(), vec![KeyValue::Int(2)])]);
+        }
+        other => panic!("the forged insert should refuse, it {other:?}"),
+    }
+    assert_eq!(
+        stamped_rows(&mut recv),
+        vec![(1, "one".to_owned(), "fresh".to_owned())]
+    );
 }
 
 /// A bot author is held to the bot list its certificate carries, and a

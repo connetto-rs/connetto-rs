@@ -881,6 +881,7 @@ fn kind_copy(
     let views = view_names(report.script.iter());
     let mut copy = ReplicaCopy::new(replica_ddl, pairs, views)
         .with_tables(manifest.tables.iter().map(|entry| entry.logical.clone()))
+        .with_insert_columns(insert_columns(&manifest))
         .with_helper_tables(
             helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
         )
@@ -911,6 +912,27 @@ fn kind_copy(
             .with_function_args(widest_call(&shared_report.script));
     }
     Ok((copy, report.warnings))
+}
+
+/// As `(role, table, columns)`, the columns each role `manifest` names may
+/// `INSERT` into a table, for each role and table where that leaves a column
+/// out.
+fn insert_columns(
+    manifest: &pg2sqlite::manifest::TranslationManifest,
+) -> impl Iterator<Item = (&str, &str, &[String])> {
+    manifest.tables.iter().flat_map(|entry| {
+        entry
+            .permissions
+            .iter()
+            .filter(|held| held.insert.len() < entry.columns.len())
+            .map(|held| {
+                (
+                    held.role.as_str(),
+                    entry.logical.as_str(),
+                    held.insert.as_slice(),
+                )
+            })
+    })
 }
 
 /// The helper inventory with each placement resolved to its SQLite schema.
@@ -1818,6 +1840,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
          .with_connection_ddl({})\n\
          .with_before_commit({})\n\
          .with_function_args({})\n\
+         .with_insert_columns([{}])\n\
          .with_helper_functions(HELPER_FUNCTIONS.iter().map(\n\
              |&(name, parameters, columns, body)| connetto_core::HelperFunction {{\n\
                  name: name.to_owned(),\n\
@@ -1836,6 +1859,16 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
         raw_literal(copy.connection_ddl()),
         raw_literal(copy.before_commit()),
         copy.function_args(),
+        copy.insert_column_entries()
+            .iter()
+            .map(|(role, table, columns)| format!(
+                "({}, {}, <[&str]>::iter({}).copied())",
+                raw_literal(role),
+                raw_literal(table),
+                borrowed_slice(columns)
+            ))
+            .collect::<Vec<_>>()
+            .join(", "),
     )
 }
 
@@ -2610,6 +2643,41 @@ mod tests {
         }
         assert!(bundle.schema_source().contains("REFERENCES folders(id)"));
         assert!(bundle.schema_source().contains("REFERENCES notes(id)"));
+    }
+
+    /// Every kind's copy names, for its own role, the columns it may insert
+    /// where that is not every column, a role allowed no column with an empty
+    /// list, and leaves out a table its role may insert every column of.
+    #[test]
+    fn each_kind_copy_names_the_columns_its_role_may_insert() {
+        let roles = format!(
+            "{ROLES}\nREVOKE INSERT ON stamped FROM anon, authenticated, bot_installation, bot, delegated;\n\
+             GRANT INSERT (id, label) ON stamped TO authenticated, bot_installation, bot, delegated;"
+        );
+        let bundle = translate::<String>(Documents::new(
+            "-- connetto:major 1\n\
+             CREATE TABLE stamped (id INT PRIMARY KEY, label TEXT NOT NULL, \
+               stamp TEXT NOT NULL DEFAULT 'fresh'); \
+             CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);",
+            "ALTER TABLE stamped ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY stamped_open ON stamped FOR ALL USING (true) WITH CHECK (true);",
+            &roles,
+            READER,
+        ))
+        .expect("the schema translates");
+        let kind_roles = KindRoles::default();
+        for kind in CallerKind::ALL {
+            let role = kind_roles.role(kind);
+            let granted: &[&str] = if kind == CallerKind::Anon {
+                &[]
+            } else {
+                &["id", "label"]
+            };
+            let named: Vec<(&str, &[String])> = bundle.copy(kind).insert_columns(role).collect();
+            assert_eq!(named.len(), 1, "{kind:?} names one table: {named:?}");
+            assert_eq!(named[0].0, "stamped", "{kind:?}");
+            assert_eq!(named[0].1, granted, "{kind:?}");
+        }
     }
 
     /// The reader role every test deployment declares.

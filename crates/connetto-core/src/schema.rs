@@ -323,6 +323,7 @@ pub struct ReplicaCopy {
     helper_functions: Vec<HelperFunction<String>>,
     helper_tables: Vec<(String, String)>,
     function_args: usize,
+    insert_columns: Vec<(String, String, Vec<String>)>,
 }
 
 /// The generated structural step of one local-tier boundary, from the major
@@ -723,7 +724,57 @@ impl ReplicaCopy {
             helper_functions: Vec::new(),
             helper_tables: Vec::new(),
             function_args: 0,
+            insert_columns: Vec::new(),
         }
+    }
+
+    /// The same copy naming, as `(role, table, columns)`, the columns a role
+    /// may `INSERT` into a source table, for each role and table where that
+    /// is not every column. The version is unaffected, since the replica DDL
+    /// it hashes already holds the privileges.
+    #[must_use]
+    pub fn with_insert_columns<R, T, C>(
+        mut self,
+        entries: impl IntoIterator<Item = (R, T, C)>,
+    ) -> Self
+    where
+        R: Into<String>,
+        T: Into<String>,
+        C: IntoIterator,
+        C::Item: Into<String>,
+    {
+        self.insert_columns = entries
+            .into_iter()
+            .map(|(role, table, columns)| {
+                (
+                    role.into(),
+                    table.into(),
+                    columns.into_iter().map(Into::into).collect(),
+                )
+            })
+            .collect();
+        self.insert_columns
+            .sort_unstable_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        self
+    }
+
+    /// Per source table, the columns `role` may `INSERT` into. A table
+    /// absent here admits an insert into every column.
+    pub fn insert_columns<'copy>(
+        &'copy self,
+        role: &'copy str,
+    ) -> impl Iterator<Item = (&'copy str, &'copy [String])> {
+        self.insert_columns
+            .iter()
+            .filter(move |(held, _, _)| held == role)
+            .map(|(_, table, columns)| (table.as_str(), columns.as_slice()))
+    }
+
+    /// Every `(role, table, columns)` entry [`insert_columns`](Self::insert_columns)
+    /// answers from, sorted by role and table.
+    #[must_use]
+    pub fn insert_column_entries(&self) -> &[(String, String, Vec<String>)] {
+        &self.insert_columns
     }
 
     /// The same copy naming every source table it carries, the ones the kind

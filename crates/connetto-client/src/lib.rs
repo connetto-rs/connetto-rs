@@ -944,9 +944,22 @@ pub struct PolicyTables {
     /// catalogue is checked against at open.
     views: HashSet<String>,
     helper_tables: Vec<(String, String)>,
+    /// The copy's helpers and insertable columns, one allocation every clone
+    /// shares.
+    facts: Arc<CopyFacts>,
+}
+
+/// What a kind's copy says about its policy helpers and the columns the kind
+/// may insert.
+#[derive(Debug, Default)]
+struct CopyFacts {
     /// Each policy helper the copy's views call, by name, with the body it
     /// runs.
-    helpers: Arc<[(String, String)]>,
+    helpers: Vec<(String, String)>,
+    /// Per lowercased logical table, the columns the kind may `INSERT` into,
+    /// for each table where that is not every column.
+    #[cfg(feature = "peer")]
+    insert_columns: HashMap<String, Vec<String>>,
 }
 
 impl PolicyTables {
@@ -1005,6 +1018,17 @@ impl PolicyTables {
     #[cfg(feature = "peer")]
     fn named(&self, table: String) -> String {
         self.logical(&table).map_or(table, str::to_owned)
+    }
+
+    /// The columns the kind may `INSERT` into the application's `table`,
+    /// `None` when it may insert into every column.
+    #[cfg(feature = "peer")]
+    pub(crate) fn insert_columns(&self, table: &str) -> Option<&[String]> {
+        let columns = &self.facts.insert_columns;
+        columns
+            .get(table)
+            .or_else(|| columns.get(&table.to_lowercase()))
+            .map(Vec::as_slice)
     }
 
     /// The lowercased table the replica stores the application's `table`
@@ -13576,7 +13600,8 @@ where
         parameters: usize,
     ) -> Result<HashSet<String>, ClientError> {
         let mut reads = self.reads_with(sql, parameters)?;
-        let helpers = Arc::clone(&self.config.policy_tables.helpers);
+        let facts = Arc::clone(&self.config.policy_tables.facts);
+        let helpers = &facts.helpers;
         let mut called = vec![false; helpers.len()];
         let mut next = 0;
         while let Some(read) = reads.get(next) {

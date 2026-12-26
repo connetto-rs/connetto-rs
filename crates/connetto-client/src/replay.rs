@@ -431,6 +431,44 @@ fn render_insert(target: &Target, table: &str, values: &[Cell]) -> Rendered {
     )
 }
 
+/// A peer insert of `values` naming only the `insertable` columns and the
+/// key columns `section_pk` flags, so every other column takes its default.
+/// `None` when it names no column.
+#[cfg(feature = "peer")]
+fn render_peer_insert(
+    target: &Target,
+    table: &str,
+    values: &[Cell],
+    insertable: &[String],
+    section_pk: &[u8],
+) -> Option<Rendered> {
+    let (columns, binds): (Vec<String>, Vec<Cell>) = target
+        .shape
+        .columns
+        .iter()
+        .zip(values)
+        .enumerate()
+        .filter(|(index, (column, _))| {
+            section_pk.get(*index).is_some_and(|flag| *flag != 0)
+                || insertable
+                    .iter()
+                    .any(|granted| granted.eq_ignore_ascii_case(column))
+        })
+        .map(|(_, (column, value))| (quote_ident(column), value.clone()))
+        .unzip();
+    (!columns.is_empty()).then(|| {
+        (
+            format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                table_ref(target.schema, table),
+                columns.join(", "),
+                vec!["?"; binds.len()].join(", ")
+            ),
+            binds,
+        )
+    })
+}
+
 fn render_update(
     target: &Target,
     table: &str,
@@ -741,8 +779,9 @@ fn execute_peer(
 /// write that puts its row back.
 #[cfg(feature = "peer")]
 enum ViewWrite<'a> {
-    /// Replace the row the key names with these values.
-    Insert(&'a [Cell]),
+    /// Replace the row the key names with these values, naming only the
+    /// columns the kind may insert when those are given.
+    Insert(&'a [Cell], Option<&'a [String]>),
     /// Move the carried columns from the pair's old values to its new ones.
     Update(std::borrow::Cow<'a, [ChangesetUpdatePair<String, Vec<u8>>]>),
     /// Delete the row holding these values.
@@ -751,10 +790,11 @@ enum ViewWrite<'a> {
 
 #[cfg(feature = "peer")]
 impl<'a> ViewWrite<'a> {
-    /// The write `op` makes.
-    fn of(op: &PeerOp<'a>) -> Self {
+    /// The write `op` makes, an insert naming only the `insertable` columns
+    /// when those are given.
+    fn of(op: &PeerOp<'a>, insertable: Option<&'a [String]>) -> Self {
         match *op {
-            ChangesetOp::Insert { values, .. } => Self::Insert(values),
+            ChangesetOp::Insert { values, .. } => Self::Insert(values, insertable),
             ChangesetOp::Update { values, .. } => Self::Update(std::borrow::Cow::Borrowed(values)),
             ChangesetOp::Delete { old_values, .. } => Self::Delete(old_values),
         }
@@ -778,7 +818,7 @@ impl<'a> ViewWrite<'a> {
                     })
                     .collect(),
             )),
-            ChangesetOp::Delete { old_values, .. } => Self::Insert(old_values),
+            ChangesetOp::Delete { old_values, .. } => Self::Insert(old_values, None),
         }
     }
 
@@ -793,7 +833,7 @@ impl<'a> ViewWrite<'a> {
             .filter(|(_, flag)| **flag != 0)
             .map(|(column, _)| {
                 let value = match self {
-                    Self::Insert(values) | Self::Delete(values) => values.get(column),
+                    Self::Insert(values, _) | Self::Delete(values) => values.get(column),
                     Self::Update(pairs) => pairs.get(column).and_then(|(old, new)| {
                         if after {
                             new.as_ref().or(old.as_ref())
@@ -824,7 +864,7 @@ fn write_through_view(
     // The columns the row holds afterwards, and whether a row then stands on
     // them.
     let (after, present): (Vec<(usize, Cell)>, bool) = match write {
-        ViewWrite::Insert(values) => {
+        ViewWrite::Insert(values, insertable) => {
             let key_vals = pk_values_by_column(section_pk, |i| values[i].clone());
             if !key_vals.is_empty()
                 && !execute_peer(conn, refusals, render_key_delete(target, table, &key_vals))?
@@ -832,7 +872,18 @@ fn write_through_view(
             {
                 return Ok(PeerVerdict::Refused);
             }
-            if !execute_peer(conn, refusals, render_insert(target, table, values))? {
+            // The columns left out take their defaults, and the comparison
+            // below refuses a row whose sent values differ from them.
+            let statement = match insertable {
+                None => Some(render_insert(target, table, values)),
+                Some(insertable) => {
+                    render_peer_insert(target, table, values, insertable, section_pk)
+                }
+            };
+            let Some(statement) = statement else {
+                return Ok(PeerVerdict::Refused);
+            };
+            if !execute_peer(conn, refusals, statement)? {
                 return Ok(PeerVerdict::Refused);
             }
             (values.iter().cloned().enumerate().collect(), true)
@@ -931,7 +982,7 @@ fn write_with_shared_scope(
         ViewWrite::Update(pairs) => pairs.iter().enumerate().any(|(column, (old, new))| {
             section_pk.get(column).is_some_and(|flag| *flag != 0) && new.is_some() && new != old
         }),
-        ViewWrite::Insert(_) | ViewWrite::Delete(_) => false,
+        ViewWrite::Insert(..) | ViewWrite::Delete(_) => false,
     };
     let new_keys = changed_key
         .then(|| write.key_values(section_pk, true))
@@ -955,13 +1006,16 @@ fn write_with_shared_scope(
 /// Apply one op of a peer entry through the view `table`, the view's guards
 /// judging it as whoever the caller's author binding bound (R77). A delete
 /// of a row the receiver does not hold as the op found it is refused, since
-/// nothing the receiver holds stands behind it.
+/// nothing the receiver holds stands behind it. An insert names only the
+/// key and the `insertable` columns when those are given, and is refused
+/// when a column it left out does not hold the value the op carried.
 #[cfg(feature = "peer")]
 pub(crate) fn apply_peer_op(
     conn: &mut SqliteConnection,
     refusals: &Refusals,
     table: &str,
     backing: Backing<'_>,
+    insertable: Option<&[String]>,
     op: &PeerOp,
 ) -> Result<PeerVerdict, ClientError> {
     let target = view_target(conn, backing.schema, table)?;
@@ -971,7 +1025,7 @@ pub(crate) fn apply_peer_op(
             return Ok(PeerVerdict::Refused);
         }
     }
-    let write = ViewWrite::of(op);
+    let write = ViewWrite::of(op, insertable);
     write_with_shared_scope(
         conn,
         refusals,
