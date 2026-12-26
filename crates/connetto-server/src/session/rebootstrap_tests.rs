@@ -708,6 +708,49 @@ async fn a_queued_move_cannot_reach_a_new_subscription_using_the_label() {
     assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
 }
 
+/// The end of a membership drops the rows still queued for it, so none
+/// reaches the client behind the frame that made it release them, and leaves
+/// every other subscription's rows queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_membership_leaves_no_rows_queued_behind_its_end() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, mut client) = loopback();
+    subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+    row_snapshot(&mut client).await;
+    let membership = super::membership_label("notes");
+    let row = state.subs.remove(LABEL).expect("the subscription is held");
+    state.subs.insert(membership.clone(), row);
+    for label in [membership.as_str(), "other"] {
+        state
+            .pending
+            .push_back(super::Deliverable::Rows(BulkMessage::LivePatch(
+                LivePatch::new(label.to_owned(), Cursor::new(Vec::new()), vec![1]),
+            )));
+    }
+    manager
+        .handle_control(
+            &mut server,
+            ControlMessage::Unsubscribe(Unsubscribe {
+                sub_id: membership.clone(),
+            }),
+            &mut state,
+        )
+        .await
+        .expect("unsubscribe");
+    let ControlMessage::MembershipClosed(closed) = next_control(&mut client).await else {
+        panic!("the client is told the membership ended");
+    };
+    assert_eq!(closed.sub_id, membership);
+    let queued: Vec<_> = state
+        .pending
+        .iter()
+        .map(super::Deliverable::sub_id)
+        .collect();
+    assert_eq!(queued, [Some("other")]);
+}
+
 /// A refusal queued for an earlier statistic cannot end a later one given its
 /// label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
