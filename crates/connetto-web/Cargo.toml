@@ -187,7 +187,7 @@ zip = { version = "9.9.0", default-features = false }
 # smoke tests and the dioxus-web demo, never entering the root headless gate.
 [workspace]
 
-# Verbatim mirror of the root workspace patch blocks. Cargo patches do not
+# Mirror of the root workspace patches this graph uses. Cargo patches do not
 # cross workspaces, so this crate needs the same routing or the diesel backed
 # graph will not resolve. The sources must match the root ones exactly.
 [patch.crates-io]
@@ -195,8 +195,6 @@ zip = { version = "9.9.0", default-features = false }
 # functions pg2sqlite's helpers register through (#5441, #5445, #5448), until they merge.
 diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
-sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
-sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 # pg2sqlite requires sql-values from crates.io, which this unifies with the main subql follows.
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # subql main follows sqlite-diff-rs main for its float4 storage form.

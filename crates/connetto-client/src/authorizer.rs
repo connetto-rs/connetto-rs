@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use connetto_core::quote_ident;
 use diesel::connection::SimpleConnection as _;
-use diesel::sqlite::{AuthorizerContext, AuthorizerDecision, SqliteConnection, authorizer};
+use diesel::sql_types::{Nullable, Text};
+use diesel::sqlite::{AuthorizerContext, AuthorizerDecision, Sqlite, SqliteConnection, authorizer};
 use diesel::{Connection as _, QueryResult, RunQueryDsl};
 pub(crate) use pg2sqlite_runtime::statement_refusals::Authorizer as Refusals;
 use pg2sqlite_runtime::statement_refusals::StatementRefusals;
@@ -80,17 +81,31 @@ pub(crate) struct ReadCapture {
 
 impl ReadCapture {
     /// The relations SQLite reads to answer `sql` on `db`, through every
-    /// view it expands, each once. `sql` is prepared and never run.
+    /// view it expands, each once. `sql` is prepared and never run, with
+    /// `NULL` bound to each of its `parameters`. A function `db` lacks is no
+    /// error where SQLite was built with
+    /// `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`, unless its call carries a
+    /// `FILTER` or an `ORDER BY`.
     ///
     /// # Errors
     ///
     /// The error SQLite answers preparing `sql`.
-    pub(crate) fn reads(&self, db: &mut SqliteConnection, sql: &str) -> QueryResult<Vec<Read>> {
+    pub(crate) fn reads(
+        &self,
+        db: &mut SqliteConnection,
+        sql: &str,
+        parameters: usize,
+    ) -> QueryResult<Vec<Read>> {
         self.replace(Some(Vec::new()));
         // `EXPLAIN` prepares `sql` and lists its program without running it,
         // and no typed query takes arbitrary SQL. A `sql_query` statement is
         // never cached, so SQLite prepares it afresh and calls the authorizer.
-        let prepared = diesel::sql_query(format!("EXPLAIN {sql}")).execute(db);
+        let prepared = (0..parameters)
+            .fold(
+                diesel::sql_query(format!("EXPLAIN {sql}")).into_boxed::<Sqlite>(),
+                |query, _| query.bind::<Nullable<Text>, _>(None::<String>),
+            )
+            .execute(db);
         let reads = self.replace(None).unwrap_or_default();
         prepared.map(|_| reads)
     }

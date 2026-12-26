@@ -13558,8 +13558,9 @@ where
         )
     }
 
-    /// The lowercased application tables SQLite reads to answer `sql`, through
-    /// every view and policy it expands and every policy helper those call.
+    /// The lowercased application tables SQLite reads to answer `sql`, a
+    /// statement taking `parameters`, through every view and policy it
+    /// expands and every policy helper those call.
     /// A helper runs its body as a statement of its own, so each helper a
     /// statement reads adds the reads of its body.
     /// A `temp` table is the connection's own and never among them.
@@ -13569,8 +13570,12 @@ where
     /// [`ClientError::NotGranted`] when `sql` reads what this connection's
     /// kind may not, and [`ClientError`] when a statement cannot be prepared
     /// or the catalog read.
-    pub(crate) fn tables_read(&mut self, sql: &str) -> Result<HashSet<String>, ClientError> {
-        let mut reads = self.reads_of(sql)?;
+    pub(crate) fn tables_read(
+        &mut self,
+        sql: &str,
+        parameters: usize,
+    ) -> Result<HashSet<String>, ClientError> {
+        let mut reads = self.reads_with(sql, parameters)?;
         let helpers = Arc::clone(&self.config.policy_tables.helpers);
         let mut called = vec![false; helpers.len()];
         let mut next = 0;
@@ -13585,7 +13590,7 @@ where
             if core::mem::replace(&mut called[index], true) {
                 continue;
             }
-            for read in self.reads_of(&helpers[index].1)? {
+            for read in self.reads_with(&helpers[index].1, 0)? {
                 if !reads.contains(&read) {
                     reads.push(read);
                 }
@@ -13607,8 +13612,7 @@ where
         &mut self,
         spec: &SubscriptionSpec,
     ) -> Result<HashSet<String>, ClientError> {
-        let sql = live::inline_binds(&spec.query, &spec.binds)?;
-        let reads = self.reads_of(&sql)?;
+        let reads = self.reads_with(&spec.query, spec.binds.len())?;
         let mut views = HashSet::new();
         for database in database_names(&mut self.db)? {
             views.extend(
@@ -13621,19 +13625,26 @@ where
         Ok(authorizer::named_relations(&reads, &views))
     }
 
-    /// The relations SQLite reads to answer `sql`, which is never run.
+    /// The relations SQLite reads to answer `sql`, a statement taking
+    /// `parameters`, which is never run.
     ///
     /// # Errors
     ///
     /// [`ClientError::NotGranted`] when `sql` reads what this connection's
     /// kind may not, a table only another kind's copy carries included, and
     /// [`ClientError`] when SQLite cannot prepare it.
-    fn reads_of(&mut self, sql: &str) -> Result<Vec<authorizer::Read>, ClientError> {
-        self.read_capture.reads(&mut self.db, sql).map_err(|err| {
-            privilege_refusal(&self.refusals, self.config.kind, &err)
-                .or_else(|| self.withheld_refusal(&err))
-                .unwrap_or_else(|| err.into())
-        })
+    fn reads_with(
+        &mut self,
+        sql: &str,
+        parameters: usize,
+    ) -> Result<Vec<authorizer::Read>, ClientError> {
+        self.read_capture
+            .reads(&mut self.db, sql, parameters)
+            .map_err(|err| {
+                privilege_refusal(&self.refusals, self.config.kind, &err)
+                    .or_else(|| self.withheld_refusal(&err))
+                    .unwrap_or_else(|| err.into())
+            })
     }
 
     /// The refusal of a statement SQLite could not prepare with `err`
@@ -15660,12 +15671,16 @@ mod tests {
             .expect("declare the view and the temp table");
         let only_t = HashSet::from(["t".to_owned()]);
         assert_eq!(
-            conn.tables_read("SELECT count(*) FROM t").expect("count"),
+            conn.tables_read("SELECT count(*) FROM t", 0)
+                .expect("count"),
             only_t
         );
-        assert_eq!(conn.tables_read("SELECT * FROM v").expect("view"), only_t);
         assert_eq!(
-            conn.tables_read("SELECT count(*) FROM scratch")
+            conn.tables_read("SELECT * FROM v", 0).expect("view"),
+            only_t
+        );
+        assert_eq!(
+            conn.tables_read("SELECT count(*) FROM scratch", 0)
                 .expect("temp"),
             HashSet::new()
         );
@@ -15727,6 +15742,11 @@ mod tests {
             ("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM v)", &[]),
             ("SELECT * FROM (SELECT id FROM t) sub", &["t"]),
             ("SELECT * FROM u UNION ALL SELECT id, a FROM v", &["u", "v"]),
+            ("SELECT `T`.`id` FROM `T` WHERE (`T`.`a` > ?)", &["t"]),
+            (
+                "SELECT * FROM t WHERE a IN (SELECT b FROM u WHERE id = ?)",
+                &["t", "u"],
+            ),
         ] {
             let named: HashSet<String> = named.iter().map(|table| (*table).to_owned()).collect();
             let binds = vec![SqliteValue::Integer(1); sql.matches('?').count()];
@@ -15738,7 +15758,7 @@ mod tests {
             );
         }
         assert!(
-            conn.tables_read("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM v)")
+            conn.tables_read("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM v)", 0)
                 .expect("prepare the query")
                 .contains("t"),
             "the table left out of the named ones is still read"
