@@ -32,7 +32,7 @@ use std::sync::Arc;
 pub use pg2sqlite_runtime::HelperFunction;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{CallerKind, KindRoles, UnsetSettings};
+use crate::auth::{KindRoles, UnsetSettings};
 
 mod record;
 
@@ -231,9 +231,37 @@ pub fn regex_functions() -> pg2sqlite_runtime::RegexFunctions {
     pg2sqlite_runtime::RegexFunctions::new(REGEX_FUNCTION)
 }
 
+/// The SQLite function of the role a replica connection acts as. A statement
+/// a policy or a grant gates fails where it is not a role of the deployment.
+pub const ACTING_ROLE_FUNCTION: &str = "connetto_acting_role";
+
+/// Registers [`ACTING_ROLE_FUNCTION`] on `conn` answering `role`, in place of
+/// the role it answered before, or nothing for a replica translated for no
+/// role.
+///
+/// # Errors
+///
+/// SQLite's refusal of the registration.
+#[cfg(feature = "sqlite-functions")]
+pub fn register_acting_role(
+    conn: &mut diesel::sqlite::SqliteConnection,
+    role: Option<&str>,
+) -> diesel::QueryResult<()> {
+    use diesel::sqlite::SqliteFunctionBehavior;
+
+    let Some(role) = role.map(str::to_owned) else {
+        return Ok(());
+    };
+    conn.register_noarg_sql_function::<diesel::sql_types::Text, _, _>(
+        ACTING_ROLE_FUNCTION,
+        SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
+        move || role.clone(),
+    )
+}
+
 /// Registers on `conn` the [`jsonb_functions`], the [`case_fold_functions`]
 /// and the [`regex_functions`], which a translated replica's DDL may call
-/// before any row exists.
+/// before any row exists, and `role` as [`register_acting_role`] does.
 ///
 /// # Errors
 ///
@@ -241,11 +269,13 @@ pub fn regex_functions() -> pg2sqlite_runtime::RegexFunctions {
 #[cfg(feature = "sqlite-functions")]
 pub fn register_replica_functions(
     conn: &mut diesel::sqlite::SqliteConnection,
+    role: Option<&str>,
 ) -> diesel::QueryResult<()> {
     jsonb_functions()
         .register(conn)
         .and_then(|()| case_fold_functions().register(conn))
         .and_then(|()| regex_functions().register(conn))
+        .and_then(|()| register_acting_role(conn, role))
 }
 
 /// The table the RLS translation's monitoring triggers write violations to.
@@ -270,19 +300,19 @@ pub const DERIVED_WRITE_FUNCTION: &str = "connetto_derived_write";
 
 /// The domain tag every bundle hash starts with, so a bundle hash can never
 /// collide with a [`schema_hash`] of the same bytes.
-const BUNDLE_DOMAIN_TAG: &str = "connetto-schema-bundle-v1\0";
+const BUNDLE_DOMAIN_TAG: &str = "connetto-schema-bundle-v2\0";
 
 /// The one build artifact a schema produces, held identically by the server
 /// (derived at boot from its Postgres sources) and by an application build
 /// (translated at build time from the same sources).
 ///
 /// It holds the two Postgres source documents, an optional translated local
-/// tier, and one [`ReplicaCopy`] per [`CallerKind`], the replica a caller of
-/// that kind opens, translated for the database role the kind acts as (R108).
-/// Kinds whose copies are equal share one. The local tier is a separate
-/// database, attached under its own schema on a replica, so it is not part of
-/// the synced shape the version covers and changing it does not change the
-/// version.
+/// tier, and the [`ReplicaCopy`] a caller of every
+/// [`CallerKind`](crate::auth::CallerKind) opens, whose statements ask
+/// [`ACTING_ROLE_FUNCTION`] for the role the caller acts as.
+/// The local tier is a separate database, attached under its own schema on a
+/// replica, so it is not part of the synced shape the version covers and
+/// changing it does not change the version.
 ///
 /// The version is always the hash of these contents, computed by
 /// [`version`](SchemaBundle::version), and there is no other way to obtain
@@ -296,16 +326,16 @@ pub struct SchemaBundle {
     policies_source: String,
     local_tier_ddl: Option<String>,
     local_tier_before_commit: String,
-    copies: [Arc<ReplicaCopy>; 5],
+    replica: Arc<ReplicaCopy>,
     major: Major,
     tier_history: TierHistory,
     unset_settings: UnsetSettings,
     kind_roles: Option<KindRoles>,
 }
 
-/// What one kind of caller's replica holds: the translated replica DDL, the
-/// tables the kind may read, the policy table pairs the translation split,
-/// the policy views it emitted, the tables a device stores once for every
+/// What a caller's replica holds: the translated replica DDL, the source
+/// tables, the policy table pairs the translation split, the policy views it
+/// emitted, the columns it added, the tables a device stores once for every
 /// account with the shared store's layout, the connection program, the
 /// statements a writing transaction runs before its commit, and the helpers
 /// the DDL calls.
@@ -315,6 +345,7 @@ pub struct ReplicaCopy {
     tables: Vec<String>,
     policy_tables: Vec<(String, String)>,
     policy_views: Vec<String>,
+    markers: Vec<String>,
     shared_tables: Vec<String>,
     shared_layout: Option<SharedLayout>,
     connection_ddl: String,
@@ -464,9 +495,7 @@ impl SchemaBundle {
     /// Build a bundle from its contents, in the one place the contents are
     /// authoritative, the build step that translated them or a test.
     ///
-    /// Every kind starts out holding `copy`, which
-    /// [`with_copy`](Self::with_copy) replaces for one kind. `local_tier_ddl`
-    /// is the translated local tier, when the build has one.
+    /// `local_tier_ddl` is the translated local tier, when the build has one.
     ///
     /// # Errors
     ///
@@ -475,7 +504,7 @@ impl SchemaBundle {
     pub fn new<S, P, L>(
         schema_source: S,
         policies_source: P,
-        copy: impl Into<Arc<ReplicaCopy>>,
+        replica: impl Into<Arc<ReplicaCopy>>,
         local_tier_ddl: Option<L>,
     ) -> Result<Self, MajorError>
     where
@@ -486,7 +515,6 @@ impl SchemaBundle {
         let schema_source = schema_source.into();
         let major = Major::declared_in(&schema_source)?;
         let local_tier_ddl: Option<String> = local_tier_ddl.map(Into::into);
-        let copy = copy.into();
         Ok(Self {
             schema_source,
             policies_source: policies_source.into(),
@@ -497,31 +525,23 @@ impl SchemaBundle {
             ),
             local_tier_ddl,
             local_tier_before_commit: String::new(),
-            copies: CallerKind::ALL.map(|_| Arc::clone(&copy)),
+            replica: replica.into(),
             major,
             unset_settings: UnsetSettings::ALWAYS_BOUND,
             kind_roles: None,
         })
     }
 
-    /// Return a copy of this bundle in which `kind` holds `copy`, the replica
-    /// translated for the role that kind acts as.
+    /// The replica a caller of any kind opens.
     #[must_use]
-    pub fn with_copy(mut self, kind: CallerKind, copy: impl Into<Arc<ReplicaCopy>>) -> Self {
-        self.copies[kind.index()] = copy.into();
-        self
+    pub fn replica(&self) -> &ReplicaCopy {
+        &self.replica
     }
 
-    /// The replica a caller of `kind` opens.
+    /// The replica a caller of any kind opens, shared rather than copied.
     #[must_use]
-    pub fn copy(&self, kind: CallerKind) -> &ReplicaCopy {
-        &self.copies[kind.index()]
-    }
-
-    /// The replica a caller of `kind` opens, shared rather than copied.
-    #[must_use]
-    pub fn shared_copy(&self, kind: CallerKind) -> Arc<ReplicaCopy> {
-        Arc::clone(&self.copies[kind.index()])
+    pub fn shared_replica(&self) -> Arc<ReplicaCopy> {
+        Arc::clone(&self.replica)
     }
 
     /// The application schema major the schema source declares.
@@ -560,17 +580,16 @@ impl SchemaBundle {
     }
 
     /// Return a copy of this bundle naming the role each kind acts as, the
-    /// roles its copies record their statement refusals for. A client loads
-    /// the refusals of its own kind's role when it opens the replica. The
-    /// copies hold the names, so the version covers them already.
+    /// roles its replica records statement refusals for. A client loads the
+    /// refusals of its own kind's role when it opens the replica.
     #[must_use]
     pub fn with_kind_roles(mut self, kind_roles: KindRoles) -> Self {
         self.kind_roles = Some(kind_roles);
         self
     }
 
-    /// The role each kind acts as, `None` for a bundle whose copies record no
-    /// statement refusals.
+    /// The role each kind acts as, `None` for a bundle whose replica records
+    /// no statement refusals.
     #[must_use]
     pub const fn kind_roles(&self) -> Option<&KindRoles> {
         self.kind_roles.as_ref()
@@ -643,15 +662,16 @@ impl SchemaBundle {
     ///
     /// 1. the schema source, with CRLF normalized to LF,
     /// 2. the policies source, normalized the same way,
-    /// 3. for each kind in [`CallerKind::ALL`] order, its copy's replica
-    ///    DDL normalized the same way, its policy pairs, lowercased and
-    ///    sorted, each as logical then physical, joined with NULs, and its
-    ///    policy views, lowercased and sorted, joined with NULs,
+    /// 3. the replica DDL normalized the same way, its policy pairs,
+    ///    lowercased and sorted, each as logical then physical, joined with
+    ///    NULs, and its policy views, lowercased and sorted, joined with NULs,
     /// 4. [`CALLER_FUNCTION`],
     /// 5. [`SUBJECTS_FUNCTION`],
     /// 6. the user setting's declaration, `0` always bound, `1` may be unset,
     ///    `uuid` may be unset and a `uuid` when set,
-    /// 7. whether the subjects setting may be unset, `1` or `0`.
+    /// 7. whether the subjects setting may be unset, `1` or `0`,
+    /// 8. when the bundle names them, the role of each kind in
+    ///    [`CallerKind::ALL`](crate::auth::CallerKind::ALL) order.
     ///
     /// The length prefixes are what keep the encoding unambiguous under
     /// concatenation, so one field gaining the text another lost cannot keep
@@ -669,11 +689,9 @@ impl SchemaBundle {
         for source in [&self.schema_source, &self.policies_source] {
             field_into(&mut hasher, &source.replace("\r\n", "\n"));
         }
-        for copy in &self.copies {
-            field_into(&mut hasher, &copy.replica_ddl.replace("\r\n", "\n"));
-            field_into(&mut hasher, &pairs_field(&copy.policy_tables));
-            field_into(&mut hasher, &views_field(&copy.policy_views));
-        }
+        field_into(&mut hasher, &self.replica.replica_ddl.replace("\r\n", "\n"));
+        field_into(&mut hasher, &pairs_field(&self.replica.policy_tables));
+        field_into(&mut hasher, &views_field(&self.replica.policy_views));
         for field in [
             CALLER_FUNCTION,
             SUBJECTS_FUNCTION,
@@ -681,6 +699,9 @@ impl SchemaBundle {
             presence_field(self.unset_settings.subjects_may_be_unset()),
         ] {
             field_into(&mut hasher, field);
+        }
+        for (_, role) in self.kind_roles.iter().flat_map(KindRoles::iter) {
+            field_into(&mut hasher, role);
         }
         SchemaVersion::from_hash(hasher.finalize().to_vec())
     }
@@ -696,7 +717,7 @@ impl fmt::Debug for SchemaBundle {
 }
 
 impl ReplicaCopy {
-    /// Build one kind's copy from its translated replica DDL, the
+    /// Build a replica from its translated DDL, the
     /// `(logical, physical)` pairs the translation split and every view it
     /// emitted. Order of the pairs and views does not matter, the hash sorts
     /// them.
@@ -717,6 +738,7 @@ impl ReplicaCopy {
                 .map(|(logical, physical)| (logical.into(), physical.into()))
                 .collect(),
             policy_views: policy_views.into_iter().map(Into::into).collect(),
+            markers: Vec::new(),
             shared_tables: Vec::new(),
             shared_layout: None,
             connection_ddl: String::new(),
@@ -777,9 +799,26 @@ impl ReplicaCopy {
         &self.insert_columns
     }
 
-    /// The same copy naming every source table it carries, the ones the kind
-    /// may read. The version is unaffected, since the replica DDL it hashes
+    /// The same copy naming the columns the translation adds to its tables,
+    /// each once. The version is unaffected, since the replica DDL it hashes
     /// already declares them.
+    #[must_use]
+    pub fn with_markers(mut self, markers: impl IntoIterator<Item = String>) -> Self {
+        self.markers = markers.into_iter().collect();
+        self.markers.sort_unstable();
+        self.markers.dedup();
+        self
+    }
+
+    /// The columns the translation adds to its tables beside the ones the
+    /// source declares, which SQLite fills and no upload carries.
+    #[must_use]
+    pub fn markers(&self) -> &[String] {
+        &self.markers
+    }
+
+    /// The same copy naming every source table it carries. The version is
+    /// unaffected, since the replica DDL it hashes already declares them.
     #[must_use]
     pub fn with_tables<T: Into<String>>(mut self, tables: impl IntoIterator<Item = T>) -> Self {
         self.tables = tables.into_iter().map(Into::into).collect();
@@ -893,8 +932,7 @@ impl ReplicaCopy {
         &self.shared_tables
     }
 
-    /// Every source table this copy carries, by its source name, the ones the
-    /// kind may read. A table the kind holds no `SELECT` on is left off.
+    /// Every source table this copy carries, by its source name.
     #[must_use]
     pub fn tables(&self) -> &[String] {
         &self.tables
@@ -1168,6 +1206,7 @@ pub fn schema_hash(source: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::CallerKind;
 
     #[test]
     fn the_major_is_read_from_its_directive_line() {
@@ -1267,7 +1306,7 @@ mod tests {
     const REFERENCE_DDL: &str =
         "CREATE TABLE orders_rls (id INTEGER); CREATE VIEW orders AS SELECT * FROM orders_rls;";
 
-    /// The copy of known contents every kind of the reference bundle holds.
+    /// The replica of known contents the reference bundle holds.
     fn reference_copy() -> ReplicaCopy {
         ReplicaCopy::new(
             REFERENCE_DDL,
@@ -1276,7 +1315,7 @@ mod tests {
         )
     }
 
-    /// A major 1 bundle of `schema` and `policies` whose every kind holds `copy`.
+    /// A major 1 bundle of `schema` and `policies` holding `copy`.
     fn bundle(schema: &str, policies: &str, copy: ReplicaCopy) -> SchemaBundle {
         SchemaBundle::new(majored(schema), policies, copy, None::<&str>)
             .expect("the source declares major 1")
@@ -1284,10 +1323,15 @@ mod tests {
 
     /// One bundle of known contents, the reference every case below varies.
     fn reference() -> SchemaBundle {
+        reference_holding(reference_copy())
+    }
+
+    /// The reference bundle holding `copy`.
+    fn reference_holding(copy: ReplicaCopy) -> SchemaBundle {
         bundle(
             "CREATE TABLE orders (id INT);",
             "CREATE POLICY orders_p ON orders USING (true);",
-            reference_copy(),
+            copy,
         )
     }
 
@@ -1306,10 +1350,7 @@ mod tests {
             .with_helper_functions([helper("SELECT 1")])
             .with_helper_functions([helper("SELECT 2")]);
         assert_eq!(copy.helper_functions(), [helper("SELECT 1")]);
-        assert_eq!(
-            reference().with_copy(CallerKind::Anon, copy).version(),
-            reference().version()
-        );
+        assert_eq!(reference_holding(copy).version(), reference().version());
     }
 
     #[test]
@@ -1329,32 +1370,24 @@ mod tests {
                 reference_copy(),
             )
             .version(),
-            reference()
-                .with_copy(
-                    CallerKind::Delegated,
-                    ReplicaCopy::new(
-                        "CREATE TABLE orders_rls (id INTEGER NOT NULL); CREATE VIEW orders AS SELECT * FROM orders_rls;",
-                        [("orders", "orders_rls")],
-                        ["orders", "orders_rls_violations"],
-                    ),
-                )
-                .version(),
-            reference()
-                .with_copy(
-                    CallerKind::Anon,
-                    ReplicaCopy::new(
-                        REFERENCE_DDL,
-                        [("orders", "orders_split")],
-                        ["orders", "orders_rls_violations"],
-                    ),
-                )
-                .version(),
-            reference()
-                .with_copy(
-                    CallerKind::Authenticated,
-                    ReplicaCopy::new(REFERENCE_DDL, [("orders", "orders_rls")], ["orders"]),
-                )
-                .version(),
+            reference_holding(ReplicaCopy::new(
+                "CREATE TABLE orders_rls (id INTEGER NOT NULL); CREATE VIEW orders AS SELECT * FROM orders_rls;",
+                [("orders", "orders_rls")],
+                ["orders", "orders_rls_violations"],
+            ))
+            .version(),
+            reference_holding(ReplicaCopy::new(
+                REFERENCE_DDL,
+                [("orders", "orders_split")],
+                ["orders", "orders_rls_violations"],
+            ))
+            .version(),
+            reference_holding(ReplicaCopy::new(
+                REFERENCE_DDL,
+                [("orders", "orders_rls")],
+                ["orders"],
+            ))
+            .version(),
             reference()
                 .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_subjects())
                 .version(),
@@ -1364,36 +1397,30 @@ mod tests {
             base, varied[1],
             "the policies source is part of the version"
         );
-        assert_ne!(
-            base, varied[2],
-            "every kind's replica DDL is part of the version"
-        );
-        assert_ne!(
-            base, varied[3],
-            "every kind's policy pairs are part of the version"
-        );
-        assert_ne!(
-            base, varied[4],
-            "every kind's policy views are part of the version"
-        );
+        assert_ne!(base, varied[2], "the replica DDL is part of the version");
+        assert_ne!(base, varied[3], "the policy pairs are part of the version");
+        assert_ne!(base, varied[4], "the policy views are part of the version");
         assert_ne!(
             base, varied[5],
             "whether the subjects setting may be unset is part of the version"
         );
     }
 
-    /// Two kinds swapping their copies is a different deployment, since each
-    /// caller would open the other's replica.
+    /// Two kinds swapping their roles is a different deployment, since each
+    /// caller would act as the other.
     #[test]
-    fn which_kind_holds_a_copy_is_part_of_the_version() {
-        let other = ReplicaCopy::new(
-            "CREATE TABLE notes (id INTEGER);",
-            NO_TABLES.iter().copied(),
-            NO_VIEWS.iter().copied(),
-        );
-        let anon_other = reference().with_copy(CallerKind::Anon, other.clone());
-        let authenticated_other = reference().with_copy(CallerKind::Authenticated, other);
-        assert_ne!(anon_other.version(), authenticated_other.version());
+    fn which_role_a_kind_acts_as_is_part_of_the_version() {
+        let acting = |anon: &str, authenticated: &str| {
+            reference()
+                .with_kind_roles(
+                    KindRoles::default()
+                        .with_role(CallerKind::Anon, anon)
+                        .with_role(CallerKind::Authenticated, authenticated),
+                )
+                .version()
+        };
+        assert_ne!(acting("guest", "member"), acting("member", "guest"));
+        assert_ne!(acting("anon", "authenticated"), reference().version());
     }
 
     #[test]
@@ -1435,10 +1462,7 @@ mod tests {
     #[test]
     fn the_shared_tables_do_not_change_the_version() {
         let without = reference();
-        let with = reference().with_copy(
-            CallerKind::Authenticated,
-            reference_copy().with_shared_tables(["orders"]),
-        );
+        let with = reference_holding(reference_copy().with_shared_tables(["orders"]));
         assert_eq!(
             without.version(),
             with.version(),
@@ -1517,7 +1541,7 @@ mod tests {
     fn manual_digest(fields: &[&str]) -> Vec<u8> {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(b"connetto-schema-bundle-v1\0");
+        hasher.update(b"connetto-schema-bundle-v2\0");
         for field in fields {
             let len = u64::try_from(field.len()).expect("the test fields fit a u64 length prefix");
             hasher.update(len.to_be_bytes());
@@ -1528,21 +1552,26 @@ mod tests {
 
     #[test]
     fn the_version_is_the_documented_digest() {
-        let bundle = reference();
         let schema = majored("CREATE TABLE orders (id INT);");
         let mut fields = vec![
             schema.as_str(),
             "CREATE POLICY orders_p ON orders USING (true);",
+            REFERENCE_DDL,
+            "orders\u{0}orders_rls",
+            "orders\u{0}orders_rls_violations",
+            CALLER_FUNCTION,
+            SUBJECTS_FUNCTION,
+            "uuid",
+            "0",
         ];
-        for _ in CallerKind::ALL {
-            fields.extend([
-                REFERENCE_DDL,
-                "orders\u{0}orders_rls",
-                "orders\u{0}orders_rls_violations",
-            ]);
-        }
-        fields.extend([CALLER_FUNCTION, SUBJECTS_FUNCTION, "uuid", "0"]);
-        assert_eq!(bundle.version().hash(), &manual_digest(&fields)[..]);
+        assert_eq!(reference().version().hash(), &manual_digest(&fields)[..]);
+
+        let roles = KindRoles::default();
+        fields.extend(CallerKind::ALL.map(|kind| roles.role(kind)));
+        assert_eq!(
+            reference().with_kind_roles(roles.clone()).version().hash(),
+            &manual_digest(&fields)[..]
+        );
     }
 
     #[test]
@@ -1576,12 +1605,7 @@ mod tests {
             "Quoted Name_shared_write"
         );
         assert_eq!(
-            reference()
-                .with_copy(
-                    CallerKind::Anon,
-                    reference_copy().with_shared_layout(layout)
-                )
-                .version(),
+            reference_holding(reference_copy().with_shared_layout(layout)).version(),
             reference().version()
         );
     }
@@ -1591,7 +1615,7 @@ mod tests {
     #[test]
     fn the_shared_layout_and_connection_program_do_not_change_the_version() {
         let base = reference().version();
-        let with = |copy: ReplicaCopy| reference().with_copy(CallerKind::Anon, copy).version();
+        let with = |copy: ReplicaCopy| reference_holding(copy).version();
         assert_eq!(
             base,
             with(reference_copy().with_shared_layout(layout())),

@@ -117,6 +117,7 @@ pub(crate) fn depart_alone(
     }
     crate::harden::harden_replica_connection(&mut db, config.function_args)?;
     crate::install_helper_tables(&mut db, config.helper_tables())?;
+    crate::outbox::install_markers(&mut db, &config.markers)?;
     // The departure writes shared rows, whose indexes, triggers and defaults
     // may call connetto's or the application's functions.
     config

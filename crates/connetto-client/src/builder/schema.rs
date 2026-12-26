@@ -1,12 +1,12 @@
 //! The schema half of a client build.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use connetto_core::schema::UUID_FUNCTION;
 use connetto_core::schema::{ReplicaCopy, SchemaBundle};
-use connetto_core::{CallerKind, Major};
+use connetto_core::{CallerKind, KindRoles, Major};
 
 use crate::PolicyTables;
 use crate::SqlFunctions;
@@ -31,21 +31,21 @@ pub enum TierStepRefused {
 }
 
 /// A translated schema and the client-side registrations its DDL reaches, as
-/// one value, opening the copy of the kind the client acts as.
+/// one value, naming the kind the client acts as.
 ///
-/// A build starts anonymous and signing in moves it to the signed-in copy,
-/// since each replica file holds one kind only.
+/// A build starts anonymous and signing in moves it to the signed-in kind,
+/// since each replica file holds one kind's rows only.
 ///
 /// Every build registers `uuidv4()`, because a synced column `DEFAULT` may
 /// call it and a device without a server still has to mint the id, and the
 /// `jsonb` functions and collation the translation names, so any deployment
-/// may declare `jsonb`. It also registers each helper any kind's DDL calls as
-/// a table-valued function. The application adds its own functions with
+/// may declare `jsonb`. It also registers each helper the DDL calls as a
+/// table-valued function. The application adds its own functions with
 /// [`with_sql_functions`](Self::with_sql_functions).
 #[derive(Clone)]
 pub struct SyncSchema {
     bundle: SchemaBundle,
-    /// The kind whose copy this client opens.
+    /// The kind this client acts as.
     kind: CallerKind,
     policy_tables: PolicyTables,
     sql_functions: SqlFunctions,
@@ -61,19 +61,20 @@ pub struct SyncSchema {
 }
 
 impl SyncSchema {
-    /// Wrap a translated schema, opening the anonymous copy, and register
+    /// Wrap a translated schema, acting as the anonymous kind, and register
     /// connetto's own functions and the helpers.
     #[must_use]
     pub fn new(bundle: SchemaBundle) -> Self {
-        let kind = CallerKind::Anon;
         let policy_tables = policy_tables_of(
-            bundle.copy(kind),
-            bundle.kind_roles().map(|roles| roles.role(kind)),
+            bundle.replica(),
+            bundle
+                .kind_roles()
+                .map(|roles| roles.role(CallerKind::Anon)),
         );
         let sql_functions = connetto_installers().merged(helper_installer(&bundle));
         Self {
             bundle,
-            kind,
+            kind: CallerKind::Anon,
             policy_tables,
             sql_functions,
             unrecorded: HashSet::new(),
@@ -84,60 +85,37 @@ impl SyncSchema {
         }
     }
 
-    /// The same schema opening `kind`'s copy, which the build stage that
-    /// fixes the client's kind calls, signing in for the signed-in copy.
+    /// The same schema acting as `kind`, which the build stage that fixes the
+    /// client's kind calls, signing in for the signed-in kind.
     #[must_use]
     pub fn acting_as(mut self, kind: CallerKind) -> Self {
         self.kind = kind;
         self.policy_tables = policy_tables_of(
-            self.copy(),
+            self.bundle.replica(),
             self.bundle.kind_roles().map(|roles| roles.role(kind)),
         );
-        if self.relay {
-            self.mirror_ddl = self.mirror_of();
-        }
         self
     }
 
-    /// The kind whose copy this client opens.
+    /// The kind this client acts as.
     #[must_use]
     pub const fn kind(&self) -> CallerKind {
         self.kind
     }
 
-    /// The tables another kind's copy carries and this kind's lacks, keyed
-    /// lowercased, since SQLite table names are ASCII-case-insensitive, each
-    /// with its source name.
-    pub(crate) fn withheld_tables(&self) -> HashMap<String, String> {
-        let own: HashSet<String> = self
-            .copy()
-            .tables()
-            .iter()
-            .map(|table| table.to_lowercase())
-            .collect();
-        CallerKind::ALL
-            .into_iter()
-            .flat_map(|kind| self.bundle.copy(kind).tables())
-            .map(|table| (table.to_lowercase(), table.clone()))
-            .filter(|(folded, _)| !own.contains(folded))
-            .collect()
-    }
-
-    /// The copy this client opens.
+    /// The replica this client opens.
     fn copy(&self) -> &ReplicaCopy {
-        self.bundle.copy(self.kind)
+        self.bundle.replica()
     }
 
-    /// The role `kind` acts as, `None` for a bundle naming no roles.
-    pub(crate) fn role_of(&self, kind: CallerKind) -> Option<Arc<str>> {
-        self.bundle
-            .kind_roles()
-            .map(|roles| roles.shared_role(kind))
+    /// The role each kind acts as, `None` for a bundle naming no roles.
+    pub(crate) const fn kind_roles(&self) -> Option<&KindRoles> {
+        self.bundle.kind_roles()
     }
 
-    /// The translated replica DDL of `kind`'s copy.
-    pub(crate) fn replica_ddl_of(&self, kind: CallerKind) -> &str {
-        self.bundle.copy(kind).replica_ddl()
+    /// The columns the translation adds to tables, which no upload carries.
+    pub(crate) fn markers(&self) -> &[String] {
+        self.copy().markers()
     }
 
     /// Both tiers as one main-schema DDL, absent without a tier.
@@ -348,7 +326,10 @@ fn connetto_installers() -> SqlFunctions {
                 || uuid::Uuid::new_v4().into_bytes(),
             )
         }))
-        .with(Arc::new(connetto_core::schema::register_replica_functions))
+        .with(Arc::new(|conn| {
+            // The open registers the role, which only it knows.
+            connetto_core::schema::register_replica_functions(conn, None)
+        }))
 }
 
 /// The RLS split `copy` renames its tables through, with the columns `role`
@@ -387,17 +368,10 @@ fn policy_tables_of(
     tables
 }
 
-/// The installer that registers every helper any kind's DDL calls as a
-/// table-valued function, each once, none when no copy calls one.
+/// The installer that registers every helper the replica's DDL calls as a
+/// table-valued function, none when it calls none.
 fn helper_installer(bundle: &SchemaBundle) -> SqlFunctions {
-    let mut functions = Vec::new();
-    for kind in CallerKind::ALL {
-        for function in bundle.copy(kind).helper_functions() {
-            if !functions.contains(function) {
-                functions.push(function.clone());
-            }
-        }
-    }
+    let functions = bundle.replica().helper_functions().to_vec();
     if functions.is_empty() {
         return SqlFunctions::new();
     }

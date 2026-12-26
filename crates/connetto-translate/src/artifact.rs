@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 /// Raised whenever the bytes [`Artifact::to_bytes`] writes change shape.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 /// Why the bytes of an artifact cannot be written or read.
 #[derive(Debug, Error)]

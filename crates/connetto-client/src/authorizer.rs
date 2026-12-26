@@ -8,16 +8,14 @@ use core::sync::atomic::AtomicBool;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use connetto_core::quote_ident;
-use diesel::connection::SimpleConnection as _;
+use connetto_core::schema::register_acting_role;
 use diesel::sql_types::{Nullable, Text};
 use diesel::sqlite::{AuthorizerContext, AuthorizerDecision, Sqlite, SqliteConnection, authorizer};
-use diesel::{Connection as _, QueryResult, RunQueryDsl};
+use diesel::{QueryResult, RunQueryDsl};
 pub(crate) use pg2sqlite_runtime::statement_refusals::Authorizer as Refusals;
 use pg2sqlite_runtime::statement_refusals::StatementRefusals;
 
 use crate::outbox::SchemaGuard;
-use crate::{ClientError, SqlFunctions};
 
 /// A relation a statement reads, as SQLite's authorizer names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,90 +162,81 @@ pub(crate) fn install(
     });
 }
 
-/// What `role` may not write or read on the replica `db`, nothing for a
-/// replica translated for no role.
-///
-/// # Errors
-///
-/// [`diesel::result::Error::NotFound`] when the replica records no refusals
-/// for `role`, and the error SQLite answers reading them.
-pub(crate) fn own_refusals(db: &mut SqliteConnection, role: Option<&str>) -> QueryResult<Refusals> {
-    role.map_or_else(
-        || Ok(Refusals::new(StatementRefusals::default())),
-        |role| Refusals::load(db, role),
-    )
+/// A role a replica connection acts as, with what it may not write or read.
+#[derive(Clone)]
+pub(crate) struct ActingRole {
+    /// The name the role function answers, `None` for a replica translated
+    /// for no role.
+    name: Option<Arc<str>>,
+    pub(crate) refusals: Arc<Refusals>,
 }
 
-/// What `role` may not write or read on the replica `live`, as the
-/// translated replica DDL `ddl` of its own copy records it, read from a
-/// scratch database in memory with `functions` installed.
-///
-/// The refusals know the triggers of `live`, since they judge its statements.
-///
-/// # Errors
-///
-/// [`ClientError`] when the scratch database cannot be opened, `ddl` cannot
-/// run on it or records nothing for `role`, or the triggers of `live` cannot
-/// be read.
-pub(crate) fn colleague_refusals(
-    live: &mut SqliteConnection,
-    role: Option<&str>,
-    ddl: &str,
-    functions: &SqlFunctions,
-) -> Result<Refusals, ClientError> {
-    let Some(role) = role else {
-        return Ok(Refusals::new(StatementRefusals::default()));
-    };
-    let mut scratch = SqliteConnection::establish(":memory:")
-        .map_err(|err| ClientError::Session(format!("opening a scratch database: {err}")))?;
-    functions.install(&mut scratch)?;
-    scratch.batch_execute(ddl)?;
-    let mut refusals = StatementRefusals::load(&mut scratch, role)?;
-    for database in crate::database_names(live)? {
-        // The typed DSL cannot name a schema known only at run time.
-        let triggers = diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
-            "SELECT name FROM {}.sqlite_schema WHERE type = 'trigger'",
-            quote_ident(&database)
-        ))
-        .load::<String>(live)?;
-        for trigger in triggers {
-            refusals.insert_trigger(trigger);
+impl ActingRole {
+    /// The role `name` as the replica `db` records its refusals, refused
+    /// nothing when it is `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`diesel::result::Error::NotFound`] when the replica records no
+    /// refusals for `name`, and the error SQLite answers reading them.
+    pub(crate) fn load(db: &mut SqliteConnection, name: Option<Arc<str>>) -> QueryResult<Self> {
+        let refusals = name.as_deref().map_or_else(
+            || Ok(Refusals::new(StatementRefusals::default())),
+            |name| Refusals::load(db, name),
+        )?;
+        Ok(Self {
+            name,
+            refusals: Arc::new(refusals),
+        })
+    }
+
+    /// The same role, refused nothing.
+    pub(crate) fn unrefused(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            refusals: Arc::new(Refusals::new(StatementRefusals::default())),
         }
     }
-    Ok(Refusals::new(refusals))
 }
 
-/// The authorizer of a connection judging by another kind's `refusals`
-/// while it lives, the connection's own installed again when it drops.
+/// A connection acting as another role while it lives, and as its own again
+/// when it drops.
 pub(crate) struct JudgedAs<'s> {
     pub(crate) db: &'s mut SqliteConnection,
     schema_open: &'s Arc<AtomicBool>,
-    own: &'s Arc<Refusals>,
+    own: &'s ActingRole,
     capture: &'s ReadCapture,
 }
 
 impl<'s> JudgedAs<'s> {
-    /// Judge the statements on `db` by `refusals` until the guard drops, then by
-    /// `own`.
+    /// Act as `role` on `db` until the guard drops, then as `own`.
+    ///
+    /// # Errors
+    ///
+    /// SQLite's refusal of the role function's registration.
     pub(crate) fn new(
         db: &'s mut SqliteConnection,
         schema_open: &'s Arc<AtomicBool>,
-        refusals: &Arc<Refusals>,
-        own: &'s Arc<Refusals>,
+        role: &ActingRole,
+        own: &'s ActingRole,
         capture: &'s ReadCapture,
-    ) -> Self {
-        install(db, schema_open, refusals, capture);
-        Self {
+    ) -> QueryResult<Self> {
+        register_acting_role(db, role.name.as_deref())?;
+        install(db, schema_open, &role.refusals, capture);
+        Ok(Self {
             db,
             schema_open,
             own,
             capture,
-        }
+        })
     }
 }
 
 impl Drop for JudgedAs<'_> {
     fn drop(&mut self) {
-        install(self.db, self.schema_open, self.own, self.capture);
+        if let Err(err) = register_acting_role(self.db, self.own.name.as_deref()) {
+            tracing::warn!(%err, "restoring the replica's acting role");
+        }
+        install(self.db, self.schema_open, &self.own.refusals, self.capture);
     }
 }

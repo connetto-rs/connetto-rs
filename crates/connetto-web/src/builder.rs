@@ -185,7 +185,7 @@ impl WebClientBuilder {
     }
 
     /// Sign in, moving the build to the signed-in stage, whose replica and
-    /// tab mirrors are the signed-in copy.
+    /// tab mirrors act as the signed-in kind.
     pub fn signed_in<S: WebSignIn>(mut self, sign_in: S) -> WebSignedIn {
         self.build.web.sign_in = Some(sign_in.into_kind());
         self.build.web.schema = self
@@ -442,7 +442,7 @@ macro_rules! tab_terminals {
             /// mirror of the worker's replica.
             ///
             /// The worker states the kind it acts as, who it is signed in as and
-            /// its gate to the tab, so the mirror opens that kind's copy, answers
+            /// its gate to the tab, so the mirror acts as that kind, answers
             /// its policy views and refuses while locked as the worker's replica
             /// does, and the tab reports its visibility to the worker's away
             /// input.
