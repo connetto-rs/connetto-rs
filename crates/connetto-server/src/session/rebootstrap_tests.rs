@@ -751,6 +751,42 @@ async fn an_ended_membership_leaves_no_rows_queued_behind_its_end() {
     assert_eq!(queued, [Some("other")]);
 }
 
+/// A membership leaves the session even when its client is gone, and the
+/// frame that cannot be sent is reported, whether an unsubscribe or a refusal
+/// ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_ends_in_the_session_when_its_client_is_gone() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let membership = super::membership_label("notes");
+    for refused in [false, true] {
+        let (mut server, mut client) = loopback();
+        subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
+        row_snapshot(&mut client).await;
+        let row = state.subs.remove(LABEL).expect("the subscription is held");
+        state.subs.insert(membership.clone(), row);
+        drop(client);
+        let ended = if refused {
+            manager
+                .refuse_subscription(&mut server, &mut state, &membership, SUBSCRIPTION_REFUSED)
+                .await
+        } else {
+            let unsubscribe = ControlMessage::Unsubscribe(Unsubscribe {
+                sub_id: membership.clone(),
+            });
+            manager
+                .handle_control(&mut server, unsubscribe, &mut state)
+                .await
+        };
+        assert!(
+            matches!(ended, Err(super::SessionError::Transport(_))),
+            "got {ended:?}"
+        );
+        assert!(state.subs.is_empty());
+    }
+}
+
 /// A refusal queued for an earlier statistic cannot end a later one given its
 /// label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

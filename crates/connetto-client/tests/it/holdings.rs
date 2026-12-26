@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 
 use connetto_client::{
-    ClientBuilder, ClientEvent, ConnettoClient, ConnettoConnection, Lifetime, LiveQuery, SyncTuning,
+    ClientBuilder, ClientError, ClientEvent, ConnettoClient, ConnettoConnection, Lifetime,
+    LiveQuery, SyncTuning,
 };
 use connetto_core::Cursor;
 use connetto_core::messages::{
@@ -32,6 +33,8 @@ const TERM: &str =
     "SELECT * FROM orders WHERE id IN (SELECT order_id FROM crew_members WHERE id > 0)";
 const CREW: &str = "SELECT * FROM crew_members";
 const LABEL: &str = "connetto-membership:crew_members";
+const REFUSE_RELEASE: &str = "CREATE TRIGGER refuse_release BEFORE DELETE ON _connetto_holding \
+     BEGIN SELECT RAISE(ABORT, 'the release is refused'); END";
 
 diesel::table! {
     /// The synced table most tests hold rows of.
@@ -495,7 +498,16 @@ impl Session {
 
     /// Answer the ping the attach sent behind its replayed subscriptions.
     pub(super) async fn answer_fence(&mut self) {
-        let nonce = tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        let nonce = self.fence_nonce().await;
+        self.control(ControlMessage::Pong(Pong { nonce }), "the pong", |event| {
+            matches!(event, ClientEvent::Pong { .. })
+        })
+        .await;
+    }
+
+    /// The nonce of the ping the attach sent behind its replayed subscriptions.
+    async fn fence_nonce(&mut self) -> u64 {
+        tokio::time::timeout(core::time::Duration::from_secs(5), async {
             loop {
                 match self.server.recv().await.expect("the client's next frame") {
                     Some(IncomingFrame::Control(ControlMessage::Ping(ping))) => break ping.nonce,
@@ -505,11 +517,29 @@ impl Session {
             }
         })
         .await
-        .expect("a ping within the bound");
-        self.control(ControlMessage::Pong(Pong { nonce }), "the pong", |event| {
-            matches!(event, ClientEvent::Pong { .. })
-        })
-        .await;
+        .expect("a ping within the bound")
+    }
+
+    /// Deliver `frame`, whose release the replica refuses, leaving the
+    /// membership row and its holding in place.
+    async fn refused_release(&mut self, frame: ControlMessage) {
+        self.server.send_control(frame).await.expect("send control");
+        let refused = loop {
+            match self.conn.pump_one().await {
+                Ok(ClientEvent::Closed) => panic!("closed before the release"),
+                Ok(_) => {}
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            refused.to_string().contains("the release is refused"),
+            "got {refused:?}"
+        );
+        assert_eq!(
+            holdings(&mut self.conn),
+            held(&[(LABEL, "crew_members", &[10])])
+        );
+        assert_eq!(member_ids(&mut self.conn), vec![10]);
     }
 
     /// Declare `sub_id` over `query` and deliver its snapshot of `ids`.
@@ -930,6 +960,64 @@ async fn a_deferred_replay_releases_no_membership() {
         vec![10],
         "the server never said whether t still needs the table"
     );
+}
+
+// One thread, so the server task drops its end before the client reads the ack.
+#[tokio::test]
+async fn a_wire_lost_before_the_replays_ping_releases_no_membership() {
+    let mut s = Session::connected().await;
+    s.conn.subscribe("t", TERM).await.expect("subscribe t");
+    s.membership(&["t"]).await;
+    s.snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    let mut conn = s.offline().await;
+    conn.unsubscribe("t").await.expect("offline unsubscribe");
+
+    let (mut server, client_end) = loopback();
+    let acked = tokio::spawn(async move { ack_handshake(&mut server).await });
+    let lost = conn.attach(client_end).await.expect_err("the wire is gone");
+    acked.await.expect("the handshake task");
+    assert!(matches!(lost, ClientError::Transport(_)), "got {lost:?}");
+    assert_eq!(member_ids(&mut conn), vec![10]);
+
+    conn.disconnect();
+    let mut s = Session::attach(conn).await;
+    s.answer_fence().await;
+    assert_eq!(member_ids(&mut s.conn), Vec::<i64>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_end_the_replica_refuses_is_reported_and_keeps_the_rows() {
+    let mut s = Session::connected().await;
+    s.conn.subscribe("t", TERM).await.expect("subscribe t");
+    s.membership(&["t"]).await;
+    s.snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    s.conn
+        .conn()
+        .batch_execute(REFUSE_RELEASE)
+        .expect("refuse releases");
+    s.refused_release(ControlMessage::MembershipClosed(MembershipClosed {
+        sub_id: LABEL.to_owned(),
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unopened_membership_the_replica_cannot_release_is_reported_and_keeps_the_rows() {
+    let mut s = Session::connected().await;
+    s.conn.subscribe("t", TERM).await.expect("subscribe t");
+    s.membership(&["t"]).await;
+    s.snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    let mut s = Session::attach(s.offline().await).await;
+    s.conn
+        .conn()
+        .batch_execute(REFUSE_RELEASE)
+        .expect("refuse releases");
+    let nonce = s.fence_nonce().await;
+    s.refused_release(ControlMessage::Pong(Pong { nonce }))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
