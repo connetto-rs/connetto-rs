@@ -50,14 +50,14 @@ use connetto_core::messages::{
     ContentTicketGrant, ContentTicketRequest, ContentVerb, ControlMessage, DeviceRevokedAck,
     DevicesList, DevicesRequest, EnrolChallenge, EnrolRefusal, EnrolRefused, EnrolRequest,
     FatalError, FatalErrorReason, FullResyncReason, FullResyncRequired, Grant, Handshake,
-    HandshakeAck, LivePatch, MembershipOpened, MutationApplied, MutationConflict, MutationHeader,
-    MutationPatch, MutationReject, MutationRejectReason, NonFatalError, PROVISIONAL_ASK_REFUSED,
-    PauseCause, Pong, PriorRefusal, Provenance, ProvisionalStatus, ProvisionalVerdicts,
-    RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter, RevocationUpdate,
-    RevokeDeviceRequest, SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA, ShareKeysReplaced,
-    SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe,
-    SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec, WriterAnswer, WriterGrant,
-    WriterOutcome, WriterRef, WriterRequest, WriterSecret, bot_registration_message,
+    HandshakeAck, LivePatch, MembershipClosed, MembershipOpened, MutationApplied, MutationConflict,
+    MutationHeader, MutationPatch, MutationReject, MutationRejectReason, NonFatalError,
+    PROVISIONAL_ASK_REFUSED, PauseCause, Pong, PriorRefusal, Provenance, ProvisionalStatus,
+    ProvisionalVerdicts, RateLimited, RegisterBot, ReplaceShareKeys, RetireWriter,
+    RevocationUpdate, RevokeDeviceRequest, SUBSCRIPTION_REFUSED, SUBSCRIPTION_REFUSED_SCHEMA,
+    ShareKeysReplaced, SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue,
+    Subscribe, SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec, WriterAnswer,
+    WriterGrant, WriterOutcome, WriterRef, WriterRequest, WriterSecret, bot_registration_message,
     subscription_refused_shape, writer_bind_message,
 };
 use connetto_core::messages::{
@@ -532,12 +532,14 @@ enum SubscribeRefusal {
     Estimate(String),
 }
 
+const MEMBERSHIP_LABEL_PREFIX: &str = "connetto-membership:";
+
 /// The server-chosen label of the membership subscription over `member_table`
 /// (R27 decision 7). Deterministic, so a term registering again on the same
 /// session finds the one already open instead of opening a second, and the
 /// prefix is a reserved wire namespace the client can classify by.
 fn membership_label(member_table: &str) -> String {
-    format!("connetto-membership:{member_table}")
+    format!("{MEMBERSHIP_LABEL_PREFIX}{member_table}")
 }
 
 /// Produces a subscription's initial rows for a given identity, one page at a
@@ -1451,19 +1453,32 @@ where
     }
 }
 
+/// The row subscriptions taken out of a session together.
+#[derive(Default)]
+struct TakenRows {
+    /// The route and registration of each, to release.
+    registrations: Vec<(u64, SubscriptionId)>,
+    /// The labels of the membership subscriptions among them, whose end the
+    /// client is told.
+    memberships: Vec<String>,
+}
+
 /// Take one row subscription out of the session, and with it every membership
-/// subscription no other term still needs (R27 decision 7), returning the
-/// route and registration of each to release. Synchronous so the callers'
-/// futures stay no deeper than their own awaits.
-fn take_row_subscription<Key>(
-    state: &mut SessionState<Key>,
-    label: &str,
-) -> Vec<(u64, SubscriptionId)> {
+/// subscription no other term still needs (R27 decision 7). No frame queued
+/// for an ended membership outlives it. Synchronous so the callers' futures
+/// stay no deeper than their own awaits.
+fn take_row_subscription<Key>(state: &mut SessionState<Key>, label: &str) -> TakenRows {
     state.paging.retain(|read| read.label != label);
     let Some(row) = state.subs.remove(label) else {
-        return Vec::new();
+        return TakenRows::default();
     };
-    let mut taken = vec![(row.reg.consumer_id, row.reg.sub_id)];
+    let mut taken = TakenRows {
+        registrations: vec![(row.reg.consumer_id, row.reg.sub_id)],
+        memberships: Vec::new(),
+    };
+    if label.starts_with(MEMBERSHIP_LABEL_PREFIX) {
+        taken.memberships.push(label.to_owned());
+    }
     for member in row.reg.member_tables.iter() {
         let still_needed = state.subs.values().any(|sibling| {
             sibling
@@ -1478,10 +1493,69 @@ fn take_row_subscription<Key>(
         let hidden_label = membership_label(&member.table);
         state.paging.retain(|read| read.label != hidden_label);
         if let Some(hidden) = state.subs.remove(&hidden_label) {
-            taken.push((hidden.reg.consumer_id, hidden.reg.sub_id));
+            taken
+                .registrations
+                .push((hidden.reg.consumer_id, hidden.reg.sub_id));
+            taken.memberships.push(hidden_label);
         }
     }
+    if !taken.memberships.is_empty() {
+        state.pending.retain(|queued| {
+            queued
+                .sub_id()
+                .is_none_or(|label| !taken.memberships.iter().any(|ended| ended == label))
+        });
+        state
+            .closed_memberships
+            .extend(taken.memberships.iter().cloned());
+    }
     taken
+}
+
+/// Tell the client which of its subscriptions the membership subscription
+/// `label` over `member` serves.
+async fn announce_membership<T: Transport, Key>(
+    transport: &mut T,
+    state: &SessionState<Key>,
+    label: String,
+    member: &MemberTable,
+) -> Result<(), SessionError> {
+    let mut terms: Vec<String> = state
+        .subs
+        .iter()
+        .filter(|(_, row)| {
+            row.reg
+                .member_tables
+                .iter()
+                .any(|read| read.table == member.table)
+        })
+        .map(|(term, _)| term.clone())
+        .collect();
+    terms.sort_unstable();
+    transport
+        .send_control(ControlMessage::MembershipOpened(MembershipOpened {
+            sub_id: label,
+            member_table: member.table.clone(),
+            terms,
+        }))
+        .await
+        .map_err(transport_err)
+}
+
+/// Tell the client each membership subscription of `ended` is over.
+async fn announce_ended_memberships<T: Transport>(
+    transport: &mut T,
+    ended: Vec<String>,
+) -> Result<(), SessionError> {
+    for sub_id in ended {
+        transport
+            .send_control(ControlMessage::MembershipClosed(MembershipClosed {
+                sub_id,
+            }))
+            .await
+            .map_err(transport_err)?;
+    }
+    Ok(())
 }
 
 /// A [`ContentTicketSigner`] for deployments without file handling.
@@ -2481,6 +2555,9 @@ struct SessionState<Key> {
     /// so the server can re-read the same set without asking the client again
     /// (R7).
     subs: HashMap<String, RowSub>,
+    /// The membership subscriptions this connection was told ended, whose rows
+    /// the client released, so one opened again is read whole.
+    closed_memberships: HashSet<String>,
     /// Reads still arriving in pages, oldest first, so several large
     /// subscriptions take turns rather than one finishing before the next
     /// starts.
@@ -7738,6 +7815,7 @@ where
             outbound_rx: outcome.outbound_rx,
             held_outbound: VecDeque::new(),
             subs: HashMap::new(),
+            closed_memberships: HashSet::new(),
             paging: VecDeque::new(),
             reader_reservation: ReaderReservation::default(),
             missed: Vec::new(),
@@ -8857,11 +8935,13 @@ where
     }
 
     /// Remove row and computed subscriptions owned by the client label.
-    async fn handle_unsubscribe(&self, sub_id: &str, state: &mut SessionState<Key>) {
-        for (consumer_id, sub_id) in take_row_subscription(state, sub_id) {
-            self.remove_route(consumer_id).await;
-            self.materializer.lock().await.unregister(sub_id);
-        }
+    async fn handle_unsubscribe<T: Transport>(
+        &self,
+        transport: &mut T,
+        sub_id: &str,
+        state: &mut SessionState<Key>,
+    ) -> Result<(), SessionError> {
+        let ended = self.end_row_subscription(state, sub_id).await;
         if let Some(ComputedSub {
             id: subscription_id,
             ..
@@ -8870,6 +8950,22 @@ where
             self.remove_computed_route(subscription_id).await;
             self.materializer.lock().await.unregister(subscription_id);
         }
+        announce_ended_memberships(transport, ended).await
+    }
+
+    /// Release one row subscription and the memberships only it needed,
+    /// returning the labels of the memberships that ended.
+    async fn end_row_subscription(
+        &self,
+        state: &mut SessionState<Key>,
+        label: &str,
+    ) -> Vec<String> {
+        let taken = take_row_subscription(state, label);
+        for (consumer_id, sub_id) in taken.registrations {
+            self.remove_route(consumer_id).await;
+            self.materializer.lock().await.unregister(sub_id);
+        }
+        taken.memberships
     }
 
     /// Stores the run's push binding with its current presence.
@@ -8936,8 +9032,8 @@ where
             }
             ControlMessage::Subscribe(sub) => self.handle_subscribe(transport, sub, state).await,
             ControlMessage::Unsubscribe(unsub) => {
-                self.handle_unsubscribe(&unsub.sub_id, state).await;
-                Ok(())
+                self.handle_unsubscribe(transport, &unsub.sub_id, state)
+                    .await
             }
             ControlMessage::Ping(ping) => transport
                 .send_control(ControlMessage::Pong(Pong { nonce: ping.nonce }))
@@ -11848,6 +11944,7 @@ where
             }
         }
         let members = std::sync::Arc::clone(&reg.member_tables);
+        let snapshot_complete = sub.snapshot_complete;
         let membership_permit = reader_permit.clone();
         match self
             .subscribe_row(transport, sub, state, reg, tier, Some(reader_permit))
@@ -11875,9 +11972,17 @@ where
                 // R27 decision 7: the server opens the membership
                 // subscription the term needs, after the term's own frames so
                 // the announce precedes the hidden subscription's snapshot.
-                for member in members.iter() {
-                    if state.closing {
+                for (position, member) in members.iter().enumerate() {
+                    // A catch-up may have refused the term it was serving.
+                    if state.closing || !state.subs.contains_key(&sub_label) {
                         break;
+                    }
+                    // A table read under two subject columns is one membership.
+                    if members[..position]
+                        .iter()
+                        .any(|earlier| earlier.table == member.table)
+                    {
+                        continue;
                     }
                     match self
                         .open_membership_subscription(
@@ -11885,6 +11990,7 @@ where
                             state,
                             tier,
                             member,
+                            snapshot_complete,
                             membership_permit.clone(),
                         )
                         .await
@@ -11980,9 +12086,11 @@ where
     /// (R27 decisions 3, 4, 7 and 12): the caller's own membership rows and
     /// nothing wider, announced ahead of its snapshot, hidden from the
     /// changed-tables signal by the client, and torn down with the last term
-    /// subscription that needs it. Idempotent per session through the
-    /// deterministic label, which also covers a reconnect registering the
-    /// same term again.
+    /// subscription that needs it. One already open under the deterministic
+    /// label is announced again, naming the term that joined it.
+    ///
+    /// `snapshot_complete` is the term's own claim to hold its rows, which
+    /// covers the membership's unless this connection ended it.
     ///
     /// It reads under `permit`, the term's own reader-share slot, because the
     /// two reads are one operation and a second slot could be refused while the
@@ -11993,6 +12101,7 @@ where
         state: &mut SessionState<Key>,
         tier: Tier,
         member: &MemberTable,
+        snapshot_complete: bool,
         permit: ReaderPermit,
     ) -> Result<(), SessionError>
     where
@@ -12004,7 +12113,7 @@ where
     {
         let label = membership_label(&member.table);
         if state.subs.contains_key(&label) {
-            return Ok(());
+            return announce_membership(transport, state, label, member).await;
         }
         // A term reading the identity has nothing to mirror for a caller with
         // none, and `register_subscription` refuses it for the same reason.
@@ -12055,17 +12164,10 @@ where
         })?;
         let query = format!("SELECT {columns} FROM {table} WHERE {predicate}");
         let hidden = Subscribe {
-            snapshot_complete: true,
+            snapshot_complete: snapshot_complete && !state.closed_memberships.contains(&label),
             sub_id: label.clone(),
             spec: SubscriptionSpec::new(query),
         };
-        transport
-            .send_control(ControlMessage::MembershipOpened(MembershipOpened {
-                sub_id: label.clone(),
-                member_table: member.table.clone(),
-            }))
-            .await
-            .map_err(transport_err)?;
         let consumer_id = self.next_consumer_id();
         let registered = match self
             .register_subscription(consumer_id, &hidden, state)
@@ -12083,6 +12185,7 @@ where
         reg.member_tables = std::sync::Arc::from(Vec::new());
         reg.term_tables = std::sync::Arc::from(Vec::new());
         reg.reads_subjects |= member.subjects;
+        announce_membership(transport, state, label, member).await?;
         self.subscribe_row(transport, hidden, state, reg, tier, Some(permit))
             .await
     }
@@ -12754,14 +12857,12 @@ where
         label: &str,
         refusal: impl Into<Refusal>,
     ) -> Result<(), SessionError> {
-        for (consumer_id, sub_id) in take_row_subscription(state, label) {
-            self.remove_route(consumer_id).await;
-            self.materializer.lock().await.unregister(sub_id);
-        }
+        let ended = self.end_row_subscription(state, label).await;
         transport
             .send_control(refusal.into().frame(label.to_owned()))
             .await
-            .map_err(transport_err)
+            .map_err(transport_err)?;
+        announce_ended_memberships(transport, ended).await
     }
 
     /// Drain this subscription's shared catch-up deliveries under its own credits.

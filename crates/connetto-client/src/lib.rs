@@ -1700,6 +1700,13 @@ pub enum ClientEvent {
         /// The membership table it reads.
         member_table: String,
     },
+    /// The server ended a membership subscription it opened (R27), and its
+    /// rows left the replica unless something else keeps them. Nothing needs
+    /// doing with this event.
+    MembershipClosed {
+        /// The hidden subscription's server-chosen label.
+        sub_id: String,
+    },
     /// The server reported a non-fatal error attached to a request, most
     /// commonly a rejected subscription. The session stays open.
     NonFatal {
@@ -5282,6 +5289,14 @@ fn declaration_fence_nonce() -> u64 {
     (1u64 << 63) | NEXT_DECLARATION_FENCE.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
+/// One membership subscription the server holds open (R27).
+struct ServedMembership {
+    /// The lowercased membership table it reads.
+    table: String,
+    /// The subscriptions it serves.
+    terms: Vec<String>,
+}
+
 /// One live socket and the label the server gave it.
 ///
 /// Present exactly while this connection can reach a server. Absent before the
@@ -5816,6 +5831,13 @@ pub struct ConnettoConnection<T: Transport> {
     cursor_subjects: Option<Vec<String>>,
     /// Row declarations and deliveries awaiting their ordered completion.
     open_snapshots: HashSet<String>,
+    /// The membership subscriptions the server holds open on this connection,
+    /// by label.
+    memberships: HashMap<String, ServedMembership>,
+    /// The nonce of the ping sent behind the replayed subscriptions, whose
+    /// answer follows every membership the server opens for them. Absent when
+    /// no answer can say which memberships ended.
+    membership_fence: Option<u64>,
     /// The tables whose holdings were released since the last pass read
     /// them, so the next pass reads only those (R11).
     released: holdings::Released,
@@ -6419,6 +6441,8 @@ where
             history_cleared: false,
             cursor_subjects,
             open_snapshots: HashSet::new(),
+            memberships: HashMap::new(),
+            membership_fence: None,
             released: holdings::Released::default(),
             unfenced_computed: HashSet::new(),
             unfenced_count: 0,
@@ -10106,6 +10130,8 @@ where
         self.declaration_fence = None;
         self.share_key_retry_at = None;
         self.open_snapshots.clear();
+        self.memberships.clear();
+        self.membership_fence = None;
         self.unfenced_computed.clear();
         self.unfenced_count = 0;
         self.recompute_share_key_deadline();
@@ -12661,6 +12687,10 @@ where
     /// unsubscribe. Its holdings went while it was offline, perhaps before a
     /// restart, so this first connected moment passes over every synced
     /// table (B2).
+    ///
+    /// The server opens the memberships the declared terms need while it
+    /// answers each one, so the answer to a ping behind them says which
+    /// membership rows nothing needs any longer.
     async fn replay_subscriptions(&mut self) -> Result<(), ClientError> {
         self.reanchor_subscriptions()?;
         let mut ended = false;
@@ -12675,6 +12705,15 @@ where
         if ended {
             self.released.absorb(holdings::Released::every());
             self.pass_released()?;
+        }
+        if !holdings::membership_holders(&mut self.db, &self.config)?.is_empty() {
+            let nonce = declaration_fence_nonce();
+            self.wire()?
+                .transport
+                .send_control(ControlMessage::Ping(Ping { nonce }))
+                .await
+                .map_err(|e| ClientError::Transport(e.to_string()))?;
+            self.membership_fence = Some(nonce);
         }
         Ok(())
     }
@@ -13682,6 +13721,14 @@ where
     /// A server throttle, deferring the pending write it names.
     fn rate_limited(&mut self, limited: connetto_core::messages::RateLimited) -> ClientEvent {
         self.refuse_declaration(limited.related_to.as_deref());
+        // A deferred subscription's memberships stay unknown on this connection.
+        if limited
+            .related_to
+            .as_ref()
+            .is_some_and(|related| self.open_snapshots.contains(related))
+        {
+            self.membership_fence = None;
+        }
         // A deferral names the provisional ask, the next session re-asking (R77).
         #[cfg(feature = "peer")]
         self.drop_provisional_ask(limited.related_to.as_deref(), true);
@@ -13755,12 +13802,7 @@ where
                     if self.resyncing.is_empty() {
                         self.pass_released()?;
                     }
-                    // The stored peer entries go back ahead of the receiver's
-                    // own unsent writes, in their append-position order (R77
-                    // decision 13).
-                    #[cfg(feature = "peer")]
-                    self.reapply_peer_entries()?;
-                    self.reapply_pending()?;
+                    self.reapply_unsettled()?;
                 }
                 // A plain end means the read was served, so a refusal
                 // correlated to this sub is answered.
@@ -13858,6 +13900,12 @@ where
             #[cfg(feature = "peer")]
             ControlMessage::CourierAnswer(answer) => self.settle_courier_answer(&answer).await,
             ControlMessage::Pong(pong) => {
+                if self.membership_fence == Some(pong.nonce) {
+                    self.membership_fence = None;
+                    let mut ended = holdings::membership_holders(&mut self.db, &self.config)?;
+                    ended.retain(|label| !self.memberships.contains_key(label));
+                    self.release_memberships(&ended)?;
+                }
                 let fence = if self
                     .declaration_fence
                     .as_ref()
@@ -13947,11 +13995,32 @@ where
             ControlMessage::DeliveryResumed => Ok(Some(ClientEvent::DeliveryResumed)),
             ControlMessage::MembershipOpened(opened) => {
                 // R27: the server opened a membership subscription here, its data applying while the table stays out of the changed-tables signal.
-                self.hidden_tables
-                    .insert(opened.member_table.to_lowercase());
+                let table = opened.member_table.to_lowercase();
+                self.hidden_tables.insert(table.clone());
+                self.memberships.insert(
+                    opened.sub_id.clone(),
+                    ServedMembership {
+                        table,
+                        terms: opened.terms,
+                    },
+                );
                 Ok(Some(ClientEvent::MembershipOpened {
                     sub_id: opened.sub_id,
                     member_table: opened.member_table,
+                }))
+            }
+            ControlMessage::MembershipClosed(closed) => {
+                self.memberships.remove(&closed.sub_id);
+                self.refused.remove(&closed.sub_id);
+                self.open_snapshots.remove(&closed.sub_id);
+                let resyncing = self.resyncing.remove(&closed.sub_id);
+                self.release_memberships(core::slice::from_ref(&closed.sub_id))?;
+                if resyncing {
+                    self.reapply_unsettled()?;
+                }
+                self.publish_coverage()?;
+                Ok(Some(ClientEvent::MembershipClosed {
+                    sub_id: closed.sub_id,
                 }))
             }
             ControlMessage::ShareKeysReplaced(ack) => {
@@ -14319,6 +14388,37 @@ where
         }
     }
 
+    /// Release the rows the membership subscriptions `labels` name held. The
+    /// rows wait for the last outstanding replacement when one is still
+    /// streaming, as a resync's own do.
+    fn release_memberships(&mut self, labels: &[String]) -> Result<(), ClientError> {
+        let released = {
+            let _suspended = ExemptWrites::raise(&self.write_flags);
+            let config = &self.config;
+            self.db.transaction(|db| {
+                let mut released = holdings::Released::default();
+                for label in labels {
+                    released.absorb(holdings::release_holder(db, config, label)?);
+                }
+                Ok::<_, ClientError>(released)
+            })?
+        };
+        self.released.absorb(released);
+        if self.resyncing.is_empty() {
+            self.pass_released()?;
+        }
+        Ok(())
+    }
+
+    /// Put back the writes a resync's clear took off the replica, the stored
+    /// peer entries ahead of the receiver's own unsent writes, in their
+    /// append-position order (R77 decision 13).
+    fn reapply_unsettled(&mut self) -> Result<(), ClientError> {
+        #[cfg(feature = "peer")]
+        self.reapply_peer_entries()?;
+        self.reapply_pending()
+    }
+
     /// Release the holdings a full-resync snapshot will deliver again, or, for
     /// a named aggregate, drop its whole resting answer (R95). Returns whether
     /// the notice named an aggregate, so the caller keeps its label out of
@@ -14332,31 +14432,46 @@ where
     /// table's, which go at once, sparing this identity's unsent writes. That
     /// pass reads the subscription's own tables besides the released ones,
     /// since its replacement is the server's whole answer for them, so a row
-    /// there nothing delivered again goes even when nothing ever held it.
+    /// there nothing delivered again goes even when nothing ever held it. A
+    /// table a membership serves the subscription is that membership's to
+    /// answer for, and a query SQLite cannot prepare names no table, so every
+    /// one is read.
     fn clear_subscription_rows(
         &mut self,
         sub_id: &str,
         reason: &FullResyncReason,
     ) -> Result<bool, ClientError> {
-        let read = match subscriptions::declared(&mut self.db)?
+        let declared = subscriptions::declared(&mut self.db)?
             .into_iter()
-            .find(|record| record.sub_id == sub_id)
-        {
-            Some(record) => crate::live::row_tables(&record.spec)?,
-            None => Some(HashSet::new()),
-        };
-        let aggregate = read.is_none();
+            .find(|record| record.sub_id == sub_id);
+        let aggregate = declared
+            .as_ref()
+            .is_some_and(|record| record.spec.shape != SubscriptionShape::Rows);
         if aggregate {
             self.clear_aggregate_resting(sub_id)?;
+        } else if let Some(record) = declared {
+            let answered = match self.subscription_tables(&record.spec) {
+                Ok(tables) => {
+                    let policy = &self.config.policy_tables;
+                    holdings::Released::of(
+                        tables
+                            .into_iter()
+                            .filter(|table| {
+                                !self.memberships.values().any(|membership| {
+                                    membership.table == *table
+                                        && membership.terms.iter().any(|term| term == sub_id)
+                                })
+                            })
+                            .map(|table| match policy.physical(&table) {
+                                Some(physical) => physical.to_lowercase(),
+                                None => table,
+                            }),
+                    )
+                }
+                Err(_) => holdings::Released::every(),
+            };
+            self.released.absorb(answered);
         }
-        let policy = &self.config.policy_tables;
-        self.released
-            .absorb(holdings::Released::of(read.into_iter().flatten().map(
-                |table| match policy.physical(&table) {
-                    Some(physical) => physical.to_lowercase(),
-                    None => table,
-                },
-            )));
         let every_holding =
             *reason == FullResyncReason::CursorBeyondHistory && !self.history_cleared;
         self.history_cleared |= every_holding;

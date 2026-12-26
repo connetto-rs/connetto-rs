@@ -29,7 +29,7 @@ Planned in [the shared frame design](../../plans/master-implementation-plan.md#s
 - Push registration and presence. [`connetto_core::messages::PushBinding`] in `ControlMessage::BindPush`, and [`connetto_core::messages::Presence`], both client to server
 - Waking queries. [`connetto_core::messages::DurableDeclare`], [`connetto_core::messages::DurableEnd`] in `ControlMessage::DurableRelease` and `ControlMessage::DurableKeep`, [`connetto_core::messages::DurableAnswer`], [`connetto_core::messages::DurableList`], [`connetto_core::messages::DurableListAnswer`], [`connetto_core::messages::DurableRetired`], [`connetto_core::messages::DurableAcknowledge`], sent only to a server whose `HandshakeAck` carries `durable`
 - Bot registration. [`connetto_core::messages::RegisterBot`], [`connetto_core::messages::BotRegistered`], [`connetto_core::messages::ControlMessage::RegistrationRefused`]
-- Subscription. [`connetto_core::messages::Subscribe`], [`connetto_core::messages::Unsubscribe`], [`connetto_core::messages::MembershipOpened`], [`connetto_core::messages::SubscriptionNotGranted`]
+- Subscription. [`connetto_core::messages::Subscribe`], [`connetto_core::messages::Unsubscribe`], [`connetto_core::messages::MembershipOpened`], [`connetto_core::messages::MembershipClosed`], [`connetto_core::messages::SubscriptionNotGranted`]
 - Snapshot and catch-up. [`connetto_core::messages::SnapshotBegin`], [`connetto_core::messages::SnapshotEnd`], [`connetto_core::messages::SnapshotPatch`] on the bulk plane
 - Live delivery. [`connetto_core::messages::LivePatch`] on the bulk plane, [`connetto_core::messages::AggregateColumns`], [`connetto_core::messages::AggregateUpdate`], [`connetto_core::messages::FullResyncRequired`]
 - Mutation. [`connetto_core::messages::MutationHeader`], [`connetto_core::messages::MutationPatch`] on the bulk plane, [`connetto_core::messages::MutationApplied`], [`connetto_core::messages::MutationReject`], [`connetto_core::messages::MutationConflict`], [`connetto_core::messages::WritesSettled`]
@@ -197,7 +197,7 @@ A read the server will not serve is refused, never truncated, and every cause re
 
 ## The wire version
 
-In wire version 12, `Subscribe.snapshot_complete` is required and `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query.
+In wire version 13, `Subscribe.snapshot_complete` is required, `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query, and the server states the whole life of a hidden membership subscription, `MembershipOpened` naming the subscriptions it serves and `MembershipClosed` its end.
 
 [`connetto_core::version::PROTOCOL_VERSION`] rides on `Handshake.protocol_version`, and the server closes with `FatalErrorReason::ProtocolVersionMismatch` on a mismatch, before the ack. There is no negotiation. A client on the wrong version is disconnected.
 

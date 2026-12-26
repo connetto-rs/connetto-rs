@@ -11,6 +11,8 @@ use super::*;
 
 const MEMBER_DDL: &str = "CREATE TABLE order_members (order_id INT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (order_id, user_id)); CREATE TABLE quantity_members (order_id INT NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (order_id, user_id));";
 const TERM_QUERY: &str = "SELECT * FROM orders WHERE id IN (SELECT order_id FROM order_members WHERE user_id = current_app_user()) AND quantity IN (SELECT order_id FROM quantity_members WHERE user_id = current_app_user())";
+const MEMBERS_QUERY: &str = "SELECT * FROM orders WHERE id IN (SELECT order_id FROM order_members WHERE user_id = current_app_user())";
+const ORDER_MEMBERS: &str = "connetto-membership:order_members";
 const POLICIES: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY; CREATE POLICY orders_members ON orders FOR ALL USING (id IN (SELECT order_id FROM order_members WHERE user_id = current_setting('app.user_id', true)::uuid) AND quantity IN (SELECT order_id FROM quantity_members WHERE user_id = current_setting('app.user_id', true)::uuid));";
 
 type TermManager =
@@ -279,4 +281,163 @@ async fn a_live_term_opens_each_membership_and_keeps_serving() {
     })
     .await
     .expect("live term completes before the deadline");
+}
+
+/// Every frame up to the answer of a ping sent now.
+async fn frames_through_pong(client: &mut LoopbackTransport, nonce: u64) -> Vec<IncomingFrame> {
+    client
+        .send_control(ControlMessage::Ping(Ping { nonce }))
+        .await
+        .expect("ping");
+    let mut frames = Vec::new();
+    loop {
+        match next_frame_bounded(client).await {
+            IncomingFrame::Control(ControlMessage::Pong(pong)) if pong.nonce == nonce => {
+                return frames;
+            }
+            frame => frames.push(frame),
+        }
+    }
+}
+
+/// The membership announcements among `frames`, each table with its terms.
+fn opened(frames: &[IncomingFrame]) -> Vec<(&str, Vec<&str>)> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            IncomingFrame::Control(ControlMessage::MembershipOpened(opened)) => Some((
+                opened.member_table.as_str(),
+                opened.terms.iter().map(String::as_str).collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The labels `frames` close, when they carry nothing else.
+fn closed(frames: &[IncomingFrame]) -> Vec<&str> {
+    frames
+        .iter()
+        .map(|frame| match frame {
+            IncomingFrame::Control(ControlMessage::MembershipClosed(closed)) => {
+                closed.sub_id.as_str()
+            }
+            other => panic!("only a membership's end answers an unsubscribe, got {other:?}"),
+        })
+        .collect()
+}
+
+async fn subscribe_members(client: &mut LoopbackTransport, sub_id: &str) {
+    client
+        .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
+            sub_id: sub_id.to_owned(),
+            spec: SubscriptionSpec::new(MEMBERS_QUERY),
+        }))
+        .await
+        .expect("subscribe");
+}
+
+async fn unsubscribe(client: &mut LoopbackTransport, sub_id: &str) {
+    client
+        .send_control(ControlMessage::Unsubscribe(
+            connetto_core::messages::Unsubscribe {
+                sub_id: sub_id.to_owned(),
+            },
+        ))
+        .await
+        .expect("unsubscribe");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_membership_names_its_terms_and_closes_with_the_last() {
+    let fixture = acquire_fixture().await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let (manager, _script, events) = term_manager(&fixture).await;
+        let (mut client, _task) = term_client(&manager, cursor_of(&events[0])).await;
+        let frames = frames_through_pong(&mut client, 1).await;
+        assert_eq!(
+            opened(&frames),
+            [
+                ("order_members", vec!["orders"]),
+                ("quantity_members", vec!["orders"])
+            ]
+        );
+
+        subscribe_members(&mut client, "members").await;
+        let frames = frames_through_pong(&mut client, 2).await;
+        assert_eq!(
+            opened(&frames),
+            [("order_members", vec!["members", "orders"])],
+            "the frame names every term the open subscription serves"
+        );
+
+        unsubscribe(&mut client, "orders").await;
+        assert_eq!(
+            closed(&frames_through_pong(&mut client, 3).await),
+            ["connetto-membership:quantity_members"],
+            "the other term still reads order_members"
+        );
+        unsubscribe(&mut client, "members").await;
+        assert_eq!(
+            closed(&frames_through_pong(&mut client, 4).await),
+            [ORDER_MEMBERS]
+        );
+    })
+    .await
+    .expect("the terms end before the deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_membership_reopened_after_its_end_is_sent_whole() {
+    let fixture = acquire_fixture().await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let (manager, _script, events) = term_manager(&fixture).await;
+        let (mut client, _task) = term_client(&manager, cursor_of(&events[0])).await;
+        let begins = |frames: &[IncomingFrame]| {
+            frames
+                .iter()
+                .filter(|frame| {
+                    matches!(frame, IncomingFrame::Control(ControlMessage::SnapshotBegin(begin))
+                        if begin.sub_id == ORDER_MEMBERS)
+                })
+                .count()
+        };
+        let frames = frames_through_pong(&mut client, 1).await;
+        assert_eq!(
+            begins(&frames),
+            0,
+            "the client resumes with the rows it held"
+        );
+        unsubscribe(&mut client, "orders").await;
+        assert_eq!(closed(&frames_through_pong(&mut client, 2).await).len(), 2);
+
+        subscribe_members(&mut client, "members").await;
+        let frames = frames_through_pong(&mut client, 3).await;
+        assert_eq!(opened(&frames), [("order_members", vec!["members"])]);
+        assert_eq!(
+            begins(&frames),
+            1,
+            "the client dropped the rows when the subscription ended"
+        );
+    })
+    .await
+    .expect("the membership reopens before the deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_membership_ended_by_itself_is_closed() {
+    let fixture = acquire_fixture().await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let (manager, _script, events) = term_manager(&fixture).await;
+        let (mut client, _task) = term_client(&manager, cursor_of(&events[0])).await;
+        frames_through_pong(&mut client, 1).await;
+        unsubscribe(&mut client, ORDER_MEMBERS).await;
+        assert_eq!(
+            closed(&frames_through_pong(&mut client, 2).await),
+            [ORDER_MEMBERS]
+        );
+    })
+    .await
+    .expect("the membership ends before the deadline");
 }
