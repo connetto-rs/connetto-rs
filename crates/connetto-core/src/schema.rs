@@ -538,12 +538,6 @@ impl SchemaBundle {
         &self.replica
     }
 
-    /// The replica a caller of any kind opens, shared rather than copied.
-    #[must_use]
-    pub fn shared_replica(&self) -> Arc<ReplicaCopy> {
-        Arc::clone(&self.replica)
-    }
-
     /// The application schema major the schema source declares.
     #[must_use]
     pub const fn major(&self) -> Major {

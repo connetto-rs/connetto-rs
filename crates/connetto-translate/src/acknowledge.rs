@@ -148,9 +148,6 @@ fn verdict(warning: &TranslationWarning) -> Verdict {
             } => Some(object.into()),
             DowngradeLocation::Expression { object: None, .. } | DowngradeLocation::Script => None,
         }),
-        TranslationWarning::UnreadableRowKey { table, column } => {
-            Verdict::Refuses(Some(WarningPlace::column(table, column)))
-        }
         TranslationWarning::RlsDeniesEveryRow { table } => {
             Verdict::Refuses(Some(WarningPlace::table(table)))
         }
@@ -456,24 +453,17 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_key_and_a_denying_table_refuse_at_their_places() {
-        let warnings = [
-            TranslationWarning::UnreadableRowKey {
-                table: "notes".to_owned(),
-                column: "id".to_owned(),
-            },
-            TranslationWarning::RlsDeniesEveryRow {
-                table: "drafts".to_owned(),
-            },
-        ];
+    fn a_denying_table_refuses_at_its_place() {
+        let warnings = [TranslationWarning::RlsDeniesEveryRow {
+            table: "drafts".to_owned(),
+        }];
         Acknowledgements::new()
             .check(&warnings)
-            .expect_err("both refuse unacknowledged");
+            .expect_err("refuses unacknowledged");
         Acknowledgements::new()
-            .with(WarningPlace::column("notes", "id"), "notes are append-only")
             .with(WarningPlace::table("drafts"), "drafts stay on the server")
             .check(&warnings)
-            .expect("both acknowledged");
+            .expect("acknowledged");
     }
 
     #[test]

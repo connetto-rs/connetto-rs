@@ -292,6 +292,51 @@ CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
     }
 }
 
+/// A wildcard over several tables the kind may read in part is declared, and
+/// one naming its table through the schema is refused.
+#[tokio::test]
+async fn a_wildcard_over_two_partly_readable_tables_is_declared_and_a_qualified_one_refused() {
+    use connetto_core::CallerKind;
+
+    let roles = format!(
+        "{}\nREVOKE SELECT ON docs, memos FROM anon;\n\
+         GRANT SELECT (id) ON docs TO anon;\nGRANT SELECT (id) ON memos TO anon;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    let bundle = connetto_test_harness::bundle(connetto_translate::Documents::new(
+        "-- connetto:major 1
+CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);
+CREATE TABLE memos (id INT PRIMARY KEY, body TEXT);",
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ));
+    let mut conn = ClientBuilder::new(
+        SyncSchema::new(bundle),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .open_driven()
+    .expect("open the anonymous replica");
+
+    conn.subscribe(
+        "joined",
+        "SELECT * FROM docs JOIN memos ON memos.id = docs.id",
+    )
+    .await
+    .expect("each table stands for the columns the kind may read");
+    let refused = conn
+        .subscribe("qualified", "SELECT * FROM main.docs")
+        .await
+        .expect_err("a qualified name reaches every column");
+    assert!(
+        matches!(
+            &refused,
+            ClientError::NotGranted { table, kind: CallerKind::Anon } if table == "docs"
+        ),
+        "{refused:?}",
+    );
+}
+
 /// A write to a table the kind's copy holds read-only is refused with the
 /// table and the kind, and the signed-in copy holding the privilege applies
 /// it.
