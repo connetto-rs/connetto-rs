@@ -37,7 +37,8 @@ use connetto_core::messages::{
 use connetto_core::messages::{BindDevice, WriterOutcome, writer_bind_message};
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{
-    Backoff, CallerKind, Cursor, Major, PROTOCOL_VERSION, RetryPolicy, SchemaVersion, quote_ident,
+    Backoff, CallerKind, Cursor, DeferredChecks, Major, PROTOCOL_VERSION, RetryPolicy,
+    SchemaVersion, quote_ident,
 };
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use core::time::Duration;
@@ -1236,9 +1237,9 @@ pub(crate) struct ClientConfig {
     shared_layout: Option<Arc<connetto_core::schema::SharedLayout>>,
     shared_tables: HashSet<String>,
     connection_ddl: Option<Arc<str>>,
-    /// What a transaction writing the replica runs before its commit, absent
-    /// when the build declares no deferred constraint trigger.
-    before_commit: Option<Arc<str>>,
+    /// The deferred checks a transaction writing the replica runs before its
+    /// commit.
+    commit_checks: CommitChecks,
     /// The most arguments a function call in the copy's statements passes,
     /// which hardening admits beside its own ceiling.
     function_args: usize,
@@ -1312,7 +1313,7 @@ impl ClientConfig {
             shared_layout: None,
             shared_tables: HashSet::new(),
             connection_ddl: None,
-            before_commit: None,
+            commit_checks: CommitChecks::default(),
             function_args: 0,
             relay_mirror: false,
             standalone: None,
@@ -1351,8 +1352,7 @@ impl ClientConfig {
         }
         self.connection_ddl =
             (!schema.connection_ddl().is_empty()).then(|| Arc::from(schema.connection_ddl()));
-        let before_commit = schema.before_commit();
-        self.before_commit = (!before_commit.is_empty()).then(|| Arc::from(before_commit));
+        self.commit_checks = CommitChecks(schema.deferred_checks().cloned().collect());
         self.function_args = schema.function_args();
         self.unset = schema.unset_settings();
         self.kind = schema.kind();
@@ -3499,7 +3499,7 @@ fn land_peer_entry(
             let _exempt = ExemptWrites::raise(store.write_flags);
             outbox::discard_peer_derived(db, &cx.config.shared_tables, before)?;
         }
-        run_before_commit(db, cx.config.before_commit.as_deref())?;
+        cx.config.commit_checks.run(db)?;
         Ok((rows, position))
     });
     drop(bound);
@@ -4028,27 +4028,31 @@ fn qualify_tier_statement(statement: &str) -> String {
         .expect("SQLite keeps an object's CREATE statement as one of these keywords and its name")
 }
 
-/// The tier's pre-commit statements, each a `DELETE` from the queue its
-/// deferred constraint triggers fill, named into the local tier schema, since
+/// The tier's deferred checks, a query of the queue its triggers fill and
+/// each statement a `DELETE` from it, named into the local tier schema, since
 /// the replica may hold a queue of the same name.
-fn qualify_tier_before_commit(statements: &str) -> Result<String, ClientError> {
-    statements
+fn qualify_tier_checks(checks: &DeferredChecks) -> Result<DeferredChecks, ClientError> {
+    let placed = |statement: &str, keyword: &str| {
+        after_keyword(statement, keyword)
+            .and_then(|pos| in_tier_schema(statement, pos))
+            .ok_or_else(|| {
+                ClientError::Session(format!(
+                    "the local tier runs a statement before its commit that connetto cannot \
+                     place in the tier: {statement}"
+                ))
+            })
+    };
+    let statements = checks
+        .statements()
         .split(';')
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
-        .map(|statement| {
-            after_keyword(statement, "DELETE FROM")
-                .and_then(|pos| in_tier_schema(statement, pos))
-                .map(|qualified| format!("{qualified};"))
-                .ok_or_else(|| {
-                    ClientError::Session(format!(
-                        "the local tier runs a statement before its commit that connetto cannot \
-                         place in the tier: {statement}"
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|statements| statements.join("\n"))
+        .map(|statement| Ok(placed(statement, "DELETE FROM")? + ";"))
+        .collect::<Result<Vec<_>, ClientError>>()?;
+    Ok(DeferredChecks::new(
+        placed(checks.pending(), "SELECT 1 FROM")?,
+        statements.join("\n"),
+    ))
 }
 
 /// A one-column existence probe, for asking whether a row is still covered.
@@ -4141,14 +4145,37 @@ fn merge_clauses(into: &mut HashMap<String, Vec<String>>, from: HashMap<String, 
     }
 }
 
-/// Run the checks the schema's deferred constraint triggers queued in the
-/// open transaction, as PostgreSQL runs them at its commit, failing with the
-/// first violated check's own message.
-fn run_before_commit(
-    db: &mut SqliteConnection,
-    before_commit: Option<&str>,
-) -> diesel::QueryResult<()> {
-    before_commit.map_or(Ok(()), |statements| db.batch_execute(statements))
+/// The deferred checks of every database a transaction on the replica
+/// commits, none when the build declares no deferred constraint trigger.
+#[derive(Clone, Debug, Default)]
+pub struct CommitChecks(Arc<[DeferredChecks]>);
+
+impl CommitChecks {
+    /// Run the checks the open transaction queued, as PostgreSQL runs them at
+    /// its commit. A database whose queue is empty skips its statements,
+    /// whose preparation compiles every check it declares.
+    ///
+    /// # Errors
+    ///
+    /// The first violated check's own message.
+    pub fn run(&self, db: &mut SqliteConnection) -> diesel::QueryResult<()> {
+        use diesel::OptionalExtension as _;
+
+        for checks in self.0.iter() {
+            let queued = diesel::dsl::sql::<diesel::sql_types::Integer>(checks.pending())
+                .get_result::<i32>(db)
+                .optional()?;
+            if queued.is_some() {
+                db.batch_execute(checks.statements())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same checks followed by `added`.
+    fn with(&self, added: DeferredChecks) -> Self {
+        Self(self.0.iter().cloned().chain([added]).collect())
+    }
 }
 
 /// Run `f`, which may write the shared store, in one transaction, a savepoint
@@ -6236,7 +6263,7 @@ where
         config.shared_layout = None;
         config.shared_tables.clear();
         config.connection_ddl = None;
-        config.before_commit = None;
+        config.commit_checks = CommitChecks::default();
         config.kind_roles = None;
         Self::open(&Replica::in_memory(), "", &config, None)
     }
@@ -6567,13 +6594,10 @@ where
         }
         cipher::set_page_cache(&mut self.db, Some(LOCAL_SCHEMA))?;
         if let Some(plan) = &self.config.tier_plan
-            && !plan.before_commit.is_empty()
+            && let Some(checks) = &plan.deferred_checks
         {
-            let tier = qualify_tier_before_commit(&plan.before_commit)?;
-            self.config.before_commit = Some(Arc::from(match &self.config.before_commit {
-                Some(replica) => format!("{replica}\n{tier}"),
-                None => tier,
-            }));
+            self.config.commit_checks =
+                self.config.commit_checks.with(qualify_tier_checks(checks)?);
         }
         self.local_tables = local_tier_tables(&mut self.db)?;
         self.internal_tables.insert(
@@ -11065,13 +11089,13 @@ where
         &self.config.shared_tables
     }
 
-    /// What a transaction writing this replica runs before its commit, absent
-    /// when the build declares no deferred constraint trigger. An embedder
-    /// that commits a write to the replica itself (the relay hub) runs it
-    /// last in that transaction, or the commit fails while a check is queued.
+    /// The deferred checks a transaction writing this replica runs before its
+    /// commit. An embedder that commits a write to the replica itself (the
+    /// relay hub) runs them last in that transaction, or the commit fails
+    /// while a check is queued.
     #[must_use]
-    pub fn before_commit(&self) -> Option<Arc<str>> {
-        self.config.before_commit.clone()
+    pub fn commit_checks(&self) -> CommitChecks {
+        self.config.commit_checks.clone()
     }
 
     /// Who this connection answers its policy views as, which a relay states
@@ -11121,10 +11145,10 @@ where
     where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
-        let before_commit = self.config.before_commit.as_deref();
+        let commit_checks = &self.config.commit_checks;
         store_transaction(&mut self.db, &self.config, |db| {
             let written = f(db)?;
-            run_before_commit(db, before_commit)?;
+            commit_checks.run(db)?;
             Ok(written)
         })
         .map_err(|err| {

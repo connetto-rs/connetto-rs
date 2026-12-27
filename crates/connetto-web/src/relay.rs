@@ -4329,11 +4329,12 @@ where
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
     if staged.is_empty() {
-        let before_commit = worker.before_commit();
+        let commit_checks = worker.commit_checks();
         let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
             // One replay keeps the tab's first-write order across both schemas.
             replay_aborting(conn, &changeset, &|table| replica_schema(&shared, table))?;
-            run_before_commit(conn, before_commit.as_deref())
+            commit_checks
+                .run(conn)
                 .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record_tab_watermark(conn, client_id, seq)?;
             Ok(())
@@ -4410,7 +4411,7 @@ where
     let Ok(seq) = i64::try_from(tab_seq) else {
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
-    let before_commit = worker.before_commit();
+    let commit_checks = worker.commit_checks();
     let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
         let effect = {
             let session_err =
@@ -4420,7 +4421,8 @@ where
                 record.attach_by_name(table).map_err(session_err)?;
             }
             replay_aborting(conn, &physical, &|_| MAIN_SCHEMA)?;
-            run_before_commit(conn, before_commit.as_deref())
+            commit_checks
+                .run(conn)
                 .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record.changeset().map_err(session_err)?
         };
@@ -4641,13 +4643,13 @@ where
         }
         manifests.push(manifest);
     }
-    let before_commit = worker.before_commit();
+    let commit_checks = worker.commit_checks();
     content
         .commit_staged_batch(worker, &manifests, |conn| {
             replay_aborting(conn, changeset, &|table| replica_schema(shared, table)).map_err(
                 |err| StageCommitError::Row(format!("worker replica apply failed: {err}")),
             )?;
-            run_before_commit(conn, before_commit.as_deref()).map_err(|err| {
+            commit_checks.run(conn).map_err(|err| {
                 StageCommitError::Row(format!("worker replica apply failed: {err}"))
             })?;
             record_tab_watermark(conn, client_id, seq)?;
@@ -4659,16 +4661,6 @@ where
                 format!("the worker could not record the staged file: {err}")
             }
         })
-}
-
-/// Run the checks the worker replica's deferred constraint triggers queued
-/// during a tab's mutation, failing with a violated check's own message,
-/// which rejects the mutation back to the tab.
-fn run_before_commit(
-    conn: &mut SqliteConnection,
-    before_commit: Option<&str>,
-) -> diesel::QueryResult<()> {
-    before_commit.map_or(Ok(()), |statements| conn.batch_execute(statements))
 }
 
 /// Answer a mutation with a refusal the tab can surface.
@@ -9918,7 +9910,12 @@ mod tests {
                             ["barriers", "checks"]
                                 .map(|table| ("main".to_owned(), table.to_owned())),
                         )
-                        .with_before_commit("DELETE FROM checks;"),
+                        .with_deferred_checks(Some(
+                            connetto_core::DeferredChecks::new(
+                                "SELECT 1 FROM checks LIMIT 1",
+                                "DELETE FROM checks;",
+                            ),
+                        )),
                         None::<&str>,
                     )
                     .expect("the source declares major 1"),
