@@ -27,15 +27,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use connetto_core::PROTOCOL_VERSION;
 use connetto_core::SessionId;
-use connetto_core::auth::Principal;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, Grant, Handshake, SUBSCRIPTION_REFUSED, Subscribe,
     SubscriptionShape, SubscriptionSpec, subscription_refused_shape,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_schema::authz_account_operation::AccountOperation;
 use connetto_schema::{account_events, platform_user_blocks};
 use connetto_server::audit::{AUTH_OP_TYPE, AuthOp, pg_audit_hook};
@@ -43,12 +42,10 @@ use connetto_server::defaults::auth_events;
 use connetto_server::{
     AbuseConfig, AbuseLimits, BanFuture, BannedSessions, ConnectionLimits, Crossing, Enforcement,
     EnforcementFuture, EnforcementPolicy, LoopbackTransport, ManagerBuilder, Materializer, NewBan,
-    NoConnector, PageSpec, PersonLimits, RequestGuard, SessionManager, SnapshotEstimate,
-    SnapshotPage, SnapshotSource, ThrottleConfig, TierLimits, loopback, pg_ban_store,
-    pg_write_target,
+    NoConnector, PersonLimits, RequestGuard, SessionManager, ThrottleConfig, TierLimits, loopback,
+    pg_ban_store, pg_write_target,
 };
 use connetto_test_harness::change_feed::ChangeFeed;
-use connetto_test_harness::wire_tables::orders_table;
 use connetto_test_harness::{
     ConnettoDefaults, Fixture, RosterAuth, RowValue, WITHHELD_ID, insert_changeset,
 };
@@ -56,10 +53,11 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::backend::Pg18;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 use tokio::sync::watch;
+
+use super::throttle::SeedSnapshot;
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -70,63 +68,8 @@ const GHOST: &str = "SELECT * FROM nosuch WHERE quantity > 0";
 const WINDOW: Duration = Duration::from_secs(300);
 /// How long a test waits for work that rides a spawned task.
 const SETTLE: Duration = Duration::from_secs(5);
+/// The share key of the fixture's first link, which the revocation test revokes.
 const REVOKED_KEY: &str = super::share_link_fixture::FIRST;
-
-struct KeyedSnapshot;
-
-impl SnapshotSource for KeyedSnapshot {
-    type Error = std::convert::Infallible;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the trait method is async and this body finishes without awaiting"
-    )]
-    async fn estimate(
-        &self,
-        _select_sql: &str,
-        _binds: &[subql::backend::Value<subql::backend::Postgres>],
-        _caller: &Principal,
-    ) -> Result<SnapshotEstimate, Self::Error> {
-        Ok(SnapshotEstimate {
-            rows: 0.0,
-            width: 0,
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the trait method is async and this body finishes without awaiting"
-    )]
-    async fn snapshot_page(
-        &self,
-        _select_sql: &str,
-        _binds: &[subql::backend::Value<subql::backend::Postgres>],
-        _caller: &Principal,
-        _page: &PageSpec,
-    ) -> Result<SnapshotPage, Self::Error> {
-        let table = orders_table();
-        let insert = Insert::<_, String, Vec<u8>>::from(table)
-            .set(0, Value::Integer(1))
-            .expect("set id")
-            .set(1, Value::Real(1.0))
-            .expect("set price")
-            .set(2, Value::Integer(3))
-            .expect("set quantity")
-            .set(3, Value::Text("seed".to_owned()))
-            .expect("set status");
-        Ok(SnapshotPage {
-            patchset: PatchSet::<SimpleTable, String, Vec<u8>>::new()
-                .insert(insert)
-                .build(),
-            cursor: Cursor::new(Vec::new()),
-            next: None,
-            filled: false,
-            widest_row: 0,
-            rows: 0,
-            bytes: 0,
-        })
-    }
-}
 
 /// Withholds every row from every reader and refuses every write, which is the
 /// two shapes a policy denial takes.
@@ -253,7 +196,7 @@ fn manager<A>(
     fixture: &Fixture,
     auth: A,
     guard: &Arc<RequestGuard>,
-) -> Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>
+) -> Arc<SessionManager<SeedSnapshot, A, ConnettoDefaults>>
 where
     A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
@@ -262,7 +205,7 @@ where
         Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
-        KeyedSnapshot,
+        SeedSnapshot,
         auth,
         Arc::new(TestGrantChecker),
         NoConnector,
@@ -291,7 +234,7 @@ struct Live {
 
 /// Open a connection presenting `grants`, expecting the handshake to succeed.
 async fn connect<A>(
-    manager: &Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>,
+    manager: &Arc<SessionManager<SeedSnapshot, A, ConnettoDefaults>>,
     client_id: &str,
     grants: &[&str],
 ) -> Live
@@ -328,7 +271,7 @@ where
 /// what a banned caller sees and what a caller whose subscription failed sees,
 /// so neither learns which happened.
 async fn handshake_accepted<A>(
-    manager: &Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>,
+    manager: &Arc<SessionManager<SeedSnapshot, A, ConnettoDefaults>>,
     client_id: &str,
     grants: &[&str],
 ) -> bool
@@ -421,7 +364,7 @@ async fn probe(client: &mut LoopbackTransport, sub_id: &str) {
 ///
 /// Every test here either has its handshake refused, or probes a table that
 /// does not resolve and is refused before any row moves, or takes a snapshot
-/// from the `KeyedSnapshot` stub, and connetto routes a snapshot through the
+/// from the `SeedSnapshot` stub, and connetto routes a snapshot through the
 /// database rather than through the policy. The one test that dispatches a
 /// change installs `DenyAll` instead, because a filtered read is what it is
 /// about. So the roster grants nobody, and `granting_nobody` is greppable as

@@ -29,8 +29,8 @@ wasm_bindgen_test_configure!(run_in_dedicated_worker);
 const DB_NAME: &str = "opfs-trim.sqlite";
 /// Local rows sized so the growth spans several hundred pages. The payload
 /// rides `photos.content_id`, since the policy pins `owner_id` to the caller.
-const ROWS: usize = 400;
-const PAYLOAD_BYTES: usize = 12_000;
+const ROWS: usize = 16;
+const PAYLOAD_BYTES: usize = 300_000;
 
 /// A fixed key for this suite. What is under test is the pass, not the codec.
 fn replica_key() -> ReplicaKey {
@@ -132,6 +132,7 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
     for (subscription, query) in [
         ("trim-users", "SELECT * FROM users"),
         ("trim-resources", "SELECT * FROM resources"),
+        ("trim-user-grants", "SELECT * FROM user_grants"),
     ] {
         conn.subscribe(subscription, query)
             .await

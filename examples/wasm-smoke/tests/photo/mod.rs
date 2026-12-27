@@ -113,6 +113,7 @@ pub async fn connect_tab(
     for (subscription, query) in [
         ("photo-users", "SELECT * FROM users"),
         ("photo-resources", "SELECT * FROM resources"),
+        ("photo-user-grants", "SELECT * FROM user_grants"),
     ] {
         conn.subscribe(subscription, query)
             .await
