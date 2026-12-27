@@ -8,8 +8,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use connetto_core::Major;
 use connetto_core::sql::quote_ident;
-use connetto_core::{CallerKind, Major};
 use diesel::connection::SimpleConnection;
 use diesel::{ConnectionResult, PgConnection, RunQueryDsl};
 use pg_diesel::PgDieselDatabase;
@@ -53,8 +53,8 @@ pub struct ServerStep<'a> {
 pub struct StepReport {
     /// What both builds read.
     pub artifact: Artifact,
-    /// What the replicas drop, downgrade or leave to the server, in the order
-    /// pg2sqlite met it, each once across the kinds' copies.
+    /// What the replica drops, downgrades or leaves to the server, in the
+    /// order pg2sqlite met it.
     pub warnings: Vec<TranslationWarning>,
 }
 
@@ -165,17 +165,16 @@ impl<'a> ServerStep<'a> {
         let catalog = artifact::encode(&rows);
         require_tables(rows, &served)?;
         let batch = without_roles(&batch);
-        let roles = CallerKind::ALL.map(|kind| documents.kind_roles.role(kind));
-        let mut translate = |options: &_| -> Result<Vec<Translation>, SchemaError> {
+        let mut translate = |options: &_| -> Result<Translation, SchemaError> {
             cluster.in_database(|connection| {
                 batch
                     .on_server(&mut Server::new(connection, self.schemas.iter().copied()))
-                    .translate_with_manifest_as(options, roles)
+                    .translate_with_manifest(options)
                     .map_err(|err| SchemaError::Translate(err.to_string()))
             })
         };
-        let translations = translate(&options)?;
-        let shared_translations = if shared.is_empty() {
+        let translation = translate(&options)?;
+        let shared_translation = if shared.is_empty() {
             None
         } else {
             Some(translate(&options.with_attached_tables(
@@ -194,8 +193,8 @@ impl<'a> ServerStep<'a> {
             documents,
             &shared,
             tier.as_ref().map(|(_, translated)| translated),
-            translations,
-            shared_translations,
+            translation,
+            shared_translation,
         )?;
         self.acknowledged
             .unwrap_or(const { &Acknowledgements::new() })

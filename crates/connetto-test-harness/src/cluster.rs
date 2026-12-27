@@ -127,20 +127,7 @@ pub fn artifact_acknowledging<D: ConnettoSchema>(
 /// When the step refuses the documents, and as [`artifact_over`].
 #[must_use]
 pub fn bundle(documents: Documents<'_>) -> SchemaBundle {
-    client_bundle(documents, &[], &Acknowledgements::new())
-}
-
-/// As [`bundle`], accepting the warnings `acknowledged` names.
-///
-/// # Panics
-///
-/// As [`bundle`].
-#[must_use]
-pub fn bundle_acknowledging(
-    documents: Documents<'_>,
-    acknowledged: &Acknowledgements,
-) -> SchemaBundle {
-    client_bundle(documents, &[], acknowledged)
+    client_bundle(documents, &[])
 }
 
 /// As [`bundle`], placing the tables `shared` names in the store every account
@@ -151,16 +138,13 @@ pub fn bundle_acknowledging(
 /// As [`bundle`].
 #[must_use]
 pub fn bundle_sharing(documents: Documents<'_>, shared: &[&str]) -> SchemaBundle {
-    client_bundle(documents, shared, &Acknowledgements::new())
+    client_bundle(documents, shared)
 }
 
-fn client_bundle(
-    documents: Documents<'_>,
-    shared: &[&str],
-    acknowledged: &Acknowledgements,
-) -> SchemaBundle {
+fn client_bundle(documents: Documents<'_>, shared: &[&str]) -> SchemaBundle {
+    let none = Acknowledgements::new();
     let (artifact, _) =
-        shared_artifact::<ConnettoDefaults>(documents, &DEFAULT_SCHEMAS, shared, acknowledged)
+        shared_artifact::<ConnettoDefaults>(documents, &DEFAULT_SCHEMAS, shared, &none)
             .unwrap_or_else(|refusal| panic!("the documents translate: {refusal}"));
     artifact.bundle().clone()
 }

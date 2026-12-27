@@ -566,7 +566,7 @@ where
     }
 
     /// Sign in with a credential the caller already holds, moving the build
-    /// to the signed-in stage, whose replica is the signed-in copy.
+    /// to the signed-in stage, whose replica acts as the signed-in kind.
     ///
     /// The platform layers fork the provider sign-in into their own stores
     /// before reaching this builder, and hand the result here as a held
@@ -675,7 +675,7 @@ where
     }
 
     /// Boot from `snapshot` with no server, moving the build to the
-    /// standalone stage, whose replica is the signed-in copy acting as the
+    /// standalone stage, whose replica acts as the signed-in kind under the
     /// snapshot's identity (R121).
     ///
     /// The dialer is never called. The shared store is off, its tables
@@ -970,7 +970,7 @@ where
         );
         let config = fold_config_aspects(config, base.share_keys)
             .with_optional_content_hooks(base.content_hooks)
-            .with_standalone(seed, &base.schema);
+            .with_standalone(seed);
         Ok((base.schema, config))
     }
 }

@@ -19,9 +19,8 @@ use diesel::SqliteConnection;
 use diesel::connection::SimpleConnection as _;
 use diesel::prelude::*;
 use diesel_sqlite_session::{ApplyFlags, ConflictAction, ConflictType, SqliteSessionExt as _};
-use pg2sqlite_runtime::statement_refusals::StatementRefusals;
 
-use crate::authorizer::{JudgedAs, Refusals};
+use crate::authorizer::{ActingRole, JudgedAs};
 use crate::builder::REPLICA_PREFIX;
 use crate::caller_binding::AuthorBinding;
 use crate::{
@@ -87,9 +86,6 @@ pub struct Colleague {
     kind: CallerKind,
 }
 
-pub(crate) const COLLEAGUE_KINDS: [CallerKind; 2] =
-    [CallerKind::Authenticated, CallerKind::BotInstallation];
-
 impl Colleague {
     /// A person with unrestricted bot-list visibility.
     #[must_use]
@@ -153,7 +149,7 @@ where
     where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
-        let unrefused = Arc::new(Refusals::new(StatementRefusals::default()));
+        let unrefused = self.connection.acting.unrefused();
         self.connection
             .write_judged(&unrefused, None, None, write)?
             .map_err(ClientError::Db)
@@ -356,20 +352,20 @@ where
         if !self.is_standalone() {
             return Err(ClientError::Standalone(StandaloneRefusal::NotStandalone));
         }
-        let refusals = self.colleague_refusals(colleague.kind)?;
+        let role = self.colleague_role(colleague.kind)?;
         self.write_judged(
-            &refusals,
+            &role,
             Some(&colleague.caller),
             Some(&colleague.bot_list),
             write,
         )?
         .map_err(|err| {
-            crate::privilege_refusal(&refusals, colleague.kind, &err)
+            crate::privilege_refusal(&role.refusals, colleague.kind, &err)
                 .unwrap_or(ClientError::Db(err))
         })
     }
 
-    /// Run `write` as one transaction judged by `refusals`, row-level security
+    /// Run `write` as one transaction acting as `role`, row-level security
     /// lifted, the caller functions answering `caller` and `bot_list` until it
     /// ends. The inner error is what `write` or a trigger refuses, with the
     /// transaction rolled back.
@@ -379,7 +375,7 @@ where
     /// [`ClientError`] when the caller functions cannot be bound.
     fn write_judged<O, F>(
         &mut self,
-        refusals: &Arc<Refusals>,
+        role: &ActingRole,
         caller: Option<&rosetta_uuid::Uuid>,
         bot_list: Option<&str>,
         write: F,
@@ -392,10 +388,10 @@ where
         let judged = JudgedAs::new(
             &mut self.db,
             &self.schema_open,
-            refusals,
-            &self.refusals,
+            role,
+            &self.acting,
             &self.read_capture,
-        );
+        )?;
         let bound = AuthorBinding::new(
             &mut *judged.db,
             caller,
@@ -412,26 +408,18 @@ where
         }))
     }
 
-    /// The refusals judging a statement of a `kind` colleague, the replica's own
-    /// for its own kind.
-    fn colleague_refusals(&mut self, kind: CallerKind) -> Result<Arc<Refusals>, ClientError> {
+    /// The role a `kind` colleague acts as, the replica's own for its own
+    /// kind.
+    fn colleague_role(&mut self, kind: CallerKind) -> Result<ActingRole, ClientError> {
         if kind == self.config.kind {
-            return Ok(Arc::clone(&self.refusals));
+            return Ok(self.acting.clone());
         }
-        if let Some(refusals) = self.colleague_refusals.get(&kind) {
-            return Ok(Arc::clone(refusals));
+        if let Some(role) = self.colleague_roles.get(&kind) {
+            return Ok(role.clone());
         }
-        let (role, ddl) = self.config.colleague_ddl.get(&kind).ok_or_else(|| {
-            ClientError::Session(format!("no {kind:?} copy to judge a colleague by"))
-        })?;
-        let refusals = Arc::new(crate::authorizer::colleague_refusals(
-            &mut self.db,
-            role.as_deref(),
-            ddl,
-            &self.config.sql_functions,
-        )?);
-        self.colleague_refusals.insert(kind, Arc::clone(&refusals));
-        Ok(refusals)
+        let role = ActingRole::load(&mut self.db, self.config.role_of(kind))?;
+        self.colleague_roles.insert(kind, role.clone());
+        Ok(role)
     }
 
     /// Run `write` as [`Self::write_as`] runs it, with the changeset of what

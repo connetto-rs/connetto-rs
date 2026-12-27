@@ -21,12 +21,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use connetto_demo_deployment::{ACKNOWLEDGED_TABLES, ARTIFACT_KEY, CLIENT_BUILDS, ClientBuild};
+use connetto_demo_deployment::{ARTIFACT_KEY, CLIENT_BUILDS, ClientBuild};
 use connetto_demo_tools::artifacts;
 use connetto_server::served::DEFAULT_SCHEMAS;
 use connetto_test_harness::stack::{DEMO_DEPLOYMENT, repo_path};
 use connetto_test_harness::{ConnettoDefaults, OWNER, run_step};
-use connetto_translate::{Acknowledgements, Documents, ServerStep, TierSource, WarningPlace};
+use connetto_translate::{Acknowledgements, Documents, ServerStep, TierSource};
 
 const USAGE: &str = "demo-schema artifacts\ndemo-schema fetch\ndemo-schema export-tier --schema <schema.sql> --tier <tier.sql> --dir <tier_history> [--check]";
 
@@ -46,10 +46,7 @@ fn write_artifacts() -> Result<()> {
     )
     .with_core(connetto_schema::SQL);
     let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents)?;
-    let acknowledged = ACKNOWLEDGED_TABLES.into_iter().fold(
-        Acknowledgements::new().with_core(),
-        |acknowledged, (table, reason)| acknowledged.with(WarningPlace::table(table), reason),
-    );
+    let acknowledged = Acknowledgements::new().with_core();
     let directory = artifact_directory()?;
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("creating {}", directory.display()))?;

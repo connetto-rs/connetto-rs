@@ -181,8 +181,8 @@ fn a_read_artifact_holds_the_bundle_the_sql_and_the_owned_catalog() {
         cap_policies(SCHEMA, POLICIES).expect("the cap is generated")
     );
     assert!(artifact.tier_exports().is_empty());
-    let signed_in = artifact.bundle().copy(CallerKind::Authenticated);
-    assert!(signed_in.tables().iter().any(|table| table == "notes"));
+    let replica = artifact.bundle().replica();
+    assert!(replica.tables().iter().any(|table| table == "notes"));
 
     let owners = owners(&artifact);
     let names: Vec<&str> = owners.iter().map(|(table, _)| table.as_str()).collect();
@@ -223,7 +223,7 @@ fn the_shared_placement_and_the_tier_leave_the_version_alone() {
 
     assert_eq!(artifact.version(), plain.version());
     let bundle = artifact.bundle();
-    let copy = bundle.copy(CallerKind::Authenticated);
+    let copy = bundle.replica();
     assert_eq!(copy.shared_tables(), ["words"]);
     assert!(copy.shared_layout().is_some());
     assert_eq!(
@@ -688,9 +688,13 @@ fn a_history_that_does_not_load_refuses_the_step() {
 /// What `copy` creates, in order, each table with its columns and their types.
 ///
 /// PostgreSQL stores an expression under its own spelling, so the text of two
-/// equal policies may differ.
+/// equal policies may differ. The role tests nest past the parser's default
+/// limit.
 fn objects(copy: &ReplicaCopy) -> Vec<String> {
-    Parser::parse_sql(&SQLiteDialect {}, copy.replica_ddl())
+    Parser::new(&SQLiteDialect {})
+        .with_recursion_limit(200)
+        .try_with_sql(copy.replica_ddl())
+        .and_then(|mut parser| parser.parse_statements())
         .expect("the replica parses")
         .iter()
         .map(|statement| match statement {
@@ -734,23 +738,18 @@ fn the_demo_deployment_translates_as_it_does_without_a_server() {
         &cap,
     ]
     .join(";\n");
-    let acknowledged = Acknowledgements::new().with_core().with(
-        WarningPlace::table("team_notes"),
-        "an anonymous caller reads none",
-    );
+    let acknowledged = Acknowledgements::new().with_core();
     let schemas = ["public", "authz", "authz_private", "authz_write"];
     let step = ServerStep::new(documents, &applied, "postgres", &schemas)
         .with_acknowledgements(&acknowledged);
     let artifact = server.run(step).expect("the step runs").artifact;
     let local = translate(documents).expect("the documents translate");
-    for kind in CallerKind::ALL {
-        let (stepped, plain) = (artifact.bundle().copy(kind), local.copy(kind));
-        assert_eq!(objects(stepped), objects(plain), "{kind}");
-        assert_eq!(stepped.tables(), plain.tables(), "{kind}");
-        assert_eq!(stepped.policy_tables(), plain.policy_tables(), "{kind}");
-        assert_eq!(stepped.policy_views(), plain.policy_views(), "{kind}");
-        assert_eq!(stepped.helper_tables(), plain.helper_tables(), "{kind}");
-    }
+    let (stepped, plain) = (artifact.bundle().replica(), local.replica());
+    assert_eq!(objects(stepped), objects(plain));
+    assert_eq!(stepped.tables(), plain.tables());
+    assert_eq!(stepped.policy_tables(), plain.policy_tables());
+    assert_eq!(stepped.policy_views(), plain.policy_views());
+    assert_eq!(stepped.helper_tables(), plain.helper_tables());
     server.assert_left_as_found();
 }
 

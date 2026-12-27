@@ -855,6 +855,40 @@ fn a_colleague_writes_what_its_own_kind_may_write() {
     assert_eq!((notes, memos), (vec![1], vec![2]));
 }
 
+/// A colleague is refused a write to a table its kind holds no grant on at
+/// all, while the replica's own kind writes it.
+#[test]
+fn a_colleague_is_refused_a_table_its_kind_may_not_read() {
+    let roles = format!(
+        "{}\nREVOKE ALL ON notes FROM bot_installation;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    let mut connection = open_empty(SyncSchema::new(connetto_test_harness::bundle(
+        connetto_translate::Documents::new(
+            "-- connetto:major 1\nCREATE TABLE notes (id BIGINT PRIMARY KEY);",
+            "",
+            &roles,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+    )));
+    let app = Colleague::app(
+        &connetto_test_harness::ids::user("app-7"),
+        &BotList::new([("notes".to_owned(), Verb::Update)]),
+    );
+    let refused = connection.write_as(&app, |connection| insert_note(connection, 1));
+    assert!(
+        matches!(
+            &refused,
+            Err(ClientError::NotGranted { table, kind: connetto_core::CallerKind::BotInstallation })
+                if table == "notes"
+        ),
+        "an installation holds no grant on notes: {refused:?}"
+    );
+    connection
+        .write(|connection| insert_note(connection, 1))
+        .expect("the replica's own kind may write notes");
+}
+
 /// A colleague's read is judged by the grants of its own kind too, inside
 /// the call only.
 #[test]

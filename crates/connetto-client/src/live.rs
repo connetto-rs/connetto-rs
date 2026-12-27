@@ -1733,8 +1733,6 @@ where
         }
         let (sql, binds) = render_query(&build())?;
         let query = SubscriptionSpec::new(sql).with_binds(binds);
-        // Refused before the first local read, which the replica would fail
-        // on a table this kind's copy lacks.
         let tables = WatchedTables::of(&mut state.conn, &query)?;
         let seq = self.shared.next_live.fetch_add(1, Ordering::Relaxed);
         let sub_id = format!("live-{seq}");
@@ -2459,7 +2457,7 @@ where
 
     /// Run a closure against the shared connection, for one-off diesel reads
     /// and connetto's own calls. Writes go through [`write`](Self::write),
-    /// which names what the kind's copy refused.
+    /// which names what the kind may not write.
     ///
     /// # Errors
     ///
@@ -2488,8 +2486,7 @@ where
     ///
     /// [`ClientError::Locked`] while the gate is locked, and `f` does not run.
     /// Otherwise what [`ConnettoConnection::write`] answers,
-    /// [`ClientError::NotGranted`] for a privilege the kind's copy lacks among
-    /// them.
+    /// [`ClientError::NotGranted`] for a privilege the kind lacks among them.
     pub async fn write<F, O>(&self, f: F) -> Result<O, ClientError>
     where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,

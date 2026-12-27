@@ -197,8 +197,8 @@ where
         }
     }
 
-    /// Sign in, moving the build to the signed-in stage, whose replica is the
-    /// signed-in copy.
+    /// Sign in, moving the build to the signed-in stage, whose replica acts as
+    /// the signed-in kind.
     ///
     /// A bare [`Auth`](crate::Auth) does not compile here, because natively a
     /// credential needs a store and the platform fork states one.

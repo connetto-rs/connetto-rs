@@ -42,6 +42,7 @@ use connetto_core::{
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use core::time::Duration;
 use diesel::connection::SimpleConnection;
+use diesel::connection::TransactionManager as _;
 use diesel::connection::{
     AnsiTransactionManager, CacheSize, ConnectionSealed, DefaultLoadingMode, Instrumentation,
     LoadConnection,
@@ -949,13 +950,12 @@ pub struct PolicyTables {
     facts: Arc<CopyFacts>,
 }
 
-/// What a kind's copy says about its policy helpers and the columns the kind
-/// may insert.
+/// The replica's policy helpers and the columns the connection's kind may
+/// insert.
 #[derive(Debug, Default)]
 struct CopyFacts {
-    /// Each policy helper the copy's views call, by name, with the body it
-    /// runs.
-    helpers: Vec<(String, String)>,
+    /// Each policy helper the copy's views call.
+    helpers: Vec<connetto_core::schema::HelperFunction<String>>,
     /// Per lowercased logical table, the columns the kind may `INSERT` into,
     /// for each table where that is not every column.
     #[cfg(feature = "peer")]
@@ -1231,10 +1231,6 @@ pub(crate) struct ClientConfig {
     /// trigger, so every write is final, and a reset applies the seed again
     /// (R121).
     standalone: Option<Arc<[u8]>>,
-    /// The replica DDL of each colleague kind a standalone replica's own kind
-    /// is not, whose refusals judge a colleague of that kind, with the role
-    /// the kind acts as.
-    colleague_ddl: HashMap<CallerKind, (Option<Arc<str>>, Arc<str>)>,
     /// The content layer's hooks for its unsent files: an old major's across
     /// a rebuild and its drain (R31), and every one for the unsynced
     /// snapshot. A build that attaches no content uses
@@ -1246,18 +1242,23 @@ pub(crate) struct ClientConfig {
     /// Which caller settings the deployment's policies may find unset, from
     /// the storage schema, deciding what an absent identity renders as.
     unset: connetto_core::auth::UnsetSettings,
-    /// The kind whose copy this connection opened (R108).
+    /// The kind this connection acts as (R108).
     kind: CallerKind,
-    /// The role `kind` acts as, whose refusals the replica records, `None`
-    /// for a bundle naming no roles, whose replica refuses no statement.
-    role: Option<Arc<str>>,
-    /// The tables another kind's copy carries and this kind's lacks, keyed
-    /// lowercased, each with its source name. A subscription reading one is
-    /// refused here, since the server would refuse it too.
-    withheld: HashMap<String, String>,
+    /// The role each kind acts as, `None` for a bundle naming no roles, whose
+    /// replica refuses no statement.
+    kind_roles: Option<connetto_core::KindRoles>,
+    /// The columns the translation adds to tables, which no upload carries.
+    markers: Arc<[String]>,
 }
 
 impl ClientConfig {
+    /// The role `kind` acts as, `None` for a bundle naming no roles.
+    fn role_of(&self, kind: CallerKind) -> Option<Arc<str>> {
+        self.kind_roles
+            .as_ref()
+            .map(|roles| roles.shared_role(kind))
+    }
+
     fn helper_tables(&self) -> &[(String, String)] {
         self.shared_layout.as_deref().map_or(
             self.policy_tables.helper_tables.as_slice(),
@@ -1296,13 +1297,12 @@ impl ClientConfig {
             function_args: 0,
             relay_mirror: false,
             standalone: None,
-            colleague_ddl: HashMap::new(),
             content_hooks: ContentHooks::NONE,
             tier_plan: None,
             unset: connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
             kind: CallerKind::Anon,
-            role: None,
-            withheld: HashMap::new(),
+            kind_roles: None,
+            markers: Arc::default(),
         }
     }
 
@@ -1337,8 +1337,8 @@ impl ClientConfig {
         self.function_args = schema.function_args();
         self.unset = schema.unset_settings();
         self.kind = schema.kind();
-        self.role = schema.role_of(schema.kind());
-        self.withheld = schema.withheld_tables();
+        self.kind_roles = schema.kind_roles().cloned();
+        self.markers = schema.markers().into();
         self
     }
 
@@ -1386,21 +1386,10 @@ impl ClientConfig {
         self
     }
 
-    /// Mark the connection as a standalone replica of `schema` booted from
-    /// `seed` (R121).
+    /// Mark the connection as a standalone replica booted from `seed` (R121).
     #[must_use]
-    pub(crate) fn with_standalone(mut self, seed: Vec<u8>, schema: &SyncSchema) -> Self {
+    pub(crate) fn with_standalone(mut self, seed: Vec<u8>) -> Self {
         self.standalone = Some(seed.into());
-        self.colleague_ddl = standalone::COLLEAGUE_KINDS
-            .into_iter()
-            .filter(|kind| *kind != schema.kind())
-            .map(|kind| {
-                (
-                    kind,
-                    (schema.role_of(kind), Arc::from(schema.replica_ddl_of(kind))),
-                )
-            })
-            .collect();
         self
     }
 
@@ -3440,7 +3429,7 @@ fn land_peer_entry(
         subjects,
     )?;
     let mut refusal = None;
-    let tx = bound.db.transaction::<_, ClientError, _>(|db| {
+    let tx = store_transaction::<_, ClientError>(bound.db, cx.config, |db| {
         let before = outbox::latest(db)?;
         let rows = match peer::apply_ops(db, diff.iter(), cx)? {
             Ok(rows) => rows,
@@ -4125,16 +4114,26 @@ fn run_before_commit(
     before_commit.map_or(Ok(()), |statements| db.batch_execute(statements))
 }
 
-/// Run `f` as a pass that deletes rows, in a transaction opened
-/// `BEGIN IMMEDIATE` when `config` shares tables, so the other identities'
-/// interest and spare rows it reads stay as read until it commits: a write
-/// another identity commits first is spared, and one after waits (R11).
-fn deleting_transaction<T>(
+/// Run `f`, which may write the shared store, in one transaction, a savepoint
+/// when one is already open.
+///
+/// It opens `BEGIN IMMEDIATE` when `config` shares tables, so it waits for
+/// another identity's writer. SQLite never waits for a transaction that read
+/// the store before its first write there, and fails it with `database is
+/// locked`. What `f` reads of the other identities stays as read until it
+/// commits (R11).
+fn store_transaction<T, E>(
     db: &mut SqliteConnection,
     config: &ClientConfig,
-    f: impl FnOnce(&mut SqliteConnection) -> Result<T, ClientError>,
-) -> Result<T, ClientError> {
-    if config.shared_tables.is_empty() {
+    f: impl FnOnce(&mut SqliteConnection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<diesel::result::Error>,
+{
+    let open = AnsiTransactionManager::transaction_manager_status_mut(db)
+        .transaction_depth()?
+        .is_some();
+    if open || config.shared_tables.is_empty() {
         db.transaction(f)
     } else {
         db.immediate_transaction(f)
@@ -5741,12 +5740,12 @@ pub struct ConnettoConnection<T: Transport> {
     schema_open: Arc<AtomicBool>,
     /// The relations the connection's authorizer records a statement reading.
     read_capture: authorizer::ReadCapture,
-    /// The writes and the reads the connection's role may not make, which the
+    /// The role the connection acts as, whose refused statements the
     /// authorizer denies while SQLite prepares them.
-    refusals: Arc<authorizer::Refusals>,
-    /// What each colleague kind may not write or read on a standalone replica,
-    /// read from its copy the first time a colleague of it writes.
-    colleague_refusals: HashMap<CallerKind, Arc<authorizer::Refusals>>,
+    acting: authorizer::ActingRole,
+    /// The role of each colleague kind on a standalone replica, loaded the
+    /// first time a colleague of it writes.
+    colleague_roles: HashMap<CallerKind, authorizer::ActingRole>,
     /// Names of tables whose rows changed since the last drain, from the
     /// connection's update hook (local writes and server patches alike).
     changed: Arc<Mutex<TablesBySchema>>,
@@ -5979,6 +5978,7 @@ fn install_storage_layout(
         db.batch_execute(ddl)?;
     }
     install_helper_tables(db, config.helper_tables())?;
+    outbox::install_markers(db, &config.markers)?;
     if config.shared_layout.is_some() {
         check_recorded_tables(db, SHARED_SCHEMA, &config.unrecorded_tables)?;
     }
@@ -6202,7 +6202,7 @@ where
         config.shared_tables.clear();
         config.connection_ddl = None;
         config.before_commit = None;
-        config.role = None;
+        config.kind_roles = None;
         Self::open(&Replica::in_memory(), "", &config, None)
     }
 
@@ -6274,6 +6274,8 @@ where
         // A person carries the wildcard, and a bot login reads its list here (R99).
         register_bot_list(&mut db, Some(connetto_core::BOT_LIST_WILDCARD.to_owned()))?;
         register_unbound_settings(&mut db)?;
+        let role = config.role_of(config.kind);
+        connetto_core::schema::register_acting_role(&mut db, role.as_deref())?;
         let (prior, reset_resume) = install_replica_schema(&mut db, replica, boot, config)?;
         let resume = if reset_resume { None } else { resume };
         // An explicit resume cursor wins. Otherwise the replica remembers
@@ -6321,9 +6323,9 @@ where
             }
         }
         let schema_open = Arc::new(AtomicBool::new(false));
-        let refusals = Arc::new(authorizer::own_refusals(&mut db, config.role.as_deref())?);
+        let acting = authorizer::ActingRole::load(&mut db, role)?;
         let read_capture = authorizer::ReadCapture::default();
-        authorizer::install(&mut db, &schema_open, &refusals, &read_capture);
+        authorizer::install(&mut db, &schema_open, &acting.refusals, &read_capture);
         let unsynced_moved = Arc::new(AtomicBool::new(true));
         let outbox_tables = ["_connetto_pending", "_connetto_acked"]
             .into_iter()
@@ -6403,8 +6405,8 @@ where
             write_flags,
             schema_open,
             read_capture,
-            refusals,
-            colleague_refusals: HashMap::new(),
+            acting,
+            colleague_roles: HashMap::new(),
             changed,
             internal_tables,
             unsynced_moved,
@@ -7639,7 +7641,7 @@ where
         let seq = i64::try_from(seq).unwrap_or(i64::MAX);
         let _exempt = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        let settled = self.db.transaction::<_, ClientError, _>(|db| {
+        let settled = store_transaction::<_, ClientError>(&mut self.db, config, |db| {
             let settled = match peer::state_of(db, author, seq)? {
                 // A record with no stored entry still moves, as R77 left it.
                 Some(peer::HeldState::Provisional) | None => {
@@ -9346,7 +9348,7 @@ where
     fn retire_number(&mut self, number: WriterRef) -> Result<(), ClientError> {
         let secret = self.writers.get(&number).and_then(|queue| queue.secret);
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<_, ClientError, _>(|database| {
+        store_transaction::<_, ClientError>(&mut self.db, &self.config, |database| {
             persist_retire(database, &number, secret.as_ref())?;
             derived::drop_writer(database, &self.config.shared_tables, &writer_id(&number))?;
             drop_writer_state(database, &number)
@@ -11084,7 +11086,7 @@ where
     /// The application's local connection, for ordinary diesel reads. Writes
     /// here are captured for upload on the next [`push`](Self::push), and
     /// [`write`](Self::write) is the one to make them through, since it names
-    /// what the kind's copy refused and runs the checks of the schema's
+    /// what the kind may not write and runs the checks of the schema's
     /// deferred constraint triggers, without which a write firing one fails
     /// at its commit with `FOREIGN KEY constraint failed`. `CREATE`, `ALTER`
     /// and `DROP` of a synced table are refused here and go through
@@ -11100,8 +11102,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`ClientError::NotGranted`] with this connection's kind when the
-    /// kind's copy refused the write for a privilege it lacks on a table (R108),
+    /// [`ClientError::NotGranted`] with this connection's kind when the write
+    /// needs a privilege the kind lacks on a table (R108),
     /// and [`ClientError::Db`] for every other failure, a policy refusal or a
     /// deferred check included. The transaction is rolled back either way.
     pub fn write<O, F>(&mut self, f: F) -> Result<O, ClientError>
@@ -11109,16 +11111,15 @@ where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
         let before_commit = self.config.before_commit.as_deref();
-        self.db
-            .transaction(|db| {
-                let written = f(db)?;
-                run_before_commit(db, before_commit)?;
-                Ok(written)
-            })
-            .map_err(|err| {
-                privilege_refusal(&self.refusals, self.config.kind, &err)
-                    .unwrap_or(ClientError::Db(err))
-            })
+        store_transaction(&mut self.db, &self.config, |db| {
+            let written = f(db)?;
+            run_before_commit(db, before_commit)?;
+            Ok(written)
+        })
+        .map_err(|err| {
+            privilege_refusal(&self.acting.refusals, self.config.kind, &err)
+                .unwrap_or(ClientError::Db(err))
+        })
     }
 
     /// Run `sql`, DDL that creates, alters or drops synced tables, and
@@ -11644,7 +11645,7 @@ where
                 .ok_or_else(|| ClientError::Session("peer apply requires an account".to_owned()))?,
             subjects,
             write_flags: Arc::clone(&self.write_flags),
-            refusals: Arc::clone(&self.refusals),
+            refusals: Arc::clone(&self.acting.refusals),
         })
     }
 
@@ -11703,8 +11704,8 @@ where
         let mut inverted_rows: Vec<(String, Vec<KeyValue>)> = Vec::new();
         let _exempt = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        let refusals = &*self.refusals;
-        self.db.transaction::<_, ClientError, _>(|db| {
+        let refusals = &*self.acting.refusals;
+        store_transaction::<_, ClientError>(&mut self.db, config, |db| {
             // Each inverted key's holding goes while its row is still stored,
             // so the stored key text matches, and a key standing a displaced
             // author back is held again once the undo has put its row back.
@@ -11796,7 +11797,7 @@ where
         let frontier = i64::try_from(frontier).unwrap_or(i64::MAX);
         let _exempt = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        let settled = self.db.transaction::<_, ClientError, _>(|db| {
+        let settled = store_transaction::<_, ClientError>(&mut self.db, config, |db| {
             let mut settled = Vec::new();
             for held in peer::unsettled_at_or_below(db, author, frontier)? {
                 if held.state == peer::HeldState::Provisional
@@ -12174,7 +12175,7 @@ where
             // Suspended for the whole apply, so restoring a write does not
             // capture a second write of the same rows.
             let _suspended = ExemptWrites::raise(&self.write_flags);
-            self.db.transaction::<(), ClientError, _>(|db| {
+            store_transaction::<(), ClientError>(&mut self.db, &self.config, |db| {
                 // Checked at the commit, so neither table order nor row order
                 // inside a self-referencing table can refuse a whole archive,
                 // and an orphan still aborts the import (R92 decision 3).
@@ -12461,13 +12462,8 @@ where
         spec: SubscriptionSpec,
         grace: Duration,
     ) -> Result<(), ClientError> {
-        // Recorded before it is sent, and recorded whether or not it can be
-        // sent. A subscription declared with no server reachable is a
-        // declaration, not a failure, and it takes effect on the first
-        // connection. One reading a table this kind's copy lacks is no
-        // declaration at all, since no server would ever serve it, nor is one
-        // reading a column the kind may not. One SQLite cannot prepare for
-        // another cause is left to the server to answer.
+        // Recorded before it is sent, so it takes effect on the first connection.
+        // One the kind may not read is refused, since no server would serve it.
         if let Err(refused @ ClientError::NotGranted { .. }) = self.subscription_tables(&spec) {
             return Err(refused);
         }
@@ -12476,23 +12472,6 @@ where
             self.send_subscribe(sub_id, spec).await?;
         }
         Ok(())
-    }
-
-    /// Refuse a query reading `tables` when one is a table another kind's
-    /// copy carries and this kind's lacks, since no server would serve it.
-    pub(crate) fn refuse_withheld(&self, tables: &HashSet<String>) -> Result<(), ClientError> {
-        let withheld = tables
-            .iter()
-            .filter_map(|table| self.config.withheld.get(table))
-            .map(String::as_str)
-            .min();
-        match withheld {
-            Some(table) => Err(ClientError::NotGranted {
-                table: table.to_owned(),
-                kind: self.config.kind,
-            }),
-            None => Ok(()),
-        }
     }
 
     /// Put one `Subscribe` frame on the wire.
@@ -12572,7 +12551,7 @@ where
     ) -> Result<R, ClientError> {
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        let (changed, released) = self.db.transaction(|db| {
+        let (changed, released) = store_transaction(&mut self.db, config, |db| {
             let changed = change(db)?;
             Ok::<_, ClientError>((changed, holdings::prune(db, config)?))
         })?;
@@ -13183,7 +13162,7 @@ where
         // Prepared here so the closure below captures this field rather than
         // all of `self`, which `db` is borrowed out of for the duration.
         let exempt = &self.write_flags;
-        self.db.transaction(|conn| {
+        store_transaction(&mut self.db, &self.config, |conn| {
             let private = {
                 let _suspended = ExemptWrites::raise(exempt);
                 bookkeeping(conn)?
@@ -13270,7 +13249,7 @@ where
         if built.changeset.is_empty() {
             let _exempt = ExemptWrites::raise(&self.write_flags);
             let shared = &self.config.shared_tables;
-            self.db.transaction::<_, ClientError, _>(|database| {
+            store_transaction::<_, ClientError>(&mut self.db, &self.config, |database| {
                 derived::invert(database, shared, &built.marked)?;
                 derived::invert(database, shared, &built.cancelled_overlay)?;
                 overlay::drop_unqueued(database)?;
@@ -13417,7 +13396,7 @@ where
         };
         {
             let _suspended = ExemptWrites::raise(&self.write_flags);
-            self.db.transaction::<_, ClientError, _>(|db| {
+            store_transaction::<_, ClientError>(&mut self.db, &self.config, |db| {
                 derived::drop_entry(db, shared, &writer_id(&writer), seq_storage(client_seq)?)?;
                 settle_pending(db, &writer, client_seq, &entry, &settled)?;
                 if !inverse.is_empty() {
@@ -13599,14 +13578,15 @@ where
             next += 1;
             let Some(index) = helpers
                 .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(&read.relation))
+                .position(|helper| helper.name.eq_ignore_ascii_case(&read.relation))
             else {
                 continue;
             };
             if core::mem::replace(&mut called[index], true) {
                 continue;
             }
-            for read in self.reads_with(&helpers[index].1, 0)? {
+            let helper = &helpers[index];
+            for read in self.reads_with(&helper.body, helper.parameters.len())? {
                 if !reads.contains(&read) {
                     reads.push(read);
                 }
@@ -13619,16 +13599,19 @@ where
     /// reading them while it prepares its query. A relation SQLite reads only
     /// through a view is left out, since the view's own reads reach it.
     ///
+    /// A wildcard over a table this connection's kind may read in part stands
+    /// for the columns it may read, as the server serves it.
+    ///
     /// # Errors
     ///
-    /// [`ClientError::NotGranted`] when `spec` reads a table or a column this
-    /// connection's kind may not, and [`ClientError`] when SQLite cannot
+    /// [`ClientError::NotGranted`] when `spec` reads a table or names a column
+    /// this connection's kind may not, and [`ClientError`] when SQLite cannot
     /// prepare its query or the catalog cannot be read.
     pub fn subscription_tables(
         &mut self,
         spec: &SubscriptionSpec,
     ) -> Result<HashSet<String>, ClientError> {
-        let reads = self.reads_with(&spec.query, spec.binds.len())?;
+        let (reads, narrowed) = self.declared_reads(&spec.query, spec.binds.len())?;
         let mut views = HashSet::new();
         for database in database_names(&mut self.db)? {
             views.extend(
@@ -13638,7 +13621,86 @@ where
                     .map(|table| table.name.to_ascii_lowercase()),
             );
         }
-        Ok(authorizer::named_relations(&reads, &views))
+        let mut named = authorizer::named_relations(&reads, &views);
+        named.extend(narrowed);
+        Ok(named)
+    }
+
+    /// The relations SQLite reads to answer `sql`, a statement taking
+    /// `parameters`, with each table refused for some of its columns narrowed
+    /// to the ones this connection's kind may read, beside the lowercased
+    /// names of the tables so narrowed.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NotGranted`] when `sql` still reads what the kind may
+    /// not, and [`ClientError`] when SQLite cannot prepare it.
+    fn declared_reads(
+        &mut self,
+        sql: &str,
+        parameters: usize,
+    ) -> Result<(Vec<authorizer::Read>, HashSet<String>), ClientError> {
+        let mut refused = match self.reads_with(sql, parameters) {
+            Ok(reads) => return Ok((reads, HashSet::new())),
+            Err(refused) => refused,
+        };
+        let query = sql.trim_end().trim_end_matches(';');
+        let mut narrowed = HashSet::new();
+        let mut readable = Vec::new();
+        loop {
+            let ClientError::NotGranted { table, .. } = &refused else {
+                return Err(refused);
+            };
+            let Some(columns) = self.readable_columns(table)? else {
+                return Err(refused);
+            };
+            if !narrowed.insert(table.to_ascii_lowercase()) {
+                return Err(refused);
+            }
+            readable.push(columns);
+            // A `WITH` query hides the table of its name, so a wildcard expands to its columns.
+            let narrow = format!("WITH {} SELECT * FROM ({query}\n)", readable.join(", "));
+            match self.reads_with(&narrow, parameters) {
+                Ok(reads) => return Ok((reads, narrowed)),
+                Err(next @ ClientError::NotGranted { .. }) => refused = next,
+                Err(_) => return Err(refused),
+            }
+        }
+    }
+
+    /// The `WITH` query naming `table` after the columns of it this
+    /// connection's kind may read, `None` when it may read none.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a catalog cannot be read.
+    fn readable_columns(&mut self, table: &str) -> Result<Option<String>, ClientError> {
+        let mut databases = database_names(&mut self.db)?;
+        // SQLite resolves an unqualified name in `temp` first.
+        databases.sort_by_key(|database| database != "temp");
+        for database in databases {
+            let declared = replay::declared_columns(&mut self.db, &database, table)?;
+            if declared.is_empty() {
+                continue;
+            }
+            let source = format!("{}.{}", quote_ident(&database), quote_ident(table));
+            let readable: Vec<String> = declared
+                .iter()
+                .map(|column| quote_ident(&column.name))
+                .filter(|column| {
+                    self.reads_with(&format!("SELECT {column} FROM {source}"), 0)
+                        .is_ok()
+                })
+                .collect();
+            return Ok((!readable.is_empty()).then(|| {
+                format!(
+                    "{} AS (SELECT {} FROM {source})",
+                    quote_ident(table),
+                    readable.join(", ")
+                )
+            }));
+        }
+        Ok(None)
     }
 
     /// The relations SQLite reads to answer `sql`, a statement taking
@@ -13647,8 +13709,7 @@ where
     /// # Errors
     ///
     /// [`ClientError::NotGranted`] when `sql` reads what this connection's
-    /// kind may not, a table only another kind's copy carries included, and
-    /// [`ClientError`] when SQLite cannot prepare it.
+    /// kind may not, and [`ClientError`] when SQLite cannot prepare it.
     fn reads_with(
         &mut self,
         sql: &str,
@@ -13657,23 +13718,9 @@ where
         self.read_capture
             .reads(&mut self.db, sql, parameters)
             .map_err(|err| {
-                privilege_refusal(&self.refusals, self.config.kind, &err)
-                    .or_else(|| self.withheld_refusal(&err))
+                privilege_refusal(&self.acting.refusals, self.config.kind, &err)
                     .unwrap_or_else(|| err.into())
             })
-    }
-
-    /// The refusal of a statement SQLite could not prepare with `err`
-    /// because it names a table another kind's copy carries and this kind's
-    /// lacks.
-    fn withheld_refusal(&self, err: &diesel::result::Error) -> Option<ClientError> {
-        let diesel::result::Error::DatabaseError(_, info) = err else {
-            return None;
-        };
-        let named = info.message().strip_prefix("no such table: ")?;
-        let table = named.rsplit_once('.').map_or(named, |(_, table)| table);
-        self.refuse_withheld(&HashSet::from([table.to_ascii_lowercase()]))
-            .err()
     }
 
     /// The lowercased application tables among `reads`, leaving out views,
@@ -14205,7 +14252,7 @@ where
         }
         let shared = &self.config.shared_tables;
         let exemption = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<_, ClientError, _>(|database| {
+        store_transaction(&mut self.db, &self.config, |database| {
             derived::drop_through(database, shared, &writer, through)
         })?;
         drop(exemption);
@@ -14426,7 +14473,7 @@ where
         let released = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
-            self.db.transaction(|db| {
+            store_transaction(&mut self.db, config, |db| {
                 let mut released = holdings::Released::default();
                 for label in labels {
                     released.absorb(holdings::release_holder(db, config, label)?);
@@ -14524,7 +14571,7 @@ where
         let released = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
-            self.db.transaction(|db| {
+            store_transaction(&mut self.db, config, |db| {
                 if every_holding {
                     return holdings::release_all(db, config);
                 }
@@ -14544,7 +14591,7 @@ where
             let tables = BTreeSet::from([table]);
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
-            deleting_transaction(&mut self.db, config, |conn| {
+            store_transaction::<_, ClientError>(&mut self.db, config, |conn| {
                 holdings::delete_unheld(conn, config, &tables, &keep)?;
                 #[cfg(feature = "peer")]
                 for table in &tables {
@@ -14588,7 +14635,7 @@ where
         }
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        deleting_transaction(&mut self.db, config, |conn| {
+        store_transaction(&mut self.db, config, |conn| {
             let removed = holdings::delete_unheld(conn, config, tables, keep)?;
             #[cfg(feature = "peer")]
             for table in tables {
@@ -14654,8 +14701,9 @@ where
         let unsent = self.pending_spare()?;
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        self.db
-            .transaction(|db| holdings::rewrite_unsent(db, config, &unsent))
+        store_transaction(&mut self.db, config, |db| {
+            holdings::rewrite_unsent(db, config, &unsent)
+        })
     }
 
     /// Take this identity out of the shared store before its replica is
@@ -14986,7 +15034,7 @@ where
         }
         let shared = &self.config.shared_tables;
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<_, ClientError, _>(|conn| {
+        store_transaction::<_, ClientError>(&mut self.db, &self.config, |conn| {
             for changeset in &queued {
                 conn.apply_changeset(changeset, server_wins)
                     .map_err(|err| ClientError::Apply(err.to_string()))?;
@@ -15073,7 +15121,7 @@ where
         let mut confirmed: Option<Vec<provisional::ProvisionalRow>> = None;
         #[cfg(feature = "peer")]
         let replacing = cursor.is_none() && self.resyncing.contains(addressed_to);
-        let applied = deleting_transaction(&mut self.db, config, |conn| {
+        let applied = store_transaction::<_, ClientError>(&mut self.db, config, |conn| {
             for (writer, through) in &self.derived_settlements {
                 derived::drop_through(conn, shared, &writer_id(writer), seq_storage(*through)?)?;
             }

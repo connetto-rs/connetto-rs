@@ -159,9 +159,9 @@ struct Target {
 }
 
 #[derive(diesel::QueryableByName)]
-struct ColumnRow {
+pub(crate) struct ColumnRow {
     #[diesel(sql_type = diesel::sql_types::Text)]
-    name: String,
+    pub(crate) name: String,
     #[diesel(sql_type = diesel::sql_types::Integer)]
     pk: i32,
 }
@@ -170,7 +170,7 @@ struct ColumnRow {
 /// empty when it is absent there. The schema goes in as the pragma's
 /// argument, since a schema-qualified `pragma_table_info` still searches
 /// every schema for the name.
-fn declared_columns(
+pub(crate) fn declared_columns(
     conn: &mut SqliteConnection,
     schema: &str,
     table: &str,

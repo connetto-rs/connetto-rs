@@ -96,6 +96,54 @@ pub(crate) fn columns(
     .load(db)?)
 }
 
+diesel::table! {
+    /// The columns the translation adds to tables beside the ones they declare.
+    _connetto_marker_columns (name) {
+        /// The column, spelled as the translation manifest names it.
+        name -> Text,
+    }
+}
+
+/// Name `markers`, the columns no upload carries, on a connection that holds
+/// no such list.
+///
+/// # Errors
+///
+/// [`ClientError`] when the list cannot be written.
+pub(crate) fn install_markers(
+    db: &mut SqliteConnection,
+    markers: &[String],
+) -> Result<(), ClientError> {
+    db.batch_execute(
+        "CREATE TEMP TABLE _connetto_marker_columns (name TEXT PRIMARY KEY NOT NULL)",
+    )?;
+    for marker in markers {
+        diesel::insert_into(_connetto_marker_columns::table)
+            .values(_connetto_marker_columns::name.eq(marker))
+            .execute(db)?;
+    }
+    Ok(())
+}
+
+/// The columns of `table` in `schema` an upload carries, in column order,
+/// which leaves out the ones SQLite fills for the translation alone.
+///
+/// # Errors
+///
+/// [`ClientError`] when the catalog cannot be read.
+fn uploaded_columns(
+    db: &mut SqliteConnection,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<Column>, ClientError> {
+    let markers: Vec<String> = _connetto_marker_columns::table
+        .select(_connetto_marker_columns::name)
+        .load(db)?;
+    let mut columns = columns(db, schema, table)?;
+    columns.retain(|column| !markers.contains(&column.name));
+    Ok(columns)
+}
+
 /// The schema holding `table`, an outbox record's table: the shared store
 /// for a table the build shares, `main` otherwise.
 fn schema_of(shared: &HashSet<String>, table: &str) -> &'static str {
@@ -122,7 +170,7 @@ fn keyed_tables(
         if is_internal_table(&row.name) || !keep(&row.name) {
             continue;
         }
-        let columns = columns(db, schema, &row.name)?;
+        let columns = uploaded_columns(db, schema, &row.name)?;
         if columns.iter().any(|column| column.pk > 0) {
             tables.push((row.name, columns));
         }
@@ -371,7 +419,7 @@ fn install_overlays(database: &mut SqliteConnection) -> Result<(), ClientError> 
         .select((_connetto_overlays::physical, _connetto_overlays::overlay))
         .load(database)?;
     for (physical, overlay) in entries {
-        let mut shape = columns(database, "main", &overlay)?;
+        let mut shape = uploaded_columns(database, "main", &overlay)?;
         let target = format!("main.{}", quote_ident(&overlay));
         let derived = connetto_core::DERIVED_WRITE_FUNCTION;
         let whole = |_: &Column| "1".to_owned();
@@ -1004,7 +1052,7 @@ impl Shape {
     /// has more columns than a changeset's one byte per column can number,
     /// so every key position fits.
     fn read(db: &mut SqliteConnection, schema: &str, table: &str) -> Result<Self, ClientError> {
-        let columns = columns(db, schema, table)?;
+        let columns = uploaded_columns(db, schema, table)?;
         let flags = columns
             .iter()
             .map(|column| u8::try_from(column.pk))

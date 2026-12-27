@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 
 use bytes::Bytes;
-use connetto_core::ReplicaCopy;
-use connetto_core::quote_ident;
+use connetto_core::{CallerKind, SchemaBundle, quote_ident};
 use diesel::connection::SimpleConnection as _;
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
 use diesel::sql_types::{BigInt, Binary, Double, Integer, Nullable, Text};
@@ -66,11 +65,16 @@ struct ColumnInfo {
 }
 
 impl Replica {
-    /// Apply `copy`'s replica DDL to a scratch database.
-    pub(super) fn open(copy: &ReplicaCopy) -> Result<Self, PortabilityError> {
+    /// Apply `bundle`'s replica DDL to a scratch database acting as the
+    /// signed-in kind.
+    pub(super) fn open(bundle: &SchemaBundle) -> Result<Self, PortabilityError> {
+        let copy = bundle.replica();
+        let role = bundle
+            .kind_roles()
+            .map(|roles| roles.role(CallerKind::Authenticated));
         let mut conn =
             SqliteConnection::establish(":memory:").map_err(PortabilityError::ReplicaOpen)?;
-        connetto_core::schema::register_replica_functions(&mut conn)
+        connetto_core::schema::register_replica_functions(&mut conn, role)
             .and_then(|()| conn.batch_execute(copy.replica_ddl()))
             .map_err(PortabilityError::Replica)?;
         Ok(Self {
@@ -323,7 +327,7 @@ mod tests {
             connetto_test_harness::FIXTURE_READER,
         ))
         .expect("the schema translates");
-        let copy = bundle.copy(connetto_core::CallerKind::Authenticated);
+        let copy = bundle.replica();
         assert!(
             copy.policy_tables()
                 .iter()
@@ -331,7 +335,7 @@ mod tests {
             "the bot list cap puts t behind a view: {:?}",
             copy.policy_tables()
         );
-        let mut replica = Replica::open(copy).expect("the replica schema applies");
+        let mut replica = Replica::open(&bundle).expect("the replica schema applies");
         let shape = replica
             .shape("t", &["d".to_owned(), "a".to_owned(), "b".to_owned()])
             .expect("the columns carry the key");

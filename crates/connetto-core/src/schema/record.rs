@@ -1,8 +1,7 @@
-//! The form a [`SchemaBundle`] is serialized in, which holds each distinct
-//! copy once and passes back through the bundle's constructors when read.
+//! The form a [`SchemaBundle`] is serialized in, which passes back through
+//! the bundle's constructors when read.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -17,10 +16,7 @@ struct BundleRecord<'a> {
     policies_source: Cow<'a, str>,
     local_tier_ddl: Option<Cow<'a, str>>,
     local_tier_before_commit: Cow<'a, str>,
-    /// The distinct copies, in the order the kinds first hold them.
-    copies: Vec<Cow<'a, ReplicaCopy>>,
-    /// The index in `copies` each kind holds, in [`CallerKind::ALL`] order.
-    held: [usize; 5],
+    replica: Cow<'a, ReplicaCopy>,
     tier_history: Cow<'a, TierHistory>,
     link_ids_may_be_unset: bool,
     /// The role each kind acts as, in [`CallerKind::ALL`] order.
@@ -36,40 +32,16 @@ enum RecordError {
     /// The tier history does not reach the bundle's major.
     #[error(transparent)]
     TierHistory(#[from] TierHistoryError),
-    /// A kind holds a copy the record does not list.
-    #[error("the {kind} kind holds copy {index}, the bundle lists {listed}")]
-    MissingCopy {
-        /// The kind.
-        kind: CallerKind,
-        /// The index it holds.
-        index: usize,
-        /// How many copies the record lists.
-        listed: usize,
-    },
 }
 
 impl<'a> From<&'a SchemaBundle> for BundleRecord<'a> {
     fn from(bundle: &'a SchemaBundle) -> Self {
-        let mut copies: Vec<&Arc<ReplicaCopy>> = Vec::with_capacity(bundle.copies.len());
-        let held = bundle.copies.each_ref().map(|copy| {
-            copies
-                .iter()
-                .position(|listed| *listed == copy)
-                .unwrap_or_else(|| {
-                    copies.push(copy);
-                    copies.len() - 1
-                })
-        });
         Self {
             schema_source: Cow::Borrowed(&bundle.schema_source),
             policies_source: Cow::Borrowed(&bundle.policies_source),
             local_tier_ddl: bundle.local_tier_ddl.as_deref().map(Cow::Borrowed),
             local_tier_before_commit: Cow::Borrowed(&bundle.local_tier_before_commit),
-            copies: copies
-                .into_iter()
-                .map(|copy| Cow::Borrowed(&**copy))
-                .collect(),
-            held,
+            replica: Cow::Borrowed(&bundle.replica),
             tier_history: Cow::Borrowed(&bundle.tier_history),
             link_ids_may_be_unset: bundle.unset_settings.link_ids_may_be_unset(),
             kind_roles: bundle
@@ -84,23 +56,10 @@ impl TryFrom<BundleRecord<'_>> for SchemaBundle {
     type Error = RecordError;
 
     fn try_from(record: BundleRecord<'_>) -> Result<Self, RecordError> {
-        let copies: Vec<Arc<ReplicaCopy>> = record
-            .copies
-            .into_iter()
-            .map(|copy| Arc::new(copy.into_owned()))
-            .collect();
-        let copy = |kind: CallerKind| {
-            let index = record.held[kind.index()];
-            copies.get(index).cloned().ok_or(RecordError::MissingCopy {
-                kind,
-                index,
-                listed: copies.len(),
-            })
-        };
         let mut bundle = Self::new(
             record.schema_source,
             record.policies_source,
-            copy(CallerKind::ALL[0])?,
+            record.replica.into_owned(),
             record.local_tier_ddl,
         )?
         .with_local_tier_before_commit(record.local_tier_before_commit)
@@ -110,9 +69,6 @@ impl TryFrom<BundleRecord<'_>> for SchemaBundle {
             UnsetSettings::ALWAYS_BOUND
         })
         .with_tier_history(record.tier_history.into_owned())?;
-        for kind in CallerKind::ALL.into_iter().skip(1) {
-            bundle = bundle.with_copy(kind, copy(kind)?);
-        }
         if let Some(roles) = record.kind_roles {
             bundle = bundle.with_kind_roles(
                 CallerKind::ALL
@@ -196,6 +152,7 @@ mod tests {
     fn full_copy(ddl: &str) -> ReplicaCopy {
         ReplicaCopy::new(ddl, [("orders", "orders_rls")], ["orders"])
             .with_tables(["orders"])
+            .with_markers(["marker".to_owned()])
             .with_shared_tables(["words"])
             .with_shared_layout(
                 SharedLayout::new("both", "main", "shared", "reopen")
@@ -223,7 +180,6 @@ mod tests {
             Some("CREATE TABLE notes (id INTEGER);"),
         )
         .expect("the source declares major 2")
-        .with_copy(CallerKind::Authenticated, full_copy("authenticated"))
         .with_local_tier_before_commit("SELECT 2;")
         .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_link_ids())
         .with_kind_roles(KindRoles::default().with_role(CallerKind::Bot, "robot"))
@@ -235,18 +191,12 @@ mod tests {
         .expect("the history reaches major 2")
     }
 
-    fn read(record: &BundleRecord<'_>) -> Result<SchemaBundle, rmp_serde::decode::Error> {
-        rmp_serde::from_slice(&rmp_serde::to_vec(record).expect("a record is written"))
-    }
-
     #[test]
     fn a_read_bundle_holds_what_the_written_one_held() {
         let written = full_bundle();
         let bytes = rmp_serde::to_vec(&written).expect("the bundle is written");
         let read: SchemaBundle = rmp_serde::from_slice(&bytes).expect("the bundle is read");
-        for kind in CallerKind::ALL {
-            assert_eq!(read.copy(kind), written.copy(kind), "{kind}");
-        }
+        assert_eq!(read.replica(), written.replica());
         assert_eq!(read.version(), written.version());
         assert_eq!(read.major(), written.major());
         assert_eq!(read.schema_source(), written.schema_source());
@@ -287,18 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn kinds_holding_equal_copies_share_one_when_read() {
-        let bundle = full_bundle().with_copy(CallerKind::Bot, full_copy("anon"));
-        let record = BundleRecord::from(&bundle);
-        assert_eq!(record.copies.len(), 2, "anon and authenticated differ");
-        let read = read(&record).expect("the bundle is read");
-        assert!(Arc::ptr_eq(
-            &read.shared_copy(CallerKind::Anon),
-            &read.shared_copy(CallerKind::Bot)
-        ));
-    }
-
-    #[test]
     fn a_record_the_constructors_refuse_is_refused() {
         let bundle = full_bundle();
 
@@ -318,15 +256,5 @@ mod tests {
                 build: major(2)
             }))
         );
-
-        for kind in [CallerKind::Anon, CallerKind::Delegated] {
-            let mut record = BundleRecord::from(&bundle);
-            record.held[kind.index()] = 2;
-            let refusal = read(&record).expect_err("no copy has index 2").to_string();
-            assert!(
-                refusal.contains(&format!("the {kind} kind holds copy 2, the bundle lists 2")),
-                "{refusal}"
-            );
-        }
     }
 }

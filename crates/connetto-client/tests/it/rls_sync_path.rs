@@ -609,6 +609,81 @@ async fn the_changed_table_is_reported_under_its_logical_name() {
     );
 }
 
+diesel::table! {
+    /// A table one of whose columns the anonymous kind may not read.
+    coded (id) {
+        /// The key.
+        id -> Integer,
+        /// The unique column hidden from the anonymous kind.
+        code -> Nullable<Text>,
+        /// A column every kind reads.
+        slug -> Nullable<Text>,
+    }
+}
+
+/// An upload carries the columns the source declares alone, though the replica
+/// stores a marker column beside them for the role that cannot read a unique
+/// key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_leaves_out_the_columns_the_translation_adds() {
+    use sqlite_diff_rs::DynTable as _;
+    let roles = format!(
+        "{}\nREVOKE SELECT ON coded FROM anon;\nGRANT SELECT (id, slug) ON coded TO anon;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    let bundle = connetto_test_harness::bundle(connetto_translate::Documents::new(
+        "-- connetto:major 1
+CREATE TABLE coded (id INT PRIMARY KEY, code TEXT, slug TEXT, UNIQUE NULLS NOT DISTINCT (code));",
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ));
+    assert_eq!(
+        bundle.replica().markers(),
+        ["pg2sqlite_unbound:anon"],
+        "the hidden unique key takes a marker"
+    );
+    let (mut server, client_end) = loopback();
+    let uploaded = tokio::spawn(async move {
+        ack_handshake(&mut server).await;
+        loop {
+            match server.recv().await {
+                Ok(Some(IncomingFrame::Bulk(BulkMessage::MutationPatch(patch)))) => {
+                    let bytes = zstd::decode_all(patch.patchset_zstd.as_slice())
+                        .expect("decompress the mutation");
+                    return ParsedDiffSet::parse(&bytes)
+                        .expect("parse the mutation")
+                        .table_schemas()
+                        .iter()
+                        .map(|table| (table.name().to_string(), table.number_of_columns()))
+                        .collect::<Vec<_>>();
+                }
+                Ok(Some(_)) => {}
+                _ => panic!("closed before the mutation arrived"),
+            }
+        }
+    });
+
+    let mut conn = ClientBuilder::new(
+        SyncSchema::new(bundle),
+        super::support::Once::new(client_end),
+    )
+    .signed_in(super::support::held("alice"))
+    .connect_driven()
+    .await
+    .expect("connect");
+    diesel::insert_into(coded::table)
+        .values((coded::id.eq(1), coded::code.eq("c"), coded::slug.eq("s")))
+        .execute(conn.conn())
+        .expect("alice writes a row");
+    conn.push().await.expect("push").expect("a write to upload");
+    assert_eq!(
+        uploaded.await.expect("the server task"),
+        [("coded".to_owned(), 3)],
+        "id, code and slug go up, and the marker stays"
+    );
+}
+
 /// A local write goes up under the logical name Postgres knows.
 ///
 /// The write travels through the view's `INSTEAD OF` insert trigger, so the
