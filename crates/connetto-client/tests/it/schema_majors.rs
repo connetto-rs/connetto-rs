@@ -274,6 +274,70 @@ async fn an_idle_replica_rebuilds_and_queues_writes_under_the_active_major() {
     );
 }
 
+/// A build whose full-text index splits words another way takes the older
+/// build's index with it and answers searches from its own.
+#[tokio::test]
+async fn a_rebuild_replaces_the_full_text_index_of_the_older_build() {
+    #[derive(QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        found: i64,
+    }
+    let indexed = |index: &str, tokenizer: &str| {
+        format!(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
+             CREATE VIRTUAL TABLE {index} USING fts5(label, content=items, content_rowid=id{tokenizer});
+             CREATE TRIGGER {index}_insert AFTER INSERT ON items BEGIN
+                 INSERT INTO {index} (rowid, label) VALUES (new.id, new.label);
+             END;"
+        )
+    };
+    let count = |conn: &mut ConnettoConnection<FakeTransport>, sql: &str| {
+        // FTS5's MATCH and the catalogue, which the typed DSL cannot express.
+        diesel::sql_query(sql)
+            .get_result::<Count>(conn.conn())
+            .expect("count")
+            .found
+    };
+    let write = |conn: &mut ConnettoConnection<FakeTransport>| {
+        diesel::insert_into(items::table)
+            .values((items::id.eq(1), items::label.eq("dog")))
+            .execute(conn.conn())
+            .expect("write an indexed row");
+    };
+
+    let dir = tempdir().expect("temp dir");
+    let older = schema(1, &indexed("items_fts", "")).with_unrecorded_tables(["items_fts"]);
+    let mut conn = open(&dir, older).await.expect("fresh open");
+    write(&mut conn);
+    let stemmed = "SELECT count(*) AS found FROM items_fts WHERE items_fts MATCH 'dogs'";
+    assert_eq!(
+        count(&mut conn, stemmed),
+        0,
+        "the older index stems nothing"
+    );
+    drop(conn);
+
+    let newer = schema(
+        2,
+        &indexed("items_label_fts", ", tokenize='porter unicode61'"),
+    )
+    .with_unrecorded_tables(["items_label_fts"]);
+    let mut conn = open(&dir, newer).await.expect("rebuild");
+    assert_eq!(
+        count(
+            &mut conn,
+            "SELECT count(*) AS found FROM main.sqlite_master WHERE name LIKE 'items_fts%'",
+        ),
+        0,
+        "nothing of the older index is left"
+    );
+    write(&mut conn);
+    let stemmed =
+        "SELECT count(*) AS found FROM items_label_fts WHERE items_label_fts MATCH 'dogs'";
+    assert_eq!(count(&mut conn, stemmed), 1);
+}
+
 #[tokio::test]
 async fn a_replica_without_split_metadata_preserves_its_queued_wire_bytes() {
     let dir = tempdir().expect("temp dir");
