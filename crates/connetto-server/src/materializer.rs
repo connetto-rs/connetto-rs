@@ -1024,7 +1024,7 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
         }
     }
 
-    /// The catalog the client copies are translated from, the served one
+    /// The catalog the replica schema is translated from, the served one
     /// otherwise.
     #[must_use]
     pub fn with_declared(mut self, declared: Arc<PgDieselDatabase>) -> Self {

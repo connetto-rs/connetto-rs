@@ -62,27 +62,40 @@ pub(super) struct Running {
 impl Running {
     /// A server reconciling every `interval` when set, else only on stream messages and marker calls.
     pub(super) async fn start(fixture: &Fixture, interval: Option<Duration>, helper: bool) -> Self {
-        Self::start_over(
-            fixture,
-            interval,
-            helper,
-            fixture.admin_url(),
-            FIXTURE_ROLES,
-        )
-        .await
+        Self::start_over(fixture, interval, helper, FIXTURE_ROLES).await
     }
 
     /// A server whose kinds' client copies are translated from `roles`.
     pub(super) async fn start_with_roles(fixture: &Fixture, roles: &str) -> Self {
-        Self::start_over(fixture, None, false, fixture.admin_url(), roles).await
+        Self::start_over(fixture, None, false, roles).await
     }
 
     async fn start_over(
         fixture: &Fixture,
         interval: Option<Duration>,
         helper: bool,
-        owner_url: &str,
         roles: &str,
+    ) -> Self {
+        Self::start_serving(
+            fixture,
+            interval,
+            connetto_translate::Documents::new(
+                &format!("{PG_DDL}\n{KEEP_DDL}"),
+                &policies(helper),
+                roles,
+                FIXTURE_READER,
+            ),
+            "orders",
+        )
+        .await
+    }
+
+    /// A server of `documents` taking writes to the table `writable`.
+    pub(super) async fn start_serving(
+        fixture: &Fixture,
+        interval: Option<Duration>,
+        documents: connetto_translate::Documents<'_>,
+        writable: &str,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address").to_string();
@@ -90,21 +103,13 @@ impl Running {
         let identity_provider = MockOauth::start().await;
         let keys = TempDir::new().expect("key directory");
         let (private, public) = signing_keys(&keys);
-        let policies = policies(helper);
         let mut builder = ServerBuilder::new(
             Database::new(
-                owner_url.to_owned(),
+                fixture.admin_url().to_owned(),
                 with_user_url(fixture.admin_url(), "app_reader", "app_reader"),
             ),
-            connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
-                connetto_translate::Documents::new(
-                    &format!("{PG_DDL}\n{KEEP_DDL}"),
-                    &policies,
-                    roles,
-                    FIXTURE_READER,
-                ),
-            )
-            .expect("the documents translate"),
+            connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(documents)
+                .expect("the documents translate"),
             TokenKeys::from_pem(
                 std::fs::read(private).expect("private key"),
                 std::fs::read(public).expect("public key"),
@@ -113,7 +118,7 @@ impl Running {
         .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
         .slot(SLOT)
         .publication(PUBLICATION)
-        .writable(RuntimeWritableCatalog::builder().writable("orders").build())
+        .writable(RuntimeWritableCatalog::builder().writable(writable).build())
         .oidc_providers(vec![OidcProvider::Generic(
             OidcProviderConfig::new(
                 MOCK_OAUTH_PROVIDER,
@@ -152,6 +157,16 @@ impl Running {
             _identity_provider: identity_provider,
             _keys: keys,
         }
+    }
+
+    /// The `host:port` the server listens on.
+    pub(super) fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// The run's login grant and the user it signs in.
+    pub(super) const fn login(&self) -> (&str, &rosetta_uuid::Uuid) {
+        (self.token.as_str(), &self.user)
     }
 
     async fn connect(&self, identity: &str, cursor: Option<Cursor>) -> Client {

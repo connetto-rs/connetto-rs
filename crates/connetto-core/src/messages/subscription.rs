@@ -122,10 +122,10 @@ pub struct Unsubscribe {
 /// Server refuses a subscription, or ends a live one, because the caller's
 /// kind holds no privilege to read a table it names (R108).
 ///
-/// Only a table some kind's client copy carries is named here, since every
-/// application binary already ships every kind's copy. A table no kind may
-/// read is refused with the fixed [`SUBSCRIPTION_REFUSED`](super::SUBSCRIPTION_REFUSED)
-/// instead, which discloses nothing about whether it exists.
+/// Only a table some kind may read is named here, since every application
+/// binary carries the one replica schema and so already shows it. A table no
+/// kind may read is refused with the fixed
+/// [`SUBSCRIPTION_REFUSED`](super::SUBSCRIPTION_REFUSED) instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionNotGranted {
     /// The refused subscription.
