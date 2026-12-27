@@ -733,6 +733,33 @@ fn view_target(
     )))
 }
 
+/// The view `table` as a peer op's section lays it out: the view's columns
+/// without those its `backing` table generates, which a capture never
+/// carries and which SQLite computes again on the receiver.
+#[cfg(feature = "peer")]
+fn peer_target(
+    conn: &mut SqliteConnection,
+    backing: Backing<'_>,
+    table: &str,
+) -> Result<Target, ClientError> {
+    let mut target = view_target(conn, backing.schema, table)?;
+    let generated: Vec<ColumnRow> = diesel::sql_query(
+        "SELECT name, 0 AS pk FROM pragma_table_xinfo(?, ?) WHERE hidden IN (2, 3)",
+    )
+    .bind::<Text, _>(backing.table)
+    .bind::<Text, _>(backing.schema)
+    .load(conn)?;
+    if !generated.is_empty() {
+        target.shape.columns.retain(|column| {
+            !generated
+                .iter()
+                .any(|computed| computed.name.eq_ignore_ascii_case(column))
+        });
+        target.shape.pk.truncate(target.shape.columns.len());
+    }
+    Ok(target)
+}
+
 /// The table a peer write's rows are stored in, the view's backing table.
 #[cfg(feature = "peer")]
 #[derive(Clone, Copy)]
@@ -1018,7 +1045,7 @@ pub(crate) fn apply_peer_op(
     insertable: Option<&[String]>,
     op: &PeerOp,
 ) -> Result<PeerVerdict, ClientError> {
-    let target = view_target(conn, backing.schema, table)?;
+    let target = peer_target(conn, backing, table)?;
     if let ChangesetOp::Delete { old_values, .. } = *op {
         let held: Vec<(usize, Cell)> = old_values.iter().cloned().enumerate().collect();
         if !backing_row_matches(conn, &target, backing, &held)? {
@@ -1046,7 +1073,7 @@ pub(crate) fn undo_peer_op(
     backing: Backing<'_>,
     op: &PeerOp,
 ) -> Result<PeerVerdict, ClientError> {
-    let mut target = view_target(conn, backing.schema, table)?;
+    let mut target = peer_target(conn, backing, table)?;
     let destination = if backing.shared_write.is_some() {
         table
     } else {
@@ -1247,6 +1274,47 @@ mod tests {
             read_notes(native, "main"),
             read_notes(shared, "connetto_shared"),
             "the shared replay must land the rows the native apply lands"
+        );
+    }
+
+    /// A retraction whose table the store no longer declares fails, so the
+    /// caller never counts its row as put back.
+    #[cfg(feature = "peer")]
+    #[test]
+    fn peer_undo_on_a_table_the_store_lacks_is_an_error() {
+        let mut author = new_conn();
+        author
+            .batch_execute(&format!("CREATE TABLE notes {NOTES}"))
+            .expect("declare the notes");
+        let mut session = author.create_session().expect("capture session");
+        session.attach_all().expect("capture notes");
+        author
+            .batch_execute("INSERT INTO notes VALUES (1, 'one', 'first')")
+            .expect("insert a note");
+        let changeset = session.changeset().expect("captured insert");
+        drop(session);
+        let ParsedDiffSet::Changeset(parsed) =
+            ParsedDiffSet::parse(&changeset).expect("parse the insert")
+        else {
+            panic!("expected a changeset");
+        };
+        let operation = parsed.iter().next().expect("one insert");
+        let backing = Backing {
+            schema: "main",
+            table: "notes",
+            shared_write: None,
+        };
+        let err = undo_peer_op(
+            &mut new_conn(),
+            &Refusals::new(pg2sqlite_runtime::statement_refusals::StatementRefusals::default()),
+            "notes",
+            backing,
+            &operation,
+        )
+        .expect_err("the store declares no notes");
+        assert!(
+            err.to_string().contains("notes"),
+            "the error names it: {err}"
         );
     }
 
