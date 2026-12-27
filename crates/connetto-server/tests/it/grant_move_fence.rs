@@ -15,26 +15,22 @@ use connetto_server::{
     SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, TermSeedRead, loopback,
     pg_write_target,
 };
-use connetto_test_harness::change_feed::ChangeFeed;
 use connetto_test_harness::fanout::caller_mapping;
-use connetto_test_harness::{ConnettoDefaults, Fixture};
-use subql::{PgChangeEvent, PgCommitPosition, PgLsn};
+use connetto_test_harness::{ConnettoDefaults, Fixture, PUBLICATION, SLOT};
+use pg_walstream::EventType;
+use subql::{
+    CdcSource, PgChangeEvent, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig,
+};
 
-const DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, team INT, label TEXT); \
-    CREATE TABLE members (id INT PRIMARY KEY, team INT, subject TEXT); \
-    CREATE TABLE item_grants (id INT PRIMARY KEY, team INT, subject TEXT); \
+const DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, resource_id UUID, label TEXT); \
     CREATE TABLE plain (id INT PRIMARY KEY, label TEXT);";
 const GATED: &str = "items";
 const PLAIN: &str = "plain";
 
-/// `item_grants` reaches `items` only through the row-level security of the `members` rows the `items` policy reads, and that policy compares no caller, so `items` carries no term and a grant move reaches it by resend alone.
 const POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY; \
-    CREATE POLICY items_member ON items USING (EXISTS (SELECT 1 FROM members \
-    WHERE members.team = items.team)); \
-    ALTER TABLE members ENABLE ROW LEVEL SECURITY; \
-    CREATE POLICY members_granted ON members USING (EXISTS (SELECT 1 FROM item_grants \
-    WHERE item_grants.team = members.team \
-    AND item_grants.subject = ANY(string_to_array(current_setting('app.subjects', true), ','))));";
+    CREATE POLICY items_member ON items USING (EXISTS (SELECT 1 FROM resources \
+    WHERE resources.namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid \
+    AND resources.id = items.resource_id));";
 
 /// Serves no rows and no membership under a cursor whose read and fence the test chooses.
 #[derive(Clone)]
@@ -91,7 +87,7 @@ impl SnapshotSource for FencedPage {
         &self,
         _seed_sql: &str,
         _member_table: &str,
-        _member_subject: &str,
+        _member_subjects: &[String],
         _member_keys: &[String],
         _caller: &Principal,
     ) -> Result<Option<TermSeedRead>, Self::Error> {
@@ -102,8 +98,7 @@ impl SnapshotSource for FencedPage {
     }
 }
 
-type Manager =
-    Arc<SessionManager<FencedPage, connetto_server::Authorization<String>, ConnettoDefaults>>;
+type Manager = Arc<SessionManager<FencedPage, connetto_server::Authorization, ConnettoDefaults>>;
 
 fn manager(fixture: &Fixture, snapshot: FencedPage) -> Manager {
     let documents = connetto_translate::Documents::new(
@@ -156,7 +151,9 @@ async fn connect(manager: &Manager) -> LoopbackTransport {
     tokio::spawn(async move { server.serve(server_end).await });
     client
         .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "grant-move-fence").with_grant(Grant::new("key:a")),
+            Handshake::new(PROTOCOL_VERSION, "grant-move-fence").with_grant(Grant::new(
+                r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+            )),
         ))
         .await
         .expect("send handshake");
@@ -202,14 +199,63 @@ fn cursor_around(grant: &PgChangeEvent, held: bool) -> Vec<u8> {
     connetto_server::snapshot_cursor(PgCommitPosition::before_commit(insert), Some(&fence))
 }
 
+async fn next_insert(source: &mut PgStreamingCdcSource, table_name: &str) -> PgChangeEvent {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let item = source
+                .next_item()
+                .await
+                .expect("read committed change")
+                .expect("change stream remains open");
+            if let Some(event) = item.into_event()
+                && matches!(
+                    &event.change().event_type,
+                    EventType::Insert { table, .. } if table.as_ref() == table_name
+                )
+            {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("receive the requested table insert")
+}
+
 /// The subscriptions told of a permission change, with its reason, when `grant` is dispatched after their snapshots, read up to the live patch of a later change to the plain table.
 async fn resends_after_grant(held: bool) -> Vec<(String, FullResyncReason)> {
     let fixture = Fixture::acquire().await;
-    let mut feed = ChangeFeed::default();
-    let grants = feed.table("item_grants", &["id"]);
-    let plain = feed.table("plain", &["id"]);
-    let grant = feed.one(grants.insert(&[("id", "1"), ("team", "7"), ("subject", "key:a")]));
-    let later = feed.one(plain.insert(&[("id", "91"), ("label", "dispatch-fence")]));
+    fixture.exec(DDL).await;
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    fixture.exec(POLICIES).await;
+    let shares = crate::share_link_fixture::seed(&fixture).await;
+    let link = crate::share_link_fixture::link(1);
+    connetto_test_harness::share_links::revoke_grants(fixture.admin(), link).await;
+    fixture
+        .start_replication(&["items", "plain", "grants"])
+        .await;
+    let catalog = connetto_test_harness::catalog(&crate::share_link_fixture::catalog(DDL));
+    let mut source = PgStreamingCdcSource::connect(
+        PgStreamingConfig::new(fixture.admin_url(), SLOT, PUBLICATION),
+        subql::PgDieselDatabase::clone(&catalog),
+    )
+    .await
+    .expect("connect change stream");
+    shares
+        .grant(
+            fixture.admin(),
+            crate::share_link_fixture::resource(1),
+            link,
+            connetto_schema::authz_role::Role::Reader,
+        )
+        .await;
+    let grant = next_insert(&mut source, "grants").await;
+    fixture
+        .exec("INSERT INTO plain VALUES (91, 'dispatch-fence')")
+        .await;
+    let later = next_insert(&mut source, PLAIN).await;
+    drop(source);
     let manager = manager(
         &fixture,
         FencedPage {

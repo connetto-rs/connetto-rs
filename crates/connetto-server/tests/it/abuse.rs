@@ -70,12 +70,8 @@ const GHOST: &str = "SELECT * FROM nosuch WHERE quantity > 0";
 const WINDOW: Duration = Duration::from_secs(300);
 /// How long a test waits for work that rides a spawned task.
 const SETTLE: Duration = Duration::from_secs(5);
-/// The capability whose relation the application deleted. The token still checks
-/// out, so nothing about the handshake changes and the rows simply stop matching.
-const REVOKED_KEY: &str = "key:gone";
+const REVOKED_KEY: &str = super::share_link_fixture::FIRST;
 
-/// A snapshot source with one row, and none at all for a caller whose only
-/// share key was withdrawn.
 struct KeyedSnapshot;
 
 impl SnapshotSource for KeyedSnapshot {
@@ -105,24 +101,9 @@ impl SnapshotSource for KeyedSnapshot {
         &self,
         _select_sql: &str,
         _binds: &[subql::backend::Value<subql::backend::Postgres>],
-        auth: &Principal,
+        _caller: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
-        let withdrawn = auth
-            .capabilities()
-            .iter()
-            .any(|subject| subject.key() == REVOKED_KEY);
-        if withdrawn {
-            return Ok(SnapshotPage {
-                patchset: Vec::new(),
-                cursor: Cursor::new(Vec::new()),
-                next: None,
-                filled: false,
-                widest_row: 0,
-                rows: 0,
-                bytes: 0,
-            });
-        }
         let table = orders_table();
         let insert = Insert::<_, String, Vec<u8>>::from(table)
             .set(0, Value::Integer(1))
@@ -154,7 +135,7 @@ struct DenyAll;
 wide_policy_reach!(DenyAll, [0]);
 
 impl VisibilityPolicy for DenyAll {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = std::convert::Infallible;
     type Version = Pg18;
 
@@ -274,8 +255,7 @@ fn manager<A>(
     guard: &Arc<RequestGuard>,
 ) -> Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
-        + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let manager = ManagerBuilder::new(
@@ -316,8 +296,7 @@ async fn connect<A>(
     grants: &[&str],
 ) -> Live
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
-        + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();
@@ -354,8 +333,7 @@ async fn handshake_accepted<A>(
     grants: &[&str],
 ) -> bool
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
-        + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();
@@ -1239,20 +1217,22 @@ async fn one_person_on_two_connections_accumulates_once_and_both_close() {
     expect_dropped(laptop).await;
 }
 
-/// Revoking a share produces no refusal at all, which is the correction this
-/// phase rests on.
-///
-/// The per-connection refusal threshold is one, so a single refusal would close
-/// this connection. The withdrawn key still checks out, so the handshake
-/// completes, the caller counts nothing, and the rows simply stop matching.
+/// A revoked link is dropped without metering a grant refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoking_a_share_produces_no_grant_refusal() {
     let fixture = Fixture::acquire().await;
     reset_tables(&fixture).await;
+    super::share_link_fixture::seed(&fixture).await;
+    connetto_test_harness::share_links::revoke(fixture.admin(), super::share_link_fixture::link(1))
+        .await;
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
     let mut live = connect(&manager, "holder", &[REVOKED_KEY]).await;
+    let ControlMessage::ShareKeysDropped { links } = next_control(&mut live.client).await else {
+        panic!("expected the revoked link notice");
+    };
+    assert_eq!(links, [super::share_link_fixture::link(1)]);
     let settled = subscribe(&mut live.client, "shared", QUERY).await;
     assert!(
         matches!(settled, ControlMessage::SnapshotEnd(_)),
@@ -1273,7 +1253,7 @@ async fn revoking_a_share_produces_no_grant_refusal() {
     assert_eq!(pong.nonce, 3);
     assert!(
         ban_row(fixture.admin(), REVOKED_KEY).await.is_none(),
-        "a withdrawn share is the application deleting its own relation, never a ban"
+        "a revoked share link does not ban its bearer"
     );
 
     live.client.close().await.expect("close");

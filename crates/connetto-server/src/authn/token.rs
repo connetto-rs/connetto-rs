@@ -13,14 +13,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use connetto_core::CheckedGrant;
 use connetto_core::SessionId;
 pub use connetto_core::auth::VerifiedSession;
-use connetto_core::auth::{AuthContext, CapabilitySubject, Subject};
+use connetto_core::auth::{AuthContext, CapabilitySubject, ShareLinkKey, Subject};
 use connetto_core::messages::Grant;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 #[cfg(feature = "test-seams")]
 use ring::rand::SystemRandom;
 #[cfg(feature = "test-seams")]
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 /// Default access-token lifetime. Short by design: a re-auth cadence, not the
 /// revocation bound.
@@ -234,13 +234,13 @@ pub enum TokenError {
 /// `decode` handles both kinds with no order of attempts.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "knd")]
-enum GrantClaims<Key> {
+enum GrantClaims {
     /// A login grant.
     #[serde(rename = "user")]
     User(AccessClaims),
     /// A capability grant.
     #[serde(rename = "key")]
-    Key(CapabilityClaims<Key>),
+    Key(CapabilityClaims),
 }
 
 /// The claims connetto signs into a login grant. `sub` is the `user_id`, `sid`
@@ -256,15 +256,14 @@ struct AccessClaims {
     sid: SessionId,
 }
 
-/// The claims connetto signs into a capability grant. `sub` is the subject the
-/// authorization model relates permissions to, and there is deliberately
-/// nothing else: a permission inside the token would split authorization
-/// between the token and the model.
+/// The claims connetto signs into a capability grant. `link` names the share
+/// link, and a permission inside the token would split authorization between
+/// the token and the database, so there is none.
 #[derive(Debug, Serialize, Deserialize)]
-struct CapabilityClaims<Key> {
+struct CapabilityClaims {
     iss: String,
     aud: String,
-    sub: Key,
+    link: ShareLinkKey,
     iat: u64,
     exp: u64,
 }
@@ -377,7 +376,7 @@ impl TokenAuthority {
     ) -> Result<String, TokenError> {
         let iat = unix_secs(issued_at)?;
         let exp = iat.saturating_add(self.access_ttl.as_secs());
-        let claims = GrantClaims::<()>::User(AccessClaims {
+        let claims = GrantClaims::User(AccessClaims {
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
             sub: context.user_id,
@@ -389,33 +388,29 @@ impl TokenAuthority {
             .map_err(|err| TokenError::Mint(err.to_string()))
     }
 
-    /// Mint a capability grant naming `subject`, expiring `ttl` after
-    /// `issued_at`.
-    ///
-    /// The raw signing primitive, the counterpart of
-    /// [`mint_access`](Self::mint_access). It carries no permission and checks
-    /// nothing about whether the caller may share: the authorization model
-    /// holds the permission as a relation on `subject`, and the check that a
-    /// caller may not share what it cannot read wraps this call rather than
-    /// living inside it.
+    /// Mint a capability grant naming `link`, expiring `ttl` after `issued_at`.
     ///
     /// # Errors
     ///
     /// [`TokenError::Clock`] if `issued_at` precedes the unix epoch, or
     /// [`TokenError::Mint`] if signing fails.
-    pub fn mint_capability<Key: Serialize + Clone>(
+    pub fn mint_capability(
         &self,
-        subject: &CapabilitySubject<Key>,
+        link: ShareLinkKey,
         issued_at: SystemTime,
         ttl: Duration,
     ) -> Result<String, TokenError> {
         let iat = unix_secs(issued_at)?;
-        let claims = GrantClaims::<Key>::Key(CapabilityClaims {
+        let claims = GrantClaims::Key(CapabilityClaims {
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
-            sub: subject.key().clone(),
+            link,
             iat,
-            exp: iat.saturating_add(ttl.as_secs()),
+            exp: unix_secs(
+                issued_at
+                    .checked_add(ttl)
+                    .ok_or_else(|| TokenError::Mint("expiry is out of range".to_owned()))?,
+            )?,
         });
         encode(&Header::new(Algorithm::EdDSA), &claims, &self.encoding)
             .map_err(|err| TokenError::Mint(err.to_string()))
@@ -431,11 +426,8 @@ impl TokenAuthority {
     /// # Errors
     ///
     /// [`TokenError::Verify`] if any check fails.
-    pub fn check_grant<Key: DeserializeOwned>(
-        &self,
-        grant: &Grant,
-    ) -> Result<CheckedGrant<Key>, TokenError> {
-        let data = decode::<GrantClaims<Key>>(grant.as_str(), &self.decoding, &self.validation())
+    pub fn check_grant(&self, grant: &Grant) -> Result<CheckedGrant, TokenError> {
+        let data = decode::<GrantClaims>(grant.as_str(), &self.decoding, &self.validation())
             .map_err(|err| TokenError::Verify(err.to_string()))?;
         Ok(match data.claims {
             GrantClaims::User(claims) => CheckedGrant {
@@ -449,7 +441,7 @@ impl TokenAuthority {
                 expires_at: Some(claims.exp),
             },
             GrantClaims::Key(claims) => CheckedGrant {
-                subject: Subject::Capability(CapabilitySubject::new(claims.sub)),
+                subject: Subject::Capability(CapabilitySubject::new(claims.link)),
                 expires_at: Some(claims.exp),
             },
         })
@@ -505,7 +497,7 @@ impl TokenAuthority {
         validation.leeway = connetto_core::clock::SERVER_SKEW.as_secs();
         validation.set_issuer(&[self.issuer.as_str()]);
         validation.set_audience(&[self.audience.as_str()]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         validation
     }
 }

@@ -15,8 +15,8 @@ pub use connetto_peer::{CloseReason, LinkError, Refusal};
 use share_keys::ShareKeyPersistence;
 pub use share_keys::{ShareKeyFuture, ShareKeySet, ShareKeyStore};
 
-use connetto_core::SUBJECTS_FUNCTION;
-use connetto_core::auth::{CapabilityKey, CapabilitySubject};
+use connetto_core::LINK_IDS_FUNCTION;
+use connetto_core::auth::{CapabilitySubject, ShareLinkKey};
 use connetto_core::chain::{GENESIS, entry_hash};
 #[cfg(feature = "peer")]
 use connetto_core::device_cert::DeviceIdentity;
@@ -1127,35 +1127,29 @@ pub struct ResidualPressure {
 /// whose grant has died, which is what keeps the replica from admitting rows
 /// the server refuses.
 #[derive(Debug, Clone)]
-struct SubjectSource {
-    function: String,
+struct LinkSource {
     set: ShareKeySet,
 }
 
-impl SubjectSource {
+impl LinkSource {
     /// The live subjects at `now`, sorted and deduplicated.
-    fn live_subjects(&self, now: i64) -> Vec<&str> {
-        let mut alive: Vec<&str> = self
+    fn live_links(&self, now: i64) -> Vec<ShareLinkKey> {
+        let mut alive: Vec<ShareLinkKey> = self
             .set
             .keys
             .iter()
             .filter(|(grant, _)| !grant_expiry::has_expired(grant, now))
-            .map(|(_, subject)| subject.as_str())
+            .map(|(_, link)| *link)
             .collect();
         alive.sort_unstable();
         alive.dedup();
         alive
     }
 
-    /// The value the registered function answers at `now`, or `None` when the
-    /// caller holds no key that is still alive.
-    ///
-    /// Sorted and deduplicated, so one holder renders one value whatever order
-    /// its keys arrived in, and joined by the deployment's own separator, which
-    /// no single key may contain.
+    /// Serialize the live held links.
     fn rendered(&self, now: i64) -> Option<String> {
-        let alive = self.live_subjects(now);
-        (!alive.is_empty()).then(|| alive.join(&self.set.separator.to_string()))
+        let links = self.live_links(now);
+        (!links.is_empty()).then(|| serde_json::to_string(&links).expect("share links serialize"))
     }
 
     /// Every grant the handshake should present for these keys.
@@ -1210,21 +1204,8 @@ pub(crate) struct ClientConfig {
     /// does. Fixed for the life of the connection, because a replica belongs
     /// to the identity it was named from.
     caller: Option<(String, Option<rosetta_uuid::Uuid>)>,
-    /// What a translated policy means by the caller's subject set: the SQLite
-    /// function name the deployment mapped its subjects setting onto, the
-    /// separator it joins the set with, and each key the caller holds as the
-    /// grant that proves it beside the subject it renders as.
-    ///
-    /// The pair travels rather than the rendering alone, because the two
-    /// halves answer different ends and may not disagree: the grant is what
-    /// the handshake presents, so the server reads the key into the setting it
-    /// binds, and the subject is what the replica compares locally. Registering
-    /// a subject whose grant has died would leave a durable replica serving
-    /// rows the server refuses, so the set is rendered from the same live
-    /// grants the handshake presents.
-    ///
-    /// `None` when no policy names the set.
-    subjects: Option<SubjectSource>,
+    /// Held links and the grants proving possession.
+    links: Option<LinkSource>,
     /// The local tuning levers, the trim pass, the resting cap, the residual
     /// pass and the watch grace. Never a handshake input.
     tuning: SyncTuning,
@@ -1286,10 +1267,10 @@ impl ClientConfig {
 
     /// The subjects function the build maps and the set it answers at
     /// `now`, absent in a build that maps none.
-    fn bound_subjects(&self, now: i64) -> Option<(String, Option<String>)> {
-        self.subjects
+    fn bound_link_ids(&self, now: i64) -> Option<(String, Option<String>)> {
+        self.links
             .as_ref()
-            .map(|subjects| (subjects.function.clone(), subjects.rendered(now)))
+            .map(|subjects| (LINK_IDS_FUNCTION.to_owned(), subjects.rendered(now)))
     }
 
     /// Build a config for a client with the given id, no login, no share keys,
@@ -1305,7 +1286,7 @@ impl ClientConfig {
             policy_tables: PolicyTables::default(),
             unrecorded_tables: HashSet::new(),
             caller: None,
-            subjects: None,
+            links: None,
             tuning: SyncTuning::default(),
             custody: Custody::Unverified(NoGate::Unsupported),
             shared_layout: None,
@@ -1389,27 +1370,11 @@ impl ClientConfig {
         self
     }
 
-    /// What the replica's translated policies mean by the caller's subject
-    /// set, the share keys it holds, each as the grant that proves it beside
-    /// the subject it names, rendered to subject strings through the
-    /// deployment's `CapabilityKey` separator. Applied on every platform by
-    /// the builders.
-    ///
-    /// Both halves of a key travel together because they answer different
-    /// ends. The grant is what the handshake presents, so the server reads the
-    /// key into the setting it binds, and the subject is what the replica
-    /// compares locally. A subject whose grant has died is left out of the
-    /// rendering, so a durable replica serves only what the server still
-    /// admits.
+    /// Bind held links to the replica.
     #[must_use]
-    pub(crate) fn with_share_keys_rendered(
-        mut self,
-        separator: char,
-        keys: Vec<(Grant, String)>,
-    ) -> Self {
-        self.subjects = Some(SubjectSource {
-            function: SUBJECTS_FUNCTION.to_owned(),
-            set: ShareKeySet::rendered(separator, keys),
+    pub(crate) fn with_share_keys_rendered(mut self, keys: Vec<(Grant, ShareLinkKey)>) -> Self {
+        self.links = Some(LinkSource {
+            set: ShareKeySet::rendered(keys),
         });
         self
     }
@@ -1620,6 +1585,11 @@ impl Refused {
 /// One observable outcome of [`ConnettoConnection::pump_one`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientEvent {
+    /// The server invalidated held share links.
+    ShareKeysDropped {
+        /// The links removed from the held set.
+        links: Vec<ShareLinkKey>,
+    },
     /// Whether this connection can reach a server changed, or is being stated
     /// for the first time.
     ///
@@ -2882,15 +2852,8 @@ pub(crate) fn register_caller(
     .map_err(|e| ClientError::Session(format!("registering the caller function: {e}")))
 }
 
-/// Register the no-argument function a translated policy calls for the
-/// caller's subject set.
-///
-/// It answers the packed set rather than one value, because that is what the
-/// server binds into the setting and what the membership test the policy
-/// compiles unpacks. `NULL` for a caller holding no key, which is what makes
-/// an absent capability fail closed: a comparison against `NULL` is `NULL`
-/// rather than true.
-pub(crate) fn register_subjects(
+/// Register the replica's held-link JSON function.
+pub(crate) fn register_link_ids(
     db: &mut SqliteConnection,
     function: &str,
     packed: Option<String>,
@@ -4194,7 +4157,7 @@ use cursor_metadata::_connetto_meta;
 fn persist_cursor_and_subjects(
     db: &mut SqliteConnection,
     cursor: &Cursor,
-    subjects: Option<&[String]>,
+    subjects: Option<&[ShareLinkKey]>,
 ) -> Result<(), ClientError> {
     let cursor = cursor.as_bytes();
     let subjects = subjects
@@ -4219,7 +4182,9 @@ fn persist_cursor_and_subjects(
 /// The cursor the server had when the last applied patch arrived, with the
 /// coverage that was applied at that cursor, or `None` before the first
 /// applied patch.
-fn load_cursor_and_subjects(db: &mut SqliteConnection) -> Option<(Cursor, Option<Vec<String>>)> {
+fn load_cursor_and_subjects(
+    db: &mut SqliteConnection,
+) -> Option<(Cursor, Option<Vec<ShareLinkKey>>)> {
     let (bytes, subjects) = _connetto_meta::table
         .find(1)
         .select((_connetto_meta::cursor, _connetto_meta::cursor_subjects))
@@ -4926,14 +4891,14 @@ struct HandshakeInput<'a> {
     /// The replica's clock, used to drop a share key whose expiry passed.
     now: i64,
     /// The coverage last applied at the resume cursor, presented with it.
-    cursor_subjects: Option<&'a [String]>,
+    cursor_subjects: Option<&'a [ShareLinkKey]>,
 }
 
 fn live_share_grants(config: &ClientConfig, now: i64) -> impl Iterator<Item = &Grant> {
     config
-        .subjects
+        .links
         .iter()
-        .flat_map(SubjectSource::grants)
+        .flat_map(LinkSource::grants)
         .filter(move |grant| !grant_expiry::has_expired(grant, now))
 }
 
@@ -4945,7 +4910,7 @@ async fn presented_grants(
 ) -> Result<Vec<Grant>, ClientError> {
     let mut grants = Vec::with_capacity(
         1 + config
-            .subjects
+            .links
             .as_ref()
             .map_or(0, |subjects| subjects.set.keys.len()),
     );
@@ -5020,7 +4985,7 @@ where
     if let Some(cursor) = resume {
         handshake = handshake.with_cursor(cursor.clone());
         if let Some(subjects) = cursor_subjects {
-            handshake = handshake.with_cursor_subjects(subjects.iter().cloned());
+            handshake = handshake.with_cursor_subjects(subjects.iter().copied());
         }
     }
     // The credential proving the previous run's handle is this caller's. The
@@ -5852,7 +5817,7 @@ pub struct ConnettoConnection<T: Transport> {
     /// past where its timeline ended (R73).
     history_cleared: bool,
     /// Subjects durably covering the cursor, or `None` while coverage is unknown.
-    cursor_subjects: Option<Vec<String>>,
+    cursor_subjects: Option<Vec<ShareLinkKey>>,
     /// Row declarations and deliveries awaiting their ordered completion.
     open_snapshots: HashSet<String>,
     /// The membership subscriptions the server holds open on this connection,
@@ -6293,12 +6258,12 @@ where
         if let Some((function, identity)) = &config.caller {
             register_caller(&mut db, function, *identity)?;
         }
-        if let Some(subjects) = &config.subjects {
+        if let Some(subjects) = &config.links {
             // Rendered against the replica's own clock, the one this crate
             // reads, so a key whose grant has died is left out here exactly as
             // the handshake leaves it out of what it presents.
             let now = crate::clock::now_secs(&mut db)?;
-            register_subjects(&mut db, &subjects.function, subjects.rendered(now))?;
+            register_link_ids(&mut db, LINK_IDS_FUNCTION, subjects.rendered(now))?;
         }
         // Beside the caller function and for the same reach: the generated
         // write guards and the outbox triggers call them, so they exist
@@ -10280,12 +10245,9 @@ where
 
     /// The share keys this connection holds, as the durable set renders them.
     fn share_key_set(&self) -> &ShareKeySet {
-        static EMPTY: ShareKeySet = ShareKeySet {
-            separator: ' ',
-            keys: Vec::new(),
-        };
+        static EMPTY: ShareKeySet = ShareKeySet { keys: Vec::new() };
         self.config
-            .subjects
+            .links
             .as_ref()
             .map_or(&EMPTY, |source| &source.set)
     }
@@ -10295,7 +10257,7 @@ where
     fn refresh_share_key_expiry(&mut self) {
         self.share_key_expiry = self
             .config
-            .subjects
+            .links
             .iter()
             .flat_map(|subjects| subjects.set.keys.iter().map(|(grant, _)| grant))
             .filter_map(grant_expiry::expiry_of)
@@ -10426,11 +10388,10 @@ where
         let Some(cursor) = &self.last_cursor else {
             return Ok(());
         };
-        let subjects = if let Some(source) = &self.config.subjects {
+        let subjects = if let Some(source) = &self.config.links {
             source
-                .live_subjects(clock::now_secs(&mut self.db)?)
+                .live_links(clock::now_secs(&mut self.db)?)
                 .into_iter()
-                .map(str::to_owned)
                 .collect()
         } else {
             Vec::new()
@@ -10445,7 +10406,7 @@ where
     /// Hide expired grants before attempting secret persistence.
     async fn expire_share_keys(&mut self, persist: bool) -> Result<bool, ClientError> {
         let now = clock::now_secs(&mut self.db)?;
-        if self.config.subjects.as_ref().is_none_or(|subjects| {
+        if self.config.links.as_ref().is_none_or(|subjects| {
             !subjects
                 .set
                 .keys
@@ -10456,7 +10417,7 @@ where
             return Ok(false);
         }
         self.invalidate_coverage()?;
-        if let Some(source) = &mut self.config.subjects {
+        if let Some(source) = &mut self.config.links {
             source
                 .set
                 .keys
@@ -10484,11 +10445,11 @@ where
     /// Re-register the subjects function against the replica's clock and mark
     /// every table changed, so a query filtered on the keys re-runs.
     fn rerender_subjects(&mut self) -> Result<(), ClientError> {
-        let Some(source) = &self.config.subjects else {
+        let Some(source) = &self.config.links else {
             return Ok(());
         };
         let rendered = source.rendered(clock::now_secs(&mut self.db)?);
-        register_subjects(&mut self.db, &source.function, rendered)?;
+        register_link_ids(&mut self.db, LINK_IDS_FUNCTION, rendered)?;
         let tables: Vec<String> = sqlite_catalog::table
             .select(sqlite_catalog::name)
             .filter(sqlite_catalog::kind.eq_any(["table", "view"]))
@@ -10532,14 +10493,14 @@ where
     /// [`ConnettoClient`], and [`ClientError::Auth`]
     /// when the store refuses the save. A failed change leaves the held set
     /// unchanged.
-    pub async fn add_share_key<K: CapabilityKey>(
+    pub async fn add_share_key(
         &mut self,
         grant: &Grant,
-        subject: &CapabilitySubject<K>,
+        subject: &CapabilitySubject,
     ) -> Result<(), ClientError> {
         self.refuse_relay_mirror_change()?;
         self.refuse_standalone(StandaloneRefusal::ShareKeys)?;
-        self.add_rendered_share_key(grant, subject.key().to_string())
+        self.add_rendered_share_key(grant, *subject.key())
             .await
             .map(drop)
     }
@@ -10549,13 +10510,13 @@ where
     /// # Errors
     ///
     /// As [`add_share_key`](Self::add_share_key).
-    pub async fn remove_share_key<K: CapabilityKey>(
+    pub async fn remove_share_key(
         &mut self,
-        subject: &CapabilitySubject<K>,
+        subject: &CapabilitySubject,
     ) -> Result<(), ClientError> {
         self.refuse_relay_mirror_change()?;
         self.refuse_standalone(StandaloneRefusal::ShareKeys)?;
-        self.remove_rendered_share_key(&subject.key().to_string())
+        self.remove_rendered_share_key(subject.key())
             .await
             .map(drop)
     }
@@ -10573,10 +10534,8 @@ where
         self.refuse_relay_mirror_change()?;
         self.refuse_standalone(StandaloneRefusal::ShareKeys)?;
         match change {
-            ShareKeyChange::Add { grant, subject } => {
-                self.add_rendered_share_key(grant, subject.clone()).await
-            }
-            ShareKeyChange::Remove { subject } => self.remove_rendered_share_key(subject).await,
+            ShareKeyChange::Add { grant, link } => self.add_rendered_share_key(grant, *link).await,
+            ShareKeyChange::Remove { link } => self.remove_rendered_share_key(link).await,
         }
     }
 
@@ -10604,9 +10563,9 @@ where
     async fn add_rendered_share_key(
         &mut self,
         grant: &Grant,
-        rendered: String,
+        rendered: ShareLinkKey,
     ) -> Result<bool, ClientError> {
-        let changed = match &mut self.config.subjects {
+        let changed = match &mut self.config.links {
             Some(source) => {
                 if source
                     .set
@@ -10626,7 +10585,7 @@ where
             return Ok(false);
         }
         if let Err(error) = self.commit_share_key_change().await {
-            if let Some(source) = &mut self.config.subjects {
+            if let Some(source) = &mut self.config.links {
                 source.set.keys.pop();
             }
             return Err(error);
@@ -10634,8 +10593,11 @@ where
         Ok(true)
     }
 
-    async fn remove_rendered_share_key(&mut self, rendered: &str) -> Result<bool, ClientError> {
-        let removed: Vec<(Grant, String)> = match &mut self.config.subjects {
+    async fn remove_rendered_share_key(
+        &mut self,
+        rendered: &ShareLinkKey,
+    ) -> Result<bool, ClientError> {
+        let removed: Vec<(Grant, ShareLinkKey)> = match &mut self.config.links {
             Some(source) => source
                 .set
                 .keys
@@ -10647,12 +10609,40 @@ where
             return Ok(false);
         }
         if let Err(error) = self.commit_share_key_change().await {
-            if let Some(source) = &mut self.config.subjects {
+            if let Some(source) = &mut self.config.links {
                 source.set.keys.extend(removed);
             }
             return Err(error);
         }
         Ok(true)
+    }
+
+    /// Remove invalidated links before persisting the remaining grants.
+    async fn drop_share_links(&mut self, links: &[ShareLinkKey]) -> Result<(), ClientError> {
+        let changed = self.config.links.as_mut().is_some_and(|source| {
+            let before = source.set.keys.len();
+            source.set.keys.retain(|(_, link)| !links.contains(link));
+            before != source.set.keys.len()
+        });
+        if !changed {
+            return Ok(());
+        }
+        self.invalidate_coverage()?;
+        self.share_key_generation += 1;
+        self.refresh_share_key_expiry();
+        self.rerender_subjects()?;
+        self.recompute_share_key_deadline();
+        if let Some(store) = &self.share_key_persistence {
+            self.share_key_save_pending = true;
+            if let Err(error) = store.save(self.share_key_set()).await {
+                self.notices.push_back(ClientEvent::ShareKeysDropped {
+                    links: links.to_vec(),
+                });
+                return Err(error);
+            }
+            self.share_key_save_pending = false;
+        }
+        Ok(())
     }
 
     /// Send a relay tab's change to its worker and the receiver its outcome
@@ -10922,8 +10912,8 @@ where
             return Ok(());
         };
         let stored = store.load().await?;
-        let mut set = match (&self.config.subjects, &stored) {
-            (None, Some(stored)) => ShareKeySet::rendered(stored.separator(), Vec::new()),
+        let mut set = match (&self.config.links, &stored) {
+            (None, Some(_)) => ShareKeySet::rendered(Vec::new()),
             _ => self.share_key_set().clone(),
         };
         if let Some(stored) = &stored {
@@ -10939,11 +10929,7 @@ where
                 .await?;
             self.share_key_save_pending = false;
         }
-        let function = self.config.subjects.take().map_or_else(
-            || connetto_core::SUBJECTS_FUNCTION.to_owned(),
-            |source| source.function,
-        );
-        self.config.subjects = Some(SubjectSource { function, set });
+        self.config.links = Some(LinkSource { set });
         self.refresh_share_key_expiry();
         self.rerender_subjects()?;
         self.recompute_share_key_deadline();
@@ -11085,11 +11071,14 @@ where
             .caller
             .as_ref()
             .and_then(|(_, identity)| *identity);
-        let subjects = match &self.config.subjects {
+        let subjects = match &self.config.links {
             Some(subjects) => subjects.rendered(crate::clock::now_secs(&mut self.db)?),
             None => None,
         };
-        Ok(TabIdentity { caller, subjects })
+        Ok(TabIdentity {
+            caller,
+            link_ids: subjects,
+        })
     }
 
     /// The application's local connection, for ordinary diesel reads. Writes
@@ -11427,7 +11416,7 @@ where
             return Ok(false);
         };
         let now = crate::clock::now_secs(&mut self.db)?;
-        let subjects = self.config.bound_subjects(now);
+        let subjects = self.config.bound_link_ids(now);
         let physical = self.config.policy_tables.stored(table);
         let backing = backing_of(&self.config.shared_tables, &physical);
         let bound = caller_binding::AuthorBinding::new(
@@ -11646,7 +11635,7 @@ where
         self.queue_outbox()?;
         let held = self.pending_key_set()?;
         let now = crate::clock::now_secs(&mut self.db)?;
-        let subjects = self.config.bound_subjects(now);
+        let subjects = self.config.bound_link_ids(now);
         Ok(PeerApplyFrame {
             held,
             now,
@@ -13514,7 +13503,7 @@ where
             connetto_core::CALLER_FUNCTION,
             identity.caller,
         )?;
-        register_subjects(&mut self.db, SUBJECTS_FUNCTION, identity.subjects)?;
+        register_link_ids(&mut self.db, LINK_IDS_FUNCTION, identity.link_ids)?;
         let tables: Vec<String> = sqlite_catalog::table
             .select(sqlite_catalog::name)
             .filter(sqlite_catalog::kind.eq_any(["table", "view"]))
@@ -14060,6 +14049,10 @@ where
                 Ok(Some(ClientEvent::MembershipClosed {
                     sub_id: closed.sub_id,
                 }))
+            }
+            ControlMessage::ShareKeysDropped { links } => {
+                self.drop_share_links(&links).await?;
+                Ok(Some(ClientEvent::ShareKeysDropped { links }))
             }
             ControlMessage::ShareKeysReplaced(ack) => {
                 self.settle_share_key_replacement(&ack.request_id)?;

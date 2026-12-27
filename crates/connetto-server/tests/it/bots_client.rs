@@ -163,7 +163,7 @@ fn manager(
 /// tables and rule with the registry and the cap connetto appends.
 fn bundle() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        connetto_translate::translate(connetto_translate::Documents::new(
             DEPLOYMENT_DDL,
             MEMBERSHIP_POLICY,
             connetto_test_harness::FIXTURE_ROLES,
@@ -177,7 +177,7 @@ fn bundle() -> SyncSchema {
 /// so the row uploads and the fixture's rule is the one that refuses it.
 fn bundle_without_membership_rule() -> SyncSchema {
     SyncSchema::new(
-        connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        connetto_translate::translate(connetto_translate::Documents::new(
             DEPLOYMENT_DDL,
             "",
             connetto_test_harness::FIXTURE_ROLES,

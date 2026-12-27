@@ -37,13 +37,13 @@ pub enum ShareKeyChange {
     Add {
         /// The signed share key.
         grant: Grant,
-        /// The subject the key renders as in the subjects function.
-        subject: String,
+        /// The share link named by the grant.
+        link: crate::auth::ShareLinkKey,
     },
     /// Drop every grant held for this rendered subject.
     Remove {
-        /// The rendered subject whose grants go.
-        subject: String,
+        /// The share link whose grants go.
+        link: crate::auth::ShareLinkKey,
     },
 }
 

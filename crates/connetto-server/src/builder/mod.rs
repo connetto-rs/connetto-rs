@@ -86,9 +86,6 @@ pub const WRITER_SWEEP_CADENCE: Duration = Duration::from_secs(60);
 /// The file-serving half of the assembled server.
 pub use content::{ContentBuildError, ContentSettings, StoreSpec};
 
-/// The type the deployment's audit table stores a shared row's key as.
-type RowKey<D> = <<D as ConnettoSchema>::Audit as ConnettoAuditSchema>::RowKey;
-
 /// The Postgres pool every assembled server owns.
 type PgPool = Pool<AsyncPgConnection>;
 
@@ -97,15 +94,8 @@ type ServerAuth = Authorization;
 
 /// The concrete session manager the assembled server runs over the
 /// deployment's schema `D`.
-pub type ServerManager<D = ConnettoDefaults> = SessionManager<
-    PgSnapshotSource,
-    ServerAuth,
-    D,
-    PgReadConnector,
-    PgOplog,
-    String,
-    ContentSigner,
->;
+pub type ServerManager<D = ConnettoDefaults> =
+    SessionManager<PgSnapshotSource, ServerAuth, D, PgReadConnector, PgOplog, ContentSigner>;
 
 /// The content ticket signer the built server mints with.
 pub enum ContentSigner {
@@ -784,19 +774,18 @@ pub struct SignedInPlace {
 /// What ending sessions answers: the sessions it ended and what they left
 /// behind, for the person to withdraw (R105 decision 5).
 #[derive(Debug, Clone)]
-pub struct Ended<RowKey> {
+pub struct Ended {
     /// The sessions it ended, none when nothing ended.
     pub sessions: Vec<SessionId>,
-    /// The share keys those sessions minted. The application withdraws one
-    /// by deleting its own relation row granting the key.
-    pub share_keys: Vec<MintedKey<RowKey>>,
+    /// The share links those sessions minted.
+    pub share_keys: Vec<MintedKey>,
     /// Every installation the person owns, since an installation records no
     /// session. The person removes one they did not make by deleting its
     /// row.
     pub installations: Vec<InstalledApp>,
 }
 
-impl<RowKey> Ended<RowKey> {
+impl Ended {
     /// The answer when no session ended.
     const fn nothing() -> Self {
         Self {
@@ -962,7 +951,7 @@ where
         &self,
         user: &rosetta_uuid::Uuid,
         session: SessionId,
-    ) -> Result<Ended<RowKey<D>>, SessionsError> {
+    ) -> Result<Ended, SessionsError> {
         let Some(enrolment) = self.manager.device_enrolment() else {
             let ended = if self.service.end_session(user, session).await? {
                 vec![session]
@@ -1013,7 +1002,7 @@ where
     pub async fn end_all_sessions(
         &self,
         user: &rosetta_uuid::Uuid,
-    ) -> Result<Ended<RowKey<D>>, SessionsError> {
+    ) -> Result<Ended, SessionsError> {
         let ended = self.service.end_sessions(user, None).await?;
         self.left_behind(user, ended).await
     }
@@ -1029,7 +1018,7 @@ where
         &self,
         user: &rosetta_uuid::Uuid,
         current: SessionId,
-    ) -> Result<Ended<RowKey<D>>, SessionsError> {
+    ) -> Result<Ended, SessionsError> {
         let ended = self.service.end_sessions(user, Some(current)).await?;
         self.left_behind(user, ended).await
     }
@@ -1095,7 +1084,7 @@ where
         &self,
         user: &rosetta_uuid::Uuid,
         sessions: Vec<SessionId>,
-    ) -> Result<Ended<RowKey<D>>, SessionsError> {
+    ) -> Result<Ended, SessionsError> {
         if sessions.is_empty() {
             return Ok(Ended::nothing());
         }
@@ -1959,7 +1948,7 @@ where
                     list,
                     Arc::clone(&served_catalog),
                     artifact.bundle(),
-                    &CallerMappings::of::<String>(reader_role, kind_roles, unset)?,
+                    &CallerMappings::of(reader_role, kind_roles, unset)?,
                     serves_content,
                 )
             })
@@ -2819,7 +2808,7 @@ async fn build_write_side<D: ConnettoSchema>(
         artifact.kind_roles(),
         artifact.unset_settings(),
     );
-    let documents = Rules::of::<String>(
+    let documents = Rules::of(
         Arc::clone(catalog),
         Arc::clone(declared),
         reader_role,
@@ -2840,11 +2829,7 @@ async fn build_write_side<D: ConnettoSchema>(
         .with_write_catalog(writable)
         .with_deployment(rules.deployment().clone())
         .with_policy_reach(Arc::new(auth.clone()))
-        .with_caller(CallerMappings::of::<String>(
-            reader_role,
-            kind_roles,
-            unset,
-        )?)
+        .with_caller(CallerMappings::of(reader_role, kind_roles, unset)?)
         .with_read_connector(engine_connector)
         .build()?;
     let write = pg_write_target::<D>(pools.reader.clone(), Arc::clone(catalog))

@@ -160,15 +160,16 @@ pub struct PhotoSrc {
 }
 
 impl DemoContent {
-    /// The display source of each row, keyed by the photo row's id. Local bytes show at
-    /// every state, since a staged file answers as Local while unsent, and a signed URL
-    /// is used once the server says the row's content is available.
-    pub async fn sources(&self, photos: &[Photo]) -> std::collections::HashMap<Uuid, PhotoSrc> {
+    /// The display sources keyed by photo namespace and identifier.
+    pub async fn sources(
+        &self,
+        photos: &[Photo],
+    ) -> std::collections::HashMap<(Uuid, Uuid), PhotoSrc> {
         #[cfg(target_arch = "wasm32")]
         {
             use connetto_web::TabResolved;
 
-            let mut srcs: std::collections::HashMap<Uuid, PhotoSrc> =
+            let mut srcs: std::collections::HashMap<(Uuid, Uuid), PhotoSrc> =
                 std::collections::HashMap::new();
             for photo in photos {
                 let Some(fid) = support::photo_file_id(&photo.content_id) else {
@@ -179,7 +180,7 @@ impl DemoContent {
                 match resolved {
                     TabResolved::Remote { url } if available => {
                         srcs.insert(
-                            photo.id,
+                            photo.key(),
                             PhotoSrc {
                                 display: url,
                                 owner: None,
@@ -191,7 +192,7 @@ impl DemoContent {
                             continue;
                         };
                         srcs.insert(
-                            photo.id,
+                            photo.key(),
                             PhotoSrc {
                                 display: object_url.as_str().to_owned(),
                                 owner: Some(object_url),
@@ -209,7 +210,7 @@ impl DemoContent {
             use base64::Engine as _;
             use connetto_file_client::Resolved;
 
-            let mut srcs: std::collections::HashMap<Uuid, PhotoSrc> =
+            let mut srcs: std::collections::HashMap<(Uuid, Uuid), PhotoSrc> =
                 std::collections::HashMap::new();
             for photo in photos {
                 let Some(fid) = support::photo_file_id(&photo.content_id) else {
@@ -220,14 +221,14 @@ impl DemoContent {
                     Ok(Resolved::Local { bytes, .. }) => {
                         let enc = base64::engine::general_purpose::STANDARD.encode(&bytes);
                         srcs.insert(
-                            photo.id,
+                            photo.key(),
                             PhotoSrc {
                                 display: format!("data:image/jpeg;base64,{enc}"),
                             },
                         );
                     }
                     Ok(Resolved::Remote { url }) if available => {
-                        srcs.insert(photo.id, PhotoSrc { display: url });
+                        srcs.insert(photo.key(), PhotoSrc { display: url });
                     }
                     _ => {}
                 }

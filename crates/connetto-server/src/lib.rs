@@ -90,8 +90,8 @@ pub use abuse::{
 };
 pub use auth::{Authorization, Watcher, WatcherContext};
 pub use ban::{Ban, BanError, BanFuture, BanStore, NewBan, pg_ban_store};
-pub use capability::{CapabilityIssuer, IssuedCapability, ShareError, ShareLevel};
-pub use connetto_core::auth::CapabilityKey;
+pub use capability::{CapabilityIssuer, IssuedCapability, ShareError};
+pub use connetto_core::auth::ShareLinkKey;
 pub use courier::CourierEntry;
 pub use fence::{ReadFence, Unseen, UnseenIds, snapshot_cursor, split_snapshot_cursor};
 pub use guard::{BannedSessions, PersonCloseHook, RequestGuard};
@@ -100,8 +100,6 @@ pub use push::{
     CredentialError, FcmCredentials, PushConfig, PushStore, PushWaker, VapidCredentials, Wake,
     WnsCredentials, pg_push_store,
 };
-// Re-exported because `ShareError::NotWritable` names one, so an application
-// matching on a refused verb can spell its type.
 pub use subql::visibility::WriteOp;
 // Re-exported so `connetto_schema!` can name it as
 // `$crate::SessionId` in a consumer's crate, which need not depend on

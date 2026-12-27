@@ -103,6 +103,23 @@ pub fn artifact_over<D: ConnettoSchema>(
         .map(|(artifact, _)| artifact)
 }
 
+/// As [`artifact`], accepting the warnings `acknowledged` names.
+///
+/// # Errors
+///
+/// As [`artifact_over`].
+///
+/// # Panics
+///
+/// As [`artifact_over`].
+pub fn artifact_acknowledging<D: ConnettoSchema>(
+    documents: Documents<'_>,
+    acknowledged: &Acknowledgements,
+) -> Result<Artifact, SchemaError> {
+    shared_artifact::<D>(documents, &DEFAULT_SCHEMAS, &[], acknowledged)
+        .map(|(artifact, _)| artifact)
+}
+
 /// The bundle the translation step makes of `documents` for a client.
 ///
 /// # Panics
@@ -241,7 +258,7 @@ pub const OWNER: &str = "postgres";
 /// When no cluster comes free, a setup failure.
 pub fn run_step(step: ServerStep<'_>) -> Result<StepReport, SchemaError> {
     let lease = POOL.lease().expect("a cluster comes free");
-    step.run::<String>(|database| PgConnection::establish(&lease.url(database)))
+    step.run(|database| PgConnection::establish(&lease.url(database)))
 }
 
 /// The schemas a server reads by default and every other one the database

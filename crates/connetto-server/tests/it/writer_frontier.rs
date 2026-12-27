@@ -328,7 +328,7 @@ fn writing_manager_with_catalog<Policy>(
 ) -> Arc<SessionManager<NoSnapshot, Policy, ConnettoDefaults>>
 where
     Policy: subql::visibility::PolicyReach<
-            Watcher = connetto_server::Watcher<String>,
+            Watcher = connetto_server::Watcher,
             Version = subql::backend::Pg18,
         > + 'static,
     Policy::Error: std::fmt::Display + connetto_server::FailedAuthorization,
@@ -5264,7 +5264,7 @@ async fn catchup_marks_the_writer_frontier_before_replayed_rows() {
             )))
             .with_writer(issue_writer())
             .with_cursor(resume.expect("resume cursor"))
-            .with_cursor_subjects(core::iter::empty::<&str>());
+            .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
         handshake.schema_major = Major::new(1);
         client
             .send_control(ControlMessage::Handshake(handshake))

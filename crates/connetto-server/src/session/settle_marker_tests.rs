@@ -62,6 +62,7 @@ async fn settling_precedes_the_first_patch_once_for_each_bound_session() {
                 connection_num,
                 tx: outbound,
                 user: None,
+                links: BTreeSet::new(),
             },
         );
         manager
@@ -126,6 +127,7 @@ async fn a_patchless_commit_settles_after_earlier_credit_blocked_patches() {
             connection_num: 1,
             tx: outbound.clone(),
             user: None,
+            links: BTreeSet::new(),
         },
     );
     manager

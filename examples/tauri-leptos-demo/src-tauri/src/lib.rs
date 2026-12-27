@@ -225,7 +225,7 @@ fn view(core: tauri::State<'_, Arc<Core>>, channel: tauri::ipc::Channel<View>) {
 async fn photo_sources(
     core: tauri::State<'_, Arc<Core>>,
     photos: Vec<support::Photo>,
-) -> Result<HashMap<String, String>, CommandError> {
+) -> Result<Vec<(support::PhotoKey, String)>, CommandError> {
     let session = core.session().ok_or(CommandError::NotReady)?;
     Ok(thumbs(photos, Arc::clone(&session.content)).await)
 }
@@ -1488,10 +1488,10 @@ async fn feed_events(core: Arc<Core>, client: ConnettoClient<Ws>) {
 
 /// The display source of each row, a server URL or local bytes as a `data:`
 /// URL.
-async fn thumbs(rows: Vec<support::Photo>, content: Content) -> HashMap<String, String> {
+async fn thumbs(rows: Vec<support::Photo>, content: Content) -> Vec<(support::PhotoKey, String)> {
     use base64::Engine as _;
 
-    let mut srcs = HashMap::new();
+    let mut sources = Vec::new();
     for row in &rows {
         let Some(file_id) = support::photo_file_id(&row.content_id) else {
             continue;
@@ -1500,15 +1500,15 @@ async fn thumbs(rows: Vec<support::Photo>, content: Content) -> HashMap<String, 
         match content.resolve(file_id).await {
             Ok(Resolved::Local { bytes, .. }) => {
                 let enc = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                srcs.insert(row.id.to_string(), format!("data:image/jpeg;base64,{enc}"));
+                sources.push((row.key(), format!("data:image/jpeg;base64,{enc}")));
             }
             Ok(Resolved::Remote { url }) if available => {
-                srcs.insert(row.id.to_string(), url);
+                sources.push((row.key(), url));
             }
             _ => {}
         }
     }
-    srcs
+    sources
 }
 
 /// The device line, read again every second since enrolment runs beside the

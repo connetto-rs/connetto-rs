@@ -235,30 +235,38 @@ async fn presenting_a_login_arrives_with_an_identity_and_no_capability() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presenting_a_key_arrives_with_a_capability_and_no_identity() {
     let fixture = Fixture::acquire().await;
-    let arrival = arrive(&fixture, "bearer", &["key:abc123"], None).await;
+    super::share_link_fixture::seed(&fixture).await;
+    let arrival = arrive(
+        &fixture,
+        "bearer",
+        &[super::share_link_fixture::FIRST],
+        None,
+    )
+    .await;
 
     assert!(
         arrival.caller.identity().is_none(),
         "a key authorizes without identifying anybody"
     );
-    let held: Vec<&str> = arrival
+    let held: Vec<connetto_core::auth::ShareLinkKey> = arrival
         .caller
         .capabilities()
         .iter()
-        .map(|subject| subject.key().as_str())
+        .map(|subject| *subject.key())
         .collect();
-    assert_eq!(held, ["key:abc123"]);
+    assert_eq!(held, [super::share_link_fixture::link(1)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presenting_both_arrives_with_both() {
     let fixture = Fixture::acquire().await;
+    super::share_link_fixture::seed(&fixture).await;
     let arrival = arrive(
         &fixture,
         "alice-client",
         &[
             &format!("user:{}", connetto_test_harness::ids::user("alice")),
-            "key:abc123",
+            super::share_link_fixture::FIRST,
         ],
         None,
     )

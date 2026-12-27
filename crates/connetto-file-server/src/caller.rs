@@ -1,15 +1,9 @@
-//! The caller a ticket carries, and the one place it is bound.
-//!
-//! The server mints a ticket carrying the three values of the caller, the
-//! identity, the packed capability subjects and the bot list. Every check
-//! here binds them under the names this deployment's policies read, so a
-//! caller whose rights come from a share key is answered on its keys and a
-//! bot is held to its declared tables rather than refused.
+//! Caller bindings for content tickets.
 
 use std::borrow::Cow;
 
 use connetto_core::auth::{
-    ContentCaller, DEFAULT_SUBJECTS_SETTING, DEFAULT_USER_SETTING, KindRoles, UnsetSettings,
+    ContentCaller, DEFAULT_LINK_IDS_SETTING, DEFAULT_USER_SETTING, KindRoles, UnsetSettings,
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
@@ -17,19 +11,11 @@ use crate::error::ServerError;
 use crate::functions;
 use crate::ticket::TicketPayload;
 
-/// The session settings this deployment's policies read the caller from.
-///
-/// Mirrors the server's own configuration, which may rename either, so a
-/// renamed deployment is not answered under connetto's defaults.
+/// The caller settings and roles used for content authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerSettings {
     /// The setting the identity is bound to.
     pub user: String,
-    /// The setting the joined capability subjects are bound to.
-    pub subjects: String,
-    /// The character the subjects are joined by, which the deployment's
-    /// policies split them on.
-    pub separator: char,
     /// Which of the two the deployment's policies may find unset, as the
     /// server's schema declares it.
     pub unset: UnsetSettings,
@@ -44,8 +30,6 @@ impl Default for CallerSettings {
     fn default() -> Self {
         Self {
             user: DEFAULT_USER_SETTING.to_owned(),
-            subjects: DEFAULT_SUBJECTS_SETTING.to_owned(),
-            separator: ',',
             unset: UnsetSettings::ALWAYS_BOUND,
             kind_roles: None,
         }
@@ -65,15 +49,15 @@ pub(crate) async fn bind_caller(
     settings: &CallerSettings,
     caller: &ContentCaller,
 ) -> Result<(), diesel::result::Error> {
-    let subjects = caller
-        .packed_subjects(settings.separator)
-        .unwrap_or_else(|| settings.unset.absent_subjects().to_owned());
+    let link_ids = caller
+        .link_ids()
+        .unwrap_or_else(|| settings.unset.absent_link_ids().to_owned());
     let user = caller
         .identity()
         .map_or_else(String::new, ToString::to_string);
     diesel::select((
         functions::set_config(&settings.user, user, true),
-        functions::set_config(&settings.subjects, subjects.as_str(), true),
+        functions::set_config(DEFAULT_LINK_IDS_SETTING, link_ids.as_str(), true),
         functions::set_config(connetto_core::BOT_LIST_SETTING, caller.bot_list(), true),
     ))
     .get_result::<(String, String, String)>(conn)
@@ -112,26 +96,16 @@ pub(crate) async fn visible_files(
     Ok(visible)
 }
 
-/// The key `caller` owns manifest rows under.
-///
-/// Namespaced by the half it came from, so an identity and a capability
-/// subject that render alike cannot own one another's rows, and joined under
-/// the deployment's own separator, which no single key may contain, so two
-/// callers holding different keys cannot render one value. The deployment is
-/// attributed the plain values instead, through [`attributions`], because
-/// that is what its own policies compare against.
+/// Identifies the caller's manifest ownership.
 ///
 /// # Errors
 ///
-/// [`ServerError::NotFound`] when the ticket's caller holds neither half, so
-/// it owns no manifest and is refused the way an absent file is.
+/// Returns `ServerError::NotFound` when the caller holds neither an identity nor a link.
 pub(crate) fn manifest_key(
-    settings: &CallerSettings,
+    _settings: &CallerSettings,
     caller: &ContentCaller,
 ) -> Result<String, ServerError> {
-    caller
-        .storage_key(settings.separator)
-        .ok_or(ServerError::NotFound)
+    caller.storage_key().ok_or(ServerError::NotFound)
 }
 
 /// The key a write ticket's upload is recorded and metered under: the
@@ -166,31 +140,54 @@ pub(crate) fn upload_attributions(
     }
 }
 
-/// Everyone the deployment's content-state setter is told the commit belongs
-/// to: the identity, else each subject the caller holds.
-///
-/// A key holder is named once per key, because a deployment that stores the
-/// value as the owner and compares it against one subject would never match a
-/// row owned by the joined list, hiding the file from its own uploader.
+/// Encodes the setter's caller as identity text or one serialized link per attribution.
 ///
 /// # Errors
 ///
 /// [`ServerError::NotFound`] when the ticket's caller holds neither half.
+///
+/// # Panics
+///
+/// Panics if serialization of a share link fails.
 pub(crate) fn attributions(caller: &ContentCaller) -> Result<Vec<Cow<'_, str>>, ServerError> {
-    let attributions = caller.attributions();
+    let attributions = caller.identity().map_or_else(
+        || {
+            caller
+                .links()
+                .iter()
+                .map(|link| Cow::Owned(serde_json::to_string(link).expect("share links serialize")))
+                .collect::<Vec<_>>()
+        },
+        |identity| vec![Cow::Owned(identity.to_string())],
+    );
     if attributions.is_empty() {
         return Err(ServerError::NotFound);
     }
     Ok(attributions)
 }
 
-/// The attributions a stored manifest key was written for, the inverse of [`manifest_key`] then [`attributions`].
-pub(crate) fn attributions_of_key<'k>(settings: &CallerSettings, key: &'k str) -> Vec<&'k str> {
+/// Recovers the attributions encoded in a manifest key.
+///
+/// # Panics
+///
+/// Panics when a stored link key contains invalid link data.
+pub(crate) fn attributions_of_key<'k>(
+    _settings: &CallerSettings,
+    key: &'k str,
+) -> Vec<Cow<'k, str>> {
     if let Some(identity) = key.strip_prefix("user:") {
-        return vec![identity];
+        return vec![Cow::Borrowed(identity)];
     }
     key.strip_prefix("keys:")
-        .map(|keys| keys.split(settings.separator).collect())
+        .map(|keys| {
+            serde_json::from_str::<Vec<connetto_core::auth::ShareLinkKey>>(keys)
+                .expect("stored share links are valid")
+                .into_iter()
+                .map(|link| {
+                    Cow::Owned(serde_json::to_string(&link).expect("share links serialize"))
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -207,7 +204,7 @@ mod tests {
         let key = manifest_key(&settings, caller).expect("a caller with a half owns a key");
         attributions_of_key(&settings, &key)
             .into_iter()
-            .map(ToOwned::to_owned)
+            .map(Cow::into_owned)
             .collect()
     }
 
@@ -231,13 +228,25 @@ mod tests {
             ContentCaller::new(
                 None,
                 None,
-                ["key:k1".to_owned()],
+                [connetto_core::auth::ShareLinkKey {
+                    namespace_id: user("namespace"),
+                    id: user("first"),
+                }],
                 connetto_core::BOT_LIST_WILDCARD.to_owned(),
             ),
             ContentCaller::new(
                 None,
                 None,
-                ["key:k1".to_owned(), "key:k2".to_owned()],
+                [
+                    connetto_core::auth::ShareLinkKey {
+                        namespace_id: user("namespace"),
+                        id: user("first"),
+                    },
+                    connetto_core::auth::ShareLinkKey {
+                        namespace_id: user("namespace"),
+                        id: user("second"),
+                    },
+                ],
                 connetto_core::BOT_LIST_WILDCARD.to_owned(),
             ),
         ] {
@@ -249,7 +258,7 @@ mod tests {
     fn a_key_of_neither_shape_names_nobody() {
         assert_eq!(
             attributions_of_key(&CallerSettings::default(), "alice"),
-            Vec::<&str>::new()
+            Vec::<Cow<'_, str>>::new()
         );
     }
 }

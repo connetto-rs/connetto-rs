@@ -370,8 +370,8 @@ async fn the_ticket_carries_the_whole_caller() {
         panic!("expected exactly two mints, got {minted:?}");
     };
     assert_eq!(
-        key_only.subjects(),
-        [KEY_GRANT],
+        key_only.links(),
+        [serde_json::from_str::<connetto_core::auth::ShareLinkKey>(KEY_GRANT).expect("link")],
         "the share key rides to the signer"
     );
     assert_eq!(
@@ -380,16 +380,9 @@ async fn the_ticket_carries_the_whole_caller() {
         "a key-only caller mints with no identity, not with an empty one"
     );
     assert_eq!(anonymous.identity(), None, "an anonymous caller has none");
-    assert!(
-        anonymous.subjects().is_empty(),
-        "and holds no subject either"
-    );
-    assert!(
-        anonymous.attributions().is_empty(),
-        "so there is nobody to attribute a commit to"
-    );
+    assert!(anonymous.links().is_empty(), "and holds no subject either");
     assert_eq!(
-        anonymous.storage_key(','),
+        anonymous.storage_key(),
         None,
         "and it has no manifest key at all"
     );

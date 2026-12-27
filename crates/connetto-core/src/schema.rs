@@ -40,12 +40,6 @@ mod record;
 /// identity arm of every deployment policy compares against.
 pub const CALLER_FUNCTION: &str = "current_app_user";
 
-/// The replica's local name for `current_setting('app.subjects')`, which the
-/// membership arm of a policy searches.
-///
-/// A caller holding no key answers NULL, and the translated search is NULL
-/// with it, so that arm admits nothing rather than everything.
-pub const SUBJECTS_FUNCTION: &str = "current_app_subjects";
 /// The session setting connetto binds on every caller's connection with the
 /// bot's effective list, its `table:verb` entries joined by
 /// [`BOT_LIST_SEPARATOR`], which the generated cap policy of every synced
@@ -77,9 +71,10 @@ pub const APP_NAMESPACE_SETTING: &str = "app.app_namespace_id";
 /// The setting naming the app a request acts as, a `uuid`.
 pub const APP_SETTING: &str = "app.app_id";
 
-/// The setting holding the share links a request presents, a JSON array of
-/// objects keyed by `namespace_id` and `id`, both `uuid`.
-pub const LINK_IDS_SETTING: &str = "app.link_ids";
+pub use crate::auth::DEFAULT_LINK_IDS_SETTING as LINK_IDS_SETTING;
+
+/// The replica function returning the caller's presented share links.
+pub const LINK_IDS_FUNCTION: &str = "current_link_ids";
 
 /// The setting holding the caller's verified email, text.
 pub const VERIFIED_EMAIL_SETTING: &str = "app.verified_email";
@@ -88,7 +83,7 @@ pub const VERIFIED_EMAIL_SETTING: &str = "app.verified_email";
 /// declares and binds on no request, each beside the replica function that
 /// answers it with `NULL`, so a deployment on connetto-schema translates and
 /// reads each as unset on the server and on every replica.
-pub const UNBOUND_SETTINGS: [(&str, &str); 6] = [
+pub const UNBOUND_SETTINGS: [(&str, &str); 5] = [
     (
         INSTALLATION_NAMESPACE_SETTING,
         "current_installation_namespace_id",
@@ -96,7 +91,6 @@ pub const UNBOUND_SETTINGS: [(&str, &str); 6] = [
     (INSTALLATION_SETTING, "current_installation_id"),
     (APP_NAMESPACE_SETTING, "current_app_namespace_id"),
     (APP_SETTING, "current_app_id"),
-    (LINK_IDS_SETTING, "current_link_ids"),
     (VERIFIED_EMAIL_SETTING, "current_verified_email"),
 ];
 
@@ -648,7 +642,7 @@ impl SchemaBundle {
     ///    sorted, each as logical then physical, joined with NULs, and its
     ///    policy views, lowercased and sorted, joined with NULs,
     /// 4. [`CALLER_FUNCTION`],
-    /// 5. [`SUBJECTS_FUNCTION`],
+    /// 5. [`LINK_IDS_FUNCTION`],
     /// 6. the user setting's declaration, `0` always bound, `1` may be unset,
     ///    `uuid` may be unset and a `uuid` when set,
     /// 7. whether the subjects setting may be unset, `1` or `0`.
@@ -676,9 +670,9 @@ impl SchemaBundle {
         }
         for field in [
             CALLER_FUNCTION,
-            SUBJECTS_FUNCTION,
+            LINK_IDS_FUNCTION,
             "uuid",
-            presence_field(self.unset_settings.subjects_may_be_unset()),
+            presence_field(self.unset_settings.link_ids_may_be_unset()),
         ] {
             field_into(&mut hasher, field);
         }
@@ -1356,7 +1350,7 @@ mod tests {
                 )
                 .version(),
             reference()
-                .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_subjects())
+                .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_link_ids())
                 .version(),
         ];
         assert_ne!(base, varied[0], "the schema source is part of the version");
@@ -1541,7 +1535,7 @@ mod tests {
                 "orders\u{0}orders_rls_violations",
             ]);
         }
-        fields.extend([CALLER_FUNCTION, SUBJECTS_FUNCTION, "uuid", "0"]);
+        fields.extend([CALLER_FUNCTION, LINK_IDS_FUNCTION, "uuid", "0"]);
         assert_eq!(bundle.version().hash(), &manual_digest(&fields)[..]);
     }
 

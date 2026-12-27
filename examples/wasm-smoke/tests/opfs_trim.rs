@@ -8,8 +8,11 @@
 #![cfg(target_arch = "wasm32")]
 
 mod common;
+mod harness;
 
-use connetto_client::{ClientBuilder, ConnettoConnection, Gate, ReplicaKey, SyncTuning};
+use connetto_client::{
+    ClientBuilder, ClientEvent, ConnettoConnection, Gate, ReplicaKey, SyncTuning,
+};
 use connetto_wasm_smoke::BrowserSocket;
 use connetto_wasm_smoke::build;
 use connetto_wasm_smoke::workers::demo_schema;
@@ -44,7 +47,15 @@ diesel::table! {
 }
 
 diesel::table! {
-    photos (id) {
+    resources (namespace_id, id) {
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
+        id -> rosetta_uuid::sql_types::Uuid,
+    }
+}
+
+diesel::table! {
+    photos (namespace_id, id) {
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
         owner_id -> rosetta_uuid::sql_types::Uuid,
@@ -97,9 +108,7 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
     .await
     .expect("install sahpool vfs");
 
-    // A bare connection, no pump. The pass is local, and the transport only
-    // has to be live so the eviction half of `tidy` runs against the declared
-    // subscriptions, of which there are none.
+    // The connection stays driven while the local trim pass runs.
     let (token, user_id) = common::mint_session().await;
     let credential = build::held(token, &user_id);
     // Far from the defaults so the pass must fire. The freelist is most of
@@ -120,39 +129,49 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
         .await
         .expect("client connect");
 
-    let (pages, freelist) = page_stats(&mut conn);
-    let bytes_before = opfs_bytes(DB_NAME).await;
-    assert_eq!(freelist, 0, "a fresh replica has an empty freelist");
+    for (subscription, query) in [
+        ("trim-users", "SELECT * FROM users"),
+        ("trim-resources", "SELECT * FROM resources"),
+    ] {
+        conn.subscribe(subscription, query)
+            .await
+            .expect("seed subscription");
+        harness::pump_until(
+            &mut conn,
+            |event| matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == subscription),
+        )
+        .await;
+    }
 
-    // One `orders` row the policy admits, which the `photos` foreign key
-    // points at, then the payload rows on `photos.content_id`.
-    let before: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
-        .select(orders::id)
-        .load::<rosetta_uuid::Uuid>(conn.conn())
-        .expect("seed row read")
-        .into_iter()
-        .collect();
+    let (pages, _) = page_stats(&mut conn);
+    let bytes_before = opfs_bytes(DB_NAME).await;
+
+    let order_id = rosetta_uuid::Uuid::new_v4();
     diesel::insert_into(orders::table)
-        .values((orders::owner_id.eq(user_id), orders::quantity.eq(1_i64)))
+        .values((
+            orders::id.eq(order_id),
+            orders::owner_id.eq(user_id),
+            orders::quantity.eq(1_i64),
+        ))
         .execute(conn.conn())
-        .expect("seed row insert");
-    let order_id: rosetta_uuid::Uuid = orders::table
-        .select(orders::id)
-        .load::<rosetta_uuid::Uuid>(conn.conn())
-        .expect("seed row read back")
-        .into_iter()
-        .find(|id| !before.contains(id))
-        .expect("minted order id");
+        .expect("seed order");
     let payload = vec![0x5c_u8; PAYLOAD_BYTES];
+    let mut photo_ids = Vec::with_capacity(ROWS);
     for _ in 0..ROWS {
-        diesel::insert_into(photos::table)
-            .values((
-                photos::order_id.eq(order_id),
-                photos::owner_id.eq(user_id),
-                photos::content_id.eq(&payload),
-            ))
+        let photo_id = connetto_demo_support::stage_photo_for_order(
+            conn.conn(),
+            connetto_file_core::FileId::from_bytes([0x5c; 32]),
+            &user_id,
+            None,
+            None,
+            &order_id,
+        )
+        .expect("grow photo insert");
+        diesel::update(photos::table.find(photo_id))
+            .set(photos::content_id.eq(&payload))
             .execute(conn.conn())
-            .expect("grow row insert");
+            .expect("grow photo payload");
+        photo_ids.push(photo_id);
     }
     let (grown_pages, grown_freelist) = page_stats(&mut conn);
     let bytes_grown = opfs_bytes(DB_NAME).await;
@@ -170,12 +189,19 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
     // since each row was written and deleted before it, and deletes those
     // records, which lands every page they held on the freelist and leaves
     // the file alone.
-    diesel::delete(photos::table.filter(photos::owner_id.eq(user_id)))
-        .execute(conn.conn())
-        .expect("grow row delete");
+    for photo_key in &photo_ids {
+        diesel::delete(photos::table.find(*photo_key))
+            .execute(conn.conn())
+            .expect("grow row delete");
+    }
     diesel::delete(orders::table.filter(orders::id.eq(order_id)))
         .execute(conn.conn())
         .expect("seed row delete");
+    for photo_key in &photo_ids {
+        diesel::delete(resources::table.find(*photo_key))
+            .execute(conn.conn())
+            .expect("photo resource delete");
+    }
     let (pages_deleted, freelist_deleted) = page_stats(&mut conn);
     let bytes_deleted = opfs_bytes(DB_NAME).await;
     assert_eq!(
@@ -194,8 +220,7 @@ async fn the_trim_pass_shrinks_the_opfs_replica() {
         "freeing alone leaves the file at {bytes_freed} bytes"
     );
 
-    // The pass. `tidy` evicts the rows no subscription covers, of which there
-    // are none, and then trims the freelist under the gate set above.
+    // The trim pass returns free pages while retaining subscribed core rows.
     conn.tidy().expect("trim pass");
     let (trimmed_pages, trimmed_freelist) = page_stats(&mut conn);
     let bytes_trimmed = opfs_bytes(DB_NAME).await;

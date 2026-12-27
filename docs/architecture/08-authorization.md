@@ -25,15 +25,15 @@ An authorization change does not require a new session, because permissions reso
 
 ### Binding the caller
 
-Every path that runs SQL as a caller goes through one shared binding, `CallerBinding` in [capability.rs](../../crates/connetto-server/src/capability.rs), because the snapshot and the change path are different executors and a caller bound in one but not the other would see a shared row once and never see it update. The binding sets three Postgres settings, each named by the deployment.
+Every path that runs SQL as a caller goes through one shared binding, `CallerBinding` in [capability.rs](../../crates/connetto-server/src/capability.rs), because the snapshot and the change path are different executors and a caller bound in one but not the other would see a shared row once and never see it update. The binding includes the identity, held links and bot list.
 
 - The identity, under `app.user_id` by default. A policy that names its own identity setting sees nothing when the binding is left at the default, because connetto would set a name the policy never reads.
-- The share keys, packed by the deployment's own key type, under `app.subjects` by default, the key type naming both the setting and the separator the policy unpacks.
+- The held share links, under `app.link_ids` as a `JSON` array of objects containing `namespace_id` and `id`, read by `authz.link_ids()`.
 - The caller's bot list, under `app.bot_list`, with a wildcard value for a caller holding no login, so the ticket and the connection hold the caller to one list.
 
-Every caller binds every setting. By default a half it does not hold takes an unguessable marker minted once per process, by [`connetto_core::auth::absent_marker`], which no row can carry, so an owner comparison against it is false and the row is hidden. An empty string would not do there, because it is a real identity that happens to be blank.
+Every caller binds every setting, and an empty held-link set leaves `app.link_ids` unset for `authz.link_ids()`.
 
-A deployment may instead declare that its policies find the identity or the subjects unset, through [`connetto_core::auth::UnsetSettings`]. The deployment passes the declaration to the translation step through `connetto_translate::Documents::with_unset_settings`, and the artifact carries it to the client build and the server. A half so declared binds `''` when the caller does not hold it, which a policy reads as absent through `NULLIF(current_setting('app.user_id', true), '')`. That form survives a cast such as `::uuid`, which the marker fails. The server's translation of the policies refuses a `NULLIF` over a setting declared always bound, and a bare read of one declared may be unset, so a policy and its declaration cannot disagree. The declaration is part of the schema version, so a client and a server holding different declarations refuse each other at the handshake.
+A deployment may declare that its policies find the identity unset, through [`connetto_core::auth::UnsetSettings`]. The deployment passes the declaration to the translation step through `connetto_translate::Documents::with_unset_settings`, and the artifact carries it to the client build and the server. A half so declared binds `''` when the caller does not hold it, which a policy reads as absent through `NULLIF(current_setting('app.user_id', true), '')`. That form survives a cast such as `::uuid`, which the marker fails. The server's translation of the policies refuses a `NULLIF` over a setting declared always bound, and a bare read of one declared may be unset, so a policy and its declaration cannot disagree. The declaration is part of the schema version, so a client and a server holding different declarations refuse each other at the handshake.
 
 The change path carries the principal and the same role and settings in [`connetto_server::Watcher`], whose `rlsish::Request` states the caller for each question.
 
@@ -164,19 +164,15 @@ The mutation handler asks `VisibilityPolicy::may_write` about a write's first op
 
 Separately from the trait, a mutation applied through the write target runs inside a transaction that binds the caller first, so Postgres row-level security gates the write itself. A policy's `USING` clause doubles as `WITH CHECK`, an insert or update violating it is a hard error, and an update or delete of an invisible row shows up as a zero-row shortfall. That is a second, independent enforcement point.
 
-`UpdateUsing` is judged as a locking read under the update policies' `USING` clauses. `Delete` is judged against the delete policies. An undecidable mint returns [`connetto_server::capability::ShareError::WriteUndecidable`].
+`UpdateUsing` is judged as a locking read under the update policies' `USING` clauses, and `Delete` is judged against the delete policies.
 
 ## Capabilities
 
-A capability is a connetto-signed token asserting one thing, that the bearer is a named subject, for example `key:abc123`. It says nothing about what that subject may do. The permission is a relation on that subject, derived from a Postgres row the application owns, exactly like every other permission. The login token authenticates `user:alice`, the capability authenticates `key:abc123`, and this chapter answers what each may do in exactly the same way, which is why authorization needs no capability-specific path. The wire shape, the grant list and what the reply says about a refusal are in [12-identity-session-capability.md](12-identity-session-capability.md#capability).
+A capability names a concrete `ShareLinkKey`, the namespace and id of a `share_links` row. The link's `grants` and their roles decide access through the database policies.
 
-Permissions live in the database's policy and grant rows. Deleting a grant row triggers the reach path even while a token naming its key remains cryptographically valid. Capability expiry supplies an additional bound.
+The caller writes the link and its grants through ordinary synced writes, then calls `CapabilityIssuer::issue(principal, link, ttl)`. Minting reads the link as the caller and requires it to be visible, unrevoked and unexpired. The token expires at the earlier of its requested lifetime and the link's `expires_at`.
 
-Minting is a library call and this chapter authorizes it. Creating a capability over a resource is itself an action needing authorization, because a caller must not share what it cannot read. The question is about a row and the caller names only its key, so the mint reads the row as the caller, through a row source, before asking, and hands the values over as the view. Values supplied by the caller are refused outright, because a caller that can state the row's contents can get an answer about a row that does not exist. And the read runs as the caller rather than through a role that sees everything, because otherwise a hidden row and an absent row would answer in different times, turning minting into a probe for rows.
-
-A share names the write verbs it certifies, `update` and `delete`, and reading is checked separately for every share. The caller names which of the two verbs the permission row it is about to write will grant, and the mint asks the write question once per named verb, about the row as it stands, refusing the whole share if any is denied. [`connetto_server::capability::ShareLevel`] is that set, `ShareError::NotWritable` is the refusal, and [`connetto_server::capability::IssuedCapability::level`] reports back exactly what was certified. The application is the only party that knows what its own relation means, which is why it names the verbs rather than connetto inferring them.
-
-The level does not enter the token. Two shares of different levels are indistinguishable to the server, and what makes the level binding is the deployment's own `WITH CHECK` on its sharing table, which is the same policy source deciding both halves. Connetto checks the caller may read the resource the mint call names, but the application writes the permission row itself, on its own connection, so what stops that row naming a different resource is the `WITH CHECK` requiring the shared row to be visible to the sharer.
+Revocation, deletion and expiry remove held links from live sessions and resend affected subscriptions. `ShareKeysDropped` tells the client which links to remove from its store and report to the application. Changing a link's grants uses the permission-change resend.
 
 ## File authorization
 

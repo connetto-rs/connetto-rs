@@ -154,19 +154,25 @@ async fn custody_state(client: &NativeClient<NativeTransport>, file_id: FileId) 
 /// Stages `bytes` as alice's photo on her order, posted to the team, and
 /// answers its file id.
 async fn take_photo(content: &Content, order_id: Vec<u8>, owner: &str, bytes: &[u8]) -> FileId {
-    let owner = uuid_bytes(owner);
+    let owner = owner.parse().expect("photo owner");
+    let order = uuid::Uuid::from_slice(&order_id)
+        .expect("photo order")
+        .into();
+    let team = connetto_demo_support::TeamIdentity {
+        namespace_id: team_namespace(),
+        id: team_id(TEAM),
+    };
     let (file_id, ()) = content
-        .stage(bytes, MimeClass::Jpeg, move |conn, file_id| {
-            diesel::insert_into(photos::table)
-                .values((
-                    photos::order_id.eq(order_id),
-                    photos::owner_id.eq(owner),
-                    photos::content_id.eq(file_id.as_bytes().to_vec()),
-                    photos::team_namespace_id.eq(Some(team_namespace())),
-                    photos::team_id.eq(Some(team_id(TEAM))),
-                ))
-                .execute(conn)
-                .map(|_| ())
+        .stage(bytes, MimeClass::Jpeg, move |connection, file_id| {
+            connetto_demo_support::stage_photo_for_order(
+                connection,
+                file_id,
+                &owner,
+                None,
+                Some(&team),
+                &order,
+            )
+            .map(|_| ())
         })
         .await
         .expect("stage the photo");

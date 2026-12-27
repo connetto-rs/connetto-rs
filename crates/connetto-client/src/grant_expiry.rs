@@ -104,7 +104,6 @@ mod tests {
     /// moved or renamed `exp` fails here.
     #[test]
     fn a_real_minted_capability_reads_its_own_expiry() {
-        use connetto_core::auth::CapabilitySubject;
         use connetto_server::{AuthConfig, TokenAuthority};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -112,7 +111,7 @@ mod tests {
         let issued_at = SystemTime::now() - Duration::from_secs(7200);
         let minted = authority
             .mint_capability(
-                &CapabilitySubject::<String>::new("share:doc-1"),
+                connetto_core::test_support::share_link("share:doc-1"),
                 issued_at,
                 Duration::from_secs(3600),
             )

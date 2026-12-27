@@ -33,7 +33,7 @@ impl connetto_client::LiveSpec for PhotosById {
         T::Error: core::fmt::Display,
     {
         photo::photos::table
-            .order(photo::photos::id)
+            .order((photo::photos::namespace_id, photo::photos::id))
             .select(photo::Photo::as_select())
     }
 }

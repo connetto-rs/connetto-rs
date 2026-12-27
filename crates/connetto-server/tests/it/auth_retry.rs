@@ -115,7 +115,7 @@ async fn aggregate_updates(counter: &mut Client) -> Vec<i64> {
 struct UnnameableRows;
 
 impl VisibilityPolicy for UnnameableRows {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = PolicyRefusal;
     type Version = Pg18;
 
@@ -241,7 +241,7 @@ struct FailsFirstSee {
 }
 
 impl VisibilityPolicy for FailsFirstSee {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = io::Error;
     type Version = Pg18;
 

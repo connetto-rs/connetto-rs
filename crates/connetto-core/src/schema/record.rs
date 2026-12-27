@@ -22,7 +22,7 @@ struct BundleRecord<'a> {
     /// The index in `copies` each kind holds, in [`CallerKind::ALL`] order.
     held: [usize; 5],
     tier_history: Cow<'a, TierHistory>,
-    subjects_may_be_unset: bool,
+    link_ids_may_be_unset: bool,
     /// The role each kind acts as, in [`CallerKind::ALL`] order.
     kind_roles: Option<[Cow<'a, str>; 5]>,
 }
@@ -71,7 +71,7 @@ impl<'a> From<&'a SchemaBundle> for BundleRecord<'a> {
                 .collect(),
             held,
             tier_history: Cow::Borrowed(&bundle.tier_history),
-            subjects_may_be_unset: bundle.unset_settings.subjects_may_be_unset(),
+            link_ids_may_be_unset: bundle.unset_settings.link_ids_may_be_unset(),
             kind_roles: bundle
                 .kind_roles
                 .as_ref()
@@ -104,8 +104,8 @@ impl TryFrom<BundleRecord<'_>> for SchemaBundle {
             record.local_tier_ddl,
         )?
         .with_local_tier_before_commit(record.local_tier_before_commit)
-        .with_unset_settings(if record.subjects_may_be_unset {
-            UnsetSettings::ALWAYS_BOUND.with_subjects()
+        .with_unset_settings(if record.link_ids_may_be_unset {
+            UnsetSettings::ALWAYS_BOUND.with_link_ids()
         } else {
             UnsetSettings::ALWAYS_BOUND
         })
@@ -225,7 +225,7 @@ mod tests {
         .expect("the source declares major 2")
         .with_copy(CallerKind::Authenticated, full_copy("authenticated"))
         .with_local_tier_before_commit("SELECT 2;")
-        .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_subjects())
+        .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_link_ids())
         .with_kind_roles(KindRoles::default().with_role(CallerKind::Bot, "robot"))
         .with_tier_history(TierHistory::new(
             major(1),

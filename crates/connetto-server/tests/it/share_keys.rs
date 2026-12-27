@@ -1,9 +1,9 @@
 //! Share keys changed on a running session (R95): the live swap, its metering,
 //! a key dying at its expiry, and a resume whose keys changed while away.
 //!
-//! The snapshot stub writes the keys each read ran under into its patchset, so
-//! a delivered page says which set it was read for. Needs Docker for the write
-//! target the handshake reads its watermark from.
+//! The snapshot stub writes the keys each read ran under into its page's row,
+//! so a delivered page says which set it was read for. Needs Docker for the
+//! write target the handshake reads its watermark from.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +28,7 @@ use subql::backend::CdcEvent;
 use tracing::Instrument;
 
 use super::share_key_clock::ExpiryClock;
+use super::share_link_fixture::{keys_of, keys_page, page_keys};
 
 const PG_DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, label TEXT);";
 
@@ -50,14 +51,6 @@ impl KeyedSnapshot {
             .cloned()
             .expect("a read ran")
     }
-}
-
-fn keys_of(caller: &Principal) -> Vec<String> {
-    caller
-        .capabilities()
-        .iter()
-        .map(|key| key.key().clone())
-        .collect()
 }
 
 impl SnapshotSource for KeyedSnapshot {
@@ -94,17 +87,7 @@ impl SnapshotSource for KeyedSnapshot {
             .lock()
             .expect("capture lock")
             .push(caller.clone());
-        let patchset = keys_of(caller).join(",").into_bytes();
-        let bytes = u64::try_from(patchset.len()).expect("a page length fits u64");
-        Ok(SnapshotPage {
-            patchset,
-            cursor: Cursor::new(Vec::new()),
-            next: None,
-            filled: false,
-            widest_row: bytes,
-            rows: 1,
-            bytes,
-        })
+        Ok(keys_page("items", caller))
     }
 }
 
@@ -119,13 +102,15 @@ struct Settings {
     session: Option<SessionConfig>,
 }
 
-fn manager(fixture: &Fixture, snapshot: &KeyedSnapshot, settings: Settings) -> Manager {
+async fn manager(fixture: &Fixture, snapshot: &KeyedSnapshot, settings: Settings) -> Manager {
+    super::share_link_fixture::seed(fixture).await;
+    let catalog = super::share_link_fixture::catalog(PG_DDL);
     let mut builder = ManagerBuilder::new(
-        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
+        Materializer::builder(connetto_test_harness::catalog(&catalog))
             .build()
             .expect("build materializer"),
         snapshot.clone(),
-        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(&catalog)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(
@@ -159,11 +144,15 @@ async fn next_frame<T: Transport>(transport: &mut T) -> IncomingFrame {
 }
 
 async fn next_control<T: Transport>(transport: &mut T) -> ControlMessage {
-    loop {
-        if let IncomingFrame::Control(msg) = next_frame(transport).await {
-            return msg;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let IncomingFrame::Control(message) = next_frame(transport).await {
+                return message;
+            }
         }
-    }
+    })
+    .await
+    .expect("control frame deadline")
 }
 
 /// Handshake with `grants`, resuming from `resume` taken under `cursor_subjects`.
@@ -180,9 +169,11 @@ async fn connect(
     let mut handshake = Handshake::new(PROTOCOL_VERSION, "share-keys")
         .with_grants(grants.iter().map(|grant| Grant::new(*grant)));
     if let Some((cursor, subjects)) = resume {
-        handshake = handshake
-            .with_cursor(cursor)
-            .with_cursor_subjects(subjects.iter().copied());
+        handshake = handshake.with_cursor(cursor).with_cursor_subjects(
+            subjects
+                .iter()
+                .map(|subject| serde_json::from_str(subject).expect("share link")),
+        );
     }
     client
         .send_control(ControlMessage::Handshake(handshake))
@@ -222,15 +213,19 @@ async fn controls_until<T: Transport>(
     client: &mut T,
     stop: impl Fn(&ControlMessage) -> bool,
 ) -> Vec<ControlMessage> {
-    let mut seen = Vec::new();
-    loop {
-        let msg = next_control(client).await;
-        let done = stop(&msg);
-        seen.push(msg);
-        if done {
-            return seen;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut seen = Vec::new();
+        loop {
+            let message = next_control(client).await;
+            let finished = stop(&message);
+            seen.push(message);
+            if finished {
+                return seen;
+            }
         }
-    }
+    })
+    .await
+    .expect("control response deadline")
 }
 
 fn is_answer(request_id: &str) -> impl Fn(&ControlMessage) -> bool + '_ {
@@ -251,6 +246,7 @@ fn resync_of(label: &str) -> ControlMessage {
 fn kinds(frames: &[ControlMessage]) -> Vec<&'static str> {
     frames
         .iter()
+        .filter(|frame| !matches!(frame, ControlMessage::ShareKeysDropped { .. }))
         .map(|frame| match frame {
             ControlMessage::FullResyncRequired(_) => "resync",
             ControlMessage::SnapshotBegin(_) => "begin",
@@ -268,12 +264,12 @@ fn kinds(frames: &[ControlMessage]) -> Vec<&'static str> {
 async fn a_swap_resends_the_subscription_under_the_new_keys_before_answering() {
     let fixture = Fixture::acquire().await;
     let snapshot = KeyedSnapshot::default();
-    let manager = manager(&fixture, &snapshot, Settings::default());
+    let manager = manager(&fixture, &snapshot, Settings::default()).await;
     let mut client = connect(
         &manager,
         &[
             &format!("user:{}", connetto_test_harness::ids::user("alice")),
-            "key:a",
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
         ],
         None,
     )
@@ -281,13 +277,23 @@ async fn a_swap_resends_the_subscription_under_the_new_keys_before_answering() {
     subscribe(&mut client, "items").await;
     controls_until(&mut client, is_end).await;
 
-    swap(&mut client, "swap-1", &["key:b"]).await;
+    swap(
+        &mut client,
+        "swap-1",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+    )
+    .await;
     let frames = controls_until(&mut client, is_answer("swap-1")).await;
 
     assert_eq!(kinds(&frames), ["resync", "begin", "end", "answer"]);
-    assert_eq!(frames[0], resync_of("items"));
+    assert!(frames.contains(&resync_of("items")));
     let caller = snapshot.last();
-    assert_eq!(keys_of(&caller), ["key:b"]);
+    assert_eq!(
+        keys_of(&caller),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#
+        ]
+    );
     assert_eq!(
         caller.identity().map(|identity| identity.user_id),
         Some(connetto_test_harness::ids::user("alice")),
@@ -299,13 +305,30 @@ async fn a_swap_resends_the_subscription_under_the_new_keys_before_answering() {
 async fn an_unchanged_key_set_is_answered_without_a_resend() {
     let fixture = Fixture::acquire().await;
     let snapshot = KeyedSnapshot::default();
-    let manager = manager(&fixture, &snapshot, Settings::default());
-    let mut client = connect(&manager, &["key:a", "key:b"], None).await;
+    let manager = manager(&fixture, &snapshot, Settings::default()).await;
+    let mut client = connect(
+        &manager,
+        &[
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#,
+        ],
+        None,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     controls_until(&mut client, is_end).await;
     let reads = snapshot.reads();
 
-    swap(&mut client, "same", &["key:b", "key:a", "key:a"]).await;
+    swap(
+        &mut client,
+        "same",
+        &[
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+        ],
+    )
+    .await;
 
     assert_eq!(
         kinds(&controls_until(&mut client, is_answer("same")).await),
@@ -318,12 +341,12 @@ async fn an_unchanged_key_set_is_answered_without_a_resend() {
 async fn a_refused_grant_in_a_swap_is_dropped_without_a_word() {
     let fixture = Fixture::acquire().await;
     let snapshot = KeyedSnapshot::default();
-    let manager = manager(&fixture, &snapshot, Settings::default());
+    let manager = manager(&fixture, &snapshot, Settings::default()).await;
     let mut client = connect(
         &manager,
         &[
             &format!("user:{}", connetto_test_harness::ids::user("alice")),
-            "key:a",
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
         ],
         None,
     )
@@ -337,7 +360,7 @@ async fn a_refused_grant_in_a_swap_is_dropped_without_a_word() {
         &[
             "not-a-grant",
             &format!("user:{}", connetto_test_harness::ids::user("mallory")),
-            "key:b",
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#,
         ],
     )
     .await;
@@ -345,7 +368,12 @@ async fn a_refused_grant_in_a_swap_is_dropped_without_a_word() {
 
     assert_eq!(kinds(&frames), ["resync", "begin", "end", "answer"]);
     let caller = snapshot.last();
-    assert_eq!(keys_of(&caller), ["key:b"]);
+    assert_eq!(
+        keys_of(&caller),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#
+        ]
+    );
     assert_eq!(
         caller.identity().map(|identity| identity.user_id),
         Some(connetto_test_harness::ids::user("alice")),
@@ -368,12 +396,23 @@ async fn a_swap_over_the_subscription_limit_keeps_the_old_keys() {
             ),
             ..Settings::default()
         },
-    );
-    let mut client = connect(&manager, &["key:a"], None).await;
+    )
+    .await;
+    let mut client = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#],
+        None,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     controls_until(&mut client, is_end).await;
 
-    swap(&mut client, "over", &["key:b"]).await;
+    swap(
+        &mut client,
+        "over",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+    )
+    .await;
     let refusal = next_control(&mut client).await;
     let ControlMessage::RateLimited(RateLimited { related_to, .. }) = refusal else {
         panic!("expected the swap to be limited, got {refusal:?}");
@@ -381,7 +420,12 @@ async fn a_swap_over_the_subscription_limit_keeps_the_old_keys() {
     assert_eq!(related_to.as_deref(), Some("over"));
 
     // The old set still stands, so presenting it again changes nothing.
-    swap(&mut client, "again", &["key:a"]).await;
+    swap(
+        &mut client,
+        "again",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#],
+    )
+    .await;
     assert_eq!(
         kinds(&controls_until(&mut client, is_answer("again")).await),
         ["answer"]
@@ -400,8 +444,18 @@ async fn a_held_key_leaves_the_session_at_its_expiry() {
             session: Some(clock.session_config()),
             ..Settings::default()
         },
-    );
-    let mut client = connect(&manager, &[&clock.grant("key:a"), "key:b"], None).await;
+    )
+    .await;
+    let mut client = connect(
+        &manager,
+        &[
+            &clock
+                .grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#),
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#,
+        ],
+        None,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     controls_until(&mut client, is_end).await;
     clock.advance(Duration::from_secs(1));
@@ -409,8 +463,13 @@ async fn a_held_key_leaves_the_session_at_its_expiry() {
     let frames = controls_until(&mut client, is_end).await;
 
     assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
-    assert_eq!(frames[0], resync_of("items"));
-    assert_eq!(keys_of(&snapshot.last()), ["key:b"]);
+    assert!(frames.contains(&resync_of("items")));
+    assert_eq!(
+        keys_of(&snapshot.last()),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -426,8 +485,18 @@ async fn queued_frames_of_an_expired_key_never_follow_the_resend() {
             session: Some(clock.session_config()),
             ..Settings::default()
         },
-    );
-    let mut client = connect(&manager, &[&clock.grant("key:a"), "key:b"], None).await;
+    )
+    .await;
+    let mut client = connect(
+        &manager,
+        &[
+            &clock
+                .grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#),
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#,
+        ],
+        None,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     // With no credit the page and its end wait in the queue behind the begin.
     let ControlMessage::SnapshotBegin(_) = next_control(&mut client).await else {
@@ -448,17 +517,16 @@ async fn queued_frames_of_an_expired_key_never_follow_the_resend() {
     let mut pages = Vec::new();
     loop {
         match next_frame(&mut client).await {
-            IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) => pages.push(
-                String::from_utf8(zstd::decode_all(patch.patchset_zstd.as_slice()).expect("zstd"))
-                    .expect("utf-8"),
-            ),
+            IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) => pages.push(page_keys(&patch)),
             IncomingFrame::Control(ControlMessage::SnapshotEnd(_)) => break,
             _ => {}
         }
     }
     assert_eq!(
         pages,
-        ["key:b"],
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#
+        ],
         "only the page read under the keys left arrives"
     );
 }
@@ -500,17 +568,34 @@ async fn a_resume_under_other_keys_resends_instead_of_catching_up() {
             oplog: Some(InMemoryOplog::default()),
             ..Settings::default()
         },
-    );
+    )
+    .await;
     let cursor = resumable(&manager).await;
 
-    let mut changed = connect(&manager, &["key:b"], Some((cursor.clone(), &["key:a"]))).await;
+    let mut changed = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+        Some((
+            cursor.clone(),
+            &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#],
+        )),
+    )
+    .await;
     let frames = subscribe_and_settle(&mut changed).await;
     assert_eq!(kinds(&frames), ["resync", "begin", "end", "pong"]);
-    assert_eq!(frames[0], resync_of("items"));
+    assert!(frames.contains(&resync_of("items")));
     drop(changed);
 
     let reads = snapshot.reads();
-    let mut same = connect(&manager, &["key:b"], Some((cursor, &["key:b"]))).await;
+    let mut same = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+        Some((
+            cursor,
+            &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+        )),
+    )
+    .await;
     let frames = subscribe_and_settle(&mut same).await;
     assert_eq!(
         kinds(&frames),
@@ -524,8 +609,10 @@ async fn an_unbounded_grant_keeps_a_key_held_by_an_earlier_finite_grant() {
     let fixture = Fixture::acquire().await;
     let snapshot = KeyedSnapshot::default();
     let clock = super::share_key_clock::ExpiryClock::new();
-    let finite = clock.grant("key:a");
-    let other = clock.grant("key:c");
+    let finite =
+        clock.grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#);
+    let other =
+        clock.grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000003"}"#);
     let manager = manager(
         &fixture,
         &snapshot,
@@ -533,119 +620,13 @@ async fn an_unbounded_grant_keeps_a_key_held_by_an_earlier_finite_grant() {
             session: Some(clock.session_config()),
             ..Settings::default()
         },
-    );
-    let mut client = connect(&manager, &[finite.as_str(), "key:a", other.as_str()], None).await;
-    subscribe(&mut client, "items").await;
-    controls_until(&mut client, is_end).await;
-
-    clock.advance(Duration::from_secs(1));
-    let frames = controls_until(&mut client, is_end).await;
-    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
-    assert_eq!(frames[0], resync_of("items"));
-    assert_eq!(
-        keys_of(&snapshot.last()),
-        ["key:a"],
-        "the unbounded grant outranks the finite one and the other key died"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unbounded_grant_keeps_a_key_held_by_a_later_finite_grant() {
-    let fixture = Fixture::acquire().await;
-    let snapshot = KeyedSnapshot::default();
-    let clock = super::share_key_clock::ExpiryClock::new();
-    let finite = clock.grant("key:a");
-    let other = clock.grant("key:c");
-    let manager = manager(
-        &fixture,
-        &snapshot,
-        Settings {
-            session: Some(clock.session_config()),
-            ..Settings::default()
-        },
-    );
-    let mut client = connect(&manager, &["key:a", finite.as_str(), other.as_str()], None).await;
-    subscribe(&mut client, "items").await;
-    controls_until(&mut client, is_end).await;
-
-    clock.advance(Duration::from_secs(1));
-    let frames = controls_until(&mut client, is_end).await;
-    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
-    assert_eq!(frames[0], resync_of("items"));
-    assert_eq!(
-        keys_of(&snapshot.last()),
-        ["key:a"],
-        "the unbounded grant outranks the later finite one and the other key died"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn duplicate_finite_grants_die_at_the_latest_expiry() {
-    let fixture = Fixture::acquire().await;
-    let snapshot = KeyedSnapshot::default();
-    let clock = super::share_key_clock::ExpiryClock::new();
-    // The clock starts at unix second 1000, so the hardcoded expiries spell that fixed start.
-    let first = clock.grant("key:a");
-    let manager = manager(
-        &fixture,
-        &snapshot,
-        Settings {
-            session: Some(clock.session_config()),
-            ..Settings::default()
-        },
-    );
-    let mut client = connect(
-        &manager,
-        &[first.as_str(), "key:c@1003", "key:u", "key:a@1005"],
-        None,
     )
     .await;
-    subscribe(&mut client, "items").await;
-    controls_until(&mut client, is_end).await;
-
-    clock.advance(Duration::from_secs(4));
-    let frames = controls_until(&mut client, is_end).await;
-    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
-    assert_eq!(frames[0], resync_of("items"));
-    assert_eq!(
-        keys_of(&snapshot.last()),
-        ["key:a", "key:u"],
-        "the earlier expiry of the duplicated key lost to the later one"
-    );
-
-    clock.advance(Duration::from_secs(2));
-    let frames = controls_until(&mut client, is_end).await;
-    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
-    assert_eq!(frames[0], resync_of("items"));
-    assert_eq!(
-        keys_of(&snapshot.last()),
-        ["key:u"],
-        "the later expiry still dies the duplicated key"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identity_and_refused_grants_never_touch_the_key_lifetimes() {
-    let fixture = Fixture::acquire().await;
-    let snapshot = KeyedSnapshot::default();
-    let clock = super::share_key_clock::ExpiryClock::new();
-    let finite = clock.grant("key:a");
-    let other = clock.grant("key:c");
-    let manager = manager(
-        &fixture,
-        &snapshot,
-        Settings {
-            session: Some(clock.session_config()),
-            ..Settings::default()
-        },
-    );
     let mut client = connect(
         &manager,
         &[
-            "junk",
-            &format!("user:{}", connetto_test_harness::ids::user("alice")),
             finite.as_str(),
-            "key:a",
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
             other.as_str(),
         ],
         None,
@@ -657,7 +638,154 @@ async fn identity_and_refused_grants_never_touch_the_key_lifetimes() {
     clock.advance(Duration::from_secs(1));
     let frames = controls_until(&mut client, is_end).await;
     assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
-    assert_eq!(frames[0], resync_of("items"));
+    assert!(frames.contains(&resync_of("items")));
+    assert_eq!(
+        keys_of(&snapshot.last()),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#
+        ],
+        "the unbounded grant outranks the finite one and the other key died"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbounded_grant_keeps_a_key_held_by_a_later_finite_grant() {
+    let fixture = Fixture::acquire().await;
+    let snapshot = KeyedSnapshot::default();
+    let clock = super::share_key_clock::ExpiryClock::new();
+    let finite =
+        clock.grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#);
+    let other =
+        clock.grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000003"}"#);
+    let manager = manager(
+        &fixture,
+        &snapshot,
+        Settings {
+            session: Some(clock.session_config()),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let mut client = connect(
+        &manager,
+        &[
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+            finite.as_str(),
+            other.as_str(),
+        ],
+        None,
+    )
+    .await;
+    subscribe(&mut client, "items").await;
+    controls_until(&mut client, is_end).await;
+
+    clock.advance(Duration::from_secs(1));
+    let frames = controls_until(&mut client, is_end).await;
+    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
+    assert!(frames.contains(&resync_of("items")));
+    assert_eq!(
+        keys_of(&snapshot.last()),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#
+        ],
+        "the unbounded grant outranks the later finite one and the other key died"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_finite_grants_die_at_the_latest_expiry() {
+    let fixture = Fixture::acquire().await;
+    let snapshot = KeyedSnapshot::default();
+    let clock = super::share_key_clock::ExpiryClock::new();
+    // The clock starts at unix second 1000, so the hardcoded expiries spell that fixed start.
+    let first =
+        clock.grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#);
+    let manager = manager(
+        &fixture,
+        &snapshot,
+        Settings {
+            session: Some(clock.session_config()),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let mut client = connect(
+        &manager,
+        &[
+            first.as_str(),
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000003"}@1003"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000004"}"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}@1005"#,
+        ],
+        None,
+    )
+    .await;
+    subscribe(&mut client, "items").await;
+    controls_until(&mut client, is_end).await;
+
+    clock.advance(Duration::from_secs(4));
+    let frames = controls_until(&mut client, is_end).await;
+    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
+    assert!(frames.contains(&resync_of("items")));
+    assert_eq!(
+        keys_of(&snapshot.last()),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000004"}"#
+        ],
+        "the earlier expiry of the duplicated key lost to the later one"
+    );
+
+    clock.advance(Duration::from_secs(2));
+    let frames = controls_until(&mut client, is_end).await;
+    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
+    assert!(frames.contains(&resync_of("items")));
+    assert_eq!(
+        keys_of(&snapshot.last()),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000004"}"#
+        ],
+        "the later expiry still dies the duplicated key"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_and_refused_grants_never_touch_the_key_lifetimes() {
+    let fixture = Fixture::acquire().await;
+    let snapshot = KeyedSnapshot::default();
+    let clock = super::share_key_clock::ExpiryClock::new();
+    let finite =
+        clock.grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#);
+    let other =
+        clock.grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000003"}"#);
+    let manager = manager(
+        &fixture,
+        &snapshot,
+        Settings {
+            session: Some(clock.session_config()),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let mut client = connect(
+        &manager,
+        &[
+            "junk",
+            &format!("user:{}", connetto_test_harness::ids::user("alice")),
+            finite.as_str(),
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+            other.as_str(),
+        ],
+        None,
+    )
+    .await;
+    subscribe(&mut client, "items").await;
+    controls_until(&mut client, is_end).await;
+
+    clock.advance(Duration::from_secs(1));
+    let frames = controls_until(&mut client, is_end).await;
+    assert_eq!(kinds(&frames), ["resync", "begin", "end"]);
+    assert!(frames.contains(&resync_of("items")));
     let caller = snapshot.last();
     assert_eq!(
         caller.identity().map(|context| context.user_id),
@@ -666,10 +794,15 @@ async fn identity_and_refused_grants_never_touch_the_key_lifetimes() {
     );
     assert_eq!(
         keys_of(&caller),
-        ["key:a"],
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#
+        ],
         "neither the refused grant nor the identity touched the key's lifetime"
     );
 }
+
+#[path = "share_link_lifecycle.rs"]
+mod lifecycle;
 
 #[path = "share_key_admission.rs"]
 mod admission;

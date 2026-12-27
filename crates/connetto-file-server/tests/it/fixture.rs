@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use bytes::Bytes;
+use connetto_core::auth::ShareLinkKey;
 use connetto_core::{LivenessFuture, LivenessUnknown, SessionId, SessionLiveness};
 use connetto_file_core::{ChunkHash, ChunkMeta, FileId};
 use connetto_file_server::{
@@ -21,6 +22,13 @@ use pg_diesel::test_support::{Lease, Pool as ClusterPool};
 
 pub fn user(name: &str) -> rosetta_uuid::Uuid {
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+}
+
+pub fn share_link(identifier: u128) -> ShareLinkKey {
+    ShareLinkKey {
+        namespace_id: uuid::Uuid::from_u128(0xa18f0000_0000_4000_8000_000000000000).into(),
+        id: uuid::Uuid::from_u128(identifier).into(),
+    }
 }
 
 /// The owner function every fixture installs: the account of the metadata
@@ -153,52 +161,61 @@ pub const FIXTURE_STMTS_RLS_ONLY: &[&str] = &[
     OWNER_GRANT,
 ];
 
-/// DDL for a deployment whose policy and visibility function read the packed
-/// capability subjects beside the identity, which is chapter 08's union row.
-pub const FIXTURE_STMTS_SUBJECTS: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS test_file_metadata (
-         file_id     BYTEA NOT NULL,
-         uploaded_by TEXT  NOT NULL,
+pub const FIXTURE_STMTS_LINKS: &[&str] = &[
+    "CREATE TABLE test_file_metadata (
+         file_id BYTEA NOT NULL,
+         uploaded_by TEXT NOT NULL,
          PRIMARY KEY (file_id, uploaded_by)
      )",
     "ALTER TABLE test_file_metadata ENABLE ROW LEVEL SECURITY",
-    "CREATE POLICY test_metadata_rls ON test_file_metadata FOR SELECT
-         USING (uploaded_by = current_setting('app.user_id', TRUE)
-                OR uploaded_by = ANY(string_to_array(current_setting('app.subjects', TRUE), ',')))",
+    "CREATE POLICY test_metadata_rls ON test_file_metadata FOR SELECT USING (
+         uploaded_by = current_setting('app.user_id', TRUE)
+         OR EXISTS (SELECT 1 FROM public.resources resource
+                    WHERE resource.namespace_id = 'a18f0000-0000-4000-8000-000000000000'
+                      AND resource.id = md5(encode(file_id, 'hex'))::uuid))",
     "DO $$ BEGIN
          CREATE ROLE connetto_file_server LOGIN PASSWORD 'cfs_reader' NOINHERIT;
      EXCEPTION WHEN duplicate_object THEN NULL;
      END $$",
-    "GRANT SELECT ON _cfs_manifests        TO connetto_file_server",
-    "GRANT SELECT ON _cfs_manifest_chunks  TO connetto_file_server",
-    "GRANT SELECT ON test_file_metadata    TO connetto_file_server",
-    "CREATE OR REPLACE FUNCTION connetto_visible_files(p_file_ids BYTEA[])
-     RETURNS BYTEA[] LANGUAGE sql SECURITY INVOKER
-         SET search_path TO '' AS $$
-         SELECT ARRAY(
-             SELECT f FROM UNNEST(p_file_ids) AS f
-             WHERE EXISTS (
-                 SELECT 1 FROM public.test_file_metadata m
-                 WHERE m.file_id = f
-                   AND (m.uploaded_by = current_setting('app.user_id', TRUE)
-                        OR m.uploaded_by = ANY(
-                            string_to_array(current_setting('app.subjects', TRUE), ',')))
-             )
-         )
+    "GRANT anon, authenticated TO connetto_file_server",
+    "GRANT SELECT ON _cfs_manifests, _cfs_manifest_chunks TO connetto_file_server",
+    "GRANT SELECT ON test_file_metadata TO connetto_file_server, anon, authenticated",
+    "CREATE OR REPLACE FUNCTION connetto_visible_files(targets BYTEA[]) RETURNS BYTEA[]
+     LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$
+         SELECT ARRAY(SELECT DISTINCT file_id FROM public.test_file_metadata
+                      WHERE file_id = ANY(targets))
      $$",
-    "GRANT EXECUTE ON FUNCTION connetto_visible_files TO connetto_file_server",
-    "CREATE OR REPLACE FUNCTION connetto_set_content_state(
-         p_file_id   BYTEA,
-         p_new_state TEXT,
-         p_caller    TEXT
-     ) RETURNS BYTEA LANGUAGE plpgsql SECURITY DEFINER
-         SET search_path TO '' AS $$
+    "GRANT EXECUTE ON FUNCTION connetto_visible_files TO connetto_file_server, anon, authenticated",
+    "CREATE OR REPLACE FUNCTION connetto_set_content_state(target BYTEA, state TEXT, caller TEXT)
+     RETURNS BYTEA LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+     DECLARE
+         target_resource UUID := md5(encode(target, 'hex'))::uuid;
      BEGIN
-         INSERT INTO public.test_file_metadata (file_id, uploaded_by)
-         VALUES (p_file_id, p_caller)
-         ON CONFLICT DO NOTHING;
-         RETURN p_file_id;
-     END;
+         IF left(caller, 1) = '{' THEN
+             INSERT INTO public.resources (
+                 namespace_id, id, kind, organization_namespace_id, organization_id,
+                 parent_namespace_id, parent_id, parent_kind, created_by_id
+             ) VALUES (
+                 'a18f0000-0000-4000-8000-000000000000', target_resource, 'ownable',
+                 'a18f0000-0000-4000-8000-000000000000', 'a18f0000-0000-4000-8000-000000000010',
+                 'a18f0000-0000-4000-8000-000000000000', 'a18f0000-0000-4000-8000-000000000020',
+                 'project', 'f7d8be13-2a72-5104-bd02-7a5964737a91'
+             ) ON CONFLICT DO NOTHING;
+             INSERT INTO public.grants (
+                 resource_namespace_id, resource_id, resource_kind,
+                 organization_namespace_id, organization_id,
+                 grantee_namespace_id, grantee_id, grantee_kind, role
+             ) VALUES (
+                 'a18f0000-0000-4000-8000-000000000000', target_resource, 'ownable',
+                 'a18f0000-0000-4000-8000-000000000000', 'a18f0000-0000-4000-8000-000000000010',
+                 (caller::jsonb ->> 'namespace_id')::uuid,
+                 (caller::jsonb ->> 'id')::uuid, 'link', 'reader'
+             ) ON CONFLICT DO NOTHING;
+         END IF;
+         INSERT INTO public.test_file_metadata (file_id, uploaded_by) VALUES (target, caller)
+             ON CONFLICT DO NOTHING;
+         RETURN target;
+     END
      $$",
     "GRANT EXECUTE ON FUNCTION connetto_set_content_state TO connetto_file_server",
     OWNER_FN,
@@ -316,6 +333,7 @@ pub struct Pg {
     _lease: parking_lot::Mutex<Lease>,
     pub url_admin: String,
     pub url_reader: String,
+    pub core_links: bool,
 }
 
 impl Pg {
@@ -328,9 +346,9 @@ impl Pg {
         Self::start_with_fixture_stmts(FIXTURE_STMTS_RLS_ONLY).await
     }
 
-    /// Leases a cluster whose policy reads the packed subjects beside the identity.
-    pub async fn start_with_subjects() -> Self {
-        Self::start_with_fixture_stmts(FIXTURE_STMTS_SUBJECTS).await
+    /// Leases a cluster whose files are core resources granted to share links.
+    pub async fn start_with_links() -> Self {
+        Self::start_with_fixture_stmts(FIXTURE_STMTS_LINKS).await
     }
 
     /// Leases a cluster whose policy reads the deployment's own identity setting.
@@ -357,7 +375,25 @@ impl Pg {
             _lease: parking_lot::Mutex::new(lease),
             url_admin,
             url_reader,
+            core_links: fixture_stmts == FIXTURE_STMTS_LINKS,
         };
+        if pg.core_links {
+            let pool = pg.admin_pool().await;
+            connetto_test_harness::standard_schema::provision(&pool).await;
+            let fixture = connetto_test_harness::share_links::ShareFixture::new(user("alice"));
+            fixture.seed(&pool).await;
+            for identifier in [1, 2] {
+                fixture
+                    .link(
+                        &pool,
+                        connetto_core::auth::ShareLinkKey {
+                            namespace_id: fixture.namespace_id,
+                            id: uuid::Uuid::from_u128(identifier).into(),
+                        },
+                    )
+                    .await;
+            }
+        }
         pg.apply_ddl(fixture_stmts).await;
         pg
     }
@@ -804,6 +840,10 @@ async fn build_router_answering(
     sessions: Arc<Sessions>,
 ) -> (Router, TicketSigner) {
     let (signer, verifier) = make_signer();
+    let mut caller_settings = caller_settings;
+    if pg.core_links {
+        caller_settings.kind_roles = Some(connetto_core::auth::KindRoles::default());
+    }
     let cfg: Config<DefaultFileSchema> = Config {
         pools: AppPools {
             admin: pg.admin_pool().await,
@@ -846,9 +886,7 @@ pub async fn insert_manifest_bypassing_intent(
     caller: &ContentCaller,
     chunks: &[ChunkMeta],
 ) {
-    let caller = &caller
-        .storage_key(',')
-        .expect("the caller owns manifest rows");
+    let caller = &caller.storage_key().expect("the caller owns manifest rows");
     let total_len: i64 = chunks
         .iter()
         .map(|c| i64::try_from(c.len).expect("chunk len fits i64"))
@@ -909,9 +947,7 @@ pub async fn insert_committed_manifest(
     chunks: &[ChunkMeta],
 ) {
     insert_manifest_bypassing_intent(conn, file_id, caller, chunks).await;
-    let caller = &caller
-        .storage_key(',')
-        .expect("the caller owns manifest rows");
+    let caller = &caller.storage_key().expect("the caller owns manifest rows");
 
     // Mark all chunk rows stored for this (file_id, caller) pair.
     diesel::sql_query(
@@ -966,11 +1002,7 @@ pub fn split_simple(ddl: &str) -> Vec<&str> {
 /// Registers `file_id` as owned by `caller` in the test fixture metadata table,
 /// making it visible to that caller through the RLS-gated function.
 pub async fn register_file_ownership(conn: &mut AsyncPgConnection, file_id: &FileId, caller: &str) {
-    let caller = if caller.starts_with("key:") {
-        caller.to_owned()
-    } else {
-        crate::fixture::user(caller).to_string()
-    };
+    let caller = crate::fixture::user(caller).to_string();
     diesel::sql_query(
         "INSERT INTO test_file_metadata (file_id, uploaded_by)
          VALUES ($1, $2)
@@ -981,6 +1013,28 @@ pub async fn register_file_ownership(conn: &mut AsyncPgConnection, file_id: &Fil
     .execute(conn)
     .await
     .expect("register file ownership");
+}
+
+pub async fn register_link_ownership(
+    connection: &mut AsyncPgConnection,
+    file_id: &FileId,
+    link: ShareLinkKey,
+) {
+    diesel::define_sql_function! {
+        fn connetto_set_content_state(
+            target: diesel::sql_types::Binary,
+            state: diesel::sql_types::Text,
+            caller: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Binary;
+    }
+    diesel::select(connetto_set_content_state(
+        file_id.as_bytes().as_slice(),
+        "stored",
+        serde_json::to_string(&link).expect("share links serialize"),
+    ))
+    .get_result::<Vec<u8>>(connection)
+    .await
+    .expect("grant file resource");
 }
 
 /// Returns the number of rows in `_cfs_chunk_registry` for `hash`.
@@ -1032,13 +1086,12 @@ pub fn listed(user_id: &str, bot_list: &str) -> ContentCaller {
     )
 }
 
-/// A ticket caller carrying share-key subjects and no login, the person's
-/// wildcard for the bot list.
-pub fn keyed<'a>(subjects: impl IntoIterator<Item = &'a str>) -> ContentCaller {
+/// A caller holding share links without a login.
+pub fn keyed(links: impl IntoIterator<Item = ShareLinkKey>) -> ContentCaller {
     ContentCaller::new(
         None,
         None,
-        subjects.into_iter().map(ToOwned::to_owned),
+        links,
         connetto_core::BOT_LIST_WILDCARD.to_owned(),
     )
 }

@@ -28,10 +28,10 @@ fn schema() -> SyncSchema {
             "-- connetto:major 1",
             "",
             connetto_core::ReplicaCopy::new(
-                "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL); \
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner BLOB, link_namespace_id BLOB, link_id BLOB); \
          CREATE VIEW visible AS SELECT * FROM notes \
-         WHERE owner = current_app_user() \
-            OR instr(',' || current_app_subjects() || ',', ',' || owner || ',') > 0;",
+         WHERE owner = unhex(replace(current_app_user(), '-', '')) \
+            OR (link_namespace_id, link_id) IN (SELECT unhex(replace(json_extract(held_link.value, '$.namespace_id'), '-', '')), unhex(replace(json_extract(held_link.value, '$.id'), '-', '')) FROM json_each(current_link_ids()) AS held_link);",
                 Vec::<(String, String)>::new(),
                 vec!["visible".to_owned()],
             ),
@@ -104,7 +104,7 @@ async fn tab(hub: &RelayHub, client_id: &str) -> ConnettoClient<MessageTransport
 
 async fn subjects(tab: &ConnettoClient<MessageTransport<MessagePort>>) -> Option<String> {
     tab.with_conn(|conn| {
-        diesel::sql_query("SELECT current_app_subjects() AS subjects")
+        diesel::sql_query("SELECT current_link_ids() AS subjects")
             .get_result::<Subjects>(conn.conn())
             .expect("the mirror answers its subjects function")
             .subjects
@@ -145,15 +145,33 @@ async fn a_tab_change_reaches_every_tab_of_the_relay() {
     first
         .add_share_key(
             &grant(None),
-            &CapabilitySubject::<String>::new("shared".to_owned()),
+            &CapabilitySubject::new(connetto_core::test_support::share_link("shared")),
         )
         .await
         .expect("the worker holds the key");
-    assert_eq!(subjects(&first).await.as_deref(), Some("shared"));
-    await_subjects(&second, Some("shared"), Duration::from_secs(5)).await;
+    assert_eq!(
+        subjects(&first).await.as_deref(),
+        Some(
+            serde_json::to_string(&[connetto_core::test_support::share_link("shared")])
+                .unwrap()
+                .as_str()
+        )
+    );
+    await_subjects(
+        &second,
+        Some(
+            serde_json::to_string(&[connetto_core::test_support::share_link("shared")])
+                .unwrap()
+                .as_str(),
+        ),
+        Duration::from_secs(5),
+    )
+    .await;
 
     second
-        .remove_share_key(&CapabilitySubject::<String>::new("shared".to_owned()))
+        .remove_share_key(&CapabilitySubject::new(
+            connetto_core::test_support::share_link("shared"),
+        ))
         .await
         .expect("the worker drops the key");
     assert_eq!(subjects(&second).await, None);
@@ -171,11 +189,20 @@ async fn an_expired_key_leaves_every_tab_of_the_relay() {
     first
         .add_share_key(
             &grant(Some(expires)),
-            &CapabilitySubject::<String>::new("brief".to_owned()),
+            &CapabilitySubject::new(connetto_core::test_support::share_link("brief")),
         )
         .await
         .expect("the worker holds the key");
-    await_subjects(&second, Some("brief"), Duration::from_secs(2)).await;
+    await_subjects(
+        &second,
+        Some(
+            serde_json::to_string(&[connetto_core::test_support::share_link("brief")])
+                .unwrap()
+                .as_str(),
+        ),
+        Duration::from_secs(2),
+    )
+    .await;
 
     await_subjects(&first, None, Duration::from_secs(10)).await;
     await_subjects(&second, None, Duration::from_secs(5)).await;

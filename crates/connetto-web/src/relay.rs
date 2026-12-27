@@ -5989,6 +5989,17 @@ where
             }
             Ok(())
         }
+        ClientEvent::ShareKeysDropped { links } => {
+            restate_identity(worker, state)?;
+            for tab in state.tabs.values().filter(|tab| tab.handshaken) {
+                let _ = tab
+                    .out
+                    .send(TabOut::Control(ControlMessage::ShareKeysDropped {
+                        links: links.clone(),
+                    }));
+            }
+            Ok(())
+        }
         ClientEvent::Held(held) => {
             // The worker owns the drain of an older major's held work, so
             // every handshaken tab hears how it settled (R31).
@@ -8003,7 +8014,7 @@ mod tests {
         let mut worker = ClientBuilder::new(schema, || async {
             Err::<LoopbackTransport, _>("no redial")
         })
-        .with_share_keys(Vec::<(Grant, CapabilitySubject<String>)>::new())
+        .with_share_keys(Vec::<(Grant, CapabilitySubject)>::new())
         .signed_in(
             HeldCredential::new(Grant::new(format!("user:{}", user("gate"))), &user("gate"))
                 .expect("identity"),
@@ -8054,7 +8065,7 @@ mod tests {
         worker
             .add_share_key(
                 &Grant::new(format!("header.{payload}.signature")),
-                &CapabilitySubject::<String>::new("gate-subject"),
+                &CapabilitySubject::new(connetto_core::test_support::share_link("gate-subject")),
             )
             .await
             .expect("hold the expiring key");
@@ -8107,9 +8118,7 @@ mod tests {
                 .await;
                 assert_eq!(
                     *store.0.borrow(),
-                    vec![ShareKeySet::new(
-                        Vec::<(Grant, CapabilitySubject<String>)>::new()
-                    )],
+                    vec![ShareKeySet::new(Vec::<(Grant, CapabilitySubject)>::new())],
                     "approval persists the reduced set exactly once",
                 );
             };
@@ -9558,6 +9567,38 @@ mod tests {
         assert_eq!(note_count(&mut worker), 3, "the next write committed");
     }
 
+    #[wasm_bindgen_test]
+    fn dropped_links_reach_every_attached_tab() {
+        let link = connetto_core::test_support::share_link("revoked");
+        let mut worker = offline_signed_in(DDL);
+        let mut state = super::HubState::default();
+        let (first, mut first_received) = tokio::sync::mpsc::unbounded_channel();
+        let (second, mut second_received) = tokio::sync::mpsc::unbounded_channel();
+        let (pending, mut pending_received) = tokio::sync::mpsc::unbounded_channel();
+        super::attach_tab(&mut state, 1, first);
+        super::attach_tab(&mut state, 2, second);
+        super::attach_tab(&mut state, 3, pending);
+        state.tabs.get_mut(&1).unwrap().handshaken = true;
+        state.tabs.get_mut(&2).unwrap().handshaken = true;
+        super::handle_worker_event(
+            &mut worker,
+            &mut state,
+            connetto_client::ClientEvent::ShareKeysDropped { links: vec![link] },
+        )
+        .unwrap();
+        for received in [&mut first_received, &mut second_received] {
+            match received.try_recv().unwrap() {
+                super::TabOut::Control(
+                    connetto_core::messages::ControlMessage::ShareKeysDropped { links },
+                ) => {
+                    assert_eq!(links, vec![link]);
+                }
+                _ => panic!("expected dropped links"),
+            }
+        }
+        assert!(pending_received.try_recv().is_err());
+    }
+
     /// A locked hub answers a tab's share-key change with `Locked` and holds
     /// the set it held, stating nothing to any tab.
     #[wasm_bindgen_test]
@@ -9585,7 +9626,7 @@ mod tests {
                 request_id: "locked".to_owned(),
                 change: ShareKeyChange::Add {
                     grant: connetto_client::Grant::new("h.e30.s"),
-                    subject: "kept-out".to_owned(),
+                    link: connetto_core::test_support::share_link("kept-out"),
                 },
             },
         )
@@ -9607,7 +9648,7 @@ mod tests {
             "no tab hears a new identity"
         );
         assert_eq!(
-            worker.relay_identity().expect("identity").subjects,
+            worker.relay_identity().expect("identity").link_ids,
             None,
             "the worker holds the set it held"
         );
@@ -9829,7 +9870,7 @@ mod tests {
             IncomingFrame::Control(ControlMessage::TabShareKeyChange(TabShareKeyChange {
                 request_id: "attach".to_owned(),
                 change: ShareKeyChange::Remove {
-                    subject: "gone".to_owned(),
+                    link: connetto_core::test_support::share_link("gone"),
                 },
             })),
         );

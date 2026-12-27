@@ -39,24 +39,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use connetto_core::auth::CapabilitySubject;
 use connetto_demo_tools::users::DemoHooks;
 use connetto_server::builder::{
     ContentSettings, Database, OidcProvider, ServerBuilder, ServerHandle, StoreSpec, TokenKeys,
 };
 use connetto_server::{CookieSameSite, RuntimeWritableCatalog};
 use connetto_test_harness::stack::{
-    DEMO_DEPLOYMENT, KeyDir, SYNC_PORT_VAR, display_command, ensure_server_bin, exe_name, ports,
-    provision, repo_path, require_free, require_success, run_process, strings, test_profile,
-    wait_for_tcp, wait_until_closed,
+    DEMO_DEPLOYMENT, PhotoShare, SYNC_PORT_VAR, display_command, ensure_server_bin, exe_name,
+    ports, provision, repo_path, require_free, require_success, run_process, seed_photo_share,
+    strings, test_profile, wait_for_tcp, wait_until_closed,
 };
-use connetto_test_harness::{Fixture, MockOauth, PUBLICATION, SLOT, with_user};
+use connetto_test_harness::{MockOauth, PUBLICATION, SLOT, with_user};
 use connetto_translate::Artifact;
 use diesel_async::AsyncPgConnection;
 use tokio::process::Command;
@@ -100,7 +99,7 @@ struct Services {
     idp: MockOauth,
     envs: Vec<(String, String)>,
     addresses: Addresses,
-    share: Arc<Share>,
+    share: Arc<PhotoShare>,
     _browser_home: tempfile::TempDir,
 }
 
@@ -201,7 +200,7 @@ struct InProcServer {
     config: Arc<ServerConfig>,
     admin_url: String,
     bind: String,
-    share: Arc<Share>,
+    share: Arc<PhotoShare>,
     state: Arc<tokio::sync::Mutex<Option<Running>>>,
 }
 
@@ -408,7 +407,7 @@ fn writable_catalog(spec: &str) -> RuntimeWritableCatalog {
 }
 
 /// The stack's development routes, mounted on the server's own router.
-fn dev_routes(server: InProcServer, share: Share) -> Router {
+fn dev_routes(server: InProcServer, share: PhotoShare) -> Router {
     let restarting = server.clone();
     // The R90 browser contract fetches with `credentials: "include"`, and a
     // wildcard `Access-Control-Allow-Origin` is hard-rejected with credentials,
@@ -423,15 +422,16 @@ fn dev_routes(server: InProcServer, share: Share) -> Router {
             LANDING_PATH,
             get(|| async { "connetto dev landing: the code is in this URL" }),
         )
-        // Hand-built rather than serialized, so the stack keeps its
-        // dependency list to what it already needs.
         .route(
             SHARE_PATH,
-            get(|| async move {
-                format!(
-                    "{{\"grant\":\"{}\",\"subject\":\"{}\",\"photo\":\"{}\"}}",
-                    share.token, share.subject, share.photo
-                )
+            get(move || async move {
+                serde_json::json!({
+                    "grant": share.token,
+                    "subject": share.subject,
+                    "photo_namespace": share.photo.0,
+                    "photo": share.photo.1,
+                })
+                .to_string()
             }),
         )
         .route(
@@ -626,7 +626,7 @@ fn parse_shard(value: &str) -> Result<Shard> {
 
 async fn prepare_services(server_bin: PathBuf, addresses: Addresses) -> Result<Services> {
     let provisioned = provision(&DEMO_DEPLOYMENT, "connetto-browser-stack", None).await?;
-    let share = seed_share(&provisioned.fixture, &provisioned.keys).await?;
+    let share = seed_photo_share(&provisioned.fixture, &provisioned.keys).await?;
     let idp = MockOauth::start().await;
 
     let mut envs = addresses.suite_env().to_vec();
@@ -961,65 +961,6 @@ where
         eprintln!("{line}");
     }
     Ok(hung)
-}
-
-/// A minted share key, the row only its holder can see, and the token a tab
-/// presents to claim it.
-#[derive(Clone)]
-struct Share {
-    subject: String,
-    token: String,
-    photo: String,
-}
-
-/// Mint one share key, and seed a photo owned by it.
-///
-/// The demo's `photos_p` admits a row whose owner is among the caller's keys,
-/// so a row owned by the key's own rendering is reachable by its holder and
-/// by nobody else. The sharer writing that row is the application's business,
-/// which here is this fixture: connetto mints the key and the deployment
-/// decides what it names.
-///
-/// The token is minted with the same key material and the default issuer and
-/// audience the server binary runs with, so the handshake it is presented to
-/// resolves it into the caller's subject set.
-async fn seed_share(fixture: &Fixture, keys: &KeyDir) -> Result<Share> {
-    let subject = uuid::Uuid::new_v4().to_string();
-    let photo = uuid::Uuid::new_v4().to_string();
-    let order = uuid::Uuid::new_v4().to_string();
-    fixture
-        .setup(&[
-            &format!(
-                "INSERT INTO orders (id, owner_id, quantity) \
-                 VALUES ('{order}', '{subject}', 1)"
-            ),
-            &format!(
-                "INSERT INTO photos (id, order_id, owner_id, content_id, content_state) \
-                 VALUES ('{photo}', '{order}', '{subject}', '\\x00', NULL)"
-            ),
-        ])
-        .await;
-    let private = tokio::fs::read(&keys.private)
-        .await
-        .with_context(|| format!("reading {}", keys.private.display()))?;
-    let public = tokio::fs::read(&keys.public)
-        .await
-        .with_context(|| format!("reading {}", keys.public.display()))?;
-    let config = connetto_server::AuthConfig::default();
-    let authority = connetto_server::TokenAuthority::from_ed_pem(&private, &public, &config)
-        .map_err(|err| anyhow!("building the token authority: {err}"))?;
-    let token = authority
-        .mint_capability(
-            &CapabilitySubject::<String>::new(subject.clone()),
-            SystemTime::now(),
-            config.capability_ttl(),
-        )
-        .map_err(|err| anyhow!("minting the demo share key: {err}"))?;
-    Ok(Share {
-        subject,
-        token,
-        photo,
-    })
 }
 
 #[cfg(test)]

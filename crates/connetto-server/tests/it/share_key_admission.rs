@@ -41,7 +41,11 @@ impl SnapshotSource for HeldPage {
         caller: &Principal,
         page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
-        if keys_of(caller) == ["key:blocker"] {
+        if keys_of(caller)
+            == [
+                r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000005"}"#,
+            ]
+        {
             self.entered.notify_one();
             tokio::time::timeout(Duration::from_secs(10), self.release.notified())
                 .await
@@ -61,17 +65,19 @@ impl SnapshotSource for HeldPage {
 
 type Manager = Arc<SessionManager<HeldPage, RosterAuth, ConnettoDefaults>>;
 
-fn manager(fixture: &Fixture, source: &HeldPage, credits: u32) -> Manager {
+async fn manager(fixture: &Fixture, source: &HeldPage, credits: u32) -> Manager {
+    crate::share_link_fixture::seed(fixture).await;
     let gate = connetto_server::ReaderReserve::new()
         .with_total(2)
         .with_reserved(1)
         .gate();
+    let catalog = crate::share_link_fixture::catalog(PG_DDL);
     ManagerBuilder::new(
-        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
+        Materializer::builder(connetto_test_harness::catalog(&catalog))
             .build()
             .expect("materializer"),
         source.clone(),
-        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)).withholding(WITHHELD_ID),
+        RosterAuth::granting_nobody(crate::served_tables(&catalog)).withholding(WITHHELD_ID),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(
@@ -148,9 +154,17 @@ async fn credits(client: &mut LoopbackTransport) {
 async fn a_blocked_reader_refuses_a_swap_and_preserves_its_old_keys() {
     let fixture = Fixture::acquire().await;
     let source = HeldPage::new(false);
-    let manager = manager(&fixture, &source, 4);
-    let mut victim = connect(&manager, "key:a").await;
-    let mut blocker = connect(&manager, "key:blocker").await;
+    let manager = manager(&fixture, &source, 4).await;
+    let mut victim = connect(
+        &manager,
+        r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+    )
+    .await;
+    let mut blocker = connect(
+        &manager,
+        r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000005"}"#,
+    )
+    .await;
     subscribe(&mut victim, "items").await;
     controls_until(&mut victim, is_end).await;
     subscribe(&mut blocker, "occupied").await;
@@ -160,9 +174,19 @@ async fn a_blocked_reader_refuses_a_swap_and_preserves_its_old_keys() {
 
     subscribe(&mut victim, "other").await;
     limited(&mut victim, "other").await;
-    swap(&mut victim, "denied", &["key:b"]).await;
+    swap(
+        &mut victim,
+        "denied",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+    )
+    .await;
     limited(&mut victim, "denied").await;
-    swap(&mut victim, "unchanged", &["key:a"]).await;
+    swap(
+        &mut victim,
+        "unchanged",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#],
+    )
+    .await;
     assert_eq!(
         kinds(&controls_until(&mut victim, is_answer("unchanged")).await),
         ["answer"]
@@ -170,16 +194,31 @@ async fn a_blocked_reader_refuses_a_swap_and_preserves_its_old_keys() {
 
     source.release.notify_one();
     controls_until(&mut blocker, is_end).await;
-    swap(&mut victim, "admitted", &["key:b"]).await;
+    swap(
+        &mut victim,
+        "admitted",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+    )
+    .await;
     let frames = controls_until(&mut victim, is_answer("admitted")).await;
     assert_eq!(kinds(&frames), ["resync", "begin", "end", "answer"]);
-    assert_eq!(keys_of(&source.inner.last()), ["key:b"]);
+    assert_eq!(
+        keys_of(&source.inner.last()),
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#
+        ]
+    );
 
     subscribe(&mut blocker, "occupied-again").await;
     tokio::time::timeout(Duration::from_secs(10), source.entered.notified())
         .await
         .expect("the returned slot is occupied again");
-    swap(&mut victim, "expired-reservation", &["key:c"]).await;
+    swap(
+        &mut victim,
+        "expired-reservation",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000003"}"#],
+    )
+    .await;
     limited(&mut victim, "expired-reservation").await;
     source.release.notify_one();
     controls_until(&mut blocker, is_end).await;
@@ -189,15 +228,24 @@ async fn a_blocked_reader_refuses_a_swap_and_preserves_its_old_keys() {
 async fn a_swap_reuses_its_paged_slot_until_replacement_delivery_finishes() {
     let fixture = Fixture::acquire().await;
     let source = HeldPage::new(true);
-    let manager = manager(&fixture, &source, 1);
-    let mut client = connect(&manager, "key:a").await;
+    let manager = manager(&fixture, &source, 1).await;
+    let mut client = connect(
+        &manager,
+        r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     first_page(&mut client).await;
     subscribe(&mut client, "other").await;
     limited(&mut client, "other").await;
 
     *source.paged.lock() = true;
-    swap(&mut client, "reuse", &["key:b"]).await;
+    swap(
+        &mut client,
+        "reuse",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+    )
+    .await;
     let frames = controls_until(&mut client, is_answer("reuse")).await;
     assert_eq!(kinds(&frames), ["resync", "begin", "answer"]);
     subscribe(&mut client, "other").await;
@@ -216,8 +264,12 @@ async fn a_swap_reuses_its_paged_slot_until_replacement_delivery_finishes() {
 async fn cancelling_a_paged_read_releases_its_reader_slot() {
     let fixture = Fixture::acquire().await;
     let source = HeldPage::new(true);
-    let manager = manager(&fixture, &source, 1);
-    let mut client = connect(&manager, "key:a").await;
+    let manager = manager(&fixture, &source, 1).await;
+    let mut client = connect(
+        &manager,
+        r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+    )
+    .await;
     subscribe(&mut client, "items").await;
     first_page(&mut client).await;
     client

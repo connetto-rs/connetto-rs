@@ -450,7 +450,7 @@ async fn a_resuming_refusal_is_as_bare_as_a_fresh_one() {
                     connetto_test_harness::ids::user("resume-probe")
                 )))
                 .with_cursor(resume)
-                .with_cursor_subjects(core::iter::empty::<&str>()),
+                .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>()),
         ))
         .await
         .expect("send handshake");

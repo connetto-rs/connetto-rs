@@ -74,7 +74,7 @@ pub struct Handshake {
     pub last_cursor: Option<Cursor>,
     /// Completed subject coverage for `last_cursor`, or `None` while unknown or unfinished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor_subjects: Option<Vec<String>>,
+    pub cursor_subjects: Option<Vec<crate::auth::ShareLinkKey>>,
     /// The writer this connection writes as (R75).
     #[serde(default)]
     pub writer: WriterRequest,
@@ -149,11 +149,11 @@ impl Handshake {
     #[must_use]
     pub fn with_cursor_subjects(
         mut self,
-        subjects: impl IntoIterator<Item = impl Into<String>>,
+        subjects: impl IntoIterator<Item = crate::auth::ShareLinkKey>,
     ) -> Self {
         self.cursor_subjects
             .get_or_insert_with(Vec::new)
-            .extend(subjects.into_iter().map(Into::into));
+            .extend(subjects);
         self
     }
 

@@ -13,7 +13,11 @@ pub(super) struct ExpiryClock {
 impl ExpiryClock {
     /// A clock at its fixed starting second.
     pub(super) fn new() -> Self {
-        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        Self::at(1000)
+    }
+
+    pub(super) fn at(seconds: u64) -> Self {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let (now, _) = watch::channel(start);
         Self { now }
     }

@@ -128,6 +128,21 @@ impl Organization<'_> {
         )
     }
 
+    /// SQL creating the project at `team`'s own key, which the team writes
+    /// its photos into.
+    #[must_use]
+    pub fn team_project(&self, team: &str) -> String {
+        let Self { namespace, id } = self;
+        format!(
+            "INSERT INTO public.resources (namespace_id, id, kind, organization_namespace_id, organization_id, \
+             parent_namespace_id, parent_id, parent_kind) \
+             VALUES ('{namespace}', '{team}', 'project', '{namespace}', '{id}', '{namespace}', '{id}', 'organization'); \
+             INSERT INTO public.grants (resource_namespace_id, resource_id, resource_kind, organization_namespace_id, \
+             organization_id, grantee_namespace_id, grantee_id, grantee_kind, role) \
+             VALUES ('{namespace}', '{team}', 'project', '{namespace}', '{id}', '{namespace}', '{team}', 'team', 'writer')"
+        )
+    }
+
     /// SQL adding `user`, a member, to `team` with the `member` team role.
     #[must_use]
     pub fn team_member(&self, team: &str, user: &str) -> String {

@@ -10,24 +10,19 @@ use diesel::prelude::*;
 
 /// The catalog the snapshot encoder and the read filter both parse.
 const PG_DDL: &str = "\
-CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, body TEXT);\
-CREATE TABLE note_shares (note_id INT, viewer TEXT, PRIMARY KEY (note_id, viewer));";
+CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL, resource_namespace_id UUID NOT NULL, resource_id UUID NOT NULL, FOREIGN KEY (resource_namespace_id, resource_id) REFERENCES resources (namespace_id, id));";
 
 /// The row policies beside the catalog, for the materializer's folded read rule.
 const POLICIES: &str = "\
 ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
 CREATE POLICY notes_p ON notes USING ( \
    owner = current_setting('app.user_id', true) \
-   OR EXISTS (SELECT 1 FROM note_shares s WHERE s.note_id = notes.id \
-              AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ',')))); \
-ALTER TABLE note_shares ENABLE ROW LEVEL SECURITY; \
-CREATE POLICY shares_read ON note_shares FOR SELECT USING ( \
-   viewer = ANY(string_to_array(current_setting('app.subjects', true), ',')));";
+   OR EXISTS (SELECT 1 FROM grants WHERE grants.resource_namespace_id = notes.resource_namespace_id AND grants.resource_id = notes.resource_id));";
 
-const REPLICA_DDL: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT, body TEXT);";
+const REPLICA_DDL: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT, body TEXT, resource_namespace_id BLOB NOT NULL, resource_id BLOB NOT NULL);";
 
 /// The key alice grants over notes 1 and 3, and nothing else.
-const KEY: &str = "key:live-share";
+const KEY: &str = r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8000-000000000030"}"#;
 
 diesel::table! {
     /// Test table for share key filtering
@@ -38,6 +33,8 @@ diesel::table! {
         owner -> Text,
         /// Note content
         body -> Text,
+        resource_namespace_id -> rosetta_uuid::diesel_impls::Uuid,
+        resource_id -> rosetta_uuid::diesel_impls::Uuid,
     }
 }
 
@@ -62,34 +59,64 @@ fn ids_in(patchset_zstd: &[u8]) -> Vec<i32> {
     .expect("read replica")
 }
 
+async fn insert_note(
+    fixture: &Fixture,
+    shares: &connetto_test_harness::share_links::ShareFixture,
+    identifier: i32,
+    body: &str,
+) {
+    let mut connection = fixture.admin().get().await.expect("fixture connection");
+    diesel_async::RunQueryDsl::execute(
+        diesel::insert_into(notes::table).values((
+            notes::id.eq(identifier),
+            notes::owner.eq(shares.owner.to_string()),
+            notes::body.eq(body),
+            notes::resource_namespace_id.eq(shares.namespace_id),
+            notes::resource_id.eq(connetto_test_harness::fanout::paper_resource(identifier)),
+        )),
+        &mut *connection,
+    )
+    .await
+    .expect("insert note");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
     let fixture = Fixture::acquire().await;
+    let shares = connetto_test_harness::share_links::ShareFixture::new(
+        connetto_test_harness::ids::user("alice"),
+    );
+    shares.seed(fixture.admin()).await;
+    let link = serde_json::from_str(KEY).expect("share link");
+    shares.link(fixture.admin(), link).await;
+    for identifier in 1..=4 {
+        let resource = connetto_test_harness::fanout::paper_resource(identifier);
+        shares.resource(fixture.admin(), resource).await;
+        if identifier == 1 || identifier == 3 {
+            shares
+                .grant(
+                    fixture.admin(),
+                    resource,
+                    link,
+                    connetto_schema::authz_role::Role::Reader,
+                )
+                .await;
+        }
+    }
     fixture
         .setup(&[
-            "DROP TABLE IF EXISTS notes, note_shares CASCADE",
+            "DROP TABLE IF EXISTS notes CASCADE",
             "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices",
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_writer') \
              THEN CREATE ROLE app_writer LOGIN PASSWORD 'app_writer'; END IF; END $$",
-            "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, body TEXT)",
-            "CREATE TABLE note_shares (note_id INT, viewer TEXT, PRIMARY KEY (note_id, viewer))",
-            "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE note_shares ENABLE ROW LEVEL SECURITY",
-            "CREATE POLICY notes_p ON notes USING ( \
-               owner = current_setting('app.user_id', true) \
-               OR EXISTS (SELECT 1 FROM note_shares s WHERE s.note_id = notes.id \
-                          AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))))",
-            "CREATE POLICY shares_read ON note_shares FOR SELECT USING ( \
-               viewer = ANY(string_to_array(current_setting('app.subjects', true), ',')))",
+            PG_DDL,
+            POLICIES,
             "GRANT USAGE ON SCHEMA public TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app_writer",
-            "GRANT SELECT ON note_shares TO app_writer",
-            // Note 1 exists before the slot, so it can only reach the client
-            // through the snapshot. Note 2 is alice's and is never shared.
-            "INSERT INTO notes VALUES (1, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'shared'), (2, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'private')",
-            &format!("INSERT INTO note_shares VALUES (1, '{KEY}'), (3, '{KEY}')"),
         ])
         .await;
+    insert_note(&fixture, &shares, 1, "shared").await;
+    insert_note(&fixture, &shares, 2, "private").await;
     fixture
         .exec("GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer")
         .await;
@@ -108,8 +135,18 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
             writer_pool.clone(),
             connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
         )
-        .expect("snapshot source"),
-        HarnessAuth::from_documents(PG_DDL, POLICIES, writer_pool.clone()),
+        .expect("snapshot source")
+        .with_kind_roles(connetto_core::KindRoles::defaults().clone()),
+        HarnessAuth::from_deployment(
+            connetto_translate::Documents::new(
+                PG_DDL,
+                POLICIES,
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            )
+            .with_core(connetto_schema::SQL),
+            writer_pool.clone(),
+        ),
         writer_pool,
         fixture.admin().clone(),
     )
@@ -134,14 +171,8 @@ async fn a_share_key_filters_the_snapshot_and_the_live_stream_alike() {
 
     // Now the live half. The uncovered row is written first, so replication
     // order alone would deliver it first if the filter were not applied.
-    fixture
-        .exec(
-            "INSERT INTO notes VALUES (4, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'still private')",
-        )
-        .await;
-    fixture
-        .exec("INSERT INTO notes VALUES (3, 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'also shared')")
-        .await;
+    insert_note(&fixture, &shares, 4, "still private").await;
+    insert_note(&fixture, &shares, 3, "also shared").await;
 
     let live = bearer.wait_for_live(Duration::from_secs(20)).await;
     assert_eq!(

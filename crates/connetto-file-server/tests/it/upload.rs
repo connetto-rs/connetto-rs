@@ -3364,9 +3364,9 @@ async fn put_chunk_with_u64_max_ceiling_succeeds() {
 async fn intent_and_commit_under_a_key_only_caller() {
     use crate::fixture::insert_committed_manifest;
 
-    const SUBJECT: &str = "key:k1";
+    let subject = crate::fixture::share_link(1);
 
-    let pg = Pg::start_with_subjects().await;
+    let pg = Pg::start_with_links().await;
     let dir = tempfile::TempDir::new().unwrap();
     let (app, signer) = build_router(&pg, fs_store(&dir)).await;
 
@@ -3403,7 +3403,7 @@ async fn intent_and_commit_under_a_key_only_caller() {
         invisible.chunks(),
     )
     .await;
-    register_file_ownership(&mut admin_conn, &visible.file_id(), SUBJECT).await;
+    crate::fixture::register_link_ownership(&mut admin_conn, &visible.file_id(), subject).await;
     register_file_ownership(&mut admin_conn, &invisible.file_id(), "alice").await;
     drop(admin_conn);
 
@@ -3414,7 +3414,7 @@ async fn intent_and_commit_under_a_key_only_caller() {
                 verb: Verb::Write,
                 ceiling: 1 << 20,
                 expiry: chrono::Utc::now().timestamp() + 3600,
-                caller: crate::fixture::keyed([SUBJECT]),
+                caller: crate::fixture::keyed([subject]),
                 carry: None,
             })
             .unwrap()
@@ -3454,7 +3454,7 @@ async fn intent_and_commit_under_a_key_only_caller() {
 /// A ticket whose caller binds neither half owns no manifest, so intent is refused.
 #[tokio::test]
 async fn an_unnamed_caller_cannot_declare_a_manifest() {
-    let pg = Pg::start_with_subjects().await;
+    let pg = Pg::start_with_links().await;
     let dir = tempfile::TempDir::new().unwrap();
     let (app, signer) = build_router(&pg, fs_store(&dir)).await;
 
@@ -3534,9 +3534,10 @@ async fn needed_count(
 async fn an_identity_shaped_like_a_key_owns_its_own_manifest() {
     use crate::fixture::keyed;
 
-    const SHARED: &str = "key:k1";
+    const SHARED: &str =
+        "a18f0000-0000-4000-8000-000000000000/00000000-0000-0000-0000-000000000001";
 
-    let pg = Pg::start_with_subjects().await;
+    let pg = Pg::start_with_links().await;
     let dir = tempfile::TempDir::new().unwrap();
     let (app, signer) = build_router(&pg, fs_store(&dir)).await;
 
@@ -3547,7 +3548,7 @@ async fn an_identity_shaped_like_a_key_owns_its_own_manifest() {
 
     let key_needed = needed_count(
         &app,
-        &write_ticket(&signer, &file_id, &keyed([SHARED])),
+        &write_ticket(&signer, &file_id, &keyed([crate::fixture::share_link(1)])),
         &manifest,
     )
     .await;
@@ -3577,7 +3578,7 @@ async fn an_identity_shaped_like_a_key_owns_its_own_manifest() {
         .method("POST")
         .uri(format!(
             "/files/{file_id}/commit?t={}",
-            write_ticket(&signer, &file_id, &keyed([SHARED]))
+            write_ticket(&signer, &file_id, &keyed([crate::fixture::share_link(1)]))
         ))
         .body(axum::body::Body::empty())
         .unwrap();
@@ -3618,10 +3619,10 @@ fn write_ticket(
 async fn a_caller_holding_two_keys_sees_its_own_upload() {
     use crate::fixture::keyed;
 
-    const FIRST: &str = "key:k1";
-    const SECOND: &str = "key:k2";
+    let first = crate::fixture::share_link(1);
+    let second = crate::fixture::share_link(2);
 
-    let pg = Pg::start_with_subjects().await;
+    let pg = Pg::start_with_links().await;
     let dir = tempfile::TempDir::new().unwrap();
     let (app, signer) = build_router(&pg, fs_store(&dir)).await;
 
@@ -3630,7 +3631,7 @@ async fn a_caller_holding_two_keys_sees_its_own_upload() {
     let manifest = process_file(data, MimeClass::Generic, &mem).await.unwrap();
     let file_id = manifest.file_id();
     let file_hex = format!("{file_id}");
-    let both = keyed([FIRST, SECOND]);
+    let both = keyed([first, second]);
     let ticket = write_ticket(&signer, &file_id, &both);
 
     let chunks_json: Vec<serde_json::Value> = manifest
@@ -3702,7 +3703,7 @@ async fn a_caller_holding_two_keys_sees_its_own_upload() {
 
     // And so does a caller holding only one of the two keys, because each key
     // owns the file rather than the pair owning it jointly.
-    for key in [FIRST, SECOND] {
+    for key in [first, second] {
         let read = signer
             .mint(&TicketPayload {
                 file_id: *file_id.as_bytes(),

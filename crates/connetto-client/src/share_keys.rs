@@ -4,7 +4,7 @@ use core::fmt::{Debug, Display};
 use core::future::Future;
 use core::pin::Pin;
 
-use connetto_core::auth::{CapabilityKey, CapabilitySubject};
+use connetto_core::auth::{CapabilitySubject, ShareLinkKey};
 use connetto_core::custody::Custody;
 use connetto_core::messages::Grant;
 use connetto_core::traits::{MaybeSend, MaybeSync, RefreshTokenStore};
@@ -23,45 +23,34 @@ pub type ShareKeyFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + 
 /// The share keys a build holds, each grant beside the subject it renders as.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareKeySet {
-    /// The separator the subjects function packs with.
-    pub(crate) separator: char,
     /// Each grant beside the subject string it renders as.
-    pub(crate) keys: Vec<(Grant, String)>,
+    pub(crate) keys: Vec<(Grant, ShareLinkKey)>,
 }
 
 impl ShareKeySet {
     /// The keys `keys` names, rendered through their own key type.
-    pub fn new<K: CapabilityKey>(
-        keys: impl IntoIterator<Item = (Grant, CapabilitySubject<K>)>,
-    ) -> Self {
+    pub fn new(keys: impl IntoIterator<Item = (Grant, CapabilitySubject)>) -> Self {
         Self {
-            separator: K::SEPARATOR,
             keys: keys
                 .into_iter()
-                .map(|(grant, subject)| (grant, subject.key().to_string()))
+                .map(|(grant, subject)| (grant, *subject.key()))
                 .collect(),
         }
     }
 
-    /// A set rendered from its separator and its pairs, the wire shape the
-    /// store persists.
-    pub(crate) fn rendered(separator: char, keys: Vec<(Grant, String)>) -> Self {
-        Self { separator, keys }
-    }
-
-    /// The separator the subjects function packs with.
-    pub(crate) fn separator(&self) -> char {
-        self.separator
+    /// Store grants beside their links.
+    pub(crate) fn rendered(keys: Vec<(Grant, ShareLinkKey)>) -> Self {
+        Self { keys }
     }
 
     /// Each grant beside the subject it renders as.
-    pub(crate) fn pairs(&self) -> &[(Grant, String)] {
+    pub(crate) fn pairs(&self) -> &[(Grant, ShareLinkKey)] {
         &self.keys
     }
 
     /// Add `grant` beside `subject`, leaving the set untouched when the
     /// identical pair is already held.
-    pub(crate) fn insert(&mut self, grant: Grant, subject: String) -> bool {
+    pub(crate) fn insert(&mut self, grant: Grant, subject: ShareLinkKey) -> bool {
         if self
             .keys
             .iter()
@@ -75,10 +64,10 @@ impl ShareKeySet {
 
     /// Add the pairs `pairs` holds that the set does not, answering whether
     /// anything was added.
-    pub(crate) fn union(&mut self, pairs: &[(Grant, String)]) -> bool {
+    pub(crate) fn union(&mut self, pairs: &[(Grant, ShareLinkKey)]) -> bool {
         let mut added = false;
         for (grant, subject) in pairs {
-            if self.insert(grant.clone(), subject.clone()) {
+            if self.insert(grant.clone(), *subject) {
                 added = true;
             }
         }
@@ -321,55 +310,106 @@ mod tests {
 
     #[test]
     fn the_set_keeps_distinct_grants_for_one_subject_and_ignores_an_identical_pair() {
-        let mut set = ShareKeySet::new::<String>([
-            (Grant::new("g1"), CapabilitySubject::new("s")),
-            (Grant::new("g2"), CapabilitySubject::new("s")),
+        let mut set = ShareKeySet::new([
+            (
+                Grant::new("g1"),
+                CapabilitySubject::new(connetto_core::test_support::share_link("s")),
+            ),
+            (
+                Grant::new("g2"),
+                CapabilitySubject::new(connetto_core::test_support::share_link("s")),
+            ),
         ]);
-        assert!(!set.insert(Grant::new("g1"), "s".to_owned()));
-        assert!(set.insert(Grant::new("g3"), "s".to_owned()));
+        assert!(!set.insert(
+            Grant::new("g1"),
+            connetto_core::test_support::share_link("s")
+        ));
+        assert!(set.insert(
+            Grant::new("g3"),
+            connetto_core::test_support::share_link("s")
+        ));
         assert_eq!(
             set.pairs(),
             &[
-                (Grant::new("g1"), "s".to_owned()),
-                (Grant::new("g2"), "s".to_owned()),
-                (Grant::new("g3"), "s".to_owned()),
+                (
+                    Grant::new("g1"),
+                    connetto_core::test_support::share_link("s")
+                ),
+                (
+                    Grant::new("g2"),
+                    connetto_core::test_support::share_link("s")
+                ),
+                (
+                    Grant::new("g3"),
+                    connetto_core::test_support::share_link("s")
+                ),
             ],
         );
     }
 
     #[test]
     fn the_union_keeps_each_pair_once_and_says_when_it_added_nothing() {
-        let mut set = ShareKeySet::rendered(',', vec![(Grant::new("g1"), "a".to_owned())]);
+        let mut set = ShareKeySet::rendered(vec![(
+            Grant::new("g1"),
+            connetto_core::test_support::share_link("a"),
+        )]);
         assert!(set.union(&[
-            (Grant::new("g1"), "a".to_owned()),
-            (Grant::new("g2"), "b".to_owned())
+            (
+                Grant::new("g1"),
+                connetto_core::test_support::share_link("a")
+            ),
+            (
+                Grant::new("g2"),
+                connetto_core::test_support::share_link("b")
+            )
         ]));
-        assert!(!set.union(&[(Grant::new("g1"), "a".to_owned())]));
+        assert!(!set.union(&[(
+            Grant::new("g1"),
+            connetto_core::test_support::share_link("a")
+        )]));
         assert_eq!(
             set.pairs(),
             &[
-                (Grant::new("g1"), "a".to_owned()),
-                (Grant::new("g2"), "b".to_owned())
+                (
+                    Grant::new("g1"),
+                    connetto_core::test_support::share_link("a")
+                ),
+                (
+                    Grant::new("g2"),
+                    connetto_core::test_support::share_link("b")
+                )
             ]
         );
     }
 
     #[test]
     fn the_expiry_check_drops_only_the_dead_grants() {
-        let mut set = ShareKeySet::rendered(
-            ',',
-            vec![
-                (token(r#"{"exp":1000}"#), "a".to_owned()),
-                (token(r#"{"exp":9000}"#), "b".to_owned()),
-                (Grant::new("opaque"), "c".to_owned()),
-            ],
-        );
+        let mut set = ShareKeySet::rendered(vec![
+            (
+                token(r#"{"exp":1000}"#),
+                connetto_core::test_support::share_link("a"),
+            ),
+            (
+                token(r#"{"exp":9000}"#),
+                connetto_core::test_support::share_link("b"),
+            ),
+            (
+                Grant::new("opaque"),
+                connetto_core::test_support::share_link("c"),
+            ),
+        ]);
         assert!(set.remove_expired(5000));
         assert_eq!(
             set.pairs(),
             &[
-                (token(r#"{"exp":9000}"#), "b".to_owned()),
-                (Grant::new("opaque"), "c".to_owned())
+                (
+                    token(r#"{"exp":9000}"#),
+                    connetto_core::test_support::share_link("b")
+                ),
+                (
+                    Grant::new("opaque"),
+                    connetto_core::test_support::share_link("c")
+                )
             ]
         );
         assert!(!set.remove_expired(5000));
@@ -377,23 +417,25 @@ mod tests {
 
     #[test]
     fn a_debug_print_reveals_only_the_pair_count() {
-        let set = ShareKeySet::new::<String>([(
+        let set = ShareKeySet::new([(
             Grant::new("a-secret-grant"),
-            CapabilitySubject::new("a-secret-subject"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("a-secret-subject")),
         )]);
         let printed = format!("{set:?}");
         assert!(!printed.contains("a-secret-grant"));
-        assert!(!printed.contains("a-secret-subject"));
+        assert!(
+            !printed
+                .contains(&connetto_core::test_support::share_link("a-secret-subject").to_string())
+        );
     }
 
     /// A marker a codec that echoed the stored bytes would print into its
     /// error.
     const MALFORMED_MARKER: &str = "R95-secret-share-marker-9f8e7d";
 
-    /// A record whose separator field is a string, the shape serde refuses
-    /// and prints back in its error.
+    /// A malformed record containing a secret marker.
     fn malformed_record() -> String {
-        format!(r#"{{"separator":"{MALFORMED_MARKER}","keys":[]}}"#)
+        format!(r#"{{"keys":"{MALFORMED_MARKER}"}}"#)
     }
 
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]

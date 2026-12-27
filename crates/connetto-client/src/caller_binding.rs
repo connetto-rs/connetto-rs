@@ -41,7 +41,7 @@ impl<'s> AuthorBinding<'s> {
             crate::register_caller(db, function, account.copied())?;
         }
         if let Some((function, _)) = subjects {
-            crate::register_subjects(db, function, None)?;
+            crate::register_link_ids(db, function, None)?;
         }
         crate::register_bot_list(db, bot_list.map(str::to_owned))?;
         Ok(Self { db, restore })
@@ -56,7 +56,7 @@ impl Drop for AuthorBinding<'_> {
                 crate::register_caller(self.db, function, *identity)?;
             }
             if let Some((function, rendered)) = subjects {
-                crate::register_subjects(self.db, function, rendered.clone())?;
+                crate::register_link_ids(self.db, function, rendered.clone())?;
             }
             crate::register_bot_list(self.db, Some(connetto_core::BOT_LIST_WILDCARD.to_owned()))?;
             Ok(())

@@ -379,8 +379,51 @@ impl LiveSpec for PhotoStates {
     }
 }
 
+/// Waits until `query` holds a row `wanted` accepts, failing with the
+/// server's refusal when it refuses the subscription instead.
+async fn until_row<R: Clone>(query: &mut LiveQuery<R>, what: &str, wanted: impl Fn(&R) -> bool) {
+    tokio::time::timeout(BOUND, async {
+        while !query.rows().iter().any(&wanted) {
+            if let Err(refusal) = query.changed().await {
+                panic!("the {what} subscription was refused: {refusal}");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the {what} row never arrived within {BOUND:?}"));
+}
+
 /// Holds the roster and notes subscriptions on the client's shared session.
 pub async fn watch_tables<C>(client: &NativeClient<NativeTransport, C>) -> Watches {
+    let owner: rosetta_uuid::Uuid = wait_session(client)
+        .await
+        .parse()
+        .expect("the session names a user id");
+    let mut accounts = client
+        .client()
+        .live(connetto_demo_support::PhotoAccounts, Lifetime::App)
+        .await
+        .expect("photo accounts follow");
+    until_row(&mut accounts, "photo account", |account| account.0 == owner).await;
+    let namespace = accounts
+        .rows()
+        .iter()
+        .find(|account| account.0 == owner)
+        .map(|account| account.1)
+        .expect("the account row");
+    let mut projects = client
+        .client()
+        .live(connetto_demo_support::PhotoProjects, Lifetime::App)
+        .await
+        .expect("photo projects follow");
+    until_row(&mut projects, "photo project", |project| {
+        project.0 == namespace && project.1 == owner
+    })
+    .await;
+    until_row(&mut projects, "team photo project", |project| {
+        project.0 == team_namespace() && project.1 == team_id(crate::peer_media::TEAM)
+    })
+    .await;
     let roster = client
         .client()
         .live(Roster, Lifetime::Element)

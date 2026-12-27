@@ -16,7 +16,6 @@ use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use pg_walstream::{ColumnValue, EventType};
-use subql::backend::Value;
 use subql::{CdcSource, PgStreamingCdcSource, PgStreamingConfig, SourceItem};
 
 use super::logging::{LogCapture, with_capture};
@@ -304,16 +303,15 @@ async fn an_undeclared_op_label_is_refused() {
     );
 }
 
-/// A share mint names the row it shared, and nothing else does.
+/// A share mint records its link without naming a shared resource.
 #[tokio::test]
-async fn a_mint_names_its_row_and_a_logout_does_not() {
+async fn a_mint_names_its_link_and_a_logout_does_not() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     reset_audit_table(fixture.admin()).await;
     let mut conn = fixture.admin().get().await.expect("connection");
 
     let mint_session = SessionId::from_uuid(uuid::Uuid::new_v4());
-    let shared_row = uuid::Uuid::new_v4();
     diesel_async::RunQueryDsl::execute(
         ConnettoAudit::audit_insert(
             AuthEvent::new(
@@ -321,8 +319,7 @@ async fn a_mint_names_its_row_and_a_logout_does_not() {
                 Some(connetto_test_harness::ids::user("alice")),
                 AuthOp::CapabilityMinted,
             )
-            .about_row("orders", vec![Value::Uuid(shared_row.into_bytes().into())])
-            .about_key("key:abc"),
+            .about_key(super::share_link_fixture::FIRST),
         ),
         &mut conn,
     )
@@ -350,7 +347,7 @@ async fn a_mint_names_its_row_and_a_logout_does_not() {
         )
         .await
         .expect("read mint");
-    assert_eq!(table_name.as_deref(), Some("orders"));
+    assert_eq!(table_name, None);
     let subject: Option<String> = diesel_async::RunQueryDsl::get_result(
         auth_events::table
             .filter(auth_events::session.eq(mint_session))
@@ -361,13 +358,19 @@ async fn a_mint_names_its_row_and_a_logout_does_not() {
     .expect("read the minted key");
     assert_eq!(
         subject.as_deref(),
-        Some("key:abc"),
+        Some(super::share_link_fixture::FIRST),
         "the mint names the key it minted"
     );
+    assert_eq!(pk, None);
+    let minted = ConnettoAudit::minted_by(&mut conn, vec![mint_session])
+        .await
+        .expect("read minted links");
     assert_eq!(
-        pk,
-        Some(shared_row),
-        "the key is stored as the type the table declares"
+        minted,
+        [connetto_server::MintedKey {
+            session: mint_session,
+            subject: super::share_link_fixture::FIRST.to_owned(),
+        }],
     );
 
     let (table_name, pk): (Option<String>, Option<uuid::Uuid>) =

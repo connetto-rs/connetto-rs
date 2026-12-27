@@ -58,8 +58,8 @@ fn grant(token: &str) -> Grant {
     Grant::new(format!("h.{token}.s"))
 }
 
-fn subject(name: &str) -> CapabilitySubject<String> {
-    CapabilitySubject::<String>::new(name.to_owned())
+fn subject(name: &str) -> CapabilitySubject {
+    CapabilitySubject::new(connetto_core::test_support::share_link(name))
 }
 
 #[derive(QueryableByName)]
@@ -71,7 +71,7 @@ struct Subjects {
 async fn mirror_subjects(client: &ConnettoClient<Script>) -> Option<String> {
     client
         .with_conn(|conn| {
-            diesel::sql_query("SELECT current_app_subjects() AS subjects")
+            diesel::sql_query("SELECT current_link_ids() AS subjects")
                 .get_result::<Subjects>(conn.conn())
                 .expect("the mirror answers its subjects function")
                 .subjects
@@ -94,12 +94,14 @@ async fn a_tab_change_travels_to_the_worker_and_returns_after_its_identity() {
         change.change,
         ShareKeyChange::Add {
             grant: grant("b"),
-            subject: "b".to_owned(),
+            link: connetto_core::test_support::share_link("b"),
         }
     );
     script.tell(ControlMessage::TabIdentity(TabIdentity {
         caller: None,
-        subjects: Some("b".to_owned()),
+        link_ids: Some(
+            serde_json::to_string(&[connetto_core::test_support::share_link("b")]).unwrap(),
+        ),
     }));
     script.answer(&change.request_id, TabShareKeyOutcome::Changed);
     tokio::time::timeout(Duration::from_secs(5), call)
@@ -107,7 +109,14 @@ async fn a_tab_change_travels_to_the_worker_and_returns_after_its_identity() {
         .expect("the call returns once answered")
         .expect("the call task completes")
         .expect("the worker committed the change");
-    assert_eq!(mirror_subjects(&client).await.as_deref(), Some("b"));
+    assert_eq!(
+        mirror_subjects(&client).await.as_deref(),
+        Some(
+            serde_json::to_string(&[connetto_core::test_support::share_link("b")])
+                .unwrap()
+                .as_str()
+        )
+    );
     assert!(
         script.replacements().is_empty(),
         "a tab never swaps keys with a server"
@@ -132,13 +141,13 @@ async fn a_tab_change_travels_to_the_worker_and_returns_after_its_identity() {
     assert_eq!(
         removal.change,
         ShareKeyChange::Remove {
-            subject: "b".to_owned(),
+            link: connetto_core::test_support::share_link("b"),
         }
     );
     assert_ne!(removal.request_id, change.request_id);
     script.tell(ControlMessage::TabIdentity(TabIdentity {
         caller: None,
-        subjects: None,
+        link_ids: None,
     }));
     script.answer(&removal.request_id, TabShareKeyOutcome::Changed);
     tokio::time::timeout(Duration::from_secs(5), call)
@@ -343,12 +352,16 @@ async fn a_worker_reports_whether_a_relay_change_moved_its_subjects() {
     let before = conn.share_key_generation();
     let add = ShareKeyChange::Add {
         grant: grant("w"),
-        subject: "w".to_owned(),
+        link: connetto_core::test_support::share_link("w"),
     };
     assert!(conn.apply_relay_share_key_change(&add).await.expect("add"));
     assert_eq!(
-        conn.relay_identity().expect("identity").subjects.as_deref(),
-        Some("w")
+        conn.relay_identity().expect("identity").link_ids.as_deref(),
+        Some(
+            serde_json::to_string(&[connetto_core::test_support::share_link("w")])
+                .unwrap()
+                .as_str()
+        )
     );
     let after_add = conn.share_key_generation();
     assert_ne!(after_add, before);
@@ -361,7 +374,7 @@ async fn a_worker_reports_whether_a_relay_change_moved_its_subjects() {
     );
     assert_eq!(conn.share_key_generation(), after_add);
     let absent = ShareKeyChange::Remove {
-        subject: "nobody".to_owned(),
+        link: connetto_core::test_support::share_link("nobody"),
     };
     assert!(
         !conn
@@ -370,13 +383,13 @@ async fn a_worker_reports_whether_a_relay_change_moved_its_subjects() {
             .expect("absent")
     );
     let held = ShareKeyChange::Remove {
-        subject: "w".to_owned(),
+        link: connetto_core::test_support::share_link("w"),
     };
     assert!(
         conn.apply_relay_share_key_change(&held)
             .await
             .expect("remove")
     );
-    assert_eq!(conn.relay_identity().expect("identity").subjects, None);
+    assert_eq!(conn.relay_identity().expect("identity").link_ids, None);
     assert_ne!(conn.share_key_generation(), after_add);
 }

@@ -116,11 +116,13 @@ pub(super) fn mint(exp: Option<i64>) -> Grant {
 
 /// The compact JSON the replica stores for a known subject set.
 fn known(subjects: &[&str]) -> Vec<u8> {
-    let items: Vec<String> = subjects
+    let mut links: Vec<_> = subjects
         .iter()
-        .map(|subject| format!("\"{subject}\""))
+        .map(|subject| connetto_core::test_support::share_link(subject))
         .collect();
-    format!("[{}]", items.join(",")).into_bytes()
+    links.sort_unstable();
+    links.dedup();
+    serde_json::to_vec(&links).expect("share links serialize")
 }
 
 fn coverage(conn: &mut ConnettoConnection<Script>) -> Option<Vec<u8>> {
@@ -140,9 +142,14 @@ fn coverage(conn: &mut ConnettoConnection<Script>) -> Option<Vec<u8>> {
 async fn client(keys: Vec<(Grant, String)>) -> (ConnettoConnection<Script>, Script) {
     let script = Script::default();
     script.say(ack());
-    let subjects: Vec<(Grant, CapabilitySubject<String>)> = keys
+    let subjects: Vec<(Grant, CapabilitySubject)> = keys
         .into_iter()
-        .map(|(grant, subject)| (grant, CapabilitySubject::<String>::new(subject)))
+        .map(|(grant, subject)| {
+            (
+                grant,
+                CapabilitySubject::new(connetto_core::test_support::share_link(&subject)),
+            )
+        })
         .collect();
     let mut conn = ClientBuilder::new(schema(), super::support::NeverDial::<Script>::default())
         .with_share_keys(subjects)
@@ -171,6 +178,33 @@ async fn pump(conn: &mut ConnettoConnection<Script>, bound: Duration) -> ClientE
 
 /// One pump step that may idle when the script queued no frame, so a step's
 /// sends can be observed without an answer arriving.
+#[tokio::test]
+async fn a_dropped_link_stops_presentation_and_reports_the_application_event() {
+    let link = connetto_core::auth::ShareLinkKey {
+        namespace_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+    };
+    let script = Script::default();
+    script.say(ack());
+    let mut connection =
+        ClientBuilder::new(schema(), super::support::NeverDial::<Script>::default())
+            .with_share_keys([(mint(None), CapabilitySubject::new(link))])
+            .signed_in(super::support::held("tester"))
+            .open_driven()
+            .expect("open the replica");
+    connection.attach(script.clone()).await.unwrap();
+    script.say(IncomingFrame::Control(ControlMessage::ShareKeysDropped {
+        links: vec![link],
+    }));
+    assert_eq!(
+        pump(&mut connection, Duration::from_secs(5)).await,
+        ClientEvent::ShareKeysDropped { links: vec![link] },
+    );
+    assert_eq!(connection.relay_identity().unwrap().link_ids, None);
+    step_or_idle(&mut connection).await;
+    assert_eq!(replacement(&script).keys, [] as [Grant; 0]);
+}
+
 async fn step_or_idle(conn: &mut ConnettoConnection<Script>) {
     let _ = tokio::time::timeout(Duration::from_millis(100), conn.pump_one()).await;
 }
@@ -219,9 +253,12 @@ async fn a_replacement_answer_alone_never_publishes_coverage() {
     first_sync(&mut conn, &script).await;
     assert_eq!(coverage(&mut conn), Some(known(&["a"])));
 
-    conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add a key");
+    conn.add_share_key(
+        &mint(None),
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add a key");
     step_or_idle(&mut conn).await;
     assert_eq!(replacement(&script).keys.len(), 2);
 
@@ -256,9 +293,12 @@ async fn a_lost_connection_resends_the_unsettled_set() {
         .expect("declare the row subscription");
     first_sync(&mut conn, &script).await;
 
-    conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add a key");
+    conn.add_share_key(
+        &mint(None),
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add a key");
     step_or_idle(&mut conn).await;
     let first = replacement(&script);
 
@@ -294,9 +334,12 @@ async fn a_rate_limited_replacement_arms_its_delay_and_keeps_its_set() {
         .expect("declare the row subscription");
     first_sync(&mut conn, &script).await;
 
-    conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add a key");
+    conn.add_share_key(
+        &mint(None),
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add a key");
     step_or_idle(&mut conn).await;
     let first = replacement(&script);
 
@@ -372,7 +415,7 @@ async fn a_known_empty_checkpoint_is_presented_on_the_next_handshake() {
     );
     assert_eq!(
         handshake.cursor_subjects,
-        Some(Vec::<String>::new()),
+        Some(Vec::<connetto_core::auth::ShareLinkKey>::new()),
         "the known empty set is distinct from unknown"
     );
     assert_eq!(
@@ -395,16 +438,21 @@ async fn a_change_back_to_the_starting_set_still_replaces() {
         .expect("declare the row subscription");
     first_sync(&mut conn, &script).await;
 
-    conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add a key");
+    conn.add_share_key(
+        &mint(None),
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add a key");
     step_or_idle(&mut conn).await;
     settle(&mut conn, &script).await;
     assert_eq!(coverage(&mut conn), Some(known(&["a", "b"])));
 
-    conn.remove_share_key(&CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("remove the key");
+    conn.remove_share_key(&CapabilitySubject::new(
+        connetto_core::test_support::share_link("b"),
+    ))
+    .await
+    .expect("remove the key");
     step_or_idle(&mut conn).await;
     let resent = replacement(&script);
     assert_eq!(resent.keys.len(), 1, "the restored set is sent whole");
@@ -607,7 +655,10 @@ async fn a_rejected_secret_write_sends_no_replacement_and_preserves_local_access
     let directory = tempfile::tempdir().expect("replica directory");
     let refuse = Arc::new(AtomicBool::new(false));
     let mut conn = ClientBuilder::new(schema(), super::support::NeverDial::<Script>::default())
-        .with_share_keys([(mint(None), CapabilitySubject::<String>::new("a"))])
+        .with_share_keys([(
+            mint(None),
+            CapabilitySubject::new(connetto_core::test_support::share_link("a")),
+        )])
         .signed_in(credential)
         .durable(
             connetto_client::DataDir::new(directory.path().to_path_buf()),
@@ -631,8 +682,11 @@ async fn a_rejected_secret_write_sends_no_replacement_and_preserves_local_access
 
     refuse.store(true, Ordering::Release);
     assert!(matches!(
-        conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-            .await,
+        conn.add_share_key(
+            &mint(None),
+            &CapabilitySubject::new(connetto_core::test_support::share_link("b"))
+        )
+        .await,
         Err(ClientError::Auth(_))
     ));
     step_or_idle(&mut conn).await;
@@ -642,21 +696,27 @@ async fn a_rejected_secret_write_sends_no_replacement_and_preserves_local_access
     );
 
     refuse.store(false, Ordering::Release);
-    conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("c"))
-        .await
-        .expect("accept another subject");
+    conn.add_share_key(
+        &mint(None),
+        &CapabilitySubject::new(connetto_core::test_support::share_link("c")),
+    )
+    .await
+    .expect("accept another subject");
     step_or_idle(&mut conn).await;
     assert_eq!(replacement(&script).keys, vec![mint(None), mint(None)]);
     assert_eq!(
-        diesel::select(current_app_subjects())
+        diesel::select(current_link_ids())
             .get_result::<Option<String>>(conn.conn())
             .expect("read accepted subjects"),
-        Some("a,c".to_owned()),
+        connetto_core::auth::ShareLinkKey::link_ids(&[
+            CapabilitySubject::new(connetto_core::test_support::share_link("a")),
+            CapabilitySubject::new(connetto_core::test_support::share_link("c"))
+        ]),
     );
 }
 
 diesel::define_sql_function! {
-    fn current_app_subjects() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+    fn current_link_ids() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
 }
 
 #[tokio::test]
@@ -676,7 +736,7 @@ async fn a_failed_coverage_write_must_be_retried_before_accepting_a_key() {
          BEGIN SELECT RAISE(ABORT, 'coverage refused'); END;",
         )
         .expect("refuse the metadata write");
-    let subject = CapabilitySubject::<String>::new("b");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("b"));
     assert!(matches!(
         conn.add_share_key(&mint(None), &subject).await,
         Err(connetto_client::ClientError::Protocol(_))
@@ -733,7 +793,7 @@ async fn expiry_retries_failed_coverage_before_replacing_the_held_set() {
             .expect("retry the expiry")
     );
     assert_eq!(
-        diesel::select(current_app_subjects())
+        diesel::select(current_link_ids())
             .get_result::<Option<String>>(conn.conn())
             .expect("read subjects")
             .unwrap_or_default(),
@@ -754,12 +814,17 @@ async fn offline_changes_present_only_the_accepted_set_on_the_next_handshake() {
         .expect("subscribe");
     first_sync(&mut conn, &script).await;
     conn.disconnect();
-    conn.remove_share_key(&CapabilitySubject::<String>::new("a"))
-        .await
-        .expect("remove offline");
-    conn.add_share_key(&retained, &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add offline");
+    conn.remove_share_key(&CapabilitySubject::new(
+        connetto_core::test_support::share_link("a"),
+    ))
+    .await
+    .expect("remove offline");
+    conn.add_share_key(
+        &retained,
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add offline");
 
     let next = Script::default();
     next.say(ack());
@@ -817,9 +882,12 @@ async fn a_replacement_answer_does_not_settle_a_later_computed_declaration() {
         .await
         .expect("subscribe rows");
     first_sync(&mut conn, &script).await;
-    conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add");
+    conn.add_share_key(
+        &mint(None),
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add");
     step_or_idle(&mut conn).await;
     let request_id = replacement(&script).request_id;
     conn.subscribe_spec(
@@ -887,9 +955,12 @@ async fn an_elapsed_retry_waits_for_the_declaration_fence_without_spinning() {
         .await
         .expect("subscribe rows");
     first_sync(&mut conn, &script).await;
-    conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add a key");
+    conn.add_share_key(
+        &mint(None),
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add a key");
     step_or_idle(&mut conn).await;
     let first = replacement(&script);
     script.say(IncomingFrame::Control(ControlMessage::RateLimited(
@@ -968,9 +1039,12 @@ async fn unrelated_replacement_answers_cannot_settle_the_current_generation() {
     first_sync(&mut conn, &script).await;
     for with_request in [false, true] {
         if with_request {
-            conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-                .await
-                .expect("add a key");
+            conn.add_share_key(
+                &mint(None),
+                &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+            )
+            .await
+            .expect("add a key");
             step_or_idle(&mut conn).await;
         }
         script.say(IncomingFrame::Control(ControlMessage::ShareKeysReplaced(
@@ -1007,12 +1081,17 @@ async fn identical_additions_and_absent_removals_preserve_completed_coverage() {
         .await
         .expect("subscribe rows");
     first_sync(&mut conn, &script).await;
-    conn.add_share_key(&held, &CapabilitySubject::<String>::new("a"))
-        .await
-        .expect("add an identical pair");
-    conn.remove_share_key(&CapabilitySubject::<String>::new("absent"))
-        .await
-        .expect("remove an absent subject");
+    conn.add_share_key(
+        &held,
+        &CapabilitySubject::new(connetto_core::test_support::share_link("a")),
+    )
+    .await
+    .expect("add an identical pair");
+    conn.remove_share_key(&CapabilitySubject::new(
+        connetto_core::test_support::share_link("absent"),
+    ))
+    .await
+    .expect("remove an absent subject");
     step_or_idle(&mut conn).await;
     assert_eq!(script.replacements(), Vec::new());
     assert_eq!(coverage(&mut conn), Some(known(&["a"])));
@@ -1033,9 +1112,12 @@ async fn unanswered_request_disconnects(computed: bool) {
         .await
         .expect("subscribe computed");
     } else {
-        conn.add_share_key(&mint(None), &CapabilitySubject::<String>::new("b"))
-            .await
-            .expect("add a key");
+        conn.add_share_key(
+            &mint(None),
+            &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+        )
+        .await
+        .expect("add a key");
     }
     step_or_idle(&mut conn).await;
     assert_eq!(coverage(&mut conn), None);
@@ -1092,9 +1174,12 @@ async fn expiry_preempts_a_rate_limit_without_retrying_the_replacement_early() {
         .await
         .expect("subscribe rows");
     first_sync(&mut conn, &script).await;
-    conn.add_share_key(&retained, &CapabilitySubject::<String>::new("b"))
-        .await
-        .expect("add retained key");
+    conn.add_share_key(
+        &retained,
+        &CapabilitySubject::new(connetto_core::test_support::share_link("b")),
+    )
+    .await
+    .expect("add retained key");
     step_or_idle(&mut conn).await;
     let first = replacement(&script);
     script.say(IncomingFrame::Control(ControlMessage::RateLimited(
@@ -1113,10 +1198,10 @@ async fn expiry_preempts_a_rate_limit_without_retrying_the_replacement_early() {
             .expect("expire held key")
     );
     assert_eq!(
-        diesel::select(current_app_subjects())
+        diesel::select(current_link_ids())
             .get_result::<Option<String>>(conn.conn())
             .expect("read live subjects"),
-        Some("b".to_owned()),
+        Some(serde_json::to_string(&[connetto_core::test_support::share_link("b")]).unwrap()),
     );
     step_or_idle(&mut conn).await;
     assert_eq!(script.replacements().len(), 1);
@@ -1173,7 +1258,10 @@ async fn the_pump_closes_the_wire_on_an_unanswered_expiry_deadline() {
         schema(),
         super::support::NeverDial::<connetto_server::LoopbackTransport>::default(),
     )
-    .with_share_keys([(expiring, CapabilitySubject::<String>::new("a"))])
+    .with_share_keys([(
+        expiring,
+        CapabilitySubject::new(connetto_core::test_support::share_link("a")),
+    )])
     .signed_in(super::support::held("tester"))
     .open_driven()
     .expect("open the memory replica");

@@ -17,7 +17,8 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{BroadcastChannel, DedicatedWorkerGlobalScope, Response};
 
 diesel::table! {
-    photos (id) {
+    photos (namespace_id, id) {
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
         owner_id -> rosetta_uuid::sql_types::Uuid,
@@ -30,6 +31,7 @@ diesel::table! {
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct Photo {
+    pub namespace_id: rosetta_uuid::Uuid,
     pub id: rosetta_uuid::Uuid,
     pub order_id: rosetta_uuid::Uuid,
     pub owner_id: rosetta_uuid::Uuid,
@@ -100,7 +102,7 @@ pub async fn connect_tab(
     let kind = announce_tab(&wire).await.expect("announce the tab");
     let mut transport = MessageTransport::<BroadcastChannel>::new(&wire).expect("wire channel");
     let content = TabContent::new(&mut transport);
-    let conn = ClientBuilder::new(
+    let mut conn = ClientBuilder::new(
         demo_schema().acting_as(kind).relay_mirror(),
         Once::new(transport),
     )
@@ -108,6 +110,18 @@ pub async fn connect_tab(
     .connect_driven()
     .await
     .expect("tab connect through the wire channel");
+    for (subscription, query) in [
+        ("photo-users", "SELECT * FROM users"),
+        ("photo-resources", "SELECT * FROM resources"),
+    ] {
+        conn.subscribe(subscription, query)
+            .await
+            .expect("photo inputs");
+        crate::harness::pump_until(&mut conn, |event| {
+            matches!(event, connetto_client::ClientEvent::SnapshotEnd { sub_id } if sub_id == subscription)
+        })
+        .await;
+    }
     (content, conn)
 }
 
@@ -117,7 +131,7 @@ pub async fn stage_photo(
     client: &ConnettoClient<MessageTransport<BroadcastChannel>>,
     identity: &rosetta_uuid::Uuid,
     bytes: &[u8],
-) -> (FileId, rosetta_uuid::Uuid) {
+) -> (FileId, (rosetta_uuid::Uuid, rosetta_uuid::Uuid)) {
     let staged = connetto_demo_support::web::stage_photo(
         content,
         client,
@@ -136,14 +150,17 @@ pub async fn stage_photo(
 /// Waits until the live photo `photo_id` reads `state`.
 pub async fn until_state(
     live: &mut LiveQuery<Photo>,
-    photo_id: rosetta_uuid::Uuid,
+    photo_id: (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
     state: &str,
 ) -> Photo {
     loop {
         if let Some(photo) = live
             .rows()
             .iter()
-            .find(|photo| photo.id == photo_id && photo.content_state.as_deref() == Some(state))
+            .find(|photo| {
+                (photo.namespace_id, photo.id) == photo_id
+                    && photo.content_state.as_deref() == Some(state)
+            })
             .cloned()
         {
             return photo;

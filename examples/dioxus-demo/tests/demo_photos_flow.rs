@@ -56,7 +56,8 @@ const THUMB: &[u8] = b"a smaller JPEG standing in for the photo's thumbnail";
 /// The thumbnail columns of `photos`, which the demo's panes do not read.
 mod thumbnails {
     diesel::table! {
-        photos (id) {
+        photos (namespace_id, id) {
+            namespace_id -> rosetta_uuid::sql_types::Uuid,
             id -> rosetta_uuid::sql_types::Uuid,
             content_id -> diesel::sql_types::Binary,
             thumb_id -> Nullable<diesel::sql_types::Binary>,
@@ -67,7 +68,7 @@ mod thumbnails {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ThumbnailState {
-    content_id: Vec<u8>,
+    photo_key: (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
 }
 
 impl connetto_client::LiveSpec for ThumbnailState {
@@ -83,7 +84,7 @@ impl connetto_client::LiveSpec for ThumbnailState {
         T::Error: core::fmt::Display,
     {
         thumbnails::photos::table
-            .filter(thumbnails::photos::content_id.eq(self.content_id.clone()))
+            .find(self.photo_key)
             .select(thumbnails::photos::thumb_state)
     }
 }
@@ -105,8 +106,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
 
     let replica_dir = tempdir().expect("replica tempdir");
 
-    // Device A opens offline; the gate controls when its reconnect factory
-    // starts returning a real transport.
+    // Device A caches its photo project before disconnecting.
     let (a, open) = offline_device(replica_dir.path(), "device-a", &server).await;
     let mut a_client_events = a.events();
     let a_content = attach_content(a.clone(), chunk_dir.path(), "a").await;
@@ -180,7 +180,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     assert_eq!(sent, 1, "one file uploaded from the outbox");
 
     // The server's commit called `connetto_set_content_state`.
-    let pg_state = wait_for_pg_state(&fixture, file_id.as_bytes()).await;
+    let pg_state = wait_for_pg_state(&fixture, photo_id).await;
     assert_eq!(
         pg_state.as_deref(),
         Some("available"),
@@ -191,7 +191,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     let mut admin = fixture.admin().get().await.expect("admin connection");
     let thumb_state: Option<String> = diesel_async::RunQueryDsl::get_result(
         thumbnails::photos::table
-            .filter(thumbnails::photos::content_id.eq(file_id.as_bytes().to_vec()))
+            .find(photo_id)
             .select(thumbnails::photos::thumb_state),
         &mut *admin,
     )
@@ -209,7 +209,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     let mut thumb_watch: connetto_client::live::LiveQuery<Option<String>> = a
         .live(
             ThumbnailState {
-                content_id: file_id.as_bytes().to_vec(),
+                photo_key: photo_id,
             },
             connetto_client::Lifetime::Element,
         )
@@ -224,7 +224,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     ) {}
     a_content
         .stage(THUMB, MimeClass::Jpeg, |conn, thumb_id| {
-            diesel::update(thumbnails::photos::table.filter(thumbnails::photos::id.eq(photo_id)))
+            diesel::update(thumbnails::photos::table.find(photo_id))
                 .set(thumbnails::photos::thumb_id.eq(Some(thumb_id.as_bytes().to_vec())))
                 .execute(conn)
                 .map(|_| ())
@@ -272,7 +272,7 @@ async fn demo_photo_flow_stage_upload_resolve_and_archive_round_trip() {
     )
     .await
     .expect("keep photos");
-    let replica_state = wait_for_replica_state(&b, file_id.as_bytes()).await;
+    let replica_state = wait_for_replica_state(&b, photo_id).await;
     assert_eq!(
         replica_state.as_deref(),
         Some("available"),
@@ -453,9 +453,12 @@ async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
     // `roles.sql` grants the tables to the kind roles alone, so every caller
     // path acts as its kind's role, as the server builder wires it.
     let kind_roles = KindRoles::defaults();
-    let snapshot = PgSnapshotSource::new(writer_pool.clone(), connetto_test_harness::catalog(&engine_ddl))
-        .expect("snapshot source")
-        .with_kind_roles(kind_roles.clone());
+    let snapshot = PgSnapshotSource::new(
+        writer_pool.clone(),
+        connetto_test_harness::catalog(&engine_ddl),
+    )
+    .expect("snapshot source")
+    .with_kind_roles(kind_roles.clone());
     let auth = HarnessAuth::from_deployment(
         connetto_translate::Documents::new(SCHEMA_SQL, POLICIES_SQL, ROLES_SQL, READER_ROLE),
         writer_pool.clone(),
@@ -469,6 +472,8 @@ async fn spawn_sync_server(fixture: &Fixture, signer: TicketSigner) -> Server {
                     .writable("orders")
                     .writable("order_lines")
                     .writable("photos")
+                    .writable("resources")
+                    .writable("grants")
                     .build(),
             )
             .with_replication(["orders", "order_lines", "photos", "products"])
@@ -516,6 +521,22 @@ where
         .await
         .expect("open the device");
     tokio::spawn(pump);
+    running
+        .client()
+        .live(
+            connetto_demo_support::PhotoAccounts,
+            connetto_client::Lifetime::App,
+        )
+        .await
+        .expect("photo account subscription");
+    running
+        .client()
+        .live(
+            connetto_demo_support::PhotoProjects,
+            connetto_client::Lifetime::App,
+        )
+        .await
+        .expect("photo project subscription");
     running.client().clone()
 }
 
@@ -524,6 +545,40 @@ async fn offline_device(
     name: &str,
     server: &Arc<Server>,
 ) -> (ConnettoClient<LoopbackTransport>, Arc<AtomicBool>) {
+    let warm_server = Arc::clone(server);
+    let warm = device(root, name, move || {
+        let server = Arc::clone(&warm_server);
+        async move { Ok(server.attach()) }
+    })
+    .await;
+    let mut projects = warm
+        .live(
+            connetto_demo_support::PhotoProjects,
+            connetto_client::Lifetime::App,
+        )
+        .await
+        .expect("photo project subscription");
+    let mut accounts = warm
+        .live(
+            connetto_demo_support::PhotoAccounts,
+            connetto_client::Lifetime::App,
+        )
+        .await
+        .expect("photo account subscription");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !projects.rows().iter().any(|project| project.1 == owner()) {
+            projects.changed().await.expect("photo project snapshot");
+        }
+        while !accounts.rows().iter().any(|account| account.0 == owner()) {
+            accounts.changed().await.expect("photo account snapshot");
+        }
+    })
+    .await
+    .expect("photo inputs cached before disconnect");
+    warm.close().await;
+    drop(projects);
+    drop(accounts);
+    drop(warm);
     let open = Arc::new(AtomicBool::new(false));
     let factory_open = Arc::clone(&open);
     let factory_server = Arc::clone(server);
@@ -580,15 +635,16 @@ async fn attach_content(
     .expect("attach content")
 }
 
-/// Polls Postgres until `content_state` is non-null for the given `file_id`.
-async fn wait_for_pg_state(fixture: &Fixture, file_id: &[u8; 32]) -> Option<String> {
+/// Polls Postgres until the photo's `content_state` is set.
+async fn wait_for_pg_state(
+    fixture: &Fixture,
+    photo_key: (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
+) -> Option<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut conn = fixture.admin().get().await.expect("admin connection");
     loop {
         let rows = diesel_async::RunQueryDsl::load::<Option<String>>(
-            photos::table
-                .filter(photos::content_id.eq(file_id.to_vec()))
-                .select(photos::content_state),
+            photos::table.find(photo_key).select(photos::content_state),
             &mut *conn,
         )
         .await
@@ -604,20 +660,17 @@ async fn wait_for_pg_state(fixture: &Fixture, file_id: &[u8; 32]) -> Option<Stri
     }
 }
 
-/// Polls the replica until `content_state` is set for the given `file_id`.
+/// Polls the replica until the photo's `content_state` is set.
 async fn wait_for_replica_state(
     client: &ConnettoClient<LoopbackTransport>,
-    file_id: &[u8; 32],
+    photo_key: (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
 ) -> Option<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let wanted = file_id.to_vec();
     loop {
         let state = client
             .with_conn(|conn| {
                 diesel::RunQueryDsl::load::<Option<String>>(
-                    photos::table
-                        .filter(photos::content_id.eq(wanted.clone()))
-                        .select(photos::content_state),
+                    photos::table.find(photo_key).select(photos::content_state),
                     &mut *conn.conn(),
                 )
                 .expect("read replica state")

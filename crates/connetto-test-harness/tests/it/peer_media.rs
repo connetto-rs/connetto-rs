@@ -48,8 +48,8 @@ pub(crate) const ROOT_KEY: [u8; 32] = [79; 32];
 
 diesel::table! {
     /// The photo rows, the view the client writes through.
-    photos (id) {
-        /// Primary key the replica mints when the insert omits it.
+    photos (namespace_id, id) {
+        namespace_id -> Binary,
         id -> Binary,
         /// The order the photo hangs off.
         order_id -> Binary,

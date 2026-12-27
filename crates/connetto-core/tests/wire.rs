@@ -135,7 +135,10 @@ fn handshake_and_ack_round_trip() {
             .with_grants([Grant::new("login-token"), Grant::new("share-key")])
             .with_resume_token("prior-run")
             .with_cursor(Cursor::new(vec![0xde, 0xad, 0xbe, 0xef]))
-            .with_cursor_subjects(["key:a", "key:b"])
+            .with_cursor_subjects([
+                connetto_core::test_support::share_link("first"),
+                connetto_core::test_support::share_link("second"),
+            ])
             .with_major(Major::new(3).expect("three is a major")),
     ));
     round_trip_control(&ControlMessage::Handshake(Handshake::new(
@@ -196,7 +199,7 @@ fn a_known_empty_subject_checkpoint_survives_the_wire_distinct_from_an_unspecifi
     let known_empty = ControlMessage::Handshake(
         Handshake::new(PROTOCOL_VERSION, "client-a")
             .with_cursor(Cursor::new(vec![0xde, 0xad, 0xbe, 0xef]))
-            .with_cursor_subjects(core::iter::empty::<&str>()),
+            .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>()),
     );
     let unspecified_payload = encode_control(&unspecified).expect("encode_control");
     let known_empty_payload = encode_control(&known_empty).expect("encode_control");
@@ -266,6 +269,32 @@ fn writer_frames_round_trip() {
 
 #[test]
 fn share_key_frames_round_trip() {
+    let link = connetto_core::auth::ShareLinkKey {
+        namespace_id: uuid::Uuid::from_u128(1).into(),
+        id: uuid::Uuid::from_u128(2).into(),
+    };
+    round_trip_control(&ControlMessage::ShareKeysDropped { links: vec![link] });
+    round_trip_control(&ControlMessage::ShareKeysDropped { links: Vec::new() });
+    round_trip_control(&ControlMessage::TabIdentity(
+        connetto_core::messages::TabIdentity {
+            caller: None,
+            link_ids: Some(serde_json::to_string(&[link]).unwrap()),
+        },
+    ));
+    for change in [
+        connetto_core::messages::ShareKeyChange::Add {
+            grant: Grant::new("signed-link"),
+            link,
+        },
+        connetto_core::messages::ShareKeyChange::Remove { link },
+    ] {
+        round_trip_control(&ControlMessage::TabShareKeyChange(
+            connetto_core::messages::TabShareKeyChange {
+                request_id: "links-1".to_owned(),
+                change,
+            },
+        ));
+    }
     round_trip_control(&ControlMessage::ReplaceShareKeys(ReplaceShareKeys {
         request_id: "keys-1".into(),
         keys: vec![Grant::new("share-key-a"), Grant::new("share-key-b")],

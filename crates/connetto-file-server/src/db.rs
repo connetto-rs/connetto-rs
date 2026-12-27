@@ -473,7 +473,7 @@ pub(crate) async fn commit_manifest_atomic<S: ConnettoFileSchema>(
             restored
                 .iter()
                 .flat_map(|owner| attributions_of_key(settings, owner))
-                .map(ToOwned::to_owned)
+                .map(std::borrow::Cow::into_owned)
                 .collect()
         };
         // A raise rolls back the commit so the client can retry.

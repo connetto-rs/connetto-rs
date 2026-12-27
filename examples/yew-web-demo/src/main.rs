@@ -1158,18 +1158,18 @@ fn dashboard(props: &DashboardProps) -> Html {
 
     // The display source of each photo's bytes, refetched on a row's id or content state change
     // and when the fetch button restores bytes, so a stale ticket never wedges the panel.
-    let photo_urls = use_state(HashMap::<rosetta_uuid::Uuid, PhotoUrl>::new);
+    let photo_urls = use_state(HashMap::<(rosetta_uuid::Uuid, rosetta_uuid::Uuid), PhotoUrl>::new);
     let src_refresh = use_state(|| 0_u64);
     {
         let content = Rc::clone(&props.content.0);
         let photo_urls = photo_urls.clone();
-        let rows: Vec<(rosetta_uuid::Uuid, Vec<u8>, bool)> = photo_rows
+        let rows: Vec<((rosetta_uuid::Uuid, rosetta_uuid::Uuid), Vec<u8>, bool)> = photo_rows
             .iter()
-            .map(|p| {
+            .map(|photo| {
                 (
-                    p.id,
-                    p.content_id.clone(),
-                    p.content_state.as_deref() == Some("available"),
+                    photo.key(),
+                    photo.content_id.clone(),
+                    photo.content_state.as_deref() == Some("available"),
                 )
             })
             .collect();
@@ -1477,7 +1477,7 @@ fn dashboard(props: &DashboardProps) -> Html {
                         { for photo_rows.iter().map(|row| {
                             let id = row.id.to_string();
                             let state = support::photo_state(row.content_state.as_deref());
-                            let img = urls.get(&row.id).map(|src| match src {
+                            let img = urls.get(&row.key()).map(|src| match src {
                                 PhotoUrl::Remote(url) => {
                                     html! { <img class="thumb" src={url.clone()} /> }
                                 }
@@ -1486,7 +1486,7 @@ fn dashboard(props: &DashboardProps) -> Html {
                                 }
                             });
                             html! {
-                                <tr key={id.clone()}>
+                                <tr key={format!("{}/{}", row.namespace_id, row.id)}>
                                     <td><code class="id" title={id.clone()}>{ support::short_id(&id) }</code></td>
                                     <td>{ state }</td>
                                     <td>{ img.unwrap_or_default() }</td>

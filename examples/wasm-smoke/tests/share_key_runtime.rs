@@ -40,7 +40,9 @@ impl connetto_client::LiveSpec for PhotosById {
         T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
         T::Error: core::fmt::Display,
     {
-        photos::table.order(photos::id).select(Photo::as_select())
+        photos::table
+            .order((photos::namespace_id, photos::id))
+            .select(Photo::as_select())
     }
 }
 
@@ -48,7 +50,8 @@ impl connetto_client::LiveSpec for PhotosById {
 const SETTLE: Duration = Duration::from_secs(20);
 
 diesel::table! {
-    photos (id) {
+    photos (namespace_id, id) {
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
         id -> rosetta_uuid::sql_types::Uuid,
         owner_id -> rosetta_uuid::sql_types::Uuid,
     }
@@ -58,6 +61,7 @@ diesel::table! {
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
+    namespace_id: rosetta_uuid::Uuid,
     id: rosetta_uuid::Uuid,
     owner_id: rosetta_uuid::Uuid,
 }
@@ -101,13 +105,21 @@ impl Tab {
         let mut conn = connect_relay_tab(&client_id)
             .await
             .expect("tab connect through the wire channel");
-        conn.subscribe(&format!("{name}-photos"), "SELECT * FROM photos")
-            .await
-            .expect("photo subscribe");
-        harness::pump_until(&mut conn, |event| {
-            matches!(event, ClientEvent::SnapshotEnd { .. })
-        })
-        .await;
+        for (table, query) in [
+            ("resources", "SELECT * FROM resources"),
+            ("share-links", "SELECT * FROM share_links"),
+            ("grants", "SELECT * FROM grants"),
+            ("photos", "SELECT * FROM photos"),
+        ] {
+            let subscription = format!("{name}-{table}");
+            conn.subscribe(&subscription, query)
+                .await
+                .expect("photo subscribe");
+            harness::pump_until(&mut conn, |event| {
+                matches!(event, ClientEvent::SnapshotEnd { sub_id } if *sub_id == subscription)
+            })
+            .await;
+        }
         let (client, pump) = ConnettoClient::with_pump(conn);
         let (done, pumped) = oneshot::channel::<()>();
         spawn_local(async move {
@@ -126,15 +138,15 @@ impl Tab {
         }
     }
 
-    fn shows(&self, photo: &str) -> bool {
+    fn shows(&self, photo: &(rosetta_uuid::Uuid, rosetta_uuid::Uuid)) -> bool {
         self.live
             .rows()
             .iter()
-            .any(|row| row.id.to_string() == photo)
+            .any(|row| (row.namespace_id, row.id) == *photo)
     }
 
     /// Wait until the tab shows `photo` or not, failing after [`SETTLE`].
-    async fn settle(&self, photo: &str, shown: bool) {
+    async fn settle(&self, photo: &(rosetta_uuid::Uuid, rosetta_uuid::Uuid), shown: bool) {
         let deadline = js_sys::Date::now() + SETTLE.as_secs_f64() * 1000.0;
         while self.shows(photo) != shown {
             assert!(
@@ -167,7 +179,7 @@ async fn a_tab_key_reaches_every_tab_and_survives_a_restart() {
         .await
         .expect("the browser stack serves the share key it minted");
     let grant = Grant::new(grant);
-    let subject = CapabilitySubject::<String>::new(subject);
+    let subject = CapabilitySubject::new(subject);
 
     let worker = spawn_photo_worker();
     await_db_worker_ready(&[]).await.expect("db worker ready");

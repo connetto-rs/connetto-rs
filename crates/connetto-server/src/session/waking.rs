@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use connetto_core::SessionId;
-use connetto_core::auth::{CapabilityKey, Principal};
+use connetto_core::auth::Principal;
 use connetto_core::messages::{
     ControlMessage, DurableAcknowledge, DurableAnswer, DurableBoundary, DurableDeclare, DurableEnd,
     DurableList, DurableListAnswer, DurableListed, DurableOutcome, DurableRefusal, DurableRetired,
@@ -49,9 +49,9 @@ pub(super) enum DurableCall {
 }
 
 /// Who a connection's durable calls act for.
-struct Caller<Key> {
+struct Caller {
     owner: SessionId,
-    principal: Arc<Principal<Key>>,
+    principal: Arc<Principal>,
     outbound: OutboundTx,
 }
 
@@ -119,26 +119,21 @@ async fn listed_state(
         }))
 }
 
-impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
+impl<Snap, Auth, C, O, D, S> SessionManager<Snap, Auth, D, C, O, S>
 where
-    Snap: SnapshotSource<Key> + 'static,
-    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Version = Pg18> + 'static,
+    Snap: SnapshotSource + 'static,
+    Auth: PolicyReach<Watcher = crate::auth::Watcher, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
     O: Oplog + 'static,
-    Key: CapabilityKey,
     D: ConnettoSchema,
     S: ContentTicketSigner + 'static,
 {
     /// Hand `call` to the connection's durable worker, starting it on the first call, so a slow admission never holds up the connection's other frames.
     ///
     /// A declaration spends the session's subscription allowance first, and is answered as rate limited when it is spent.
-    pub(super) fn handle_durable(
-        self: &Arc<Self>,
-        call: DurableCall,
-        state: &mut SessionState<Key>,
-    ) {
+    pub(super) fn handle_durable(self: &Arc<Self>, call: DurableCall, state: &mut SessionState) {
         if let DurableCall::Declare(declare) = &call
             && let Some(wait) = self
                 .guard
@@ -186,11 +181,7 @@ where
     }
 
     /// Run `caller`'s durable calls one at a time, in the order they arrived, until the connection drops its sender.
-    async fn run_durable(
-        self: Arc<Self>,
-        caller: Caller<Key>,
-        mut calls: mpsc::Receiver<DurableCall>,
-    ) {
+    async fn run_durable(self: Arc<Self>, caller: Caller, mut calls: mpsc::Receiver<DurableCall>) {
         while let Some(call) = calls.recv().await {
             match call {
                 DurableCall::Declare(declare) => {
@@ -238,7 +229,7 @@ where
     }
 
     /// Admit `declare` for `caller` under its read rule, replacing the declaration's live instance unless it already holds the same query, per the server table of slice 4.
-    async fn declare(&self, caller: &Caller<Key>, declare: &DurableDeclare) -> DurableOutcome {
+    async fn declare(&self, caller: &Caller, declare: &DurableDeclare) -> DurableOutcome {
         let Some((store, limit)) = self.durable_store().await else {
             return DurableOutcome::Refused(DurableRefusal::Unhosted);
         };
@@ -308,7 +299,7 @@ where
     /// The durable request of `spec` read as `caller`, stating the caller as a live subscription of the same query does, so subql folds the caller's read rule into its filter, absent when the query is refused.
     async fn durable_spec(
         &self,
-        caller: &Caller<Key>,
+        caller: &Caller,
         spec: &SubscriptionSpec,
     ) -> Option<SubscriptionRequest<DefaultIds, Pg18>> {
         let watcher = self.watchers.watcher(Arc::clone(&caller.principal));
@@ -334,7 +325,7 @@ where
                 &pg_sql,
                 &binds,
                 stated.subscriber,
-                stated.subjects,
+                stated.subject_rows,
             )
             .unwrap_or_default();
         let seed = self

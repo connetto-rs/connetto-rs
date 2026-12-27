@@ -688,7 +688,7 @@ async fn read_picked_file(file: web_sys::File) -> Option<(String, Vec<u8>)> {
 #[component]
 fn PhotosPane(view: RwSignal<View>, photos: UseLive<Vec<support::Photo>>) -> impl IntoView {
     let no_identity = move || view.with(|v| v.identity.as_deref().is_none_or(str::is_empty));
-    let rows = keyed(photos.value(), |row: &support::Photo| row.id);
+    let rows = keyed(photos.value(), support::Photo::key);
     let shown = Memo::new(move |_| photos.value().get());
     let fetches = Memo::new(move |_| view.with(|v| v.pinned_fetches));
     let sources = LocalResource::new(move || {
@@ -717,9 +717,9 @@ fn PhotosPane(view: RwSignal<View>, photos: UseLive<Vec<support::Photo>>) -> imp
                     <For
                         each=move || rows.get()
                         key=|(id, _)| *id
-                        children=move |(id, row)| {
-                            let id = id.to_string();
-                            let thumb_id = id.clone();
+                        children=move |(photo_key, row)| {
+                            let id = photo_key.1.to_string();
+                            let thumb_id = photo_key;
                             let thumb = move || {
                                 sources
                                     .get()

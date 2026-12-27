@@ -200,16 +200,11 @@ impl AuthEvent {
 /// One share key a session minted, read back from its `capability_minted`
 /// row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MintedKey<RowKey> {
+pub struct MintedKey {
     /// The session that minted it.
     pub session: SessionId,
     /// The key, as the application's grant row names it.
     pub subject: String,
-    /// The table of the shared row.
-    pub table: String,
-    /// The shared row's key, absent when the table stores no key for its
-    /// shape.
-    pub row: Option<RowKey>,
 }
 
 /// The deployment's audit catalog, insertion and authorized reads.
@@ -244,7 +239,7 @@ pub trait ConnettoAuditSchema: Send + Sync + 'static {
     fn minted_by(
         conn: &mut AsyncPgConnection,
         sessions: Vec<SessionId>,
-    ) -> crate::authn::schema::Statement<'_, Vec<MintedKey<Self::RowKey>>>;
+    ) -> crate::authn::schema::Statement<'_, Vec<MintedKey>>;
 }
 
 /// Records one change to who can reach what.
@@ -481,42 +476,30 @@ macro_rules! connetto_audit_table {
             fn minted_by(
                 conn: &mut diesel_async::AsyncPgConnection,
                 sessions: Vec<$crate::SessionId>,
-            ) -> $crate::authn::schema::Statement<'_, Vec<$crate::audit::MintedKey<Self::RowKey>>>
-            {
+            ) -> $crate::authn::schema::Statement<'_, Vec<$crate::audit::MintedKey>> {
                 Box::pin(async move {
                     use diesel::BoolExpressionMethods as _;
                     use diesel::ExpressionMethods as _;
-                    let rows: Vec<(
-                        Option<$crate::SessionId>,
-                        Option<String>,
-                        Option<String>,
-                        Option<$pk>,
-                    )> = diesel_async::RunQueryDsl::load(
-                        diesel::QueryDsl::select(
-                            diesel::QueryDsl::filter(
-                                auth_events::table,
-                                auth_events::session.eq_any(sessions).and(
-                                    auth_events::op.eq($crate::audit::AuthOp::CapabilityMinted),
+                    let rows: Vec<(Option<$crate::SessionId>, Option<String>)> =
+                        diesel_async::RunQueryDsl::load(
+                            diesel::QueryDsl::select(
+                                diesel::QueryDsl::filter(
+                                    auth_events::table,
+                                    auth_events::session.eq_any(sessions).and(
+                                        auth_events::op.eq($crate::audit::AuthOp::CapabilityMinted),
+                                    ),
                                 ),
+                                (auth_events::session, auth_events::subject),
                             ),
-                            (
-                                auth_events::session,
-                                auth_events::subject,
-                                auth_events::table_name,
-                                auth_events::pk,
-                            ),
-                        ),
-                        conn,
-                    )
-                    .await?;
+                            conn,
+                        )
+                        .await?;
                     Ok(rows
                         .into_iter()
-                        .filter_map(|(session, subject, table, row)| {
+                        .filter_map(|(session, subject)| {
                             Some($crate::audit::MintedKey {
                                 session: session?,
                                 subject: subject?,
-                                table: table?,
-                                row,
                             })
                         })
                         .collect())

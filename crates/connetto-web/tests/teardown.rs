@@ -102,9 +102,9 @@ fn pending_wipe(name: &str) -> PendingWipe {
 /// One share set for a test identity, distinct per identity so the wipe's
 /// isolation claim is about a specific value and not about an empty read.
 fn share_set(subject: &str) -> ShareKeySet {
-    ShareKeySet::new::<String>(vec![(
+    ShareKeySet::new(vec![(
         Grant::new(format!("connetto-share-grant-{subject}")),
-        CapabilitySubject::new(subject),
+        CapabilitySubject::new(connetto_core::test_support::share_link(subject)),
     )])
 }
 

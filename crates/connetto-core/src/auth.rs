@@ -9,7 +9,6 @@
 
 use core::fmt::Display;
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
@@ -18,9 +17,8 @@ use crate::SessionId;
 /// unless it names another.
 pub const DEFAULT_USER_SETTING: &str = "app.user_id";
 
-/// The setting the packed capability subjects are bound to, unless the
-/// deployment's key type names another.
-pub const DEFAULT_SUBJECTS_SETTING: &str = "app.subjects";
+/// The setting holding the caller's presented share links.
+pub const DEFAULT_LINK_IDS_SETTING: &str = "app.link_ids";
 
 /// The value a binding gives a half of the caller it does not hold.
 ///
@@ -45,21 +43,20 @@ pub fn absent_marker() -> &'static str {
     &MARKER
 }
 
-/// Controls whether an absent subjects setting binds `''`.
+/// Controls whether a caller may leave its link binding unset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct UnsetSettings {
-    subjects: bool,
+    link_ids: bool,
 }
 
 impl UnsetSettings {
-    /// For policies requiring a subjects value even when no capability is held.
-    pub const ALWAYS_BOUND: Self = Self { subjects: false };
+    /// Binds an empty array when the caller holds no links.
+    pub const ALWAYS_BOUND: Self = Self { link_ids: false };
 
-    /// The same declaration, with the subjects setting a request may leave
-    /// unset.
+    /// Allows callers to leave the link binding unset.
     #[must_use]
-    pub const fn with_subjects(self) -> Self {
-        Self { subjects: true }
+    pub const fn with_link_ids(self) -> Self {
+        Self { link_ids: true }
     }
 
     /// Whether a request may leave the user setting unset.
@@ -68,10 +65,10 @@ impl UnsetSettings {
         true
     }
 
-    /// Whether a request may leave the subjects setting unset.
+    /// Reports whether a request may leave its link binding unset.
     #[must_use]
-    pub const fn subjects_may_be_unset(&self) -> bool {
-        self.subjects
+    pub const fn link_ids_may_be_unset(&self) -> bool {
+        self.link_ids
     }
 
     /// The value the user setting takes for a caller holding no identity.
@@ -80,16 +77,11 @@ impl UnsetSettings {
         ""
     }
 
-    /// The value the subjects setting takes for a caller holding no key.
+    /// Binds an empty link set for a caller holding no links.
     #[must_use]
-    pub fn absent_subjects(&self) -> &'static str {
-        absent_value(self.subjects)
+    pub fn absent_link_ids(&self) -> &'static str {
+        if self.link_ids { "" } else { "[]" }
     }
-}
-
-/// `''` for a setting that may be unset, [`absent_marker`] otherwise.
-fn absent_value(may_be_unset: bool) -> &'static str {
-    if may_be_unset { "" } else { absent_marker() }
 }
 
 /// The kind of caller a request comes from, each of which acts as its own
@@ -241,34 +233,28 @@ pub struct VerifiedSession {
     pub bot_list: Option<crate::bots::BotList>,
 }
 
-/// The subject a capability grant names, for example `key:abc123`.
-///
-/// The key's serde encoding travels in the token and its [`Display`] rendering reaches Postgres.
-///
-/// It is not a person and it asserts nothing about what it may do: the
-/// authorization model holds the permission as a relation on this name, so
-/// withdrawing a share is deleting a row rather than revoking a token.
+/// The share link a capability grant names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CapabilitySubject<Key = String>(Key);
+pub struct CapabilitySubject(ShareLinkKey);
 
-impl<Key> CapabilitySubject<Key> {
+impl CapabilitySubject {
     /// Name a capability subject.
-    pub fn new(key: impl Into<Key>) -> Self {
-        Self(key.into())
+    pub const fn new(key: ShareLinkKey) -> Self {
+        Self(key)
     }
 
     /// The key the authorization model relates permissions to.
-    pub const fn key(&self) -> &Key {
+    pub const fn key(&self) -> &ShareLinkKey {
         &self.0
     }
 
     /// Take the key out.
-    pub fn into_key(self) -> Key {
+    pub fn into_key(self) -> ShareLinkKey {
         self.0
     }
 }
 
-impl<Key: core::fmt::Display> core::fmt::Display for CapabilitySubject<Key> {
+impl core::fmt::Display for CapabilitySubject {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.0.fmt(f)
     }
@@ -280,11 +266,11 @@ impl<Key: core::fmt::Display> core::fmt::Display for CapabilitySubject<Key> {
 /// they name, which is why one checker reads either and no order of checks is
 /// load-bearing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Subject<Key = String> {
+pub enum Subject {
     /// A login grant, naming a person and the run the auth store opened.
     Identity(VerifiedSession),
     /// A capability grant, naming a subject that is not a person.
-    Capability(CapabilitySubject<Key>),
+    Capability(CapabilitySubject),
 }
 
 /// The caller an authorization check receives.
@@ -298,14 +284,14 @@ pub enum Subject<Key = String> {
 /// times, so the four cases are the entire space and there is no fifth state to
 /// leave unused.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Principal<Key = String> {
+pub struct Principal {
     session_id: SessionId,
     identity: Option<AuthContext>,
-    capabilities: Vec<CapabilitySubject<Key>>,
+    capabilities: Vec<CapabilitySubject>,
     bot_list: Option<crate::bots::BotList>,
 }
 
-impl<Key> Principal<Key> {
+impl Principal {
     /// A caller carrying no identity, on the handle connetto minted for it.
     ///
     /// Capabilities are folded in afterwards with [`accept`](Self::accept), so
@@ -332,7 +318,7 @@ impl<Key> Principal<Key> {
     /// # Errors
     ///
     /// Returns `AmbiguousIdentity` when a second `Subject::Identity` is offered because a run permits only one identity.
-    pub fn accept(&mut self, subject: Subject<Key>) -> Result<(), AmbiguousIdentity> {
+    pub fn accept(&mut self, subject: Subject) -> Result<(), AmbiguousIdentity> {
         match subject {
             Subject::Capability(subject) => {
                 self.capabilities.push(subject);
@@ -358,17 +344,11 @@ impl<Key> Principal<Key> {
     #[must_use]
     pub fn with_capabilities(
         &self,
-        capabilities: impl IntoIterator<Item = CapabilitySubject<Key>>,
-    ) -> Self
-    where
-        Key: Display,
-    {
-        let mut rendered: Vec<String> = Vec::new();
-        let mut held: Vec<CapabilitySubject<Key>> = Vec::new();
+        capabilities: impl IntoIterator<Item = CapabilitySubject>,
+    ) -> Self {
+        let mut held: Vec<CapabilitySubject> = Vec::new();
         for capability in capabilities {
-            let rendering = capability.key().to_string();
-            if !rendered.contains(&rendering) {
-                rendered.push(rendering);
+            if !held.contains(&capability) {
                 held.push(capability);
             }
         }
@@ -382,7 +362,7 @@ impl<Key> Principal<Key> {
 
     /// Take the capability set out, consuming the caller.
     #[must_use]
-    pub fn into_capabilities(self) -> Vec<CapabilitySubject<Key>> {
+    pub fn into_capabilities(self) -> Vec<CapabilitySubject> {
         self.capabilities
     }
     /// The durable handle for this run, minted or from the auth store.
@@ -416,7 +396,7 @@ impl<Key> Principal<Key> {
 
     /// The subjects whose capability grants resolved, in no meaningful order.
     #[must_use]
-    pub fn capabilities(&self) -> &[CapabilitySubject<Key>] {
+    pub fn capabilities(&self) -> &[CapabilitySubject] {
         &self.capabilities
     }
 }
@@ -446,23 +426,12 @@ fn identity_key(identity: &rosetta_uuid::Uuid) -> String {
     format!("user:{identity}")
 }
 
-/// The caller a content ticket carries: the identity, the login session, the
-/// capability subjects it holds, and the bot list a login bound on the run.
-///
-/// All travel so the file server binds what the mint bound, and an unheld
-/// value stays unheld rather than becoming `""`, which would be a real
-/// identity a policy could match. The subjects ride as the list they are,
-/// because a commit is attributed to each of them and only the binding needs
-/// them joined, under the separator that deployment's key type chose. The bot
-/// list rides as the value the connection binds, the wildcard for a caller
-/// holding no login. The session is the login's, which the file server asks
-/// [`crate::SessionLiveness`] about on every request, and absent for a caller
-/// holding no login, whose ticket ends only at its expiry.
+/// The caller bound when a content ticket was minted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentCaller {
     identity: Option<rosetta_uuid::Uuid>,
     session: Option<SessionId>,
-    subjects: Vec<String>,
+    links: Vec<ShareLinkKey>,
     bot_list: String,
 }
 
@@ -478,13 +447,18 @@ impl ContentCaller {
     pub fn new(
         identity: Option<rosetta_uuid::Uuid>,
         session: Option<SessionId>,
-        subjects: impl IntoIterator<Item = String>,
+        links: impl IntoIterator<Item = ShareLinkKey>,
         bot_list: String,
     ) -> Self {
         Self {
             identity,
             session,
-            subjects: subjects.into_iter().collect(),
+            links: {
+                let mut links: Vec<ShareLinkKey> = links.into_iter().collect();
+                links.sort_unstable();
+                links.dedup();
+                links
+            },
             bot_list,
         }
     }
@@ -512,11 +486,10 @@ impl ContentCaller {
         self.session
     }
 
-    /// The capability subjects the caller holds, sorted and without repeats,
-    /// empty when it holds none.
+    /// Returns the sorted, distinct share links held by the caller.
     #[must_use]
-    pub fn subjects(&self) -> &[String] {
-        &self.subjects
+    pub fn links(&self) -> &[ShareLinkKey] {
+        &self.links
     }
 
     /// The bot list the caller's connection binds into
@@ -527,60 +500,27 @@ impl ContentCaller {
         &self.bot_list
     }
 
-    /// The subjects joined for the one Postgres setting a policy reads them
-    /// from, or `None` when the caller holds none.
+    /// Encodes the held links for caller binding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if serialization of a share link fails.
     #[must_use]
-    pub fn packed_subjects(&self, separator: char) -> Option<String> {
-        (!self.subjects.is_empty()).then(|| {
-            self.subjects
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(&separator.to_string())
-        })
+    pub fn link_ids(&self) -> Option<String> {
+        (!self.links.is_empty())
+            .then(|| serde_json::to_string(&self.links).expect("share links serialize"))
     }
 
-    /// Everyone this commit is attributed to: the identity when a login
-    /// resolved, else every subject the caller holds, each as the deployment's
-    /// own policies spell it.
+    /// Identifies the caller for storage and metering.
     ///
-    /// A key holder is attributed once per key rather than once for the set,
-    /// because a row owned by the joined list matches no single subject and
-    /// would hide the file from the caller that uploaded it.
+    /// # Panics
+    ///
+    /// Panics if serialization of a share link fails.
     #[must_use]
-    pub fn attributions(&self) -> Vec<std::borrow::Cow<'_, str>> {
-        self.identity().map_or_else(
-            || {
-                self.subjects
-                    .iter()
-                    .map(|subject| std::borrow::Cow::Borrowed(subject.as_str()))
-                    .collect()
-            },
-            |identity| vec![std::borrow::Cow::Owned(identity.to_string())],
-        )
-    }
-
-    /// The key a caller owns rows and meters under, which names the half it
-    /// came from as well as its value.
-    ///
-    /// An identity and a capability subject can render alike, and a
-    /// deployment whose user ids look like its key renderings would otherwise
-    /// let one caller resume or commit the other's manifest. The kind is part
-    /// of the key so two different callers can never share one row.
-    ///
-    /// `separator` MUST be the deployment's own [`CapabilityKey::SEPARATOR`],
-    /// which no single key may contain. Joining under any other character
-    /// would let one key rendered `a,b` and two keys rendered `a` and `b`
-    /// produce one value, so two distinct callers would share a row and a
-    /// meter.
-    ///
-    /// A caller holding neither half has no key, so it owns nothing.
-    #[must_use]
-    pub fn storage_key(&self, separator: char) -> Option<String> {
-        self.identity().map(identity_key).or_else(|| {
-            self.packed_subjects(separator)
-                .map(|subjects| format!("keys:{subjects}"))
-        })
+    pub fn storage_key(&self) -> Option<String> {
+        self.identity()
+            .map(identity_key)
+            .or_else(|| self.link_ids().map(|links| format!("keys:{links}")))
     }
 }
 
@@ -589,60 +529,41 @@ impl Default for ContentCaller {
         Self {
             identity: None,
             session: None,
-            subjects: Vec::new(),
+            links: Vec::new(),
             bot_list: crate::BOT_LIST_WILDCARD.to_owned(),
         }
     }
 }
 
-/// The deployment's share-key type: how the keys a caller holds reach
-/// Postgres.
-///
-/// A policy can only compare against a value the transaction bound, and a
-/// caller may hold several keys, so the set travels as one text value under
-/// [`SETTING`](Self::SETTING), joined by [`SEPARATOR`](Self::SEPARATOR), which
-/// a policy unpacks:
-///
-/// ```sql
-/// viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))
-/// ```
-///
-/// Whatever a deployment chooses is the contract its policies are written
-/// against, so choose before writing policies rather than after. A deployment
-/// wanting its own key type, setting, or rendering implements this for that
-/// type and everything downstream follows from [`Principal`]'s key parameter.
-/// Minting lives beside the issuer rather than here, because a replica needs
-/// the rendering to answer its own policies and never needs to make a key.
-pub trait CapabilityKey:
-    Clone + Display + Serialize + DeserializeOwned + Send + Sync + 'static
-{
-    /// The Postgres setting the joined keys are bound to.
-    const SETTING: &'static str = DEFAULT_SUBJECTS_SETTING;
+/// A share link identified within its namespace.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct ShareLinkKey {
+    /// The namespace containing the link.
+    pub namespace_id: rosetta_uuid::Uuid,
+    /// The link's identifier within its namespace.
+    pub id: rosetta_uuid::Uuid,
+}
 
-    /// The character joining the keys. A key whose rendering contains it is
-    /// refused at minting, because one that slipped through would split into
-    /// two and grant a neighbouring key's access.
-    const SEPARATOR: char = ',';
-
-    /// The subjects a caller holds, sorted and without repeats, empty when it
-    /// holds none.
-    ///
-    /// The list rather than one joined value, because a commit is attributed
-    /// to each subject and only the binding needs them joined. Sorting and
-    /// dropping repeats give one holder one value whatever order its grants
-    /// arrived in and however many copies of one grant it presented, so a
-    /// manifest or a byte window keyed on that value stays put across runs.
-    fn subjects(keys: &[CapabilitySubject<Self>]) -> Vec<String> {
-        let mut rendered: Vec<String> = keys.iter().map(|key| key.key().to_string()).collect();
-        rendered.sort_unstable();
-        rendered.dedup();
-        rendered
+impl Display for ShareLinkKey {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(formatter, "{}/{}", self.namespace_id, self.id)
     }
 }
 
-/// The default share-key: `key:` followed by a version 4 UUID, which no
-/// rendering of can contain the separator.
-impl CapabilityKey for String {}
+impl ShareLinkKey {
+    /// Encodes the held links for caller binding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if serialization of a share link fails.
+    #[must_use]
+    pub fn link_ids(keys: &[CapabilitySubject]) -> Option<String> {
+        let mut links: Vec<Self> = keys.iter().map(|subject| *subject.key()).collect();
+        links.sort_unstable();
+        links.dedup();
+        (!links.is_empty()).then(|| serde_json::to_string(&links).expect("share links serialize"))
+    }
+}
 /// More than one login grant resolved on one handshake.
 ///
 /// The identity is dropped rather than picked, so the caller proceeds
@@ -667,6 +588,13 @@ mod tests {
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
     }
 
+    fn link(name: &str) -> ShareLinkKey {
+        ShareLinkKey {
+            namespace_id: user("namespace"),
+            id: user(name),
+        }
+    }
+
     fn handle(byte: u8) -> SessionId {
         SessionId::from_uuid(uuid::Uuid::from_bytes([byte; 16]))
     }
@@ -677,6 +605,34 @@ mod tests {
             session_id: handle(byte),
             bot_list: None,
         })
+    }
+
+    #[test]
+    fn share_links_round_trip_and_bind_as_distinct_objects() {
+        let first = link("first");
+        let second = link("second");
+        assert_eq!(
+            serde_json::from_str::<ShareLinkKey>(&serde_json::to_string(&first).unwrap()).unwrap(),
+            first
+        );
+        let keys = [
+            CapabilitySubject::new(second),
+            CapabilitySubject::new(first),
+            CapabilitySubject::new(second),
+        ];
+        let encoded = ShareLinkKey::link_ids(&keys).unwrap();
+        let decoded: Vec<ShareLinkKey> = serde_json::from_str(&encoded).unwrap();
+        let mut expected = vec![first, second];
+        expected.sort_unstable();
+        assert_eq!(decoded, expected);
+        let caller = ContentCaller::new(
+            None,
+            None,
+            keys.iter().map(|subject| *subject.key()),
+            crate::BOT_LIST_WILDCARD.to_owned(),
+        );
+        assert_eq!(caller.link_ids(), Some(encoded));
+        assert_eq!(ContentCaller::default().link_ids(), None);
     }
 
     #[test]
@@ -691,7 +647,7 @@ mod tests {
     fn a_capability_alone_leaves_the_caller_unidentified() {
         let mut principal: Principal = Principal::unidentified(handle(1));
         principal
-            .accept(Subject::Capability(CapabilitySubject::new("key:abc")))
+            .accept(Subject::Capability(CapabilitySubject::new(link("abc"))))
             .unwrap();
         assert_eq!(principal.session_id(), handle(1));
         assert!(principal.identity().is_none());
@@ -710,7 +666,7 @@ mod tests {
     fn identity_and_capability_arrive_together() {
         let mut principal: Principal = Principal::unidentified(handle(1));
         principal
-            .accept(Subject::Capability(CapabilitySubject::new("key:abc")))
+            .accept(Subject::Capability(CapabilitySubject::new(link("abc"))))
             .unwrap();
         principal.accept(login(2, "alice")).unwrap();
         assert_eq!(principal.session_id(), handle(2));
@@ -733,13 +689,13 @@ mod tests {
             }))
             .unwrap();
         principal
-            .accept(Subject::Capability(CapabilitySubject::new("key:old")))
+            .accept(Subject::Capability(CapabilitySubject::new(link("old"))))
             .unwrap();
 
         let replaced = principal.with_capabilities([
-            CapabilitySubject::new("key:one"),
-            CapabilitySubject::new("key:two"),
-            CapabilitySubject::new("key:one"),
+            CapabilitySubject::new(link("one")),
+            CapabilitySubject::new(link("two")),
+            CapabilitySubject::new(link("one")),
         ]);
 
         assert_eq!(replaced.session_id(), handle(2));
@@ -751,8 +707,8 @@ mod tests {
         assert_eq!(
             replaced.capabilities(),
             &[
-                CapabilitySubject::new("key:one"),
-                CapabilitySubject::new("key:two"),
+                CapabilitySubject::new(link("one")),
+                CapabilitySubject::new(link("two")),
             ]
         );
         assert_eq!(principal.capabilities().len(), 1, "the caller is unchanged");
@@ -810,38 +766,5 @@ mod tests {
             .unwrap();
         assert!(ambiguous.accept(login(7, "bob")).is_err());
         assert!(ambiguous.bot_list().is_none());
-    }
-
-    /// Two callers under a deployment whose separator is not a comma keep
-    /// separate keys, even when one holds a key spelled like the other's pair.
-    ///
-    /// Only the deployment's own separator is barred from a key's rendering,
-    /// so joining under any other character lets `a,b` and the pair `a`, `b`
-    /// render alike, and the two callers would share a manifest row and a
-    /// meter bucket.
-    #[test]
-    fn a_key_spelled_like_a_pair_owns_its_own_rows() {
-        let one_key = ContentCaller::new(
-            None,
-            None,
-            ["a,b".to_owned()],
-            crate::BOT_LIST_WILDCARD.to_owned(),
-        );
-        let two_keys = ContentCaller::new(
-            None,
-            None,
-            ["a".to_owned(), "b".to_owned()],
-            crate::BOT_LIST_WILDCARD.to_owned(),
-        );
-        assert_ne!(
-            one_key.storage_key('|'),
-            two_keys.storage_key('|'),
-            "the deployment's own separator keeps the two apart"
-        );
-        assert_eq!(
-            two_keys.storage_key('|').as_deref(),
-            Some("keys:a|b"),
-            "and the pair joins under that separator"
-        );
     }
 }

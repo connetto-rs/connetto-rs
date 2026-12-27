@@ -19,7 +19,7 @@
 
 use connetto_client::{ClientBuilder, ClientError, ClientEvent, ConnettoConnection, SyncSchema};
 use connetto_core::Cursor;
-use connetto_core::auth::{CapabilityKey, CapabilitySubject};
+use connetto_core::auth::CapabilitySubject;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, HandshakeAck, MutationPatch,
     SnapshotBegin, SnapshotEnd, SnapshotPatch,
@@ -194,7 +194,7 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_deployment(
-            connetto_translate::deployment::<String>(
+            connetto_translate::deployment(
                 connetto_test_harness::FIXTURE_READER,
                 connetto_core::KindRoles::defaults(),
                 connetto_translate::UnsetSettings::ALWAYS_BOUND,
@@ -774,8 +774,12 @@ fn an_unaccounted_policy_view_refuses_to_open() {
     );
 }
 
-/// A grant with nothing readable in it, which the client presents rather than
-/// withholding, so it stands for a key that is still alive.
+diesel::define_sql_function! {
+    /// The replica's held share links.
+    fn current_link_ids() -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+
+/// A grant whose claims are opaque to the client.
 fn live_grant() -> connetto_client::Grant {
     connetto_client::Grant::new("opaque-to-this-side".to_owned())
 }
@@ -799,8 +803,14 @@ fn a_dead_grants_subject_is_left_out_of_the_set() {
 
     let schema = translation();
     let held = [
-        (live_grant(), CapabilitySubject::<String>::new("key:alive")),
-        (dead_grant(), CapabilitySubject::<String>::new("key:dead")),
+        (
+            live_grant(),
+            CapabilitySubject::new(connetto_core::test_support::share_link("key:alive")),
+        ),
+        (
+            dead_grant(),
+            CapabilitySubject::new(connetto_core::test_support::share_link("key:dead")),
+        ),
     ];
     let mut connection = ClientBuilder::new(
         schema,
@@ -810,32 +820,33 @@ fn a_dead_grants_subject_is_left_out_of_the_set() {
     .signed_in(super::support::held("alice"))
     .open_driven()
     .expect("the replica opens");
-    let answered: String = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
-        "current_app_subjects()",
-    ))
-    .get_result(connection.conn())
-    .expect("the registered function answers");
+    let answered: Option<String> = diesel::select(current_link_ids())
+        .get_result(connection.conn())
+        .expect("the registered function answers");
     assert_eq!(
-        answered, "key:alive",
+        answered,
+        Some(
+            serde_json::to_string(&[connetto_core::test_support::share_link("key:alive")]).unwrap()
+        ),
         "the dead key is absent from the set the replica compares against"
     );
 }
 
-/// The replica answers the caller's subject set the way the server binds it,
-/// because a policy compiled against the set is evaluated on both ends and
-/// the two renderings have to agree.
-///
-/// Packed through the one `CapabilityKey` rendering rather than spelled
-/// again here: a second spelling is how the replica starts admitting rows the
-/// server does not, or refusing rows it does, with nothing reported.
+/// The replica and server bind the same held links.
 #[test]
 fn the_replica_answers_the_packed_subject_set() {
     use diesel::RunQueryDsl;
 
     let schema = translation();
     let held = [
-        (live_grant(), CapabilitySubject::<String>::new("key:a")),
-        (live_grant(), CapabilitySubject::<String>::new("key:b")),
+        (
+            live_grant(),
+            CapabilitySubject::new(connetto_core::test_support::share_link("key:a")),
+        ),
+        (
+            live_grant(),
+            CapabilitySubject::new(connetto_core::test_support::share_link("key:b")),
+        ),
     ];
     let mut connection = ClientBuilder::new(
         schema,
@@ -845,13 +856,15 @@ fn the_replica_answers_the_packed_subject_set() {
     .signed_in(super::support::held("alice"))
     .open_driven()
     .expect("the replica opens");
-    let answered: String = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
-        "current_app_subjects()",
-    ))
-    .get_result(connection.conn())
-    .expect("the registered function answers");
+    let answered: Option<String> = diesel::select(current_link_ids())
+        .get_result(connection.conn())
+        .expect("the registered function answers");
     assert_eq!(
-        answered, "key:a,key:b",
+        answered,
+        connetto_core::auth::ShareLinkKey::link_ids(&[
+            CapabilitySubject::new(connetto_core::test_support::share_link("key:a")),
+            CapabilitySubject::new(connetto_core::test_support::share_link("key:b"))
+        ]),
         "the replica packs the set exactly as the server binds it"
     );
 }
@@ -868,71 +881,12 @@ fn a_caller_holding_no_key_answers_null() {
         schema,
         super::support::NeverDial::<LoopbackTransport>::default(),
     )
-    .with_share_keys::<String>([])
+    .with_share_keys([])
     .signed_in(super::support::held("alice"))
     .open_driven()
     .expect("the replica opens");
-    let answered: Option<String> = diesel::select(diesel::dsl::sql::<
-        diesel::sql_types::Nullable<diesel::sql_types::Text>,
-    >("current_app_subjects()"))
-    .get_result(connection.conn())
-    .expect("the registered function answers");
+    let answered: Option<String> = diesel::select(current_link_ids())
+        .get_result(connection.conn())
+        .expect("the registered function answers");
     assert_eq!(answered, None, "no key held is unbound, never empty");
-}
-
-/// A deployment's own key type carries its own separator, and the replica
-/// joins on that one rather than on the default.
-///
-/// The generic makes this true by construction, since `Key::pack` cannot
-/// reach another type's separator. The test exists because nothing else
-/// fails if the body is ever written back to one concrete type: the replica
-/// would then join on a comma while the policy unpacks on something else,
-/// and the two ends would disagree about which keys are held with nothing
-/// reported.
-#[test]
-fn the_replica_joins_on_the_deployments_own_separator() {
-    use diesel::RunQueryDsl;
-
-    /// A share key joined by a character the default packing never uses.
-    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-    struct PipeKey(String);
-
-    impl std::fmt::Display for PipeKey {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
-    impl CapabilityKey for PipeKey {
-        const SEPARATOR: char = '|';
-    }
-
-    let schema = translation();
-    let held: [(connetto_client::Grant, CapabilitySubject<PipeKey>); 2] = [
-        (
-            live_grant(),
-            CapabilitySubject::new(PipeKey("key:a".to_owned())),
-        ),
-        (
-            live_grant(),
-            CapabilitySubject::new(PipeKey("key:b".to_owned())),
-        ),
-    ];
-    let mut connection = ClientBuilder::new(
-        schema,
-        super::support::NeverDial::<LoopbackTransport>::default(),
-    )
-    .with_share_keys(held)
-    .signed_in(super::support::held("alice"))
-    .open_driven()
-    .expect("the replica opens");
-    let answered: String = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
-        "current_app_subjects()",
-    ))
-    .get_result(connection.conn())
-    .expect("the registered function answers");
-    assert_eq!(
-        answered, "key:a|key:b",
-        "the replica joins on the key type's separator, never on the default"
-    );
 }

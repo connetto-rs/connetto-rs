@@ -192,9 +192,8 @@ async fn builder_anonymous_connect_reads_a_synced_row() {
         connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
     )
     .expect("snapshot source");
-    let tables = connetto_test_harness::served_tables(
-        connetto_server::RowSource::<String>::catalog(&snapshot),
-    );
+    let tables =
+        connetto_test_harness::served_tables(connetto_server::RowSource::catalog(&snapshot));
     let server = spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url()).with_replication(["orders"]),
         snapshot,
@@ -385,9 +384,8 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
             connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
         )
         .expect("snapshot source");
-        let tables = connetto_test_harness::served_tables(
-            connetto_server::RowSource::<String>::catalog(&snapshot),
-        );
+        let tables =
+            connetto_test_harness::served_tables(connetto_server::RowSource::catalog(&snapshot));
         let server = spawn_server(
             ServerConfig::new(PG_DDL, fixture.admin_url()).with_replication(["orders"]),
             snapshot,

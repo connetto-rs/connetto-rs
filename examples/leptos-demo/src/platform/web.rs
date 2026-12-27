@@ -494,7 +494,7 @@ pub fn source() -> Option<Client> {
 /// Each photo's display source by row id, a server URL once the server says
 /// the row's content is available and a local `data:` URL before that,
 /// empty before the tab attached.
-pub async fn photo_sources(rows: Vec<support::Photo>) -> HashMap<String, String> {
+pub async fn photo_sources(rows: Vec<support::Photo>) -> HashMap<(Uuid, Uuid), String> {
     let content = PLATFORM.with(|cell| cell.borrow().as_ref().and_then(Platform::content));
     match content {
         Some(content) => photo_thumbs(&content, &rows).await,
@@ -513,8 +513,8 @@ pub async fn team_note_accounts(_ids: Vec<String>) -> HashMap<String, String> {
 async fn photo_thumbs(
     content: &Rc<TabContent<web_sys::BroadcastChannel>>,
     rows: &[support::Photo],
-) -> HashMap<String, String> {
-    let mut srcs: HashMap<String, String> = HashMap::new();
+) -> HashMap<(Uuid, Uuid), String> {
+    let mut srcs = HashMap::new();
     for photo in rows {
         let Some(file_id) = support::photo_file_id(&photo.content_id) else {
             continue;
@@ -522,7 +522,7 @@ async fn photo_thumbs(
         let available = photo.content_state.as_deref() == Some("available");
         match content.resolve(file_id).await {
             TabResolved::Remote { url } if available => {
-                srcs.insert(photo.id.to_string(), url);
+                srcs.insert(photo.key(), url);
             }
             TabResolved::Local { blob } => {
                 let mime = if blob.type_().is_empty() {
@@ -538,7 +538,7 @@ async fn photo_thumbs(
                 };
                 let enc = base64::engine::general_purpose::STANDARD
                     .encode(Uint8Array::new(&buf).to_vec());
-                srcs.insert(photo.id.to_string(), format!("data:{mime};base64,{enc}"));
+                srcs.insert(photo.key(), format!("data:{mime};base64,{enc}"));
             }
             _ => {}
         }

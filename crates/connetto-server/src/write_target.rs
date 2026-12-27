@@ -10,6 +10,7 @@
 //! upload and reports the outcome, leaving the wire reply to the session layer.
 
 use core::marker::PhantomData;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Fresh applies indexed by the low 32 bits of their PostgreSQL transaction ids.
@@ -121,7 +122,6 @@ use crate::schema::ConnettoSchema;
 use crate::writer_schema::{
     self, SettlePath, SettledOutcome, SettledRow, WriterRow, writer_secret_hash,
 };
-use connetto_core::auth::CapabilityKey;
 
 use crate::materializer::{
     ConflictProbe, MaterializerError, PlannedConflict, PlannedWrite, ServerRow, WritePlan,
@@ -391,6 +391,20 @@ async fn apply_upload(
         }
     }
     Ok(affected)
+}
+
+/// The diffset the apply of `plan` runs, its upload rebuilt in the catalog's
+/// shape or else `payload_zstd` as it was uploaded.
+fn applied_bytes<'plan>(
+    plan: &'plan WritePlan,
+    payload_zstd: &[u8],
+) -> Result<Cow<'plan, [u8]>, WriteError> {
+    if let Some(bytes) = &plan.catalog_shaped {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    crate::materializer::decompress(payload_zstd)
+        .map(Cow::Owned)
+        .map_err(|err| WriteError::Backend(format!("decompress: {err}")))
 }
 
 /// The column ordinals each table's inserts in `plan` leave unassigned,
@@ -755,11 +769,19 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         .map_err(WriteError::from)
     }
 
+    pub(crate) async fn live_share_link(
+        &self,
+        caller: &Principal,
+        link: connetto_core::auth::ShareLinkKey,
+    ) -> Result<Option<crate::capability::LiveShareLink>, crate::capability::ShareError> {
+        crate::capability::read_live_share_link(&self.pool, caller, link, &self.binding).await
+    }
+
     /// The current row a re-answered settled conflict reads fresh, under the
     /// caller's RLS context on the reader pool, projecting `select_list`.
-    pub(crate) async fn settled_conflict_row<Key: CapabilityKey>(
+    pub(crate) async fn settled_conflict_row(
         &self,
-        caller: &Principal<Key>,
+        caller: &Principal,
         select_list: &str,
         table: &str,
         version_column: &str,
@@ -850,9 +872,9 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// caller holding a capability writes wherever that capability's relations
     /// allow, which is the second row of the arrival table in
     /// `docs/architecture/08-authorization.md`.
-    pub(crate) async fn commit<Key: CapabilityKey>(
+    pub(crate) async fn commit(
         &self,
-        caller: &Principal<Key>,
+        caller: &Principal,
         plan: &WritePlan,
         payload_zstd: &[u8],
         settle: &SettleSpec,
@@ -860,8 +882,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     ) -> Result<WriteOutcome, WriteError> {
         let seq = seq_storage(settle.seq)?;
         let original = original_of(settle)?;
-        let bytes = crate::materializer::decompress(payload_zstd)
-            .map_err(|err| WriteError::Backend(format!("decompress: {err}")))?;
+        let bytes = applied_bytes(plan, payload_zstd)?;
         let mut conn = self.pool.get().await.map_err(pool_failure)?;
         let binding = CallerBinding::of(caller, &self.binding);
         let mut registration = PendingRegistration::new(pending_writes);
@@ -1126,10 +1147,10 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// caller holding only a share key is answered on its keys. The pool must
     /// be the reader (non-owner) role: the admin role bypasses RLS, so running
     /// this check as admin makes it decorative.
-    pub(crate) async fn file_visible_to_caller<Key: CapabilityKey>(
+    pub(crate) async fn file_visible_to_caller(
         &self,
         file_id: [u8; 32],
-        caller: &Principal<Key>,
+        caller: &Principal,
     ) -> Result<bool, WriteError> {
         use visibility::connetto_visible_files;
         let binding = CallerBinding::of(caller, &self.binding);
@@ -1156,10 +1177,10 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     /// Bound and pooled as [`Self::file_visible_to_caller`] is, so the
     /// function, `SECURITY INVOKER`, never names the owner of a row the
     /// caller cannot read.
-    pub(crate) async fn file_owner_for_caller<Key: CapabilityKey>(
+    pub(crate) async fn file_owner_for_caller(
         &self,
         file_id: [u8; 32],
-        caller: &Principal<Key>,
+        caller: &Principal,
     ) -> Result<Option<rosetta_uuid::Uuid>, WriteError> {
         use visibility::connetto_file_owner;
         let binding = CallerBinding::of(caller, &self.binding);

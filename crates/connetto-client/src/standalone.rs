@@ -388,7 +388,7 @@ where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
         let now = crate::clock::now_secs(&mut self.db)?;
-        let subjects = self.config.bound_subjects(now);
+        let subjects = self.config.bound_link_ids(now);
         let judged = JudgedAs::new(
             &mut self.db,
             &self.schema_open,

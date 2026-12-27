@@ -19,7 +19,7 @@ use connetto_file_core::FileId;
 use super::{ClientSlot, ContentSlot, PaneInfo, UserId};
 /// The identity the display sources were fetched for, every row's id and
 /// content state with the generation the fetch button bumps.
-type PhotoSrcKey = (Vec<(Uuid, String)>, u64);
+type PhotoSrcKey = (Vec<((Uuid, Uuid), String)>, u64);
 
 /// The photos pane.
 #[component]
@@ -44,7 +44,7 @@ pub fn PhotosPane() -> Element {
 
     // The display source of each photo's bytes, refetched on a row's id or content state
     // change and when the fetch button restores bytes, so a stale ticket never wedges it.
-    let photo_srcs: Signal<std::collections::HashMap<Uuid, crate::platform::PhotoSrc>> =
+    let photo_srcs: Signal<std::collections::HashMap<(Uuid, Uuid), crate::platform::PhotoSrc>> =
         use_signal(std::collections::HashMap::new);
     let src_refresh: Signal<u64> = use_signal(|| 0);
     {
@@ -57,7 +57,7 @@ pub fn PhotosPane() -> Element {
             let rows: Vec<support::Photo> = live_rows.read().iter().cloned().collect();
             let key: PhotoSrcKey = (
                 rows.iter()
-                    .map(|row| (row.id, row.content_state.clone().unwrap_or_default()))
+                    .map(|row| (row.key(), row.content_state.clone().unwrap_or_default()))
                     .collect(),
                 *src_refresh.read(),
             );
@@ -146,12 +146,12 @@ pub fn PhotosPane() -> Element {
                             (
                                 row.id.to_string(),
                                 support::photo_state(row.content_state.as_deref()).to_owned(),
-                                row.id,
+                                row.key(),
                             )
                         })
                         .collect::<Vec<_>>()
                     {
-                        tr { key: "{id}",
+                        tr { key: format!("{}/{}", row_id.0, row_id.1),
                             td { code { class: "id", title: id.clone(), {support::short_id(&id)} } }
                             td { {state} }
                             td {

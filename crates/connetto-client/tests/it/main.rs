@@ -52,6 +52,8 @@ mod enrolment;
 
 mod full_resync;
 
+mod generated_columns;
+
 #[cfg(feature = "native-auth")]
 mod gate_recheck;
 

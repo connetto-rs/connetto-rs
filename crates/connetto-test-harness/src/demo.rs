@@ -128,6 +128,7 @@ pub async fn seed_team_members(
     sql.push_str(&once(standard_schema::user(&founder, &namespace)));
     sql.push_str(&once(organization.founded_by(&founder)));
     sql.push_str(&once(organization.team(&team_id)));
+    sql.push_str(&once(organization.team_project(&team_id)));
     sql.push_str(&once(format!(
         "INSERT INTO team_names (team_namespace_id, team_id, name) \
          VALUES ('{namespace}', '{team_id}', '{}')",

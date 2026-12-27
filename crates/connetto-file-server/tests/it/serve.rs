@@ -945,14 +945,14 @@ async fn unauthorized_caller_gets_404_even_with_own_manifest_row() {
 /// A ticket carrying only a share key serves the file that key may see.
 #[tokio::test]
 async fn a_key_only_ticket_serves() {
-    use crate::fixture::{connect_admin, insert_committed_manifest, register_file_ownership};
+    use crate::fixture::{connect_admin, insert_committed_manifest};
     use connetto_file_core::{ChunkHash, ChunkMeta, ChunkStore, FileId};
     use connetto_file_server::FsStore;
     use http_body_util::BodyExt;
 
-    const SUBJECT: &str = "key:k1";
+    let subject = crate::fixture::share_link(1);
 
-    let pg = Pg::start_with_subjects().await;
+    let pg = Pg::start_with_links().await;
     let dir = tempfile::TempDir::new().unwrap();
     let bytes = vec![0x5Au8; 96];
     let hash = ChunkHash::from_bytes(*blake3::hash(&bytes).as_bytes());
@@ -965,8 +965,8 @@ async fn a_key_only_ticket_serves() {
     let file_id = FileId::from_bytes([0xC1u8; 32]);
     let chunks = vec![ChunkMeta { hash, len: 96 }];
     let mut admin_conn = connect_admin(&pg.url_admin).await;
-    insert_committed_manifest(&mut admin_conn, &file_id, &keyed([SUBJECT]), &chunks).await;
-    register_file_ownership(&mut admin_conn, &file_id, SUBJECT).await;
+    insert_committed_manifest(&mut admin_conn, &file_id, &keyed([subject]), &chunks).await;
+    crate::fixture::register_link_ownership(&mut admin_conn, &file_id, subject).await;
     drop(admin_conn);
 
     let token = signer
@@ -975,7 +975,7 @@ async fn a_key_only_ticket_serves() {
             verb: Verb::Read,
             ceiling: u64::MAX,
             expiry: chrono::Utc::now().timestamp() + 3600,
-            caller: crate::fixture::keyed([SUBJECT]),
+            caller: crate::fixture::keyed([subject]),
             carry: None,
         })
         .unwrap();

@@ -35,27 +35,20 @@ pub(crate) const FILE_ID: [u8; 32] = [0xAB; 32];
 /// Window long enough that no budget rolls within one test.
 pub(crate) const WINDOW: Duration = Duration::from_secs(300);
 
-/// The share-key grant `TestGrantChecker` resolves to a capability subject.
-/// The subject is the whole token rather than the part after the prefix, so a
-/// policy predicate matches `key:k1` and not `k1`.
-pub(crate) const KEY_GRANT: &str = "key:k1";
+pub(crate) const KEY_GRANT: &str = r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8000-000000000030"}"#;
 
 /// The predicate every identity-only case installs: the fixture's
 /// `connetto_visible_files` admits a file when the bound identity is alice.
 pub(crate) const ADMITS_ALICE: &str =
     "current_setting('app.user_id', true) = 'f7d8be13-2a72-5104-bd02-7a5964737a91'";
 
-/// Admits when [`KEY_GRANT`]'s subject is among the packed subjects, in the
-/// `ANY(string_to_array(..))` form chapter 12 gives a capability predicate.
-pub(crate) const ADMITS_KEY: &str =
-    "'key:k1' = ANY(string_to_array(current_setting('app.subjects', true), ','))";
+pub(crate) const ADMITS_KEY: &str = "EXISTS (SELECT 1 FROM resources WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid AND id = 'a18f0000-0000-4000-8000-000000000040'::uuid)";
 
 /// Admits the file when its owner, alice, is the bound identity read as a UUID.
 /// An anonymous caller binds `''`, which reads as NULL and owns nothing.
 pub(crate) const ADMITS_ALICES_FILE: &str = "'f7d8be13-2a72-5104-bd02-7a5964737a91'::uuid = NULLIF(current_setting('app.user_id', true), '')::uuid";
 
-/// Admits either half, which is the union row of chapter 08's arrival table.
-pub(crate) const ADMITS_ALICE_OR_KEY: &str = "current_setting('app.user_id', true) = 'f7d8be13-2a72-5104-bd02-7a5964737a91' OR 'key:k1' = ANY(string_to_array(current_setting('app.subjects', true), ','))";
+pub(crate) const ADMITS_ALICE_OR_KEY: &str = "current_setting('app.user_id', true) = 'f7d8be13-2a72-5104-bd02-7a5964737a91' OR EXISTS (SELECT 1 FROM resources WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid AND id = 'a18f0000-0000-4000-8000-000000000040'::uuid)";
 
 /// [`ADMITS_ALICE`] for a deployment that named its own identity setting.
 pub(crate) const ADMITS_ALICE_UNDER_OWN_SETTING: &str =
@@ -112,11 +105,21 @@ impl SnapshotSource for NeverSnapshot {
 /// The caller as a signer renders it into a URL: the identity, else every key
 /// it holds, else `nobody` when it binds neither half.
 pub(crate) fn rendered(caller: &ContentCaller) -> String {
-    let named = caller.attributions().join(",");
-    if named.is_empty() {
-        return "nobody".to_owned();
-    }
-    named
+    caller.identity().map_or_else(
+        || {
+            if caller.links().is_empty() {
+                "nobody".to_owned()
+            } else {
+                caller
+                    .links()
+                    .iter()
+                    .map(|link| serde_json::to_string(link).expect("share link"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        },
+        ToString::to_string,
+    )
 }
 
 /// A signer that returns a deterministic URL encoding the caller and the
@@ -260,6 +263,30 @@ pub(crate) async fn setup_reader_admitting(
     fixture: &Fixture,
     predicate: &str,
 ) -> Pool<AsyncPgConnection> {
+    let administrator = Pool::builder()
+        .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+            fixture.admin_url(),
+        ))
+        .await
+        .expect("build administrator pool");
+    let shares = connetto_test_harness::share_links::ShareFixture::new(
+        connetto_test_harness::ids::user("ticket-owner"),
+    );
+    let link = serde_json::from_str(KEY_GRANT).expect("share link key");
+    let resource = "a18f0000-0000-4000-8000-000000000040"
+        .parse()
+        .expect("resource id");
+    shares.seed(&administrator).await;
+    shares.resource(&administrator, resource).await;
+    shares.link(&administrator, link).await;
+    shares
+        .grant(
+            &administrator,
+            resource,
+            link,
+            connetto_schema::authz_role::Role::Reader,
+        )
+        .await;
     let visible_files = format!(
         "CREATE OR REPLACE FUNCTION connetto_visible_files(file_ids bytea[]) \
          RETURNS bytea[] LANGUAGE sql SECURITY INVOKER SET search_path = public AS $$ \
@@ -277,7 +304,7 @@ pub(crate) async fn setup_reader_admitting(
             visible_files.as_str(),
             "GRANT USAGE ON SCHEMA public TO app_reader",
             "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader, anon, authenticated, bot_installation, bot, delegated",
-            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader",
+            "GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader WITH INHERIT FALSE, SET TRUE",
         ])
         .await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(with_user(
@@ -346,7 +373,7 @@ pub(crate) async fn setup_slow_reader(fixture: &Fixture) -> Pool<AsyncPgConnecti
              END; $$",
             "GRANT USAGE ON SCHEMA public TO app_reader",
             "GRANT EXECUTE ON FUNCTION connetto_visible_files(bytea[]) TO app_reader, anon, authenticated, bot_installation, bot, delegated",
-            "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader",
+            "GRANT anon, authenticated, bot_installation, bot, delegated, connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader WITH INHERIT FALSE, SET TRUE",
         ])
         .await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(with_user(
@@ -440,15 +467,8 @@ pub(crate) async fn request_ticket_for(
 }
 
 /// The manager shape every test in these modules builds.
-pub(crate) type TicketManager<S> = SessionManager<
-    NeverSnapshot,
-    RosterAuth,
-    ConnettoDefaults,
-    NoConnector,
-    InMemoryOplog,
-    String,
-    S,
->;
+pub(crate) type TicketManager<S> =
+    SessionManager<NeverSnapshot, RosterAuth, ConnettoDefaults, NoConnector, InMemoryOplog, S>;
 
 /// Build a session manager that binds the caller's identity under
 /// `user_setting`, with the guard the caller chooses.
@@ -495,7 +515,8 @@ pub(crate) fn build_manager_answering<
         authority,
         NoConnector,
         pg_write_target::<ConnettoDefaults>(reader_pool, connetto_test_harness::catalog(PG_DDL))
-            .with_user_setting(user_setting),
+            .with_user_setting(user_setting)
+            .with_kind_roles(connetto_core::KindRoles::default()),
     )
     .with_guard(guard)
     .with_signer(signer)

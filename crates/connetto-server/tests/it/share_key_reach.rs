@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use connetto_core::PROTOCOL_VERSION;
 use connetto_core::auth::Principal;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, Grant, Handshake, Subscribe,
@@ -10,7 +11,6 @@ use connetto_core::messages::{
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec, SessionManager,
     SnapshotEstimate, SnapshotPage, SnapshotSource, loopback, pg_write_target,
@@ -28,7 +28,8 @@ const PLAIN: &str = "plain";
 
 const POLICIES: &str = "ALTER TABLE gated ENABLE ROW LEVEL SECURITY; \
     CREATE POLICY gated_keys ON gated USING \
-    (label = ANY(string_to_array(current_setting('app.subjects', true), ',')));";
+    (EXISTS (SELECT 1 FROM resources WHERE resources.namespace_id = \
+    'a18f0000-0000-4000-8000-000000000000'::uuid AND resources.id::text = gated.label));";
 
 /// Carries the snapshot's keys in its payload.
 #[derive(Clone, Copy)]
@@ -64,30 +65,14 @@ impl SnapshotSource for KeysSnapshot {
         caller: &Principal,
         _page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error> {
-        let patchset = caller
-            .capabilities()
-            .iter()
-            .map(|key| key.key().clone())
-            .collect::<Vec<_>>()
-            .join(",")
-            .into_bytes();
-        let bytes = u64::try_from(patchset.len()).expect("a page length fits u64");
-        Ok(SnapshotPage {
-            patchset,
-            cursor: Cursor::new(Vec::new()),
-            next: None,
-            filled: false,
-            widest_row: bytes,
-            rows: 1,
-            bytes,
-        })
+        Ok(super::share_link_fixture::keys_page(GATED, caller))
     }
 }
 
-type Manager =
-    Arc<SessionManager<KeysSnapshot, connetto_server::Authorization<String>, ConnettoDefaults>>;
+type Manager = Arc<SessionManager<KeysSnapshot, connetto_server::Authorization, ConnettoDefaults>>;
 
-fn manager(fixture: &Fixture, clock: &ExpiryClock) -> Manager {
+async fn manager(fixture: &Fixture, clock: &ExpiryClock) -> Manager {
+    crate::share_link_fixture::seed(fixture).await;
     let documents = connetto_translate::Documents::new(
         DDL,
         POLICIES,
@@ -196,8 +181,16 @@ fn is_end(msg: &ControlMessage) -> bool {
 async fn an_expired_key_reaches_only_the_tables_the_model_gates() {
     let fixture = Fixture::acquire().await;
     let clock = ExpiryClock::new();
-    let manager = manager(&fixture, &clock);
-    let mut client = connect(&manager, &[&clock.grant("key:a"), "key:b"]).await;
+    let manager = manager(&fixture, &clock).await;
+    let mut client = connect(
+        &manager,
+        &[
+            &clock
+                .grant(r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#),
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#,
+        ],
+    )
+    .await;
     subscribe(&mut client, GATED, "SELECT * FROM gated").await;
     controls_until(&mut client, is_end).await;
     subscribe(&mut client, PLAIN, "SELECT * FROM plain").await;
@@ -251,11 +244,16 @@ async fn an_expired_key_reaches_only_the_tables_the_model_gates() {
         .iter()
         .filter_map(|frame| match frame {
             IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) if patch.sub_id == GATED => {
-                let decoded = zstd::decode_all(patch.patchset_zstd.as_slice()).expect("zstd");
-                Some(String::from_utf8(decoded).expect("utf-8"))
+                Some(super::share_link_fixture::page_keys(patch))
             }
             _ => None,
         })
         .collect();
-    assert_eq!(pages, ["key:b"], "the resend is read under the keys left");
+    assert_eq!(
+        pages,
+        [
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#
+        ],
+        "the resend is read under the keys left"
+    );
 }

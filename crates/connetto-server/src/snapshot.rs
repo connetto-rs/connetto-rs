@@ -198,7 +198,7 @@ pub struct SourceRow {
     async_fn_in_trait,
     reason = "the futures are bound by MaybeSend, which is Send on native, so the auto trait warning does not apply"
 )]
-pub trait RowSource<Key = String> {
+pub trait RowSource {
     /// Failure to reach the row, as distinct from not finding one.
     type Error: core::fmt::Display;
 
@@ -208,7 +208,7 @@ pub trait RowSource<Key = String> {
     /// The row `key` names in `table`, or [`None`] when the caller sees none.
     async fn read_row(
         &self,
-        caller: &Principal<Key>,
+        caller: &Principal,
         table: &str,
         key: &[Value<Postgres>],
     ) -> Result<Option<SourceRow>, Self::Error>;
@@ -238,7 +238,6 @@ mod pg {
     use crate::session::{
         PageKey, PageSpec, SnapshotEstimate, SnapshotPage, SnapshotSource, TermSeedRead,
     };
-    use connetto_core::auth::CapabilityKey;
     use connetto_core::quote_ident;
 
     /// A [`SnapshotSource`] that reads initial rows from Postgres over a
@@ -622,10 +621,7 @@ mod pg {
         })
     }
 
-    impl<Key> RowSource<Key> for PgSnapshotSource
-    where
-        Key: CapabilityKey,
-    {
+    impl RowSource for PgSnapshotSource {
         type Error = SnapshotError;
 
         fn catalog(&self) -> &PgDieselDatabase {
@@ -634,7 +630,7 @@ mod pg {
 
         async fn read_row(
             &self,
-            caller: &Principal<Key>,
+            caller: &Principal,
             table: &str,
             key: &[Value<Postgres>],
         ) -> Result<Option<SourceRow>, SnapshotError> {
@@ -702,17 +698,14 @@ mod pg {
         }
     }
 
-    impl<Key> SnapshotSource<Key> for PgSnapshotSource
-    where
-        Key: CapabilityKey,
-    {
+    impl SnapshotSource for PgSnapshotSource {
         type Error = SnapshotError;
 
         async fn estimate(
             &self,
             select_sql: &str,
             binds: &[Value<Postgres>],
-            caller: &Principal<Key>,
+            caller: &Principal,
         ) -> Result<SnapshotEstimate, Self::Error> {
             let table = table_from_select(select_sql)?;
             let binding = CallerBinding::of(caller, &self.binding);
@@ -788,7 +781,7 @@ mod pg {
             &self,
             select_sql: &str,
             binds: &[Value<Postgres>],
-            caller: &Principal<Key>,
+            caller: &Principal,
             page: &PageSpec,
         ) -> Result<SnapshotPage, Self::Error> {
             let plan = self.plan_page(select_sql, binds, page)?;
@@ -915,9 +908,9 @@ mod pg {
             &self,
             seed_sql: &str,
             member_table: &str,
-            member_subject: &str,
+            member_subjects: &[String],
             member_keys: &[String],
-            caller: &Principal<Key>,
+            caller: &Principal,
         ) -> Result<Option<TermSeedRead>, SnapshotError> {
             let binding = CallerBinding::of(caller, &self.binding);
             let seed = seed_sql.to_owned();
@@ -986,9 +979,11 @@ mod pg {
                 // The subject is projected first and resolved the same way,
                 // because the row it grants has to name which of the caller's
                 // subjects admits it.
-                let mut ordinals = Vec::with_capacity(1 + member_keys.len());
-                for projected in
-                    core::iter::once(member_subject).chain(member_keys.iter().map(String::as_str))
+                let mut ordinals = Vec::with_capacity(member_subjects.len() + member_keys.len());
+                for projected in member_subjects
+                    .iter()
+                    .chain(member_keys)
+                    .map(String::as_str)
                 {
                     let ordinal = catalog_helpers::column_id::<Postgres>(
                         &self.catalog,
@@ -1026,9 +1021,8 @@ mod pg {
                             ))
                         })?);
                     }
-                    let mut projected = projected.into_iter();
-                    let subject = projected.next().expect("the subject is projected first");
-                    rows.push((subject, projected.collect()));
+                    let values = projected.split_off(member_subjects.len());
+                    rows.push((projected, values));
                 }
             }
             Ok(Some(TermSeedRead { rows, published }))

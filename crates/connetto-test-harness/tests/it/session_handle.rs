@@ -37,9 +37,8 @@ async fn serve(fixture: &Fixture) -> Server {
         connetto_test_harness::catalog(&engine_ddl(PG_DDL)),
     )
     .expect("snapshot source");
-    let tables = connetto_test_harness::served_tables(
-        connetto_server::RowSource::<String>::catalog(&snapshot),
-    );
+    let tables =
+        connetto_test_harness::served_tables(connetto_server::RowSource::catalog(&snapshot));
     spawn_server(
         ServerConfig::new(PG_DDL, fixture.admin_url())
             .with_writable(

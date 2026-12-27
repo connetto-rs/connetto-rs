@@ -13,7 +13,7 @@ struct QuantityCeiling;
 wide_policy_reach!(QuantityCeiling, crate::served_tables(PG_DDL));
 
 impl VisibilityPolicy for QuantityCeiling {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = Infallible;
     type Version = Pg18;
 

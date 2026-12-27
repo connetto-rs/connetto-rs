@@ -184,9 +184,9 @@ async fn async_pg_snapshot_reads_rows() {
         .snapshot_page(
             "SELECT * FROM orders WHERE quantity > 0",
             &[],
-            &connetto_core::Principal::<String>::unidentified(
-                connetto_core::SessionId::from_token_hash("test-user"),
-            ),
+            &connetto_core::Principal::unidentified(connetto_core::SessionId::from_token_hash(
+                "test-user",
+            )),
             &PageSpec {
                 after: None,
                 max_rows: 1024,
@@ -277,9 +277,9 @@ async fn async_pg_snapshot_uuid_is_blob16() {
         .snapshot_page(
             "SELECT * FROM things",
             &[],
-            &connetto_core::Principal::<String>::unidentified(
-                connetto_core::SessionId::from_token_hash("test-user"),
-            ),
+            &connetto_core::Principal::unidentified(connetto_core::SessionId::from_token_hash(
+                "test-user",
+            )),
             &PageSpec {
                 after: None,
                 max_rows: 1024,
@@ -1403,9 +1403,9 @@ async fn snapshot_runs_the_translated_diesel_shape_with_binds() {
         .snapshot_page(
             &reg.pg_sql,
             &reg.binds,
-            &connetto_core::Principal::<String>::unidentified(
-                connetto_core::SessionId::from_token_hash("test-user"),
-            ),
+            &connetto_core::Principal::unidentified(connetto_core::SessionId::from_token_hash(
+                "test-user",
+            )),
             &PageSpec {
                 after: None,
                 max_rows: 1024,
@@ -1483,7 +1483,7 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
         Materializer::builder(connetto_test_harness::catalog(DDL))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_caller(
-                connetto_server::CallerMappings::of::<String>(
+                connetto_server::CallerMappings::of(
                     connetto_test_harness::FIXTURE_READER,
                     connetto_core::KindRoles::defaults(),
                     connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -1494,9 +1494,9 @@ async fn snapshot_compares_binds_as_the_values_the_replica_stores() {
             .expect("the catalog parses");
     let source =
         PgSnapshotSource::new(pool, connetto_test_harness::catalog(DDL)).expect("build source");
-    let caller = connetto_core::Principal::<String>::unidentified(
-        connetto_core::SessionId::from_token_hash("test-user"),
-    );
+    let caller = connetto_core::Principal::unidentified(connetto_core::SessionId::from_token_hash(
+        "test-user",
+    ));
     let page = PageSpec {
         after: None,
         max_rows: 16,
@@ -1641,9 +1641,9 @@ async fn a_page_cursor_fences_the_snapshot_it_was_read_under() {
         .snapshot_page(
             "SELECT * FROM fenced",
             &[],
-            &connetto_core::Principal::<String>::unidentified(
-                connetto_core::SessionId::from_token_hash("test-user"),
-            ),
+            &connetto_core::Principal::unidentified(connetto_core::SessionId::from_token_hash(
+                "test-user",
+            )),
             &PageSpec {
                 after: None,
                 max_rows: 1024,
@@ -1712,9 +1712,9 @@ async fn a_page_cursor_never_falls_behind_a_commit_made_before_the_read() {
             .snapshot_page(
                 "SELECT * FROM watermarked",
                 &[],
-                &connetto_core::Principal::<String>::unidentified(
-                    connetto_core::SessionId::from_token_hash("test-user"),
-                ),
+                &connetto_core::Principal::unidentified(connetto_core::SessionId::from_token_hash(
+                    "test-user",
+                )),
                 &PageSpec {
                     after: None,
                     max_rows: 1024,

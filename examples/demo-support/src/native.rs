@@ -343,12 +343,29 @@ pub async fn connect(
     } else {
         base_builder
     };
-    let (native, pump) = builder.connect_with_pump().await.map_err(|err| match err {
+    let (native, mut pump) = builder.connect_with_pump().await.map_err(|err| match err {
         ClientError::Auth(_) => anyhow::anyhow!(
             "the server refused the credential; check CONNETTO_AUTH and OIDC settings"
         ),
         other => anyhow::anyhow!("opening the encrypted replica: {other}"),
     })?;
+    let declare_photos = async {
+        native
+            .client()
+            .live(crate::PhotoAccounts, connetto_client::Lifetime::App)
+            .await?;
+        native
+            .client()
+            .live(crate::PhotoProjects, connetto_client::Lifetime::App)
+            .await?;
+        Ok::<(), ClientError>(())
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(30), declare_photos) => {
+            result.context("declaring photo subscriptions timed out")??;
+        },
+        () = &mut pump => anyhow::bail!("the photo subscription connection closed"),
+    }
     let content = match native.content() {
         Some(ContentHandle::Durable(content)) => Arc::clone(content),
         _ => anyhow::bail!("a durable build keeps its files beside the replica"),
@@ -400,7 +417,13 @@ pub async fn stage_photo(
     mime: connetto_file_core::MimeClass,
     identity: &rosetta_uuid::Uuid,
     team: Option<&crate::TeamIdentity>,
-) -> Result<(connetto_file_core::FileId, rosetta_uuid::Uuid), connetto_file_client::ContentError> {
+) -> Result<
+    (
+        connetto_file_core::FileId,
+        (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
+    ),
+    connetto_file_client::ContentError,
+> {
     let thumb_id = if let Some(thumbnail) = crate::make_photo_thumbnail(bytes) {
         Some(
             content

@@ -46,7 +46,7 @@ impl SnapshotSource for MembershipSeed {
         &self,
         _sql: &str,
         _table: &str,
-        _subject: &str,
+        _subjects: &[String],
         _keys: &[String],
         caller: &Principal,
     ) -> impl Future<Output = Result<Option<TermSeedRead>, Self::Error>> {
@@ -54,15 +54,17 @@ impl SnapshotSource for MembershipSeed {
             rows: (1..=3)
                 .map(|id| {
                     (
-                        connetto_server::materializer::typed_subscriber(
-                            &caller
-                                .identity()
-                                .expect("identified caller")
-                                .user_id
-                                .to_string(),
-                            subql::backend::ScalarFamily::Uuid,
-                        )
-                        .expect("the identity is a uuid"),
+                        vec![
+                            connetto_server::materializer::typed_subscriber(
+                                &caller
+                                    .identity()
+                                    .expect("identified caller")
+                                    .user_id
+                                    .to_string(),
+                                subql::backend::ScalarFamily::Uuid,
+                            )
+                            .expect("the identity is a uuid"),
+                        ],
                         vec![PgValue::Int(id)],
                     )
                 })
@@ -98,7 +100,7 @@ async fn term_manager(
         Materializer::builder(connetto_test_harness::catalog(&catalog))
             .with_deployment(rules.deployment().clone())
             .with_caller(
-                CallerMappings::of::<String>(
+                CallerMappings::of(
                     connetto_test_harness::FIXTURE_READER,
                     connetto_core::KindRoles::defaults(),
                     connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -155,7 +157,7 @@ async fn term_client(
                     connetto_test_harness::ids::user("gone")
                 )))
                 .with_cursor(resume)
-                .with_cursor_subjects(core::iter::empty::<&str>()),
+                .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>()),
         ))
         .await
         .expect("handshake");

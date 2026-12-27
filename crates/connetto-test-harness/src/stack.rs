@@ -102,7 +102,7 @@ pub const DEMO_DEPLOYMENT: Deployment = Deployment {
         "team_notes",
         "users",
     ],
-    writable: "orders,photos,team_notes",
+    writable: "orders,photos,team_notes,resources,grants,share_links",
     users: true,
     artifact: "examples/deployment/artifacts/demo-support.artifact",
 };
@@ -267,6 +267,112 @@ impl Provisioned {
             .map(|(key, value)| (key.to_owned(), value))
             .collect()
     }
+}
+
+/// A share link granting one photo, and the bearer token minted for it.
+#[derive(Clone)]
+pub struct PhotoShare {
+    /// The share link the token stands for.
+    pub subject: connetto_core::auth::ShareLinkKey,
+    /// The capability token a bearer presents.
+    pub token: String,
+    /// The photo the link is granted, as its namespace and id.
+    pub photo: (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
+}
+
+/// Seed a photo owned by a fresh account, a share link granted reader on it,
+/// and mint that link's capability token through
+/// [`CapabilityIssuer`](connetto_server::CapabilityIssuer) as the owner.
+///
+/// # Errors
+///
+/// When the key files cannot be read or the token cannot be minted.
+pub async fn seed_photo_share(fixture: &Fixture, keys: &KeyDir) -> Result<PhotoShare> {
+    use connetto_core::auth::{AuthContext, Principal, ShareLinkKey, Subject, VerifiedSession};
+
+    let owner = rosetta_uuid::Uuid::new_v4();
+    let namespace = rosetta_uuid::Uuid::new_v4();
+    let organization_namespace = "d9ae5e24-28b3-5372-b814-8350bea1672a";
+    let organization = "74fa3db2-989c-5af1-a656-246bf15ce94b";
+    let project = owner;
+    let link = ShareLinkKey {
+        namespace_id: namespace,
+        id: rosetta_uuid::Uuid::new_v4(),
+    };
+    let photo = rosetta_uuid::Uuid::new_v4();
+    let order = uuid::Uuid::new_v4().to_string();
+    fixture
+        .setup(&[
+            &format!(
+                "INSERT INTO users (id, owned_namespace_id) VALUES ('{owner}', '{namespace}')"
+            ),
+            &format!(
+                "INSERT INTO resources (namespace_id, id, kind, organization_namespace_id, organization_id, parent_namespace_id, parent_id, parent_kind) \
+                 VALUES ('{namespace}', '{project}', 'project', '{organization_namespace}', '{organization}', '{organization_namespace}', '{organization}', 'organization')"
+            ),
+            &format!(
+                "INSERT INTO user_grants (resource_namespace_id, resource_id, resource_kind, organization_namespace_id, organization_id, user_id, role) \
+                 VALUES ('{namespace}', '{project}', 'project', '{organization_namespace}', '{organization}', '{owner}', 'admin')"
+            ),
+            &format!(
+                "INSERT INTO resources (namespace_id, id, kind, organization_namespace_id, organization_id, parent_namespace_id, parent_id, parent_kind, created_by_id) \
+                 VALUES ('{namespace}', '{photo}', 'ownable', '{organization_namespace}', '{organization}', '{namespace}', '{project}', 'project', '{owner}')"
+            ),
+            &format!(
+                "INSERT INTO orders (id, owner_id, quantity) VALUES ('{order}', '{owner}', 1)"
+            ),
+            &format!(
+                "INSERT INTO photos (id, namespace_id, organization_namespace_id, organization_id, order_id, owner_id, content_id, content_state) \
+                 VALUES ('{photo}', '{namespace}', '{organization_namespace}', '{organization}', '{order}', '{owner}', '\\x00', NULL)"
+            ),
+            &format!(
+                "INSERT INTO share_links (namespace_id, id, organization_namespace_id, organization_id, created_by_id) \
+                 VALUES ('{namespace}', '{}', '{organization_namespace}', '{organization}', '{owner}')",
+                link.id
+            ),
+            &format!(
+                "INSERT INTO grants (resource_namespace_id, resource_id, resource_kind, organization_namespace_id, organization_id, grantee_namespace_id, grantee_id, grantee_kind, role) \
+                 VALUES ('{namespace}', '{photo}', 'ownable', '{organization_namespace}', '{organization}', '{namespace}', '{}', 'link', 'reader')",
+                link.id
+            ),
+        ])
+        .await;
+    let private = tokio::fs::read(&keys.private)
+        .await
+        .with_context(|| format!("reading {}", keys.private.display()))?;
+    let public = tokio::fs::read(&keys.public)
+        .await
+        .with_context(|| format!("reading {}", keys.public.display()))?;
+    let config = connetto_server::AuthConfig::default();
+    let authority = connetto_server::TokenAuthority::from_ed_pem(&private, &public, &config)
+        .map_err(|error| anyhow!("building the token authority: {error}"))?;
+    let reader = crate::pool_for(&with_user(
+        fixture.admin_url(),
+        DEMO_DEPLOYMENT.reader_role,
+        DEMO_DEPLOYMENT.reader_role,
+    ))
+    .await;
+    let issuer = connetto_server::CapabilityIssuer::new(
+        std::sync::Arc::new(authority),
+        reader,
+        &config,
+        connetto_server::audit::pg_audit_hook::<connetto_server::defaults::ConnettoDefaults>(
+            fixture.admin().clone(),
+        ),
+    );
+    let session_id = connetto_core::SessionId::from_token_hash("demo-share-issuer");
+    let mut principal = Principal::unidentified(session_id);
+    principal.accept(Subject::Identity(VerifiedSession {
+        context: AuthContext::new(owner),
+        session_id,
+        bot_list: None,
+    }))?;
+    let capability = issuer.issue(&principal, link, None).await?;
+    Ok(PhotoShare {
+        subject: capability.key,
+        token: capability.token,
+        photo: (namespace, photo),
+    })
 }
 
 /// Provision core's account services.

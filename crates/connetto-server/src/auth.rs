@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use connetto_core::auth::{CapabilityKey, KindRoles, Principal, UnsetSettings};
+use connetto_core::auth::{KindRoles, Principal, UnsetSettings};
 use connetto_core::messages::PauseCause;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
@@ -19,15 +19,15 @@ use crate::catalog_shapes::{ShownColumns, shown_columns};
 use crate::rules::{Rules, SetupError};
 
 /// The caller and columns a policy judges.
-pub struct Watcher<Key = String> {
+pub struct Watcher {
     /// The authenticated identity and held capabilities.
-    pub principal: Arc<Principal<Key>>,
+    pub principal: Arc<Principal>,
     /// The role and settings used for policy evaluation.
     pub request: Request,
     shown: Arc<ShownColumns>,
 }
 
-impl<Key> Reader for Watcher<Key> {
+impl Reader for Watcher {
     fn request(&self) -> &Request {
         &self.request
     }
@@ -73,7 +73,7 @@ impl WatcherContext {
 
     /// State one caller for a policy question.
     #[must_use]
-    pub fn watcher<Key: CapabilityKey>(&self, principal: Arc<Principal<Key>>) -> Watcher<Key> {
+    pub fn watcher(&self, principal: Arc<Principal>) -> Watcher {
         let request = CallerBinding::of(&principal, &self.binding).request();
         Watcher {
             principal,
@@ -84,11 +84,11 @@ impl WatcherContext {
 }
 
 /// Verdicts and reach published as one generation.
-pub struct Authorization<Key = String> {
-    generation: Arc<arc_swap::ArcSwap<PostgresPolicy<Watcher<Key>>>>,
+pub struct Authorization {
+    generation: Arc<arc_swap::ArcSwap<PostgresPolicy<Watcher>>>,
 }
 
-impl<Key> Clone for Authorization<Key> {
+impl Clone for Authorization {
     fn clone(&self) -> Self {
         Self {
             generation: Arc::clone(&self.generation),
@@ -96,7 +96,7 @@ impl<Key> Clone for Authorization<Key> {
     }
 }
 
-impl<Key> Authorization<Key> {
+impl Authorization {
     /// Build a policy over the reader pool.
     ///
     /// # Errors
@@ -118,8 +118,8 @@ impl<Key> Authorization<Key> {
     }
 }
 
-impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
-    type Watcher = Watcher<Key>;
+impl VisibilityPolicy for Authorization {
+    type Watcher = Watcher;
     type Error = PostgresPolicyError;
     type Version = Pg18;
 
@@ -149,7 +149,7 @@ impl<Key: Send + Sync + 'static> VisibilityPolicy for Authorization<Key> {
     }
 }
 
-impl<Key: Send + Sync + 'static> PolicyReach for Authorization<Key> {
+impl PolicyReach for Authorization {
     fn reaching(&self, table: TableId) -> Arc<[TableId]> {
         self.generation.load_full().reaching(table)
     }

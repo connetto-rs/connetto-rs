@@ -38,7 +38,6 @@ use core::ops::ControlFlow;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use connetto_core::auth::CapabilityKey;
 /// The declaration of which caller settings may be unset, which build
 /// scripts pass to `emit`, re-exported beside [`Documents`].
 pub use connetto_core::auth::UnsetSettings;
@@ -47,7 +46,7 @@ use connetto_core::{
     APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
     BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION,
     DERIVED_WRITE_FUNCTION, HelperFunction, INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING,
-    LINK_IDS_SETTING, ReplicaCopy, SUBJECTS_FUNCTION, SchemaBundle, SharedLayout, SharedOverlay,
+    LINK_IDS_FUNCTION, LINK_IDS_SETTING, ReplicaCopy, SchemaBundle, SharedLayout, SharedOverlay,
     UNBOUND_SETTINGS, UUID_FUNCTION, VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
 };
 /// The caller kinds and the roles they act as, which build scripts pass to
@@ -462,10 +461,8 @@ pub fn shared_tables(schema_sql: &str, tables: &[&str]) -> Result<Vec<String>, S
 ///
 /// # Errors
 ///
-/// [`SchemaError::Deployment`] when the description cannot hold, which a
-/// capability key whose setting name collides with another setting reaches,
-/// and two kinds acting as the same role.
-pub fn deployment<K: CapabilityKey>(
+/// Returns `SchemaError::Deployment` when caller kind roles collide.
+pub fn deployment(
     reader_role: &str,
     kind_roles: &KindRoles,
     unset: UnsetSettings,
@@ -473,13 +470,6 @@ pub fn deployment<K: CapabilityKey>(
     let set = |separator: char| SettingValue::Set {
         element: DataType::Text,
         packing: SetPacking::Delimited(separator.to_string()),
-    };
-    let presence = |setting: SessionSetting, may_be_unset: bool| {
-        if may_be_unset {
-            setting.may_be_unset()
-        } else {
-            setting
-        }
     };
     let unbound = |name: &str, value: SettingValue| {
         SessionSetting::value(name, value).map(SessionSetting::may_be_unset)
@@ -498,11 +488,6 @@ pub fn deployment<K: CapabilityKey>(
             )?
             .with_absent_value(unset.absent_user())
             .may_be_unset(),
-            presence(
-                SessionSetting::value(K::SETTING, set(K::SEPARATOR))?
-                    .with_absent_value(unset.absent_subjects()),
-                unset.subjects_may_be_unset(),
-            ),
             SessionSetting::value(BOT_LIST_SETTING, set(BOT_LIST_SEPARATOR))?,
             unbound(
                 INSTALLATION_NAMESPACE_SETTING,
@@ -511,12 +496,20 @@ pub fn deployment<K: CapabilityKey>(
             unbound(INSTALLATION_SETTING, SettingValue::Scalar(DataType::Uuid))?,
             unbound(APP_NAMESPACE_SETTING, SettingValue::Scalar(DataType::Uuid))?,
             unbound(APP_SETTING, SettingValue::Scalar(DataType::Uuid))?,
-            unbound(
-                LINK_IDS_SETTING,
-                SettingValue::RowSet {
-                    fields: vec![link_field("namespace_id"), link_field("id")],
-                },
-            )?,
+            {
+                let setting = SessionSetting::value(
+                    LINK_IDS_SETTING,
+                    SettingValue::RowSet {
+                        fields: vec![link_field("namespace_id"), link_field("id")],
+                    },
+                )?
+                .with_absent_value(unset.absent_link_ids());
+                if unset.link_ids_may_be_unset() {
+                    setting.may_be_unset()
+                } else {
+                    setting
+                }
+            },
             unbound(VERIFIED_EMAIL_SETTING, SettingValue::Scalar(DataType::Text))?,
         ],
     )?
@@ -640,8 +633,7 @@ impl<'a> Documents<'a> {
 /// case folds, the regular expression match, arrays as JSON array text, every
 /// foreign key left to the server, the caller, subjects and bot-list
 /// mappings built from the core constants, and the [`deployment`]
-/// description. `K` names the capability key type,
-/// which fixes the subjects setting and separator the deployment declares.
+/// description.
 /// The documents are translated in the order a migration applies them,
 /// schema, roles, policies, then the [`cap_policies`] the schema and policies
 /// generate, so the replica holds the cap its Postgres source holds. Each
@@ -663,8 +655,8 @@ impl<'a> Documents<'a> {
 /// role among them, [`SchemaError::Deployment`] as [`deployment`],
 /// [`SchemaError::Major`] when the schema source does not declare its
 /// major, and [`SchemaError::Sqlite`] when a replica DDL is not accepted.
-pub fn translate<K: CapabilityKey>(documents: Documents<'_>) -> Result<SchemaBundle, SchemaError> {
-    translated::<K>(documents, &[], None).map(|report| report.bundle)
+pub fn translate(documents: Documents<'_>) -> Result<SchemaBundle, SchemaError> {
+    translated(documents, &[], None).map(|report| report.bundle)
 }
 
 /// A translated deployment and every warning pg2sqlite raised translating its
@@ -683,10 +675,8 @@ pub struct TranslationReport {
 /// # Errors
 ///
 /// As [`translate`].
-pub fn translate_with_report<K: CapabilityKey>(
-    documents: Documents<'_>,
-) -> Result<TranslationReport, SchemaError> {
-    translated::<K>(documents, &[], None)
+pub fn translate_with_report(documents: Documents<'_>) -> Result<TranslationReport, SchemaError> {
+    translated(documents, &[], None)
 }
 
 /// Translate a deployment's source documents with connetto's fixed options,
@@ -703,12 +693,12 @@ pub fn translate_with_report<K: CapabilityKey>(
 ///
 /// As [`translate`], plus [`SchemaError::SharedTableUndeclared`] when the
 /// list names a table the schema does not declare.
-pub fn translate_shared<K: CapabilityKey>(
+pub fn translate_shared(
     documents: Documents<'_>,
     shared: &[&str],
 ) -> Result<SchemaBundle, SchemaError> {
     let shared = shared_tables(documents.schema, shared)?;
-    translated::<K>(documents, &shared, None).map(|report| report.bundle)
+    translated(documents, &shared, None).map(|report| report.bundle)
 }
 
 /// The documents the synced tier translates from, the registry, the core and
@@ -762,14 +752,14 @@ impl<'a> SyncedDocuments<'a> {
 
 /// Translate each caller's synced tier and carry the local tier's helpers.
 /// Warnings describe the unshared translations.
-fn translated<K: CapabilityKey>(
+fn translated(
     documents: Documents<'_>,
     shared: &[String],
     tier: Option<&TranslatedTier>,
 ) -> Result<TranslationReport, SchemaError> {
     let synced = SyncedDocuments::new(documents)?;
     let translator = parsed_documents(synced.in_order())?;
-    let options = copy_options::<K>(
+    let options = copy_options(
         documents.reader_role,
         documents.kind_roles,
         documents.unset_settings,
@@ -1207,7 +1197,7 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
     clippy::too_many_arguments,
     reason = "Each input is a separate document or declaration of the deployment's build."
 )]
-pub fn emit<K: CapabilityKey>(
+pub fn emit(
     sources: [&Path; 3],
     core: &str,
     reader_role: &str,
@@ -1218,7 +1208,7 @@ pub fn emit<K: CapabilityKey>(
     shared: &[&str],
 ) -> Result<(), SchemaError> {
     let out_dir = std::env::var("OUT_DIR").map_err(|_| SchemaError::MissingOutDir)?;
-    emit_to::<K>(
+    emit_to(
         sources,
         core,
         reader_role,
@@ -1278,7 +1268,7 @@ fn write_bundle(bundle: &SchemaBundle, cap: &str, out_dir: &Path) -> Result<(), 
     clippy::too_many_arguments,
     reason = "Each input is a separate document or declaration of the deployment's build."
 )]
-pub(crate) fn emit_to<K: CapabilityKey>(
+pub(crate) fn emit_to(
     sources: [&Path; 3],
     core: &str,
     reader_role: &str,
@@ -1310,7 +1300,7 @@ pub(crate) fn emit_to<K: CapabilityKey>(
         )),
         None => None,
     };
-    let report = translated::<K>(
+    let report = translated(
         Documents::new(&schema_sql, &policies_sql, &roles_sql, reader_role)
             .with_core(core)
             .with_kind_roles(kind_roles)
@@ -1381,18 +1371,21 @@ fn options() -> Pg2SqliteOptions {
 /// # Errors
 ///
 /// As [`deployment`].
-pub fn query_options<K: CapabilityKey>(
+pub fn query_options(
     reader_role: &str,
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
 ) -> Result<Pg2SqliteOptions, SchemaError> {
     let options = options()
-        .with_deployment(deployment::<K>(reader_role, kind_roles, unset_settings)?)
+        .with_deployment(deployment(reader_role, kind_roles, unset_settings)?)
         .with_session_variable(SessionVariableMapping::new(
             connetto_core::auth::DEFAULT_USER_SETTING,
             CALLER_FUNCTION,
         ))
-        .with_session_variable(SessionVariableMapping::new(K::SETTING, SUBJECTS_FUNCTION))
+        .with_session_variable(SessionVariableMapping::new(
+            LINK_IDS_SETTING,
+            LINK_IDS_FUNCTION,
+        ))
         .with_session_variable(SessionVariableMapping::new(
             BOT_LIST_SETTING,
             BOT_LIST_FUNCTION,
@@ -1420,12 +1413,12 @@ pub fn query_options<K: CapabilityKey>(
 /// # Errors
 ///
 /// As [`deployment`].
-fn copy_options<K: CapabilityKey>(
+fn copy_options(
     reader_role: &str,
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
 ) -> Result<Pg2SqliteOptions, SchemaError> {
-    Ok(query_options::<K>(reader_role, kind_roles, unset_settings)?
+    Ok(query_options(reader_role, kind_roles, unset_settings)?
         .with_server_derived_write_function(DERIVED_WRITE_FUNCTION)
         .with_seed_rows_omitted())
 }
@@ -1917,8 +1910,8 @@ fn borrowed_slice(names: &[String]) -> String {
 /// The `bundle()` expression naming which caller settings may be unset.
 fn unset_settings_expression(unset: UnsetSettings) -> String {
     let mut expression = "connetto_core::auth::UnsetSettings::ALWAYS_BOUND".to_owned();
-    if unset.subjects_may_be_unset() {
-        expression.push_str(".with_subjects()");
+    if unset.link_ids_may_be_unset() {
+        expression.push_str(".with_link_ids()");
     }
     expression
 }
@@ -2099,7 +2092,7 @@ mod tests {
         let policies = "ALTER TABLE items ENABLE ROW LEVEL SECURITY;\n\
                         CREATE POLICY items_p ON items FOR ALL USING \
                         (owner = current_setting('app.user_id', true));";
-        let bundle = translate::<String>(documents(&schema, policies)).expect("translates");
+        let bundle = translate(documents(&schema, policies)).expect("translates");
         let replica_ddl = bundle.copy(CallerKind::Authenticated).replica_ddl();
         assert!(
             replica_ddl.contains("current_bot_list"),
@@ -2143,7 +2136,7 @@ mod tests {
                         CREATE POLICY notes_staff ON notes FOR ALL TO support_staff \
                           USING (true);";
         let roles = format!("{ROLES}\nCREATE ROLE support_staff;");
-        let bundle = translate::<String>(Documents::new(&schema, policies, &roles, READER))
+        let bundle = translate(Documents::new(&schema, policies, &roles, READER))
             .expect("a policy for a role outside connetto refuses nothing");
         for (kind, expected) in [
             (CallerKind::Authenticated, &[1][..]),
@@ -2193,7 +2186,7 @@ mod tests {
         let policies = "ALTER TABLE docs ENABLE ROW LEVEL SECURITY; \
                         CREATE POLICY docs_owner ON docs FOR ALL \
                           USING (body->>'owner' = current_setting('app.user_id', true));";
-        let bundle = translate::<String>(documents(&schema, policies))
+        let bundle = translate(documents(&schema, policies))
             .expect("a jsonb column under a policy translates");
         let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
         let exemption = register_replica_functions(
@@ -2243,7 +2236,7 @@ mod tests {
                      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
                      GRANT SELECT, INSERT ON notes TO anon, authenticated, bot_installation, bot, delegated;\n\
                      GRANT SELECT ON note_log TO anon, authenticated, bot_installation, bot, delegated;";
-        let report = translate_with_report::<String>(Documents::new(&schema, "", roles, READER))
+        let report = translate_with_report(Documents::new(&schema, "", roles, READER))
             .expect("a derived write translates");
         assert!(
             !report.warnings.iter().any(|warning| matches!(
@@ -2301,7 +2294,7 @@ mod tests {
                      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
                      GRANT SELECT, INSERT ON notes TO anon, authenticated, bot_installation, bot, delegated;\n\
                      GRANT SELECT ON note_log TO anon, authenticated, bot_installation, bot, delegated;";
-        let bundle = translate::<String>(Documents::new(&schema, "", roles, READER))
+        let bundle = translate(Documents::new(&schema, "", roles, READER))
             .expect("a wide derived write translates");
         let copy = bundle.copy(CallerKind::Authenticated);
         let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
@@ -2334,7 +2327,7 @@ mod tests {
     /// deployment's own schema and policies.
     #[test]
     fn the_derived_views_are_the_views_sqlite_builds() {
-        let options = copy_options::<String>(
+        let options = copy_options(
             connetto_demo_deployment::READER_ROLE,
             KindRoles::defaults(),
             UnsetSettings::ALWAYS_BOUND,
@@ -2550,13 +2543,12 @@ mod tests {
     const SHARING_SCHEMA: &str = "CREATE TABLE words (id INT PRIMARY KEY, word TEXT); \
                                   CREATE TABLE posts (id INT PRIMARY KEY, published BOOLEAN); \
                                   CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT); \
-                                  CREATE TABLE papers (id INT PRIMARY KEY, viewer TEXT); \
+                                  CREATE TABLE papers (id INT PRIMARY KEY, resource_namespace_id UUID, resource_id UUID); \
                                   CREATE TABLE tags (id INT PRIMARY KEY, note_id INT);";
 
     /// The policies [`SHARING_SCHEMA`] carries.
     fn sharing_policies() -> String {
-        let keys = <String as CapabilityKey>::SETTING;
-        format!(
+        String::from(
             "ALTER TABLE posts ENABLE ROW LEVEL SECURITY; \
              CREATE POLICY posts_p ON posts FOR SELECT USING (published); \
              ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
@@ -2564,10 +2556,11 @@ mod tests {
                (owner = current_setting('app.user_id', true)); \
              ALTER TABLE papers ENABLE ROW LEVEL SECURITY; \
              CREATE POLICY papers_p ON papers FOR SELECT USING \
-               (viewer = ANY(string_to_array(current_setting('{keys}', true), ','))); \
+               (EXISTS (SELECT 1 FROM resources resource \
+                 WHERE resource.namespace_id = papers.resource_namespace_id AND resource.id = papers.resource_id)); \
              ALTER TABLE tags ENABLE ROW LEVEL SECURITY; \
              CREATE POLICY tags_p ON tags FOR SELECT USING \
-               (EXISTS (SELECT 1 FROM notes n WHERE n.id = tags.note_id));"
+               (EXISTS (SELECT 1 FROM notes n WHERE n.id = tags.note_id));",
         )
     }
 
@@ -2589,11 +2582,21 @@ mod tests {
     /// (R11 B4), and translates with its policies.
     #[test]
     fn a_caller_dependent_table_is_shareable() {
-        let bundle = translate_shared::<String>(
-            documents(
+        let core = connetto_schema_source::schema().expect("core schema");
+        let roles = "CREATE ROLE app_reader LOGIN; \
+            GRANT anon, authenticated, bot_installation, bot, delegated TO app_reader \
+                WITH INHERIT FALSE, SET TRUE; \
+            GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated; \
+            GRANT SELECT, INSERT, UPDATE, DELETE ON words, posts, notes, papers, tags \
+                TO anon, authenticated, bot_installation, bot, delegated;";
+        let bundle = translate_shared(
+            Documents::new(
                 &format!("-- connetto:major 1\n{SHARING_SCHEMA}"),
                 &sharing_policies(),
-            ),
+                roles,
+                READER,
+            )
+            .with_core(&core),
             &["notes", "papers", "tags"],
         )
         .expect("every caller-dependent table translates shared");
@@ -2631,10 +2634,9 @@ mod tests {
                        CREATE TABLE notes (id INT PRIMARY KEY, folder_id INT NOT NULL, \
                          code TEXT, label TEXT DEFAULT 'x' CHECK (label <> '')); \
                        CREATE TABLE pins (id INT PRIMARY KEY, note_id INT);";
-        let bundle =
-            translate::<String>(documents(&majored(with), "")).expect("translates with references");
-        let plain = translate::<String>(documents(&majored(without), ""))
-            .expect("translates without references");
+        let bundle = translate(documents(&majored(with), "")).expect("translates with references");
+        let plain =
+            translate(documents(&majored(without), "")).expect("translates without references");
         for kind in CallerKind::ALL {
             assert_eq!(
                 bundle.copy(kind).replica_ddl(),
@@ -2654,7 +2656,7 @@ mod tests {
             "{ROLES}\nREVOKE INSERT ON stamped FROM anon, authenticated, bot_installation, bot, delegated;\n\
              GRANT INSERT (id, label) ON stamped TO authenticated, bot_installation, bot, delegated;"
         );
-        let bundle = translate::<String>(Documents::new(
+        let bundle = translate(Documents::new(
             "-- connetto:major 1\n\
              CREATE TABLE stamped (id INT PRIMARY KEY, label TEXT NOT NULL, \
                stamp TEXT NOT NULL DEFAULT 'fresh'); \
@@ -2722,10 +2724,9 @@ mod tests {
     #[test]
     fn a_uuid_identity_that_may_be_unset_reads_as_owner_or_nobody_on_the_replica() {
         let unset = UnsetSettings::ALWAYS_BOUND;
-        let bundle = translate::<String>(
-            documents(UUID_OWNER_SCHEMA, UUID_OWNER_POLICIES).with_unset_settings(unset),
-        )
-        .expect("a policy reading the user setting through NULLIF translates");
+        let bundle =
+            translate(documents(UUID_OWNER_SCHEMA, UUID_OWNER_POLICIES).with_unset_settings(unset))
+                .expect("a policy reading the user setting through NULLIF translates");
         assert_eq!(
             bundle.unset_settings(),
             unset,
@@ -2805,8 +2806,8 @@ mod tests {
     /// does not bind yet opens only the caller's own row and the public one.
     #[test]
     fn connetto_schema_settings_translate_and_read_as_unset_on_the_replica() {
-        let unset = UnsetSettings::ALWAYS_BOUND.with_subjects();
-        let bundle = translate::<String>(
+        let unset = UnsetSettings::ALWAYS_BOUND.with_link_ids();
+        let bundle = translate(
             documents(SCHEMA_SETTINGS_SCHEMA, SCHEMA_SETTINGS_POLICIES).with_unset_settings(unset),
         )
         .expect("every setting connetto-schema reads is declared");
@@ -2884,7 +2885,7 @@ mod tests {
         let (sources, _, _) = emit_inputs(dir.path(), 1);
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
-        emit_to::<String>(
+        emit_to(
             paths(&sources),
             "",
             READER,
@@ -2934,7 +2935,7 @@ mod tests {
         std::fs::write(&roles, ROLES).expect("the roles source writes");
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
-        emit_to::<String>(
+        emit_to(
             [schema.as_path(), policies.as_path(), roles.as_path()],
             "",
             READER,
@@ -2946,7 +2947,7 @@ mod tests {
             &out,
         )
         .expect("emits");
-        let bundle = translate::<String>(Documents::new(&schema_sql, policies_sql, ROLES, READER))
+        let bundle = translate(Documents::new(&schema_sql, policies_sql, ROLES, READER))
             .expect("translates");
         let helpers = bundle.copy(CallerKind::Authenticated).helper_functions();
         assert!(
@@ -2993,7 +2994,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        emit_to::<String>(
+        emit_to(
             paths(&sources),
             "",
             READER,
@@ -3041,7 +3042,7 @@ mod tests {
         .expect("write local history");
         let output = directory.path().join("out");
         std::fs::create_dir_all(&output).expect("create output");
-        emit_to::<String>(
+        emit_to(
             paths(&sources),
             "",
             READER,
@@ -3083,7 +3084,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, dir.path().join("absent"));
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3119,7 +3120,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3150,7 +3151,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3184,7 +3185,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3360,7 +3361,7 @@ mod tests {
             Documents::new(&schema, "", broken, READER).with_core("CREATE TABLE core (id INT)"),
         ] {
             assert!(matches!(
-                translate::<String>(documents),
+                translate(documents),
                 Err(SchemaError::Translate(_))
             ));
         }
@@ -3371,10 +3372,9 @@ mod tests {
     #[test]
     fn a_core_without_a_closing_semicolon_translates() {
         let schema = majored("CREATE TABLE notes (id INT PRIMARY KEY);");
-        let bundle = translate::<String>(
-            documents(&schema, "").with_core("CREATE TABLE core (id INT PRIMARY KEY)"),
-        )
-        .expect("the documents translate");
+        let bundle =
+            translate(documents(&schema, "").with_core("CREATE TABLE core (id INT PRIMARY KEY)"))
+                .expect("the documents translate");
         let tables = bundle.copy(CallerKind::Authenticated).tables();
         for name in ["core", "notes"] {
             assert!(tables.iter().any(|table| table == name), "{tables:?}");
@@ -3385,9 +3385,9 @@ mod tests {
     #[test]
     fn a_table_the_shared_store_cannot_hold_is_refused() {
         let schema = majored("CREATE TEMPORARY TABLE scratch (id INT PRIMARY KEY);");
-        translate::<String>(documents(&schema, "")).expect("the table translates unshared");
+        translate(documents(&schema, "")).expect("the table translates unshared");
         assert!(matches!(
-            translate_shared::<String>(documents(&schema, ""), &["scratch"]),
+            translate_shared(documents(&schema, ""), &["scratch"]),
             Err(SchemaError::Translate(_))
         ));
     }
@@ -3421,7 +3421,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let source = TierSource::new(&tier, &history);
         std::fs::remove_file(&tier).expect("the source deletes");
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3435,7 +3435,7 @@ mod tests {
         .expect_err("a missing tier source refuses");
         assert!(matches!(err, SchemaError::Io(_)));
         std::fs::write(&tier, "not a Postgres document").expect("the source writes");
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3450,35 +3450,6 @@ mod tests {
         assert!(matches!(err, SchemaError::Translate(_)));
     }
 
-    /// A share key bound to the identity's own setting refuses the
-    /// deployment description, and with it every translation built on it.
-    #[test]
-    fn a_share_key_on_the_identity_setting_refuses_the_description() {
-        #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-        struct OnIdentity(String);
-        impl std::fmt::Display for OnIdentity {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-        impl CapabilityKey for OnIdentity {
-            const SETTING: &'static str = connetto_core::auth::DEFAULT_USER_SETTING;
-        }
-
-        assert!(matches!(
-            deployment::<OnIdentity>(READER, KindRoles::defaults(), ALWAYS),
-            Err(SchemaError::Deployment(_))
-        ));
-        assert!(matches!(
-            query_options::<OnIdentity>(READER, KindRoles::defaults(), ALWAYS),
-            Err(SchemaError::Deployment(_))
-        ));
-        assert!(matches!(
-            translate::<OnIdentity>(documents(&majored("CREATE TABLE t (id INT);"), "")),
-            Err(SchemaError::Deployment(_))
-        ));
-    }
-
     /// A build whose roles document is missing, or never creates the reader
     /// role, refuses before it writes its bundle.
     #[test]
@@ -3488,7 +3459,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         std::fs::write(&sources[2], "CREATE ROLE someone_else LOGIN;").expect("the roles write");
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3502,7 +3473,7 @@ mod tests {
         .expect_err("a roles document without the reader refuses");
         assert!(err.to_string().contains(READER), "{err}");
         std::fs::remove_file(&sources[2]).expect("the roles source deletes");
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3534,7 +3505,7 @@ mod tests {
         let source = TierSource::new(&tier, &history);
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
-        let result = emit_to::<String>(
+        let result = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3564,7 +3535,7 @@ mod tests {
             std::env::var("OUT_DIR").is_err(),
             "cargo leaves OUT_DIR unset for tests"
         );
-        let err = emit::<String>(
+        let err = emit(
             paths(&sources),
             "",
             READER,
@@ -3586,7 +3557,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(out.join("connetto-cap-policies.sql"))
             .expect("the blocking directory writes");
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3603,7 +3574,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("the output directory writes");
         std::fs::create_dir_all(out.join("connetto-translate.rs"))
             .expect("the blocking directory writes");
-        let err = emit_to::<String>(
+        let err = emit_to(
             paths(&sources),
             "",
             READER,
@@ -3633,7 +3604,7 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).expect("the output directory writes");
         let emitted = |acknowledged: &Acknowledgements| {
-            emit_to::<String>(
+            emit_to(
                 paths(&sources),
                 "",
                 READER,
@@ -3768,7 +3739,7 @@ mod tests {
 
     /// The bundle a build of the consumer schema sharing `words` produces.
     fn shared_consumer_bundle() -> connetto_core::SchemaBundle {
-        translate_shared::<String>(
+        translate_shared(
             documents(SHARED_CONSUMER_SCHEMA, SHARED_CONSUMER_POLICIES),
             &["words"],
         )
@@ -3786,8 +3757,8 @@ mod tests {
                FOR EACH ROW EXECUTE FUNCTION derive_entry();",
         );
         let documents = documents(&schema, "");
-        let bundle = translate_shared::<String>(documents, &["entries"])
-            .expect("a shared derived table translates");
+        let bundle =
+            translate_shared(documents, &["entries"]).expect("a shared derived table translates");
         let layout = bundle
             .copy(CallerKind::Authenticated)
             .shared_layout()
@@ -3801,7 +3772,7 @@ mod tests {
             overlays[0].shared_write(),
             "entries_rls_pg2sqlite_shared_write"
         );
-        let unshared = translate::<String>(Documents::new(&schema, "", ROLES, READER))
+        let unshared = translate(Documents::new(&schema, "", ROLES, READER))
             .expect("the unshared schema translates");
         assert_eq!(bundle.version(), unshared.version());
         for (fresh_main, fresh_shared) in
@@ -3887,7 +3858,7 @@ mod tests {
             _,
             _,
         >(
-            SUBJECTS_FUNCTION,
+            LINK_IDS_FUNCTION,
             behavior,
             move || None::<String>,
         )
@@ -4101,9 +4072,8 @@ mod tests {
     /// does.
     #[test]
     fn sharing_a_table_does_not_change_the_wire_version() {
-        let unshared =
-            translate::<String>(documents(SHARED_CONSUMER_SCHEMA, SHARED_CONSUMER_POLICIES))
-                .expect("translates unshared");
+        let unshared = translate(documents(SHARED_CONSUMER_SCHEMA, SHARED_CONSUMER_POLICIES))
+            .expect("translates unshared");
         let shared = shared_consumer_bundle();
         assert_eq!(
             unshared.version(),
@@ -4117,7 +4087,7 @@ mod tests {
     #[test]
     fn a_source_without_the_directive_is_refused_by_the_translation() {
         assert!(matches!(
-            translate::<String>(documents(
+            translate(documents(
                 "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT);",
                 ""
             )),

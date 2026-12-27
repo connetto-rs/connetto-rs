@@ -546,10 +546,10 @@ pub fn key_gated_notes() -> SyncSchema {
             "-- connetto:major 1",
             "",
             connetto_core::ReplicaCopy::new(
-                "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL); \
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner BLOB, link_namespace_id BLOB, link_id BLOB); \
                  CREATE VIEW visible AS SELECT * FROM notes \
-                 WHERE owner = current_app_user() \
-        OR instr(',' || current_app_subjects() || ',', ',' || owner || ',') > 0;",
+                 WHERE owner = unhex(replace(current_app_user(), '-', '')) \
+        OR (link_namespace_id, link_id) IN (SELECT unhex(replace(json_extract(held_link.value, '$.namespace_id'), '-', '')), unhex(replace(json_extract(held_link.value, '$.id'), '-', '')) FROM json_each(current_link_ids()) AS held_link);",
                 Vec::<(String, String)>::new(),
                 vec!["visible".to_owned()],
             ),

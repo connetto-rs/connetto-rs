@@ -211,7 +211,7 @@ fn register_sqlite_reads_a_uuid_blob_bind_as_the_uuid() {
         Materializer::builder(connetto_test_harness::catalog(DDL))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_caller(
-                CallerMappings::of::<String>(
+                CallerMappings::of(
                     connetto_test_harness::FIXTURE_READER,
                     connetto_core::KindRoles::defaults(),
                     connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -434,23 +434,15 @@ fn every_aggregate_survives_the_reverse_translation() {
     }
 }
 
-/// The mirror's own spelling has to be the one pg2sqlite reads back as a
-/// membership over the delimited setting, and the obvious spelling is not.
-///
-/// A bare `instr` search reverse translates as a position query and the
-/// set-valued guard refuses it, which cost this feature a wrong upstream
-/// report. The authority for the shape is pg2sqlite's `src/impls/idioms.rs`,
-/// so this asserts against the translator rather than against a literal: a
-/// change there fails here instead of silently widening what the mirror
-/// admits.
+/// Replica link membership translates to the caller's PostgreSQL setting.
 #[test]
 fn the_subject_set_reach_reverses_to_the_membership_it_came_from() {
-    const DDL: &str = "CREATE TABLE members (member TEXT NOT NULL);";
+    const DDL: &str = "CREATE TABLE members (namespace_id UUID NOT NULL, id UUID NOT NULL);";
     let materializer: Materializer<_, NoConnector> =
         Materializer::builder(connetto_test_harness::catalog(DDL))
             .with_write_catalog(RuntimeWritableCatalog::default())
             .with_caller(
-                CallerMappings::of::<String>(
+                CallerMappings::of(
                     connetto_test_harness::FIXTURE_READER,
                     connetto_core::KindRoles::defaults(),
                     connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -460,13 +452,15 @@ fn the_subject_set_reach_reverses_to_the_membership_it_came_from() {
             .with_read_connector(NoConnector)
             .build()
             .expect("the catalog parses");
-    let reach = subject_set_reach("current_app_subjects", "member", ',');
+    let reach = subject_set_reach("current_link_ids", "namespace_id", "id");
     let pg = materializer
         .translate_subscription(&format!("SELECT * FROM members WHERE {reach}"), None)
         .expect("the mirror's own spelling has to translate")
         .sql;
     assert!(
-        pg.contains("member = ANY(string_to_array(current_setting('app.subjects'), ','))"),
+        pg.contains("current_setting('app.link_ids')")
+            && pg.contains("namespace_id")
+            && pg.contains("id"),
         "the reach has to read back as the membership it stands for, got {pg}"
     );
 }

@@ -179,7 +179,7 @@ async fn mark_lost<S: ConnettoFileSchema>(
                 diesel::select(functions::connetto_set_content_state(
                     file_id,
                     "lost",
-                    attribution,
+                    attribution.as_ref(),
                 ))
                 .get_result::<Option<Vec<u8>>>(c)
                 .await?;

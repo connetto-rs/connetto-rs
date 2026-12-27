@@ -51,14 +51,13 @@ pub(crate) async fn setup(fixture: &Fixture) -> Pool<AsyncPgConnection> {
              THEN CREATE ROLE app_writer LOGIN PASSWORD 'app_writer'; END IF; END $$",
             "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, body TEXT, edited_at TEXT)",
             "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
-            // The union: a row you own, or a row owned by a share key you hold.
-            // A caller holding no key binds the absent marker, so the second
-            // disjunct compares the owner against that one value and is false.
             "CREATE POLICY notes_p ON notes USING ( \
                owner = current_setting('app.user_id', true) \
-               OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')))",
+               OR owner IN (SELECT id::text FROM authz.residual_read_resources('writer', true) \
+                 WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid))",
+            "GRANT anon, authenticated TO app_writer",
             "GRANT USAGE ON SCHEMA public TO app_writer",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app_writer",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app_writer, anon, authenticated",
             "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_writer",
         ])
         .await;
@@ -139,10 +138,8 @@ impl SnapshotSource for NoSnapshot {
     }
 }
 
-/// The `notes.owner` text for `owner`, a `key:` subject kept as written and a
-/// fixture user name as its UUID's text.
 fn owner_text(owner: &str) -> String {
-    if owner.starts_with("key:") {
+    if owner.parse::<rosetta_uuid::Uuid>().is_ok() {
         owner.to_owned()
     } else {
         connetto_test_harness::ids::user(owner).to_string()
@@ -593,6 +590,28 @@ async fn a_delete_is_judged_on_the_row_it_removes() {
     server.await.expect("join server").expect("session ok");
 }
 
+/// Seeds the share link `key` as a writer on one resource and returns the
+/// `notes.owner` text naming that resource.
+async fn writer_link_resource(admin: &Pool<AsyncPgConnection>, key: &str) -> String {
+    let shares = connetto_test_harness::share_links::ShareFixture::new(
+        connetto_test_harness::ids::user("share-owner"),
+    );
+    let link = serde_json::from_str(key).expect("share link");
+    let resource = connetto_test_harness::fanout::paper_resource(1);
+    shares.seed(admin).await;
+    shares.resource(admin, resource).await;
+    shares.link(admin, link).await;
+    shares
+        .grant(
+            admin,
+            resource,
+            link,
+            connetto_schema::authz_role::Role::Writer,
+        )
+        .await;
+    resource.to_string()
+}
+
 /// Row two of the arrival table: a caller with no identity writes where a
 /// capability allows it, and nowhere otherwise (R4).
 ///
@@ -602,11 +621,12 @@ async fn a_delete_is_judged_on_the_row_it_removes() {
 /// about the capability rather than about the policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() {
-    const KEY: &str = "key:can-write-here";
+    const KEY: &str = connetto_test_harness::fanout::SHARE_KEY_A;
 
     let fixture = Fixture::acquire().await;
     let admin = fixture.admin().clone();
     let writer_pool = setup(&fixture).await;
+    let resource_owner = writer_link_resource(&admin, KEY).await;
     let build = || {
         let materializer = Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .with_write_catalog(
@@ -630,7 +650,8 @@ async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() 
             pg_write_target::<ConnettoDefaults>(
                 writer_pool.clone(),
                 connetto_test_harness::catalog(PG_DDL),
-            ),
+            )
+            .with_kind_roles(connetto_core::KindRoles::defaults().clone()),
         )
         .build()
     };
@@ -640,7 +661,12 @@ async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() 
     let (server_transport, mut client) = loopback();
     let server = tokio::spawn(build().serve(server_transport));
     handshake_with(&mut client, "visitor", &[]).await;
-    upload(&mut client, 1, insert_changeset(1, KEY, "shared", "t1")).await;
+    upload(
+        &mut client,
+        1,
+        insert_changeset(1, &resource_owner, "shared", "t1"),
+    )
+    .await;
     match next_control(&mut client).await {
         ControlMessage::MutationReject(reject) => assert_eq!(reject.client_seq, 1),
         other => panic!("a caller holding nothing must be refused, got {other:?}"),
@@ -653,7 +679,12 @@ async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() 
     let (server_transport, mut client) = loopback();
     let server = tokio::spawn(build().serve(server_transport));
     handshake_with(&mut client, "visitor", &[KEY]).await;
-    upload(&mut client, 1, insert_changeset(1, KEY, "shared", "t1")).await;
+    upload(
+        &mut client,
+        1,
+        insert_changeset(1, &resource_owner, "shared", "t1"),
+    )
+    .await;
     match next_control(&mut client).await {
         ControlMessage::MutationApplied(applied) => assert_eq!(applied.client_seq, 1),
         other => panic!("the key must authorize the write, got {other:?}"),
@@ -676,7 +707,7 @@ async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() 
     upload(
         &mut client,
         3,
-        insert_changeset(WITHHELD_ID, KEY, "withheld", "t1"),
+        insert_changeset(WITHHELD_ID, &resource_owner, "withheld", "t1"),
     )
     .await;
     match next_control(&mut client).await {
@@ -687,7 +718,7 @@ async fn an_unidentified_caller_writes_under_a_capability_and_not_without_one() 
         ControlMessage::Pong(_) => {}
         other => panic!("expected pong after withheld reject, got {other:?}"),
     }
-    assert_eq!(notes(&admin).await, vec![(1, KEY.to_owned())]);
+    assert_eq!(notes(&admin).await, vec![(1, resource_owner)]);
     client.close().await.expect("close client");
     server.await.expect("join server").expect("session ok");
 }

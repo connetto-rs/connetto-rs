@@ -80,9 +80,8 @@ pub struct TabIdentity {
     /// The caller value the worker's replica answers, `None` when nobody is
     /// signed in.
     pub caller: Option<rosetta_uuid::Uuid>,
-    /// The packed subject set the worker's replica answers, `None` when the
-    /// worker holds no live share key.
-    pub subjects: Option<String>,
+    /// The held links encoded for the replica's caller binding.
+    pub link_ids: Option<String>,
 }
 
 use super::{
@@ -213,6 +212,11 @@ pub enum ControlMessage {
     ReplaceShareKeys(ReplaceShareKeys),
     /// Server confirms the swap, every later frame filtered by the new set.
     ShareKeysReplaced(ShareKeysReplaced),
+    /// The server removed links that no longer authorize this caller.
+    ShareKeysDropped {
+        /// Links the client must stop presenting.
+        links: Vec<crate::auth::ShareLinkKey>,
+    },
 
     /// Client proves its device key to write as it (R75).
     BindDevice(BindDevice),

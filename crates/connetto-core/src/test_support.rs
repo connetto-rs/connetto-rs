@@ -32,8 +32,8 @@ pub fn replica_key() -> ReplicaKey {
 /// `test-support` precisely because it checks nothing, so no production build
 /// can reach it and no constructor installs it by default.
 ///
-/// A grant is `user:<id>`, optionally `user:<id>#<run>`, `key:<subject>`,
-/// optionally `key:<subject>@<unix seconds>`, or `bot:<id>#<entries>`.
+/// A grant is `user:<id>`, `user:<id>#<run>`, a serialized share link,
+/// a serialized share link followed by `@<unix seconds>`, or `bot:<id>#<entries>`.
 /// Anything else is refused. The prefix stands in for
 /// the `knd` claim the real checker reads out of a verified token: this
 /// stand-in has no signature to carry one, so the string is all there is, and
@@ -61,39 +61,45 @@ pub fn replica_key() -> ReplicaKey {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TestGrantChecker;
 
+/// Returns a deterministic share link for a named test fixture.
+#[must_use]
+pub fn share_link(name: &str) -> crate::auth::ShareLinkKey {
+    crate::auth::ShareLinkKey {
+        namespace_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"namespace").into(),
+        id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into(),
+    }
+}
+
 impl crate::traits::SessionLiveness for TestGrantChecker {
     fn session_is_live(&self, _session_id: crate::SessionId) -> crate::traits::LivenessFuture<'_> {
         Box::pin(core::future::ready(Ok(true)))
     }
 }
 
-impl crate::traits::HandshakeAuthority<String> for TestGrantChecker {
+impl crate::traits::HandshakeAuthority for TestGrantChecker {
     fn check_grant<'a>(
         &'a self,
         grant: &'a crate::messages::Grant,
-    ) -> crate::traits::GrantCheckFuture<'a, String> {
+    ) -> crate::traits::GrantCheckFuture<'a> {
         Box::pin(async move {
             let token = grant.as_str();
-            if let Some(named) = token.strip_prefix("key:") {
-                let (subject, expires_at) = match named.split_once('@') {
-                    None => (named.to_owned(), None),
+            if token.starts_with('{') {
+                let (subject, expires_at) = match token.split_once('@') {
+                    None => (token, None),
                     Some((name, seconds)) => {
                         let seconds: u64 = seconds.parse().map_err(|_| {
                             crate::traits::GrantRefused::Invalid(format!(
                                 "a capability grant's expiry spells no seconds: {seconds:?}"
                             ))
                         })?;
-                        (name.to_owned(), Some(seconds))
+                        (name, Some(seconds))
                     }
                 };
-                if subject.is_empty() {
-                    return Err(crate::traits::GrantRefused::Invalid(
-                        "a capability grant named no subject".to_owned(),
-                    ));
-                }
+                let link = serde_json::from_str(subject)
+                    .map_err(|error| crate::traits::GrantRefused::Invalid(error.to_string()))?;
                 return Ok(crate::traits::CheckedGrant {
                     subject: crate::auth::Subject::Capability(crate::auth::CapabilitySubject::new(
-                        format!("key:{subject}"),
+                        link,
                     )),
                     expires_at,
                 });
@@ -606,7 +612,7 @@ mod tests {
     use crate::messages::Grant;
     use crate::traits::{CheckedGrant, GrantRefused, HandshakeAuthority};
 
-    use super::TestGrantChecker;
+    use super::{TestGrantChecker, share_link};
 
     fn user(name: &str) -> rosetta_uuid::Uuid {
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
@@ -675,24 +681,24 @@ mod tests {
         }
     }
 
-    /// A `key:` grant never expires, the `@` form names its expiry in unix
-    /// seconds, and a login names none.
+    /// Capability grants report their optional expiry.
     #[test]
     fn a_key_grant_reports_the_expiry_it_names() {
-        let plain = check("key:abc").expect("the grant resolves");
+        let encoded = serde_json::to_string(&share_link("abc")).expect("share link");
+        let plain = check(&encoded).expect("the grant resolves");
         assert_eq!(
             plain,
             CheckedGrant {
-                subject: Subject::Capability(CapabilitySubject::new("key:abc")),
+                subject: Subject::Capability(CapabilitySubject::new(share_link("abc"))),
                 expires_at: None,
             }
         );
 
-        let bounded = check("key:abc@1700000000").expect("the grant resolves");
+        let bounded = check(&format!("{encoded}@1700000000")).expect("the grant resolves");
         assert_eq!(
             bounded,
             CheckedGrant {
-                subject: Subject::Capability(CapabilitySubject::new("key:abc")),
+                subject: Subject::Capability(CapabilitySubject::new(share_link("abc"))),
                 expires_at: Some(1_700_000_000),
             }
         );
@@ -706,10 +712,10 @@ mod tests {
     #[test]
     fn a_key_grant_with_a_bad_expiry_is_refused() {
         for grant in [
-            "key:@1700000000",
-            "key:abc@",
-            "key:abc@soon",
-            "key:abc@17:00",
+            "/@1700000000",
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"00000000-0000-0000-0000-000000000001"}@"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"00000000-0000-0000-0000-000000000001"}@soon"#,
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"00000000-0000-0000-0000-000000000001"}@17:00"#,
         ] {
             assert!(check(grant).is_err(), "{grant:?} is refused");
         }

@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak};
 
-use connetto_core::auth::{CapabilityKey, CapabilitySubject};
+use connetto_core::auth::CapabilitySubject;
 use connetto_core::messages::{
     AggregateChange, ContentVerb, FatalErrorReason, Grant, Lifetime, Retirement, ShareKeyChange,
     SqliteValue, SubscriptionShape, SubscriptionSpec, refuses_subscription,
@@ -2547,10 +2547,10 @@ where
     /// # Errors
     ///
     /// Returns [`ClientError`] if the client is closed, locked, or cannot persist the change.
-    pub async fn add_share_key<K: CapabilityKey>(
+    pub async fn add_share_key(
         &self,
         grant: &Grant,
-        subject: &CapabilitySubject<K>,
+        subject: &CapabilitySubject,
     ) -> Result<(), ClientError> {
         let mut state = self.shared.lock_interrupting().await;
         self.allow_relay_request()?;
@@ -2559,7 +2559,7 @@ where
                 .conn
                 .ask_relay_share_key(ShareKeyChange::Add {
                     grant: grant.clone(),
-                    subject: subject.key().to_string(),
+                    link: *subject.key(),
                 })
                 .await?;
             drop(state);
@@ -2580,17 +2580,14 @@ where
     /// # Errors
     ///
     /// Returns [`ClientError`] if the client is closed, locked, or cannot persist the change.
-    pub async fn remove_share_key<K: CapabilityKey>(
-        &self,
-        subject: &CapabilitySubject<K>,
-    ) -> Result<(), ClientError> {
+    pub async fn remove_share_key(&self, subject: &CapabilitySubject) -> Result<(), ClientError> {
         let mut state = self.shared.lock_interrupting().await;
         self.allow_relay_request()?;
         if state.conn.is_relay_mirror() {
             let answer = state
                 .conn
                 .ask_relay_share_key(ShareKeyChange::Remove {
-                    subject: subject.key().to_string(),
+                    link: *subject.key(),
                 })
                 .await?;
             drop(state);

@@ -477,14 +477,14 @@ async fn an_expired_share_key_is_not_presented_and_a_live_one_is() {
     let hour = Duration::from_secs(3600);
     let dead = authority
         .mint_capability(
-            &CapabilitySubject::<String>::new("share:expired"),
+            connetto_core::test_support::share_link("share:expired"),
             SystemTime::now() - 2 * hour,
             hour,
         )
         .expect("mint the expired key");
     let alive = authority
         .mint_capability(
-            &CapabilitySubject::<String>::new("share:live"),
+            connetto_core::test_support::share_link("share:live"),
             SystemTime::now(),
             hour,
         )
@@ -494,11 +494,11 @@ async fn an_expired_share_key_is_not_presented_and_a_live_one_is() {
     let keys = vec![
         (
             Grant::new(dead),
-            CapabilitySubject::<String>::new("share:expired"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("share:expired")),
         ),
         (
             Grant::new(alive.clone()),
-            CapabilitySubject::<String>::new("share:live"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("share:live")),
         ),
     ];
     let _conn = ClientBuilder::new(

@@ -98,7 +98,7 @@ async fn a_tab_of_a_standalone_hub_refuses_a_share_key_change() {
     let refused = client
         .add_share_key(
             &Grant::new("h.e.s".to_owned()),
-            &CapabilitySubject::<String>::new("e".to_owned()),
+            &CapabilitySubject::new(connetto_core::test_support::share_link("e")),
         )
         .await;
     assert!(

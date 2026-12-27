@@ -749,7 +749,8 @@ async fn the_content_driver_reports_a_refused_held_file() {
 async fn a_key_change_holds_tickets_until_the_drain_accepts_its_current_keys() {
     let (dir, file_id) = held_file_offline().await;
     let mut conn = reopen_held(&dir).await;
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject =
+        connetto_core::auth::CapabilitySubject::new(connetto_core::test_support::share_link("a"));
     conn.add_share_key(&Grant::new("grant-a"), &subject)
         .await
         .expect("add the initial share key");
@@ -824,7 +825,8 @@ async fn a_throttled_drain_replacement_waits_for_its_floor_and_uses_the_latest_k
     let (dir, _) = held_file_offline().await;
     let mut conn = reopen_held(&dir).await;
     let mut server = attach_held(&mut conn).await;
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject =
+        connetto_core::auth::CapabilitySubject::new(connetto_core::test_support::share_link("a"));
     conn.add_share_key(&Grant::new("grant-a"), &subject)
         .await
         .expect("add a key");
@@ -876,7 +878,8 @@ async fn an_unanswered_drain_replacement_recovers_without_losing_its_file() {
     let (dir, file_id) = held_file_offline().await;
     let mut conn = reopen_held(&dir).await;
     let mut server = attach_held(&mut conn).await;
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject =
+        connetto_core::auth::CapabilitySubject::new(connetto_core::test_support::share_link("a"));
     conn.add_share_key(&Grant::new("grant-a"), &subject)
         .await
         .expect("add a key");
@@ -938,7 +941,8 @@ async fn a_held_file_waits_for_the_drain_to_remove_an_expired_key() {
         .expect("the wall clock")
         .as_secs()
         + 5;
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject =
+        connetto_core::auth::CapabilitySubject::new(connetto_core::test_support::share_link("a"));
     conn.add_share_key(&expiring_grant(expires), &subject)
         .await
         .expect("hold an expiring key");
@@ -986,7 +990,8 @@ async fn a_held_ticket_already_sent_finishes_while_share_keys_are_pending() {
     let ControlMessage::ContentTicketRequest(ticket) = control(&mut server).await else {
         panic!("expected the earlier held ticket request");
     };
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject =
+        connetto_core::auth::CapabilitySubject::new(connetto_core::test_support::share_link("a"));
     conn.add_share_key(&Grant::new("grant-a"), &subject)
         .await
         .expect("add a key");
@@ -1029,7 +1034,8 @@ async fn the_native_pump_bounds_a_held_key_replacement_without_another_wake() {
         .expect("the wall clock")
         .as_secs()
         + 3;
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject =
+        connetto_core::auth::CapabilitySubject::new(connetto_core::test_support::share_link("a"));
     conn.add_share_key(&expiring_grant(expires), &subject)
         .await
         .expect("hold an expiring key");

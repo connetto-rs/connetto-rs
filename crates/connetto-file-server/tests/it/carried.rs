@@ -155,7 +155,7 @@ async fn a_carried_upload_is_recorded_for_its_owner_and_heard_once() {
         .await
         .expect("read the manifest");
     let carrier_key = identified("bob")
-        .storage_key(',')
+        .storage_key()
         .expect("an identity owns rows");
     assert_eq!(
         rows,

@@ -18,7 +18,6 @@ use connetto_core::messages::Grant;
 use connetto_core::traits::{
     CheckedGrant, GrantCheckFuture, GrantRefused, HandleError, HandshakeAuthority,
 };
-use serde::de::DeserializeOwned;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::authn::hooks::{CommittedNotice, EndCause, HookError};
@@ -593,7 +592,7 @@ impl<D: ConnettoSchema> AuthService<D> {
     ) -> Result<VerifiedSession, LivenessError> {
         let checked = self
             .authority
-            .check_grant::<serde::de::IgnoredAny>(&Grant::new(access_token))
+            .check_grant(&Grant::new(access_token))
             .map_err(|_| LivenessError::Refused)?;
         let Subject::Identity(session) = checked.subject else {
             return Err(LivenessError::Refused);
@@ -723,16 +722,15 @@ impl<D: ConnettoSchema> connetto_core::SessionLiveness for ConnettoHandshakeAuth
     }
 }
 
-impl<D, Key> HandshakeAuthority<Key> for ConnettoHandshakeAuthority<D>
+impl<D> HandshakeAuthority for ConnettoHandshakeAuthority<D>
 where
     D: ConnettoSchema,
-    Key: DeserializeOwned + Send + 'static,
 {
-    fn check_grant<'a>(&'a self, grant: &'a Grant) -> GrantCheckFuture<'a, Key> {
+    fn check_grant<'a>(&'a self, grant: &'a Grant) -> GrantCheckFuture<'a> {
         Box::pin(async move {
             let checked = self
                 .authority
-                .check_grant::<Key>(grant)
+                .check_grant(grant)
                 .map_err(|err| GrantRefused::Invalid(err.to_string()))?;
             let subject = match checked.subject {
                 // Only a login has something to keep alive. A capability is

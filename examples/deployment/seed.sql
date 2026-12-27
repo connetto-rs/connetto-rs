@@ -43,4 +43,17 @@ INSERT INTO team_members (team_namespace_id, team_id, organization_namespace_id,
   ('d9ae5e24-28b3-5372-b814-8350bea1672a', '745d1e10-c4b6-5224-a422-e8137310683a', 'd9ae5e24-28b3-5372-b814-8350bea1672a', '74fa3db2-989c-5af1-a656-246bf15ce94b', '515e93c6-3782-59db-96be-ad5b8cf872a5', 'member'),
   ('d9ae5e24-28b3-5372-b814-8350bea1672a', '944ec2a8-6ce4-55ae-9de4-e8b1962d0b80', 'd9ae5e24-28b3-5372-b814-8350bea1672a', '74fa3db2-989c-5af1-a656-246bf15ce94b', 'f7d8be13-2a72-5104-bd02-7a5964737a91', 'member'),
   ('d9ae5e24-28b3-5372-b814-8350bea1672a', '944ec2a8-6ce4-55ae-9de4-e8b1962d0b80', 'd9ae5e24-28b3-5372-b814-8350bea1672a', '74fa3db2-989c-5af1-a656-246bf15ce94b', '515e93c6-3782-59db-96be-ad5b8cf872a5', 'member');
+INSERT INTO resources (namespace_id, id, kind, organization_namespace_id, organization_id, parent_namespace_id, parent_id, parent_kind)
+  SELECT owned_namespace_id, id, 'project', 'd9ae5e24-28b3-5372-b814-8350bea1672a', '74fa3db2-989c-5af1-a656-246bf15ce94b', 'd9ae5e24-28b3-5372-b814-8350bea1672a', '74fa3db2-989c-5af1-a656-246bf15ce94b', 'organization'
+  FROM users;
+INSERT INTO user_grants (resource_namespace_id, resource_id, resource_kind, organization_namespace_id, organization_id, user_id, role)
+  SELECT owned_namespace_id, id, 'project', 'd9ae5e24-28b3-5372-b814-8350bea1672a', '74fa3db2-989c-5af1-a656-246bf15ce94b', id, 'admin'
+  FROM users;
+-- Each team writes its photos into the project at the team's own key.
+INSERT INTO resources (namespace_id, id, kind, organization_namespace_id, organization_id, parent_namespace_id, parent_id, parent_kind)
+  SELECT namespace_id, id, 'project', organization_namespace_id, organization_id, organization_namespace_id, organization_id, 'organization'
+  FROM teams;
+INSERT INTO grants (resource_namespace_id, resource_id, resource_kind, organization_namespace_id, organization_id, grantee_namespace_id, grantee_id, grantee_kind, role)
+  SELECT namespace_id, id, 'project', organization_namespace_id, organization_id, namespace_id, id, 'team', 'writer'
+  FROM teams;
 COMMIT;
