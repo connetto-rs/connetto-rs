@@ -42,6 +42,7 @@ use connetto_core::{
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use core::time::Duration;
 use diesel::connection::SimpleConnection;
+use diesel::connection::TransactionManager as _;
 use diesel::connection::{
     AnsiTransactionManager, CacheSize, ConnectionSealed, DefaultLoadingMode, Instrumentation,
     LoadConnection,
@@ -3465,7 +3466,7 @@ fn land_peer_entry(
         subjects,
     )?;
     let mut refusal = None;
-    let tx = bound.db.transaction::<_, ClientError, _>(|db| {
+    let tx = store_transaction::<_, ClientError>(bound.db, cx.config, |db| {
         let before = outbox::latest(db)?;
         let rows = match peer::apply_ops(db, diff.iter(), cx)? {
             Ok(rows) => rows,
@@ -4150,16 +4151,26 @@ fn run_before_commit(
     before_commit.map_or(Ok(()), |statements| db.batch_execute(statements))
 }
 
-/// Run `f` as a pass that deletes rows, in a transaction opened
-/// `BEGIN IMMEDIATE` when `config` shares tables, so the other identities'
-/// interest and spare rows it reads stay as read until it commits: a write
-/// another identity commits first is spared, and one after waits (R11).
-fn deleting_transaction<T>(
+/// Run `f`, which may write the shared store, in one transaction, a savepoint
+/// when one is already open.
+///
+/// It opens `BEGIN IMMEDIATE` when `config` shares tables, so it waits for
+/// another identity's writer. SQLite never waits for a transaction that read
+/// the store before its first write there, and fails it with `database is
+/// locked`. What `f` reads of the other identities stays as read until it
+/// commits (R11).
+fn store_transaction<T, E>(
     db: &mut SqliteConnection,
     config: &ClientConfig,
-    f: impl FnOnce(&mut SqliteConnection) -> Result<T, ClientError>,
-) -> Result<T, ClientError> {
-    if config.shared_tables.is_empty() {
+    f: impl FnOnce(&mut SqliteConnection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<diesel::result::Error>,
+{
+    let open = AnsiTransactionManager::transaction_manager_status_mut(db)
+        .transaction_depth()?
+        .is_some();
+    if open || config.shared_tables.is_empty() {
         db.transaction(f)
     } else {
         db.immediate_transaction(f)
@@ -5937,6 +5948,7 @@ fn attach_shared_store<S: ReplicaStorage>(
         }
         (None, Some(_)) => return Err(ClientError::ReplicaKeyMissing),
     }
+    cipher::set_page_cache(db, Some(SHARED_SCHEMA))?;
     let fresh = diesel::sql_query(
         "SELECT 1 AS present FROM connetto_shared.sqlite_master WHERE type = 'table' LIMIT 1",
     )
@@ -6553,6 +6565,7 @@ where
             }
             Tier::Create { path, ddl } => self.create_tier(path, Some(ddl), key)?,
         }
+        cipher::set_page_cache(&mut self.db, Some(LOCAL_SCHEMA))?;
         if let Some(plan) = &self.config.tier_plan
             && !plan.before_commit.is_empty()
         {
@@ -7663,7 +7676,7 @@ where
         let seq = i64::try_from(seq).unwrap_or(i64::MAX);
         let _exempt = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        let settled = self.db.transaction::<_, ClientError, _>(|db| {
+        let settled = store_transaction::<_, ClientError>(&mut self.db, config, |db| {
             let settled = match peer::state_of(db, author, seq)? {
                 // A record with no stored entry still moves, as R77 left it.
                 Some(peer::HeldState::Provisional) | None => {
@@ -9370,7 +9383,7 @@ where
     fn retire_number(&mut self, number: WriterRef) -> Result<(), ClientError> {
         let secret = self.writers.get(&number).and_then(|queue| queue.secret);
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<_, ClientError, _>(|database| {
+        store_transaction::<_, ClientError>(&mut self.db, &self.config, |database| {
             persist_retire(database, &number, secret.as_ref())?;
             derived::drop_writer(database, &self.config.shared_tables, &writer_id(&number))?;
             drop_writer_state(database, &number)
@@ -11109,16 +11122,15 @@ where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
         let before_commit = self.config.before_commit.as_deref();
-        self.db
-            .transaction(|db| {
-                let written = f(db)?;
-                run_before_commit(db, before_commit)?;
-                Ok(written)
-            })
-            .map_err(|err| {
-                privilege_refusal(&self.acting.refusals, self.config.kind, &err)
-                    .unwrap_or(ClientError::Db(err))
-            })
+        store_transaction(&mut self.db, &self.config, |db| {
+            let written = f(db)?;
+            run_before_commit(db, before_commit)?;
+            Ok(written)
+        })
+        .map_err(|err| {
+            privilege_refusal(&self.acting.refusals, self.config.kind, &err)
+                .unwrap_or(ClientError::Db(err))
+        })
     }
 
     /// Run `sql`, DDL that creates, alters or drops synced tables, and
@@ -11704,7 +11716,7 @@ where
         let _exempt = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
         let refusals = &*self.acting.refusals;
-        self.db.transaction::<_, ClientError, _>(|db| {
+        store_transaction::<_, ClientError>(&mut self.db, config, |db| {
             // Each inverted key's holding goes while its row is still stored,
             // so the stored key text matches, and a key standing a displaced
             // author back is held again once the undo has put its row back.
@@ -11796,7 +11808,7 @@ where
         let frontier = i64::try_from(frontier).unwrap_or(i64::MAX);
         let _exempt = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        let settled = self.db.transaction::<_, ClientError, _>(|db| {
+        let settled = store_transaction::<_, ClientError>(&mut self.db, config, |db| {
             let mut settled = Vec::new();
             for held in peer::unsettled_at_or_below(db, author, frontier)? {
                 if held.state == peer::HeldState::Provisional
@@ -12174,7 +12186,7 @@ where
             // Suspended for the whole apply, so restoring a write does not
             // capture a second write of the same rows.
             let _suspended = ExemptWrites::raise(&self.write_flags);
-            self.db.transaction::<(), ClientError, _>(|db| {
+            store_transaction::<(), ClientError>(&mut self.db, &self.config, |db| {
                 // Checked at the commit, so neither table order nor row order
                 // inside a self-referencing table can refuse a whole archive,
                 // and an orphan still aborts the import (R92 decision 3).
@@ -12550,7 +12562,7 @@ where
     ) -> Result<R, ClientError> {
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        let (changed, released) = self.db.transaction(|db| {
+        let (changed, released) = store_transaction(&mut self.db, config, |db| {
             let changed = change(db)?;
             Ok::<_, ClientError>((changed, holdings::prune(db, config)?))
         })?;
@@ -13161,7 +13173,7 @@ where
         // Prepared here so the closure below captures this field rather than
         // all of `self`, which `db` is borrowed out of for the duration.
         let exempt = &self.write_flags;
-        self.db.transaction(|conn| {
+        store_transaction(&mut self.db, &self.config, |conn| {
             let private = {
                 let _suspended = ExemptWrites::raise(exempt);
                 bookkeeping(conn)?
@@ -13248,7 +13260,7 @@ where
         if built.changeset.is_empty() {
             let _exempt = ExemptWrites::raise(&self.write_flags);
             let shared = &self.config.shared_tables;
-            self.db.transaction::<_, ClientError, _>(|database| {
+            store_transaction::<_, ClientError>(&mut self.db, &self.config, |database| {
                 derived::invert(database, shared, &built.marked)?;
                 derived::invert(database, shared, &built.cancelled_overlay)?;
                 overlay::drop_unqueued(database)?;
@@ -13395,7 +13407,7 @@ where
         };
         {
             let _suspended = ExemptWrites::raise(&self.write_flags);
-            self.db.transaction::<_, ClientError, _>(|db| {
+            store_transaction::<_, ClientError>(&mut self.db, &self.config, |db| {
                 derived::drop_entry(db, shared, &writer_id(&writer), seq_storage(client_seq)?)?;
                 settle_pending(db, &writer, client_seq, &entry, &settled)?;
                 if !inverse.is_empty() {
@@ -14247,7 +14259,7 @@ where
         }
         let shared = &self.config.shared_tables;
         let exemption = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<_, ClientError, _>(|database| {
+        store_transaction(&mut self.db, &self.config, |database| {
             derived::drop_through(database, shared, &writer, through)
         })?;
         drop(exemption);
@@ -14468,7 +14480,7 @@ where
         let released = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
-            self.db.transaction(|db| {
+            store_transaction(&mut self.db, config, |db| {
                 let mut released = holdings::Released::default();
                 for label in labels {
                     released.absorb(holdings::release_holder(db, config, label)?);
@@ -14566,7 +14578,7 @@ where
         let released = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
-            self.db.transaction(|db| {
+            store_transaction(&mut self.db, config, |db| {
                 if every_holding {
                     return holdings::release_all(db, config);
                 }
@@ -14586,7 +14598,7 @@ where
             let tables = BTreeSet::from([table]);
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
-            deleting_transaction(&mut self.db, config, |conn| {
+            store_transaction::<_, ClientError>(&mut self.db, config, |conn| {
                 holdings::delete_unheld(conn, config, &tables, &keep)?;
                 #[cfg(feature = "peer")]
                 for table in &tables {
@@ -14630,7 +14642,7 @@ where
         }
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        deleting_transaction(&mut self.db, config, |conn| {
+        store_transaction(&mut self.db, config, |conn| {
             let removed = holdings::delete_unheld(conn, config, tables, keep)?;
             #[cfg(feature = "peer")]
             for table in tables {
@@ -14696,8 +14708,9 @@ where
         let unsent = self.pending_spare()?;
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
-        self.db
-            .transaction(|db| holdings::rewrite_unsent(db, config, &unsent))
+        store_transaction(&mut self.db, config, |db| {
+            holdings::rewrite_unsent(db, config, &unsent)
+        })
     }
 
     /// Take this identity out of the shared store before its replica is
@@ -15028,7 +15041,7 @@ where
         }
         let shared = &self.config.shared_tables;
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<_, ClientError, _>(|conn| {
+        store_transaction::<_, ClientError>(&mut self.db, &self.config, |conn| {
             for changeset in &queued {
                 conn.apply_changeset(changeset, server_wins)
                     .map_err(|err| ClientError::Apply(err.to_string()))?;
@@ -15115,7 +15128,7 @@ where
         let mut confirmed: Option<Vec<provisional::ProvisionalRow>> = None;
         #[cfg(feature = "peer")]
         let replacing = cursor.is_none() && self.resyncing.contains(addressed_to);
-        let applied = deleting_transaction(&mut self.db, config, |conn| {
+        let applied = store_transaction::<_, ClientError>(&mut self.db, config, |conn| {
             for (writer, through) in &self.derived_settlements {
                 derived::drop_through(conn, shared, &writer_id(writer), seq_storage(*through)?)?;
             }

@@ -160,7 +160,7 @@ An upload's insert carries a value for every column, so a `NULL` in a column the
 
 The client refuses such a write itself, before anything is queued, because the kind's replica copy carries the same privileges as triggers. An application write made through `ConnettoClient::write` or `ConnettoConnection::write` then fails with `ClientError::NotGranted`, naming the table and the connection's kind, and its transaction rolls back. A write made on the raw `conn()` meets the same refusal as a plain `ClientError::Db`.
 
-The mutation handler asks `VisibilityPolicy::may_write` per operation, and capability minting asks it per certified verb. `PostgresPolicy` answers through `rlsish` on the reader pool.
+The mutation handler asks `VisibilityPolicy::may_write` about a write's first operation, and capability minting asks it per certified verb. `PostgresPolicy` answers through `rlsish` on the reader pool, which reads committed rows and cannot see a row an earlier operation of the same write inserts, so row-level security inside the apply transaction alone judges every later operation.
 
 Separately from the trait, a mutation applied through the write target runs inside a transaction that binds the caller first, so Postgres row-level security gates the write itself. A policy's `USING` clause doubles as `WITH CHECK`, an insert or update violating it is a hard error, and an update or delete of an invisible row shows up as a zero-row shortfall. That is a second, independent enforcement point.
 

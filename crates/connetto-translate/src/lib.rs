@@ -1203,7 +1203,7 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
 /// directory's files included, and a `cargo::warning` for every warning the
 /// translation raised, with the reason `acknowledged` gives for it.
 ///
-/// A `LossyDowngrade`, `UnreadableRowKey` or `RlsDeniesEveryRow` warning
+/// A `LossyDowngrade` or `RlsDeniesEveryRow` warning
 /// refuses the build unless `acknowledged` names its [`WarningPlace`], and an
 /// acknowledgement whose place holds none refuses it too, as an unfulfilled
 /// `#[expect]` does. Every other warning is shown only.
