@@ -292,6 +292,7 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
     for (subscription, query) in [
         ("photo-test-users", "SELECT * FROM users"),
         ("photo-test-resources", "SELECT * FROM resources"),
+        ("photo-test-user-grants", "SELECT * FROM user_grants"),
         ("photo-test-photos", "SELECT * FROM photos"),
     ] {
         conn.subscribe(subscription, query)

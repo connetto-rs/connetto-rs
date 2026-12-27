@@ -140,10 +140,11 @@ pub fn PhotosPane() -> Element {
             table {
                 thead { tr { th { "id" } th { "state" } th { "image" } } }
                 tbody {
-                    for (id, state, row_id) in rows
+                    for (row_key, id, state, row_id) in rows
                         .iter()
                         .map(|row| {
                             (
+                                format!("{}/{}", row.namespace_id, row.id),
                                 row.id.to_string(),
                                 support::photo_state(row.content_state.as_deref()).to_owned(),
                                 row.key(),
@@ -151,7 +152,7 @@ pub fn PhotosPane() -> Element {
                         })
                         .collect::<Vec<_>>()
                     {
-                        tr { key: format!("{}/{}", row_id.0, row_id.1),
+                        tr { key: "{row_key}",
                             td { code { class: "id", title: id.clone(), {support::short_id(&id)} } }
                             td { {state} }
                             td {
