@@ -10211,7 +10211,7 @@ where
             }
         };
         self.complete_update_images(&mut plan, author).await;
-        match self.every_op_authorized(&plan, author).await {
+        match self.write_authorized(&plan, author).await {
             WriteVerdict::Allowed => {}
             WriteVerdict::Denied(reason) => {
                 let _ = self.guard.rejected_write(Self::caller(author));
@@ -10507,15 +10507,20 @@ where
         }
     }
 
-    /// Ask the write question about every op in `plan`, stopping at the first
-    /// answer that is not an allow.
+    /// Hold every op in `plan` against the caller kind's privileges, then ask
+    /// the write question about its first op.
+    ///
+    /// The question reads committed rows, so it cannot see a row an earlier
+    /// op of the same write inserts. Postgres row-level security judges every
+    /// later op inside the apply transaction, where the earlier ops are
+    /// visible.
     ///
     /// The question carries the row versions its verb is judged on, so a
     /// replacement is asked about both rather than about one image standing in
     /// for two. Judging a replacement on the resulting row alone asks whether
     /// the **new** owner is the caller, which grants a caller who holds nothing
     /// and writes itself in.
-    pub(crate) async fn every_op_authorized(
+    pub(crate) async fn write_authorized(
         &self,
         plan: &crate::materializer::WritePlan,
         caller: &Arc<Principal<Key>>,
@@ -10537,7 +10542,7 @@ where
             None => {}
         }
         let watcher = self.watchers.watcher(Arc::clone(caller));
-        for op in &plan.ops {
+        for op in plan.ops.iter().take(1) {
             let answer = match &op.write {
                 PlannedWrite::Insert { new, assigned } => {
                     let new = ValuesRow::new(self.catalog.as_ref(), op.table_id, new);
@@ -11141,7 +11146,7 @@ where
         };
         self.complete_update_images(&mut plan, &state.principal)
             .await;
-        match self.every_op_authorized(&plan, &state.principal).await {
+        match self.write_authorized(&plan, &state.principal).await {
             WriteVerdict::Allowed => {}
             // A genuine denial settles, so a redelivery re-answers it.
             WriteVerdict::Denied(reason) => {

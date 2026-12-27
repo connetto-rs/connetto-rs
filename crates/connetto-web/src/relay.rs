@@ -1280,6 +1280,7 @@ fn prepare_hub_worker<U: Transport>(
         HUB_SCHEMA,
         connetto_client::harden::AttachPermits::CreateAndWrite,
     )?;
+    connetto_client::cipher::set_page_cache(worker.conn(), Some(HUB_SCHEMA))?;
     worker.conn().batch_execute(HUB_META_DDL)?;
     let local_tables = worker.local_tables().clone();
     if !local_tables.is_empty() {
