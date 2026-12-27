@@ -733,6 +733,28 @@ fn view_target(
     )))
 }
 
+/// The view `table` as a peer op's section lays it out: the view's columns
+/// without those its `backing` table generates, which a capture never
+/// carries and which SQLite computes again on the receiver.
+#[cfg(feature = "peer")]
+fn peer_target(
+    conn: &mut SqliteConnection,
+    backing: Backing<'_>,
+    table: &str,
+) -> Result<Target, ClientError> {
+    let mut target = view_target(conn, backing.schema, table)?;
+    let generated = generated_columns(conn, backing.schema, backing.table)?;
+    if !generated.is_empty() {
+        target.shape.columns.retain(|column| {
+            !generated
+                .iter()
+                .any(|computed| computed.eq_ignore_ascii_case(column))
+        });
+        target.shape.pk.truncate(target.shape.columns.len());
+    }
+    Ok(target)
+}
+
 /// The table a peer write's rows are stored in, the view's backing table.
 #[cfg(feature = "peer")]
 #[derive(Clone, Copy)]
@@ -848,6 +870,29 @@ impl<'a> ViewWrite<'a> {
             })
             .collect()
     }
+}
+
+/// The columns of `table` in `schema` that SQLite computes.
+#[cfg(feature = "peer")]
+fn generated_columns(
+    conn: &mut SqliteConnection,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, ClientError> {
+    #[derive(diesel::QueryableByName)]
+    struct Name {
+        #[diesel(sql_type = Text)]
+        name: String,
+    }
+    Ok(
+        diesel::sql_query("SELECT name FROM pragma_table_xinfo(?, ?) WHERE hidden IN (2, 3)")
+            .bind::<Text, _>(table)
+            .bind::<Text, _>(schema)
+            .load::<Name>(conn)?
+            .into_iter()
+            .map(|row| row.name)
+            .collect(),
+    )
 }
 
 /// Write through the policy view and verify the resulting backing row.
@@ -1018,7 +1063,7 @@ pub(crate) fn apply_peer_op(
     insertable: Option<&[String]>,
     op: &PeerOp,
 ) -> Result<PeerVerdict, ClientError> {
-    let target = view_target(conn, backing.schema, table)?;
+    let target = peer_target(conn, backing, table)?;
     if let ChangesetOp::Delete { old_values, .. } = *op {
         let held: Vec<(usize, Cell)> = old_values.iter().cloned().enumerate().collect();
         if !backing_row_matches(conn, &target, backing, &held)? {
@@ -1046,7 +1091,7 @@ pub(crate) fn undo_peer_op(
     backing: Backing<'_>,
     op: &PeerOp,
 ) -> Result<PeerVerdict, ClientError> {
-    let mut target = view_target(conn, backing.schema, table)?;
+    let mut target = peer_target(conn, backing, table)?;
     let destination = if backing.shared_write.is_some() {
         table
     } else {
