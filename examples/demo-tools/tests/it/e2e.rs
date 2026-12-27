@@ -201,6 +201,12 @@ pub(super) fn open_replica(db_path: &Path) -> Option<SqliteConnection> {
         || false,
     )
     .ok();
+    // The views answer rows only to a role they know.
+    connetto_core::schema::register_acting_role(
+        &mut conn,
+        Some(connetto_core::CallerKind::Authenticated.default_role()),
+    )
+    .ok()?;
     Some(conn)
 }
 

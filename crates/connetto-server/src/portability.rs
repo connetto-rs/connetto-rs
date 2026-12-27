@@ -17,11 +17,11 @@ use crate::key_filter::{KeyError, KeyFilter};
 use crate::materializer::{CallerMappings, MaterializerError, TranslatedQuery, translate_select};
 use crate::snapshot::{BinaryRows, attach_binds, page_sql};
 use crate::throttle::ReadLimits;
+use connetto_core::SessionId;
 use connetto_core::auth::{
     AuthContext, KindRoles, Principal, Subject, UnsetSettings, VerifiedSession,
 };
 use connetto_core::messages::SqliteValue;
-use connetto_core::{CallerKind, SessionId};
 use diesel::QueryableByName;
 use diesel::sql_types::{Bool, Text, Timestamptz};
 use diesel_async::pooled_connection::bb8::{Pool, RunError};
@@ -493,8 +493,7 @@ pub(crate) fn validate(
     caller: &CallerMappings,
     serves_content: bool,
 ) -> Result<ValidatedList, BuildError> {
-    let mut replica = archive::Replica::open(replica.copy(CallerKind::Authenticated))
-        .map_err(BuildError::PortabilityReplica)?;
+    let mut replica = archive::Replica::open(replica).map_err(BuildError::PortabilityReplica)?;
     let query_list_hash = query_list_hash(&list.queries);
     let mut tables = HashSet::new();
     let mut queries = Vec::with_capacity(list.queries.len());

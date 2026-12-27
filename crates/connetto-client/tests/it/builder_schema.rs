@@ -112,10 +112,7 @@ CREATE POLICY docs_public ON docs USING (is_public(id)) WITH CHECK (is_public(id
         connetto_test_harness::FIXTURE_READER,
     ));
     assert!(
-        !bundle
-            .copy(connetto_core::CallerKind::Anon)
-            .helper_functions()
-            .is_empty(),
+        !bundle.replica().helper_functions().is_empty(),
         "the translation calls the helper as a table-valued function"
     );
     let mut conn = ClientBuilder::new(
@@ -162,21 +159,14 @@ CREATE POLICY docs_public ON docs USING (is_public(id)) WITH CHECK (is_public(id
 fn a_build_opens_the_copy_of_the_kind_it_acts_as() {
     use connetto_core::CallerKind;
 
-    let signed_in_only = connetto_translate::Acknowledgements::new().with(
-        connetto_translate::WarningPlace::table("docs"),
-        "only a signed-in caller reads docs",
-    );
-    let bundle = connetto_test_harness::bundle_acknowledging(
-        connetto_translate::Documents::new(
-            "-- connetto:major 1
+    let bundle = connetto_test_harness::bundle(connetto_translate::Documents::new(
+        "-- connetto:major 1
 CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
-            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_signed_in ON docs TO authenticated USING (true) WITH CHECK (true);",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-        &signed_in_only,
-    );
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ));
     let open = |schema: SyncSchema| {
         ClientBuilder::new(
             schema,
@@ -252,6 +242,99 @@ CREATE TABLE secrets (id INT PRIMARY KEY, body TEXT);",
     conn.subscribe("notes", "SELECT * FROM notes")
         .await
         .expect("the anonymous copy carries notes");
+}
+
+/// A subscription naming a column the kind may not read is refused on the
+/// device, while a wildcard over the same table is declared, since the server
+/// serves it as the columns the kind may read.
+#[tokio::test]
+async fn a_subscription_naming_a_hidden_column_is_refused_and_a_wildcard_is_declared() {
+    use connetto_core::CallerKind;
+
+    let roles = format!(
+        "{}\nREVOKE SELECT ON docs FROM anon;\nGRANT SELECT (id) ON docs TO anon;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    let bundle = connetto_test_harness::bundle(connetto_translate::Documents::new(
+        "-- connetto:major 1
+CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);",
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ));
+    let mut conn = ClientBuilder::new(
+        SyncSchema::new(bundle),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .open_driven()
+    .expect("open the anonymous replica");
+
+    for hidden in [
+        "SELECT id, label FROM docs",
+        "SELECT * FROM docs WHERE label = 'x'",
+    ] {
+        let refused = conn
+            .subscribe("hidden", hidden)
+            .await
+            .expect_err("the anonymous kind may not read the label");
+        assert!(
+            matches!(
+                &refused,
+                ClientError::NotGranted { table, kind: CallerKind::Anon } if table == "docs"
+            ),
+            "{hidden}: {refused:?}",
+        );
+    }
+    for declared in ["SELECT id FROM docs", "SELECT * FROM docs WHERE id = 1"] {
+        conn.subscribe("declared", declared)
+            .await
+            .unwrap_or_else(|err| panic!("{declared}: {err:?}"));
+    }
+}
+
+/// A wildcard over several tables the kind may read in part is declared, and
+/// one naming its table through the schema is refused.
+#[tokio::test]
+async fn a_wildcard_over_two_partly_readable_tables_is_declared_and_a_qualified_one_refused() {
+    use connetto_core::CallerKind;
+
+    let roles = format!(
+        "{}\nREVOKE SELECT ON docs, memos FROM anon;\n\
+         GRANT SELECT (id) ON docs TO anon;\nGRANT SELECT (id) ON memos TO anon;",
+        connetto_test_harness::FIXTURE_ROLES
+    );
+    let bundle = connetto_test_harness::bundle(connetto_translate::Documents::new(
+        "-- connetto:major 1
+CREATE TABLE docs (id INT PRIMARY KEY, label TEXT);
+CREATE TABLE memos (id INT PRIMARY KEY, body TEXT);",
+        "",
+        &roles,
+        connetto_test_harness::FIXTURE_READER,
+    ));
+    let mut conn = ClientBuilder::new(
+        SyncSchema::new(bundle),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .open_driven()
+    .expect("open the anonymous replica");
+
+    conn.subscribe(
+        "joined",
+        "SELECT * FROM docs JOIN memos ON memos.id = docs.id",
+    )
+    .await
+    .expect("each table stands for the columns the kind may read");
+    let refused = conn
+        .subscribe("qualified", "SELECT * FROM main.docs")
+        .await
+        .expect_err("a qualified name reaches every column");
+    assert!(
+        matches!(
+            &refused,
+            ClientError::NotGranted { table, kind: CallerKind::Anon } if table == "docs"
+        ),
+        "{refused:?}",
+    );
 }
 
 /// A write to a table the kind's copy holds read-only is refused with the

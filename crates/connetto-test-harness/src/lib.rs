@@ -78,8 +78,8 @@ mod container_slot;
 pub use container_slot::{CONTAINER_SLOTS, ContainerSlot, container_slot};
 mod cluster;
 pub use cluster::{
-    LeasedCluster, OWNER, artifact, artifact_over, bundle, bundle_acknowledging, bundle_sharing,
-    catalog, run_step, tier_ddl,
+    LeasedCluster, OWNER, artifact, artifact_over, bundle, bundle_sharing, catalog, run_step,
+    tier_ddl,
 };
 
 pub use roster::{RosterAuth, WITHHELD_ID, served_tables};

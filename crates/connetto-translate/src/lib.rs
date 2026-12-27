@@ -42,6 +42,7 @@ use connetto_core::auth::CapabilityKey;
 /// The declaration of which caller settings may be unset, which build
 /// scripts pass to `emit`, re-exported beside [`Documents`].
 pub use connetto_core::auth::UnsetSettings;
+use connetto_core::schema::ACTING_ROLE_FUNCTION;
 use connetto_core::sql::quote_ident;
 use connetto_core::{
     APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
@@ -55,7 +56,7 @@ use connetto_core::{
 pub use connetto_core::{CallerKind, KindRoles};
 use diesel::connection::SimpleConnection;
 use diesel::{Connection, SqliteConnection};
-use pg2sqlite::manifest::WrapperKind;
+use pg2sqlite::manifest::{TableManifestEntry, WrapperKind};
 use pg2sqlite::prelude::{
     ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, TranslationWarning,
     UuidRepresentation,
@@ -644,17 +645,16 @@ impl<'a> Documents<'a> {
 /// which fixes the subjects setting and separator the deployment declares.
 /// The documents are translated in the order a migration applies them,
 /// schema, roles, policies, then the [`cap_policies`] the schema and policies
-/// generate, so the replica holds the cap its Postgres source holds. Each
-/// kind's copy is translated as the role that kind acts as, so its policies
-/// and grants are the ones PostgreSQL applies to that kind's callers, and
-/// kinds whose translations are equal share one copy. Each copy runs every
+/// generate, so the replica holds the cap its Postgres source holds. One
+/// replica serves every kind of caller, its policies and grants asking
+/// [`ACTING_ROLE_FUNCTION`] for the role the caller acts as. It runs every
 /// trigger whole and marks the writes the server derives with
 /// [`DERIVED_WRITE_FUNCTION`], so a client keeps them out of its upload. The
 /// schema reaches the replica translation without its references, which the
-/// server alone enforces, while the bundle keeps the source as written. Every
-/// copy's DDL is applied to a throwaway in-memory database first, so a
-/// translation SQLite refuses is an error here rather than a boot-time
-/// failure on the client.
+/// server alone enforces, while the bundle keeps the source as written. The
+/// DDL is applied to a throwaway in-memory database first, so a translation
+/// SQLite refuses is an error here rather than a boot-time failure on the
+/// client.
 ///
 /// # Errors
 ///
@@ -673,8 +673,8 @@ pub fn translate<K: CapabilityKey>(documents: Documents<'_>) -> Result<SchemaBun
 pub struct TranslationReport {
     /// The bundle [`translate`] returns.
     pub bundle: SchemaBundle,
-    /// What the replicas drop, downgrade or leave to the server, in the
-    /// order pg2sqlite met it, each once across the kinds' copies.
+    /// What the replica drops, downgrades or leaves to the server, in the
+    /// order pg2sqlite met it.
     pub warnings: Vec<TranslationWarning>,
 }
 
@@ -693,11 +693,11 @@ pub fn translate_with_report<K: CapabilityKey>(
 /// placing the validated `shared` tables in a separate `connetto_shared` store.
 ///
 /// As [`translate`], but first checks `shared` under [`shared_tables`] and
-/// compiles each copy's four shared store lifecycle programs from a second
-/// translation that places those tables in the `connetto_shared` schema. Each
-/// copy carries the shared tables and the layout beside the unshared replica
-/// DDL. The version is the unshared one, since where a device stores a table
-/// changes nothing on the wire.
+/// compiles the four shared store lifecycle programs from a second
+/// translation that places those tables in the `connetto_shared` schema. The
+/// replica carries the shared tables and the layout beside the unshared
+/// replica DDL. The version is the unshared one, since where a device stores a
+/// table changes nothing on the wire.
 ///
 /// # Errors
 ///
@@ -760,8 +760,8 @@ impl<'a> SyncedDocuments<'a> {
     }
 }
 
-/// Translate each caller's synced tier and carry the local tier's helpers.
-/// Warnings describe the unshared translations.
+/// Translate the synced tier and carry the local tier's helpers. Warnings
+/// describe the unshared translation.
 fn translated<K: CapabilityKey>(
     documents: Documents<'_>,
     shared: &[String],
@@ -774,20 +774,19 @@ fn translated<K: CapabilityKey>(
         documents.kind_roles,
         documents.unset_settings,
     )?;
-    let roles = CallerKind::ALL.map(|kind| documents.kind_roles.role(kind));
-    let translations = translator
-        .translate_with_manifest_as(&options, roles)
-        .map_err(|err| SchemaError::Translate(err.to_string()))?;
-    let shared_translations = if shared.is_empty() {
+    let translate = |options: &Pg2SqliteOptions| {
+        translator
+            .translate_with_manifest(options)
+            .map_err(|err| SchemaError::Translate(err.to_string()))
+    };
+    let translation = translate(&options)?;
+    let shared_translation = if shared.is_empty() {
         None
     } else {
-        let shared_options =
-            options.with_attached_tables("connetto_shared", shared.iter().cloned());
-        Some(
-            translator
-                .translate_with_manifest_as(&shared_options, roles)
-                .map_err(|err| SchemaError::Translate(err.to_string()))?,
-        )
+        Some(translate(&options.with_attached_tables(
+            "connetto_shared",
+            shared.iter().cloned(),
+        ))?)
     };
     assembled(
         synced.schema,
@@ -795,82 +794,64 @@ fn translated<K: CapabilityKey>(
         documents,
         shared,
         tier,
-        translations,
-        shared_translations,
+        translation,
+        shared_translation,
     )
 }
 
-/// The bundle and the warnings of a synced tier translated once per kind in
-/// [`CallerKind::ALL`] order, `shared_translations` holding the same kinds
-/// under the shared table placement when `shared` is non-empty.
+/// The bundle and the warnings of a translated synced tier,
+/// `shared_translation` holding it under the shared table placement when
+/// `shared` is non-empty.
 fn assembled(
     schema_sql: String,
     policies_sql: &str,
     documents: Documents<'_>,
     shared: &[String],
     tier: Option<&TranslatedTier>,
-    translations: Vec<Translation>,
-    shared_translations: Option<Vec<Translation>>,
+    translation: Translation,
+    shared_translation: Option<Translation>,
 ) -> Result<TranslationReport, SchemaError> {
-    let mut shared_translations = shared_translations.map(Vec::into_iter);
-    let mut distinct: Vec<std::sync::Arc<ReplicaCopy>> = Vec::with_capacity(CallerKind::ALL.len());
-    let mut held = Vec::with_capacity(CallerKind::ALL.len());
-    let mut warnings: Vec<TranslationWarning> = Vec::new();
-    let tier_helpers = tier.map_or(&[][..], |tier| tier.helpers.as_slice());
-    for (kind, translation) in CallerKind::ALL.into_iter().zip(translations) {
-        let shared_translation = shared_translations.as_mut().and_then(Iterator::next);
-        let (copy, kind_warnings) =
-            kind_copy(translation, shared_translation, shared, tier_helpers)?;
-        for warning in kind_warnings {
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
-            }
-        }
-        let copy = copy
-            .with_helper_functions(
-                tier.into_iter()
-                    .flat_map(|tier| tier.functions.iter().cloned()),
-            )
-            .with_function_args(tier.map_or(0, |tier| tier.function_args));
-        let copy = if let Some(seen) = distinct.iter().find(|seen| ***seen == copy) {
-            std::sync::Arc::clone(seen)
-        } else {
-            let copy = std::sync::Arc::new(copy);
-            distinct.push(std::sync::Arc::clone(&copy));
-            copy
-        };
-        held.push((kind, copy));
-    }
-    let mut held = held.into_iter();
-    let (_, first) = held.next().expect("CallerKind::ALL names every kind");
-    let bundle = SchemaBundle::new(schema_sql, policies_sql, first, None::<&str>)?
-        .with_unset_settings(documents.unset_settings)
-        .with_kind_roles(documents.kind_roles.clone());
+    let (replica, warnings) = replica_copy(
+        translation,
+        shared_translation,
+        shared,
+        tier.map_or(&[][..], |tier| tier.helpers.as_slice()),
+        documents.kind_roles.role(CallerKind::Authenticated),
+    )?;
+    let replica = replica
+        .with_helper_functions(
+            tier.into_iter()
+                .flat_map(|tier| tier.functions.iter().cloned()),
+        )
+        .with_function_args(tier.map_or(0, |tier| tier.function_args));
     Ok(TranslationReport {
-        bundle: held.fold(bundle, |bundle, (kind, copy)| bundle.with_copy(kind, copy)),
+        bundle: SchemaBundle::new(schema_sql, policies_sql, replica, None::<&str>)?
+            .with_unset_settings(documents.unset_settings)
+            .with_kind_roles(documents.kind_roles.clone()),
         warnings,
     })
 }
 
-/// One acting role's translation and its manifest.
+/// A translation and its manifest.
 type Translation = (
     pg2sqlite::warnings::TranslationReport,
     pg2sqlite::manifest::TranslationManifest,
 );
 
-/// The copy one caller kind opens from its `translation`, with its shared
-/// store layout from `shared_translation` when `shared` is non-empty, and the
-/// warnings its translation raised.
-fn kind_copy(
+/// The replica `translation` holds, with its shared store layout from
+/// `shared_translation` when `shared` is non-empty, and the warnings its
+/// translation raised. SQLite proves the DDL as `role`.
+fn replica_copy(
     translation: Translation,
     shared_translation: Option<Translation>,
     shared: &[String],
     tier_helpers: &[(String, String)],
+    role: &str,
 ) -> Result<(ReplicaCopy, Vec<TranslationWarning>), SchemaError> {
     let (report, manifest) = translation;
     let replica_ddl = statements_to_ddl(report.script.iter());
     let functions = helper_functions(&report.script);
-    validate(&replica_ddl, "replica", &functions)?;
+    validate(&replica_ddl, "replica", &functions, Some(role))?;
     let connection_ddl = connection_program(&report.script)?;
     let pairs = manifest
         .tables
@@ -882,8 +863,16 @@ fn kind_copy(
     let mut copy = ReplicaCopy::new(replica_ddl, pairs, views)
         .with_tables(manifest.tables.iter().map(|entry| entry.logical.clone()))
         .with_insert_columns(insert_columns(&manifest))
+        .with_markers(
+            manifest
+                .tables
+                .iter()
+                .flat_map(|entry| entry.markers.iter().cloned()),
+        )
         .with_helper_tables(
-            helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
+            unread_tables(&manifest.tables)
+                .chain(helper_tables(manifest.helpers, "main"))
+                .chain(tier_helpers.iter().cloned()),
         )
         .with_connection_ddl(connection_ddl)
         .with_before_commit(before_commit(&report.script))
@@ -891,6 +880,7 @@ fn kind_copy(
         .with_function_args(widest_call(&report.script))
         .with_shared_tables(shared.iter().cloned());
     if let Some((shared_report, manifest)) = shared_translation {
+        let unread = unread_tables(&manifest.tables).collect::<Vec<_>>();
         let overlays = manifest.tables.into_iter().filter_map(|entry| {
             entry
                 .overlay
@@ -900,10 +890,13 @@ fn kind_copy(
                 })
         });
         let functions = helper_functions(&shared_report.script);
-        let layout = shared_layout(&shared_report.script, &functions)?
+        let layout = shared_layout(&shared_report.script, &functions, role)?
             .with_overlays(overlays)
             .with_helper_tables(
-                helper_tables(manifest.helpers, "main").chain(tier_helpers.iter().cloned()),
+                unread
+                    .into_iter()
+                    .chain(helper_tables(manifest.helpers, "main"))
+                    .chain(tier_helpers.iter().cloned()),
             );
         copy = copy
             .with_shared_layout(layout)
@@ -941,13 +934,46 @@ fn helper_tables(
     main_schema: &'static str,
 ) -> impl Iterator<Item = (String, String)> {
     helpers.into_iter().map(move |helper| {
-        let schema = match helper.placement {
-            pg2sqlite::prelude::Placement::Main => main_schema,
-            pg2sqlite::prelude::Placement::Attached => "connetto_shared",
-            pg2sqlite::prelude::Placement::Temp => "temp",
-        };
-        (schema.to_owned(), helper.name)
+        (
+            placed_schema(helper.placement, main_schema).to_owned(),
+            helper.name,
+        )
     })
+}
+
+/// The SQLite schema holding what the translation gave `placement`.
+const fn placed_schema(
+    placement: pg2sqlite::prelude::Placement,
+    main_schema: &'static str,
+) -> &'static str {
+    match placement {
+        pg2sqlite::prelude::Placement::Main => main_schema,
+        pg2sqlite::prelude::Placement::Attached => "connetto_shared",
+        pg2sqlite::prelude::Placement::Temp => "temp",
+    }
+}
+
+/// The tables standing for the ones no caller kind may read, each with its
+/// SQLite schema. They hold no row and declare no key.
+fn unread_tables(tables: &[TableManifestEntry]) -> impl Iterator<Item = (String, String)> {
+    tables
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.wrapper,
+                WrapperKind::RlsView | WrapperKind::PrivilegeView
+            ) && !entry.permissions.is_empty()
+                && entry
+                    .permissions
+                    .iter()
+                    .all(|permissions| permissions.select.is_empty())
+        })
+        .map(|entry| {
+            (
+                placed_schema(entry.physical_placement, "main").to_owned(),
+                entry.physical.clone(),
+            )
+        })
 }
 
 /// The local tier a build translates beside its synced schema, and the
@@ -1091,7 +1117,7 @@ fn translate_tier(tier_sql: &str) -> Result<TranslatedTier, SchemaError> {
 fn assembled_tier((report, manifest): Translation) -> Result<TranslatedTier, SchemaError> {
     let ddl = statements_to_ddl(report.script.iter());
     let functions = helper_functions(&report.script);
-    validate(&ddl, "local tier", &functions)?;
+    validate(&ddl, "local tier", &functions, None)?;
     Ok(TranslatedTier {
         ddl,
         before_commit: before_commit(&report.script),
@@ -1177,7 +1203,7 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
 /// directory's files included, and a `cargo::warning` for every warning the
 /// translation raised, with the reason `acknowledged` gives for it.
 ///
-/// A `LossyDowngrade`, `UnreadableRowKey` or `RlsDeniesEveryRow` warning
+/// A `LossyDowngrade` or `RlsDeniesEveryRow` warning
 /// refuses the build unless `acknowledged` names its [`WarningPlace`], and an
 /// acknowledgement whose place holds none refuses it too, as an unfulfilled
 /// `#[expect]` does. Every other warning is shown only.
@@ -1191,10 +1217,8 @@ fn rerun_history(dir: &Path) -> Result<(), SchemaError> {
 /// let version = bundle.version();
 /// ```
 ///
-/// The module writes each distinct kind's copy once, and `bundle()` hands
-/// every kind holding it the same shared copy. `emit` also writes the cap
-/// document to `connetto-cap-policies.sql` in `OUT_DIR`, the SQL the
-/// deployment applies beside its schema and policies.
+/// `emit` also writes the cap document to `connetto-cap-policies.sql` in
+/// `OUT_DIR`, the SQL the deployment applies beside its schema and policies.
 ///
 /// # Errors
 ///
@@ -1404,18 +1428,18 @@ pub fn query_options<K: CapabilityKey>(
         }))
 }
 
-/// The [`query_options`] the build translates every kind's copy under, with
-/// every write the server derives from a client's write marked by
-/// [`DERIVED_WRITE_FUNCTION`], each copy then acting as its kind's role.
+/// The [`query_options`] the build translates the replica under, with every
+/// write the server derives from a client's write marked by
+/// [`DERIVED_WRITE_FUNCTION`] and [`ACTING_ROLE_FUNCTION`] naming the role a
+/// statement acts as.
 ///
-/// Acting as the kind's role settles every policy's `TO` clause the way
-/// PostgreSQL settles it for the server's `SET ROLE` to that role, and holds
-/// each table to the role's grants: a table the role cannot read stays out
-/// of the replica, and one it can only read is read-only there. The replica
-/// runs every trigger whole, so a client sees the rows its writes derive at
-/// once, and keeps the marked rows out of its upload, so a client write never
-/// uploads a row its caller may not insert. The source's seed rows stay on
-/// the server, which syncs them, since a copy is always created empty.
+/// The role settles every policy's `TO` clause the way PostgreSQL settles it
+/// for the server's `SET ROLE` to that role, and the replica records the
+/// statements each role's grants refuse. The replica runs every trigger whole,
+/// so a client sees the rows its writes derive at once, and keeps the marked
+/// rows out of its upload, so a client write never uploads a row its caller
+/// may not insert. The source's seed rows stay on the server, which syncs
+/// them, since a replica is always created empty.
 ///
 /// # Errors
 ///
@@ -1427,6 +1451,7 @@ fn copy_options<K: CapabilityKey>(
 ) -> Result<Pg2SqliteOptions, SchemaError> {
     Ok(query_options::<K>(reader_role, kind_roles, unset_settings)?
         .with_server_derived_write_function(DERIVED_WRITE_FUNCTION)
+        .with_runtime_role_function(ACTING_ROLE_FUNCTION)
         .with_seed_rows_omitted())
 }
 
@@ -1533,12 +1558,12 @@ fn statements_to_ddl<'a>(statements: impl Iterator<Item = &'a Statement>) -> Str
 
 /// A throwaway in-memory database with connetto's `jsonb` functions and
 /// collation, case folds and regular expression match registered, as every
-/// replica connection has them.
-fn probe(tier: &'static str) -> Result<SqliteConnection, SchemaError> {
+/// replica connection has them, acting as `role`.
+fn probe(tier: &'static str, role: Option<&str>) -> Result<SqliteConnection, SchemaError> {
     let refused = |detail: String| SchemaError::Sqlite { tier, detail };
     let mut probe =
         SqliteConnection::establish(":memory:").map_err(|err| refused(err.to_string()))?;
-    connetto_core::schema::register_replica_functions(&mut probe)
+    connetto_core::schema::register_replica_functions(&mut probe, role)
         .map_err(|err| refused(err.to_string()))?;
     Ok(probe)
 }
@@ -1548,8 +1573,9 @@ fn validate(
     ddl: &str,
     tier: &'static str,
     functions: &[HelperFunction<String>],
+    role: Option<&str>,
 ) -> Result<(), SchemaError> {
-    let mut probe = probe(tier)?;
+    let mut probe = probe(tier, role)?;
     register_helper_functions(&mut probe, tier, functions)?;
     probe.batch_execute(ddl).map_err(|err| SchemaError::Sqlite {
         tier,
@@ -1622,6 +1648,7 @@ fn connection_program(script: &Script) -> Result<String, SchemaError> {
 fn shared_layout(
     script: &Script,
     functions: &[HelperFunction<String>],
+    role: &str,
 ) -> Result<SharedLayout, SchemaError> {
     let fresh_both = selection(script, FreshFiles::Both, "the both-fresh program")?;
     let fresh_main = selection(script, FreshFiles::Main, "the main-fresh program")?;
@@ -1630,7 +1657,7 @@ fn shared_layout(
     // The both-fresh program creates every file object, so applying it to a
     // throwaway database with the store attached is what proves SQLite accepts
     // the placement.
-    validate_shared(&fresh_both, functions)?;
+    validate_shared(&fresh_both, functions, role)?;
     Ok(SharedLayout::new(
         fresh_both,
         fresh_main,
@@ -1653,9 +1680,13 @@ fn selection(
 
 /// Apply `program` to a [`probe`] with the shared store attached, failing
 /// when SQLite refuses it.
-fn validate_shared(program: &str, functions: &[HelperFunction<String>]) -> Result<(), SchemaError> {
+fn validate_shared(
+    program: &str,
+    functions: &[HelperFunction<String>],
+    role: &str,
+) -> Result<(), SchemaError> {
     let tier = "shared store";
-    let mut probe = probe(tier)?;
+    let mut probe = probe(tier, Some(role))?;
     register_helper_functions(&mut probe, tier, functions)?;
     probe
         .batch_execute("ATTACH ':memory:' AS connetto_shared")
@@ -1689,11 +1720,9 @@ fn overlay_literals(layout: &SharedLayout) -> String {
 /// The translated documents are named as literals so the included module is
 /// all the demo's runtime needs, a `bundle()` that builds the
 /// [`connetto_core::SchemaBundle`], plus the `pub const` source documents.
-/// Each distinct copy is written once, as a function `bundle()` calls once
-/// and shares between the kinds that hold it. When the build has a local
-/// tier, `bundle()` also attaches the tier history the build read from its
-/// exports, so the device holds every generated step from the oldest
-/// exported major to the build's own major.
+/// When the build has a local tier, `bundle()` also attaches the tier history
+/// the build read from its exports, so the device holds every generated step
+/// from the oldest exported major to the build's own major.
 fn render(bundle: &SchemaBundle, cap: &str) -> String {
     let tier = match bundle.local_tier_ddl() {
         Some(tier) => {
@@ -1715,38 +1744,7 @@ fn render(bundle: &SchemaBundle, cap: &str) -> String {
     } else {
         String::new()
     };
-    let mut distinct: Vec<std::sync::Arc<ReplicaCopy>> = Vec::new();
-    let held = CallerKind::ALL.map(|kind| {
-        let copy = bundle.shared_copy(kind);
-        distinct
-            .iter()
-            .position(|seen| std::sync::Arc::ptr_eq(seen, &copy))
-            .unwrap_or_else(|| {
-                distinct.push(copy);
-                distinct.len() - 1
-            })
-    });
-    let copies = distinct
-        .iter()
-        .enumerate()
-        .map(|(index, copy)| copy_function(index, copy))
-        .collect::<String>();
-    let built = (0..distinct.len())
-        .map(|index| format!("std::sync::Arc::new(copy_{index}())"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let kinds = CallerKind::ALL.into_iter().zip(held).skip(1).fold(
-        String::new(),
-        |mut kinds, (kind, index)| {
-            use core::fmt::Write as _;
-            writeln!(
-                kinds,
-                ".with_copy(connetto_core::CallerKind::{kind:?}, std::sync::Arc::clone(&copies[{index}]))"
-            )
-            .expect("writing to a String never fails");
-            kinds
-        },
-    );
+    let replica = replica_function(bundle.replica());
     let unset = unset_settings_expression(bundle.unset_settings());
     let roles = bundle.kind_roles().map(kind_roles_call).unwrap_or_default();
     format!(
@@ -1761,20 +1759,18 @@ fn render(bundle: &SchemaBundle, cap: &str) -> String {
          pub const CAP_POLICIES: &str = {};\n\
          /// The translated local tier, when the build has one.\n\
          {tier}\n\
-         {copies}\
+         {replica}\
          /// The schema bundle this build translated from its own Postgres\n\
          /// sources. The version is the hash of exactly these contents.\n\
          #[must_use]\n\
          pub fn bundle() -> connetto_core::SchemaBundle {{\n\
-         let copies = [{built}];\n\
          connetto_core::SchemaBundle::new(\n\
              SCHEMA_SOURCE,\n\
              POLICIES_SOURCE,\n\
-             std::sync::Arc::clone(&copies[{}]),\n\
+             replica(),\n\
              LOCAL_TIER_DDL,\n\
          )\n\
          .expect(\"the build step translated this bundle\")\n\
-         {kinds}\
          .with_unset_settings({unset})\n\
          {roles}\
          {history}\n\
@@ -1783,7 +1779,6 @@ fn render(bundle: &SchemaBundle, cap: &str) -> String {
         raw_literal(bundle.schema_source()),
         raw_literal(bundle.policies_source()),
         raw_literal(cap),
-        held[0],
     )
 }
 
@@ -1802,8 +1797,8 @@ fn kind_roles_call(roles: &KindRoles) -> String {
     format!(".with_kind_roles(connetto_core::KindRoles::default(){named})\n")
 }
 
-/// The generated function `copy_<index>` that builds `copy`.
-fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
+/// The generated function `replica` that builds `copy`.
+fn replica_function(copy: &ReplicaCopy) -> String {
     let tables = copy
         .policy_tables()
         .iter()
@@ -1822,9 +1817,10 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
         )
     });
     format!(
-        "/// The replica the kinds holding copy {index} open.\n\
-         fn copy_{index}() -> connetto_core::ReplicaCopy {{\n\
+        "/// The replica a caller of every kind opens.\n\
+         fn replica() -> connetto_core::ReplicaCopy {{\n\
          const TABLES: &[&str] = {};\n\
+         const MARKERS: &[&str] = {};\n\
          const POLICY_TABLES: &[(&str, &str)] = &[{tables}];\n\
          const POLICY_VIEWS: &[&str] = {};\n\
          const SHARED_TABLES: &[&str] = {};\n\
@@ -1835,6 +1831,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
              POLICY_VIEWS.iter().copied(),\n\
          )\n\
          .with_tables(TABLES.iter().copied())\n\
+         .with_markers(MARKERS.iter().map(|&marker| marker.to_owned()))\n\
          .with_shared_tables(SHARED_TABLES.iter().copied())\n\
          .with_helper_tables([{}])\n\
          .with_connection_ddl({})\n\
@@ -1851,6 +1848,7 @@ fn copy_function(index: usize, copy: &ReplicaCopy) -> String {
          )){layout}\n\
          }}\n",
         borrowed_slice(copy.tables()),
+        borrowed_slice(copy.markers()),
         borrowed_slice(copy.policy_views()),
         borrowed_slice(copy.shared_tables()),
         helper_function_literals(copy),
@@ -1990,7 +1988,8 @@ mod tests {
     /// applied on a probe holding connetto's functions and the script's
     /// helpers, the ground truth the derivation is pinned against.
     fn sqlite_views(ddl: &str, functions: &[HelperFunction<String>]) -> Vec<String> {
-        let mut probe = probe("replica").expect("open the probe");
+        let role = KindRoles::defaults().role(CallerKind::Authenticated);
+        let mut probe = probe("replica", Some(role)).expect("open the probe");
         register_helper_functions(&mut probe, "replica", functions).expect("register the helpers");
         probe.batch_execute(ddl).expect("apply the translated DDL");
         sqlite_catalog::table
@@ -2100,7 +2099,7 @@ mod tests {
                         CREATE POLICY items_p ON items FOR ALL USING \
                         (owner = current_setting('app.user_id', true));";
         let bundle = translate::<String>(documents(&schema, policies)).expect("translates");
-        let replica_ddl = bundle.copy(CallerKind::Authenticated).replica_ddl();
+        let replica_ddl = bundle.replica().replica_ddl();
         assert!(
             replica_ddl.contains("current_bot_list"),
             "the replica DDL names the bot list function: {replica_ddl}"
@@ -2128,11 +2127,11 @@ mod tests {
         }
     }
 
-    /// A policy for one kind's role holds on that kind's copy alone, and a
-    /// policy for a role outside connetto is left out of every copy instead
+    /// A policy for one kind's role holds for a connection acting as that role
+    /// alone, and a policy for a role outside connetto admits nobody instead
     /// of refusing the build.
     #[test]
-    fn a_kind_policy_holds_on_its_copy_and_an_outside_role_policy_is_left_out() {
+    fn a_kind_policy_holds_for_its_role_and_an_outside_role_policy_is_left_out() {
         let schema = majored(
             "CREATE TABLE notes (id INT PRIMARY KEY, word_id INT NOT NULL, \
              owner_id TEXT NOT NULL, body TEXT);",
@@ -2153,10 +2152,13 @@ mod tests {
             (CallerKind::Delegated, &[][..]),
         ] {
             let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
-            conn.batch_execute(bundle.copy(kind).replica_ddl())
+            conn.batch_execute(bundle.replica().replica_ddl())
                 .expect("apply the replica DDL");
             let exemption =
                 register_replica_functions(&mut conn, "f7d8be13-2a72-5104-bd02-7a5964737a91", "*");
+            let role = KindRoles::defaults().role(kind);
+            connetto_core::schema::register_acting_role(&mut conn, Some(role))
+                .expect("act as the kind's role");
             for (id, owner) in [
                 (1, "f7d8be13-2a72-5104-bd02-7a5964737a91"),
                 (2, "515e93c6-3782-59db-96be-ad5b8cf872a5"),
@@ -2179,10 +2181,92 @@ mod tests {
                 .expect("read the view");
             assert_eq!(
                 visible, expected,
-                "the signed-in policy admits alice's row to the {kind:?} copy alone, and \
-                 support_staff's policy admitting every row reaches no copy"
+                "the signed-in policy admits alice's row to the signed-in role alone, read as \
+                 {kind:?}, and support_staff's policy admitting every row reaches no role"
             );
         }
+    }
+
+    /// The table standing for one no caller kind may read holds no row and
+    /// declares no key, so the client counts it among the translation's own
+    /// tables and not among the tables whose writes it records.
+    #[test]
+    fn a_table_no_kind_reads_is_a_helper_table() {
+        let schema = majored(
+            "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT); \
+             CREATE TABLE secrets (id INT PRIMARY KEY, token TEXT NOT NULL);",
+        );
+        let roles = format!(
+            "{ROLES}\nREVOKE ALL ON secrets \
+             FROM anon, authenticated, bot_installation, bot, delegated;"
+        );
+        let documents = Documents::new(&schema, "", &roles, READER);
+        let bundle = translate_shared::<String>(documents, &["notes"])
+            .expect("a table no kind reads translates");
+        let replica = bundle.replica();
+        let layout = replica
+            .shared_layout()
+            .expect("a shared table has a layout");
+        let unread = ("main".to_owned(), "secrets_rls".to_owned());
+        for helpers in [replica.helper_tables(), layout.helper_tables()] {
+            assert!(helpers.contains(&unread), "{helpers:?}");
+            assert!(!helpers.iter().any(|(_, name)| name.starts_with("notes")));
+        }
+    }
+
+    /// A statement under a role the deployment does not name reads and writes
+    /// nothing over an empty table, where SQLite evaluates no gate, and fails
+    /// once a row meets one.
+    #[test]
+    fn an_unknown_role_reads_and_writes_nothing() {
+        let schema = majored(
+            "CREATE TABLE notes (id INT PRIMARY KEY, word_id INT NOT NULL, \
+             owner_id TEXT NOT NULL, body TEXT);",
+        );
+        let policies = "ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
+                        CREATE POLICY notes_signed_in ON notes FOR ALL TO authenticated \
+                          USING (true);";
+        let bundle = translate::<String>(documents(&schema, policies)).expect("translates");
+        let caller = "f7d8be13-2a72-5104-bd02-7a5964737a91";
+        let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
+        let exemption = register_replica_functions(&mut conn, caller, BOT_LIST_WILDCARD);
+        conn.batch_execute(bundle.replica().replica_ddl())
+            .expect("apply the replica DDL");
+        let act_as = |conn: &mut SqliteConnection, role: &str| {
+            connetto_core::schema::register_acting_role(conn, Some(role)).expect("act as the role");
+        };
+        let insert = |conn: &mut SqliteConnection, id: i32| {
+            diesel::insert_into(notes::table)
+                .values((
+                    notes::id.eq(id),
+                    notes::word_id.eq(0),
+                    notes::owner_id.eq(caller),
+                    notes::body.eq("b"),
+                ))
+                .execute(conn)
+        };
+        let read = |conn: &mut SqliteConnection| notes::table.select(notes::id).load::<i32>(conn);
+
+        exemption.store(false, std::sync::atomic::Ordering::Relaxed);
+        act_as(&mut conn, "nobody");
+        assert_eq!(read(&mut conn).expect("the empty table reads"), [0; 0]);
+        let updated = diesel::update(notes::table)
+            .set(notes::body.eq("c"))
+            .execute(&mut conn)
+            .expect("the empty table updates");
+        assert_eq!(updated, 0);
+        let deleted = diesel::delete(notes::table)
+            .execute(&mut conn)
+            .expect("the empty table deletes");
+        assert_eq!(deleted, 0);
+        insert(&mut conn, 1).expect_err("an unknown role inserts nothing");
+
+        let signed_in = KindRoles::defaults().role(CallerKind::Authenticated);
+        act_as(&mut conn, signed_in);
+        assert_eq!(read(&mut conn).expect("the table reads"), [0; 0]);
+        insert(&mut conn, 1).expect("the signed-in role inserts");
+        act_as(&mut conn, "nobody");
+        read(&mut conn).expect_err("a stored row meets the gate");
     }
 
     /// A policy reading into a `jsonb` column holds on the replica, which
@@ -2201,7 +2285,7 @@ mod tests {
             "f7d8be13-2a72-5104-bd02-7a5964737a91",
             BOT_LIST_WILDCARD,
         );
-        conn.batch_execute(bundle.copy(CallerKind::Authenticated).replica_ddl())
+        conn.batch_execute(bundle.replica().replica_ddl())
             .expect("the replica DDL applies");
         conn.batch_execute(
             "INSERT INTO docs (id, body) VALUES \
@@ -2259,7 +2343,7 @@ mod tests {
             "f7d8be13-2a72-5104-bd02-7a5964737a91",
             BOT_LIST_WILDCARD,
         );
-        conn.batch_execute(report.bundle.copy(CallerKind::Authenticated).replica_ddl())
+        conn.batch_execute(report.bundle.replica().replica_ddl())
             .expect("the replica DDL applies");
         exemption.store(false, std::sync::atomic::Ordering::Relaxed);
         conn.batch_execute("INSERT INTO notes (id, body) VALUES (1, 'b')")
@@ -2303,7 +2387,7 @@ mod tests {
                      GRANT SELECT ON note_log TO anon, authenticated, bot_installation, bot, delegated;";
         let bundle = translate::<String>(Documents::new(&schema, "", roles, READER))
             .expect("a wide derived write translates");
-        let copy = bundle.copy(CallerKind::Authenticated);
+        let copy = bundle.replica();
         let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
         conn.set_limit(
             diesel::sqlite::SqliteLimit::FunctionArg,
@@ -2339,8 +2423,7 @@ mod tests {
             KindRoles::defaults(),
             UnsetSettings::ALWAYS_BOUND,
         )
-        .expect("the demo deployment's description holds")
-        .with_acting_role(KindRoles::defaults().role(CallerKind::Authenticated));
+        .expect("the demo deployment's description holds");
         // The demo's policies read core's `team_members`.
         let core = connetto_schema_source::schema().expect("connetto-schema's core");
         let schema = format!("{core}\n{}", connetto_demo_deployment::SCHEMA_SQL);
@@ -2381,8 +2464,7 @@ mod tests {
         }
     }
 
-    /// The one copy a render test bundle's kinds hold unless a test gives one
-    /// kind another.
+    /// The replica a render test bundle holds.
     fn orders_copy() -> ReplicaCopy {
         ReplicaCopy::new(
             "CREATE TABLE orders_rls (id INTEGER);",
@@ -2429,52 +2511,6 @@ mod tests {
             source.contains("LOCAL_TIER_DDL: Option<&str> = None"),
             "the tier is an Option even when the build has none"
         );
-    }
-
-    /// Each distinct copy is written once, and every kind holding it shares
-    /// the one value `bundle()` builds from it.
-    #[test]
-    fn render_writes_each_distinct_copy_once() {
-        let anonymous = ReplicaCopy::new(
-            "CREATE TABLE orders_rls (id INTEGER, anonymous INTEGER);",
-            [("orders", "orders_rls")],
-            ["orders"],
-        );
-        let bundle = SchemaBundle::new(
-            majored("CREATE TABLE orders (id INT);"),
-            "",
-            orders_copy(),
-            None::<&str>,
-        )
-        .expect("the source declares major 1")
-        .with_copy(CallerKind::Anon, anonymous.clone());
-        let source = render(&bundle, "");
-        assert_eq!(
-            source.matches("-> connetto_core::ReplicaCopy {").count(),
-            2,
-            "two distinct copies, two functions: {source}"
-        );
-        assert_eq!(
-            source
-                .matches(&raw_literal(orders_copy().replica_ddl()))
-                .count(),
-            1,
-            "the copy four kinds share is written once: {source}"
-        );
-        assert!(source.contains(&raw_literal(anonymous.replica_ddl())));
-        for kind in [
-            CallerKind::Authenticated,
-            CallerKind::BotInstallation,
-            CallerKind::Bot,
-            CallerKind::Delegated,
-        ] {
-            assert!(
-                source.contains(&format!(
-                    ".with_copy(connetto_core::CallerKind::{kind:?}, std::sync::Arc::clone(&copies[1]))"
-                )),
-                "{kind:?} shares the second copy: {source}"
-            );
-        }
     }
 
     /// The tier const is an `Option` with a tier too, so its type does not
@@ -2597,12 +2633,10 @@ mod tests {
             &["notes", "papers", "tags"],
         )
         .expect("every caller-dependent table translates shared");
-        for kind in CallerKind::ALL {
-            assert_eq!(
-                bundle.copy(kind).shared_tables(),
-                ["notes", "papers", "tags"]
-            );
-        }
+        assert_eq!(
+            bundle.replica().shared_tables(),
+            ["notes", "papers", "tags"]
+        );
     }
 
     /// A name the synced schema does not declare is refused rather than
@@ -2635,21 +2669,20 @@ mod tests {
             translate::<String>(documents(&majored(with), "")).expect("translates with references");
         let plain = translate::<String>(documents(&majored(without), ""))
             .expect("translates without references");
-        for kind in CallerKind::ALL {
-            assert_eq!(
-                bundle.copy(kind).replica_ddl(),
-                plain.copy(kind).replica_ddl()
-            );
-        }
+        assert_eq!(
+            bundle.replica().replica_ddl(),
+            plain.replica().replica_ddl()
+        );
         assert!(bundle.schema_source().contains("REFERENCES folders(id)"));
         assert!(bundle.schema_source().contains("REFERENCES notes(id)"));
     }
 
-    /// Every kind's copy names, for its own role, the columns it may insert
-    /// where that is not every column, a role allowed no column with an empty
-    /// list, and leaves out a table its role may insert every column of.
+    /// The one replica names, for each of the five kind roles, the columns it
+    /// may insert where that is not every column, a role allowed no column
+    /// with an empty list, and leaves out a table a role may insert every
+    /// column of.
     #[test]
-    fn each_kind_copy_names_the_columns_its_role_may_insert() {
+    fn the_replica_names_the_columns_each_role_may_insert() {
         let roles = format!(
             "{ROLES}\nREVOKE INSERT ON stamped FROM anon, authenticated, bot_installation, bot, delegated;\n\
              GRANT INSERT (id, label) ON stamped TO authenticated, bot_installation, bot, delegated;"
@@ -2665,6 +2698,12 @@ mod tests {
             READER,
         ))
         .expect("the schema translates");
+        let replica = bundle.replica();
+        assert_eq!(
+            replica.insert_column_entries().len(),
+            CallerKind::ALL.len(),
+            "one entry for each role"
+        );
         let kind_roles = KindRoles::default();
         for kind in CallerKind::ALL {
             let role = kind_roles.role(kind);
@@ -2673,7 +2712,7 @@ mod tests {
             } else {
                 &["id", "label"]
             };
-            let named: Vec<(&str, &[String])> = bundle.copy(kind).insert_columns(role).collect();
+            let named: Vec<(&str, &[String])> = replica.insert_columns(role).collect();
             assert_eq!(named.len(), 1, "{kind:?} names one table: {named:?}");
             assert_eq!(named[0].0, "stamped", "{kind:?}");
             assert_eq!(named[0].1, granted, "{kind:?}");
@@ -2737,7 +2776,7 @@ mod tests {
         ] {
             let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
             let exemption = register_replica_functions(&mut conn, caller, BOT_LIST_WILDCARD);
-            conn.batch_execute(bundle.copy(CallerKind::Authenticated).replica_ddl())
+            conn.batch_execute(bundle.replica().replica_ddl())
                 .expect("the replica DDL applies");
             conn.batch_execute(
                 "INSERT INTO owned (id, owner, public) VALUES \
@@ -2816,7 +2855,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000001",
             BOT_LIST_WILDCARD,
         );
-        conn.batch_execute(bundle.copy(CallerKind::Authenticated).replica_ddl())
+        conn.batch_execute(bundle.replica().replica_ddl())
             .expect("the replica DDL applies");
         conn.batch_execute(
             "INSERT INTO opened (id, owner, public, installation_namespace_id, installation_id, \
@@ -2948,7 +2987,7 @@ mod tests {
         .expect("emits");
         let bundle = translate::<String>(Documents::new(&schema_sql, policies_sql, ROLES, READER))
             .expect("translates");
-        let helpers = bundle.copy(CallerKind::Authenticated).helper_functions();
+        let helpers = bundle.replica().helper_functions();
         assert!(
             helpers.iter().any(|helper| helper.name == "is_public"),
             "the copy carries the helper the policy calls: {helpers:?}"
@@ -3375,7 +3414,7 @@ mod tests {
             documents(&schema, "").with_core("CREATE TABLE core (id INT PRIMARY KEY)"),
         )
         .expect("the documents translate");
-        let tables = bundle.copy(CallerKind::Authenticated).tables();
+        let tables = bundle.replica().tables();
         for name in ["core", "notes"] {
             assert!(tables.iter().any(|table| table == name), "{tables:?}");
         }
@@ -3788,10 +3827,7 @@ mod tests {
         let documents = documents(&schema, "");
         let bundle = translate_shared::<String>(documents, &["entries"])
             .expect("a shared derived table translates");
-        let layout = bundle
-            .copy(CallerKind::Authenticated)
-            .shared_layout()
-            .expect("the shared layout");
+        let layout = bundle.replica().shared_layout().expect("the shared layout");
         let overlays = layout.overlays();
         assert_eq!(overlays.len(), 1);
         assert_eq!(overlays[0].logical(), "entries");
@@ -3932,7 +3968,8 @@ mod tests {
             },
         )
         .expect("register the derived write function");
-        connetto_core::schema::register_replica_functions(conn)
+        let role = KindRoles::defaults().role(CallerKind::Authenticated);
+        connetto_core::schema::register_replica_functions(conn, Some(role))
             .expect("register the replica functions");
         exemption
     }
@@ -3966,7 +4003,7 @@ mod tests {
         use diesel::JoinOnDsl as _;
         let bundle = shared_consumer_bundle();
         let layout = bundle
-            .copy(CallerKind::Authenticated)
+            .replica()
             .shared_layout()
             .expect("the build shares a table");
         let mut conn = conn_with_shared(":memory:");
@@ -4000,7 +4037,7 @@ mod tests {
     fn a_reopen_with_a_fresh_main_keeps_the_shared_file() {
         let bundle = shared_consumer_bundle();
         let layout = bundle
-            .copy(CallerKind::Authenticated)
+            .replica()
             .shared_layout()
             .expect("the build shares a table");
         let shared = temp_file("shared.db");
@@ -4065,7 +4102,7 @@ mod tests {
     fn a_reopen_recreates_the_shared_readers() {
         let bundle = shared_consumer_bundle();
         let layout = bundle
-            .copy(CallerKind::Authenticated)
+            .replica()
             .shared_layout()
             .expect("the build shares a table");
         let shared = temp_file("shared-reopen.db");

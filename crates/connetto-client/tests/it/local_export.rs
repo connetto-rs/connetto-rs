@@ -58,7 +58,7 @@ fn translated_helper_rows_stay_out_of_export() {
     use diesel::connection::SimpleConnection as _;
     let bundle = super::support::helper_bundle();
     let helper = bundle
-        .copy(connetto_core::auth::CallerKind::Anon)
+        .replica()
         .helper_tables()
         .iter()
         .find(|(schema, name)| schema == "main" && name == "effects_pg2sqlite_reentries")

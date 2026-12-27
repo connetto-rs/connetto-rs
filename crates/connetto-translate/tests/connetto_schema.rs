@@ -1,6 +1,6 @@
 //! The replica translation of connetto-schema, its core and the connetto layer.
 
-use connetto_core::{CallerKind, auth::UnsetSettings};
+use connetto_core::auth::UnsetSettings;
 use connetto_translate::{Documents, translate};
 
 /// The login the server reads as, holding every caller kind's role.
@@ -21,19 +21,18 @@ fn the_core_and_the_layer_translate_without_their_seed_rows() {
     let documents = Documents::new(&schema, "", &roles, "connetto_reader")
         .with_unset_settings(UnsetSettings::ALWAYS_BOUND);
     let bundle = translate::<String>(documents).expect("connetto-schema translates");
-    for kind in CallerKind::ALL {
-        let ddl = bundle.copy(kind).replica_ddl();
-        let seeds: Vec<&str> = ddl
-            .lines()
-            .filter(|line| {
-                line.starts_with("INSERT INTO") && !line.starts_with("INSERT INTO pg2sqlite_")
-            })
-            .collect();
-        assert!(
-            seeds.is_empty(),
-            "the {kind:?} replica seeds rows the server owns: {seeds:#?}"
-        );
-    }
+    let seeds: Vec<&str> = bundle
+        .replica()
+        .replica_ddl()
+        .lines()
+        .filter(|line| {
+            line.starts_with("INSERT INTO") && !line.starts_with("INSERT INTO pg2sqlite_")
+        })
+        .collect();
+    assert!(
+        seeds.is_empty(),
+        "the replica seeds rows the server owns: {seeds:#?}"
+    );
 }
 
 #[test]
@@ -59,7 +58,7 @@ fn a_deployment_over_core_holds_the_core_tables_its_policies_read() {
         .with_unset_settings(UnsetSettings::ALWAYS_BOUND)
         .with_core(&core);
     let bundle = translate::<String>(documents).expect("the deployment translates over core");
-    let ddl = bundle.copy(CallerKind::Authenticated).replica_ddl();
+    let ddl = bundle.replica().replica_ddl();
     for table in ["notes", "team_members"] {
         assert!(ddl.contains(table), "the replica holds {table}");
     }

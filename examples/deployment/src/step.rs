@@ -25,9 +25,3 @@ pub const CLIENT_BUILDS: [ClientBuild; 2] = [
         shared: &[],
     },
 ];
-
-/// The tables whose warnings the deployment accepts, each with its reason.
-pub const ACKNOWLEDGED_TABLES: [(&str, &str); 1] = [(
-    "team_notes",
-    "team notes belong to signed-in team members, an anonymous caller reads none",
-)];
