@@ -322,6 +322,68 @@ async fn a_column_the_kind_may_not_insert_lands_only_at_its_default() {
     );
 }
 
+/// A table whose `kind`, declared ahead of `label`, SQLite computes.
+const KINDED_DDL: &str = "CREATE TABLE kinded (id INTEGER PRIMARY KEY, \
+                          kind TEXT NOT NULL GENERATED ALWAYS AS ('ownable') STORED, \
+                          label TEXT NOT NULL);";
+
+/// The receiver's `kinded`, open to every person.
+const KINDED_SCHEMA: &str = "-- connetto:major 1\n \
+                             CREATE TABLE kinded (id INTEGER PRIMARY KEY, \
+                             kind TEXT NOT NULL GENERATED ALWAYS AS ('ownable') STORED, \
+                             label TEXT NOT NULL); \
+                             ALTER TABLE kinded ENABLE ROW LEVEL SECURITY;";
+
+/// Every person reads and writes every `kinded` row.
+const KINDED_POLICIES: &str =
+    "CREATE POLICY kinded_open ON kinded FOR ALL USING (true) WITH CHECK (true);";
+
+/// A capture carries no generated column, so a peer insert lays its values
+/// over the columns after one in their own order and the receiver computes
+/// the generated value again.
+#[tokio::test]
+async fn a_generated_column_the_capture_leaves_out_is_computed_again() {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        id: i64,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        kind: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        label: String,
+    }
+    let [body] = captured(
+        KINDED_DDL,
+        [&|conn| {
+            diesel::sql_query("INSERT INTO kinded (id, label) VALUES (1, 'one')")
+                .execute(conn.conn())
+                .expect("insert the kinded row");
+        }],
+    )
+    .await;
+    let (mut recv, _) = receiver(KINDED_SCHEMA, KINDED_POLICIES).await;
+
+    let out = recv
+        .apply_peer_entry(
+            &author("author-a", "peer-anna", Some("*")),
+            &manifest(7, &body),
+            &body,
+        )
+        .expect("apply the entry");
+    assert!(
+        matches!(out, PeerApplyOutcome::Applied { .. }),
+        "the insert should land, it {out:?}"
+    );
+    let rows: Vec<(i64, String, String)> =
+        diesel::sql_query("SELECT id, kind, label FROM kinded ORDER BY id")
+            .load::<Row>(recv.conn())
+            .expect("read the kinded rows")
+            .into_iter()
+            .map(|row| (row.id, row.kind, row.label))
+            .collect();
+    assert_eq!(rows, vec![(1, "ownable".to_owned(), "one".to_owned())]);
+}
+
 /// A bot author is held to the bot list its certificate carries, and a
 /// certificate that carries none fails closed.
 #[tokio::test]

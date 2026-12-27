@@ -85,17 +85,17 @@ impl Running {
                 roles,
                 FIXTURE_READER,
             ),
-            "orders",
+            &["orders", "keep"],
         )
         .await
     }
 
-    /// A server of `documents` taking writes to the table `writable`.
+    /// A server of `documents` taking writes to the tables `writable`.
     pub(super) async fn start_serving(
         fixture: &Fixture,
         interval: Option<Duration>,
         documents: connetto_translate::Documents<'_>,
-        writable: &str,
+        writable: &[&str],
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address").to_string();
@@ -118,7 +118,14 @@ impl Running {
         .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
         .slot(SLOT)
         .publication(PUBLICATION)
-        .writable(RuntimeWritableCatalog::builder().writable(writable).build())
+        .writable(
+            writable
+                .iter()
+                .fold(RuntimeWritableCatalog::builder(), |catalog, table| {
+                    catalog.writable(*table)
+                })
+                .build(),
+        )
         .oidc_providers(vec![OidcProvider::Generic(
             OidcProviderConfig::new(
                 MOCK_OAUTH_PROVIDER,

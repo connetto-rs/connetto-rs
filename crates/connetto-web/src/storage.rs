@@ -23,7 +23,6 @@
 //! seam, which does not exist yet. The primitives here are complete and
 //! independently usable, and the ordering they encode is documented on each.
 
-use connetto_client::cipher::cipher_url;
 use connetto_core::traits::ReplicaKeyStore;
 use connetto_file_client::{BrowserStore, BrowserStoreError};
 use indexed_db_futures::database::Database as IdbDatabase;
@@ -211,14 +210,13 @@ impl ReplicaStorage {
 
     /// The database URL that opens `name` in this backend.
     ///
-    /// Always the codec shim over this backend's VFS, named explicitly, because
-    /// the codec intercepts as a VFS layer: a bare name would open the real VFS
-    /// with no codec in the stack and `PRAGMA key` would have nothing to talk to.
-    /// Both backends are covered, so the OPFS-unavailable fallback stays
-    /// encrypted too.
+    /// The VFS is named explicitly rather than left to SQLite's default, so a
+    /// database always opens in the backend this storage manages. The page codec
+    /// lives in SQLite's pager, so a plaintext and an encrypted database open
+    /// under the same URL and only the key tells them apart.
     #[must_use]
     pub fn db_url(&self, name: &str) -> String {
-        cipher_url(name, self.vfs_name())
+        format!("file:{name}?vfs={}", self.vfs_name())
     }
 
     /// Delete the database `name` and any journal or WAL sidecar it left, by
@@ -229,7 +227,7 @@ impl ReplicaStorage {
     /// bookkeeping by name, so a second live handle trips a `debug_assert` rather
     /// than reporting an error. Dropping is enough and needs no await: the
     /// sahpool sync access handle is released synchronously when the connection
-    /// drops, with the codec shim in the stack.
+    /// drops.
     ///
     /// A name that is not in the pool is not an error, so the call is idempotent.
     ///

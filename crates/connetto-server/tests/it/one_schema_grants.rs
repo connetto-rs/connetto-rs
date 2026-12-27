@@ -170,7 +170,7 @@ impl Deployment {
                 .with_kind_roles(kind_roles);
         let bundle = connetto_test_harness::bundle(documents);
         Self {
-            server: Running::start_serving(fixture, None, documents, "parts").await,
+            server: Running::start_serving(fixture, None, documents, &["parts"]).await,
             schema: SyncSchema::new(bundle),
         }
     }
