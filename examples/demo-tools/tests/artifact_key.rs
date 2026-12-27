@@ -40,7 +40,11 @@ fn artifact() -> Vec<u8> {
 #[tokio::test]
 async fn every_build_gets_its_artifact() {
     let artifact = artifact();
-    let release = release(&["demo-support", "wasm-smoke"], artifact.clone()).await;
+    let release = release(
+        &["demo-support", "wasm-smoke", "one-schema"],
+        artifact.clone(),
+    )
+    .await;
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let directory = scratch.path().join("artifacts");
     let written = fetch(&release, &directory).await.expect("fetches");
@@ -55,7 +59,7 @@ async fn every_build_gets_its_artifact() {
 
 #[tokio::test]
 async fn a_key_without_every_artifact_writes_nothing() {
-    let release = release(&["demo-support"], artifact()).await;
+    let release = release(&["demo-support", "one-schema"], artifact()).await;
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let refused = fetch(&release, scratch.path())
         .await
@@ -95,7 +99,11 @@ fn the_server_refuses_to_boot_on_another_key() {
 
 #[tokio::test]
 async fn an_artifact_of_another_key_is_refused() {
-    let release = release(&["demo-support", "wasm-smoke"], artifact_of_another_key()).await;
+    let release = release(
+        &["demo-support", "wasm-smoke", "one-schema"],
+        artifact_of_another_key(),
+    )
+    .await;
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let refused = fetch(&release, scratch.path())
         .await
