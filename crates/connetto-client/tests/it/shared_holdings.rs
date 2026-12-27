@@ -3,6 +3,8 @@
 //! unsent writes, as the shared columns of the Part B state table say.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use connetto_client::{
     ClientBuilder, ClientEvent, ConnettoConnection, DataDir, MemoryRefreshStore, SyncSchema,
@@ -13,6 +15,7 @@ use connetto_core::messages::{
 use connetto_server::LoopbackTransport;
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
+use diesel::sqlite::BusyDecision;
 
 use super::holdings::{Patch, Session, held, holdings, inserts};
 use super::support::SharedKeys;
@@ -486,4 +489,104 @@ async fn a_tidy_takes_a_shared_row_only_once_no_identity_holds_it() {
 struct Id {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     id: i64,
+}
+
+/// Have `other` hold the store's write lock until `session` waits for it.
+/// The flag says whether it waited.
+fn locked_by(session: &mut Session, mut other: Session) -> Arc<AtomicBool> {
+    write(&mut other.conn, "BEGIN IMMEDIATE");
+    let waited = Arc::new(AtomicBool::new(false));
+    let released = Arc::clone(&waited);
+    session.conn.conn().on_busy(move |_| {
+        if !released.swap(true, Ordering::Relaxed) {
+            write(&mut other.conn, "COMMIT");
+        }
+        BusyDecision::Retry
+    });
+    waited
+}
+
+/// Two identities on one store, the first holding a tag through `a`.
+async fn two_identities(directory: &std::path::Path) -> (Session, Session) {
+    let keys = SharedKeys::default();
+    let mut alice = identity(directory, &keys, "alice").await;
+    let bob = identity(directory, &keys, "bob").await;
+    alice.holding("a", TAGS, "tags", &[1]).await;
+    (alice, bob)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsubscribe_waits_for_another_identitys_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut alice, bob) = Box::pin(two_identities(directory.path())).await;
+    let waited = locked_by(&mut alice, bob);
+    alice.conn.unsubscribe("a").await.unwrap();
+    assert!(waited.load(Ordering::Relaxed));
+    assert!(store(&mut alice.conn).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_end_waits_for_another_identitys_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut alice, bob) = Box::pin(two_identities(directory.path())).await;
+    alice.conn.subscribe("t", TERM).await.unwrap();
+    alice.membership(&["t"]).await;
+    alice
+        .snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    let waited = locked_by(&mut alice, bob);
+    alice.membership_closed().await;
+    assert!(waited.load(Ordering::Relaxed));
+    assert_eq!(
+        store(&mut alice.conn),
+        stored(&[("alice", "a", "tags", &[1])])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resync_waits_for_another_identitys_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut alice, bob) = Box::pin(two_identities(directory.path())).await;
+    let waited = locked_by(&mut alice, bob);
+    alice
+        .resync("a", FullResyncReason::CursorOutsideRetention)
+        .await;
+    assert!(waited.load(Ordering::Relaxed));
+    assert!(store(&mut alice.conn).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_waits_for_another_identitys_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut alice, bob) = Box::pin(two_identities(directory.path())).await;
+    write(
+        &mut alice.conn,
+        "UPDATE tags SET label = 'refused' WHERE id = 1",
+    );
+    let seq = alice.conn.push().await.unwrap().expect("a write");
+    let waited = locked_by(&mut alice, bob);
+    answer(&mut alice, seq, false).await;
+    assert!(waited.load(Ordering::Relaxed));
+    assert_eq!(
+        store(&mut alice.conn),
+        stored(&[("alice", "a", "tags", &[1])])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_reading_the_store_first_waits_for_another_identitys_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut alice, bob) = Box::pin(two_identities(directory.path())).await;
+    let waited = locked_by(&mut alice, bob);
+    alice
+        .conn
+        .write(|db| {
+            let id = diesel::dsl::sql::<diesel::sql_types::BigInt>("SELECT max(id) FROM tags")
+                .get_result::<i64>(db)?;
+            diesel::sql_query("UPDATE tags SET label = 'mine' WHERE id = ?")
+                .bind::<diesel::sql_types::BigInt, _>(id)
+                .execute(db)
+        })
+        .unwrap();
+    assert!(waited.load(Ordering::Relaxed));
 }
