@@ -743,12 +743,17 @@ fn peer_target(
     table: &str,
 ) -> Result<Target, ClientError> {
     let mut target = view_target(conn, backing.schema, table)?;
-    let generated = generated_columns(conn, backing.schema, backing.table)?;
+    let generated: Vec<ColumnRow> = diesel::sql_query(
+        "SELECT name, 0 AS pk FROM pragma_table_xinfo(?, ?) WHERE hidden IN (2, 3)",
+    )
+    .bind::<Text, _>(backing.table)
+    .bind::<Text, _>(backing.schema)
+    .load(conn)?;
     if !generated.is_empty() {
         target.shape.columns.retain(|column| {
             !generated
                 .iter()
-                .any(|computed| computed.eq_ignore_ascii_case(column))
+                .any(|computed| computed.name.eq_ignore_ascii_case(column))
         });
         target.shape.pk.truncate(target.shape.columns.len());
     }
@@ -870,29 +875,6 @@ impl<'a> ViewWrite<'a> {
             })
             .collect()
     }
-}
-
-/// The columns of `table` in `schema` that SQLite computes.
-#[cfg(feature = "peer")]
-fn generated_columns(
-    conn: &mut SqliteConnection,
-    schema: &str,
-    table: &str,
-) -> Result<Vec<String>, ClientError> {
-    #[derive(diesel::QueryableByName)]
-    struct Name {
-        #[diesel(sql_type = Text)]
-        name: String,
-    }
-    Ok(
-        diesel::sql_query("SELECT name FROM pragma_table_xinfo(?, ?) WHERE hidden IN (2, 3)")
-            .bind::<Text, _>(table)
-            .bind::<Text, _>(schema)
-            .load::<Name>(conn)?
-            .into_iter()
-            .map(|row| row.name)
-            .collect(),
-    )
 }
 
 /// Write through the policy view and verify the resulting backing row.
@@ -1292,6 +1274,47 @@ mod tests {
             read_notes(native, "main"),
             read_notes(shared, "connetto_shared"),
             "the shared replay must land the rows the native apply lands"
+        );
+    }
+
+    /// A retraction whose table the store no longer declares fails, so the
+    /// caller never counts its row as put back.
+    #[cfg(feature = "peer")]
+    #[test]
+    fn peer_undo_on_a_table_the_store_lacks_is_an_error() {
+        let mut author = new_conn();
+        author
+            .batch_execute(&format!("CREATE TABLE notes {NOTES}"))
+            .expect("declare the notes");
+        let mut session = author.create_session().expect("capture session");
+        session.attach_all().expect("capture notes");
+        author
+            .batch_execute("INSERT INTO notes VALUES (1, 'one', 'first')")
+            .expect("insert a note");
+        let changeset = session.changeset().expect("captured insert");
+        drop(session);
+        let ParsedDiffSet::Changeset(parsed) =
+            ParsedDiffSet::parse(&changeset).expect("parse the insert")
+        else {
+            panic!("expected a changeset");
+        };
+        let operation = parsed.iter().next().expect("one insert");
+        let backing = Backing {
+            schema: "main",
+            table: "notes",
+            shared_write: None,
+        };
+        let err = undo_peer_op(
+            &mut new_conn(),
+            &Refusals::new(pg2sqlite_runtime::statement_refusals::StatementRefusals::default()),
+            "notes",
+            backing,
+            &operation,
+        )
+        .expect_err("the store declares no notes");
+        assert!(
+            err.to_string().contains("notes"),
+            "the error names it: {err}"
         );
     }
 
