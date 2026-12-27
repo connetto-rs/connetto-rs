@@ -2090,6 +2090,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "connetto-sqlite-proof"
+version = "0.0.0"
+dependencies = [
+ "connetto-client",
+ "connetto-core",
+ "connetto-test-harness",
+ "diesel",
+ "libsqlite3-sys",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "connetto-tauri-page"
 version = "0.0.0"
 dependencies = [

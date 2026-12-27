@@ -280,6 +280,45 @@ async fn a_schema_calling_a_wider_function_widens_the_ceiling_to_that_call() {
     assert_eq!(body, r#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#);
 }
 
+/// The replica and its attached databases are opened through a URI, where these
+/// characters have a meaning of their own.
+#[tokio::test]
+async fn a_directory_name_with_uri_characters_opens_as_written() {
+    let parent = tempdir().expect("tempdir");
+    let data = parent.path().join("50%25 #1");
+    std::fs::create_dir(&data).expect("create the data directory");
+    let credential = credential();
+    let name = credential.replica_name().to_owned();
+    let store = super::support::key_store(&credential).await;
+    let mut conn = ClientBuilder::new(
+        super::support::bundle(DDL),
+        super::support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(credential)
+    .durable(
+        DataDir::new(data.clone()),
+        store,
+        MemoryRefreshStore::default(),
+    )
+    .open_driven()
+    .await
+    .expect("open");
+    assert!(data.join(&name).exists(), "the replica");
+
+    let attached = data.join("attached");
+    attach_in_window(
+        conn.conn(),
+        attached.to_str().expect("utf-8 path"),
+        "attached",
+        AttachPermits::CreateAndWrite,
+    )
+    .expect("attach");
+    conn.conn()
+        .batch_execute("CREATE TABLE attached.rows (id INTEGER PRIMARY KEY)")
+        .expect("write the attached database");
+    assert!(attached.exists(), "the attached database");
+}
+
 #[tokio::test]
 async fn a_window_without_the_create_permit_refuses_a_missing_file() {
     let dir = tempdir().expect("tempdir");

@@ -110,8 +110,7 @@ pub(crate) fn depart_alone(
     };
     let replica = replica.filter(|(path, _)| path.exists());
     let opened = replica.map_or(Ok(":memory:"), |(path, _)| utf8(path))?;
-    let mut db =
-        SqliteConnection::establish(opened).map_err(|err| ClientError::Connect(err.to_string()))?;
+    let mut db = crate::harden::establish(opened)?;
     if let Some((_, key)) = replica {
         crate::cipher::unlock(&mut db, key)?;
     }

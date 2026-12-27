@@ -171,6 +171,7 @@ mod shared_store;
 mod shared_teardown;
 mod shared_writes;
 
+mod sql_capabilities;
 mod sql_functions;
 
 mod standalone;

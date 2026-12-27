@@ -223,8 +223,7 @@ pub(crate) fn migrate_alone(
     from: Major,
     function_args: usize,
 ) -> Result<(), ClientError> {
-    let mut tier =
-        SqliteConnection::establish(path).map_err(|e| ClientError::Connect(e.to_string()))?;
+    let mut tier = harden::establish(path)?;
     if let Some(key) = key {
         cipher::unlock(&mut tier, key)?;
     }
