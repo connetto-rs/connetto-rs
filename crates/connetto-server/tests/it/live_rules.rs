@@ -113,7 +113,12 @@ impl Running {
         .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
         .slot(SLOT)
         .publication(PUBLICATION)
-        .writable(RuntimeWritableCatalog::builder().writable("orders").build())
+        .writable(
+            RuntimeWritableCatalog::builder()
+                .writable("orders")
+                .writable("keep")
+                .build(),
+        )
         .oidc_providers(vec![OidcProvider::Generic(
             OidcProviderConfig::new(
                 MOCK_OAUTH_PROVIDER,
