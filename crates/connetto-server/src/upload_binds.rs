@@ -11,7 +11,7 @@ use sql_traits::prelude::DataTypeLike as _;
 use sqlite_diff_rs::{Adapter, Binder, DefaultBinder, Value};
 use subql::backend::{Postgres, ScalarFamily};
 use subql::patchset::{PgAdapter, bind_as};
-use subql::{ColumnLike as _, DatabaseLike, PgDieselDatabase, TableLike as _, catalog_helpers};
+use subql::{ColumnLike as _, PgDieselDatabase, catalog_helpers};
 
 use crate::materializer::MaterializerError;
 
@@ -40,38 +40,39 @@ impl<'db> UploadBinds<'db> {
         Ok(Self { catalog, native })
     }
 
-    /// `value` bound for the column of `table` named `column`.
+    /// The name of the column at `ordinal` of `table` beside its bind of
+    /// `value`.
     ///
     /// # Errors
     ///
-    /// When the catalog has no such column, or the value is not in the
-    /// replica's form of the column's type.
-    pub(crate) fn bind_named<'value>(
-        &self,
-        table: &str,
-        column: &str,
-        value: &'value Value<String, Vec<u8>>,
-    ) -> QueryResult<UploadBind<'value>> {
-        let ordinal = catalog_helpers::table_id::<Postgres>(self.catalog, table)
-            .and_then(|table| catalog_helpers::column_id::<Postgres>(self.catalog, table, column))
-            .ok_or_else(|| {
-                diesel::result::Error::QueryBuilderError(
-                    format!("the catalog has no column {column} on table {table}").into(),
-                )
-            })?;
-        self.bind(table, usize::from(ordinal), value)
-    }
-
-    /// The declared type of the column at `ordinal` of `table`.
-    fn declared(
-        &self,
+    /// When the value is not in the replica's form of the column's type.
+    pub(crate) fn column<'value>(
+        &'value self,
         table: &str,
         ordinal: usize,
-    ) -> Option<&'db <PgDieselDatabase as DatabaseLike>::DataType> {
-        let table_id = catalog_helpers::table_id::<Postgres>(self.catalog, table)?;
-        let table = self.catalog.table_by_id(usize::try_from(table_id).ok()?)?;
-        let column = table.column_by_id(ordinal, self.catalog).ok()??;
-        Some(column.data_type(self.catalog))
+        value: &'value Value<String, Vec<u8>>,
+    ) -> QueryResult<(&'value str, UploadBind<'value>)> {
+        let name = Adapter::<Pg, String, Vec<u8>>::column_name(self, table, ordinal);
+        Ok((name, self.bind(table, ordinal, value)?))
+    }
+
+    /// [`Self::column`] for the column of `table` named `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`MaterializerError::Catalog`] when the catalog has no such column, and
+    /// [`MaterializerError::Apply`] when the value is not in the replica's form
+    /// of the column's type.
+    pub(crate) fn column_named<'value>(
+        &'value self,
+        table: &str,
+        name: &str,
+        value: &'value Value<String, Vec<u8>>,
+    ) -> Result<(&'value str, UploadBind<'value>), MaterializerError> {
+        let ordinal = catalog_helpers::table_id::<Postgres>(self.catalog, table)
+            .and_then(|table| catalog_helpers::column_id::<Postgres>(self.catalog, table, name))
+            .ok_or_else(|| MaterializerError::Catalog(format!("no column {table}.{name}")))?;
+        Ok(self.column(table, usize::from(ordinal), value)?)
     }
 
     /// `value` read as the base type of the domain at `ordinal` of `table` and
@@ -90,10 +91,14 @@ impl<'db> UploadBinds<'db> {
         S: AsRef<str> + Sync,
         B: AsRef<[u8]> + Sync,
     {
-        let declared = self.declared(table, ordinal)?;
+        let table = catalog_helpers::table_id::<Postgres>(self.catalog, table)?;
+        let declared = catalog_helpers::table_columns(self.catalog, table)
+            .ok()?
+            .nth(ordinal)?
+            .data_type(self.catalog);
         let base = declared.base_type(self.catalog)?;
-        let family = catalog_helpers::classify_scalar_kind::<Postgres>(&base.name(self.catalog))?
-            .family()?;
+        let family = catalog_helpers::classify_scalar_kind::<Postgres>(&base.name(self.catalog))
+            .and_then(|kind| kind.family())?;
         let value: UploadBind<'value> = match (family, value) {
             (ScalarFamily::Bool, Value::Integer(flag)) => {
                 bind_as::<diesel::sql_types::Bool, bool>(*flag != 0)

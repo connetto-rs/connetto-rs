@@ -77,7 +77,7 @@ use crate::catalog_shapes::CatalogShapes;
 use crate::drift::{RefusedSet, weakens_identity};
 use crate::kind_grants::NotGranted;
 use crate::reexec::ReadBudget;
-use crate::upload_binds::{MatchingRows, UploadBind, UploadBinds};
+use crate::upload_binds::{MatchingRows, UploadBinds};
 
 use crate::oplog::ChangeRecord;
 
@@ -3711,16 +3711,13 @@ pub(crate) async fn probe_conflict_pg(
     binds: &UploadBinds<'_>,
     conn: &mut AsyncPgConnection,
 ) -> Result<ConflictProbe, MaterializerError> {
-    let mut columns = key_binds(
-        binds,
-        &conflict.table,
-        &conflict.pk_columns,
-        &conflict.pk_values,
-    )?;
-    columns.push((
-        &conflict.version_column,
-        binds.bind_named(&conflict.table, &conflict.version_column, &conflict.basis)?,
-    ));
+    let columns = conflict
+        .pk_columns
+        .iter()
+        .zip(&conflict.pk_values)
+        .chain([(&conflict.version_column, &conflict.basis)])
+        .map(|(column, value)| binds.column_named(&conflict.table, column, value))
+        .collect::<Result<_, _>>()?;
     let query = MatchingRows::exists(&conflict.table, columns);
     if diesel_async::RunQueryDsl::get_result::<bool>(query, conn).await? {
         return Ok(ConflictProbe::Clear);
@@ -3728,20 +3725,6 @@ pub(crate) async fn probe_conflict_pg(
     Ok(ConflictProbe::Stale(
         read_current_row_pg(conflict, binds, conn).await?,
     ))
-}
-
-/// Each of `pk_columns` of `table` beside the bind of its value.
-fn key_binds<'key>(
-    binds: &UploadBinds<'_>,
-    table: &str,
-    pk_columns: &'key [String],
-    pk_values: &'key [WireValue],
-) -> diesel::QueryResult<Vec<(&'key str, UploadBind<'key>)>> {
-    pk_columns
-        .iter()
-        .zip(pk_values)
-        .map(|(column, value)| Ok((column.as_str(), binds.bind_named(table, column, value)?)))
-        .collect()
 }
 
 /// Read the current row for a conflict reply from Postgres, as a JSON object.
@@ -3781,7 +3764,11 @@ async fn read_row_by_pk(
     pk_columns: &[String],
     pk_values: &[WireValue],
 ) -> Result<Option<ServerRow>, MaterializerError> {
-    let columns = key_binds(binds, table, pk_columns, pk_values)?;
+    let columns = pk_columns
+        .iter()
+        .zip(pk_values)
+        .map(|(column, value)| binds.column_named(table, column, value))
+        .collect::<Result<_, _>>()?;
     let query = MatchingRows::json(table, select_list, columns);
     let Some(row_json) = diesel_async::RunQueryDsl::get_result::<String>(query, conn)
         .await

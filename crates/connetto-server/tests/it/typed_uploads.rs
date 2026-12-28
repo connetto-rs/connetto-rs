@@ -31,6 +31,7 @@ const TYPE_DDL: &str = "CREATE SCHEMA typed;\
     CREATE DOMAIN mood_domain AS mood;\
     CREATE DOMAIN label AS TEXT CHECK (VALUE <> 'bad');\
     CREATE DOMAIN code3 AS VARCHAR(3);\
+    CREATE DOMAIN amount AS NUMERIC;\
     CREATE DOMAIN money_amount AS NUMERIC(10,2) CHECK (VALUE < 1000);\
     CREATE DOMAIN positive AS INT CHECK (VALUE > 0);\
     CREATE DOMAIN uuid_domain AS UUID;\
@@ -63,6 +64,8 @@ fn cases() -> Vec<Case> {
         case("mood_domain", text("happy"), "happy"),
         case("label", text("good"), "good"),
         case("code3", text("abc"), "abc"),
+        case("amount", text("12.50"), "12.50"),
+        case("amount", Value::Integer(5), "5"),
         case("money_amount", Value::Integer(1250), "12.50"),
         case("typed.\"Price\"", Value::Integer(1250), "12.50"),
         case("positive", Value::Integer(5), "5"),
@@ -380,4 +383,60 @@ async fn a_versioned_row_is_found_by_its_declared_type() {
         }
     }
     assert!(wrong.is_empty(), "answered wrongly: {wrong:#?}");
+}
+
+/// A key or a version that is no value of its declared type refuses the
+/// update naming what is wrong with it, and leaves the row as it stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_key_or_version_refuses_the_update() {
+    let fixture = Fixture::acquire().await;
+    let ddl = format!(
+        "{TYPE_DDL}\
+         CREATE TABLE by_uuid (v uuid PRIMARY KEY, n INT, body TEXT);\
+         CREATE TABLE by_mood (v mood PRIMARY KEY, n INT, body TEXT);\
+         CREATE TABLE at_moment (id INT PRIMARY KEY, v timestamptz, body TEXT);"
+    );
+    let writable = RuntimeWritableCatalog::builder()
+        .versioned("by_uuid", "n")
+        .versioned("by_mood", "n")
+        .versioned("at_moment", "v")
+        .build();
+    let mut client = connect(&fixture, &ddl, writable).await;
+    fixture
+        .exec(&format!(
+            "INSERT INTO by_uuid VALUES ('{ID}', 1, 'kept');\
+             INSERT INTO by_mood VALUES ('happy', 1, 'kept');\
+             INSERT INTO at_moment VALUES (1, '{MOMENT}', 'kept');"
+        ))
+        .await;
+
+    let one = Value::Integer(1);
+    let refused = [
+        (
+            "by_uuid",
+            ["v", "n", "body"],
+            [Value::Blob(vec![1, 2]), one.clone()],
+            "column `v` expects 16-byte BLOB or hyphenated TEXT, got BLOB of length 2",
+        ),
+        (
+            "by_mood",
+            ["v", "n", "body"],
+            [text("angry"), one.clone()],
+            "invalid input value for enum mood: \"angry\"",
+        ),
+        (
+            "at_moment",
+            ["id", "v", "body"],
+            [one, text("someday")],
+            "column `v` expects timestamptz TEXT or NULL, got unparseable TEXT",
+        ),
+    ];
+    for (seq, (name, columns, [key, version], expected)) in (1..).zip(refused) {
+        let row = |body: &str| [key.clone(), version.clone(), text(body)];
+        let changeset = update(name, &columns, &row("kept"), &row("changed"));
+        let detail = answer(&mut client, seq, changeset).await;
+        assert!(detail.contains(expected), "{name} answered {detail}");
+        let left = cells(&fixture, &format!("SELECT body AS cell FROM {name}")).await;
+        assert_eq!(left, "kept", "{name} is unchanged");
+    }
 }

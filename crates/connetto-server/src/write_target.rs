@@ -523,27 +523,19 @@ async fn compare_insert(
     let Some(columns) = plan.insert_comparisons.get(table.name()) else {
         return Ok(());
     };
-    let mut compared = Vec::new();
-    for &column in columns {
-        let ordinal = usize::from(column);
-        if !matches!(values[ordinal], Value::Null) {
-            compared.push((
-                Adapter::<Pg, String, Vec<u8>>::column_name(binds, table.name(), ordinal),
-                binds.bind(table.name(), ordinal, &values[ordinal])?,
-            ));
-        }
-    }
+    let column = |ordinal| binds.column(table.name(), ordinal, &values[ordinal]);
+    let compared = columns
+        .iter()
+        .map(|&column| usize::from(column))
+        .filter(|&ordinal| !matches!(values[ordinal], Value::Null))
+        .map(column)
+        .collect::<diesel::QueryResult<Vec<_>>>()?;
     if compared.is_empty() {
         return Ok(());
     }
     let key = table
         .primary_key_columns()
-        .map(|ordinal| {
-            Ok((
-                Adapter::<Pg, String, Vec<u8>>::column_name(binds, table.name(), ordinal),
-                binds.bind(table.name(), ordinal, &values[ordinal])?,
-            ))
-        })
+        .map(column)
         .collect::<diesel::QueryResult<Vec<_>>>()?;
     let differs = InsertComparison {
         table: table.name(),

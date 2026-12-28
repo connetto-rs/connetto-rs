@@ -18,8 +18,9 @@ use connetto_core::traits::{IncomingFrame, Transport as _};
 use connetto_test_harness::server_fixture::PG_SERIAL;
 use connetto_test_harness::{FIXTURE_ROLES, Fixture, RowValue, insert_changeset};
 use diesel_async::RunQueryDsl as _;
-use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
+use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, SimpleTable, Value};
 
+use super::catalog_reads::patchset_insert;
 use super::failure_arms::patch_ops;
 use super::lifecycle::{admin_pool, next_control};
 use super::live_rules::{
@@ -74,6 +75,12 @@ async fn insert_order(client: &mut Client, id: i64, status: Option<&str>) -> Con
             status.map_or(RowValue::Null, |status| RowValue::Text(status.to_owned())),
         ],
     );
+    write_first(client, &changeset).await
+}
+
+/// Send `diffset` as the connection's first write and answer the frame the
+/// server settled it with.
+async fn write_first(client: &mut Client, diffset: &[u8]) -> ControlMessage {
     client
         .send_control(ControlMessage::MutationHeader(MutationHeader::new(1, 1)))
         .await
@@ -81,7 +88,7 @@ async fn insert_order(client: &mut Client, id: i64, status: Option<&str>) -> Con
     client
         .send_bulk(BulkMessage::MutationPatch(MutationPatch::new(
             1,
-            zstd::encode_all(changeset.as_slice(), 3).expect("compress"),
+            zstd::encode_all(diffset, 3).expect("compress"),
         )))
         .await
         .expect("send the mutation patch");
@@ -341,20 +348,33 @@ async fn an_ungranted_not_null_insert_column_must_match_its_default() {
     );
 
     let mut differing = server.connect_signed_in("differing-default").await;
-    let ControlMessage::MutationReject(reject) =
-        insert_order(&mut differing, 105, Some("written")).await
-    else {
-        panic!("the differing value was not refused");
-    };
-    assert_eq!(
-        reject.reason,
-        MutationRejectReason::NotGranted {
-            table: "orders".to_owned(),
-            kind: CallerKind::Authenticated,
-        },
+    let changeset = insert_order(&mut differing, 105, Some("written")).await;
+    let mut patching = server.connect_signed_in("patching-default").await;
+    let columns = ["id", "price", "quantity", "status"].map(|name| (name, ""));
+    let patchset = patchset_insert(
+        SimpleTable::new("orders", &columns, &[0]),
+        vec![
+            Value::Integer(108),
+            Value::Real(1.0),
+            Value::Integer(1),
+            Value::Text("written".to_owned()),
+        ],
     );
-    assert_eq!(order_status(&fixture, 105).await, None);
-    drop((matching, differing));
+    let patchset = write_first(&mut patching, &patchset).await;
+    for (id, settled) in [(105, changeset), (108, patchset)] {
+        let ControlMessage::MutationReject(reject) = settled else {
+            panic!("the differing value of {id} was not refused");
+        };
+        assert_eq!(
+            reject.reason,
+            MutationRejectReason::NotGranted {
+                table: "orders".to_owned(),
+                kind: CallerKind::Authenticated,
+            },
+        );
+        assert_eq!(order_status(&fixture, id).await, None);
+    }
+    drop((matching, differing, patching));
     server.stop().await;
 }
 
