@@ -400,10 +400,10 @@ where
             subjects.as_ref(),
         )?;
         let _lifted = ExemptWrites::lift_row_security(&self.write_flags);
-        let before_commit = self.config.before_commit.as_deref();
+        let commit_checks = &self.config.commit_checks;
         Ok(bound.db.transaction(|db| {
             let written = write(db)?;
-            crate::run_before_commit(db, before_commit)?;
+            commit_checks.run(db)?;
             Ok(written)
         }))
     }

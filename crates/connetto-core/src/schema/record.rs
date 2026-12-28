@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use super::{MajorError, ReplicaCopy, SchemaBundle, TierHistory, TierHistoryError};
+use super::{DeferredChecks, MajorError, ReplicaCopy, SchemaBundle, TierHistory, TierHistoryError};
 use crate::auth::{CallerKind, KindRoles, UnsetSettings};
 
 /// The contents a bundle is built from. Its version and its major follow from
@@ -15,7 +15,7 @@ struct BundleRecord<'a> {
     schema_source: Cow<'a, str>,
     policies_source: Cow<'a, str>,
     local_tier_ddl: Option<Cow<'a, str>>,
-    local_tier_before_commit: Cow<'a, str>,
+    local_tier_deferred_checks: Option<Cow<'a, DeferredChecks>>,
     replica: Cow<'a, ReplicaCopy>,
     tier_history: Cow<'a, TierHistory>,
     link_ids_may_be_unset: bool,
@@ -40,7 +40,10 @@ impl<'a> From<&'a SchemaBundle> for BundleRecord<'a> {
             schema_source: Cow::Borrowed(&bundle.schema_source),
             policies_source: Cow::Borrowed(&bundle.policies_source),
             local_tier_ddl: bundle.local_tier_ddl.as_deref().map(Cow::Borrowed),
-            local_tier_before_commit: Cow::Borrowed(&bundle.local_tier_before_commit),
+            local_tier_deferred_checks: bundle
+                .local_tier_deferred_checks
+                .as_ref()
+                .map(Cow::Borrowed),
             replica: Cow::Borrowed(&bundle.replica),
             tier_history: Cow::Borrowed(&bundle.tier_history),
             link_ids_may_be_unset: bundle.unset_settings.link_ids_may_be_unset(),
@@ -62,7 +65,7 @@ impl TryFrom<BundleRecord<'_>> for SchemaBundle {
             record.replica.into_owned(),
             record.local_tier_ddl,
         )?
-        .with_local_tier_before_commit(record.local_tier_before_commit)
+        .with_local_tier_deferred_checks(record.local_tier_deferred_checks.map(Cow::into_owned))
         .with_unset_settings(if record.link_ids_may_be_unset {
             UnsetSettings::ALWAYS_BOUND.with_link_ids()
         } else {
@@ -160,7 +163,7 @@ mod tests {
                     .with_helper_tables([("connetto_shared".to_owned(), "helper".to_owned())]),
             )
             .with_connection_ddl("CREATE TEMP TABLE t (a INT);")
-            .with_before_commit("SELECT 1;")
+            .with_deferred_checks(Some(DeferredChecks::new("SELECT 1", "SELECT 2;")))
             .with_helper_functions([HelperFunction {
                 name: "is_public".to_owned(),
                 parameters: vec!["p_id".to_owned()],
@@ -180,7 +183,7 @@ mod tests {
             Some("CREATE TABLE notes (id INTEGER);"),
         )
         .expect("the source declares major 2")
-        .with_local_tier_before_commit("SELECT 2;")
+        .with_local_tier_deferred_checks(Some(DeferredChecks::new("SELECT 3", "SELECT 4;")))
         .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_link_ids())
         .with_kind_roles(KindRoles::default().with_role(CallerKind::Bot, "robot"))
         .with_tier_history(TierHistory::new(
@@ -203,8 +206,8 @@ mod tests {
         assert_eq!(read.policies_source(), written.policies_source());
         assert_eq!(read.local_tier_ddl(), written.local_tier_ddl());
         assert_eq!(
-            read.local_tier_before_commit(),
-            written.local_tier_before_commit()
+            read.local_tier_deferred_checks(),
+            written.local_tier_deferred_checks()
         );
         assert_eq!(read.tier_history(), written.tier_history());
         assert_eq!(read.unset_settings(), written.unset_settings());

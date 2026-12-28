@@ -96,7 +96,7 @@ use connetto_core::messages::{
     UnsyncedWork, WriterRef, WritesSettled,
 };
 use connetto_core::traits::MaybeSend;
-use connetto_core::{Cursor, IncomingFrame, Major, Transport};
+use connetto_core::{CallerKind, Cursor, IncomingFrame, Major, Transport};
 use connetto_file_client::http::ContentHttp;
 use connetto_file_client::{
     BrowserHttp, BrowserStore, ChunkScan, ContentArchive, ContentError, ContentFlush,
@@ -3655,10 +3655,17 @@ where
     U::Error: core::fmt::Display,
 {
     let upstream_id = format!("agg-{id}-{}", subscribe.sub_id);
-    worker
+    match worker
         .subscribe_spec(&upstream_id, subscribe.spec.clone())
         .await
-        .map_err(RelayError::from)?;
+    {
+        Ok(()) => {}
+        Err(ClientError::NotGranted { table, kind }) => {
+            refuse_ungranted(tab, id, &subscribe.sub_id, table, kind);
+            return Ok(());
+        }
+        Err(err) => return Err(RelayError::from(err).into()),
+    }
     // While the worker is offline the server sends no bootstrap, so a tab would
     // otherwise show nothing until the worker connects. Answer the watch from
     // the resting table the worker keeps, replaying the frames the server
@@ -3755,6 +3762,10 @@ where
     }
     let tables = match worker.subscription_tables(&subscribe.spec) {
         Ok(tables) => tables,
+        Err(ClientError::NotGranted { table, kind }) => {
+            refuse_ungranted(tab, id, &subscribe.sub_id, table, kind);
+            return Ok(());
+        }
         Err(err) => {
             tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab subscription refused");
             send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
@@ -4318,11 +4329,12 @@ where
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
     if staged.is_empty() {
-        let before_commit = worker.before_commit();
+        let commit_checks = worker.commit_checks();
         let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
             // One replay keeps the tab's first-write order across both schemas.
             replay_aborting(conn, &changeset, &|table| replica_schema(&shared, table))?;
-            run_before_commit(conn, before_commit.as_deref())
+            commit_checks
+                .run(conn)
                 .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record_tab_watermark(conn, client_id, seq)?;
             Ok(())
@@ -4399,7 +4411,7 @@ where
     let Ok(seq) = i64::try_from(tab_seq) else {
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
-    let before_commit = worker.before_commit();
+    let commit_checks = worker.commit_checks();
     let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
         let effect = {
             let session_err =
@@ -4409,7 +4421,8 @@ where
                 record.attach_by_name(table).map_err(session_err)?;
             }
             replay_aborting(conn, &physical, &|_| MAIN_SCHEMA)?;
-            run_before_commit(conn, before_commit.as_deref())
+            commit_checks
+                .run(conn)
                 .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record.changeset().map_err(session_err)?
         };
@@ -4630,13 +4643,13 @@ where
         }
         manifests.push(manifest);
     }
-    let before_commit = worker.before_commit();
+    let commit_checks = worker.commit_checks();
     content
         .commit_staged_batch(worker, &manifests, |conn| {
             replay_aborting(conn, changeset, &|table| replica_schema(shared, table)).map_err(
                 |err| StageCommitError::Row(format!("worker replica apply failed: {err}")),
             )?;
-            run_before_commit(conn, before_commit.as_deref()).map_err(|err| {
+            commit_checks.run(conn).map_err(|err| {
                 StageCommitError::Row(format!("worker replica apply failed: {err}"))
             })?;
             record_tab_watermark(conn, client_id, seq)?;
@@ -4648,16 +4661,6 @@ where
                 format!("the worker could not record the staged file: {err}")
             }
         })
-}
-
-/// Run the checks the worker replica's deferred constraint triggers queued
-/// during a tab's mutation, failing with a violated check's own message,
-/// which rejects the mutation back to the tab.
-fn run_before_commit(
-    conn: &mut SqliteConnection,
-    before_commit: Option<&str>,
-) -> diesel::QueryResult<()> {
-    before_commit.map_or(Ok(()), |statements| conn.batch_execute(statements))
 }
 
 /// Answer a mutation with a refusal the tab can surface.
@@ -6397,6 +6400,13 @@ fn send_tab_nonfatal(tab: &TabState, related_to: &str, detail: &str) {
             detail: detail.to_owned(),
         },
     )));
+}
+
+/// Tell one tab its subscription reads a table or a column the worker's kind
+/// holds no grant for.
+fn refuse_ungranted(tab: &TabState, id: TabId, sub_id: &str, table: String, kind: CallerKind) {
+    tracing::warn!(tab = %id, %sub_id, %table, %kind, "tab subscription reads what the worker's kind may not");
+    send_tab_refusal(tab, sub_id, &Refused::NotGranted { table, kind });
 }
 
 /// Send one tab the refusal of its subscription `related_to`, the fixed phrase
@@ -9941,7 +9951,12 @@ mod tests {
                             ["barriers", "checks"]
                                 .map(|table| ("main".to_owned(), table.to_owned())),
                         )
-                        .with_before_commit("DELETE FROM checks;"),
+                        .with_deferred_checks(Some(
+                            connetto_core::DeferredChecks::new(
+                                "SELECT 1 FROM checks LIMIT 1",
+                                "DELETE FROM checks;",
+                            ),
+                        )),
                         None::<&str>,
                     )
                     .expect("the source declares major 1"),

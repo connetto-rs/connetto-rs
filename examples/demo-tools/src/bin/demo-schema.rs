@@ -4,8 +4,9 @@
 //! `demo-schema artifacts` runs the translation step for the demo deployment
 //! on a PostgreSQL 18 cluster of the test pool and writes one artifact per
 //! client build into `examples/deployment/artifacts`, which the demo server
-//! and those builds read. The two differ in their local tier and in the tables
-//! their devices share, so they present one schema version.
+//! and those builds read. The builds over the deployment differ in their local
+//! tier and in the tables their devices share, so they present one schema
+//! version. A build with a fixture is translated from its own documents.
 //!
 //! `demo-schema fetch` downloads the artifacts CI published for the sources
 //! this program was built from.
@@ -21,7 +22,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use connetto_demo_deployment::{ARTIFACT_KEY, CLIENT_BUILDS, ClientBuild};
+use connetto_demo_deployment::{ARTIFACT_KEY, CLIENT_BUILDS, ClientBuild, READER_ROLE};
 use connetto_demo_tools::artifacts;
 use connetto_server::served::DEFAULT_SCHEMAS;
 use connetto_test_harness::stack::{DEMO_DEPLOYMENT, repo_path};
@@ -50,18 +51,32 @@ fn write_artifacts() -> Result<()> {
     let directory = artifact_directory()?;
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("creating {}", directory.display()))?;
-    for ClientBuild { name, shared } in CLIENT_BUILDS {
-        let tier = TierSource::new(
-            repo_path(&["examples", name, "frontend.sql"])?,
-            repo_path(&["examples", name, "tier_history"])?,
-        );
-        let report = run_step(
-            ServerStep::new(documents, &catalog, OWNER, &DEFAULT_SCHEMAS)
-                .with_shared(shared)
-                .with_tier(&tier)
-                .with_acknowledgements(&acknowledged),
-        )
-        .with_context(|| format!("translating the deployment for {name}"))?;
+    for ClientBuild {
+        name,
+        shared,
+        fixture,
+    } in CLIENT_BUILDS
+    {
+        let translated = if let Some(fixture) = fixture {
+            let documents =
+                Documents::new(fixture.schema, fixture.policies, fixture.roles, READER_ROLE);
+            let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents)?;
+            run_step(
+                ServerStep::new(documents, &catalog, OWNER, &DEFAULT_SCHEMAS).with_shared(shared),
+            )
+        } else {
+            let tier = TierSource::new(
+                repo_path(&["examples", name, "frontend.sql"])?,
+                repo_path(&["examples", name, "tier_history"])?,
+            );
+            run_step(
+                ServerStep::new(documents, &catalog, OWNER, &DEFAULT_SCHEMAS)
+                    .with_shared(shared)
+                    .with_tier(&tier)
+                    .with_acknowledgements(&acknowledged),
+            )
+        };
+        let report = translated.with_context(|| format!("translating the documents of {name}"))?;
         for warning in &report.warnings {
             eprintln!("{warning}");
         }

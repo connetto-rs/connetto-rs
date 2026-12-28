@@ -28,7 +28,7 @@ pub const ROLES_SQL: &str = include_str!("../roles.sql");
 
 mod step;
 
-pub use step::{CLIENT_BUILDS, ClientBuild, READER_ROLE};
+pub use step::{CLIENT_BUILDS, ClientBuild, Fixture, READER_ROLE};
 
 /// The key of the artifacts this checkout's translation step writes, which
 /// the server and every client build read alone.
