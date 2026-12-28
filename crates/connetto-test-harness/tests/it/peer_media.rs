@@ -497,6 +497,9 @@ async fn run_camp() {
     let alice_addr = wait_peer_address(&alice2, BOUND)
         .await
         .expect("alice serves her peer listener again");
+    wait_peer_address(&bob2, BOUND)
+        .await
+        .expect("bob serves his peer listener again");
 
     bob2.link_peer(alice_addr)
         .await

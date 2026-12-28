@@ -574,24 +574,44 @@ async fn a_failed_replacement_refuses_the_subscription_and_removes_its_routes() 
         .expect("dispatch grant");
     insert_item(&fixture, 32, 2, "late").await;
     dispatch_item(&fixture, &manager, 32, 2, "late", 2).await;
-    let frames = through_pong(&mut client, 203).await;
-    for frame in &frames {
-        restored.apply(frame, "still-open");
-        assert!(!restored.identifiers.contains(&11));
-        match frame {
-            IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
-                assert_ne!(patch.sub_id, LABEL);
+    // A `Pong` can overtake the grant's resend, so the row itself is the fence.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while restored.ids() != [22, 32] {
+            let frame = next_frame(&mut client).await;
+            if matches!(&frame, IncomingFrame::Bulk(BulkMessage::SnapshotPatch(_))) {
+                client
+                    .send_control(ControlMessage::AckCredits(AckCredits { credits: 1 }))
+                    .await
+                    .expect("credit page");
             }
-            IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) => {
-                assert_ne!(patch.sub_id, LABEL);
-            }
-            IncomingFrame::Control(ControlMessage::AggregateUpdate(update)) => {
-                assert_ne!(update.sub_id, LABEL);
-            }
-            _ => {}
+            assert_unrouted(&frame);
+            restored.apply(&frame, "still-open");
+            assert!(!restored.identifiers.contains(&11));
         }
+    })
+    .await
+    .expect("the granted row arrives");
+    for frame in through_pong(&mut client, 203).await {
+        assert_unrouted(&frame);
+        restored.apply(&frame, "still-open");
     }
     assert_eq!(restored.ids(), [22, 32]);
+}
+
+/// Asserts `frame` carries nothing for the refused subscription.
+fn assert_unrouted(frame: &IncomingFrame) {
+    match frame {
+        IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) => {
+            assert_ne!(patch.sub_id, LABEL);
+        }
+        IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch)) => {
+            assert_ne!(patch.sub_id, LABEL);
+        }
+        IncomingFrame::Control(ControlMessage::AggregateUpdate(update)) => {
+            assert_ne!(update.sub_id, LABEL);
+        }
+        _ => {}
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
