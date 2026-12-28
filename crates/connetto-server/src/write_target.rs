@@ -110,14 +110,15 @@ use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use sqlite_diff_rs::{
-    Adapter, Binder, ChangesetOp, ParsedDiffSet, PatchsetOp, SchemaWithPK, TableSchema, Value,
+    Adapter, ChangesetOp, ParsedDiffSet, PatchsetOp, SchemaWithPK, TableSchema, Value,
 };
 use subql::backend::Pg18;
-use subql::patchset::{ApplyError, PgAdapter, apply_diffset_bytes_async_with_catalog};
+use subql::patchset::{ApplyError, apply_diffset_bytes_async_with_catalog};
 use subql::{NoRefusals, PgDieselDatabase, catalog_helpers};
 
 use crate::capability::{BindingSettings, CallerBinding, ServiceRole, act_as};
 use crate::schema::ConnettoSchema;
+use crate::upload_binds::{UploadBind, UploadBinds};
 use crate::writer_schema::{
     self, SettlePath, SettledOutcome, SettledRow, WriterRow, writer_secret_hash,
 };
@@ -352,14 +353,14 @@ impl From<ApplyError> for CommitError {
 /// No drift guard refuses tables on this path, so the view refuses none.
 async fn apply_upload(
     catalog: &PgDieselDatabase,
+    binds: &UploadBinds<'_>,
     plan: &WritePlan,
     bytes: &[u8],
     conn: &mut AsyncPgConnection,
 ) -> Result<usize, CommitError> {
     let unassigned = unassigned_columns(catalog, plan);
     let adapter = UnassignedColumns {
-        inner: PgAdapter::new(catalog)
-            .map_err(|e| CommitError::Probe(MaterializerError::Catalog(e.to_string())))?,
+        inner: binds,
         unassigned: &unassigned,
     };
     let affected = apply_diffset_bytes_async_with_catalog::<Pg18, _, _, _, _>(
@@ -377,14 +378,14 @@ async fn apply_upload(
             ParsedDiffSet::Changeset(changeset) => {
                 for operation in changeset.iter() {
                     if let ChangesetOp::Insert { table, values, .. } = operation {
-                        compare_insert(table, values, plan, &adapter.inner, conn).await?;
+                        compare_insert(table, values, plan, binds, conn).await?;
                     }
                 }
             }
             ParsedDiffSet::Patchset(patchset) => {
                 for operation in patchset.iter() {
                     if let PatchsetOp::Insert { table, values, .. } = operation {
-                        compare_insert(table, values, plan, &adapter.inner, conn).await?;
+                        compare_insert(table, values, plan, binds, conn).await?;
                     }
                 }
             }
@@ -425,7 +426,7 @@ fn unassigned_columns(catalog: &PgDieselDatabase, plan: &WritePlan) -> HashMap<S
 /// write plan left unassigned, so the row takes the column's default and the
 /// caller's role needs no `INSERT` on it (R108 decision 8).
 struct UnassignedColumns<'plan, 'db> {
-    inner: PgAdapter<'db>,
+    inner: &'plan UploadBinds<'db>,
     unassigned: &'plan HashMap<String, Vec<usize>>,
 }
 
@@ -435,7 +436,7 @@ where
     B: AsRef<[u8]> + Sync,
 {
     fn column_name(&self, table_name: &str, column_index: usize) -> &str {
-        Adapter::<Pg, S, B>::column_name(&self.inner, table_name, column_index)
+        Adapter::<Pg, S, B>::column_name(self.inner, table_name, column_index)
     }
 
     fn bind<'value>(
@@ -443,7 +444,7 @@ where
         table_name: &str,
         column_index: usize,
         value: &'value Value<S, B>,
-    ) -> diesel::QueryResult<Box<dyn Binder<Pg> + Send + 'value>> {
+    ) -> diesel::QueryResult<UploadBind<'value>> {
         self.inner.bind(table_name, column_index, value)
     }
 
@@ -465,8 +466,8 @@ where
 /// the caller cannot see it.
 struct InsertComparison<'query> {
     table: &'query str,
-    compared: Vec<(&'query str, Box<dyn Binder<Pg> + Send + 'query>)>,
-    key: Vec<(&'query str, Box<dyn Binder<Pg> + Send + 'query>)>,
+    compared: Vec<(&'query str, UploadBind<'query>)>,
+    key: Vec<(&'query str, UploadBind<'query>)>,
 }
 
 impl QueryId for InsertComparison<'_> {
@@ -516,7 +517,7 @@ async fn compare_insert(
     table: &TableSchema<String>,
     values: &[Value<String, Vec<u8>>],
     plan: &WritePlan,
-    adapter: &PgAdapter<'_>,
+    binds: &UploadBinds<'_>,
     connection: &mut AsyncPgConnection,
 ) -> Result<(), CommitError> {
     let Some(columns) = plan.insert_comparisons.get(table.name()) else {
@@ -527,8 +528,8 @@ async fn compare_insert(
         let ordinal = usize::from(column);
         if !matches!(values[ordinal], Value::Null) {
             compared.push((
-                Adapter::<Pg, String, Vec<u8>>::column_name(adapter, table.name(), ordinal),
-                adapter.bind(table.name(), ordinal, &values[ordinal])?,
+                Adapter::<Pg, String, Vec<u8>>::column_name(binds, table.name(), ordinal),
+                binds.bind(table.name(), ordinal, &values[ordinal])?,
             ));
         }
     }
@@ -539,8 +540,8 @@ async fn compare_insert(
         .primary_key_columns()
         .map(|ordinal| {
             Ok((
-                Adapter::<Pg, String, Vec<u8>>::column_name(adapter, table.name(), ordinal),
-                adapter.bind(table.name(), ordinal, &values[ordinal])?,
+                Adapter::<Pg, String, Vec<u8>>::column_name(binds, table.name(), ordinal),
+                binds.bind(table.name(), ordinal, &values[ordinal])?,
             ))
         })
         .collect::<diesel::QueryResult<Vec<_>>>()?;
@@ -771,8 +772,11 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
             .apply(&mut conn)
             .await
             .map_err(WriteError::from)?;
+        let binds =
+            UploadBinds::new(&self.catalog).map_err(|err| WriteError::Backend(err.to_string()))?;
         crate::materializer::read_settled_conflict_row(
             &mut conn,
+            &binds,
             select_list,
             table,
             version_column,
@@ -904,11 +908,12 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                 }
                 binding.apply(c).await?;
                 crate::capability::bind_writer(c, settle.writer, seq).await?;
+                let binds = UploadBinds::new(&self.catalog).map_err(CommitError::Probe)?;
                 for op in &plan.ops {
                     let Some(conflict) = &op.conflict else {
                         continue;
                     };
-                    if let ConflictProbe::Stale(row) = probe_conflict_pg(conflict, c)
+                    if let ConflictProbe::Stale(row) = probe_conflict_pg(conflict, &binds, c)
                         .await
                         .map_err(CommitError::Probe)?
                     {
@@ -938,7 +943,7 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
                         return Ok(conflict_outcome(conflict, row));
                     }
                 }
-                let affected = apply_upload(&self.catalog, plan, &bytes, c).await?;
+                let affected = apply_upload(&self.catalog, &binds, plan, &bytes, c).await?;
                 if affected < plan.ops.len() {
                     return Err(CommitError::Denied);
                 }
