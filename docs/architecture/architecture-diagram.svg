@@ -425,7 +425,7 @@
       <text x="315" y="16" text-anchor="middle" font-size="12" font-weight="700" fill="#2E7D32">At-rest encryption</text>
       <text x="315" y="32" text-anchor="middle" font-size="9.5" fill="#555">SQLCipher, per-replica key, OS keyring custody</text>
       <text x="315" y="46" text-anchor="middle" font-size="9" fill="#555">local (never-syncing) tier attached, inherits the replica key</text>
-      <text x="315" y="61" text-anchor="middle" font-size="8.5" fill="#C62828">R21: capability check, typed codec calls</text>
+      <text x="315" y="61" text-anchor="middle" font-size="8.5" fill="#C62828">R21: typed codec calls</text>
       <text x="315" y="76" text-anchor="middle" font-size="8.5" fill="#4CAF50">unlock gate built in the browser (R23) and natively on Apple, Android and Windows (R51, R52, R53)</text>
       <text x="315" y="91" text-anchor="middle" font-size="8.5" fill="#555">Linux custody survives a reboot: Secret Service, sandbox keyring, sealed files (R71)</text>
       <text x="315" y="105" text-anchor="middle" font-size="8.5" fill="#4CAF50">one secret store seam, R41</text>
@@ -600,7 +600,7 @@
       <text x="304" y="18" text-anchor="middle" font-size="12" font-weight="700" fill="#2E7D32">At-rest encryption</text>
       <text x="304" y="36" text-anchor="middle" font-size="9.5" fill="#555">SQLCipher over OPFS, per-replica key</text>
       <text x="304" y="52" text-anchor="middle" font-size="9" fill="#555">IndexedDB custody, KEK wraps per-identity replica keys, refresh rides an HttpOnly cookie</text>
-      <text x="304" y="70" text-anchor="middle" font-size="8.5" fill="#C62828">R21: capability check, typed codec calls</text>
+      <text x="304" y="70" text-anchor="middle" font-size="8.5" fill="#C62828">R21: typed codec calls</text>
       <text x="304" y="86" text-anchor="middle" font-size="8.5" fill="#4CAF50">unlock gate built: passkey-derived key (WebAuthn PRF), enrolment re-wraps custody</text>
       <text x="304" y="100" text-anchor="middle" font-size="8.5" fill="#4CAF50">one secret store seam, R41</text>
     </g>

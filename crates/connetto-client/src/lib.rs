@@ -85,6 +85,7 @@ pub mod bot;
 pub mod bots;
 pub mod builder;
 mod caller_binding;
+mod capabilities;
 pub mod cipher;
 mod clock;
 mod courier_audit;
@@ -516,6 +517,10 @@ pub enum ClientError {
     /// links a SQLite with no page codec, or a cipher pragma was rejected.
     #[error("replica cipher: {0}")]
     Cipher(String),
+    /// This build links a SQLite compiled without the flags named here, which
+    /// connetto lists in its `.cargo/config.toml` and an application copies.
+    #[error("this build links a SQLite compiled without {}", .0.join(", "))]
+    CapabilityMissing(Vec<&'static str>),
     /// An encrypted replica was asked for and no key resolved: the login carried
     /// none and none was cached.
     ///
@@ -6321,9 +6326,8 @@ where
         config: &ClientConfig,
         resume: Option<Cursor>,
     ) -> Result<Self, ClientError> {
-        let mut db = SqliteConnection::establish(replica.path())
-            .map_err(|e| ClientError::Connect(e.to_string()))?;
-        // First, ahead of everything: setting the journal mode reads the
+        let mut db = harden::establish(replica.path())?;
+        // First, ahead of everything: any query may read the
         // database header, which is ciphertext until the codec is keyed. Every
         // database later attached to this connection inherits the key from an
         // `ATTACH` with no `KEY` clause, so the local tier and the relay hub's
@@ -6331,6 +6335,7 @@ where
         if let Some(key) = replica.key() {
             cipher::unlock(&mut db, key)?;
         }
+        capabilities::require(&mut db)?;
         db.batch_execute("PRAGMA journal_mode=WAL")?;
         // The translated schema expects Postgres's case-sensitive LIKE, and the
         // pragma is connection state, so the DDL's own copy covers a first boot alone.
@@ -16087,6 +16092,17 @@ mod tests {
         assert_eq!(conn.custody(), Custody::Unverified(NoGate::Offerable));
         conn.set_custody(Custody::Verified);
         assert_eq!(conn.custody(), Custody::Verified);
+    }
+
+    #[test]
+    fn a_replica_path_sqlite_cannot_open_is_a_connect_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = ReplicaKey::from_bytes([0x42; ReplicaKey::LEN]);
+        let replica = Replica::encrypted_file(dir.path().to_str().expect("utf-8"), Some(key))
+            .expect("replica");
+        let config = ClientConfig::new("unopenable-test");
+        let opened = ConnettoConnection::<FakeTransport>::open(&replica, DDL, &config, None);
+        assert!(matches!(opened, Err(ClientError::Connect(_))));
     }
 
     /// A first boot whose schema fails partway leaves none of its earlier tables in the file.

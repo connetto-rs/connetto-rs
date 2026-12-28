@@ -8,6 +8,8 @@ members = [
   "crates/connetto-translate",
   "crates/connetto-server",
   "crates/connetto-client",
+  # What a replica connection refuses to code holding the raw SQLite handle.
+  "crates/connetto-sqlite-proof",
   "crates/connetto-dioxus",
   "crates/connetto-yew",
   "crates/connetto-leptos",
