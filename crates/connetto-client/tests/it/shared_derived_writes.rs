@@ -527,6 +527,89 @@ async fn application_update_of_overlay_uploads_sparse_logical_change_until_its_o
     assert_eq!(alice.push().await.unwrap(), None);
 }
 
+#[tokio::test]
+async fn a_refusal_names_the_shared_table_its_overlay_rows_left() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    let layout = connection.shared_layout().expect("the shared layout");
+    let overlaid: Vec<&str> = layout
+        .overlays()
+        .iter()
+        .map(connetto_core::SharedOverlay::logical)
+        .collect();
+    assert_eq!(overlaid, ["effects"]);
+    connection.track_relay_notices();
+    let sequence = derive(&mut connection).await;
+    refuse(&mut connection, &server, sequence).await;
+    assert_eq!(
+        support::dropped_tables(&mut connection),
+        ["actions", "effects"]
+    );
+}
+
+#[tokio::test]
+async fn a_settling_patch_names_the_shared_table_only_when_an_overlay_row_differs() {
+    // The key the server derived, whether it wrote the stamp, what is named.
+    for (key, stamped, dropped) in [
+        (31, true, vec![]),
+        (77, true, vec!["effects"]),
+        (31, false, vec!["effects"]),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut connection, server) =
+            open(directory.path(), support::SharedKeys::default(), "alice").await;
+        seed(&mut connection, &server).await;
+        connection.track_relay_notices();
+        let sequence = derive(&mut connection).await;
+        let mut update = Update::<_, PatchsetFormat, String, Vec<u8>>::from(table())
+            .set(0, Value::Integer(10))
+            .unwrap()
+            .set(1, Value::Text("derived".to_owned()))
+            .unwrap();
+        if stamped {
+            update = update.set(2, Value::Text("server".to_owned())).unwrap();
+        }
+        let patch = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .update(update)
+            .delete(sqlite_diff_rs::PatchDelete::new(
+                table(),
+                vec![Value::Integer(20)],
+            ))
+            .insert(
+                Insert::from(table())
+                    .set(0, Value::Integer(key))
+                    .unwrap()
+                    .set(1, Value::Text("provisional".to_owned()))
+                    .unwrap()
+                    .set(2, Value::Text("server".to_owned()))
+                    .unwrap(),
+            );
+        server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
+            WritesSettled {
+                writer: connection.bound_writer().unwrap(),
+                through_seq: sequence,
+                before_patch: true,
+            },
+        )));
+        server.say(IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+            "effects".to_owned(),
+            Cursor::new(vec![2]),
+            zstd::encode_all(patch.build().as_slice(), 3).unwrap(),
+        ))));
+        pump_until(&mut connection, |event| {
+            matches!(event, ClientEvent::LivePatch { .. })
+        })
+        .await;
+        assert_eq!(
+            support::dropped_tables(&mut connection),
+            dropped,
+            "key {key}"
+        );
+    }
+}
+
 async fn refuse(connection: &mut ConnettoConnection<Script>, server: &Script, sequence: u64) {
     server.say(IncomingFrame::Control(ControlMessage::MutationReject(
         MutationReject {

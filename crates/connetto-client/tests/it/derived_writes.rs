@@ -248,6 +248,68 @@ fn deterministic_payload() -> Vec<u8> {
     zstd::encode_all(patch.build().as_slice(), 3).expect("compress patch")
 }
 
+#[tokio::test]
+async fn a_refusal_names_every_table_it_takes_provisional_rows_from() {
+    let (mut connection, server) = connected().await;
+    connection.track_relay_notices();
+    let sequence = queued(&mut connection).await;
+    assert!(connection.holds_unsettled().expect("read the store"));
+    server.say(IncomingFrame::Control(ControlMessage::MutationReject(
+        MutationReject {
+            client_seq: sequence,
+            reason: MutationRejectReason::Unauthorized,
+        },
+    )));
+    pump_until(&mut connection, |event| {
+        matches!(event, ClientEvent::MutationRejected { .. })
+    })
+    .await;
+    assert_eq!(
+        support::dropped_tables(&mut connection),
+        ["actions", "effects"]
+    );
+    assert!(!connection.holds_unsettled().expect("read the store"));
+}
+
+#[tokio::test]
+async fn a_settling_patch_names_a_table_only_when_it_leaves_a_provisional_row() {
+    let same = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+        .update(
+            Update::<_, PatchsetFormat, String, Vec<u8>>::from(effects_table())
+                .set(0, Value::Integer(10))
+                .expect("set key")
+                .set(1, Value::Text("server".to_owned()))
+                .expect("set label"),
+        )
+        .delete(PatchDelete::new(effects_table(), vec![Value::Integer(20)]))
+        .insert(
+            Insert::from(effects_table())
+                .set(0, Value::Integer(31))
+                .expect("set key")
+                .set(1, Value::Text("server".to_owned()))
+                .expect("set label"),
+        );
+    let same = zstd::encode_all(same.build().as_slice(), 3).expect("compress patch");
+    for (payload, dropped) in [(same, vec![]), (deterministic_payload(), vec!["effects"])] {
+        let (mut connection, server) = connected().await;
+        subscribe_effects(&mut connection, &server).await;
+        connection.track_relay_notices();
+        let sequence = queued(&mut connection).await;
+        acknowledge(&mut connection, &server, sequence).await;
+        settle(&mut connection, &server, sequence, true).await;
+        server.say(IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+            "effects".to_owned(),
+            Cursor::new(vec![2]),
+            payload,
+        ))));
+        pump_until(&mut connection, |event| {
+            matches!(event, ClientEvent::LivePatch { .. })
+        })
+        .await;
+        assert_eq!(support::dropped_tables(&mut connection), dropped);
+    }
+}
+
 fn send_snapshot(server: &Script, rows: &[(i64, &str)], position: u8) {
     server.say(IncomingFrame::Control(ControlMessage::SnapshotBegin(
         SnapshotBegin {

@@ -803,3 +803,22 @@ pub async fn send_seed_snapshot<T: Transport>(server: &mut T, sub_id: &str) {
         .await
         .expect("snapshot end");
 }
+
+/// The tables the relay hub hears hold dropped provisional rows.
+pub fn dropped_tables<T>(connection: &mut connetto_client::ConnettoConnection<T>) -> Vec<String>
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
+    let mut tables: Vec<String> = connection
+        .take_relay_notices()
+        .into_iter()
+        .filter_map(|notice| match notice {
+            connetto_client::RelayNotice::ProvisionalDropped { tables } => Some(tables),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    tables.sort();
+    tables
+}
