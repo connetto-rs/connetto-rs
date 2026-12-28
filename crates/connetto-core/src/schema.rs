@@ -325,7 +325,7 @@ pub struct SchemaBundle {
     schema_source: String,
     policies_source: String,
     local_tier_ddl: Option<String>,
-    local_tier_before_commit: String,
+    local_tier_deferred_checks: Option<DeferredChecks>,
     replica: Arc<ReplicaCopy>,
     major: Major,
     tier_history: TierHistory,
@@ -333,12 +333,45 @@ pub struct SchemaBundle {
     kind_roles: Option<KindRoles>,
 }
 
+/// How a transaction judges the firings the deferred constraint triggers of
+/// one database queued, which it does last before its `COMMIT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredChecks {
+    pending: String,
+    statements: String,
+}
+
+impl DeferredChecks {
+    /// The checks `statements` run, needed only while the query `pending`
+    /// answers a row.
+    #[must_use]
+    pub fn new(pending: impl Into<String>, statements: impl Into<String>) -> Self {
+        Self {
+            pending: pending.into(),
+            statements: statements.into(),
+        }
+    }
+
+    /// The query answering a row while a check is queued.
+    #[must_use]
+    pub fn pending(&self) -> &str {
+        &self.pending
+    }
+
+    /// The statements running every queued check, which fail with the message
+    /// of the first one violated.
+    #[must_use]
+    pub fn statements(&self) -> &str {
+        &self.statements
+    }
+}
+
 /// What a caller's replica holds: the translated replica DDL, the source
 /// tables, the policy table pairs the translation split, the policy views it
 /// emitted, the columns it added, the tables a device stores once for every
 /// account with the shared store's layout, the connection program, the
-/// statements a writing transaction runs before its commit, and the helpers
-/// the DDL calls.
+/// deferred checks a writing transaction runs before its commit, and the
+/// helpers the DDL calls.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaCopy {
     replica_ddl: String,
@@ -349,7 +382,7 @@ pub struct ReplicaCopy {
     shared_tables: Vec<String>,
     shared_layout: Option<SharedLayout>,
     connection_ddl: String,
-    before_commit: String,
+    deferred_checks: Option<DeferredChecks>,
     #[serde(with = "record::helper_functions")]
     helper_functions: Vec<HelperFunction<String>>,
     helper_tables: Vec<(String, String)>,
@@ -524,7 +557,7 @@ impl SchemaBundle {
                 Vec::new(),
             ),
             local_tier_ddl,
-            local_tier_before_commit: String::new(),
+            local_tier_deferred_checks: None,
             replica: replica.into(),
             major,
             unset_settings: UnsetSettings::ALWAYS_BOUND,
@@ -617,13 +650,12 @@ impl SchemaBundle {
         &self.schema_source
     }
 
-    /// Return a copy of this bundle whose local tier runs `statements` before
-    /// each commit of a transaction writing it, the checks its deferred
-    /// constraint triggers queued, named as the tier names them when it is
-    /// the only database.
+    /// Return a copy of this bundle whose local tier runs `checks` before
+    /// each commit of a transaction writing it, named as the tier names them
+    /// when it is the only database.
     #[must_use]
-    pub fn with_local_tier_before_commit(mut self, statements: impl Into<String>) -> Self {
-        self.local_tier_before_commit = statements.into();
+    pub fn with_local_tier_deferred_checks(mut self, checks: Option<DeferredChecks>) -> Self {
+        self.local_tier_deferred_checks = checks;
         self
     }
 
@@ -640,12 +672,12 @@ impl SchemaBundle {
         self.local_tier_ddl.as_deref()
     }
 
-    /// What a transaction writing the local tier runs before its commit,
-    /// named as the tier names it when it is the only database, empty when
-    /// the tier declares no deferred constraint trigger.
+    /// The checks a transaction writing the local tier runs before its
+    /// commit, named as the tier names them when it is the only database,
+    /// `None` when the tier declares no deferred constraint trigger.
     #[must_use]
-    pub fn local_tier_before_commit(&self) -> &str {
-        &self.local_tier_before_commit
+    pub const fn local_tier_deferred_checks(&self) -> Option<&DeferredChecks> {
+        self.local_tier_deferred_checks.as_ref()
     }
 
     /// The schema version this bundle presents at handshake.
@@ -736,7 +768,7 @@ impl ReplicaCopy {
             shared_tables: Vec::new(),
             shared_layout: None,
             connection_ddl: String::new(),
-            before_commit: String::new(),
+            deferred_checks: None,
             helper_functions: Vec::new(),
             helper_tables: Vec::new(),
             function_args: 0,
@@ -851,13 +883,12 @@ impl ReplicaCopy {
         self
     }
 
-    /// The same copy carrying the statements a transaction writing the
-    /// replica runs before its `COMMIT`, which judge the firings its deferred
-    /// constraint triggers queued. The version is unaffected, since the
-    /// replica DDL it hashes declares those triggers.
+    /// The same copy carrying the deferred checks a transaction writing the
+    /// replica runs before its `COMMIT`. The version is unaffected, since the
+    /// replica DDL it hashes declares their triggers.
     #[must_use]
-    pub fn with_before_commit(mut self, statements: impl Into<String>) -> Self {
-        self.before_commit = statements.into();
+    pub fn with_deferred_checks(mut self, checks: Option<DeferredChecks>) -> Self {
+        self.deferred_checks = checks;
         self
     }
 
@@ -947,12 +978,12 @@ impl ReplicaCopy {
         &self.connection_ddl
     }
 
-    /// The statements a transaction writing the replica runs before its
-    /// `COMMIT`. Empty when the build declares no deferred constraint
+    /// The deferred checks a transaction writing the replica runs before its
+    /// `COMMIT`, `None` when the build declares no deferred constraint
     /// trigger.
     #[must_use]
-    pub fn before_commit(&self) -> &str {
-        &self.before_commit
+    pub const fn deferred_checks(&self) -> Option<&DeferredChecks> {
+        self.deferred_checks.as_ref()
     }
 
     /// The most arguments any function call in this copy's statements
