@@ -276,9 +276,7 @@ fn cross(
     if last {
         let migrated = read_tier_shape(tier)?;
         let mut scratch = SqliteConnection::establish(":memory:")?;
-        // A `jsonb` column declares the collation and a check or index may
-        // fold case or match a pattern, so all of them must exist to create
-        // the tier.
+        // SQLite creates no table whose collation or functions are missing.
         connetto_core::schema::register_replica_functions(&mut scratch, None)
             .and_then(|()| scratch.batch_execute(&plan.ddl))?;
         let expected = read_tier_shape(&mut scratch)?;
