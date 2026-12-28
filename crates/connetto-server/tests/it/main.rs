@@ -281,6 +281,8 @@ mod provider_oauth;
 
 mod one_event;
 
+mod one_schema_grants;
+
 mod read_ceiling;
 
 mod reconnect;
