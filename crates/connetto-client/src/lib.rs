@@ -15752,6 +15752,104 @@ mod tests {
         assert_retired_derived_rows(&mut connection);
     }
 
+    /// Damages the changeset of every derived entry.
+    const BAD_CAPTURE: &str = "UPDATE _connetto_derived SET changeset = x'00'";
+    /// Tags the newest derived entry of each writer with a key no query can read.
+    const BAD_TAG: &str = "INSERT INTO _connetto_overlay_tags (tbl, key, writer, seq) \
+         SELECT 'effect', 'bad(', writer, max(seq) FROM _connetto_derived GROUP BY writer";
+
+    fn effect_value(connection: &mut ConnettoConnection<FakeTransport>) -> i64 {
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+            "(SELECT value FROM effect WHERE id = 1)",
+        ))
+        .get_result(&mut connection.db)
+        .expect("effect value")
+    }
+
+    #[test]
+    #[cfg(feature = "device-identity")]
+    fn a_drop_that_cannot_read_its_provisional_rows_changes_nothing() {
+        type Drop = fn(&mut ConnettoConnection<FakeTransport>) -> Result<(), ClientError>;
+        let writer = WriterRef::Number(7);
+        let drops: [(&str, Drop); 4] = [
+            ("retire", |connection| {
+                connection.retire_number(WriterRef::Number(7))
+            }),
+            ("carry", |connection| {
+                connection.carry_matching(
+                    &[WriterRef::Number(7)],
+                    &WriterRef::Number(8),
+                    Carry::Named,
+                    |_| true,
+                )
+            }),
+            ("mark", |connection| {
+                connection.drop_derived_through(WriterRef::Number(7), 2)
+            }),
+            ("patch", |connection| {
+                let tracked = connection.relay_notices.is_some();
+                let settlements = [(WriterRef::Number(7), 2)];
+                let config = &connection.config;
+                store_transaction(&mut connection.db, config, |db| {
+                    drop_settled(db, config, &settlements, tracked).map(drop)
+                })
+            }),
+        ];
+        for (damage, tracked) in [
+            (BAD_CAPTURE, true),
+            (BAD_CAPTURE, false),
+            (BAD_TAG, true),
+            ("DROP TABLE _connetto_overlay_tags", true),
+            ("DROP TABLE _connetto_derived", true),
+        ] {
+            for (name, run) in drops {
+                let mut connection = acknowledged_derived_writer();
+                if tracked {
+                    connection.track_relay_notices();
+                }
+                connection.batch_execute(damage).expect("damage the store");
+                assert!(run(&mut connection).is_err(), "{name} after {damage}");
+                assert_eq!(effect_value(&mut connection), 2, "{name} after {damage}");
+                assert!(connection.writers.contains_key(&writer));
+                assert_eq!(connection.take_relay_notices(), Vec::new());
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_read_its_provisional_rows_changes_nothing() {
+        let mut connection = acknowledged_derived_writer();
+        connection.track_relay_notices();
+        connection
+            .batch_execute("INSERT INTO source VALUES (3)")
+            .expect("third write");
+        let sequence = connection.queue_outbox().expect("queue").expect("entry");
+        connection.batch_execute(BAD_TAG).expect("damage the store");
+        let refused = PriorRefusal::Rejected(MutationRejectReason::Unauthorized);
+        connection
+            .rollback(WriterRef::Number(7), sequence, &refused)
+            .expect_err("the overlay tag names no readable row");
+        assert_eq!(effect_value(&mut connection), 3);
+        assert_eq!(connection.take_relay_notices(), Vec::new());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_not_reported_as_settled() {
+        for table in [
+            "_connetto_outbox",
+            "_connetto_derived",
+            "_connetto_overlay_tags",
+        ] {
+            let mut connection = acknowledged_derived_writer();
+            connection
+                .batch_execute(&format!(
+                    "DELETE FROM _connetto_derived; DROP TABLE {table}"
+                ))
+                .expect("damage the store");
+            assert!(connection.holds_unsettled().is_err(), "without {table}");
+        }
+    }
+
     #[test]
     fn derived_high_water_is_persisted_and_older_marks_are_noops() {
         let mut connection = acknowledged_derived_writer();
