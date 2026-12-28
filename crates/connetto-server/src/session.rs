@@ -1995,8 +1995,8 @@ async fn drop_stale_patch<T: Transport>(
 enum Refusal {
     /// A fixed phrase, which names nothing (R38).
     Fixed(&'static str),
-    /// The caller's kind may not read `table`, which some kind's client copy
-    /// carries, so the answer names both (R108).
+    /// The caller's kind may not read `table`, which some kind may,
+    /// so the answer names both (R108).
     NotGranted {
         /// The table, by its catalog name.
         table: String,
@@ -11983,8 +11983,8 @@ where
                     NotGranted::Named { .. },
                 )),
             ) => {
-                // The kind lacks a privilege on a table every client copy
-                // already shows, which is no probe.
+                // The kind lacks a privilege on a table the replica
+                // schema already shows, which is no probe.
                 tracing::warn!(sub_id = %sub.sub_id, error = %err, "subscription reads what its caller's kind may not");
                 transport
                     .send_control(Refusal::of(&err, SUBSCRIPTION_REFUSED).frame(sub.sub_id))

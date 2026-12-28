@@ -169,6 +169,7 @@ mod shared_holdings;
 mod shared_majors;
 mod shared_outbox;
 mod shared_reads;
+mod shared_roles;
 mod shared_store;
 mod shared_teardown;
 mod shared_writes;

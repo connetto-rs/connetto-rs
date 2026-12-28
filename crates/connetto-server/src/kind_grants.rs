@@ -14,9 +14,9 @@
 //! kind may read the column and the row (R108 decision 8).
 //!
 //! A refusal names the table and the kind only when some kind may read the
-//! table, since every application binary carries every kind's client copy
-//! and so already shows such a table. A table no kind may read is refused
-//! without a name, so a caller cannot learn that it exists.
+//! table, since every application binary carries the one replica schema and
+//! so already shows such a table. A table no kind may read is refused
+//! without a name.
 
 use std::collections::HashMap;
 

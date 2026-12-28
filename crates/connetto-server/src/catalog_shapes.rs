@@ -563,7 +563,7 @@ fn widen_values<O>(
 pub(crate) type ShownColumns = HashMap<(CallerKind, TableId), Arc<[ColumnId]>>;
 
 /// The columns `roles`' role for each kind may read of each table of
-/// `declared`, whose grants the client copies are translated from, where it
+/// `declared`, whose grants the replica schema is translated from, where it
 /// may read some columns and not all, under the ids of `served`. A kind whose
 /// role `declared` lacks shows every column.
 pub(crate) fn shown_columns(

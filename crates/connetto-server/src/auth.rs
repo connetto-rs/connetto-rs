@@ -48,14 +48,14 @@ pub struct WatcherContext {
 
 impl WatcherContext {
     /// Bind callers to their kind roles and shown columns, `database` being
-    /// both the served catalog and the one the client copies come from.
+    /// both the served catalog and the one the replica schema comes from.
     #[must_use]
     pub fn new(database: &PgDieselDatabase, kind_roles: KindRoles, unset: UnsetSettings) -> Self {
         Self::declared(database, database, kind_roles, unset)
     }
 
-    /// Bind callers to their kind roles and to the columns the client copies
-    /// translated from `declared` show, under the ids of `served`.
+    /// Bind callers to their kind roles and to the columns the replica schema
+    /// translated from `declared` shows, under the ids of `served`.
     #[must_use]
     pub fn declared(
         served: &PgDieselDatabase,

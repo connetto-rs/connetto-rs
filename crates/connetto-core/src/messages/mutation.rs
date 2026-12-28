@@ -118,7 +118,7 @@ pub enum MutationRejectReason {
     Unauthorized,
     /// The caller's kind holds no privilege for this write on `table`, the
     /// privilege `PostgreSQL` would check, columns included (R108). Named only
-    /// for a table some kind's client copy carries, and settled like
+    /// for a table some kind may read, and settled like
     /// [`Unauthorized`](Self::Unauthorized).
     NotGranted {
         /// The table, by its catalog name.
