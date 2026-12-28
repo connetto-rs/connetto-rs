@@ -313,8 +313,7 @@ impl SyncSchema {
     }
 }
 
-/// The installers that register `uuidv4()`, the `jsonb` set, the case folds
-/// and the regular expression match.
+/// The installers that register `uuidv4()`, the `jsonb` set and the case folds.
 fn connetto_installers() -> SqlFunctions {
     SqlFunctions::new()
         .with(Arc::new(|conn| {

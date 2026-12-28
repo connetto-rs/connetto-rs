@@ -638,7 +638,7 @@ impl<'a> Documents<'a> {
 /// The options are connetto's, not the caller's. They fix the `uuidv4` representation
 /// and function, the `rls_audit` table, the `connetto_write_exempt` and
 /// `connetto_delivering` functions, the `jsonb` functions and collation, the
-/// case folds, the regular expression match, arrays as JSON array text, every
+/// case folds, arrays as JSON array text, every
 /// foreign key left to the server, the caller, subjects and bot-list
 /// mappings built from the core constants, and the [`deployment`]
 /// description. `K` names the capability key type,
@@ -1376,9 +1376,8 @@ fn with_tier(
 /// The fixed option set every document translates under: the `uuidv4`
 /// representation and function, the `rls_audit` table, the
 /// `connetto_write_exempt` and `connetto_delivering` functions, connetto's
-/// `jsonb` functions and collation, its case folds and its regular expression
-/// match, arrays stored as JSON array text, with every foreign key left to the
-/// server.
+/// `jsonb` functions and collation and its case folds, arrays stored as JSON
+/// array text, with every foreign key left to the server.
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
@@ -1388,7 +1387,6 @@ fn options() -> Pg2SqliteOptions {
         .with_delivery_function(DELIVERY_FUNCTION)
         .with_jsonb_functions(connetto_core::schema::jsonb_functions())
         .with_case_fold_functions(connetto_core::schema::case_fold_functions())
-        .with_regex_functions(connetto_core::schema::regex_functions())
         .with_array_representation(ArrayRepresentation::Json)
         .with_foreign_keys_omitted()
 }
@@ -1556,9 +1554,8 @@ fn statements_to_ddl<'a>(statements: impl Iterator<Item = &'a Statement>) -> Str
     ddl
 }
 
-/// A throwaway in-memory database with connetto's `jsonb` functions and
-/// collation, case folds and regular expression match registered, as every
-/// replica connection has them, acting as `role`.
+/// A throwaway in-memory database with the functions of a replica connection
+/// registered, acting as `role`.
 fn probe(tier: &'static str, role: Option<&str>) -> Result<SqliteConnection, SchemaError> {
     let refused = |detail: String| SchemaError::Sqlite { tier, detail };
     let mut probe =
@@ -2675,6 +2672,35 @@ mod tests {
         );
         assert!(bundle.schema_source().contains("REFERENCES folders(id)"));
         assert!(bundle.schema_source().contains("REFERENCES notes(id)"));
+    }
+
+    /// A `CHECK` on a constant pattern judges rows on a connection holding
+    /// none of connetto's functions.
+    #[test]
+    fn a_pattern_check_needs_no_registered_function() {
+        let tier = translate_tier(
+            "CREATE TABLE hooks (id INT PRIMARY KEY, \
+               url TEXT NOT NULL CHECK (url ~ '^https://[^[:space:]/?#]+'));",
+        )
+        .expect("the pattern translates");
+        let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+        connection
+            .batch_execute(&tier.ddl)
+            .expect("the table creates");
+        connection
+            .batch_execute("INSERT INTO hooks (id, url) VALUES (1, 'https://example.org/wake')")
+            .expect("a matching value is stored");
+        for refused in ["http://example.org", "https:///wake", "https://"] {
+            let error = connection
+                .batch_execute(&format!(
+                    "INSERT INTO hooks (id, url) VALUES (2, '{refused}')"
+                ))
+                .expect_err("a value the pattern refuses");
+            assert!(
+                error.to_string().contains("CHECK constraint failed"),
+                "{refused}: {error}"
+            );
+        }
     }
 
     /// The one replica names, for each of the five kind roles, the columns it

@@ -219,18 +219,6 @@ pub fn case_fold_functions() -> pg2sqlite_runtime::CaseFoldFunctions {
     pg2sqlite_runtime::CaseFoldFunctions::new(LOWER_FUNCTION, UPPER_FUNCTION)
 }
 
-/// The SQLite function a translated `~` and `!~` call, matching as the server
-/// does.
-pub const REGEX_FUNCTION: &str = "connetto_regex_match";
-
-/// pg2sqlite's regular expression match under [`REGEX_FUNCTION`], which the
-/// translation names and every replica connection registers.
-#[cfg(feature = "sqlite-functions")]
-#[must_use]
-pub fn regex_functions() -> pg2sqlite_runtime::RegexFunctions {
-    pg2sqlite_runtime::RegexFunctions::new(REGEX_FUNCTION)
-}
-
 /// The SQLite function of the role a replica connection acts as. A statement
 /// a policy or a grant gates fails where it is not a role of the deployment.
 pub const ACTING_ROLE_FUNCTION: &str = "connetto_acting_role";
@@ -259,9 +247,9 @@ pub fn register_acting_role(
     )
 }
 
-/// Registers on `conn` the [`jsonb_functions`], the [`case_fold_functions`]
-/// and the [`regex_functions`], which a translated replica's DDL may call
-/// before any row exists, and `role` as [`register_acting_role`] does.
+/// Registers on `conn` the [`jsonb_functions`] and the
+/// [`case_fold_functions`], which a translated replica's DDL may call before
+/// any row exists, and `role` as [`register_acting_role`] does.
 ///
 /// # Errors
 ///
@@ -274,7 +262,6 @@ pub fn register_replica_functions(
     jsonb_functions()
         .register(conn)
         .and_then(|()| case_fold_functions().register(conn))
-        .and_then(|()| regex_functions().register(conn))
         .and_then(|()| register_acting_role(conn, role))
 }
 
