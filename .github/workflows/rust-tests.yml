@@ -1,0 +1,172 @@
+---
+name: Rust tests
+
+# The whole Rust suite without instrumentation. ci.yml calls it for the pull
+# requests coverage.yml cannot serve, and nightly.yml calls it on main.
+"on":
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust-tests:
+    name: ${{ matrix.name }}
+    # Only main and same-repository pull requests may reach the self-hosted
+    # runners on emi. LINUX_HEAVY names their scale set, and unset it means GitHub's.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.LINUX_HEAVY || 'ubuntu-26.04' }}
+    # The discovery proofs fail here, never skip, when loopback multicast is
+    # missing (R76 slice 3).
+    env:
+      CONNETTO_REQUIRE_MULTICAST: "1"
+      # Pull requests build tests without thin LTO and with 16 codegen units.
+      # The nightly run keeps the release profile, so a thin-LTO-only bug
+      # still fails there.
+      CARGO_TEST_PROFILE: ${{ github.event_name == 'pull_request' && 'testfast' || 'release' }}
+      CARGO_INCREMENTAL: "0"
+      # Four parallel thin-LTO links peak at 21.8 GiB of a 32 GiB heavy VM.
+      CARGO_BUILD_JOBS: ${{ github.event_name == 'pull_request' && 'default' || '4' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Sharded by package so no single shard hits the execution cap: the
+      # heavy Docker-backed crates run alone or with their own family, and the
+      # light ones share a shard. The graph compiles once per shard, which is
+      # duplicated work traded for wall-clock under the cap.
+      matrix:
+        include:
+          - name: server
+            packages: -p connetto-server -p connetto-demo-tools
+            bins: ''
+          - name: client
+            packages: -p connetto-client -p connetto-sqlite-proof
+            bins: ''
+          - name: files
+            packages: >-
+              -p connetto-file-core
+              -p connetto-file-server
+              -p connetto-file-client
+            bins: ''
+          - name: rest
+            packages: >-
+              -p connetto-core
+              -p connetto-artifact-key
+              -p connetto-translate
+              -p connetto-ca
+              -p connetto-test-harness
+              -p connetto-demo-stack
+              -p connetto-dioxus
+              -p connetto-yew
+              -p tauri-plugin-connetto
+              -p connetto-tauri-page
+              -p connetto-peer
+              -p connetto-exchange
+              -p connetto-demo-support
+            # The offline-exchange proof names the demo server, so the rest
+            # shard compiles it beside its test binaries.
+            bins: -p connetto-demo-tools
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the demo artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: demo-artifacts
+          path: examples/deployment/artifacts
+
+      - name: Restore cargo downloads
+        if: runner.environment == 'github-hosted'
+        id: cache-1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: dl-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && format('dl-{0}-', runner.os) || '' }}
+
+      - name: Restore rust test output
+        if: runner.environment == 'github-hosted'
+        id: cache-2
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target
+          key: t-rust-tests-${{ matrix.name }}-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && format('t-rust-tests-{0}-{1}-', matrix.name, runner.os) || format('t-rust-tests-{0}-{1}-{2}-partial-', matrix.name, runner.os, hashFiles('**/Cargo.lock')) }}
+
+      - name: Install stable toolchain
+        uses: $/.github/actions/install-rust
+
+      # dbus-daemon backs the fake Secret portal the client suite starts, and
+      # the server links libpq for the drift guard's live catalog reads.
+      - name: Install keyring helpers and libpq
+        run: |
+          sudo apt-get update
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y keyutils dbus gnome-keyring libdbus-1-dev libpq-dev pkg-config
+
+      # --all-features turns on connetto-dioxus's desktop feature.
+      - name: Install desktop dependencies
+        if: matrix.name == 'rest'
+        uses: $/.github/actions/install-desktop-deps
+
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+
+      - name: Build spawned binaries
+        if: matrix.bins != ''
+        run: cargo +stable build --profile "$CARGO_TEST_PROFILE" --all-features --bins ${{ matrix.bins }}
+
+      - uses: $/.github/actions/pull-test-images
+      - uses: $/.github/actions/native-postgres
+
+      # nextest rather than cargo test, matching the local runner: each test
+      # gets its own process, which the merged tests/it targets rely on for
+      # log-capture isolation, and a wedged test is killed and named instead
+      # of holding the shard to the job timeout.
+      - name: Run Rust suite
+        env:
+          # The offline-exchange proof reads the binary the build step
+          # compiled, so the test does not build a server of its own.
+          CONNETTO_SERVER_BIN: ${{ matrix.name == 'rest' && format('{0}/target/{1}/demo-server', github.workspace, github.event_name == 'pull_request' && 'testfast' || 'release') || '' }}
+        run: keyctl session -- cargo +stable nextest run --cargo-profile "$CARGO_TEST_PROFILE" --all-features --test-threads 4 ${{ matrix.packages }}
+
+      - name: Prune target cache
+        if: always()
+        run: |
+          rm -rf target/debug/incremental
+          rm -rf target/release/incremental
+          rm -rf target/wasm32-unknown-unknown/debug/incremental
+          rm -rf target/wasm32-unknown-unknown/release/incremental
+          rm -rf target/tmp
+
+      - name: Save cargo downloads
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && steps.cache-1.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cache-1.outputs.cache-primary-key }}
+
+      - name: Save rust test output
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && steps.cache-2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target
+          key: ${{ steps.cache-2.outputs.cache-primary-key }}
+
+      - name: Save partial rust test output
+        if: (failure() || cancelled()) && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && steps.cache-2.outputs.cache-hit != 'true' && steps.cache-2.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target
+          key: ${{ steps.cache-2.outputs.cache-primary-key }}-partial-${{ github.run_id }}
