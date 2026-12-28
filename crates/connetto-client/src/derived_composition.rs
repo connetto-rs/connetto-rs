@@ -10,7 +10,7 @@ use crate::{
 };
 
 type Capture = ChangeSet<TableSchema<String>, String, Vec<u8>>;
-type ParsedCapture =
+pub(crate) type ParsedCapture =
     sqlite_diff_rs::DiffSet<sqlite_diff_rs::ChangesetFormat, TableSchema<String>, String, Vec<u8>>;
 type Operation<'operation> = ChangesetOp<'operation, TableSchema<String>, String, Vec<u8>>;
 
@@ -288,7 +288,7 @@ fn next_capture(
     }))
 }
 
-fn parse_capture(changeset: &[u8]) -> Result<ParsedCapture, ClientError> {
+pub(crate) fn parse_capture(changeset: &[u8]) -> Result<ParsedCapture, ClientError> {
     match ParsedDiffSet::parse(changeset).map_err(apply_error)? {
         ParsedDiffSet::Changeset(parsed) => Ok(parsed),
         ParsedDiffSet::Patchset(_) => Err(ClientError::Apply(
