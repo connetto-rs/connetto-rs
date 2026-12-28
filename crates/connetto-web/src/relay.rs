@@ -96,7 +96,7 @@ use connetto_core::messages::{
     UnsyncedWork, WriterRef, WritesSettled,
 };
 use connetto_core::traits::MaybeSend;
-use connetto_core::{Cursor, IncomingFrame, Major, Transport};
+use connetto_core::{CallerKind, Cursor, IncomingFrame, Major, Transport};
 use connetto_file_client::http::ContentHttp;
 use connetto_file_client::{
     BrowserHttp, BrowserStore, ChunkScan, ContentArchive, ContentError, ContentFlush,
@@ -3655,10 +3655,17 @@ where
     U::Error: core::fmt::Display,
 {
     let upstream_id = format!("agg-{id}-{}", subscribe.sub_id);
-    worker
+    match worker
         .subscribe_spec(&upstream_id, subscribe.spec.clone())
         .await
-        .map_err(RelayError::from)?;
+    {
+        Ok(()) => {}
+        Err(ClientError::NotGranted { table, kind }) => {
+            refuse_ungranted(tab, id, &subscribe.sub_id, table, kind);
+            return Ok(());
+        }
+        Err(err) => return Err(RelayError::from(err).into()),
+    }
     // While the worker is offline the server sends no bootstrap, so a tab would
     // otherwise show nothing until the worker connects. Answer the watch from
     // the resting table the worker keeps, replaying the frames the server
@@ -3755,6 +3762,10 @@ where
     }
     let tables = match worker.subscription_tables(&subscribe.spec) {
         Ok(tables) => tables,
+        Err(ClientError::NotGranted { table, kind }) => {
+            refuse_ungranted(tab, id, &subscribe.sub_id, table, kind);
+            return Ok(());
+        }
         Err(err) => {
             tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab subscription refused");
             send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
@@ -6386,6 +6397,13 @@ fn send_tab_nonfatal(tab: &TabState, related_to: &str, detail: &str) {
             detail: detail.to_owned(),
         },
     )));
+}
+
+/// Tell one tab its subscription reads a table or a column the worker's kind
+/// holds no grant for.
+fn refuse_ungranted(tab: &TabState, id: TabId, sub_id: &str, table: String, kind: CallerKind) {
+    tracing::warn!(tab = %id, %sub_id, %table, %kind, "tab subscription reads what the worker's kind may not");
+    send_tab_refusal(tab, sub_id, &Refused::NotGranted { table, kind });
 }
 
 /// Send one tab the refusal of its subscription `related_to`, the fixed phrase
