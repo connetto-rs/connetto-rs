@@ -188,4 +188,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_departure_reports_a_replica_sqlite_cannot_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = dir.path().join("store.db");
+        std::fs::write(&store, b"").expect("a file");
+        let key = ReplicaKey::from_bytes([0x42; ReplicaKey::LEN]);
+        let mut config = ClientConfig::new("alice".to_owned());
+        config.shared_tables.insert("tags".to_owned());
+        let refused = super::depart_alone(&store, Some(&key), Some((dir.path(), &key)), &config);
+        assert!(
+            matches!(&refused, Err(ClientError::Connect(_))),
+            "{refused:?}"
+        );
+    }
 }

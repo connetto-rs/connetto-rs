@@ -155,3 +155,21 @@ fn seeded_rows(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use connetto_core::schema::SchemaVersion;
+
+    use crate::{ClientError, ReplicaKey};
+
+    #[test]
+    fn a_replica_sqlite_cannot_open_is_a_connect_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let inspected = super::inspect(
+            dir.path().to_str().expect("utf-8"),
+            &ReplicaKey::from_bytes([0x42; ReplicaKey::LEN]),
+            &SchemaVersion::from_hash(b"a bundle".to_vec()),
+        );
+        assert!(matches!(inspected, Err(ClientError::Connect(_))));
+    }
+}

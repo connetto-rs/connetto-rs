@@ -15872,6 +15872,17 @@ mod tests {
         assert_eq!(conn.custody(), Custody::Verified);
     }
 
+    #[test]
+    fn a_replica_path_sqlite_cannot_open_is_a_connect_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = ReplicaKey::from_bytes([0x42; ReplicaKey::LEN]);
+        let replica = Replica::encrypted_file(dir.path().to_str().expect("utf-8"), Some(key))
+            .expect("replica");
+        let config = ClientConfig::new("unopenable-test");
+        let opened = ConnettoConnection::<FakeTransport>::open(&replica, DDL, &config, None);
+        assert!(matches!(opened, Err(ClientError::Connect(_))));
+    }
+
     /// A first boot whose schema fails partway leaves none of its earlier tables in the file.
     #[test]
     fn a_schema_failing_partway_leaves_no_table_behind() {

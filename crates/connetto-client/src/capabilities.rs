@@ -92,6 +92,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_no_database_is_an_error_and_misses_no_flag() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(file.path(), [0x5a; 4096]).expect("write the file");
+        let mut conn =
+            SqliteConnection::establish(file.path().to_str().expect("utf-8")).expect("open");
+        let error = missing(&mut conn, &FLAGS).expect_err("the header is unreadable");
+        assert_eq!(error.to_string(), "file is not a database");
+    }
+
+    #[test]
     fn the_flags_are_the_ones_the_build_configuration_lists() {
         let config = include_str!("../../../.cargo/config.toml");
         for variable in ["LIBSQLITE3_FLAGS", "SQLITE_WASM_RS_FLAGS"] {
