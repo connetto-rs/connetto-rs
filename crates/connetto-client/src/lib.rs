@@ -93,6 +93,7 @@ mod derived_composition;
 #[cfg(feature = "device-identity")]
 pub mod device_key;
 mod drain;
+mod dropped;
 pub mod dsl;
 #[cfg(feature = "device-identity")]
 mod enrolment;
@@ -184,6 +185,7 @@ pub use builder::{
 };
 pub use cipher::{ReplicaKey, UnlockError};
 pub use drain::DrainTimer;
+use dropped::ProvisionalRows;
 pub use dsl::{Boxed, Groups, RawSql, Rows, Scalar, Watchable};
 #[cfg(all(feature = "native-auth", target_os = "android"))]
 pub use keyring::KeystorePrompt;
@@ -1563,7 +1565,7 @@ pub struct MutationRekey {
 
 /// Relay bookkeeping drained after each protocol step.
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayNotice {
     /// A pending mutation changed its writer identity.
     MutationRekey(MutationRekey),
@@ -1575,6 +1577,12 @@ pub enum RelayNotice {
         through_seq: u64,
         /// Whether settlement runs inside the next row batch.
         before_patch: bool,
+    },
+    /// Provisional rows were dropped, and a replica that copied them is left
+    /// with rows this one no longer holds, whatever patch came with the drop.
+    ProvisionalDropped {
+        /// The logical names of the tables those rows are in.
+        tables: HashSet<String>,
     },
 }
 
@@ -2590,6 +2598,38 @@ fn affected_rows(changeset: &[u8], tables: &PolicyTables) -> Result<Vec<Affected
         .into_iter()
         .map(|WrittenRow { table, key, .. }| AffectedRow { table, key })
         .collect())
+}
+
+/// Drop the provisional rows `settlements` cover, each a writer and its
+/// frontier, returning them as read before the drop when `tracked`.
+fn drop_settled(
+    db: &mut SqliteConnection,
+    config: &ClientConfig,
+    settlements: &[(WriterRef, u64)],
+    tracked: bool,
+) -> Result<Option<ProvisionalRows>, ClientError> {
+    let settled = settlements
+        .iter()
+        .map(|(writer, through)| Ok((writer_id(writer), seq_storage(*through)?)))
+        .collect::<Result<Vec<_>, ClientError>>()?;
+    let entries = settled
+        .iter()
+        .map(|(writer, through)| (writer.clone(), i64::MIN..=*through));
+    let provisional = ProvisionalRows::read(db, config, tracked, entries, &[])?;
+    for (writer, through) in &settled {
+        derived::drop_through(db, &config.shared_tables, writer, *through)?;
+    }
+    Ok(provisional)
+}
+
+/// The tables a drop left stale in a copy of `held` under `patch`, none when
+/// nothing tracks them.
+fn stale_tables(
+    db: &mut SqliteConnection,
+    held: Option<ProvisionalRows>,
+    patch: Option<&holdings::ParsedPatch>,
+) -> Result<HashSet<String>, ClientError> {
+    held.map_or_else(|| Ok(HashSet::new()), |held| held.stale_tables(db, patch))
 }
 
 /// Decode a queued changeset into the rows it touched, each named as the
@@ -9382,12 +9422,18 @@ where
     /// and drop its state, so the next handshake does not present it again.
     fn retire_number(&mut self, number: WriterRef) -> Result<(), ClientError> {
         let secret = self.writers.get(&number).and_then(|queue| queue.secret);
+        let tracked = self.relay_notices.is_some();
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        store_transaction::<_, ClientError>(&mut self.db, &self.config, |database| {
+        let config = &self.config;
+        let stale = store_transaction::<_, ClientError>(&mut self.db, config, |database| {
+            let entries = [(writer_id(&number), dropped::EVERY_ENTRY)];
+            let held = ProvisionalRows::read(database, config, tracked, entries, &[])?;
             persist_retire(database, &number, secret.as_ref())?;
-            derived::drop_writer(database, &self.config.shared_tables, &writer_id(&number))?;
-            drop_writer_state(database, &number)
+            derived::drop_writer(database, &config.shared_tables, &writer_id(&number))?;
+            drop_writer_state(database, &number)?;
+            stale_tables(database, held, None)
         })?;
+        self.note_dropped(stale);
         self.writer_tasks.push_back(WriterTask {
             kind: WriterTaskKind::Retire(number, secret),
             request_id: writer_request_id(),
@@ -9528,8 +9574,9 @@ where
             })
             .copied()
             .collect();
+        let tracked = self.relay_notices.is_some();
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<(), ClientError, _>(|db| {
+        let stale = self.db.transaction::<_, ClientError, _>(|db| {
             for placement in &plan {
                 let entry = &self.writers[&placement.source].pending[&placement.original_seq];
                 let record = EntryRecord {
@@ -9550,6 +9597,10 @@ where
             if !plan.is_empty() {
                 persist_writer_state(db, target, next_seq, &head)?;
             }
+            let entries = emptied
+                .iter()
+                .map(|writer| (writer_id(writer), dropped::EVERY_ENTRY));
+            let provisional = ProvisionalRows::read(db, &self.config, tracked, entries, &[])?;
             for writer in dead {
                 if let WriterRef::Device(_) = writer {
                     // The owed retirement stands with the exclusion, so a
@@ -9566,8 +9617,9 @@ where
                     drop_writer_state(db, writer)?;
                 }
             }
-            Ok(())
+            stale_tables(db, provisional, None)
         })?;
+        self.note_dropped(stale);
         if !plan.is_empty() {
             let mut queue = self
                 .writers
@@ -11049,6 +11101,16 @@ where
         self.config.schema_major
     }
 
+    /// The shared store's layout, absent when this replica keeps its shared
+    /// tables in `main`.
+    ///
+    /// An embedder that serves a shared table's rows from this replica (the
+    /// relay hub) lays the account's overlay over the store's rows.
+    #[must_use]
+    pub fn shared_layout(&self) -> Option<Arc<connetto_core::schema::SharedLayout>> {
+        self.config.shared_layout.clone()
+    }
+
     /// The logical-to-physical table map this connection renames with.
     ///
     /// An embedder that serves other consumers from this replica (the relay
@@ -11199,6 +11261,28 @@ where
     #[doc(hidden)]
     pub fn track_relay_notices(&mut self) {
         self.relay_notices.get_or_insert_with(Vec::new);
+    }
+
+    /// Whether a snapshot read now can hold a row that a refusal or a
+    /// settlement later drops.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the store cannot be read.
+    #[doc(hidden)]
+    pub fn holds_unsettled(&mut self) -> Result<bool, ClientError> {
+        Ok(self.writers.values().any(|queue| !queue.pending.is_empty())
+            || outbox::holds_writes(&mut self.db)?
+            || derived::holds_any(&mut self.db)?)
+    }
+
+    /// Tell the relay hub which tables a drop of provisional rows changed.
+    fn note_dropped(&mut self, tables: HashSet<String>) {
+        if !tables.is_empty()
+            && let Some(notices) = &mut self.relay_notices
+        {
+            notices.push(RelayNotice::ProvisionalDropped { tables });
+        }
     }
 
     /// Drain relay bookkeeping after each protocol step, before forwarding its event.
@@ -13405,10 +13489,15 @@ where
             retention: self.config.tuning.acked_retention(),
             version: self.config.schema_version.as_ref(),
         };
-        {
+        let tracked = self.relay_notices.is_some();
+        let config = &self.config;
+        let stale = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
-            store_transaction::<_, ClientError>(&mut self.db, &self.config, |db| {
-                derived::drop_entry(db, shared, &writer_id(&writer), seq_storage(client_seq)?)?;
+            store_transaction::<_, ClientError>(&mut self.db, config, |db| {
+                let sequence = seq_storage(client_seq)?;
+                let entries = [(writer_id(&writer), sequence..=sequence)];
+                let held = ProvisionalRows::read(db, config, tracked, entries, &local)?;
+                derived::drop_entry(db, shared, &writer_id(&writer), sequence)?;
                 settle_pending(db, &writer, client_seq, &entry, &settled)?;
                 if !inverse.is_empty() {
                     db.apply_changeset(&inverse, rollback_omit)
@@ -13417,9 +13506,10 @@ where
                         replay::apply(db, &inverse, replay::Policy::Omit, &shared_route(shared))?;
                     }
                 }
-                Ok(())
-            })?;
-        }
+                stale_tables(db, held, None)
+            })?
+        };
+        self.note_dropped(stale);
         self.offer_changed(&writer);
         self.record_unsent()?;
         Ok(rows)
@@ -14257,12 +14347,17 @@ where
         {
             return Ok(());
         }
-        let shared = &self.config.shared_tables;
+        let tracked = self.relay_notices.is_some();
+        let config = &self.config;
         let exemption = ExemptWrites::raise(&self.write_flags);
-        store_transaction(&mut self.db, &self.config, |database| {
-            derived::drop_through(database, shared, &writer, through)
+        let stale = store_transaction::<_, ClientError>(&mut self.db, config, |database| {
+            let entries = [(writer.clone(), i64::MIN..=through)];
+            let held = ProvisionalRows::read(database, config, tracked, entries, &[])?;
+            derived::drop_through(database, &config.shared_tables, &writer, through)?;
+            stale_tables(database, held, None)
         })?;
         drop(exemption);
+        self.note_dropped(stale);
         self.record_unsent()
     }
 
@@ -15128,10 +15223,9 @@ where
         let mut confirmed: Option<Vec<provisional::ProvisionalRow>> = None;
         #[cfg(feature = "peer")]
         let replacing = cursor.is_none() && self.resyncing.contains(addressed_to);
+        let tracked = self.relay_notices.is_some() && !self.derived_settlements.is_empty();
         let applied = store_transaction::<_, ClientError>(&mut self.db, config, |conn| {
-            for (writer, through) in &self.derived_settlements {
-                derived::drop_through(conn, shared, &writer_id(writer), seq_storage(*through)?)?;
-            }
+            let provisional = drop_settled(conn, config, &self.derived_settlements, tracked)?;
             let held = match set {
                 Some(set) => Some(holdings::PatchHoldings::read(conn, config, set)?),
                 None => None,
@@ -15173,7 +15267,7 @@ where
             if let Some(cursor) = cursor {
                 persist_cursor_and_subjects(conn, cursor, coverage)?;
             }
-            Ok(())
+            stale_tables(conn, provisional, set)
         });
         self.apply_counting.store(false, Ordering::Relaxed);
         drop(suspended);
@@ -15188,7 +15282,8 @@ where
         } else if let Ok(mut stage) = self.apply_staging.lock() {
             stage.clear();
         }
-        applied?;
+        let stale = applied?;
+        self.note_dropped(stale);
         self.derived_settlements.clear();
         #[cfg(feature = "peer")]
         if let Some(rows) = confirmed.filter(|rows| !rows.is_empty()) {
@@ -15630,11 +15725,16 @@ mod tests {
         assert_retired_derived_rows(&mut connection);
         assert_eq!(
             connection.take_relay_notices(),
-            vec![RelayNotice::WritesSettled {
-                writer: WriterRef::Number(7),
-                through_seq: 2,
-                before_patch: false,
-            }]
+            vec![
+                RelayNotice::ProvisionalDropped {
+                    tables: std::iter::once("effect".to_owned()).collect(),
+                },
+                RelayNotice::WritesSettled {
+                    writer: WriterRef::Number(7),
+                    through_seq: 2,
+                    before_patch: false,
+                },
+            ]
         );
     }
 

@@ -130,6 +130,25 @@ async fn a_rejected_write_to_a_public_table_is_undone_in_the_shared_store() {
 }
 
 #[tokio::test]
+async fn a_refusal_names_a_shared_table_no_trigger_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut alice = open(
+        directory.path(),
+        super::support::SharedKeys::default(),
+        "alice",
+    )
+    .await;
+    alice.track_relay_notices();
+    alice
+        .conn()
+        .batch_execute("INSERT INTO tags VALUES (1, 'red')")
+        .unwrap();
+    assert_eq!(alice.push().await.unwrap(), Some(1));
+    refuse(&mut alice, 1).await;
+    assert_eq!(super::support::dropped_tables(&mut alice), ["tags"]);
+}
+
+#[tokio::test]
 async fn a_rejected_write_spanning_public_and_private_tables_is_undone_in_both() {
     let directory = tempfile::tempdir().unwrap();
     let mut alice = open(
