@@ -137,6 +137,12 @@ fn verdict(warning: &TranslationWarning) -> Verdict {
         TranslationWarning::LossyDowngrade { construct, .. } if construct == "index INCLUDE" => {
             Verdict::Shown
         }
+        // Every table under a policy is held as a view, and no translation can count its writes.
+        TranslationWarning::LossyDowngrade { construct, .. }
+            if construct == "affected row count" =>
+        {
+            Verdict::Shown
+        }
         TranslationWarning::LossyDowngrade { location, .. } => Verdict::Refuses(match location {
             DowngradeLocation::Column { table, column } => {
                 Some(WarningPlace::column(table, column))
@@ -324,6 +330,23 @@ mod tests {
             to: "enforced under PRAGMA foreign_keys".to_owned(),
             location: DowngradeLocation::Script,
             reason: "connection state".to_owned(),
+        };
+        let none = Acknowledgements::new();
+        none.check(std::slice::from_ref(&warning))
+            .expect("shown, never refused");
+        assert_eq!(none.reason_for(&warning), None);
+    }
+
+    #[test]
+    fn the_uncounted_writes_of_a_table_held_as_a_view_are_shown_only() {
+        let warning = TranslationWarning::LossyDowngrade {
+            construct: "affected row count".to_owned(),
+            from: "the rows written".to_owned(),
+            to: "zero".to_owned(),
+            location: DowngradeLocation::Object(DeclaredObject::Table {
+                name: "notes".to_owned(),
+            }),
+            reason: "the replica holds the table as a view".to_owned(),
         };
         let none = Acknowledgements::new();
         none.check(std::slice::from_ref(&warning))
