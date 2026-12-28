@@ -921,18 +921,15 @@ impl std::fmt::Debug for SqlFunctions {
 /// leave the client matching nothing, renaming nothing, and going silently
 /// empty.
 ///
-/// The view list is separate from the pairs and is wider than them, because a
-/// translation emits views of its own beside the one carrying the logical
-/// name. Reading it from the built database rather than deducing it keeps
-/// connetto ignorant of how upstream names those, which is the same argument
-/// again.
+/// The view list is separate from the pairs and can be wider than them, since
+/// it also holds the views the source declares.
 ///
 /// ```
 /// use connetto_client::PolicyTables;
 ///
 /// let tables = PolicyTables::from_translation(
 ///     [("orders", "orders_rls")],
-///     ["orders", "orders_rls_violations"],
+///     ["orders", "open_orders"],
 /// );
 /// assert_eq!(tables.physical("orders"), Some("orders_rls"));
 /// assert_eq!(tables.logical("orders_rls"), Some("orders"));
@@ -2849,7 +2846,7 @@ diesel::table! {
 /// Refuse to open when the replica's views and the translation's disagree.
 ///
 /// A translation that split a table emits a view carrying the logical name,
-/// plus views of its own beside it, and the artifact lists all of them. So the
+/// and the artifact lists every view of the replica. So the
 /// two sets must be equal, and either direction of a difference means the map
 /// and the DDL came from different builds. Both are silent if allowed
 /// through: a view the map does not name is applied into directly, reports
