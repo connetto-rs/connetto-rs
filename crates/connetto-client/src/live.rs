@@ -111,12 +111,16 @@ enum ReadTier {
 /// The tables a watched query reads, as SQLite reports them while it
 /// prepares it.
 struct WatchedTables {
-    /// Every relation the query names and every table it reads, whose
-    /// changes refresh the handle.
+    /// Every relation the query names and every table it reads but the ones
+    /// left out of [`beyond`](Self::beyond), whose changes refresh the
+    /// handle.
     all: HashSet<String>,
     /// The tables read through views and policies beyond the ones the query
     /// names. The replica's views filter through their rows, which neither a
     /// server nor a relay's hub serves unless a subscription names them.
+    /// A table the connection's kind may not read is not among them, since
+    /// no server serves it to the kind and only another kind's branch of a
+    /// policy reads it.
     beyond: HashSet<String>,
     tier: ReadTier,
 }
@@ -148,7 +152,15 @@ impl WatchedTables {
         } else {
             ReadTier::Mixed
         };
-        let beyond: HashSet<String> = read.difference(&all).cloned().collect();
+        let mut beyond = HashSet::new();
+        for table in read.difference(&all) {
+            if !matches!(
+                conn.subscription_tables(&whole_table_spec(table)),
+                Err(ClientError::NotGranted { .. })
+            ) {
+                beyond.insert(table.clone());
+            }
+        }
         all.extend(beyond.iter().cloned());
         Ok(Self { all, beyond, tier })
     }
@@ -209,10 +221,12 @@ fn whole_table_specs(local: &HashSet<String>, tables: &HashSet<String>) -> Vec<S
         .map(String::as_str)
         .collect();
     synced.sort_unstable();
-    synced
-        .into_iter()
-        .map(|table| SubscriptionSpec::new(format!("SELECT * FROM {}", quote_ident(table))))
-        .collect()
+    synced.into_iter().map(whole_table_spec).collect()
+}
+
+/// The subscription to every row of `table`.
+fn whole_table_spec(table: &str) -> SubscriptionSpec {
+    SubscriptionSpec::new(format!("SELECT * FROM {}", quote_ident(table)))
 }
 
 /// One SQL literal for a wire value, so a primary key can be matched inside a

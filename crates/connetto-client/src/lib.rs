@@ -13557,6 +13557,9 @@ where
     /// expands and every policy helper those call.
     /// A helper runs its body as a statement of its own, so each helper a
     /// statement reads adds the reads of its body.
+    /// A helper body reading what this connection's kind may not adds no
+    /// reads, since that statement is prepared only when the helper is called
+    /// and is then refused, as a branch taken for another kind never calls it.
     /// A `temp` table is the connection's own and never among them.
     ///
     /// # Errors
@@ -13586,7 +13589,12 @@ where
                 continue;
             }
             let helper = &helpers[index];
-            for read in self.reads_with(&helper.body, helper.parameters.len())? {
+            let body = match self.reads_with(&helper.body, helper.parameters.len()) {
+                Ok(body) => body,
+                Err(ClientError::NotGranted { .. }) => continue,
+                Err(error) => return Err(error),
+            };
+            for read in body {
                 if !reads.contains(&read) {
                     reads.push(read);
                 }
