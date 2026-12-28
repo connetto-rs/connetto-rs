@@ -1962,8 +1962,12 @@ fn major_literal(major: connetto_core::Major) -> String {
 }
 
 /// Wrap `text` in a Rust raw string literal, adding `#`s until the closing
-/// delimiter cannot occur inside.
+/// delimiter cannot occur inside, or in an escaped one where `text` holds a
+/// carriage return, which a raw string cannot.
 fn raw_literal(text: &str) -> String {
+    if text.contains('\r') {
+        return format!("{text:?}");
+    }
     let mut hashes = String::new();
     while text.contains(format!("\"{hashes}").as_str()) {
         hashes.push('#');
@@ -2459,6 +2463,13 @@ mod tests {
             assert!(end > start, "the literal has an interior");
             assert_eq!(&literal[start + 1..end], text, "the interior is the input");
         }
+    }
+
+    /// Rust refuses a bare carriage return in a raw string, and the `GLOB`
+    /// set of `[:space:]` holds one.
+    #[test]
+    fn a_carriage_return_is_written_escaped() {
+        assert_eq!(raw_literal("[^\t-\r \"]"), r#""[^\t-\r \"]""#);
     }
 
     /// The replica a render test bundle holds.
