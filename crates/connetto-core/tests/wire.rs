@@ -29,9 +29,9 @@ use connetto_core::{
         Provenance, ProvisionalStatus, ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot,
         ReplaceShareKeys, RetireWriter, RevocationUpdate, RevokeDeviceRequest, ShareKeysReplaced,
         SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe,
-        SubscriptionShape, SubscriptionSpec, TabReset, TabResetAnswer, TabResetOutcome,
-        Unsubscribe, Verdict, WriterAnswer, WriterGrant, WriterOutcome, WriterRef, WriterRequest,
-        WriterSecret, WritesSettled,
+        SubscriptionCursor, SubscriptionShape, SubscriptionSpec, TabReset, TabResetAnswer,
+        TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant, WriterOutcome, WriterRef,
+        WriterRequest, WriterSecret, WritesSettled,
     },
     version::PROTOCOL_VERSION,
 };
@@ -226,6 +226,27 @@ fn completed_memberships_round_trip_and_default_empty() {
     );
     handshake.completed_memberships = vec!["team_members".into(), "project_members".into()];
     round_trip_control(&ControlMessage::Handshake(handshake));
+}
+
+#[test]
+fn resume_cursors_round_trip_and_default_empty() {
+    let handshake = Handshake::new(PROTOCOL_VERSION, "client-a");
+    let empty = serde_json::to_value(&handshake).expect("encode handshake");
+    assert!(empty.get("resume_cursors").is_none());
+    assert_eq!(
+        serde_json::from_value::<Handshake>(empty).expect("decode handshake"),
+        handshake,
+    );
+    round_trip_control(&ControlMessage::Handshake(handshake.with_resume_cursors([
+        SubscriptionCursor {
+            sub_id: "orders".into(),
+            cursor: Cursor::new(vec![0xde, 0xad]),
+        },
+        SubscriptionCursor {
+            sub_id: "connetto-membership:team_members".into(),
+            cursor: Cursor::new(vec![0xbe, 0xef]),
+        },
+    ])));
 }
 
 #[test]

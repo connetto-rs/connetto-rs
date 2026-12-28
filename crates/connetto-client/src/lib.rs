@@ -28,10 +28,10 @@ use connetto_core::messages::{
     CourierNotice, CourierNoticeAck, CourierNoticeRow, FatalErrorReason, GateState, Handshake,
     HeldWork, MutationHeader, MutationPatch, MutationReject, MutationRejectReason, Ping,
     PriorRefusal, Provenance, ReplaceShareKeys, RetireWriter, ShareKeyChange, SqliteValue,
-    Subscribe, SubscriptionSpec, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal,
-    TabIdentity, TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer, TabShareKeyChange,
-    TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse, Unsubscribe,
-    WriterAnswer, refuses_subscription,
+    Subscribe, SubscriptionCursor, SubscriptionSpec, TabDismissAnswer, TabDismissOutcome,
+    TabDismissRefusal, TabIdentity, TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer,
+    TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse,
+    Unsubscribe, WriterAnswer, refuses_subscription,
 };
 #[cfg(feature = "device-identity")]
 use connetto_core::messages::{BindDevice, WriterOutcome, writer_bind_message};
@@ -4927,6 +4927,7 @@ struct HandshakeInput<'a> {
     /// The coverage last applied at the resume cursor, presented with it.
     cursor_subjects: Option<&'a [String]>,
     completed_memberships: Vec<String>,
+    resume_cursors: Vec<SubscriptionCursor>,
 }
 
 fn live_share_grants(config: &ClientConfig, now: i64) -> impl Iterator<Item = &Grant> {
@@ -5008,11 +5009,13 @@ where
         now,
         cursor_subjects,
         completed_memberships,
+        resume_cursors,
     } = input;
     let grants = presented_grants(config, token_source, now).await?;
     let mut handshake = Handshake::new(PROTOCOL_VERSION, config.client_id.clone())
         .with_grants(grants)
-        .with_writer(writer);
+        .with_writer(writer)
+        .with_resume_cursors(resume_cursors);
     if let Some(seq) = settled_through {
         handshake = handshake.with_settled_through(seq);
     }
@@ -5669,6 +5672,41 @@ enum AttachReplay {
 /// The label prefix the server gives a hidden membership subscription (R27).
 const MEMBERSHIP_LABEL_PREFIX: &str = "connetto-membership:";
 
+/// Which position one live patch moves.
+#[derive(Clone, Copy)]
+enum CursorMove<'a> {
+    /// The one every caught-up subscription follows.
+    Shared(&'a Cursor),
+    /// The addressed subscription's own, its catch-up not ended yet.
+    Own(&'a Cursor),
+}
+
+/// Persist what a live patch for `label` moved. Every subscription in `ended`,
+/// whose values are the positions they held of their own, follows the shared one.
+fn persist_cursor_move(
+    database: &mut SqliteConnection,
+    moved: Option<CursorMove<'_>>,
+    label: &str,
+    coverage: Option<&[String]>,
+    ended: &HashMap<String, Option<Cursor>>,
+) -> Result<(), ClientError> {
+    let cursor = match moved {
+        Some(CursorMove::Shared(cursor)) => cursor,
+        Some(CursorMove::Own(cursor)) => return subscriptions::replayed(database, label, cursor),
+        None => return Ok(()),
+    };
+    persist_cursor_and_subjects(database, cursor, coverage)?;
+    let mut apart = ended
+        .iter()
+        .filter(|(_, own)| own.is_some())
+        .map(|(label, _)| label.as_str())
+        .peekable();
+    if apart.peek().is_some() {
+        subscriptions::follow(database, apart)?;
+    }
+    Ok(())
+}
+
 #[derive(PartialEq, Eq)]
 enum SnapshotPhase {
     Declared,
@@ -5863,6 +5901,11 @@ pub struct ConnettoConnection<T: Transport> {
     cursor_subjects: Option<Vec<String>>,
     /// Row declarations and deliveries awaiting their ordered completion.
     open_snapshots: HashMap<String, SnapshotPhase>,
+    /// The subscriptions whose delivery ended on this connection, each with
+    /// the position it holds of its own, `None` when it follows the shared
+    /// one. A live patch to one of them covers them all, since live patches
+    /// arrive in commit order.
+    ended: HashMap<String, Option<Cursor>>,
     /// The membership subscriptions the server holds open on this connection,
     /// by label.
     memberships: HashMap<String, ServedMembership>,
@@ -6057,6 +6100,8 @@ fn install_replica_metadata(
         acked::VERSION_COLUMN,
         acked::DISMISSED_COLUMN,
         "ALTER TABLE _connetto_subscription ADD COLUMN shape INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE _connetto_snapshot ADD COLUMN cursor BLOB",
+        "ALTER TABLE _connetto_snapshot ADD COLUMN replaying BOOLEAN NOT NULL DEFAULT 0",
     ]
     .into_iter();
     #[cfg(feature = "peer")]
@@ -6477,6 +6522,7 @@ where
             history_cleared: false,
             cursor_subjects,
             open_snapshots: HashMap::new(),
+            ended: HashMap::new(),
             memberships: HashMap::new(),
             membership_fence: None,
             released: holdings::Released::default(),
@@ -6768,6 +6814,11 @@ where
         }
         self.courier_audit.disconnected();
         self.open_snapshots.clear();
+        self.ended.clear();
+        if let Some(shared) = &self.last_cursor {
+            let _suspended = ExemptWrites::raise(&self.write_flags);
+            subscriptions::freeze_cursors(&mut self.db, shared)?;
+        }
         self.wire = Some(Wire {
             transport,
             connection_id: ack.connection_id,
@@ -7024,6 +7075,7 @@ where
         } else {
             Vec::new()
         };
+        let resume_cursors = subscriptions::resume_cursors(&mut self.db)?;
         let answer = exchange_handshake(
             transport,
             HandshakeInput {
@@ -7032,6 +7084,7 @@ where
                 resume: self.last_cursor.as_ref(),
                 cursor_subjects: self.cursor_subjects.as_deref(),
                 completed_memberships,
+                resume_cursors,
                 resume_token: self.run.as_ref().map(|run| run.resume_token.as_str()),
                 writer,
                 settled_through,
@@ -10175,6 +10228,7 @@ where
         self.declaration_fence = None;
         self.share_key_retry_at = None;
         self.open_snapshots.clear();
+        self.ended.clear();
         self.memberships.clear();
         self.membership_fence = None;
         self.unfenced_computed.clear();
@@ -11184,7 +11238,7 @@ where
         Ok(())
     }
 
-    /// The highest resume cursor applied so far, if any.
+    /// The resume cursor the caught-up subscriptions share, if any.
     #[must_use]
     pub const fn cursor(&self) -> Option<&Cursor> {
         self.last_cursor.as_ref()
@@ -12520,6 +12574,7 @@ where
         } else {
             self.open_snapshots
                 .insert(sub_id.to_owned(), SnapshotPhase::Declared);
+            self.stop_following(sub_id)?;
         }
         let snapshot_complete =
             !computed && subscriptions::snapshot_complete(&mut self.db, sub_id)?;
@@ -12791,6 +12846,7 @@ where
         }
         self.refused.remove(sub_id);
         self.open_snapshots.remove(sub_id);
+        self.ended.remove(sub_id);
         self.resyncing.remove(sub_id);
         self.unfenced_computed.remove(sub_id);
         Ok(())
@@ -13043,7 +13099,6 @@ where
             }
             Some(IncomingFrame::Bulk(BulkMessage::LivePatch(patch))) => {
                 self.apply_patch(&patch.patchset_zstd, Some(&patch.cursor), &patch.sub_id)?;
-                self.last_cursor = Some(patch.cursor.clone());
                 self.ack_one().await?;
                 ClientEvent::LivePatch {
                     sub_id: patch.sub_id,
@@ -13842,6 +13897,7 @@ where
 
     fn begin_snapshot(&mut self, label: &str) -> Result<(), ClientError> {
         self.interrupt_snapshot(label);
+        self.ended.remove(label);
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
         let served = self.memberships.contains_key(label);
@@ -13861,38 +13917,64 @@ where
         Ok(())
     }
 
+    /// Record that the delivery of `label` ended at `cursor`. Live patches of
+    /// the other subscriptions can still be queued behind this end with a
+    /// lower position, so the shared cursor moves only when none follows it.
     fn finish_snapshot(&mut self, label: &str, cursor: Cursor) -> Result<(), ClientError> {
         let receiving = self.open_snapshots.get(label) == Some(&SnapshotPhase::Receiving);
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let coverage = self.cursor_subjects.as_deref();
-        self.db.transaction::<_, ClientError, _>(|database| {
+        let (own, moves_shared) = self.db.transaction::<_, ClientError, _>(|database| {
             if receiving {
                 subscriptions::finish_snapshot(database, label)?;
             }
-            if !cursor.is_empty() {
-                persist_cursor_and_subjects(database, &cursor, coverage)?;
+            subscriptions::end_replay(database, label)?;
+            if cursor.is_empty() {
+                return Ok((subscriptions::own_cursor(database, label)?, false));
             }
-            Ok(())
+            if subscriptions::followed_beside(database, label)? {
+                subscriptions::set_own_cursor(database, label, &cursor)?;
+                return Ok((Some(cursor.clone()), false));
+            }
+            persist_cursor_and_subjects(database, &cursor, coverage)?;
+            subscriptions::follow(database, [label])?;
+            Ok((None, true))
         })?;
-        if !cursor.is_empty() {
+        if moves_shared {
             self.last_cursor = Some(cursor);
         }
+        self.ended.insert(label.to_owned(), own);
         self.open_snapshots.remove(label);
         Ok(())
     }
 
-    fn refuse_declaration(&mut self, related_to: Option<&str>) {
-        if let Some(label) = related_to {
-            self.interrupt_snapshot(label);
+    /// Keep `label` at the position it reached, since the server no longer
+    /// delivers its changes in step with the others'.
+    fn stop_following(&mut self, label: &str) -> Result<(), ClientError> {
+        if let (Some(None), Some(shared)) = (self.ended.remove(label), &self.last_cursor) {
+            let _suspended = ExemptWrites::raise(&self.write_flags);
+            subscriptions::set_own_cursor(&mut self.db, label, shared)?;
         }
-        if let (Some(related_to), Some(fence)) = (related_to, &mut self.declaration_fence) {
-            fence.sub_ids.retain(|sub_id| sub_id != related_to);
+        Ok(())
+    }
+
+    fn refuse_declaration(&mut self, related_to: Option<&str>) -> Result<(), ClientError> {
+        let Some(label) = related_to else {
+            return Ok(());
+        };
+        self.interrupt_snapshot(label);
+        if let Some(fence) = &mut self.declaration_fence {
+            fence.sub_ids.retain(|sub_id| sub_id != label);
         }
+        self.stop_following(label)
     }
 
     /// A server throttle, deferring the pending write it names.
-    fn rate_limited(&mut self, limited: connetto_core::messages::RateLimited) -> ClientEvent {
-        self.refuse_declaration(limited.related_to.as_deref());
+    fn rate_limited(
+        &mut self,
+        limited: connetto_core::messages::RateLimited,
+    ) -> Result<ClientEvent, ClientError> {
+        self.refuse_declaration(limited.related_to.as_deref())?;
         // A deferred subscription's memberships stay unknown on this connection.
         if limited
             .related_to
@@ -13932,10 +14014,10 @@ where
             );
             self.recompute_share_key_deadline();
         }
-        ClientEvent::RateLimited {
+        Ok(ClientEvent::RateLimited {
             related_to: limited.related_to,
             retry_after_ms: limited.retry_after_ms,
-        }
+        })
     }
 
     #[expect(
@@ -14001,6 +14083,7 @@ where
                     self.invalidate_coverage()?;
                 }
                 self.interrupt_snapshot(&resync.sub_id);
+                self.ended.remove(&resync.sub_id);
                 let aggregate = self.clear_subscription_rows(&resync.sub_id, &resync.reason)?;
                 // The replacement snapshot lands after this, so the pending writes
                 // this clear took off the replica go back on its `SnapshotEnd`, not
@@ -14110,7 +14193,7 @@ where
                         self.raise_courier_candidates_if_changed(author)?;
                     }
                 }
-                self.refuse_declaration(err.related_to.as_deref());
+                self.refuse_declaration(err.related_to.as_deref())?;
                 Ok(Some(ClientEvent::NonFatal {
                     related_to: err.related_to,
                     detail: err.detail,
@@ -14124,14 +14207,14 @@ where
                         kind: refusal.kind,
                     },
                 );
-                self.refuse_declaration(Some(&refusal.sub_id));
+                self.refuse_declaration(Some(&refusal.sub_id))?;
                 Ok(Some(ClientEvent::SubscriptionNotGranted {
                     sub_id: refusal.sub_id,
                     table: refusal.table,
                     kind: refusal.kind,
                 }))
             }
-            ControlMessage::RateLimited(limited) => Ok(Some(self.rate_limited(limited))),
+            ControlMessage::RateLimited(limited) => self.rate_limited(limited).map(Some),
             // A relay's reachability rides this connection's own state event, a tab reading its world through it.
             ControlMessage::SyncStatus(status) => {
                 if status == SyncStatus::Standalone {
@@ -14559,6 +14642,7 @@ where
         let mut resyncing = false;
         for label in labels {
             resyncing |= self.resyncing.remove(label);
+            self.ended.remove(label);
         }
         let released = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
@@ -15161,8 +15245,19 @@ where
         })
     }
 
-    /// Apply one compressed server patchset to the replica, recording
-    /// `cursor` in the same transaction when one accompanies it, so a crash
+    /// What a live patch for `label` at `cursor` lets this replica resume
+    /// past, `None` when it moves no position, as the rows a snapshot missed
+    /// do, which carry that snapshot's own cursor.
+    fn cursor_move<'a>(&self, label: &str, cursor: &'a Cursor) -> Option<CursorMove<'a>> {
+        let Some(own) = self.ended.get(label) else {
+            return Some(CursorMove::Own(cursor));
+        };
+        (own.as_ref().or(self.last_cursor.as_ref()) != Some(cursor))
+            .then_some(CursorMove::Shared(cursor))
+    }
+
+    /// Apply one compressed server patchset to the replica, recording what
+    /// `cursor` moves in the same transaction when one accompanies it, so a crash
     /// never separates an applied change from its resume point. The write
     /// exemption is raised throughout, so the outbox never records what the
     /// server already knows.
@@ -15222,6 +15317,7 @@ where
         // into `applied_rows` only after the transaction commits and is cleared
         // on rollback, so a failed apply leaves no phantom counts.
         self.apply_counting.store(true, Ordering::Relaxed);
+        let moved = cursor.and_then(|cursor| self.cursor_move(addressed_to, cursor));
         // The coverage the cursor carries, materialized before the closure so
         // the pair writes in the same statement as the cursor.
         let coverage = self.cursor_subjects.as_deref();
@@ -15273,14 +15369,15 @@ where
                     }
                 }
             }
-            if let Some(cursor) = cursor {
-                persist_cursor_and_subjects(conn, cursor, coverage)?;
-            }
-            Ok(())
+            persist_cursor_move(conn, moved, addressed_to, coverage, &self.ended)
         });
         self.apply_counting.store(false, Ordering::Relaxed);
         drop(suspended);
         if applied.is_ok() {
+            if let Some(CursorMove::Shared(cursor)) = moved {
+                self.last_cursor = Some(cursor.clone());
+                self.ended.values_mut().for_each(|own| *own = None);
+            }
             if let (Ok(mut stage), Ok(mut rows)) =
                 (self.apply_staging.lock(), self.applied_rows.lock())
             {

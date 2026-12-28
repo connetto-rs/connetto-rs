@@ -265,6 +265,25 @@ async fn a_resync_or_an_unsubscribe_releases_only_its_identitys_holdings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_up_dropped_part_way_makes_a_subscription_sharing_its_table_read_whole() {
+    for replayed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let keys = SharedKeys::default();
+        let mut alice = identity(directory.path(), &keys, "alice").await;
+        alice.holding("a", TAGS, "tags", &[1]).await;
+        alice.holding("b", TAGS, "tags", &[1]).await;
+        alice.resume().await;
+        alice.ended("a").await;
+        if replayed {
+            alice.live("b", Patch::default().insert("tags", 2)).await;
+        }
+        alice.conn.unsubscribe("b").await.unwrap();
+        alice.resume().await;
+        assert_eq!(alice.declared_complete("a").await, !replayed);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncate_releases_every_identitys_subscription_holdings_but_no_unsent_one() {
     let directory = tempfile::tempdir().unwrap();
     let keys = SharedKeys::default();

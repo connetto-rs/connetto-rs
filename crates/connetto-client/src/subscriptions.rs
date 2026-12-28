@@ -10,7 +10,10 @@
 //! Normalised into three tables so a query shared by several subscriptions is
 //! stored once. R15 reads this same set to decide which rows are still covered.
 
-use connetto_core::messages::{SqliteValue, SubscriptionShape, SubscriptionSpec};
+use connetto_core::Cursor;
+use connetto_core::messages::{
+    SqliteValue, SubscriptionCursor, SubscriptionShape, SubscriptionSpec,
+};
 use core::time::Duration;
 
 use diesel::prelude::*;
@@ -32,7 +35,8 @@ pub(crate) const SUBSCRIPTION_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_
     position INTEGER NOT NULL, kind INTEGER NOT NULL, value BLOB, \
     PRIMARY KEY (subscription_id, position)); \
     CREATE TABLE IF NOT EXISTS _connetto_snapshot \
-    (id TEXT PRIMARY KEY, complete BOOLEAN NOT NULL)";
+    (id TEXT PRIMARY KEY, complete BOOLEAN NOT NULL, cursor BLOB, \
+    replaying BOOLEAN NOT NULL DEFAULT 0)";
 
 /// Record the persisted subscription set's tables and the declarations that
 /// hold them.
@@ -101,7 +105,151 @@ diesel::table! {
         id -> Text,
         /// Whether the last begin reached its matching end.
         complete -> Bool,
+        /// The position this subscription received everything up to, `NULL`
+        /// while the replica's shared cursor is that position.
+        cursor -> Nullable<Binary>,
+        /// Whether a catch-up applied rows and has not ended, so a row it
+        /// wrote can be older than what another subscription delivered.
+        replaying -> Bool,
     }
+}
+
+/// The completed subscriptions holding a position of their own.
+pub(crate) fn resume_cursors(
+    database: &mut SqliteConnection,
+) -> Result<Vec<SubscriptionCursor>, ClientError> {
+    let own: Vec<(String, Option<Vec<u8>>)> = snapshot::table
+        .filter(snapshot::complete)
+        .filter(snapshot::cursor.is_not_null())
+        .order(snapshot::id)
+        .select((snapshot::id, snapshot::cursor))
+        .load(database)?;
+    Ok(own
+        .into_iter()
+        .filter_map(|(sub_id, cursor)| {
+            Some(SubscriptionCursor {
+                sub_id,
+                cursor: Cursor::new(cursor?),
+            })
+        })
+        .collect())
+}
+
+/// Give every completed subscription following the shared cursor `shared` as
+/// its own, so the shared one can move without it.
+pub(crate) fn freeze_cursors(
+    database: &mut SqliteConnection,
+    shared: &Cursor,
+) -> Result<(), ClientError> {
+    diesel::update(
+        snapshot::table
+            .filter(snapshot::complete)
+            .filter(snapshot::cursor.is_null()),
+    )
+    .set(snapshot::cursor.eq(shared.as_bytes()))
+    .execute(database)?;
+    Ok(())
+}
+
+/// Make the subscriptions `labels` name follow the shared cursor.
+pub(crate) fn follow<'a>(
+    database: &mut SqliteConnection,
+    labels: impl IntoIterator<Item = &'a str>,
+) -> Result<(), ClientError> {
+    diesel::update(snapshot::table.filter(snapshot::id.eq_any(labels)))
+        .set(snapshot::cursor.eq(None::<Vec<u8>>))
+        .execute(database)?;
+    Ok(())
+}
+
+/// Whether a completed subscription besides `label` follows the shared cursor.
+pub(crate) fn followed_beside(
+    database: &mut SqliteConnection,
+    label: &str,
+) -> Result<bool, ClientError> {
+    Ok(diesel::select(diesel::dsl::exists(
+        snapshot::table
+            .filter(snapshot::id.ne(label))
+            .filter(snapshot::complete)
+            .filter(snapshot::cursor.is_null()),
+    ))
+    .get_result(database)?)
+}
+
+/// The position `label` holds of its own, `None` when it follows the shared one.
+pub(crate) fn own_cursor(
+    database: &mut SqliteConnection,
+    label: &str,
+) -> Result<Option<Cursor>, ClientError> {
+    Ok(snapshot::table
+        .find(label)
+        .select(snapshot::cursor)
+        .first::<Option<Vec<u8>>>(database)
+        .optional()?
+        .flatten()
+        .map(Cursor::new))
+}
+
+/// Record `cursor` as the position of the completed subscription `label`.
+pub(crate) fn set_own_cursor(
+    database: &mut SqliteConnection,
+    label: &str,
+    cursor: &Cursor,
+) -> Result<(), ClientError> {
+    diesel::update(snapshot::table.find(label).filter(snapshot::complete))
+        .set(snapshot::cursor.eq(cursor.as_bytes()))
+        .execute(database)?;
+    Ok(())
+}
+
+/// Record that the catch-up of `label` applied rows up to `cursor`.
+pub(crate) fn replayed(
+    database: &mut SqliteConnection,
+    label: &str,
+    cursor: &Cursor,
+) -> Result<(), ClientError> {
+    diesel::update(snapshot::table.find(label).filter(snapshot::complete))
+        .set((
+            snapshot::cursor.eq(cursor.as_bytes()),
+            snapshot::replaying.eq(true),
+        ))
+        .execute(database)?;
+    Ok(())
+}
+
+/// Record that the catch-up of `label` ended.
+pub(crate) fn end_replay(database: &mut SqliteConnection, label: &str) -> Result<(), ClientError> {
+    diesel::update(snapshot::table.find(label))
+        .set(snapshot::replaying.eq(false))
+        .execute(database)?;
+    Ok(())
+}
+
+/// Forget the delivery of `label`, answering whether its catch-up had applied
+/// rows and not ended.
+pub(crate) fn drop_snapshot(
+    database: &mut SqliteConnection,
+    label: &str,
+) -> Result<bool, ClientError> {
+    let replaying = snapshot::table
+        .find(label)
+        .select(snapshot::replaying)
+        .first(database)
+        .optional()?
+        .unwrap_or(false);
+    diesel::delete(snapshot::table.find(label)).execute(database)?;
+    Ok(replaying)
+}
+
+/// The labels invalidated while their catch-up had applied rows and not ended.
+pub(crate) fn abandoned_replays(
+    database: &mut SqliteConnection,
+) -> Result<Vec<String>, ClientError> {
+    Ok(snapshot::table
+        .filter(snapshot::replaying)
+        .filter(diesel::dsl::not(snapshot::complete))
+        .select(snapshot::id)
+        .load(database)?)
 }
 
 pub(crate) fn snapshot_complete(
@@ -136,11 +284,21 @@ pub(crate) fn finish_snapshot(
     Ok(())
 }
 
+/// Require a whole read of `label`. A catch-up cut part way stays recorded
+/// until the holdings are released, which is where its tables are known.
 pub(crate) fn invalidate_snapshot(
     database: &mut SqliteConnection,
     label: &str,
 ) -> Result<(), ClientError> {
-    diesel::delete(snapshot::table.find(label)).execute(database)?;
+    diesel::delete(
+        snapshot::table
+            .find(label)
+            .filter(diesel::dsl::not(snapshot::replaying)),
+    )
+    .execute(database)?;
+    diesel::update(snapshot::table.find(label))
+        .set(snapshot::complete.eq(false))
+        .execute(database)?;
     Ok(())
 }
 

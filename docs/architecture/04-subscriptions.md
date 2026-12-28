@@ -127,7 +127,7 @@ The term intersects the policy, never widening it. A row the term admits and the
 
 ## Reconnect
 
-After reconnect the client re-sends all `Subscribe` messages, and across a client restart the same re-declaration comes from its own persisted subscription set. The server judges the handshake cursor against the database's timeline before serving any of them. A cursor past where its timeline ended answers `FullResyncRequired` with `CursorBeyondHistory` ahead of every snapshot.
+After reconnect the client re-sends all `Subscribe` messages, and across a client restart the same re-declaration comes from its own persisted subscription set. Each completed subscription resumes from its own entry in `Handshake.resume_cursors`, or from `last_cursor` when it has none ([06-reconnect.md](06-reconnect.md#one-position-per-subscription)). The server judges every handshake cursor against the database's timeline before serving any of them. One cursor past where its timeline ended answers `FullResyncRequired` with `CursorBeyondHistory` ahead of every snapshot, whichever subscription it belongs to.
 
 An incomplete row subscription receives a full snapshot. A completed row subscription is judged against the oplog. A catch-up never shows or hides a row that did not change, so a subscription a key change reaches, while the connection's subject coverage is unknown, is resnapshotted with `FullResyncReason::AuthorizationChange`. Otherwise the decision is [`connetto_server::oplog::catchup_decision`]. The gap replays when the resume position sits at or after the oldest retained entry, and resyncs with `FullResyncReason::CursorOutsideRetention` when it does not or when the log is empty, since nothing retained can prove the client has everything.
 
