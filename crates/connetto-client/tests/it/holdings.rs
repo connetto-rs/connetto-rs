@@ -288,7 +288,7 @@ impl Patch {
         )
     }
 
-    fn compressed(self) -> Vec<u8> {
+    pub(super) fn compressed(self) -> Vec<u8> {
         zstd::encode_all(self.0.build().as_slice(), 3).expect("compress")
     }
 }
@@ -298,7 +298,7 @@ pub(super) fn inserts(name: &str, ids: &[i64]) -> Patch {
         .fold(Patch::default(), |patch, id| patch.insert(name, *id))
 }
 
-async fn ack_handshake(server: &mut LoopbackTransport) -> Handshake {
+pub(super) async fn ack_handshake(server: &mut LoopbackTransport) -> Handshake {
     let Ok(Some(IncomingFrame::Control(ControlMessage::Handshake(handshake)))) =
         server.recv().await
     else {
@@ -330,7 +330,7 @@ async fn ack_handshake(server: &mut LoopbackTransport) -> Handshake {
 /// frame by frame.
 pub(super) struct Session {
     pub(super) conn: ConnettoConnection<LoopbackTransport>,
-    server: LoopbackTransport,
+    pub(super) server: LoopbackTransport,
     cursor: u8,
 }
 

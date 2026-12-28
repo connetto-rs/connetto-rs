@@ -118,19 +118,17 @@ diesel::table! {
 pub(crate) fn resume_cursors(
     database: &mut SqliteConnection,
 ) -> Result<Vec<SubscriptionCursor>, ClientError> {
-    let own: Vec<(String, Option<Vec<u8>>)> = snapshot::table
+    let own: Vec<(String, Vec<u8>)> = snapshot::table
         .filter(snapshot::complete)
         .filter(snapshot::cursor.is_not_null())
         .order(snapshot::id)
-        .select((snapshot::id, snapshot::cursor))
+        .select((snapshot::id, snapshot::cursor.assume_not_null()))
         .load(database)?;
     Ok(own
         .into_iter()
-        .filter_map(|(sub_id, cursor)| {
-            Some(SubscriptionCursor {
-                sub_id,
-                cursor: Cursor::new(cursor?),
-            })
+        .map(|(sub_id, cursor)| SubscriptionCursor {
+            sub_id,
+            cursor: Cursor::new(cursor),
         })
         .collect())
 }

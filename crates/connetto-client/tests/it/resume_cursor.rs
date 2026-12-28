@@ -8,12 +8,18 @@
 use core::time::Duration;
 
 use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, SyncSchema};
-use connetto_core::Cursor;
-use connetto_core::messages::{ControlMessage, Handshake, NonFatalError, SUBSCRIPTION_REFUSED};
+use connetto_core::auth::CallerKind;
+use connetto_core::messages::{
+    BulkMessage, ControlMessage, Handshake, LivePatch, NonFatalError, RateLimited,
+    SUBSCRIPTION_REFUSED, SnapshotBegin, SnapshotEnd, SubscriptionNotGranted,
+};
+use connetto_core::traits::{IncomingFrame, Transport};
+use connetto_core::{Cursor, loopback};
 use connetto_server::{LoopbackTransport, PgSnapshotSource, SessionConfig};
 use connetto_test_harness::{
     Fixture, Server, ServerConfig, engine_ddl, pool_for, spawn_server, with_user,
 };
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 
 use super::holdings::{LABEL, ORDERS, Patch, Session, TERM, inserts};
@@ -351,6 +357,273 @@ async fn a_hidden_membership_cut_before_its_catch_up_keeps_its_position() {
     session.membership(&["t"]).await;
     session.ended("t").await;
     assert_resumes(session.resume().await, 4, &[(LABEL, 3)]);
+}
+
+/// A replica that cannot keep or read its bookkeeping.
+pub(super) struct Fault {
+    breaks: String,
+    repairs: String,
+}
+
+impl Fault {
+    /// `write` fails, as on a full disk.
+    fn refused_write(write: &str) -> Self {
+        Self {
+            breaks: format!(
+                "CREATE TEMP TRIGGER refused BEFORE {write} \
+                 BEGIN SELECT RAISE(ABORT, 'the disk is full'); END"
+            ),
+            repairs: "DROP TRIGGER temp.refused".to_owned(),
+        }
+    }
+
+    /// Every read of `column` of the snapshot records fails.
+    fn lost_column(column: &str) -> Self {
+        let rename = |from: &str, to: &str| {
+            format!("ALTER TABLE main._connetto_snapshot RENAME COLUMN {from} TO {to}")
+        };
+        Self {
+            breaks: rename(column, "lost"),
+            repairs: rename("lost", column),
+        }
+    }
+
+    /// Reading which tables or rows the holder `a` keeps in `table` fails,
+    /// while the other holders are read and released as usual. `leading`
+    /// names the columns before the holder.
+    pub(super) fn unreadable_holder(schema: &str, table: &str, leading: &str) -> Self {
+        Self {
+            breaks: format!(
+                "ALTER TABLE {schema}.{table} RENAME TO _connetto_kept; \
+                 CREATE VIEW {schema}.{table} AS SELECT {leading} holder, \
+                 CASE holder WHEN 'a' THEN json(holder) ELSE tbl END AS tbl, key \
+                 FROM _connetto_kept; \
+                 CREATE TRIGGER {schema}.released INSTEAD OF DELETE ON {table} \
+                 BEGIN SELECT 1; END"
+            ),
+            repairs: format!(
+                "DROP VIEW {schema}.{table}; \
+                 ALTER TABLE {schema}._connetto_kept RENAME TO {table}"
+            ),
+        }
+    }
+}
+
+fn execute(session: &mut Session, sql: &str) {
+    session.conn.conn().batch_execute(sql).expect(sql);
+}
+
+/// Deliver `frame` while the replica has `fault`, which the client reports,
+/// and repair the replica.
+pub(super) async fn refused(session: &mut Session, fault: &Fault, frame: IncomingFrame) {
+    execute(session, &fault.breaks);
+    match frame {
+        IncomingFrame::Control(message) => session.server.send_control(message).await,
+        IncomingFrame::Bulk(message) => session.server.send_bulk(message).await,
+    }
+    .expect("send the frame");
+    tokio::time::timeout(DELIVERY, async {
+        while let Ok(event) = session.conn.pump_one().await {
+            assert!(
+                !matches!(event, ClientEvent::Closed),
+                "closed before {}",
+                fault.breaks
+            );
+        }
+    })
+    .await
+    .expect("the refusal arrives in time");
+    execute(session, &fault.repairs);
+}
+
+/// The begin of a snapshot of `label`.
+pub(super) fn began(label: &str) -> IncomingFrame {
+    IncomingFrame::Control(ControlMessage::SnapshotBegin(SnapshotBegin {
+        sub_id: label.to_owned(),
+    }))
+}
+
+fn end(label: &str, cursor: Cursor) -> IncomingFrame {
+    IncomingFrame::Control(ControlMessage::SnapshotEnd(SnapshotEnd {
+        sub_id: label.to_owned(),
+        cursor,
+    }))
+}
+
+fn live(label: &str, position: u8) -> IncomingFrame {
+    IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+        label,
+        at(position),
+        Patch::default().update("orders", 1, 9).compressed(),
+    )))
+}
+
+/// `a` and `b` hold the same order and both follow the shared position, 3.
+async fn caught_up() -> Session {
+    let mut session = Session::connected().await;
+    session.holding("a", ORDERS, "orders", &[1]).await;
+    session.holding("b", ORDERS, "orders", &[1]).await;
+    session
+        .live("a", Patch::default().update("orders", 1, 6))
+        .await;
+    session
+}
+
+/// [`caught_up`] on a new connection, where neither catch-up has ended.
+async fn catching_up() -> Session {
+    let mut session = Box::pin(caught_up()).await;
+    session.resume().await;
+    session
+}
+
+#[tokio::test]
+async fn a_refused_subscription_whose_position_cannot_be_kept_loses_none() {
+    let fault = Fault::refused_write("UPDATE OF cursor ON main._connetto_snapshot");
+    for refusal in [
+        ControlMessage::RateLimited(RateLimited {
+            related_to: Some("b".to_owned()),
+            retry_after_ms: 10,
+        }),
+        ControlMessage::NonFatalError(NonFatalError {
+            related_to: Some("b".to_owned()),
+            detail: SUBSCRIPTION_REFUSED.to_owned(),
+        }),
+        ControlMessage::SubscriptionNotGranted(SubscriptionNotGranted {
+            sub_id: "b".to_owned(),
+            table: "orders".to_owned(),
+            kind: CallerKind::Authenticated,
+        }),
+    ] {
+        let mut session = Box::pin(caught_up()).await;
+        refused(&mut session, &fault, IncomingFrame::Control(refusal)).await;
+        assert_resumes(session.resume().await, 3, &[]);
+    }
+}
+
+#[tokio::test]
+async fn a_subscribe_the_replica_cannot_record_loses_no_position() {
+    for (label, fault) in [
+        (
+            "b",
+            Fault::refused_write("UPDATE OF cursor ON main._connetto_snapshot"),
+        ),
+        ("c", Fault::lost_column("replaying")),
+    ] {
+        let mut session = Box::pin(caught_up()).await;
+        execute(&mut session, &fault.breaks);
+        session
+            .conn
+            .subscribe(label, ORDERS)
+            .await
+            .expect_err("the replica cannot record it");
+        execute(&mut session, &fault.repairs);
+        assert_resumes(session.resume().await, 3, &[]);
+    }
+}
+
+#[tokio::test]
+async fn an_attach_that_cannot_keep_or_read_the_positions_loses_none() {
+    let mut session = Box::pin(caught_up()).await;
+    for fault in [
+        Fault::lost_column("cursor"),
+        Fault::refused_write("UPDATE OF cursor ON main._connetto_snapshot"),
+    ] {
+        session.conn.disconnect();
+        execute(&mut session, &fault.breaks);
+        let (mut server, client) = loopback();
+        tokio::select! {
+            attached = session.conn.attach(client) => {
+                attached.expect_err("the replica has a fault");
+            }
+            () = async {
+                super::holdings::ack_handshake(&mut server).await;
+                core::future::pending::<()>().await;
+            } => {}
+        }
+        execute(&mut session, &fault.repairs);
+    }
+    assert_resumes(session.resume().await, 3, &[]);
+}
+
+#[tokio::test]
+async fn a_catch_up_frame_the_replica_cannot_record_moves_no_position() {
+    let full = Fault::refused_write;
+    for (fault, frame) in [
+        (
+            full("UPDATE OF replaying ON main._connetto_snapshot"),
+            live("a", 4),
+        ),
+        (
+            full("UPDATE OF replaying ON main._connetto_snapshot"),
+            end("a", at(4)),
+        ),
+        (
+            full("UPDATE OF cursor ON main._connetto_snapshot"),
+            end("a", at(4)),
+        ),
+        (full("INSERT ON main._connetto_meta"), end("a", at(4))),
+        (Fault::lost_column("cursor"), end("a", at(4))),
+        (
+            Fault::lost_column("cursor"),
+            end("a", Cursor::new(Vec::new())),
+        ),
+        (Fault::lost_column("replaying"), began("a")),
+        (full("DELETE ON main._connetto_snapshot"), began("a")),
+    ] {
+        let mut session = Box::pin(catching_up()).await;
+        refused(&mut session, &fault, frame).await;
+        assert_resumes(session.resume().await, 3, &[("a", 3), ("b", 3)]);
+    }
+}
+
+#[tokio::test]
+async fn a_position_the_replica_cannot_write_leaves_the_other_ones_apart() {
+    let fault = Fault::refused_write("UPDATE OF cursor ON main._connetto_snapshot");
+    let mut session = Box::pin(catching_up()).await;
+    session.ended("a").await;
+    refused(&mut session, &fault, end("b", at(5))).await;
+    assert_resumes(session.resume().await, 4, &[("b", 3)]);
+
+    let mut session = Session::connected().await;
+    session.holding("a", ORDERS, "orders", &[1]).await;
+    session.holding("b", ORDERS, "orders", &[1]).await;
+    refused(&mut session, &fault, live("a", 3)).await;
+    assert_resumes(session.resume().await, 1, &[("b", 2)]);
+}
+
+#[tokio::test]
+async fn a_restart_that_cannot_mark_an_overlapping_subscription_keeps_both_complete() {
+    for (a_ended, fault) in [
+        (
+            true,
+            Fault::refused_write("DELETE ON main._connetto_snapshot WHEN OLD.id = 'a'"),
+        ),
+        (
+            true,
+            Fault::unreadable_holder("main", "_connetto_holding", ""),
+        ),
+        (
+            false,
+            Fault::refused_write("UPDATE OF complete ON main._connetto_snapshot"),
+        ),
+    ] {
+        let mut session = Box::pin(catching_up()).await;
+        let mut own = vec![("b", 5)];
+        if a_ended {
+            session.ended("a").await;
+        } else {
+            session
+                .live("a", Patch::default().update("orders", 1, 7))
+                .await;
+            own.insert(0, ("a", 4));
+        }
+        session
+            .live("b", Patch::default().update("orders", 1, 7))
+            .await;
+        refused(&mut session, &fault, began("b")).await;
+        assert_resumes(session.resume().await, if a_ended { 4 } else { 3 }, &own);
+        assert!(session.declared_complete("a").await, "{}", fault.breaks);
+    }
 }
 
 #[tokio::test]

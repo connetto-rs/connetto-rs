@@ -18,6 +18,7 @@ use diesel::prelude::*;
 use diesel::sqlite::BusyDecision;
 
 use super::holdings::{Patch, Session, held, holdings, inserts};
+use super::resume_cursor::{Fault, began, refused};
 use super::support::SharedKeys;
 
 const SCHEMA: &str = "-- connetto:major 1
@@ -262,6 +263,25 @@ async fn a_resync_or_an_unsubscribe_releases_only_its_identitys_holdings() {
         stored(&[("bob", "b", "tags", &[1])]),
         "bob's subscription is not alice's to prune"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_that_cannot_read_who_shares_its_rows_keeps_every_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let keys = SharedKeys::default();
+    let mut alice = identity(directory.path(), &keys, "alice").await;
+    alice.holding("a", TAGS, "tags", &[1]).await;
+    alice.holding("b", TAGS, "tags", &[1]).await;
+    alice.resume().await;
+    alice.ended("a").await;
+    alice.live("b", Patch::default().insert("tags", 2)).await;
+    let before = store(&mut alice.conn);
+    let fault =
+        Fault::unreadable_holder("connetto_shared", "_connetto_shared_holding", "identity,");
+    refused(&mut alice, &fault, began("b")).await;
+    assert_eq!(store(&mut alice.conn), before);
+    alice.resume().await;
+    assert!(alice.declared_complete("a").await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
