@@ -69,7 +69,7 @@ sha2 = { version = "0.10", default-features = false }
 # The helpers a translated replica calls as table-valued functions, which a
 # bundle carries. No features, so no diesel and nothing std, unless
 # `sqlite-functions` asks for its diesel registration.
-pg2sqlite-runtime = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "pgcat/p-jsonbtext" }
+pg2sqlite-runtime = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main" }
 uuid = { version = "1", default-features = false }
 # Key material hygiene for `ReplicaKey`: the owned bytes and the transient hex
 # built around them are wiped on drop. No entropy backend, so the browser wasm
