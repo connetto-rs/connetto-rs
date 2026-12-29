@@ -22,7 +22,7 @@ use connetto_test_harness::{
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 
-use super::holdings::{LABEL, ORDERS, Patch, Session, TERM, inserts};
+use super::holdings::{CREW, LABEL, ORDERS, Patch, Session, TERM, inserts};
 
 const PG_DDL: &str = "-- connetto:major 1
 CREATE TABLE notes (id INT PRIMARY KEY, owner UUID NOT NULL, body TEXT NOT NULL);
@@ -643,4 +643,461 @@ async fn a_catch_up_dropped_part_way_makes_an_overlapping_subscription_read_whol
         session.resume().await;
         assert_eq!(session.declared_complete("a").await, !replayed);
     }
+}
+
+/// Resume two overlapping subscriptions of the note after `missed` changed it,
+/// the last change taking it out of `b`, and expect its current body.
+async fn resume_after_leaving_the_overlap(missed: &[&str]) {
+    let fixture = Fixture::acquire().await;
+    let server = server(&fixture).await;
+    let mut replica = ClientBuilder::new(
+        SyncSchema::new(schema()),
+        super::support::NeverDial::<LoopbackTransport>::default(),
+    )
+    .signed_in(super::support::held("alice"))
+    .open_driven()
+    .expect("open replica");
+    replica.attach(server.attach()).await.expect("connect");
+    for (label, query) in [
+        ("a", "SELECT * FROM notes"),
+        (
+            "b",
+            "SELECT * FROM notes WHERE body <> 'changed' AND body <> 'away'",
+        ),
+    ] {
+        replica.subscribe(label, query).await.expect("subscribe");
+        pump_until(
+            &mut replica,
+            |event| matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == label),
+        )
+        .await;
+    }
+    replica.disconnect();
+    for body in missed {
+        fixture
+            .exec(&format!("UPDATE notes SET body = '{body}' WHERE id = 1"))
+            .await;
+    }
+    change(&fixture, &server, "notes").await;
+
+    replica.attach(server.attach()).await.expect("resume");
+    let mut ended = 0;
+    pump_until(&mut replica, |event| {
+        ended += usize::from(matches!(event, ClientEvent::SnapshotEnd { .. }));
+        ended == 3
+    })
+    .await;
+    let (note, _): (String, i32) = notes::table
+        .find(1)
+        .select((notes::body, notes::id))
+        .first(replica.conn())
+        .expect("the note is in the replica");
+    assert_eq!(note, "changed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_that_leaves_one_of_two_overlapping_catch_ups_keeps_its_current_value() {
+    resume_after_leaving_the_overlap(&["middle"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_changed_again_after_leaving_the_overlap_keeps_its_current_value() {
+    resume_after_leaving_the_overlap(&["middle", "away"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_declared_again_receives_each_change_once() {
+    let fixture = Fixture::acquire().await;
+    let server = server(&fixture).await;
+    let mut replica = ClientBuilder::new(
+        SyncSchema::new(schema()),
+        super::support::NeverDial::<LoopbackTransport>::default(),
+    )
+    .signed_in(super::support::held("alice"))
+    .open_driven()
+    .expect("open replica");
+    replica.attach(server.attach()).await.expect("connect");
+    for _ in 0..2 {
+        replica
+            .subscribe("a", "SELECT * FROM notes")
+            .await
+            .expect("subscribe");
+        pump_until(&mut replica, |event| {
+            matches!(event, ClientEvent::SnapshotEnd { .. })
+        })
+        .await;
+    }
+    change(&fixture, &server, "notes").await;
+    change(&fixture, &server, "pages").await;
+    replica
+        .subscribe("b", "SELECT * FROM pages")
+        .await
+        .expect("subscribe");
+    let mut patches = 0;
+    pump_until(&mut replica, |event| {
+        patches += usize::from(matches!(event, ClientEvent::LivePatch { .. }));
+        matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == "b")
+    })
+    .await;
+    assert_eq!(patches, 1);
+}
+
+/// `a` and `b` overlap on orders 1 and 2, `b` alone holds order 3, and on a
+/// resumed connection only the catch-up of `a` has ended.
+async fn catching_up_beside_a() -> Session {
+    let mut session = Session::connected().await;
+    session.holding("a", ORDERS, "orders", &[1, 2]).await;
+    session.holding("b", ORDERS, "orders", &[1, 2, 3]).await;
+    session.resume().await;
+    assert!(session.declared_complete("a").await);
+    session.ended("a").await;
+    session
+}
+
+#[tokio::test]
+async fn the_other_holder_of_a_row_a_catch_up_lost_is_read_again_at_its_end() {
+    let mut session = Box::pin(catching_up_beside_a()).await;
+    session
+        .live("b", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("orders", 1))
+        .await;
+    session.ended("b").await;
+    assert!(!session.declared_complete("a").await);
+    session
+        .snapshot("a", vec![inserts("orders", &[1, 2])])
+        .await;
+    session.resume().await;
+    assert!(session.declared_complete("a").await);
+}
+
+#[tokio::test]
+async fn a_drop_before_the_catch_up_ends_still_reads_the_other_holder_again() {
+    let mut session = Box::pin(catching_up_beside_a()).await;
+    session
+        .live("b", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("orders", 1))
+        .await;
+    session.resume().await;
+    assert!(!session.declared_complete("a").await);
+}
+
+#[tokio::test]
+async fn a_catch_up_that_overwrote_nothing_the_others_keep_reads_none_again() {
+    for frames in [
+        vec![Patch::default().depart("orders", 1)],
+        vec![
+            Patch::default().update("orders", 3, 7),
+            Patch::default().depart("orders", 3),
+        ],
+        vec![
+            Patch::default().update("orders", 1, 7),
+            Patch::default().delete("orders", 1),
+        ],
+    ] {
+        let mut session = Box::pin(catching_up_beside_a()).await;
+        for frame in frames {
+            session.live("b", frame).await;
+        }
+        session.ended("b").await;
+        session.resume().await;
+        assert!(session.declared_complete("a").await);
+    }
+}
+
+#[tokio::test]
+async fn a_row_leaving_a_caught_up_subscription_reads_none_again() {
+    let mut session = Box::pin(catching_up_beside_a()).await;
+    session.ended("b").await;
+    session
+        .live("b", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("orders", 1))
+        .await;
+    session.resume().await;
+    assert!(session.declared_complete("a").await);
+}
+
+/// `a` received two changes to order 1 that the snapshot of `b` missed, and
+/// the snapshot of `b` has begun.
+async fn missed_beside_a() -> Session {
+    let mut session = Session::connected().await;
+    session.holding("a", ORDERS, "orders", &[1]).await;
+    session
+        .live("a", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("a", Patch::default().update("orders", 1, 8))
+        .await;
+    session
+        .conn
+        .subscribe("b", ORDERS)
+        .await
+        .expect("subscribe");
+    session.begin("b").await;
+    session.page("b", inserts("orders", &[2])).await;
+    session
+}
+
+#[tokio::test]
+async fn the_other_holder_of_a_row_that_left_with_the_missed_rows_is_read_again() {
+    for paged in [false, true] {
+        let mut session = Box::pin(missed_beside_a()).await;
+        assert!(!session.declared_complete("a").await);
+        if !paged {
+            session.ended("b").await;
+        }
+        session
+            .live_at("b", at(4), Patch::default().insert("orders", 1))
+            .await;
+        session
+            .live_at("b", at(4), Patch::default().depart("orders", 1))
+            .await;
+        if paged {
+            session.ended("b").await;
+        }
+        assert!(!session.declared_complete("a").await, "paged {paged}");
+        session.snapshot("a", vec![inserts("orders", &[1])]).await;
+        session.resume().await;
+        assert!(session.declared_complete("a").await, "paged {paged}");
+    }
+}
+
+#[tokio::test]
+async fn a_row_that_left_in_step_with_the_other_holders_reads_none_again() {
+    for paged in [false, true] {
+        let mut session = Box::pin(missed_beside_a()).await;
+        if !paged {
+            session.ended("b").await;
+        }
+        session
+            .live_at("b", at(4), Patch::default().insert("orders", 1))
+            .await;
+        session
+            .live_at("a", at(5), Patch::default().update("orders", 1, 9))
+            .await;
+        session
+            .live_at("b", at(5), Patch::default().depart("orders", 1))
+            .await;
+        if paged {
+            session.ended("b").await;
+        }
+        session.resume().await;
+        assert!(session.declared_complete("a").await, "paged {paged}");
+    }
+}
+
+/// The departure of order 1 from `b`.
+fn departed(position: u8) -> IncomingFrame {
+    IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+        "b",
+        at(position),
+        Patch::default().depart("orders", 1).compressed(),
+    )))
+}
+
+/// Reading which subscriptions are declared fails.
+fn unreadable_declarations() -> Fault {
+    let rename = |from: &str, to: &str| {
+        format!("ALTER TABLE main._connetto_subscription RENAME COLUMN {from} TO {to}")
+    };
+    Fault {
+        breaks: rename("grace_secs", "lost"),
+        repairs: rename("lost", "grace_secs"),
+    }
+}
+
+#[tokio::test]
+async fn a_departure_that_cannot_mark_the_other_holder_applies_nothing() {
+    for fault in [
+        Fault::lost_column("replaying"),
+        Fault::lost_column("complete"),
+        Fault::refused_write("DELETE ON main._connetto_snapshot WHEN OLD.id = 'a'"),
+        Fault::unreadable_holder("main", "_connetto_holding", ""),
+    ] {
+        let mut session = Box::pin(catching_up_beside_a()).await;
+        session
+            .live("b", Patch::default().update("orders", 1, 7))
+            .await;
+        let before = super::holdings::holdings(&mut session.conn);
+        refused(&mut session, &fault, departed(5)).await;
+        assert_eq!(super::holdings::holdings(&mut session.conn), before);
+        session.resume().await;
+        assert!(session.declared_complete("a").await, "{}", fault.breaks);
+    }
+
+    let mut session = Box::pin(missed_beside_a()).await;
+    session
+        .live_at("b", at(4), Patch::default().insert("orders", 1))
+        .await;
+    refused(&mut session, &Fault::lost_column("complete"), departed(4)).await;
+    session.resume().await;
+    assert!(session.declared_complete("a").await);
+}
+
+#[tokio::test]
+async fn a_holder_that_cannot_be_declared_again_is_read_on_the_next_connection() {
+    for (fault, last) in [
+        (
+            Fault::lost_column("complete"),
+            end("b", Cursor::new(Vec::new())),
+        ),
+        (unreadable_declarations(), end("b", at(6))),
+    ] {
+        let mut session = Box::pin(catching_up_beside_a()).await;
+        session
+            .live("b", Patch::default().update("orders", 1, 7))
+            .await;
+        session
+            .live("b", Patch::default().depart("orders", 1))
+            .await;
+        refused(&mut session, &fault, last).await;
+        session.resume().await;
+        assert!(!session.declared_complete("a").await, "{}", fault.breaks);
+    }
+
+    let mut session = Box::pin(missed_beside_a()).await;
+    session.ended("b").await;
+    session
+        .live_at("b", at(4), Patch::default().insert("orders", 1))
+        .await;
+    refused(&mut session, &unreadable_declarations(), departed(4)).await;
+    session.resume().await;
+    assert!(!session.declared_complete("a").await);
+}
+
+#[tokio::test]
+async fn a_wire_lost_at_the_end_of_the_catch_up_still_reads_the_other_holder_again() {
+    let mut session = Box::pin(catching_up_beside_a()).await;
+    session
+        .live("b", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("orders", 1))
+        .await;
+    let IncomingFrame::Control(last) = end("b", at(6)) else {
+        unreachable!("an end is a control frame");
+    };
+    session
+        .server
+        .send_control(last)
+        .await
+        .expect("send the end");
+    session.server = loopback().0;
+    session
+        .conn
+        .pump_one()
+        .await
+        .expect_err("the declaration has no wire to go out on");
+    session.resume().await;
+    assert!(!session.declared_complete("a").await);
+}
+
+#[tokio::test]
+async fn a_holder_already_arriving_again_is_not_declared_a_second_time() {
+    let mut session = Box::pin(catching_up_beside_a()).await;
+    session
+        .live("b", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("orders", 1))
+        .await;
+    session.begin("a").await;
+    session.ended("b").await;
+    session.page("a", inserts("orders", &[1, 2])).await;
+    session.ended("a").await;
+    session.resume().await;
+    assert!(session.declared_complete("a").await);
+}
+
+#[tokio::test]
+async fn a_holder_whose_snapshot_has_not_begun_is_left_to_it() {
+    let mut session = Session::connected().await;
+    session.holding("a", ORDERS, "orders", &[1]).await;
+    session.holding("b", ORDERS, "orders", &[1]).await;
+    session
+        .conn
+        .subscribe("c", ORDERS)
+        .await
+        .expect("subscribe");
+    session.begin("c").await;
+    session.page("c", inserts("orders", &[1])).await;
+    session.resume().await;
+    session.ended("a").await;
+    session
+        .live("b", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("orders", 1))
+        .await;
+    session.begin("c").await;
+    session.ended("b").await;
+    session.page("c", inserts("orders", &[1])).await;
+    session.ended("c").await;
+    session.resume().await;
+    assert!(session.declared_complete("c").await);
+}
+
+#[tokio::test]
+async fn a_snapshot_arriving_beside_the_catch_up_is_read_again() {
+    let mut session = Box::pin(catching_up_beside_a()).await;
+    session
+        .conn
+        .subscribe("c", ORDERS)
+        .await
+        .expect("subscribe");
+    assert!(!session.declared_complete("c").await);
+    session.begin("c").await;
+    session.page("c", inserts("orders", &[1])).await;
+    session
+        .live("b", Patch::default().update("orders", 1, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("orders", 1))
+        .await;
+    session.ended("c").await;
+    session.ended("b").await;
+    assert!(!session.declared_complete("c").await);
+    session.resume().await;
+    assert!(!session.declared_complete("c").await);
+}
+
+#[tokio::test]
+async fn a_hidden_membership_left_with_an_old_row_is_read_on_a_new_connection() {
+    let mut session = Session::connected().await;
+    session.conn.subscribe("t", TERM).await.expect("subscribe");
+    session.membership(&["t"]).await;
+    session
+        .snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    session.snapshot("t", vec![inserts("orders", &[1])]).await;
+    session.holding("b", CREW, "crew_members", &[10]).await;
+    session.resume().await;
+    session.membership(&["t"]).await;
+    session.ended(LABEL).await;
+    session.ended("t").await;
+    session
+        .live("b", Patch::default().update("crew_members", 10, 7))
+        .await;
+    session
+        .live("b", Patch::default().depart("crew_members", 10))
+        .await;
+    session.ended("b").await;
+    assert!(!session.conn.is_connected());
+
+    let completed = session.resume().await.completed_memberships;
+    assert_eq!(completed, Vec::<String>::new());
+    session.membership(&["t"]).await;
+    session
+        .snapshot(LABEL, vec![inserts("crew_members", &[10])])
+        .await;
+    session.ended("t").await;
+    session.ended("b").await;
+    assert!(session.conn.is_connected());
+    let completed = session.resume().await.completed_memberships;
+    assert_eq!(completed, ["crew_members"]);
 }

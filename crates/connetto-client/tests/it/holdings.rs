@@ -31,7 +31,7 @@ const DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, quantity INTEGER
 pub(super) const ORDERS: &str = "SELECT * FROM orders WHERE quantity > 0";
 pub(super) const TERM: &str =
     "SELECT * FROM orders WHERE id IN (SELECT order_id FROM crew_members WHERE id > 0)";
-const CREW: &str = "SELECT * FROM crew_members";
+pub(super) const CREW: &str = "SELECT * FROM crew_members";
 pub(super) const LABEL: &str = "connetto-membership:crew_members";
 const REFUSE_RELEASE: &str = "CREATE TRIGGER refuse_release BEFORE DELETE ON _connetto_holding \
      BEGIN SELECT RAISE(ABORT, 'the release is refused'); END";
@@ -496,6 +496,15 @@ impl Session {
 
     /// A snapshot of `pages` for `sub_id`, each page its own patch.
     pub(super) async fn snapshot(&mut self, sub_id: &str, pages: Vec<Patch>) {
+        self.begin(sub_id).await;
+        for page in pages {
+            self.page(sub_id, page).await;
+        }
+        self.ended(sub_id).await;
+    }
+
+    /// Begin a snapshot of `sub_id`.
+    pub(super) async fn begin(&mut self, sub_id: &str) {
         self.control(
             ControlMessage::SnapshotBegin(SnapshotBegin {
                 sub_id: sub_id.to_owned(),
@@ -504,20 +513,21 @@ impl Session {
             |event| matches!(event, ClientEvent::SnapshotBegin { .. }),
         )
         .await;
-        for page in pages {
-            self.server
-                .send_bulk(BulkMessage::SnapshotPatch(SnapshotPatch::new(
-                    sub_id,
-                    page.compressed(),
-                )))
-                .await
-                .expect("send a page");
-            self.until("the page's apply", |event| {
-                matches!(event, ClientEvent::SnapshotApplied { .. })
-            })
-            .await;
-        }
-        self.ended(sub_id).await;
+    }
+
+    /// Deliver one page of the snapshot of `sub_id`.
+    pub(super) async fn page(&mut self, sub_id: &str, page: Patch) {
+        self.server
+            .send_bulk(BulkMessage::SnapshotPatch(SnapshotPatch::new(
+                sub_id,
+                page.compressed(),
+            )))
+            .await
+            .expect("send a page");
+        self.until("the page's apply", |event| {
+            matches!(event, ClientEvent::SnapshotApplied { .. })
+        })
+        .await;
     }
 
     /// End the snapshot or the catch-up of `sub_id`.

@@ -5753,6 +5753,42 @@ enum CursorMove<'a> {
     Own(&'a Cursor),
 }
 
+/// Whether a patch for `label` making `moved` can follow an older value it put
+/// over what the other subscriptions received, as in a catch-up that applied
+/// rows and among the rows a snapshot `missed`.
+fn behind_others(
+    database: &mut SqliteConnection,
+    moved: Option<CursorMove<'_>>,
+    label: &str,
+    missed: bool,
+) -> Result<bool, ClientError> {
+    match moved {
+        Some(CursorMove::Shared(_)) => Ok(false),
+        Some(CursorMove::Own(_)) => Ok(subscriptions::replaying(database, label)?
+            || (missed && !subscriptions::snapshot_complete(database, label)?)),
+        None => Ok(missed),
+    }
+}
+
+/// Take the completion of each of `holders`, answering those that had one or
+/// whose snapshot is arriving. The others are read whole anyway.
+fn invalidate_holders(
+    database: &mut SqliteConnection,
+    holders: BTreeSet<String>,
+    open_snapshots: &HashMap<String, SnapshotPhase>,
+) -> Result<Vec<String>, ClientError> {
+    let mut outdated = Vec::new();
+    for holder in holders {
+        if subscriptions::snapshot_complete(database, &holder)? {
+            subscriptions::invalidate_snapshot(database, &holder)?;
+        } else if open_snapshots.get(&holder) != Some(&SnapshotPhase::Receiving) {
+            continue;
+        }
+        outdated.push(holder);
+    }
+    Ok(outdated)
+}
+
 /// Persist what a live patch for `label` moved. Every subscription in `ended`,
 /// whose values are the positions they held of their own, follows the shared one.
 fn persist_cursor_move(
@@ -5978,6 +6014,13 @@ pub struct ConnettoConnection<T: Transport> {
     /// one. A live patch to one of them covers them all, since live patches
     /// arrive in commit order.
     ended: HashMap<String, Option<Cursor>>,
+    /// By the label of a subscription catching up or arriving, the others left
+    /// holding a row it may have put an older value on, read whole once it ends.
+    outdated: HashMap<String, BTreeSet<String>>,
+    /// By the label of a subscription, the cursor the rows its last snapshot
+    /// missed arrive under. While pages arrive it is the one of the first live
+    /// patch, since the missed rows precede every other.
+    missed: HashMap<String, Cursor>,
     /// The membership subscriptions the server holds open on this connection,
     /// by label.
     memberships: HashMap<String, ServedMembership>,
@@ -6595,6 +6638,8 @@ where
             cursor_subjects,
             open_snapshots: HashMap::new(),
             ended: HashMap::new(),
+            outdated: HashMap::new(),
+            missed: HashMap::new(),
             memberships: HashMap::new(),
             membership_fence: None,
             released: holdings::Released::default(),
@@ -10310,6 +10355,8 @@ where
         self.share_key_retry_at = None;
         self.open_snapshots.clear();
         self.ended.clear();
+        self.outdated.clear();
+        self.missed.clear();
         self.memberships.clear();
         self.membership_fence = None;
         self.unfenced_computed.clear();
@@ -12960,6 +13007,7 @@ where
         self.refused.remove(sub_id);
         self.open_snapshots.remove(sub_id);
         self.ended.remove(sub_id);
+        self.missed.remove(sub_id);
         self.resyncing.remove(sub_id);
         self.unfenced_computed.remove(sub_id);
         Ok(())
@@ -13213,6 +13261,9 @@ where
             Some(IncomingFrame::Bulk(BulkMessage::LivePatch(patch))) => {
                 self.apply_patch(&patch.patchset_zstd, Some(&patch.cursor), &patch.sub_id)?;
                 self.ack_one().await?;
+                if self.ended.contains_key(&patch.sub_id) {
+                    self.read_outdated(&patch.sub_id).await?;
+                }
                 ClientEvent::LivePatch {
                     sub_id: patch.sub_id,
                     cursor: patch.cursor,
@@ -14017,6 +14068,7 @@ where
     fn begin_snapshot(&mut self, label: &str) -> Result<(), ClientError> {
         self.interrupt_snapshot(label);
         self.ended.remove(label);
+        self.missed.remove(label);
         let _suspended = ExemptWrites::raise(&self.write_flags);
         let config = &self.config;
         let served = self.memberships.contains_key(label);
@@ -14059,11 +14111,42 @@ where
             subscriptions::follow(database, [label])?;
             Ok((None, true))
         })?;
+        self.missed.insert(label.to_owned(), cursor.clone());
         if moves_shared {
             self.last_cursor = Some(cursor);
         }
         self.ended.insert(label.to_owned(), own);
         self.open_snapshots.remove(label);
+        Ok(())
+    }
+
+    /// Read whole again the subscriptions the delivery of `label` left with a
+    /// row that may be older than what they received. The server opens the
+    /// hidden memberships, so one of those is read on a new connection.
+    async fn read_outdated(&mut self, label: &str) -> Result<(), ClientError> {
+        let Some(mut outdated) = self.outdated.remove(label) else {
+            return Ok(());
+        };
+        for holder in core::mem::take(&mut outdated) {
+            if self.open_snapshots.get(&holder) != Some(&SnapshotPhase::Receiving)
+                && !subscriptions::snapshot_complete(&mut self.db, &holder)?
+            {
+                outdated.insert(holder);
+            }
+        }
+        if outdated
+            .iter()
+            .any(|holder| self.memberships.contains_key(holder))
+        {
+            tracing::info!("dropping the connection to read a hidden membership again");
+            self.disconnected();
+            return Ok(());
+        }
+        for record in subscriptions::declared(&mut self.db)? {
+            if record.live && outdated.contains(&record.sub_id) {
+                self.send_subscribe(&record.sub_id, record.spec).await?;
+            }
+        }
         Ok(())
     }
 
@@ -14174,6 +14257,7 @@ where
                 // A plain end means the read was served, so a refusal
                 // correlated to this sub is answered.
                 self.refused.remove(&end.sub_id);
+                self.read_outdated(&end.sub_id).await?;
                 self.publish_coverage()?;
                 Ok(Some(ClientEvent::SnapshotEnd { sub_id: end.sub_id }))
             }
@@ -15380,6 +15464,22 @@ where
             .then_some(CursorMove::Shared(cursor))
     }
 
+    /// Whether a patch for `label` at `cursor` can carry rows its last snapshot
+    /// missed.
+    fn among_missed(
+        &mut self,
+        label: &str,
+        cursor: Option<&Cursor>,
+        moved: Option<CursorMove<'_>>,
+    ) -> bool {
+        if let Some(CursorMove::Own(first)) = moved
+            && !self.missed.contains_key(label)
+        {
+            self.missed.insert(label.to_owned(), first.clone());
+        }
+        cursor.is_some() && self.missed.get(label) == cursor
+    }
+
     /// Apply one compressed server patchset to the replica, recording what
     /// `cursor` moves in the same transaction when one accompanies it, so a crash
     /// never separates an applied change from its resume point. The write
@@ -15401,7 +15501,9 @@ where
     /// `addressed_to` while a record names it. A departure batch, the server's
     /// patchset of indirect deletes and nothing else (R44), is not applied
     /// natively: each departed row goes only once no holding names it and no
-    /// unsent write of this identity keeps it.
+    /// unsent write of this identity keeps it. A departure carries no values,
+    /// so one ending the hold on a row a catch-up or a snapshot's missed rows may
+    /// have put an older value on leaves its other holders to be read whole.
     ///
     /// A server write on a provisional key confirms it, except a resync's
     /// replacement snapshot, which reports the server's state without the
@@ -15442,11 +15544,13 @@ where
         // on rollback, so a failed apply leaves no phantom counts.
         self.apply_counting.store(true, Ordering::Relaxed);
         let moved = cursor.and_then(|cursor| self.cursor_move(addressed_to, cursor));
+        let missed = self.among_missed(addressed_to, cursor, moved);
         // The coverage the cursor carries, materialized before the closure so
         // the pair writes in the same statement as the cursor.
         let coverage = self.cursor_subjects.as_deref();
         let config = &self.config;
         let shared = &config.shared_tables;
+        let open_snapshots = &self.open_snapshots;
         #[cfg(feature = "peer")]
         let mut confirmed: Option<Vec<provisional::ProvisionalRow>> = None;
         #[cfg(feature = "peer")]
@@ -15461,8 +15565,13 @@ where
             if let Some(held) = &held {
                 held.release(conn, addressed_to)?;
             }
+            let mut outdated = Vec::new();
             match &held {
                 Some(held) if departures => {
+                    if behind_others(conn, moved, addressed_to, missed)? {
+                        let others = held.left_to_others(conn, config, addressed_to)?;
+                        outdated = invalidate_holders(conn, others, open_snapshots)?;
+                    }
                     held.delete_departed(conn, &keep)?;
                 }
                 _ => {
@@ -15493,26 +15602,17 @@ where
                 }
             }
             persist_cursor_move(conn, moved, addressed_to, coverage, &self.ended)?;
-            stale_tables(conn, provisional, set)
+            stale_tables(conn, provisional, set).map(|stale| (outdated, stale))
         });
         self.apply_counting.store(false, Ordering::Relaxed);
         drop(suspended);
-        if applied.is_ok() {
-            if let Some(CursorMove::Shared(cursor)) = moved {
-                self.last_cursor = Some(cursor.clone());
-                self.ended.values_mut().for_each(|own| *own = None);
-            }
-            if let (Ok(mut stage), Ok(mut rows)) =
-                (self.apply_staging.lock(), self.applied_rows.lock())
-            {
-                for (table, n) in stage.drain() {
-                    *rows.entry(table).or_insert(0) += n;
-                }
-            }
-        } else if let Ok(mut stage) = self.apply_staging.lock() {
-            stage.clear();
+        self.settle_staged_rows(applied.is_ok());
+        let (outdated, stale) = applied?;
+        if let Some(CursorMove::Shared(cursor)) = moved {
+            self.last_cursor = Some(cursor.clone());
+            self.ended.values_mut().for_each(|own| *own = None);
         }
-        let stale = applied?;
+        self.note_outdated(addressed_to, outdated);
         self.note_dropped(stale);
         self.derived_settlements.clear();
         #[cfg(feature = "peer")]
@@ -15525,6 +15625,36 @@ where
                 .push_back(ClientEvent::ProvisionalConfirmed { rows });
         }
         self.residual_check()
+    }
+
+    /// Count the rows a server patch staged, or drop them when it rolled back.
+    fn settle_staged_rows(&self, applied: bool) {
+        if !applied {
+            if let Ok(mut stage) = self.apply_staging.lock() {
+                stage.clear();
+            }
+        } else if let (Ok(mut stage), Ok(mut rows)) =
+            (self.apply_staging.lock(), self.applied_rows.lock())
+        {
+            for (table, n) in stage.drain() {
+                *rows.entry(table).or_insert(0) += n;
+            }
+        }
+    }
+
+    /// Keep `outdated` to be read whole once the catch-up of `label` ends, and
+    /// let no snapshot of theirs still arriving complete them.
+    fn note_outdated(&mut self, label: &str, outdated: Vec<String>) {
+        if outdated.is_empty() {
+            return;
+        }
+        for holder in &outdated {
+            self.interrupt_snapshot(holder);
+        }
+        self.outdated
+            .entry(label.to_owned())
+            .or_default()
+            .extend(outdated);
     }
 
     /// After a server patch lands: run the pass under
