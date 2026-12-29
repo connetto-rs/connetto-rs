@@ -1407,7 +1407,18 @@ pub fn query_options<K: CapabilityKey>(
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
 ) -> Result<Pg2SqliteOptions, SchemaError> {
-    let options = options()
+    with_caller::<K>(options(), reader_role, kind_roles, unset_settings)
+}
+
+/// `options` with the [`deployment`] and the replica function answering each
+/// caller setting.
+fn with_caller<K: CapabilityKey>(
+    options: Pg2SqliteOptions,
+    reader_role: &str,
+    kind_roles: &KindRoles,
+    unset_settings: UnsetSettings,
+) -> Result<Pg2SqliteOptions, SchemaError> {
+    let options = options
         .with_deployment(deployment::<K>(reader_role, kind_roles, unset_settings)?)
         .with_session_variable(SessionVariableMapping::new(
             connetto_core::auth::DEFAULT_USER_SETTING,
@@ -1425,18 +1436,31 @@ pub fn query_options<K: CapabilityKey>(
         }))
 }
 
-/// The [`query_options`] the build translates the replica under, with every
-/// write the server derives from a client's write marked by
-/// [`DERIVED_WRITE_FUNCTION`] and [`ACTING_ROLE_FUNCTION`] naming the role a
+/// The options of every replica connetto ships, whatever its deployment: the
+/// fixed set, with every write the server derives from a client's write marked
+/// by [`DERIVED_WRITE_FUNCTION`] and [`ACTING_ROLE_FUNCTION`] naming the role a
 /// statement acts as.
+///
+/// A translator outside this crate starts from them and adds its own
+/// [`Deployment`] and session settings.
 ///
 /// The role settles every policy's `TO` clause the way PostgreSQL settles it
 /// for the server's `SET ROLE` to that role, and the replica records the
 /// statements each role's grants refuse. The replica runs every trigger whole,
 /// so a client sees the rows its writes derive at once, and keeps the marked
 /// rows out of its upload, so a client write never uploads a row its caller
-/// may not insert. The source's seed rows stay on the server, which syncs
-/// them, since a replica is always created empty.
+/// may not insert.
+#[must_use]
+pub fn replica_options() -> Pg2SqliteOptions {
+    options()
+        .with_server_derived_write_function(DERIVED_WRITE_FUNCTION)
+        .with_runtime_role_function(ACTING_ROLE_FUNCTION)
+}
+
+/// The [`replica_options`] the build translates a deployment's replica under,
+/// with its [`deployment`] and the replica function answering each setting.
+/// The source's seed rows stay on the server, which syncs them, since a
+/// replica is always created empty.
 ///
 /// # Errors
 ///
@@ -1446,10 +1470,10 @@ fn copy_options<K: CapabilityKey>(
     kind_roles: &KindRoles,
     unset_settings: UnsetSettings,
 ) -> Result<Pg2SqliteOptions, SchemaError> {
-    Ok(query_options::<K>(reader_role, kind_roles, unset_settings)?
-        .with_server_derived_write_function(DERIVED_WRITE_FUNCTION)
-        .with_runtime_role_function(ACTING_ROLE_FUNCTION)
-        .with_seed_rows_omitted())
+    Ok(
+        with_caller::<K>(replica_options(), reader_role, kind_roles, unset_settings)?
+            .with_seed_rows_omitted(),
+    )
 }
 
 /// Parse the documents into one translator, in the given order.
