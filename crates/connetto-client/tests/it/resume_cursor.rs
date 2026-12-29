@@ -171,11 +171,12 @@ fn bodies(replica: &mut ConnettoConnection<LoopbackTransport>) -> (String, Strin
     )
 }
 
-/// Drop the connection of a resuming replica at the first event of `a` that
-/// `cut` accepts, before anything of `b` was read, and resume once more.
-async fn resume_after_a_cut(cut: impl Fn(&ClientEvent) -> bool) {
-    let fixture = Fixture::acquire().await;
-    let server = server(&fixture).await;
+/// A connected replica that made each of `subscriptions`, a label and its query,
+/// once the snapshot of the one before had ended.
+async fn subscribed(
+    server: &Server,
+    subscriptions: &[(&str, &str)],
+) -> ConnettoConnection<LoopbackTransport> {
     let mut replica = ClientBuilder::new(
         SyncSchema::new(schema()),
         super::support::NeverDial::<LoopbackTransport>::default(),
@@ -184,7 +185,7 @@ async fn resume_after_a_cut(cut: impl Fn(&ClientEvent) -> bool) {
     .open_driven()
     .expect("open replica");
     replica.attach(server.attach()).await.expect("connect");
-    for (label, query) in [("a", "SELECT * FROM notes"), ("b", "SELECT * FROM pages")] {
+    for &(label, query) in subscriptions {
         replica.subscribe(label, query).await.expect("subscribe");
         pump_until(
             &mut replica,
@@ -192,6 +193,19 @@ async fn resume_after_a_cut(cut: impl Fn(&ClientEvent) -> bool) {
         )
         .await;
     }
+    replica
+}
+
+/// Drop the connection of a resuming replica at the first event of `a` that
+/// `cut` accepts, before anything of `b` was read, and resume once more.
+async fn resume_after_a_cut(cut: impl Fn(&ClientEvent) -> bool) {
+    let fixture = Fixture::acquire().await;
+    let server = server(&fixture).await;
+    let mut replica = subscribed(
+        &server,
+        &[("a", "SELECT * FROM notes"), ("b", "SELECT * FROM pages")],
+    )
+    .await;
     replica.disconnect();
     change(&fixture, &server, "pages").await;
     change(&fixture, &server, "notes").await;
@@ -650,28 +664,17 @@ async fn a_catch_up_dropped_part_way_makes_an_overlapping_subscription_read_whol
 async fn resume_after_leaving_the_overlap(missed: &[&str]) {
     let fixture = Fixture::acquire().await;
     let server = server(&fixture).await;
-    let mut replica = ClientBuilder::new(
-        SyncSchema::new(schema()),
-        super::support::NeverDial::<LoopbackTransport>::default(),
+    let mut replica = subscribed(
+        &server,
+        &[
+            ("a", "SELECT * FROM notes"),
+            (
+                "b",
+                "SELECT * FROM notes WHERE body <> 'changed' AND body <> 'away'",
+            ),
+        ],
     )
-    .signed_in(super::support::held("alice"))
-    .open_driven()
-    .expect("open replica");
-    replica.attach(server.attach()).await.expect("connect");
-    for (label, query) in [
-        ("a", "SELECT * FROM notes"),
-        (
-            "b",
-            "SELECT * FROM notes WHERE body <> 'changed' AND body <> 'away'",
-        ),
-    ] {
-        replica.subscribe(label, query).await.expect("subscribe");
-        pump_until(
-            &mut replica,
-            |event| matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == label),
-        )
-        .await;
-    }
+    .await;
     replica.disconnect();
     for body in missed {
         fixture
@@ -709,24 +712,7 @@ async fn a_row_changed_again_after_leaving_the_overlap_keeps_its_current_value()
 async fn a_subscription_declared_again_receives_each_change_once() {
     let fixture = Fixture::acquire().await;
     let server = server(&fixture).await;
-    let mut replica = ClientBuilder::new(
-        SyncSchema::new(schema()),
-        super::support::NeverDial::<LoopbackTransport>::default(),
-    )
-    .signed_in(super::support::held("alice"))
-    .open_driven()
-    .expect("open replica");
-    replica.attach(server.attach()).await.expect("connect");
-    for _ in 0..2 {
-        replica
-            .subscribe("a", "SELECT * FROM notes")
-            .await
-            .expect("subscribe");
-        pump_until(&mut replica, |event| {
-            matches!(event, ClientEvent::SnapshotEnd { .. })
-        })
-        .await;
-    }
+    let mut replica = subscribed(&server, &[("a", "SELECT * FROM notes"); 2]).await;
     change(&fixture, &server, "notes").await;
     change(&fixture, &server, "pages").await;
     replica
