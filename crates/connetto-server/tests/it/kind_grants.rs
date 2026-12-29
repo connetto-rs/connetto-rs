@@ -15,8 +15,10 @@ use connetto_core::messages::{
     SUBSCRIPTION_REFUSED, Subscribe, SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport as _};
-use connetto_test_harness::server_fixture::PG_SERIAL;
-use connetto_test_harness::{FIXTURE_ROLES, Fixture, RowValue, insert_changeset};
+use connetto_test_harness::server_fixture::{PG_DDL, PG_SERIAL, exec, reset_fixture};
+use connetto_test_harness::{
+    FIXTURE_READER, FIXTURE_ROLES, Fixture, RowValue, insert_changeset, provision_cap_policies,
+};
 use diesel_async::RunQueryDsl as _;
 use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, SimpleTable, Value};
 
@@ -375,6 +377,63 @@ async fn an_ungranted_not_null_insert_column_must_match_its_default() {
         assert_eq!(order_status(&fixture, id).await, None);
     }
     drop((matching, differing, patching));
+    server.stop().await;
+}
+
+/// An insert carrying no value of its declared type in a column the kind may
+/// not `INSERT` is refused naming that column, and stores no row.
+#[tokio::test]
+async fn a_malformed_value_in_an_ungranted_insert_column_is_refused() {
+    const TAGGED_DDL: &str = "CREATE TABLE tagged (id INT PRIMARY KEY, tag UUID);";
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let schema = format!("{PG_DDL}\n{TAGGED_DDL}");
+    let roles = format!(
+        "{FIXTURE_ROLES}\nREVOKE INSERT ON tagged FROM authenticated;\n\
+         GRANT INSERT (id) ON tagged TO authenticated;"
+    );
+    let pool = admin_pool(&fixture).await;
+    reset_fixture(&pool, &fixture).await;
+    for statement in [
+        "DROP TABLE IF EXISTS tagged CASCADE",
+        TAGGED_DDL,
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON tagged TO app_reader",
+    ] {
+        exec(&pool, statement).await;
+    }
+    fixture.setup_roles(&roles).await;
+    provision_cap_policies(&pool, &schema, "").await;
+    fixture.start_replication(&["orders", "tagged"]).await;
+    fixture.provision_auth_tables().await;
+    let documents = connetto_translate::Documents::new(&schema, "", &roles, FIXTURE_READER);
+    let server = Running::start_serving(&fixture, None, documents, &["tagged"]).await;
+
+    let mut client = server.connect_signed_in("malformed-tag").await;
+    let changeset = insert_changeset(
+        "tagged",
+        &["id", "tag"],
+        &[0],
+        vec![RowValue::Integer(1), RowValue::Blob(vec![1, 2])],
+    );
+    let ControlMessage::MutationReject(reject) = write_first(&mut client, &changeset).await else {
+        panic!("the malformed value was not refused");
+    };
+    let (MutationRejectReason::Constraint { detail } | MutationRejectReason::Other { detail }) =
+        reject.reason
+    else {
+        panic!("the refusal carries no detail");
+    };
+    assert!(
+        detail.contains("column `tag` expects 16-byte BLOB"),
+        "{detail}"
+    );
+    let stored = diesel::sql_query("SELECT id::BIGINT AS id FROM tagged")
+        .load::<OrderId>(&mut *pool.get().await.expect("admin connection"))
+        .await
+        .expect("read the rows");
+    assert!(stored.is_empty(), "no row is stored");
+    drop(client);
     server.stop().await;
 }
 
