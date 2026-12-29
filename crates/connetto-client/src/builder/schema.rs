@@ -1,11 +1,10 @@
 //! The schema half of a client build.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use connetto_core::schema::UUID_FUNCTION;
-use connetto_core::schema::{ReplicaCopy, SchemaBundle};
+use connetto_core::schema::{DeferredChecks, ReplicaCopy, SchemaBundle};
 use connetto_core::{CallerKind, KindRoles, Major};
 
 use crate::PolicyTables;
@@ -164,7 +163,7 @@ impl SyncSchema {
         self.local_tier_ddl().map(|ddl| TierPlan {
             build: self.bundle.major(),
             ddl: ddl.to_owned(),
-            before_commit: self.bundle.local_tier_before_commit().to_owned(),
+            deferred_checks: self.bundle.local_tier_deferred_checks().cloned(),
             history: self.bundle.tier_history().clone(),
             steps: Arc::new(self.tier_steps.clone()),
         })
@@ -212,19 +211,16 @@ impl SyncSchema {
         self.copy().connection_ddl()
     }
 
-    /// What a transaction writing the replica runs before its commit. A relay
-    /// tab's mirror holds the tier in main, where both documents share one
-    /// queue, so it runs the tier's statements too. The attached tier's own
-    /// statements are added once it is attached.
-    #[must_use]
-    pub fn before_commit(&self) -> Cow<'_, str> {
-        let replica = self.copy().before_commit();
-        let tier = self.bundle.local_tier_before_commit();
-        if self.mirror_ddl.is_none() || tier.is_empty() {
-            Cow::Borrowed(replica)
-        } else {
-            Cow::Owned(format!("{replica}\n{tier}"))
-        }
+    /// The deferred checks a transaction writing the replica runs before its
+    /// commit. A relay tab's mirror holds the tier in main, so it runs the
+    /// tier's too. An attached tier's own checks are added once it is
+    /// attached.
+    pub fn deferred_checks(&self) -> impl Iterator<Item = &DeferredChecks> {
+        let mirrored = self
+            .mirror_ddl
+            .as_ref()
+            .and_then(|_| self.bundle.local_tier_deferred_checks());
+        self.copy().deferred_checks().into_iter().chain(mirrored)
     }
 
     /// The most arguments any function call in this copy's statements
@@ -313,8 +309,7 @@ impl SyncSchema {
     }
 }
 
-/// The installers that register `uuidv4()`, the `jsonb` set, the case folds
-/// and the regular expression match.
+/// The installers that register `uuidv4()`, the `jsonb` set and the case folds.
 fn connetto_installers() -> SqlFunctions {
     SqlFunctions::new()
         .with(Arc::new(|conn| {

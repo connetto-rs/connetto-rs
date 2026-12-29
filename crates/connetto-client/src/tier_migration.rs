@@ -62,9 +62,9 @@ pub(crate) struct TierPlan {
     pub(crate) build: Major,
     /// The build's translated tier DDL, unqualified.
     pub(crate) ddl: String,
-    /// What a transaction writing the tier runs before its commit,
-    /// unqualified, empty when the tier declares no deferred check.
-    pub(crate) before_commit: String,
+    /// The deferred checks a transaction writing the tier runs before its
+    /// commit, unqualified, `None` when the tier declares none.
+    pub(crate) deferred_checks: Option<connetto_core::DeferredChecks>,
     /// The exported history the build carries.
     pub(crate) history: TierHistory,
     /// The application's data steps, keyed by the major each starts at.
@@ -223,8 +223,7 @@ pub(crate) fn migrate_alone(
     from: Major,
     function_args: usize,
 ) -> Result<(), ClientError> {
-    let mut tier =
-        SqliteConnection::establish(path).map_err(|e| ClientError::Connect(e.to_string()))?;
+    let mut tier = harden::establish(path)?;
     if let Some(key) = key {
         cipher::unlock(&mut tier, key)?;
     }
@@ -276,9 +275,7 @@ fn cross(
     if last {
         let migrated = read_tier_shape(tier)?;
         let mut scratch = SqliteConnection::establish(":memory:")?;
-        // A `jsonb` column declares the collation and a check or index may
-        // fold case or match a pattern, so all of them must exist to create
-        // the tier.
+        // SQLite creates no table whose collation or functions are missing.
         connetto_core::schema::register_replica_functions(&mut scratch, None)
             .and_then(|()| scratch.batch_execute(&plan.ddl))?;
         let expected = read_tier_shape(&mut scratch)?;
@@ -318,7 +315,7 @@ mod tests {
         TierPlan {
             build: to,
             ddl: ddl.to_owned(),
-            before_commit: String::new(),
+            deferred_checks: None,
             history: TierHistory::new(from, Some(from), vec![TierBoundary::new(from, generated)]),
             steps: Arc::new(BTreeMap::new()),
         }
@@ -364,7 +361,7 @@ mod tests {
         let plan = TierPlan {
             build: major(2),
             ddl: TIER_V2.to_owned(),
-            before_commit: String::new(),
+            deferred_checks: None,
             history: TierHistory::new(major(1), Some(major(1)), Vec::new()),
             steps: Arc::new(steps),
         };
@@ -480,7 +477,7 @@ mod tests {
         let plan = TierPlan {
             build: major(2),
             ddl: TIER_V2.to_owned(),
-            before_commit: String::new(),
+            deferred_checks: None,
             history: TierHistory::new(
                 major(u32::MAX),
                 Some(major(u32::MAX)),

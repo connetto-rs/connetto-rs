@@ -5,7 +5,7 @@
 use connetto_client::{
     ClientBuilder, ClientError, Colleague, ConnettoConnection, Snapshot, SyncSchema,
 };
-use diesel::connection::SimpleConnection;
+use connetto_core::{DeferredChecks, SchemaBundle};
 use diesel::prelude::*;
 use sqlite_diff_rs::{PatchSet, SimpleTable};
 
@@ -107,20 +107,74 @@ fn a_write_the_check_refuses_at_its_commit_rolls_back() {
     assert_lone_parent_rolls_back(&mut replica());
 }
 
+fn lone_child(db: &mut SqliteConnection) -> QueryResult<usize> {
+    diesel::insert_into(children::table)
+        .values((children::id.eq(1), children::parent_id.eq(1)))
+        .execute(db)
+}
+
+/// `checks` running statements that fail whenever they run, so a commit
+/// shows whether it ran them.
+fn failing(checks: &DeferredChecks) -> DeferredChecks {
+    DeferredChecks::new(checks.pending(), "DELETE FROM missing;")
+}
+
+/// A write queueing no check commits without running the statements, and one
+/// queueing a check runs them.
+fn assert_only_a_queued_check_runs(conn: &mut ConnettoConnection<Script>) {
+    conn.write(lone_child).expect("no check is queued");
+    let refused = conn.write(lone_parent).expect_err("a check is queued");
+    assert!(
+        refused.to_string().contains("missing"),
+        "the statements ran: {refused}"
+    );
+}
+
+#[test]
+fn a_write_queueing_no_check_skips_the_statements() {
+    let document = format!("{TABLES}{CHECK}");
+    let built = connetto_test_harness::bundle(connetto_translate::Documents::new(
+        &document,
+        "",
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ));
+    let copy = built.replica().clone();
+    let checks = failing(
+        copy.deferred_checks()
+            .expect("the build declares a deferred check"),
+    );
+    let bundle = SchemaBundle::new(
+        document,
+        "",
+        copy.with_deferred_checks(Some(checks)),
+        None::<&str>,
+    )
+    .expect("the source declares major 1")
+    .with_kind_roles(
+        built
+            .kind_roles()
+            .expect("the build names the kinds' roles")
+            .clone(),
+    );
+    let mut conn = ClientBuilder::new(SyncSchema::new(bundle), NeverDial::<Script>::default())
+        .open_driven()
+        .expect("open the replica");
+    assert_only_a_queued_check_runs(&mut conn);
+}
+
 /// An embedder committing its own write to the replica, as the relay hub
 /// does, runs the statements the connection hands it last in that
 /// transaction.
 #[test]
 fn an_embedder_commit_runs_the_checks_it_is_handed() {
     let mut conn = replica();
-    let before_commit = conn
-        .before_commit()
-        .expect("the build declares a deferred check");
+    let commit_checks = conn.commit_checks();
     let refused = conn
         .conn()
         .transaction(|db| {
             lone_parent(db)?;
-            db.batch_execute(&before_commit)
+            commit_checks.run(db)
         })
         .expect_err("a parent without a child");
     assert!(
@@ -176,10 +230,20 @@ fn a_colleague_write_the_check_refuses_at_its_commit_rolls_back() {
 /// replica's transaction.
 mod tier {
     use connetto_client::{ClientBuilder, ClientError, ConnettoConnection, SyncSchema};
-    use connetto_core::SchemaBundle;
+    use connetto_core::{DeferredChecks, SchemaBundle};
+    use diesel::prelude::*;
 
     use super::super::support::{NeverDial, Script};
-    use super::{CHECK, assert_lone_parent_rolls_back, assert_parent_with_child_commits};
+    use super::{
+        CHECK, assert_lone_parent_rolls_back, assert_only_a_queued_check_runs,
+        assert_parent_with_child_commits, failing,
+    };
+
+    diesel::table! {
+        items (id) {
+            id -> Integer,
+        }
+    }
 
     /// A replica declaring a deferred check of its own, so its queue carries
     /// the same name as the tier's.
@@ -208,22 +272,29 @@ CREATE TABLE children (id INT PRIMARY KEY, parent_id INT NOT NULL);
 CREATE INDEX children_parent ON children (parent_id);
 ";
 
-    /// `replica` with the tier DDL as a build translates it, through the
-    /// export the build reads its tier history from, and the statements
-    /// pg2sqlite has the tier run before each commit.
-    fn schema(replica: &str) -> SyncSchema {
+    /// The checks pg2sqlite has the tier run before each commit.
+    fn checks() -> DeferredChecks {
         use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-        let before_commit = Pg2Sqlite::default()
+        let script = Pg2Sqlite::default()
             .sql(&format!("{TIER}{CHECK}"))
             .expect("parse the tier")
             .translate_to_sql(&Pg2SqliteOptions::default())
-            .expect("translate the tier")
-            .before_commit
-            .into_iter()
-            .map(|statement| statement + ";")
-            .collect::<String>();
-        SyncSchema::new(bundle(replica).with_local_tier_before_commit(before_commit))
+            .expect("translate the tier");
+        DeferredChecks::new(
+            script.pending_checks.expect("the tier declares a check"),
+            script.before_commit.join(";\n"),
+        )
+    }
+
+    /// `replica` with the tier DDL as a build translates it, through the
+    /// export the build reads its tier history from, and `checks`.
+    fn schema_running(replica: &str, checks: DeferredChecks) -> SyncSchema {
+        SyncSchema::new(bundle(replica).with_local_tier_deferred_checks(Some(checks)))
+    }
+
+    fn schema(replica: &str) -> SyncSchema {
+        schema_running(replica, checks())
     }
 
     /// `replica` with the tier DDL as a build translates it.
@@ -268,13 +339,46 @@ CREATE INDEX children_parent ON children (parent_id);
         assert_lone_parent_rolls_back(&mut conn);
     }
 
-    /// A pre-commit statement the client cannot point at the tier's own queue
-    /// refuses the open, rather than running against the replica's.
+    #[test]
+    fn a_tier_write_queueing_no_check_skips_the_statements() {
+        let schema = schema_running(CHECKED, failing(&checks()));
+        let mut conn = ClientBuilder::new(schema, NeverDial::<Script>::default())
+            .open_driven()
+            .expect("open the replica and its tier");
+        assert_only_a_queued_check_runs(&mut conn);
+    }
+
+    /// The replica's queue is asked on its own, so its check runs while the
+    /// tier's queue is empty.
+    #[test]
+    fn a_replica_check_runs_while_the_tier_queues_none() {
+        let refused = replica()
+            .write(|db| {
+                diesel::insert_into(items::table)
+                    .values(items::id.eq(1))
+                    .execute(db)
+            })
+            .expect_err("an item without a tag");
+        assert!(
+            refused.to_string().contains("an item needs a tag"),
+            "the replica's own check refuses the write: {refused}"
+        );
+    }
+
+    /// A pre-commit statement or query the client cannot point at the tier's
+    /// own queue refuses the open, rather than reading the replica's.
     #[test]
     fn a_tier_statement_before_commit_outside_the_tier_refuses_the_open() {
-        for statement in ["UPDATE parents SET id = 2;", "DELETE FROM;"] {
-            let schema =
-                SyncSchema::new(bundle(UNCHECKED).with_local_tier_before_commit(statement));
+        let pending = checks().pending().to_owned();
+        for (statement, checks) in ["UPDATE parents SET id = 2;", "DELETE FROM;"]
+            .map(|statement| (statement, DeferredChecks::new(pending.as_str(), statement)))
+            .into_iter()
+            .chain([(
+                "SELECT 2",
+                DeferredChecks::new("SELECT 2", "DELETE FROM parents;"),
+            )])
+        {
+            let schema = schema_running(UNCHECKED, checks);
             let Err(refused) =
                 ClientBuilder::new(schema, NeverDial::<Script>::default()).open_driven()
             else {

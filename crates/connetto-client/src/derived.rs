@@ -79,6 +79,21 @@ pub(crate) fn has_held_through(
     .get_result(database)?)
 }
 
+/// Whether any writer still holds a provisional effect.
+pub(crate) fn holds_any(database: &mut SqliteConnection) -> Result<bool, ClientError> {
+    use crate::overlay::_connetto_overlay_tags;
+    use diesel::dsl::exists;
+
+    Ok(diesel::select(exists(
+        _connetto_derived::table.select(_connetto_derived::seq),
+    ))
+    .get_result::<bool>(database)?
+        || diesel::select(exists(
+            _connetto_overlay_tags::table.select(_connetto_overlay_tags::key),
+        ))
+        .get_result::<bool>(database)?)
+}
+
 pub(crate) fn prepend_unsent(
     database: &mut SqliteConnection,
     marked: bool,

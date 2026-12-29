@@ -47,9 +47,10 @@ use connetto_core::sql::quote_ident;
 use connetto_core::{
     APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
     BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION,
-    DERIVED_WRITE_FUNCTION, HelperFunction, INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING,
-    LINK_IDS_SETTING, ReplicaCopy, SUBJECTS_FUNCTION, SchemaBundle, SharedLayout, SharedOverlay,
-    UNBOUND_SETTINGS, UUID_FUNCTION, VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
+    DERIVED_WRITE_FUNCTION, DeferredChecks, HelperFunction, INSTALLATION_NAMESPACE_SETTING,
+    INSTALLATION_SETTING, LINK_IDS_SETTING, ReplicaCopy, SUBJECTS_FUNCTION, SchemaBundle,
+    SharedLayout, SharedOverlay, UNBOUND_SETTINGS, UUID_FUNCTION, VERIFIED_EMAIL_SETTING,
+    WRITE_EXEMPTION_FUNCTION,
 };
 /// The caller kinds and the roles they act as, which build scripts pass to
 /// `emit` through [`Documents`], re-exported beside it.
@@ -638,7 +639,7 @@ impl<'a> Documents<'a> {
 /// The options are connetto's, not the caller's. They fix the `uuidv4` representation
 /// and function, the `rls_audit` table, the `connetto_write_exempt` and
 /// `connetto_delivering` functions, the `jsonb` functions and collation, the
-/// case folds, the regular expression match, arrays as JSON array text, every
+/// case folds, arrays as JSON array text, every
 /// foreign key left to the server, the caller, subjects and bot-list
 /// mappings built from the core constants, and the [`deployment`]
 /// description. `K` names the capability key type,
@@ -875,7 +876,7 @@ fn replica_copy(
                 .chain(tier_helpers.iter().cloned()),
         )
         .with_connection_ddl(connection_ddl)
-        .with_before_commit(before_commit(&report.script))
+        .with_deferred_checks(deferred_checks(&report.script))
         .with_helper_functions(functions)
         .with_function_args(widest_call(&report.script))
         .with_shared_tables(shared.iter().cloned());
@@ -900,7 +901,7 @@ fn replica_copy(
             );
         copy = copy
             .with_shared_layout(layout)
-            .with_before_commit(before_commit(&shared_report.script))
+            .with_deferred_checks(deferred_checks(&shared_report.script))
             .with_helper_functions(functions)
             .with_function_args(widest_call(&shared_report.script));
     }
@@ -1088,7 +1089,7 @@ fn export_ddl(
 
 struct TranslatedTier {
     ddl: String,
-    before_commit: String,
+    deferred_checks: Option<DeferredChecks>,
     functions: Vec<HelperFunction<String>>,
     helpers: Vec<(String, String)>,
     function_args: usize,
@@ -1120,7 +1121,7 @@ fn assembled_tier((report, manifest): Translation) -> Result<TranslatedTier, Sch
     validate(&ddl, "local tier", &functions, None)?;
     Ok(TranslatedTier {
         ddl,
-        before_commit: before_commit(&report.script),
+        deferred_checks: deferred_checks(&report.script),
         functions,
         helpers: helper_tables(manifest.helpers, "connetto_local").collect(),
         function_args: widest_call(&report.script),
@@ -1368,7 +1369,7 @@ fn with_tier(
 ) -> SchemaBundle {
     bundle
         .with_local_tier(tier.ddl)
-        .with_local_tier_before_commit(tier.before_commit)
+        .with_local_tier_deferred_checks(tier.deferred_checks)
         .with_tier_history(history)
         .expect("the history ends at the bundle's major")
 }
@@ -1376,9 +1377,8 @@ fn with_tier(
 /// The fixed option set every document translates under: the `uuidv4`
 /// representation and function, the `rls_audit` table, the
 /// `connetto_write_exempt` and `connetto_delivering` functions, connetto's
-/// `jsonb` functions and collation, its case folds and its regular expression
-/// match, arrays stored as JSON array text, with every foreign key left to the
-/// server.
+/// `jsonb` functions and collation and its case folds, arrays stored as JSON
+/// array text, with every foreign key left to the server.
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
@@ -1388,7 +1388,6 @@ fn options() -> Pg2SqliteOptions {
         .with_delivery_function(DELIVERY_FUNCTION)
         .with_jsonb_functions(connetto_core::schema::jsonb_functions())
         .with_case_fold_functions(connetto_core::schema::case_fold_functions())
-        .with_regex_functions(connetto_core::schema::regex_functions())
         .with_array_representation(ArrayRepresentation::Json)
         .with_foreign_keys_omitted()
 }
@@ -1536,13 +1535,29 @@ fn cap_statement(table: &str, verb: &str) -> String {
     }
 }
 
-/// The statements `script` runs before each `COMMIT` of a writing
-/// transaction, empty when it declares no deferred constraint trigger.
-fn before_commit(script: &Script) -> String {
-    if script.before_commit.is_empty() {
-        return String::new();
-    }
-    statements_to_ddl(script.before_commit.iter())
+/// The checks `script` runs before each `COMMIT` of a writing transaction,
+/// `None` when it declares no deferred constraint trigger.
+fn deferred_checks(script: &Script) -> Option<DeferredChecks> {
+    script.pending_checks.as_ref().map(|pending| {
+        DeferredChecks::new(
+            pending.to_string(),
+            statements_to_ddl(script.before_commit.iter()),
+        )
+    })
+}
+
+/// `checks` as an expression of the generated file.
+fn deferred_checks_expression(checks: Option<&DeferredChecks>) -> String {
+    checks.map_or_else(
+        || "None".to_owned(),
+        |checks| {
+            format!(
+                "Some(connetto_core::DeferredChecks::new({}, {}))",
+                raw_literal(checks.pending()),
+                raw_literal(checks.statements())
+            )
+        },
+    )
 }
 
 /// Join the translated statements the way the artifacts do: `;` between and
@@ -1556,9 +1571,8 @@ fn statements_to_ddl<'a>(statements: impl Iterator<Item = &'a Statement>) -> Str
     ddl
 }
 
-/// A throwaway in-memory database with connetto's `jsonb` functions and
-/// collation, case folds and regular expression match registered, as every
-/// replica connection has them, acting as `role`.
+/// A throwaway in-memory database with the functions of a replica connection
+/// registered, acting as `role`.
 fn probe(tier: &'static str, role: Option<&str>) -> Result<SqliteConnection, SchemaError> {
     let refused = |detail: String| SchemaError::Sqlite { tier, detail };
     let mut probe =
@@ -1737,8 +1751,8 @@ fn render(bundle: &SchemaBundle, cap: &str) -> String {
     };
     let history = if bundle.local_tier_ddl().is_some() {
         format!(
-            ".with_local_tier_before_commit({})\n{}",
-            raw_literal(bundle.local_tier_before_commit()),
+            ".with_local_tier_deferred_checks({})\n{}",
+            deferred_checks_expression(bundle.local_tier_deferred_checks()),
             history_call(bundle.tier_history())
         )
     } else {
@@ -1835,7 +1849,7 @@ fn replica_function(copy: &ReplicaCopy) -> String {
          .with_shared_tables(SHARED_TABLES.iter().copied())\n\
          .with_helper_tables([{}])\n\
          .with_connection_ddl({})\n\
-         .with_before_commit({})\n\
+         .with_deferred_checks({})\n\
          .with_function_args({})\n\
          .with_insert_columns([{}])\n\
          .with_helper_functions(HELPER_FUNCTIONS.iter().map(\n\
@@ -1855,7 +1869,7 @@ fn replica_function(copy: &ReplicaCopy) -> String {
         raw_literal(copy.replica_ddl()),
         helper_table_literals(copy.helper_tables()),
         raw_literal(copy.connection_ddl()),
-        raw_literal(copy.before_commit()),
+        deferred_checks_expression(copy.deferred_checks()),
         copy.function_args(),
         copy.insert_column_entries()
             .iter()
@@ -1965,8 +1979,12 @@ fn major_literal(major: connetto_core::Major) -> String {
 }
 
 /// Wrap `text` in a Rust raw string literal, adding `#`s until the closing
-/// delimiter cannot occur inside.
+/// delimiter cannot occur inside, or in an escaped one where `text` holds a
+/// carriage return, which a raw string cannot.
 fn raw_literal(text: &str) -> String {
+    if text.contains('\r') {
+        return format!("{text:?}");
+    }
     let mut hashes = String::new();
     while text.contains(format!("\"{hashes}").as_str()) {
         hashes.push('#');
@@ -2464,6 +2482,13 @@ mod tests {
         }
     }
 
+    /// Rust refuses a bare carriage return in a raw string, and the `GLOB`
+    /// set of `[:space:]` holds one.
+    #[test]
+    fn a_carriage_return_is_written_escaped() {
+        assert_eq!(raw_literal("[^\t-\r \"]"), r#""[^\t-\r \"]""#);
+    }
+
     /// The replica a render test bundle holds.
     fn orders_copy() -> ReplicaCopy {
         ReplicaCopy::new(
@@ -2535,6 +2560,47 @@ mod tests {
             "the tier const stays an Option when the build has a tier"
         );
         assert!(source.contains(&raw_literal("CREATE TABLE notes (id INTEGER);")));
+    }
+
+    /// Each database's own checks reach the generated file, and a build
+    /// declaring none says so.
+    #[test]
+    fn render_names_the_deferred_checks_of_each_database() {
+        let bundle = |copy| {
+            SchemaBundle::new(
+                majored("CREATE TABLE orders (id INT);"),
+                "",
+                copy,
+                Some("CREATE TABLE notes (id INTEGER);"),
+            )
+            .expect("the source declares major 1")
+        };
+        let source = render(&bundle(orders_copy()), "");
+        assert!(source.contains(".with_deferred_checks(None)"), "{source}");
+        assert!(
+            source.contains(".with_local_tier_deferred_checks(None)"),
+            "{source}"
+        );
+        let source = render(
+            &bundle(
+                orders_copy()
+                    .with_deferred_checks(Some(DeferredChecks::new("SELECT 1", "SELECT 2;"))),
+            )
+            .with_local_tier_deferred_checks(Some(DeferredChecks::new("SELECT 3", "SELECT 4;"))),
+            "",
+        );
+        assert!(
+            source.contains(
+                r#".with_deferred_checks(Some(connetto_core::DeferredChecks::new(r"SELECT 1", r"SELECT 2;")))"#
+            ),
+            "{source}"
+        );
+        assert!(
+            source.contains(
+                r#".with_local_tier_deferred_checks(Some(connetto_core::DeferredChecks::new(r"SELECT 3", r"SELECT 4;")))"#
+            ),
+            "{source}"
+        );
     }
 
     /// The slice consts borrow, so the file an application `include!`s
@@ -2675,6 +2741,35 @@ mod tests {
         );
         assert!(bundle.schema_source().contains("REFERENCES folders(id)"));
         assert!(bundle.schema_source().contains("REFERENCES notes(id)"));
+    }
+
+    /// A `CHECK` on a constant pattern judges rows on a connection holding
+    /// none of connetto's functions.
+    #[test]
+    fn a_pattern_check_needs_no_registered_function() {
+        let tier = translate_tier(
+            "CREATE TABLE hooks (id INT PRIMARY KEY, \
+               url TEXT NOT NULL CHECK (url ~ '^https://[^[:space:]/?#]+'));",
+        )
+        .expect("the pattern translates");
+        let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+        connection
+            .batch_execute(&tier.ddl)
+            .expect("the table creates");
+        connection
+            .batch_execute("INSERT INTO hooks (id, url) VALUES (1, 'https://example.org/wake')")
+            .expect("a matching value is stored");
+        for refused in ["http://example.org", "https:///wake", "https://"] {
+            let error = connection
+                .batch_execute(&format!(
+                    "INSERT INTO hooks (id, url) VALUES (2, '{refused}')"
+                ))
+                .expect_err("a value the pattern refuses");
+            assert!(
+                error.to_string().contains("CHECK constraint failed"),
+                "{refused}: {error}"
+            );
+        }
     }
 
     /// The one replica names, for each of the five kind roles, the columns it
