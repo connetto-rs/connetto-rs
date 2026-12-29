@@ -26,8 +26,8 @@ use super::catalog_reads::patchset_insert;
 use super::failure_arms::patch_ops;
 use super::lifecycle::{admin_pool, next_control};
 use super::live_rules::{
-    Client, Running, next_live_bytes, next_live_patch, next_live_payload, replacement, setup,
-    snapshot, snapshot_patches, subscribe,
+    Client, KEEP_DDL, Running, next_live_bytes, next_live_patch, next_live_payload, policies,
+    replacement, setup, snapshot, snapshot_patches, subscribe,
 };
 
 /// Leave `anon` reading `orders` and nothing on `keep`, while `authenticated`
@@ -336,8 +336,16 @@ async fn an_ungranted_not_null_insert_column_must_match_its_default() {
     ] {
         fixture.exec(statement).await;
     }
-    let server = Running::start(&fixture, None, false).await;
+    let schema = format!("{PG_DDL}\n{KEEP_DDL}")
+        .replace("status TEXT", "status TEXT NOT NULL DEFAULT 'default'");
+    let policies = policies(false);
+    let documents =
+        connetto_translate::Documents::new(&schema, &policies, FIXTURE_ROLES, FIXTURE_READER);
+    let server = Running::start_serving(&fixture, None, documents, &["orders", "keep"]).await;
 
+    let mut watching = server.connect_anonymous("watching-default").await;
+    subscribe(&mut watching, "orders", "orders").await;
+    snapshot(&mut watching, "orders").await;
     let mut matching = server.connect_signed_in("matching-default").await;
     let settled = insert_order(&mut matching, 104, Some("default")).await;
     assert!(
@@ -347,6 +355,12 @@ async fn an_ungranted_not_null_insert_column_must_match_its_default() {
     assert_eq!(
         order_status(&fixture, 104).await,
         Some(Some("default".to_owned())),
+    );
+
+    // The stream delivers the row once the drift guard judged its table.
+    assert_eq!(
+        next_live_patch(&mut watching, "orders").await,
+        BTreeSet::from([104]),
     );
 
     let mut differing = server.connect_signed_in("differing-default").await;
@@ -376,7 +390,7 @@ async fn an_ungranted_not_null_insert_column_must_match_its_default() {
         );
         assert_eq!(order_status(&fixture, id).await, None);
     }
-    drop((matching, differing, patching));
+    drop((watching, matching, differing, patching));
     server.stop().await;
 }
 
