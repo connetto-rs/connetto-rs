@@ -637,8 +637,7 @@ impl<'a> Documents<'a> {
 ///
 /// The options are connetto's, not the caller's. They fix the `uuidv4` representation
 /// and function, the `connetto_write_exempt` and
-/// `connetto_delivering` functions, the `jsonb` functions and collation, the
-/// case folds, arrays as JSON array text, every
+/// `connetto_delivering` functions, arrays as JSON array text, every
 /// foreign key left to the server, the caller, subjects and bot-list
 /// mappings built from the core constants, and the [`deployment`]
 /// description. `K` names the capability key type,
@@ -1375,17 +1374,14 @@ fn with_tier(
 
 /// The fixed option set every document translates under: the `uuidv4`
 /// representation and function, the
-/// `connetto_write_exempt` and `connetto_delivering` functions, connetto's
-/// `jsonb` functions and collation and its case folds, arrays stored as JSON
-/// array text, with every foreign key left to the server.
+/// `connetto_write_exempt` and `connetto_delivering` functions, arrays stored
+/// as JSON array text, with every foreign key left to the server.
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_uuid_function_name(UUID_FUNCTION)
         .with_rls_exemption_function(WRITE_EXEMPTION_FUNCTION)
         .with_delivery_function(DELIVERY_FUNCTION)
-        .with_jsonb_functions(connetto_core::schema::jsonb_functions())
-        .with_case_fold_functions(connetto_core::schema::case_fold_functions())
         .with_array_representation(ArrayRepresentation::Json)
         .with_foreign_keys_omitted()
 }
@@ -1593,13 +1589,12 @@ fn statements_to_ddl<'a>(statements: impl Iterator<Item = &'a Statement>) -> Str
     ddl
 }
 
-/// A throwaway in-memory database with the functions of a replica connection
-/// registered, acting as `role`.
+/// A throwaway in-memory database acting as `role`.
 fn probe(tier: &'static str, role: Option<&str>) -> Result<SqliteConnection, SchemaError> {
     let refused = |detail: String| SchemaError::Sqlite { tier, detail };
     let mut probe =
         SqliteConnection::establish(":memory:").map_err(|err| refused(err.to_string()))?;
-    connetto_core::schema::register_replica_functions(&mut probe, role)
+    connetto_core::schema::register_acting_role(&mut probe, role)
         .map_err(|err| refused(err.to_string()))?;
     Ok(probe)
 }
@@ -2309,8 +2304,7 @@ mod tests {
         read(&mut conn).expect_err("a stored row meets the gate");
     }
 
-    /// A policy reading into a `jsonb` column holds on the replica, which
-    /// registers connetto's `jsonb` functions and collation.
+    /// A policy reading into a `jsonb` column holds on the replica.
     #[test]
     fn a_policy_reading_a_jsonb_column_holds_on_the_replica() {
         let schema = majored("CREATE TABLE docs (id INT PRIMARY KEY, body JSONB NOT NULL);");
@@ -2826,6 +2820,38 @@ mod tests {
                 "{refused}: {error}"
             );
         }
+    }
+
+    /// A `jsonb` column and a folded `CHECK` judge rows on a connection
+    /// holding none of connetto's functions.
+    #[test]
+    fn a_jsonb_column_and_a_folded_check_need_no_registered_function() {
+        let tier = translate_tier(
+            "CREATE TABLE contacts (id INT PRIMARY KEY, \
+               email TEXT NOT NULL CHECK (email = lower(email)), \
+               card JSONB NOT NULL DEFAULT '{\"tags\": []}');",
+        )
+        .expect("the table translates");
+        let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
+        connection
+            .batch_execute(&tier.ddl)
+            .expect("the table creates");
+        connection
+            .batch_execute("INSERT INTO contacts (id, email) VALUES (1, 'alice@example.org')")
+            .expect("a folded address is stored");
+        let error = connection
+            .batch_execute("INSERT INTO contacts (id, email) VALUES (2, 'Alice@example.org')")
+            .expect_err("an address that is not folded");
+        assert!(
+            error.to_string().contains("CHECK constraint failed"),
+            "{error}"
+        );
+        let card = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+            "(SELECT card FROM contacts)",
+        ))
+        .get_result::<String>(&mut connection)
+        .expect("the document reads");
+        assert_eq!(card, "{\"tags\": []}");
     }
 
     /// The one replica names, for each of the five kind roles, the columns it
@@ -4120,8 +4146,8 @@ mod tests {
         )
         .expect("register the derived write function");
         let role = KindRoles::defaults().role(CallerKind::Authenticated);
-        connetto_core::schema::register_replica_functions(conn, Some(role))
-            .expect("register the replica functions");
+        connetto_core::schema::register_acting_role(conn, Some(role))
+            .expect("register the acting role");
         exemption
     }
 

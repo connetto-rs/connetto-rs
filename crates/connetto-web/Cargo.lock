@@ -2322,11 +2322,10 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#9c36a3c4c3c3d41f71bdec8c2b2c193b241011fc"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=pgcat%2Fp-jsonbtext#18b1011940068c6b766813fd9e606377cb7bb216"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
- "sql-values",
 ]
 
 [[package]]
@@ -3302,15 +3301,6 @@ checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der",
-]
-
-[[package]]
-name = "sql-values"
-version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#7f566cbb8c671e0db582d0d5087812d17df9fcd8"
-dependencies = [
- "sqlstate",
- "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4657,3 +4647,8 @@ dependencies = [
  "syn 3.0.10",
  "winnow",
 ]
+
+[[patch.unused]]
+name = "sql-values"
+version = "0.9.0"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#7f566cbb8c671e0db582d0d5087812d17df9fcd8"

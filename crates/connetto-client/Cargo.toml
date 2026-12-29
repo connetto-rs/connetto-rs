@@ -75,7 +75,7 @@ test-support = ["peer"]
 [dependencies]
 # Wire types and framing. The native transports ride the feature above. The
 # tier shape is what the R31 tier migration checks a migrated tier against,
-# and every replica connection registers the `jsonb` set.
+# and every replica connection registers its acting role.
 connetto-core = { workspace = true, features = ["sqlite-shape", "sqlite-functions"] }
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite", "serde"] }
 # The `uuidv4()` installer the builder registers: the translated DDL may call
@@ -163,7 +163,7 @@ connetto-exchange = { workspace = true, optional = true }
 # Registers the helpers a translated replica calls as table-valued functions,
 # and reads a write guard's refusal from its message, which a peer apply skips
 # (R77) and a local write names as the privilege the kind lacks (R108).
-pg2sqlite-runtime = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", features = ["diesel"] }
+pg2sqlite-runtime = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "pgcat/p-jsonbtext", features = ["diesel"] }
 # The page codec, one per target, both selected here rather than by a feature
 # because `ReplicaCipher::Encrypted` cannot be honest without it: in a SQLite
 # with no codec, `PRAGMA key` is an unrecognised pragma that succeeds silently
@@ -330,7 +330,7 @@ serde_json = "1"
 # Postgres schema at test time and reads the logical to physical table map
 # through `translation_manifest`. Rev pinned to the reference-closed FK
 # validation merge (PR #46).
-pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", default-features = false, features = [
+pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "pgcat/p-jsonbtext", default-features = false, features = [
   "std",
 ] }
 rosetta-uuid = { version = "0.2.0", features = ["postgres"] }
