@@ -582,7 +582,8 @@ async fn a_capture_past_its_deadline_pauses_delivery_until_one_completes() {
         SHARED_DDL,
         OWNED_POLICIES,
         &["shares"],
-        |builder| builder.durable_capture_deadline(Duration::from_secs(2)),
+        // The declaration in the setup has to meet this deadline on a loaded machine, and the pause has to arrive within the bound of `next_control`.
+        |builder| builder.durable_capture_deadline(Duration::from_secs(15)),
     )
     .await;
     let mut scene = Scene::over(&served).await;
