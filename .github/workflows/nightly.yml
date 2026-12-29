@@ -1,8 +1,9 @@
 ---
 name: Nightly
 
-# The release profile links with thin LTO, and no other run of the Rust suite
-# does, so a bug only that link shows fails here.
+# The release profile links with thin LTO, and no run on main but this one builds
+# the Rust suite and the custody tests with it, so a bug only that link shows
+# fails here.
 "on":
   schedule:
     - cron: "17 2 * * *"
@@ -24,3 +25,9 @@ jobs:
     name: Rust tests
     needs: demo-artifacts
     uses: $/.github/workflows/rust-tests.yml
+
+  custody-tests:
+    name: Custody tests
+    uses: $/.github/workflows/custody-tests.yml
+    with:
+      profile: release
