@@ -80,7 +80,6 @@ fn options() -> Pg2SqliteOptions {
             "app.user_id",
             "current_app_user",
         ))
-        .with_rls_audit_table_name("rls_audit".to_string())
 }
 
 fn translate_ddl() -> String {

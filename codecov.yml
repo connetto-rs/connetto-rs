@@ -39,3 +39,12 @@ coverage:
     - crates/connetto-file-client/src/browser_store.rs
     - crates/connetto-file-client/src/browser_store/**
     - crates/connetto-file-client/src/http/browser.rs
+
+codecov:
+  notify:
+    # One report each from client, rest and the four server partitions of
+    # coverage.yml.
+    after_n_builds: 6
+
+comment:
+  after_n_builds: 6
