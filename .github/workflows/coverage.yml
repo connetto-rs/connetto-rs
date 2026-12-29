@@ -57,9 +57,9 @@ jobs:
       github.event.pull_request.user.login != 'dependabot[bot]')
     strategy:
       fail-fast: false
-      # The client and rest shards of the Rust tests in ci.yml. The server
-      # suite is archived once and run in partitions below. Codecov merges the
-      # reports of one commit by their flags.
+      # The packages of rust-tests.yml in fewer shards. The server suite is
+      # archived once and run in partitions below. Codecov merges the reports
+      # of one commit by their flags.
       matrix:
         include:
           - name: client
@@ -81,6 +81,7 @@ jobs:
               -p connetto-file-client
               -p connetto-peer
               -p connetto-exchange
+              -p connetto-demo-support
     steps:
       - uses: actions/checkout@v7
         with:
