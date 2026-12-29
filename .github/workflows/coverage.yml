@@ -63,7 +63,7 @@ jobs:
       matrix:
         include:
           - name: client
-            packages: -p connetto-client
+            packages: -p connetto-client -p connetto-sqlite-proof
           - name: rest
             packages: >-
               -p connetto-core

@@ -96,7 +96,7 @@ use connetto_core::messages::{
     UnsyncedWork, WriterRef, WritesSettled,
 };
 use connetto_core::traits::MaybeSend;
-use connetto_core::{CallerKind, Cursor, IncomingFrame, Major, Transport};
+use connetto_core::{CallerKind, Cursor, IncomingFrame, Major, SharedOverlay, Transport};
 use connetto_file_client::http::ContentHttp;
 use connetto_file_client::{
     BrowserHttp, BrowserStore, ChunkScan, ContentArchive, ContentError, ContentFlush,
@@ -110,7 +110,10 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_sqlite_session::SqliteSessionExt;
 use futures_util::StreamExt;
-use sqlite_diff_rs::{ChangesetOp, ParsedDiffSet, Value};
+use sqlite_diff_rs::{
+    ChangesetOp, DiffOps, DiffSet, Insert, ParsedDiffSet, PatchSet, PatchsetFormat, PatchsetOp,
+    TableSchema, Value,
+};
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
 };
@@ -537,6 +540,9 @@ mod local_schema {
 struct TabSub {
     sub_id: String,
     tables: HashSet<String>,
+    /// Whether its snapshot was read over unsettled writes, the only way a
+    /// tab comes to hold another tab's provisional rows.
+    unsettled: bool,
 }
 
 /// One aggregate subscription multiplexed onto the worker connection.
@@ -598,6 +604,8 @@ struct HubState {
     /// Routes remain until both the acknowledgement and settling point arrive.
     seq_map: BTreeMap<(WriterRef, u64), WriteRoute>,
     settling_tabs: HashMap<TabId, u64>,
+    /// Tables whose dropped provisional rows a tab may still hold.
+    dropped_tables: HashSet<String>,
     blank: BlankState,
     /// Lowercased names of the device-private tables the worker connection has
     /// attached, empty when this run serves no tier. Writes to them commit on
@@ -1787,7 +1795,7 @@ where
         {
             self.gate.restore_ask(ask);
         }
-        drain_relay_notices(&mut self.worker, &mut self.state);
+        drain_relay_notices(&mut self.worker, &mut self.state)?;
         let served = match wake {
             Wake::Content => self.drive_content(reconnect).await,
             Wake::Local(event) => self.serve_local(event).await,
@@ -2007,7 +2015,7 @@ where
                 // before a redial that can hang for as long as the server stays frozen.
                 loop {
                     let event = self.worker.pump_one_or(core::future::ready(())).await;
-                    drain_relay_notices(&mut self.worker, &mut self.state);
+                    drain_relay_notices(&mut self.worker, &mut self.state)?;
                     let Ok(Some(event)) = event else {
                         break;
                     };
@@ -2554,12 +2562,13 @@ where
                 completion = state.audits.next() => TransferStep::Audit(completion),
             }
         };
-        drain_relay_notices(worker, state);
+        let dropped = drain_relay_notices(worker, state);
         if !matches!(step, TransferStep::Gate(_))
             && let Some(ask) = ask.take()
         {
             gate.restore_ask(ask);
         }
+        dropped?;
         match step {
             TransferStep::Done(result) => break result,
             TransferStep::Event(None) => {
@@ -3780,7 +3789,7 @@ where
         send_tab_refusal(tab, &subscribe.sub_id, refused);
         return Ok(());
     }
-    if let Err(err) = serve_snapshot(
+    let unsettled = match serve_snapshot(
         worker,
         blank,
         local_tables,
@@ -3789,14 +3798,18 @@ where
         &tables,
         None,
     ) {
-        tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab snapshot failed");
-        send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
-        return Ok(());
-    }
+        Ok(unsettled) => unsettled,
+        Err(err) => {
+            tracing::warn!(tab = %id, sub_id = %subscribe.sub_id, error = %err, "tab snapshot failed");
+            send_tab_nonfatal(tab, &subscribe.sub_id, SUBSCRIPTION_REFUSED);
+            return Ok(());
+        }
+    };
     tab.subs.retain(|sub| sub.sub_id != subscribe.sub_id);
     tab.subs.push(TabSub {
         sub_id: subscribe.sub_id,
         tables,
+        unsettled,
     });
     Ok(())
 }
@@ -4329,11 +4342,12 @@ where
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
     if staged.is_empty() {
-        let before_commit = worker.before_commit();
+        let commit_checks = worker.commit_checks();
         let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
             // One replay keeps the tab's first-write order across both schemas.
             replay_aborting(conn, &changeset, &|table| replica_schema(&shared, table))?;
-            run_before_commit(conn, before_commit.as_deref())
+            commit_checks
+                .run(conn)
                 .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record_tab_watermark(conn, client_id, seq)?;
             Ok(())
@@ -4410,7 +4424,7 @@ where
     let Ok(seq) = i64::try_from(tab_seq) else {
         return Err(TabFault::Close("sequence overflows storage".to_owned()));
     };
-    let before_commit = worker.before_commit();
+    let commit_checks = worker.commit_checks();
     let applied = worker.conn().transaction::<_, TabApplyError, _>(|conn| {
         let effect = {
             let session_err =
@@ -4420,7 +4434,8 @@ where
                 record.attach_by_name(table).map_err(session_err)?;
             }
             replay_aborting(conn, &physical, &|_| MAIN_SCHEMA)?;
-            run_before_commit(conn, before_commit.as_deref())
+            commit_checks
+                .run(conn)
                 .map_err(|err| TabApplyError::Apply(err.to_string()))?;
             record.changeset().map_err(session_err)?
         };
@@ -4641,13 +4656,13 @@ where
         }
         manifests.push(manifest);
     }
-    let before_commit = worker.before_commit();
+    let commit_checks = worker.commit_checks();
     content
         .commit_staged_batch(worker, &manifests, |conn| {
             replay_aborting(conn, changeset, &|table| replica_schema(shared, table)).map_err(
                 |err| StageCommitError::Row(format!("worker replica apply failed: {err}")),
             )?;
-            run_before_commit(conn, before_commit.as_deref()).map_err(|err| {
+            commit_checks.run(conn).map_err(|err| {
                 StageCommitError::Row(format!("worker replica apply failed: {err}"))
             })?;
             record_tab_watermark(conn, client_id, seq)?;
@@ -4659,16 +4674,6 @@ where
                 format!("the worker could not record the staged file: {err}")
             }
         })
-}
-
-/// Run the checks the worker replica's deferred constraint triggers queued
-/// during a tab's mutation, failing with a violated check's own message,
-/// which rejects the mutation back to the tab.
-fn run_before_commit(
-    conn: &mut SqliteConnection,
-    before_commit: Option<&str>,
-) -> diesel::QueryResult<()> {
-    before_commit.map_or(Ok(()), |statements| conn.batch_execute(statements))
 }
 
 /// Answer a mutation with a refusal the tab can surface.
@@ -5857,7 +5862,12 @@ where
     Ok(wake)
 }
 
-fn drain_relay_notices<U>(worker: &mut ConnettoConnection<U>, state: &mut HubState)
+/// Route the worker's bookkeeping to the tabs, resyncing those whose snapshot
+/// may hold provisional rows the worker has dropped.
+fn drain_relay_notices<U>(
+    worker: &mut ConnettoConnection<U>,
+    state: &mut HubState,
+) -> Result<(), RelayError>
 where
     U: Transport,
     U::Error: core::fmt::Display,
@@ -5865,6 +5875,16 @@ where
     for notice in worker.take_relay_notices() {
         handle_relay_notice(state, notice);
     }
+    let dropped = core::mem::take(&mut state.dropped_tables);
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    resnapshot_tabs(
+        worker,
+        state,
+        |sub| sub.unsettled && !sub.tables.is_disjoint(&dropped),
+        &FullResyncReason::SnapshotReset,
+    )
 }
 
 fn handle_relay_notice(state: &mut HubState, notice: RelayNotice) {
@@ -5875,6 +5895,7 @@ fn handle_relay_notice(state: &mut HubState, notice: RelayNotice) {
             through_seq,
             before_patch,
         } => forward_writes_settled(state, writer, through_seq, before_patch),
+        RelayNotice::ProvisionalDropped { tables } => state.dropped_tables.extend(tables),
     }
 }
 
@@ -5892,7 +5913,7 @@ where
     U: Transport,
     U::Error: core::fmt::Display,
 {
-    drain_relay_notices(worker, state);
+    drain_relay_notices(worker, state)?;
     route_resolves(state, &event);
     match event {
         ClientEvent::LivePatch {
@@ -6260,17 +6281,17 @@ where
     resnapshot_tabs(
         worker,
         state,
-        |tables| !tables.is_disjoint(&worker_tables),
+        |sub| !sub.tables.is_disjoint(&worker_tables),
         reason,
     )
 }
 
-/// Send every tab subscription whose tables `reads` accepts its own
-/// `FullResyncRequired` under `reason`, followed by a fresh snapshot.
+/// Send every tab subscription `resyncs` accepts its own `FullResyncRequired`
+/// under `reason`, followed by a fresh snapshot.
 fn resnapshot_tabs<U>(
     worker: &mut ConnettoConnection<U>,
     state: &mut HubState,
-    reads: impl Fn(&HashSet<String>) -> bool,
+    resyncs: impl Fn(&TabSub) -> bool,
     reason: &FullResyncReason,
 ) -> Result<(), RelayError>
 where
@@ -6283,7 +6304,7 @@ where
         .flat_map(|(id, tab)| {
             tab.subs
                 .iter()
-                .filter(|sub| reads(&sub.tables))
+                .filter(|sub| resyncs(sub))
                 .map(move |sub| (*id, sub.sub_id.clone(), sub.tables.clone()))
         })
         .collect();
@@ -6299,7 +6320,7 @@ where
                     reason: reason.clone(),
                 },
             )));
-        serve_snapshot(
+        let unsettled = serve_snapshot(
             worker,
             &mut state.blank,
             &state.local_tables,
@@ -6308,6 +6329,9 @@ where
             &tab_tables,
             state.settling_tabs.remove(&tab_id),
         )?;
+        if let Some(sub) = tab.subs.iter_mut().find(|sub| sub.sub_id == tab_sub) {
+            sub.unsettled = unsettled;
+        }
     }
     Ok(())
 }
@@ -6524,13 +6548,15 @@ fn forward_worker_rate_limited(state: &HubState, related_to: Option<&str>, retry
 }
 
 /// Answer one tab subscription: a snapshot from the worker replica for the
-/// synced tables, from the attached shared store for the device's shared
-/// tables, and from the attached device-private tables for the rest, all
-/// over the one connection and between one begin and end pair.
+/// synced tables, from the attached shared store under the account's overlay
+/// for the device's shared tables, and from the attached device-private tables
+/// for the rest, all over the one connection and between one begin and end pair.
 ///
 /// Both payloads are built and compressed before any frame goes out. A begin
 /// ahead of a failing read would mark the refusal as one that got as far as
 /// the replica, and a refusal must not vary by cause.
+///
+/// Returns whether the rows were read over unsettled writes.
 fn serve_snapshot<U>(
     worker: &mut ConnettoConnection<U>,
     blank: &mut BlankState,
@@ -6539,7 +6565,7 @@ fn serve_snapshot<U>(
     sub_id: &str,
     tables: &HashSet<String>,
     settling_through: Option<u64>,
-) -> Result<(), RelayError>
+) -> Result<bool, RelayError>
 where
     U: Transport,
     U::Error: core::fmt::Display,
@@ -6564,12 +6590,19 @@ where
         .filter(|name| !local_tables.contains(*name) && !shared_tables.contains(*name))
         .cloned()
         .collect();
+    let unsettled = worker.holds_unsettled()?;
     let mut payloads: Vec<Vec<u8>> = Vec::new();
-    for (schema, set) in [(MAIN_SCHEMA, &synced), (SHARED_SCHEMA, &shared_tables)] {
-        if !set.is_empty() {
-            let patchset = synced_snapshot(worker.conn(), schema, &map, set, blank)?;
-            push_payload(&mut payloads, &patchset)?;
-        }
+    if !synced.is_empty() {
+        let patchset = synced_snapshot(worker.conn(), MAIN_SCHEMA, &map, &synced, blank)?;
+        push_payload(&mut payloads, &patchset)?;
+    }
+    if !shared_tables.is_empty() {
+        let layout = worker.shared_layout();
+        let overlays = layout
+            .as_deref()
+            .map_or(&[][..], |layout| layout.overlays());
+        let patchset = shared_snapshot(worker.conn(), &map, overlays, &shared_tables, blank)?;
+        push_payload(&mut payloads, &patchset)?;
     }
     if !local_tables.is_empty() {
         let patchset = snapshot_patchset(worker.conn(), LOCAL_SCHEMA, &local_tables, blank)?;
@@ -6602,7 +6635,7 @@ where
             cursor: relay_cursor(worker),
         }),
     );
-    Ok(())
+    Ok(unsettled)
 }
 
 /// Compress a non-empty snapshot patchset onto the payloads a subscription serves.
@@ -6702,6 +6735,105 @@ fn synced_snapshot(
         return Ok(patchset);
     }
     Ok(parsed.into())
+}
+
+/// Build the snapshot of the shared `tables` (logical names) as the account
+/// reads them, its overlay's rows in place of the store's at every key the
+/// overlay holds and no row where the overlay marks one deleted.
+fn shared_snapshot(
+    conn: &mut SqliteConnection,
+    map: &PolicyTables,
+    overlays: &[SharedOverlay],
+    tables: &HashSet<String>,
+    blank: &mut BlankState,
+) -> Result<Vec<u8>, RelayError> {
+    let stored = synced_snapshot(conn, SHARED_SCHEMA, map, tables, blank)?;
+    let logical_names: HashMap<String, String> = overlays
+        .iter()
+        .map(|overlay| {
+            (
+                overlay.overlay().to_lowercase(),
+                overlay.logical().to_lowercase(),
+            )
+        })
+        .filter(|(_, logical)| tables.contains(logical))
+        .collect();
+    if logical_names.is_empty() {
+        return Ok(stored);
+    }
+    let overlay_tables = logical_names.keys().cloned().collect();
+    let overlaid = snapshot_patchset(conn, MAIN_SCHEMA, &overlay_tables, blank)?;
+    if overlaid.is_empty() {
+        return Ok(stored);
+    }
+    lay_overlay(&stored, &overlaid, &logical_names)
+}
+
+/// Lay the rows of `overlaid`, a snapshot of overlay tables, over `stored`,
+/// the snapshot of the tables `logical_names` maps them to.
+fn lay_overlay(
+    stored: &[u8],
+    overlaid: &[u8],
+    logical_names: &HashMap<String, String>,
+) -> Result<Vec<u8>, RelayError> {
+    let malformed = |detail: &str| RelayError::Patch(format!("laying an overlay: {detail}"));
+    let parse = |patchset: &[u8]| match ParsedDiffSet::parse(patchset) {
+        Ok(ParsedDiffSet::Patchset(rows)) => Ok(Some(rows)),
+        // The session writes no bytes for a table set with no row.
+        Ok(ParsedDiffSet::Changeset(_)) if patchset.is_empty() => Ok(None),
+        Ok(ParsedDiffSet::Changeset(_)) => Err(malformed("a snapshot is a patchset")),
+        Err(err) => Err(malformed(&format!("{err:?}"))),
+    };
+    let insert_row = |rows: PatchSet<TableSchema<String>, String, Vec<u8>>,
+                      table: TableSchema<String>,
+                      values: &[Value<String, Vec<u8>>]| {
+        let mut insert = Insert::from(table);
+        for (column, value) in values.iter().enumerate() {
+            insert = insert
+                .set(column, value.clone())
+                .map_err(|err| malformed(&format!("{err:?}")))?;
+        }
+        Ok::<_, RelayError>(rows.insert(insert))
+    };
+    let (stored, overlaid) = (parse(stored)?, parse(overlaid)?);
+    let mut merged = PatchSet::new();
+    let mut held = HashSet::new();
+    for op in overlaid
+        .iter()
+        .flat_map(DiffSet::<PatchsetFormat, _, _, _>::iter)
+    {
+        let PatchsetOp::Insert { table, values, .. } = op else {
+            return Err(malformed("a snapshot holds inserts only"));
+        };
+        let logical = logical_names
+            .get(&table.name().to_lowercase())
+            .ok_or_else(|| malformed("an overlay of no requested table"))?;
+        // The translator appends the tombstone flag to the table's own columns.
+        let Some((tombstone, row)) = values.split_last() else {
+            return Err(malformed("an overlay row without columns"));
+        };
+        held.insert((logical.as_str(), op.primary_key()));
+        if *tombstone == Value::Integer(0) {
+            let schema = TableSchema::new(
+                logical.clone(),
+                row.len(),
+                table.pk_flags()[..row.len()].to_vec(),
+            );
+            merged = insert_row(merged, schema, row)?;
+        }
+    }
+    for op in stored
+        .iter()
+        .flat_map(DiffSet::<PatchsetFormat, _, _, _>::iter)
+    {
+        let PatchsetOp::Insert { table, values, .. } = op else {
+            return Err(malformed("a snapshot holds inserts only"));
+        };
+        if !held.contains(&(table.name().as_str(), op.primary_key())) {
+            merged = insert_row(merged, table.clone(), values)?;
+        }
+    }
+    Ok(merged.build())
 }
 
 /// Build one insert patchset holding every current row of the requested
@@ -7015,7 +7147,7 @@ mod tests {
         let mut saw_marker = false;
         for _ in 0..8 {
             let event = worker.pump_relay_step().await.expect("worker step");
-            super::drain_relay_notices(&mut worker, &mut state);
+            super::drain_relay_notices(&mut worker, &mut state).expect("route notices");
             if let Some(event) = event {
                 super::handle_worker_event(&mut worker, &mut state, event).expect("route event");
                 while let Ok(frame) = author.try_recv() {
@@ -7118,13 +7250,14 @@ mod tests {
         tab.subs.push(super::TabSub {
             sub_id: "audit".to_owned(),
             tables: ["audit".to_owned()].into(),
+            unsettled: false,
         });
         settled_route(&mut state, 1, 1, 1);
         let mut saw_marker = false;
         let mut saw_patch = false;
         for _ in 0..8 {
             let event = worker.pump_relay_step().await.expect("worker step");
-            super::drain_relay_notices(&mut worker, &mut state);
+            super::drain_relay_notices(&mut worker, &mut state).expect("route notices");
             if let Some(event) = event {
                 let is_patch = matches!(event, connetto_client::ClientEvent::LivePatch { .. });
                 if is_patch {
@@ -8775,6 +8908,371 @@ mod tests {
         );
     }
 
+    /// A worker over a shared `coded` the trigger on `actions` derives writes
+    /// into, laid out as the translator lays an overlaid shared table.
+    fn overlaid_worker()
+    -> connetto_client::ConnettoConnection<connetto_core::test_support::FakeTransport> {
+        const MAIN: &str = "CREATE TABLE actions (id INTEGER PRIMARY KEY); \
+             CREATE TABLE coded_pg2sqlite_overlay (id INTEGER PRIMARY KEY, label TEXT, \
+                 pg2sqlite_tombstone INTEGER NOT NULL DEFAULT 0)";
+        const SHARED: &str = "CREATE TABLE connetto_shared.coded_pg2sqlite_shared \
+             (id INTEGER PRIMARY KEY, label TEXT)";
+        const TEMP: &str = "CREATE TEMP TABLE coded_pg2sqlite_shared_write (id INTEGER PRIMARY KEY); \
+             CREATE TEMP VIEW coded AS \
+                 SELECT id, label FROM coded_pg2sqlite_overlay WHERE pg2sqlite_tombstone = 0 \
+                 UNION ALL SELECT id, label FROM coded_pg2sqlite_shared WHERE NOT EXISTS \
+                 (SELECT 1 FROM coded_pg2sqlite_overlay \
+                  WHERE coded_pg2sqlite_overlay.id = coded_pg2sqlite_shared.id); \
+             CREATE TEMP TRIGGER coded_insert INSTEAD OF INSERT ON coded BEGIN \
+                 INSERT INTO coded_pg2sqlite_overlay VALUES (NEW.id, NEW.label, 0); END; \
+             CREATE TEMP TRIGGER coded_update INSTEAD OF UPDATE ON coded BEGIN \
+                 INSERT OR REPLACE INTO coded_pg2sqlite_overlay VALUES (NEW.id, NEW.label, 0); END; \
+             CREATE TEMP TRIGGER coded_delete INSTEAD OF DELETE ON coded BEGIN \
+                 INSERT OR REPLACE INTO coded_pg2sqlite_overlay VALUES (OLD.id, OLD.label, 1); END; \
+             CREATE TEMP TRIGGER actions_derive AFTER INSERT ON main.actions \
+             WHEN NOT connetto_write_exempt() BEGIN \
+                 SELECT connetto_derived_write(1); \
+                 INSERT INTO coded VALUES (NEW.id + 100, 'derived'); \
+                 UPDATE coded SET label = 'changed' WHERE id = 2; \
+                 DELETE FROM coded WHERE id = 3; \
+                 SELECT connetto_derived_write(-1); END";
+        let bundle = connetto_core::schema::SchemaBundle::new(
+            SOURCE,
+            "",
+            connetto_core::ReplicaCopy::new(
+                "CREATE TABLE actions (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE coded (id INTEGER PRIMARY KEY, label TEXT);",
+                Vec::<(String, String)>::new(),
+                Vec::<String>::new(),
+            )
+            .with_shared_tables(["coded"])
+            .with_shared_layout(
+                connetto_core::schema::SharedLayout::new(
+                    format!("{MAIN}; {SHARED}; {TEMP};"),
+                    format!("{MAIN}; {TEMP};"),
+                    format!("{SHARED}; {TEMP};"),
+                    format!("{TEMP};"),
+                )
+                .with_overlays([connetto_core::schema::SharedOverlay::new(
+                    "coded",
+                    "coded_pg2sqlite_shared",
+                    "coded_pg2sqlite_overlay",
+                    "coded_pg2sqlite_shared_write",
+                )]),
+            ),
+            None::<&str>,
+        )
+        .expect("the fixture declares its major");
+        connetto_client::ClientBuilder::new(
+            connetto_client::SyncSchema::new(bundle).with_shared_store(true),
+            || async { Err::<connetto_core::test_support::FakeTransport, _>("offline") },
+        )
+        .signed_in(
+            connetto_client::HeldCredential::new(
+                connetto_client::Grant::new(format!("user:{}", user("token"))),
+                &user("token"),
+            )
+            .expect("a string identity serializes"),
+        )
+        .open_driven()
+        .expect("the worker opens offline")
+    }
+
+    /// A late tab reads a shared table as the account's own queries do, with
+    /// the rows its unsettled writes inserted, changed and deleted.
+    #[wasm_bindgen_test]
+    async fn a_shared_table_snapshot_holds_what_the_account_derived() {
+        let mut worker = overlaid_worker();
+        worker
+            .conn()
+            .batch_execute(
+                "INSERT INTO connetto_shared.coded_pg2sqlite_shared \
+                     VALUES (1, 'one'), (2, 'two'), (3, 'three');",
+            )
+            .expect("seed the store");
+        worker
+            .conn()
+            .batch_execute("INSERT INTO actions VALUES (1);")
+            .expect("derive the overlay");
+        let rows = late_tab_rows(&mut worker, "SELECT * FROM coded").await;
+        assert_eq!(
+            rows_by_table(rows),
+            [(
+                "coded".to_owned(),
+                vec![
+                    vec!["int:1".to_owned(), "text:one".to_owned()],
+                    vec!["int:101".to_owned(), "text:derived".to_owned()],
+                    vec!["int:2".to_owned(), "text:changed".to_owned()],
+                ]
+            )]
+            .into(),
+            "the late tab reads the account's merged rows"
+        );
+    }
+
+    async fn subscribe_tab(
+        worker: &mut connetto_client::ConnettoConnection<
+            connetto_core::test_support::FakeTransport,
+        >,
+        state: &mut super::HubState,
+        id: u64,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<super::TabOut> {
+        let (out, frames) = tokio::sync::mpsc::unbounded_channel();
+        super::attach_tab(state, id, out);
+        let tab = state.tabs.get_mut(&id).expect("the tab just attached");
+        tab.handshaken = true;
+        tab.client_id = Some(rosetta_uuid::Uuid::new_v4());
+        for table in ["actions", "coded"] {
+            let served = super::handle_tab_subscribe(
+                worker,
+                &mut state.agg_routes,
+                &mut state.blank,
+                &state.local_tables,
+                &std::collections::HashMap::new(),
+                tab,
+                id,
+                connetto_core::messages::Subscribe {
+                    sub_id: table.to_owned(),
+                    spec: connetto_core::messages::SubscriptionSpec::new(format!(
+                        "SELECT * FROM {table}"
+                    )),
+                    snapshot_complete: false,
+                },
+            )
+            .await;
+            assert!(served.is_ok(), "the hub serves {table}");
+        }
+        frames
+    }
+
+    /// Apply the queued frames to `held`, a tab's rows by table and key, and
+    /// return every key a frame inserted.
+    fn replay_tab(
+        frames: &mut tokio::sync::mpsc::UnboundedReceiver<super::TabOut>,
+        held: &mut std::collections::BTreeMap<(String, String), Vec<String>>,
+    ) -> Vec<String> {
+        use connetto_core::messages::{BulkMessage, ControlMessage};
+        use sqlite_diff_rs::PatchsetOp;
+
+        let mut inserted = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            let payload = match frame {
+                super::TabOut::Control(ControlMessage::FullResyncRequired(resync)) => {
+                    held.retain(|(table, _), _| *table != resync.sub_id);
+                    continue;
+                }
+                super::TabOut::Bulk(BulkMessage::SnapshotPatch(patch)) => patch.patchset_zstd,
+                super::TabOut::Bulk(BulkMessage::LivePatch(patch)) => patch.patchset_zstd,
+                _ => continue,
+            };
+            let bytes = zstd::decode_all(payload.as_slice()).expect("the payload decompresses");
+            let sqlite_diff_rs::ParsedDiffSet::Patchset(set) =
+                sqlite_diff_rs::ParsedDiffSet::parse(&bytes).expect("the payload parses")
+            else {
+                panic!("rows travel as a patchset");
+            };
+            for op in set.iter() {
+                let key = cell_key(&op.primary_key()[0]);
+                let row = (op.table().name().clone(), key.clone());
+                match op {
+                    PatchsetOp::Insert { values, .. } => {
+                        held.insert(row, values.iter().map(cell_key).collect());
+                        inserted.push(key);
+                    }
+                    PatchsetOp::Update { entries, .. } => {
+                        if let Some(cells) = held.get_mut(&row) {
+                            for (cell, ((), new)) in cells.iter_mut().zip(entries) {
+                                if let Some(new) = new {
+                                    *cell = cell_key(new);
+                                }
+                            }
+                        }
+                    }
+                    PatchsetOp::Delete { .. } => {
+                        held.remove(&row);
+                    }
+                }
+            }
+        }
+        inserted
+    }
+
+    /// The server's answer to the write [`overlaid_worker`] derives from, with
+    /// the row it derived under key 555.
+    fn rekeying_patch() -> Vec<u8> {
+        let mut server = SqliteConnection::establish(":memory:").expect("open");
+        server
+            .batch_execute(
+                "CREATE TABLE actions (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE coded (id INTEGER PRIMARY KEY, label TEXT); \
+                 INSERT INTO coded VALUES (1, 'one'), (2, 'two'), (3, 'three');",
+            )
+            .expect("the server's rows");
+        let mut session = server.create_session().expect("session");
+        session.attach_all().expect("attach");
+        server
+            .batch_execute(
+                "INSERT INTO actions VALUES (1); \
+                 INSERT INTO coded VALUES (555, 'derived'); \
+                 UPDATE coded SET label = 'changed' WHERE id = 2; \
+                 DELETE FROM coded WHERE id = 3;",
+            )
+            .expect("the server's write");
+        zstd::encode_all(session.patchset().expect("patchset").as_slice(), 0).expect("compress")
+    }
+
+    /// An [`overlaid_worker`] with a seeded store, set up to serve a hub.
+    async fn overlaid_hub_worker()
+    -> connetto_client::ConnettoConnection<connetto_core::test_support::FakeTransport> {
+        let mut worker = overlaid_worker();
+        worker.track_relay_notices();
+        connetto_client::harden::attach_in_window(
+            worker.conn(),
+            ":memory:",
+            super::HUB_SCHEMA,
+            connetto_client::harden::AttachPermits::CreateAndWrite,
+        )
+        .expect("attach the hub metadata");
+        worker
+            .conn()
+            .batch_execute(super::HUB_META_DDL)
+            .expect("the tab watermark");
+        // Seeded as bookkeeping, since a refusal would undo a recorded write.
+        worker
+            .transact_with_bookkeeping(
+                |conn| {
+                    conn.batch_execute(
+                        "INSERT INTO connetto_shared.coded_pg2sqlite_shared \
+                             VALUES (1, 'one'), (2, 'two'), (3, 'three');",
+                    )
+                },
+                |_| Ok::<_, diesel::result::Error>(()),
+            )
+            .expect("seed the store");
+        for table in ["actions", "coded"] {
+            worker
+                .subscribe_spec(
+                    table,
+                    connetto_core::messages::SubscriptionSpec::new(format!(
+                        "SELECT * FROM {table}"
+                    )),
+                )
+                .await
+                .expect("worker subscription");
+        }
+        worker
+    }
+
+    /// The changeset of a tab inserting the first action.
+    fn action_changeset() -> Vec<u8> {
+        let mut mirror = SqliteConnection::establish(":memory:").expect("open");
+        mirror
+            .batch_execute("CREATE TABLE actions (id INTEGER PRIMARY KEY)")
+            .expect("the mirror schema");
+        let mut session = mirror.create_session().expect("session");
+        session.attach_all().expect("attach");
+        mirror
+            .batch_execute("INSERT INTO actions VALUES (1)")
+            .expect("the tab's write");
+        session.changeset().expect("changeset")
+    }
+
+    /// A tab that subscribed while a write was unsettled loses the write's
+    /// provisional rows when the server refuses it or derives them under
+    /// another key, and a tab that subscribed before never holds them.
+    #[wasm_bindgen_test]
+    async fn no_tab_keeps_a_provisional_row_the_worker_dropped() {
+        use connetto_core::IncomingFrame;
+        use connetto_core::messages::{
+            BulkMessage, ControlMessage, LivePatch, MutationReject, MutationRejectReason,
+            WritesSettled,
+        };
+        use connetto_core::test_support::FakeTransport;
+
+        let refused = vec![IncomingFrame::Control(ControlMessage::MutationReject(
+            MutationReject {
+                client_seq: 1,
+                reason: MutationRejectReason::Unauthorized,
+            },
+        ))];
+        let rekeyed = vec![
+            IncomingFrame::Control(ControlMessage::WritesSettled(WritesSettled {
+                writer: super::WriterRef::Number(1),
+                through_seq: 1,
+                before_patch: true,
+            })),
+            IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+                "coded",
+                connetto_core::Cursor::new(Vec::new()),
+                rekeying_patch(),
+            ))),
+        ];
+        // The rekeyed write is still unacknowledged when its rows arrive.
+        for (answer, expected, pending) in [
+            (refused, vec!["int:1", "int:2", "int:3"], false),
+            (rekeyed, vec!["int:1", "int:1", "int:2", "int:555"], true),
+        ] {
+            let mut worker = overlaid_hub_worker().await;
+            let mut state = super::HubState::default();
+            let _author = subscribe_tab(&mut worker, &mut state, 1).await;
+            let mut early = subscribe_tab(&mut worker, &mut state, 2).await;
+            let written = super::handle_synced_mutation(
+                &mut worker,
+                &mut state,
+                1,
+                1,
+                &action_changeset(),
+                Vec::new(),
+                None,
+                &mut super::WalkState::default(),
+            )
+            .await;
+            assert!(written.is_ok(), "the hub takes the write");
+            assert!(state.tabs[&2].subs.iter().all(|sub| !sub.unsettled));
+            let mut late = subscribe_tab(&mut worker, &mut state, 3).await;
+            assert!(state.tabs[&3].subs.iter().all(|sub| sub.unsettled));
+            let mut early_rows = std::collections::BTreeMap::new();
+            let mut late_rows = std::collections::BTreeMap::new();
+            replay_tab(&mut early, &mut early_rows);
+            assert!(
+                replay_tab(&mut late, &mut late_rows).contains(&"int:101".to_owned()),
+                "the late tab reads the provisional row"
+            );
+            worker
+                .attach(FakeTransport::accepting_then_delivering(answer))
+                .await
+                .expect("attach worker");
+            for _ in 0..8 {
+                let event = worker.pump_relay_step().await.expect("worker step");
+                super::drain_relay_notices(&mut worker, &mut state).expect("route notices");
+                let Some(event) = event else { continue };
+                let last = matches!(
+                    event,
+                    connetto_client::ClientEvent::MutationRejected { .. }
+                        | connetto_client::ClientEvent::LivePatch { .. }
+                );
+                super::handle_worker_event(&mut worker, &mut state, event).expect("route event");
+                if last {
+                    break;
+                }
+            }
+            assert!(
+                !replay_tab(&mut early, &mut early_rows).contains(&"int:101".to_owned()),
+                "the hub never sends the early tab the provisional row"
+            );
+            replay_tab(&mut late, &mut late_rows);
+            assert_eq!(early_rows, late_rows, "both tabs hold the worker's rows");
+            let keys: Vec<&str> = late_rows.keys().map(|(_, key)| key.as_str()).collect();
+            assert_eq!(keys, expected);
+            assert!(
+                state.tabs[&3]
+                    .subs
+                    .iter()
+                    .all(|sub| sub.unsettled == pending)
+            );
+        }
+    }
+
     /// With the shared store disabled the same names are ordinary replica
     /// tables, and the snapshot serves them from the replica.
     #[wasm_bindgen_test]
@@ -9374,6 +9872,7 @@ mod tests {
             tab.subs.push(super::TabSub {
                 sub_id: table.to_owned(),
                 tables: [table.to_owned()].into(),
+                unsettled: false,
             });
         }
         (worker, state, author_rx, sibling_rx)
@@ -9918,7 +10417,12 @@ mod tests {
                             ["barriers", "checks"]
                                 .map(|table| ("main".to_owned(), table.to_owned())),
                         )
-                        .with_before_commit("DELETE FROM checks;"),
+                        .with_deferred_checks(Some(
+                            connetto_core::DeferredChecks::new(
+                                "SELECT 1 FROM checks LIMIT 1",
+                                "DELETE FROM checks;",
+                            ),
+                        )),
                         None::<&str>,
                     )
                     .expect("the source declares major 1"),

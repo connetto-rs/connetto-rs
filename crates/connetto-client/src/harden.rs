@@ -8,11 +8,14 @@
 //! attach goes through [`attach_in_window`], which opens exactly what that site
 //! needs, attaches, and seals the connection again.
 
+use std::borrow::Cow;
+
+use crate::ClientError;
 use crate::cipher::{ReplicaKey, raw_key_literal, reset_default_format};
-use diesel::RunQueryDsl;
 use diesel::result::QueryResult;
 use diesel::sql_types::Text;
 use diesel::sqlite::{SqliteConnection, SqliteLimit};
+use diesel::{Connection, RunQueryDsl};
 
 /// What an attach window allows while it is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +24,48 @@ pub enum AttachPermits {
     Write,
     /// The attached database may be written, and a missing file is created.
     CreateAndWrite,
+}
+
+/// Open the database at `path` with a page cache of its own.
+///
+/// # Errors
+///
+/// [`ClientError::Connect`] when SQLite cannot open it.
+pub(crate) fn establish(path: &str) -> Result<SqliteConnection, ClientError> {
+    SqliteConnection::establish(&with_private_cache(path))
+        .map_err(|error| ClientError::Connect(error.to_string()))
+}
+
+/// `path` as the `file:` URI that opens it with a private page cache, also in
+/// a process that turned SQLite's shared cache on.
+///
+/// An `ATTACH` reads the process-wide switch again, so an attached database
+/// needs its own URI. `:memory:` is private already, and the browser's SQLite
+/// is compiled without the shared cache.
+fn with_private_cache(path: &str) -> Cow<'_, str> {
+    if cfg!(all(target_family = "wasm", target_os = "unknown"))
+        || path.is_empty()
+        || path == ":memory:"
+    {
+        return Cow::Borrowed(path);
+    }
+    if path.starts_with("file:") {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        return Cow::Owned(format!("{path}{separator}cache=private"));
+    }
+    // Two leading slashes would name a host.
+    let host = if path.starts_with("//") { "//" } else { "" };
+    let mut uri = format!("file:{host}");
+    for character in path.chars() {
+        match character {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3f"),
+            '#' => uri.push_str("%23"),
+            other => uri.push(other),
+        }
+    }
+    uri.push_str("?cache=private");
+    Cow::Owned(uri)
 }
 
 /// Harden a freshly opened replica connection.
@@ -50,6 +95,9 @@ pub fn harden_replica_connection(
 ) -> QueryResult<()> {
     conn.set_defensive(true)?;
     conn.set_trusted_schema(false)?;
+    // A SQLite compiled with the loader lets the C API load extensions on every
+    // new connection, and Diesel turns that off only at the end of this scope.
+    conn.with_load_extension_enabled(|_| QueryResult::Ok(()))?;
     // Eight arguments covers every function an application registers here
     // (the caller function takes none). Only the schema's own calls, which
     // the build counted, widen it.
@@ -88,7 +136,8 @@ pub fn attach_in_window(
     schema: &str,
     permits: AttachPermits,
 ) -> QueryResult<()> {
-    let attached = open_window(conn, permits).and_then(|()| conn.attach_database(path, schema));
+    let attached = open_window(conn, permits)
+        .and_then(|()| conn.attach_database(&with_private_cache(path), schema));
     let sealed = seal_attaches(conn);
     attached.and(sealed)
 }
@@ -121,7 +170,7 @@ pub fn attach_keyed_in_window(
         // Raw SQL because the `KEY` clause belongs to the page codecs rather
         // than to SQLite, so diesel's `attach_database` has no form for it.
         diesel::sql_query("ATTACH DATABASE ? AS ? KEY ?")
-            .bind::<Text, _>(path)
+            .bind::<Text, _>(with_private_cache(path))
             .bind::<Text, _>(schema)
             .bind::<Text, _>(literal.as_str())
             .execute(conn)
@@ -181,4 +230,35 @@ fn attached_count(conn: &mut SqliteConnection) -> QueryResult<u32> {
         "more attached databases than SQLite permits"
     );
     Ok(u32::try_from(attached).unwrap_or(u32::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_private_cache;
+
+    #[test]
+    fn a_path_becomes_a_private_uri_naming_the_same_file() {
+        for (path, expected) in [
+            (":memory:", ":memory:"),
+            ("", ""),
+            ("/data/app.sqlite", "file:/data/app.sqlite?cache=private"),
+            ("app.sqlite", "file:app.sqlite?cache=private"),
+            (
+                "//host/app.sqlite",
+                "file:////host/app.sqlite?cache=private",
+            ),
+            (
+                r"C:\data\app.sqlite",
+                r"file:C:\data\app.sqlite?cache=private",
+            ),
+            ("/a%20b/c?d#e", "file:/a%2520b/c%3fd%23e?cache=private"),
+            ("file:app.sqlite", "file:app.sqlite?cache=private"),
+            (
+                "file:app.sqlite?vfs=unix&cache=shared",
+                "file:app.sqlite?vfs=unix&cache=shared&cache=private",
+            ),
+        ] {
+            assert_eq!(with_private_cache(path), expected);
+        }
+    }
 }

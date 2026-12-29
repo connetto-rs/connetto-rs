@@ -110,8 +110,7 @@ pub(crate) fn depart_alone(
     };
     let replica = replica.filter(|(path, _)| path.exists());
     let opened = replica.map_or(Ok(":memory:"), |(path, _)| utf8(path))?;
-    let mut db =
-        SqliteConnection::establish(opened).map_err(|err| ClientError::Connect(err.to_string()))?;
+    let mut db = crate::harden::establish(opened)?;
     if let Some((_, key)) = replica {
         crate::cipher::unlock(&mut db, key)?;
     }
@@ -188,5 +187,20 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_departure_reports_a_replica_sqlite_cannot_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = dir.path().join("store.db");
+        std::fs::write(&store, b"").expect("a file");
+        let key = ReplicaKey::from_bytes([0x42; ReplicaKey::LEN]);
+        let mut config = ClientConfig::new("alice".to_owned());
+        config.shared_tables.insert("tags".to_owned());
+        let refused = super::depart_alone(&store, Some(&key), Some((dir.path(), &key)), &config);
+        assert!(
+            matches!(&refused, Err(ClientError::Connect(_))),
+            "{refused:?}"
+        );
     }
 }
