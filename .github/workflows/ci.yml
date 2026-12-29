@@ -295,7 +295,7 @@ jobs:
             packages: -p connetto-server -p connetto-demo-tools
             bins: ''
           - name: client
-            packages: -p connetto-client
+            packages: -p connetto-client -p connetto-sqlite-proof
             bins: ''
           - name: files
             packages: >-

@@ -322,16 +322,11 @@ pub(crate) fn membership_snapshots(
 pub(crate) fn completed_memberships(
     database: &mut SqliteConnection,
 ) -> Result<Vec<String>, ClientError> {
-    let mut labels = membership_snapshots(database, true)?;
-    labels.retain_mut(|label| {
-        if label.starts_with(crate::MEMBERSHIP_LABEL_PREFIX) {
-            label.drain(..crate::MEMBERSHIP_LABEL_PREFIX.len());
-            true
-        } else {
-            false
-        }
-    });
-    Ok(labels)
+    Ok(membership_snapshots(database, true)?
+        .iter()
+        .filter_map(|label| label.strip_prefix(crate::MEMBERSHIP_LABEL_PREFIX))
+        .map(str::to_owned)
+        .collect())
 }
 
 fn invalidate_expired(database: &mut SqliteConnection, label: &str) -> Result<(), ClientError> {

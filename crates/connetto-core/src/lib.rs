@@ -44,10 +44,10 @@ pub use replica_key::{ReplicaKey, ReplicaKeyParseError};
 pub use schema::{
     APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
     BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION,
-    DERIVED_WRITE_FUNCTION, HelperFunction, INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING,
-    LINK_IDS_SETTING, MAJOR_DIRECTIVE, Major, MajorError, ReplicaCopy, SUBJECTS_FUNCTION,
-    SchemaBundle, SchemaVersion, SharedLayout, SharedOverlay, TierBoundary, TierHistory,
-    TierHistoryError, UNBOUND_SETTINGS, UUID_FUNCTION, VERIFIED_EMAIL_SETTING,
+    DERIVED_WRITE_FUNCTION, DeferredChecks, HelperFunction, INSTALLATION_NAMESPACE_SETTING,
+    INSTALLATION_SETTING, LINK_IDS_SETTING, MAJOR_DIRECTIVE, Major, MajorError, ReplicaCopy,
+    SUBJECTS_FUNCTION, SchemaBundle, SchemaVersion, SharedLayout, SharedOverlay, TierBoundary,
+    TierHistory, TierHistoryError, UNBOUND_SETTINGS, UUID_FUNCTION, VERIFIED_EMAIL_SETTING,
     WRITE_EXEMPTION_FUNCTION, schema_hash,
 };
 pub use session_id::{SessionId, SessionIdParseError};

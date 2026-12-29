@@ -37,7 +37,8 @@ use connetto_core::messages::{
 use connetto_core::messages::{BindDevice, WriterOutcome, writer_bind_message};
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{
-    Backoff, CallerKind, Cursor, Major, PROTOCOL_VERSION, RetryPolicy, SchemaVersion, quote_ident,
+    Backoff, CallerKind, Cursor, DeferredChecks, Major, PROTOCOL_VERSION, RetryPolicy,
+    SchemaVersion, quote_ident,
 };
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use core::time::Duration;
@@ -84,6 +85,7 @@ pub mod bot;
 pub mod bots;
 pub mod builder;
 mod caller_binding;
+mod capabilities;
 pub mod cipher;
 mod clock;
 mod courier_audit;
@@ -93,6 +95,7 @@ mod derived_composition;
 #[cfg(feature = "device-identity")]
 pub mod device_key;
 mod drain;
+mod dropped;
 pub mod dsl;
 #[cfg(feature = "device-identity")]
 mod enrolment;
@@ -184,6 +187,7 @@ pub use builder::{
 };
 pub use cipher::{ReplicaKey, UnlockError};
 pub use drain::DrainTimer;
+use dropped::ProvisionalRows;
 pub use dsl::{Boxed, Groups, RawSql, Rows, Scalar, Watchable};
 #[cfg(all(feature = "native-auth", target_os = "android"))]
 pub use keyring::KeystorePrompt;
@@ -513,6 +517,10 @@ pub enum ClientError {
     /// links a SQLite with no page codec, or a cipher pragma was rejected.
     #[error("replica cipher: {0}")]
     Cipher(String),
+    /// This build links a SQLite compiled without the flags named here, which
+    /// connetto lists in its `.cargo/config.toml` and an application copies.
+    #[error("this build links a SQLite compiled without {}", .0.join(", "))]
+    CapabilityMissing(Vec<&'static str>),
     /// An encrypted replica was asked for and no key resolved: the login carried
     /// none and none was cached.
     ///
@@ -1236,9 +1244,9 @@ pub(crate) struct ClientConfig {
     shared_layout: Option<Arc<connetto_core::schema::SharedLayout>>,
     shared_tables: HashSet<String>,
     connection_ddl: Option<Arc<str>>,
-    /// What a transaction writing the replica runs before its commit, absent
-    /// when the build declares no deferred constraint trigger.
-    before_commit: Option<Arc<str>>,
+    /// The deferred checks a transaction writing the replica runs before its
+    /// commit.
+    commit_checks: CommitChecks,
     /// The most arguments a function call in the copy's statements passes,
     /// which hardening admits beside its own ceiling.
     function_args: usize,
@@ -1312,7 +1320,7 @@ impl ClientConfig {
             shared_layout: None,
             shared_tables: HashSet::new(),
             connection_ddl: None,
-            before_commit: None,
+            commit_checks: CommitChecks::default(),
             function_args: 0,
             relay_mirror: false,
             standalone: None,
@@ -1351,8 +1359,7 @@ impl ClientConfig {
         }
         self.connection_ddl =
             (!schema.connection_ddl().is_empty()).then(|| Arc::from(schema.connection_ddl()));
-        let before_commit = schema.before_commit();
-        self.before_commit = (!before_commit.is_empty()).then(|| Arc::from(before_commit));
+        self.commit_checks = CommitChecks(schema.deferred_checks().cloned().collect());
         self.function_args = schema.function_args();
         self.unset = schema.unset_settings();
         self.kind = schema.kind();
@@ -1563,7 +1570,7 @@ pub struct MutationRekey {
 
 /// Relay bookkeeping drained after each protocol step.
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayNotice {
     /// A pending mutation changed its writer identity.
     MutationRekey(MutationRekey),
@@ -1575,6 +1582,12 @@ pub enum RelayNotice {
         through_seq: u64,
         /// Whether settlement runs inside the next row batch.
         before_patch: bool,
+    },
+    /// Provisional rows were dropped, and a replica that copied them is left
+    /// with rows this one no longer holds, whatever patch came with the drop.
+    ProvisionalDropped {
+        /// The logical names of the tables those rows are in.
+        tables: HashSet<String>,
     },
 }
 
@@ -2592,6 +2605,38 @@ fn affected_rows(changeset: &[u8], tables: &PolicyTables) -> Result<Vec<Affected
         .collect())
 }
 
+/// Drop the provisional rows `settlements` cover, each a writer and its
+/// frontier, returning them as read before the drop when `tracked`.
+fn drop_settled(
+    db: &mut SqliteConnection,
+    config: &ClientConfig,
+    settlements: &[(WriterRef, u64)],
+    tracked: bool,
+) -> Result<Option<ProvisionalRows>, ClientError> {
+    let settled = settlements
+        .iter()
+        .map(|(writer, through)| Ok((writer_id(writer), seq_storage(*through)?)))
+        .collect::<Result<Vec<_>, ClientError>>()?;
+    let entries = settled
+        .iter()
+        .map(|(writer, through)| (writer.clone(), i64::MIN..=*through));
+    let provisional = ProvisionalRows::read(db, config, tracked, entries, &[])?;
+    for (writer, through) in &settled {
+        derived::drop_through(db, &config.shared_tables, writer, *through)?;
+    }
+    Ok(provisional)
+}
+
+/// The tables a drop left stale in a copy of `held` under `patch`, none when
+/// nothing tracks them.
+fn stale_tables(
+    db: &mut SqliteConnection,
+    held: Option<ProvisionalRows>,
+    patch: Option<&holdings::ParsedPatch>,
+) -> Result<HashSet<String>, ClientError> {
+    held.map_or_else(|| Ok(HashSet::new()), |held| held.stale_tables(db, patch))
+}
+
 /// Decode a queued changeset into the rows it touched, each named as the
 /// application writes it.
 ///
@@ -3499,7 +3544,7 @@ fn land_peer_entry(
             let _exempt = ExemptWrites::raise(store.write_flags);
             outbox::discard_peer_derived(db, &cx.config.shared_tables, before)?;
         }
-        run_before_commit(db, cx.config.before_commit.as_deref())?;
+        cx.config.commit_checks.run(db)?;
         Ok((rows, position))
     });
     drop(bound);
@@ -4028,27 +4073,31 @@ fn qualify_tier_statement(statement: &str) -> String {
         .expect("SQLite keeps an object's CREATE statement as one of these keywords and its name")
 }
 
-/// The tier's pre-commit statements, each a `DELETE` from the queue its
-/// deferred constraint triggers fill, named into the local tier schema, since
+/// The tier's deferred checks, a query of the queue its triggers fill and
+/// each statement a `DELETE` from it, named into the local tier schema, since
 /// the replica may hold a queue of the same name.
-fn qualify_tier_before_commit(statements: &str) -> Result<String, ClientError> {
-    statements
+fn qualify_tier_checks(checks: &DeferredChecks) -> Result<DeferredChecks, ClientError> {
+    let placed = |statement: &str, keyword: &str| {
+        after_keyword(statement, keyword)
+            .and_then(|pos| in_tier_schema(statement, pos))
+            .ok_or_else(|| {
+                ClientError::Session(format!(
+                    "the local tier runs a statement before its commit that connetto cannot \
+                     place in the tier: {statement}"
+                ))
+            })
+    };
+    let statements = checks
+        .statements()
         .split(';')
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
-        .map(|statement| {
-            after_keyword(statement, "DELETE FROM")
-                .and_then(|pos| in_tier_schema(statement, pos))
-                .map(|qualified| format!("{qualified};"))
-                .ok_or_else(|| {
-                    ClientError::Session(format!(
-                        "the local tier runs a statement before its commit that connetto cannot \
-                         place in the tier: {statement}"
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|statements| statements.join("\n"))
+        .map(|statement| Ok(placed(statement, "DELETE FROM")? + ";"))
+        .collect::<Result<Vec<_>, ClientError>>()?;
+    Ok(DeferredChecks::new(
+        placed(checks.pending(), "SELECT 1 FROM")?,
+        statements.join("\n"),
+    ))
 }
 
 /// A one-column existence probe, for asking whether a row is still covered.
@@ -4141,14 +4190,37 @@ fn merge_clauses(into: &mut HashMap<String, Vec<String>>, from: HashMap<String, 
     }
 }
 
-/// Run the checks the schema's deferred constraint triggers queued in the
-/// open transaction, as PostgreSQL runs them at its commit, failing with the
-/// first violated check's own message.
-fn run_before_commit(
-    db: &mut SqliteConnection,
-    before_commit: Option<&str>,
-) -> diesel::QueryResult<()> {
-    before_commit.map_or(Ok(()), |statements| db.batch_execute(statements))
+/// The deferred checks of every database a transaction on the replica
+/// commits, none when the build declares no deferred constraint trigger.
+#[derive(Clone, Debug, Default)]
+pub struct CommitChecks(Arc<[DeferredChecks]>);
+
+impl CommitChecks {
+    /// Run the checks the open transaction queued, as PostgreSQL runs them at
+    /// its commit. A database whose queue is empty skips its statements,
+    /// whose preparation compiles every check it declares.
+    ///
+    /// # Errors
+    ///
+    /// The first violated check's own message.
+    pub fn run(&self, db: &mut SqliteConnection) -> diesel::QueryResult<()> {
+        use diesel::OptionalExtension as _;
+
+        for checks in self.0.iter() {
+            let queued = diesel::dsl::sql::<diesel::sql_types::Integer>(checks.pending())
+                .get_result::<i32>(db)
+                .optional()?;
+            if queued.is_some() {
+                db.batch_execute(checks.statements())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same checks followed by `added`.
+    fn with(&self, added: DeferredChecks) -> Self {
+        Self(self.0.iter().cloned().chain([added]).collect())
+    }
 }
 
 /// Run `f`, which may write the shared store, in one transaction, a savepoint
@@ -6290,7 +6362,7 @@ where
         config.shared_layout = None;
         config.shared_tables.clear();
         config.connection_ddl = None;
-        config.before_commit = None;
+        config.commit_checks = CommitChecks::default();
         config.kind_roles = None;
         Self::open(&Replica::in_memory(), "", &config, None)
     }
@@ -6308,9 +6380,8 @@ where
         config: &ClientConfig,
         resume: Option<Cursor>,
     ) -> Result<Self, ClientError> {
-        let mut db = SqliteConnection::establish(replica.path())
-            .map_err(|e| ClientError::Connect(e.to_string()))?;
-        // First, ahead of everything: setting the journal mode reads the
+        let mut db = harden::establish(replica.path())?;
+        // First, ahead of everything: any query may read the
         // database header, which is ciphertext until the codec is keyed. Every
         // database later attached to this connection inherits the key from an
         // `ATTACH` with no `KEY` clause, so the local tier and the relay hub's
@@ -6318,6 +6389,7 @@ where
         if let Some(key) = replica.key() {
             cipher::unlock(&mut db, key)?;
         }
+        capabilities::require(&mut db)?;
         db.batch_execute("PRAGMA journal_mode=WAL")?;
         // The translated schema expects Postgres's case-sensitive LIKE, and the
         // pragma is connection state, so the DDL's own copy covers a first boot alone.
@@ -6622,13 +6694,10 @@ where
         }
         cipher::set_page_cache(&mut self.db, Some(LOCAL_SCHEMA))?;
         if let Some(plan) = &self.config.tier_plan
-            && !plan.before_commit.is_empty()
+            && let Some(checks) = &plan.deferred_checks
         {
-            let tier = qualify_tier_before_commit(&plan.before_commit)?;
-            self.config.before_commit = Some(Arc::from(match &self.config.before_commit {
-                Some(replica) => format!("{replica}\n{tier}"),
-                None => tier,
-            }));
+            self.config.commit_checks =
+                self.config.commit_checks.with(qualify_tier_checks(checks)?);
         }
         self.local_tables = local_tier_tables(&mut self.db)?;
         self.internal_tables.insert(
@@ -9452,12 +9521,18 @@ where
     /// and drop its state, so the next handshake does not present it again.
     fn retire_number(&mut self, number: WriterRef) -> Result<(), ClientError> {
         let secret = self.writers.get(&number).and_then(|queue| queue.secret);
+        let tracked = self.relay_notices.is_some();
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        store_transaction::<_, ClientError>(&mut self.db, &self.config, |database| {
+        let config = &self.config;
+        let stale = store_transaction::<_, ClientError>(&mut self.db, config, |database| {
+            let entries = [(writer_id(&number), dropped::EVERY_ENTRY)];
+            let held = ProvisionalRows::read(database, config, tracked, entries, &[])?;
             persist_retire(database, &number, secret.as_ref())?;
-            derived::drop_writer(database, &self.config.shared_tables, &writer_id(&number))?;
-            drop_writer_state(database, &number)
+            derived::drop_writer(database, &config.shared_tables, &writer_id(&number))?;
+            drop_writer_state(database, &number)?;
+            stale_tables(database, held, None)
         })?;
+        self.note_dropped(stale);
         self.writer_tasks.push_back(WriterTask {
             kind: WriterTaskKind::Retire(number, secret),
             request_id: writer_request_id(),
@@ -9598,8 +9673,9 @@ where
             })
             .copied()
             .collect();
+        let tracked = self.relay_notices.is_some();
         let _suspended = ExemptWrites::raise(&self.write_flags);
-        self.db.transaction::<(), ClientError, _>(|db| {
+        let stale = self.db.transaction::<_, ClientError, _>(|db| {
             for placement in &plan {
                 let entry = &self.writers[&placement.source].pending[&placement.original_seq];
                 let record = EntryRecord {
@@ -9620,6 +9696,10 @@ where
             if !plan.is_empty() {
                 persist_writer_state(db, target, next_seq, &head)?;
             }
+            let entries = emptied
+                .iter()
+                .map(|writer| (writer_id(writer), dropped::EVERY_ENTRY));
+            let provisional = ProvisionalRows::read(db, &self.config, tracked, entries, &[])?;
             for writer in dead {
                 if let WriterRef::Device(_) = writer {
                     // The owed retirement stands with the exclusion, so a
@@ -9636,8 +9716,9 @@ where
                     drop_writer_state(db, writer)?;
                 }
             }
-            Ok(())
+            stale_tables(db, provisional, None)
         })?;
+        self.note_dropped(stale);
         if !plan.is_empty() {
             let mut queue = self
                 .writers
@@ -11120,6 +11201,16 @@ where
         self.config.schema_major
     }
 
+    /// The shared store's layout, absent when this replica keeps its shared
+    /// tables in `main`.
+    ///
+    /// An embedder that serves a shared table's rows from this replica (the
+    /// relay hub) lays the account's overlay over the store's rows.
+    #[must_use]
+    pub fn shared_layout(&self) -> Option<Arc<connetto_core::schema::SharedLayout>> {
+        self.config.shared_layout.clone()
+    }
+
     /// The logical-to-physical table map this connection renames with.
     ///
     /// An embedder that serves other consumers from this replica (the relay
@@ -11136,13 +11227,13 @@ where
         &self.config.shared_tables
     }
 
-    /// What a transaction writing this replica runs before its commit, absent
-    /// when the build declares no deferred constraint trigger. An embedder
-    /// that commits a write to the replica itself (the relay hub) runs it
-    /// last in that transaction, or the commit fails while a check is queued.
+    /// The deferred checks a transaction writing this replica runs before its
+    /// commit. An embedder that commits a write to the replica itself (the
+    /// relay hub) runs them last in that transaction, or the commit fails
+    /// while a check is queued.
     #[must_use]
-    pub fn before_commit(&self) -> Option<Arc<str>> {
-        self.config.before_commit.clone()
+    pub fn commit_checks(&self) -> CommitChecks {
+        self.config.commit_checks.clone()
     }
 
     /// Who this connection answers its policy views as, which a relay states
@@ -11192,10 +11283,10 @@ where
     where
         F: FnOnce(&mut SqliteConnection) -> diesel::QueryResult<O>,
     {
-        let before_commit = self.config.before_commit.as_deref();
+        let commit_checks = &self.config.commit_checks;
         store_transaction(&mut self.db, &self.config, |db| {
             let written = f(db)?;
-            run_before_commit(db, before_commit)?;
+            commit_checks.run(db)?;
             Ok(written)
         })
         .map_err(|err| {
@@ -11270,6 +11361,28 @@ where
     #[doc(hidden)]
     pub fn track_relay_notices(&mut self) {
         self.relay_notices.get_or_insert_with(Vec::new);
+    }
+
+    /// Whether a snapshot read now can hold a row that a refusal or a
+    /// settlement later drops.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the store cannot be read.
+    #[doc(hidden)]
+    pub fn holds_unsettled(&mut self) -> Result<bool, ClientError> {
+        Ok(self.writers.values().any(|queue| !queue.pending.is_empty())
+            || outbox::holds_writes(&mut self.db)?
+            || derived::holds_any(&mut self.db)?)
+    }
+
+    /// Tell the relay hub which tables a drop of provisional rows changed.
+    fn note_dropped(&mut self, tables: HashSet<String>) {
+        if !tables.is_empty()
+            && let Some(notices) = &mut self.relay_notices
+        {
+            notices.push(RelayNotice::ProvisionalDropped { tables });
+        }
     }
 
     /// Drain relay bookkeeping after each protocol step, before forwarding its event.
@@ -13497,10 +13610,15 @@ where
             retention: self.config.tuning.acked_retention(),
             version: self.config.schema_version.as_ref(),
         };
-        {
+        let tracked = self.relay_notices.is_some();
+        let config = &self.config;
+        let stale = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
-            store_transaction::<_, ClientError>(&mut self.db, &self.config, |db| {
-                derived::drop_entry(db, shared, &writer_id(&writer), seq_storage(client_seq)?)?;
+            store_transaction::<_, ClientError>(&mut self.db, config, |db| {
+                let sequence = seq_storage(client_seq)?;
+                let entries = [(writer_id(&writer), sequence..=sequence)];
+                let held = ProvisionalRows::read(db, config, tracked, entries, &local)?;
+                derived::drop_entry(db, shared, &writer_id(&writer), sequence)?;
                 settle_pending(db, &writer, client_seq, &entry, &settled)?;
                 if !inverse.is_empty() {
                     db.apply_changeset(&inverse, rollback_omit)
@@ -13509,9 +13627,10 @@ where
                         replay::apply(db, &inverse, replay::Policy::Omit, &shared_route(shared))?;
                     }
                 }
-                Ok(())
-            })?;
-        }
+                stale_tables(db, held, None)
+            })?
+        };
+        self.note_dropped(stale);
         self.offer_changed(&writer);
         self.record_unsent()?;
         Ok(rows)
@@ -14418,12 +14537,17 @@ where
         {
             return Ok(());
         }
-        let shared = &self.config.shared_tables;
+        let tracked = self.relay_notices.is_some();
+        let config = &self.config;
         let exemption = ExemptWrites::raise(&self.write_flags);
-        store_transaction(&mut self.db, &self.config, |database| {
-            derived::drop_through(database, shared, &writer, through)
+        let stale = store_transaction::<_, ClientError>(&mut self.db, config, |database| {
+            let entries = [(writer.clone(), i64::MIN..=through)];
+            let held = ProvisionalRows::read(database, config, tracked, entries, &[])?;
+            derived::drop_through(database, &config.shared_tables, &writer, through)?;
+            stale_tables(database, held, None)
         })?;
         drop(exemption);
+        self.note_dropped(stale);
         self.record_unsent()
     }
 
@@ -15327,10 +15451,9 @@ where
         let mut confirmed: Option<Vec<provisional::ProvisionalRow>> = None;
         #[cfg(feature = "peer")]
         let replacing = cursor.is_none() && self.resyncing.contains(addressed_to);
+        let tracked = self.relay_notices.is_some() && !self.derived_settlements.is_empty();
         let applied = store_transaction::<_, ClientError>(&mut self.db, config, |conn| {
-            for (writer, through) in &self.derived_settlements {
-                derived::drop_through(conn, shared, &writer_id(writer), seq_storage(*through)?)?;
-            }
+            let provisional = drop_settled(conn, config, &self.derived_settlements, tracked)?;
             let held = match set {
                 Some(set) => Some(holdings::PatchHoldings::read(conn, config, set)?),
                 None => None,
@@ -15369,7 +15492,8 @@ where
                     }
                 }
             }
-            persist_cursor_move(conn, moved, addressed_to, coverage, &self.ended)
+            persist_cursor_move(conn, moved, addressed_to, coverage, &self.ended)?;
+            stale_tables(conn, provisional, set)
         });
         self.apply_counting.store(false, Ordering::Relaxed);
         drop(suspended);
@@ -15388,7 +15512,8 @@ where
         } else if let Ok(mut stage) = self.apply_staging.lock() {
             stage.clear();
         }
-        applied?;
+        let stale = applied?;
+        self.note_dropped(stale);
         self.derived_settlements.clear();
         #[cfg(feature = "peer")]
         if let Some(rows) = confirmed.filter(|rows| !rows.is_empty()) {
@@ -15830,11 +15955,16 @@ mod tests {
         assert_retired_derived_rows(&mut connection);
         assert_eq!(
             connection.take_relay_notices(),
-            vec![RelayNotice::WritesSettled {
-                writer: WriterRef::Number(7),
-                through_seq: 2,
-                before_patch: false,
-            }]
+            vec![
+                RelayNotice::ProvisionalDropped {
+                    tables: std::iter::once("effect".to_owned()).collect(),
+                },
+                RelayNotice::WritesSettled {
+                    writer: WriterRef::Number(7),
+                    through_seq: 2,
+                    before_patch: false,
+                },
+            ]
         );
     }
 
@@ -15850,6 +15980,104 @@ mod tests {
             )
             .expect("carry");
         assert_retired_derived_rows(&mut connection);
+    }
+
+    /// Damages the changeset of every derived entry.
+    const BAD_CAPTURE: &str = "UPDATE _connetto_derived SET changeset = x'00'";
+    /// Tags the newest derived entry of each writer with a key no query can read.
+    const BAD_TAG: &str = "INSERT INTO _connetto_overlay_tags (tbl, key, writer, seq) \
+         SELECT 'effect', 'bad(', writer, max(seq) FROM _connetto_derived GROUP BY writer";
+
+    fn effect_value(connection: &mut ConnettoConnection<FakeTransport>) -> i64 {
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+            "(SELECT value FROM effect WHERE id = 1)",
+        ))
+        .get_result(&mut connection.db)
+        .expect("effect value")
+    }
+
+    #[test]
+    #[cfg(feature = "device-identity")]
+    fn a_drop_that_cannot_read_its_provisional_rows_changes_nothing() {
+        type Drop = fn(&mut ConnettoConnection<FakeTransport>) -> Result<(), ClientError>;
+        let writer = WriterRef::Number(7);
+        let drops: [(&str, Drop); 4] = [
+            ("retire", |connection| {
+                connection.retire_number(WriterRef::Number(7))
+            }),
+            ("carry", |connection| {
+                connection.carry_matching(
+                    &[WriterRef::Number(7)],
+                    &WriterRef::Number(8),
+                    Carry::Named,
+                    |_| true,
+                )
+            }),
+            ("mark", |connection| {
+                connection.drop_derived_through(WriterRef::Number(7), 2)
+            }),
+            ("patch", |connection| {
+                let tracked = connection.relay_notices.is_some();
+                let settlements = [(WriterRef::Number(7), 2)];
+                let config = &connection.config;
+                store_transaction(&mut connection.db, config, |db| {
+                    drop_settled(db, config, &settlements, tracked).map(drop)
+                })
+            }),
+        ];
+        for (damage, tracked) in [
+            (BAD_CAPTURE, true),
+            (BAD_CAPTURE, false),
+            (BAD_TAG, true),
+            ("DROP TABLE _connetto_overlay_tags", true),
+            ("DROP TABLE _connetto_derived", true),
+        ] {
+            for (name, run) in drops {
+                let mut connection = acknowledged_derived_writer();
+                if tracked {
+                    connection.track_relay_notices();
+                }
+                connection.batch_execute(damage).expect("damage the store");
+                assert!(run(&mut connection).is_err(), "{name} after {damage}");
+                assert_eq!(effect_value(&mut connection), 2, "{name} after {damage}");
+                assert!(connection.writers.contains_key(&writer));
+                assert_eq!(connection.take_relay_notices(), Vec::new());
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_read_its_provisional_rows_changes_nothing() {
+        let mut connection = acknowledged_derived_writer();
+        connection.track_relay_notices();
+        connection
+            .batch_execute("INSERT INTO source VALUES (3)")
+            .expect("third write");
+        let sequence = connection.queue_outbox().expect("queue").expect("entry");
+        connection.batch_execute(BAD_TAG).expect("damage the store");
+        let refused = PriorRefusal::Rejected(MutationRejectReason::Unauthorized);
+        connection
+            .rollback(WriterRef::Number(7), sequence, &refused)
+            .expect_err("the overlay tag names no readable row");
+        assert_eq!(effect_value(&mut connection), 3);
+        assert_eq!(connection.take_relay_notices(), Vec::new());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_not_reported_as_settled() {
+        for table in [
+            "_connetto_outbox",
+            "_connetto_derived",
+            "_connetto_overlay_tags",
+        ] {
+            let mut connection = acknowledged_derived_writer();
+            connection
+                .batch_execute(&format!(
+                    "DELETE FROM _connetto_derived; DROP TABLE {table}"
+                ))
+                .expect("damage the store");
+            assert!(connection.holds_unsettled().is_err(), "without {table}");
+        }
     }
 
     #[test]
@@ -16065,6 +16293,17 @@ mod tests {
         assert_eq!(conn.custody(), Custody::Unverified(NoGate::Offerable));
         conn.set_custody(Custody::Verified);
         assert_eq!(conn.custody(), Custody::Verified);
+    }
+
+    #[test]
+    fn a_replica_path_sqlite_cannot_open_is_a_connect_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = ReplicaKey::from_bytes([0x42; ReplicaKey::LEN]);
+        let replica = Replica::encrypted_file(dir.path().to_str().expect("utf-8"), Some(key))
+            .expect("replica");
+        let config = ClientConfig::new("unopenable-test");
+        let opened = ConnettoConnection::<FakeTransport>::open(&replica, DDL, &config, None);
+        assert!(matches!(opened, Err(ClientError::Connect(_))));
     }
 
     /// A first boot whose schema fails partway leaves none of its earlier tables in the file.

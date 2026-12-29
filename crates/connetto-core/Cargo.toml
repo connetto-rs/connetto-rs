@@ -46,10 +46,7 @@ diesel-pg = ["dep:diesel", "rosetta-uuid/postgres"]
 # core stays dependency-light for the browser build, the way `diesel-pg` is,
 # and on for the build step and the client's post-migration DDL check.
 sqlite-shape = ["diesel/sqlite"]
-# pg2sqlite's `jsonb` functions and collation, case folds and regular
-# expression match under connetto's names, which every replica connection and the build step's
-# validation connection register. Off by default for the same reason as
-# `sqlite-shape`.
+# The functions a replica connection registers, off by default as `sqlite-shape` is.
 sqlite-functions = ["diesel/sqlite", "pg2sqlite-runtime/diesel"]
 # Fakes the client and browser test suites share, chiefly a transport that answers
 # a handshake and nothing else. Test-only: no production build enables it.
