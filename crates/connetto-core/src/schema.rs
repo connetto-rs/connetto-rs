@@ -265,9 +265,6 @@ pub fn register_replica_functions(
         .and_then(|()| register_acting_role(conn, role))
 }
 
-/// The table the RLS translation's monitoring triggers write violations to.
-pub const AUDIT_TABLE: &str = "rls_audit";
-
 /// The SQLite function connetto registers on every replica connection and
 /// holds true only while applying its own writes, lifting the translation's
 /// row-level security for them as PostgreSQL lifts it for the table owner.

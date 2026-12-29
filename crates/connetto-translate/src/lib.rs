@@ -45,12 +45,11 @@ pub use connetto_core::auth::UnsetSettings;
 use connetto_core::schema::ACTING_ROLE_FUNCTION;
 use connetto_core::sql::quote_ident;
 use connetto_core::{
-    APP_NAMESPACE_SETTING, APP_SETTING, AUDIT_TABLE, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
-    BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION,
-    DERIVED_WRITE_FUNCTION, DeferredChecks, HelperFunction, INSTALLATION_NAMESPACE_SETTING,
-    INSTALLATION_SETTING, LINK_IDS_SETTING, ReplicaCopy, SUBJECTS_FUNCTION, SchemaBundle,
-    SharedLayout, SharedOverlay, UNBOUND_SETTINGS, UUID_FUNCTION, VERIFIED_EMAIL_SETTING,
-    WRITE_EXEMPTION_FUNCTION,
+    APP_NAMESPACE_SETTING, APP_SETTING, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR, BOT_LIST_SETTING,
+    BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION, DERIVED_WRITE_FUNCTION, DeferredChecks,
+    HelperFunction, INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING, LINK_IDS_SETTING,
+    ReplicaCopy, SUBJECTS_FUNCTION, SchemaBundle, SharedLayout, SharedOverlay, UNBOUND_SETTINGS,
+    UUID_FUNCTION, VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
 };
 /// The caller kinds and the roles they act as, which build scripts pass to
 /// `emit` through [`Documents`], re-exported beside it.
@@ -637,7 +636,7 @@ impl<'a> Documents<'a> {
 /// and return the bundle they produce.
 ///
 /// The options are connetto's, not the caller's. They fix the `uuidv4` representation
-/// and function, the `rls_audit` table, the `connetto_write_exempt` and
+/// and function, the `connetto_write_exempt` and
 /// `connetto_delivering` functions, the `jsonb` functions and collation, the
 /// case folds, arrays as JSON array text, every
 /// foreign key left to the server, the caller, subjects and bot-list
@@ -1375,7 +1374,7 @@ fn with_tier(
 }
 
 /// The fixed option set every document translates under: the `uuidv4`
-/// representation and function, the `rls_audit` table, the
+/// representation and function, the
 /// `connetto_write_exempt` and `connetto_delivering` functions, connetto's
 /// `jsonb` functions and collation and its case folds, arrays stored as JSON
 /// array text, with every foreign key left to the server.
@@ -1383,7 +1382,6 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_uuid_function_name(UUID_FUNCTION)
-        .with_rls_audit_table_name(AUDIT_TABLE.to_string())
         .with_rls_exemption_function(WRITE_EXEMPTION_FUNCTION)
         .with_delivery_function(DELIVERY_FUNCTION)
         .with_jsonb_functions(connetto_core::schema::jsonb_functions())
@@ -2317,6 +2315,40 @@ mod tests {
         .get_result::<String>(&mut conn)
         .expect("the read of the policy view succeeds");
         assert_eq!(visible, "1", "the policy admits alice's document alone");
+    }
+
+    /// The replica records no policy violation, so a write to a policy-bearing
+    /// table fires no trigger that only observes it.
+    #[test]
+    fn the_replica_holds_no_row_security_monitor() {
+        let schema = majored("CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT NOT NULL);");
+        let policies = "ALTER TABLE notes ENABLE ROW LEVEL SECURITY; \
+                        CREATE POLICY notes_owner ON notes FOR ALL \
+                          USING (owner = current_setting('app.user_id', true));";
+        let bundle =
+            translate::<String>(documents(&schema, policies)).expect("the policy translates");
+        let mut conn = SqliteConnection::establish(":memory:").expect("open the replica");
+        register_replica_functions(
+            &mut conn,
+            "f7d8be13-2a72-5104-bd02-7a5964737a91",
+            BOT_LIST_WILDCARD,
+        );
+        conn.batch_execute(bundle.replica().replica_ddl())
+            .expect("the replica DDL applies");
+        let mut names = sqlite_catalog::table
+            .select(sqlite_catalog::name)
+            .load::<String>(&mut conn)
+            .expect("list the replica's objects");
+        assert!(
+            names.iter().any(|name| name == "notes_rls"),
+            "the policy splits the table: {names:?}"
+        );
+        names.retain(|name| {
+            name.contains("rls_audit")
+                || name.contains("_rls_monitor")
+                || name.ends_with("_violations")
+        });
+        assert!(names.is_empty(), "{names:?}");
     }
 
     /// A translated trigger derives its row inside a marked run.
