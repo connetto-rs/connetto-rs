@@ -485,6 +485,7 @@ where
             .as_ref()
             .is_some_and(|stored| self.durable_run.is_sent(stored.id));
         let opens_own = matches!(holds, Holds::Own) && !reads_local;
+        self.prune_expired_holders()?;
         let stored = self.change_subscriptions(|db| {
             let stored = match existing {
                 None => insert(db, name, key, alert.as_ref(), &spec)?,

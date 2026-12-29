@@ -4995,6 +4995,7 @@ struct HandshakeInput<'a> {
     now: i64,
     /// The coverage last applied at the resume cursor, presented with it.
     cursor_subjects: Option<&'a [String]>,
+    completed_memberships: Vec<String>,
 }
 
 fn live_share_grants(config: &ClientConfig, now: i64) -> impl Iterator<Item = &Grant> {
@@ -5075,9 +5076,11 @@ where
         settled_through,
         now,
         cursor_subjects,
+        completed_memberships,
     } = input;
+    let grants = presented_grants(config, token_source, now).await?;
     let mut handshake = Handshake::new(PROTOCOL_VERSION, config.client_id.clone())
-        .with_grants(presented_grants(config, token_source, now).await?)
+        .with_grants(grants)
         .with_writer(writer);
     if let Some(seq) = settled_through {
         handshake = handshake.with_settled_through(seq);
@@ -5087,6 +5090,7 @@ where
     }
     if let Some(cursor) = resume {
         handshake = handshake.with_cursor(cursor.clone());
+        handshake.completed_memberships = completed_memberships;
         if let Some(subjects) = cursor_subjects {
             handshake = handshake.with_cursor_subjects(subjects.iter().cloned());
         }
@@ -5107,8 +5111,7 @@ where
     // The bound runs from the Handshake send to the ack, so a frozen server
     // cannot hold a dial open.
     let bound = Moment::now(&SystemClock).after(config.tuning.answer_within());
-    let frame = bounded_recv(transport, bound).await?;
-    let frame = match frame {
+    let frame = match bounded_recv(transport, bound).await? {
         Some(IncomingFrame::Control(ControlMessage::Challenge(challenge_frame))) => {
             #[cfg(feature = "device-identity")]
             {
@@ -5735,6 +5738,12 @@ enum AttachReplay {
 /// The label prefix the server gives a hidden membership subscription (R27).
 const MEMBERSHIP_LABEL_PREFIX: &str = "connetto-membership:";
 
+#[derive(PartialEq, Eq)]
+enum SnapshotPhase {
+    Declared,
+    Receiving,
+}
+
 /// A sync client bound to one local SQLite database, with or without a server.
 ///
 /// It exists before any transport does. Opening the replica, serving reads from
@@ -5922,7 +5931,7 @@ pub struct ConnettoConnection<T: Transport> {
     /// Subjects durably covering the cursor, or `None` while coverage is unknown.
     cursor_subjects: Option<Vec<String>>,
     /// Row declarations and deliveries awaiting their ordered completion.
-    open_snapshots: HashSet<String>,
+    open_snapshots: HashMap<String, SnapshotPhase>,
     /// The membership subscriptions the server holds open on this connection,
     /// by label.
     memberships: HashMap<String, ServedMembership>,
@@ -6536,7 +6545,7 @@ where
             refused: HashMap::new(),
             history_cleared: false,
             cursor_subjects,
-            open_snapshots: HashSet::new(),
+            open_snapshots: HashMap::new(),
             memberships: HashMap::new(),
             membership_fence: None,
             released: holdings::Released::default(),
@@ -6824,6 +6833,7 @@ where
             self.handshakes += 1;
         }
         self.courier_audit.disconnected();
+        self.open_snapshots.clear();
         self.wire = Some(Wire {
             transport,
             connection_id: ack.connection_id,
@@ -7074,6 +7084,12 @@ where
         settled_through: Option<u64>,
         now: i64,
     ) -> Result<HandshakeOk, ClientError> {
+        self.prune_expired_holders()?;
+        let completed_memberships = if self.last_cursor.is_some() {
+            subscriptions::completed_memberships(&mut self.db)?
+        } else {
+            Vec::new()
+        };
         let answer = exchange_handshake(
             transport,
             HandshakeInput {
@@ -7081,6 +7097,7 @@ where
                 token_source: self.token_source.as_ref(),
                 resume: self.last_cursor.as_ref(),
                 cursor_subjects: self.cursor_subjects.as_deref(),
+                completed_memberships,
                 resume_token: self.run.as_ref().map(|run| run.resume_token.as_str()),
                 writer,
                 settled_through,
@@ -12588,6 +12605,7 @@ where
         if let Err(refused @ ClientError::NotGranted { .. }) = self.subscription_tables(&spec) {
             return Err(refused);
         }
+        self.prune_expired_holders()?;
         self.change_subscriptions(|db| subscriptions::remember(db, sub_id, &spec, grace))?;
         if self.is_connected() {
             self.send_subscribe(sub_id, spec).await?;
@@ -12610,14 +12628,17 @@ where
                 self.unfenced_count += 1;
             }
         } else {
-            self.open_snapshots.insert(sub_id.to_owned());
+            self.open_snapshots
+                .insert(sub_id.to_owned(), SnapshotPhase::Declared);
         }
+        let snapshot_complete =
+            !computed && subscriptions::snapshot_complete(&mut self.db, sub_id)?;
         self.wire()?
             .transport
             .send_control(ControlMessage::Subscribe(Subscribe {
                 sub_id: sub_id.to_owned(),
                 spec,
-                snapshot_complete: true,
+                snapshot_complete,
             }))
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
@@ -12661,6 +12682,18 @@ where
     fn reanchor_subscriptions(&mut self) -> Result<(), ClientError> {
         let _suspended = ExemptWrites::raise(&self.write_flags);
         subscriptions::reanchor_ahead(&mut self.db).map(drop)
+    }
+
+    fn prune_expired_holders(&mut self) -> Result<(), ClientError> {
+        if !self.expired_subscriptions()?.is_empty() {
+            let _suspended = ExemptWrites::raise(&self.write_flags);
+            let config = &self.config;
+            self.released
+                .absorb(store_transaction(&mut self.db, config, |database| {
+                    holdings::prune(database, config)
+                })?);
+        }
+        Ok(())
     }
 
     /// Change the subscription record under the write exemption, releasing
@@ -12814,6 +12847,7 @@ where
                 self.send_subscribe(&record.sub_id, record.spec).await?;
             } else {
                 self.change_subscriptions(|db| subscriptions::forget(db, &record.sub_id))?;
+                self.resyncing.remove(&record.sub_id);
                 ended = true;
             }
         }
@@ -13108,7 +13142,10 @@ where
                 ClientEvent::Closed
             }
             Some(IncomingFrame::Bulk(BulkMessage::SnapshotPatch(patch))) => {
-                self.apply_patch(&patch.patchset_zstd, None, &patch.sub_id)?;
+                if let Err(error) = self.apply_patch(&patch.patchset_zstd, None, &patch.sub_id) {
+                    self.interrupt_snapshot(&patch.sub_id);
+                    return Err(error);
+                }
                 self.ack_one().await?;
                 ClientEvent::SnapshotApplied {
                     sub_id: patch.sub_id,
@@ -13913,7 +13950,57 @@ where
             .map_err(|e| ClientError::Transport(e.to_string()))
     }
 
+    fn interrupt_snapshot(&mut self, label: &str) {
+        if let Some(phase) = self.open_snapshots.get_mut(label) {
+            *phase = SnapshotPhase::Declared;
+        }
+    }
+
+    fn begin_snapshot(&mut self, label: &str) -> Result<(), ClientError> {
+        self.interrupt_snapshot(label);
+        let _suspended = ExemptWrites::raise(&self.write_flags);
+        let config = &self.config;
+        let served = self.memberships.contains_key(label);
+        let released = store_transaction::<_, ClientError>(&mut self.db, config, |database| {
+            let released = holdings::release_holder(database, config, label)?;
+            if served || subscriptions::is_declared(database, label)? {
+                subscriptions::begin_snapshot(database, label)?;
+            }
+            Ok(released)
+        })?;
+        if !released.is_empty() {
+            self.released.absorb(released);
+            self.resyncing.insert(label.to_owned());
+        }
+        self.open_snapshots
+            .insert(label.to_owned(), SnapshotPhase::Receiving);
+        Ok(())
+    }
+
+    fn finish_snapshot(&mut self, label: &str, cursor: Cursor) -> Result<(), ClientError> {
+        let receiving = self.open_snapshots.get(label) == Some(&SnapshotPhase::Receiving);
+        let _suspended = ExemptWrites::raise(&self.write_flags);
+        let coverage = self.cursor_subjects.as_deref();
+        self.db.transaction::<_, ClientError, _>(|database| {
+            if receiving {
+                subscriptions::finish_snapshot(database, label)?;
+            }
+            if !cursor.is_empty() {
+                persist_cursor_and_subjects(database, &cursor, coverage)?;
+            }
+            Ok(())
+        })?;
+        if !cursor.is_empty() {
+            self.last_cursor = Some(cursor);
+        }
+        self.open_snapshots.remove(label);
+        Ok(())
+    }
+
     fn refuse_declaration(&mut self, related_to: Option<&str>) {
+        if let Some(label) = related_to {
+            self.interrupt_snapshot(label);
+        }
         if let (Some(related_to), Some(fence)) = (related_to, &mut self.declaration_fence) {
             fence.sub_ids.retain(|sub_id| sub_id != related_to);
         }
@@ -13926,7 +14013,7 @@ where
         if limited
             .related_to
             .as_ref()
-            .is_some_and(|related| self.open_snapshots.contains(related))
+            .is_some_and(|related| self.open_snapshots.contains_key(related))
         {
             self.membership_fence = None;
         }
@@ -13977,9 +14064,9 @@ where
     ) -> Result<Option<ClientEvent>, ClientError> {
         match msg {
             ControlMessage::SnapshotBegin(begin) => {
-                self.open_snapshots.insert(begin.sub_id.clone());
+                self.begin_snapshot(&begin.sub_id)?;
                 Ok(Some(ClientEvent::SnapshotBegin {
-                    sub_id: begin.sub_id.clone(),
+                    sub_id: begin.sub_id,
                 }))
             }
             ControlMessage::SnapshotEnd(end) => {
@@ -13989,13 +14076,7 @@ where
                 //
                 // An empty cursor carries no resume information: never let
                 // it regress a real one, in memory or in the replica.
-                if !end.cursor.is_empty() {
-                    let _suspended = ExemptWrites::raise(&self.write_flags);
-                    let coverage = self.cursor_subjects.as_deref();
-                    persist_cursor_and_subjects(&mut self.db, &end.cursor, coverage)?;
-                    self.last_cursor = Some(end.cursor);
-                }
-                self.open_snapshots.remove(&end.sub_id);
+                self.finish_snapshot(&end.sub_id, end.cursor)?;
                 if self.resyncing.remove(&end.sub_id) {
                     // The last outstanding replacement has delivered what
                     // its subscriptions still hold, so the rows the resync
@@ -14035,6 +14116,7 @@ where
                     // is unknown again before the clear runs.
                     self.invalidate_coverage()?;
                 }
+                self.interrupt_snapshot(&resync.sub_id);
                 let aggregate = self.clear_subscription_rows(&resync.sub_id, &resync.reason)?;
                 // The replacement snapshot lands after this, so the pending writes
                 // this clear took off the replica go back on its `SnapshotEnd`, not
@@ -14214,11 +14296,7 @@ where
                 self.memberships.remove(&closed.sub_id);
                 self.refused.remove(&closed.sub_id);
                 self.open_snapshots.remove(&closed.sub_id);
-                let resyncing = self.resyncing.remove(&closed.sub_id);
                 self.release_memberships(core::slice::from_ref(&closed.sub_id))?;
-                if resyncing {
-                    self.reapply_unsettled()?;
-                }
                 self.publish_coverage()?;
                 Ok(Some(ClientEvent::MembershipClosed {
                     sub_id: closed.sub_id,
@@ -14594,10 +14672,15 @@ where
         }
     }
 
-    /// Release the rows the membership subscriptions `labels` name held. The
-    /// rows wait for the last outstanding replacement when one is still
-    /// streaming, as a resync's own do.
+    /// Release the rows the membership subscriptions `labels` name held, and
+    /// end the replacements still outstanding for them. The rows wait for the
+    /// last outstanding replacement when another is still streaming, as a
+    /// resync's own do.
     fn release_memberships(&mut self, labels: &[String]) -> Result<(), ClientError> {
+        let mut resyncing = false;
+        for label in labels {
+            resyncing |= self.resyncing.remove(label);
+        }
         let released = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
@@ -14613,7 +14696,33 @@ where
         if self.resyncing.is_empty() {
             self.pass_released()?;
         }
+        if resyncing {
+            self.reapply_unsettled()?;
+        }
         Ok(())
+    }
+
+    /// The lowercased physical tables whose rows `sub_id` itself answers for,
+    /// or `None` when SQLite cannot prepare its query. A table a membership
+    /// serves the subscription is that membership's to answer for.
+    fn answered_tables(&mut self, sub_id: &str, spec: &SubscriptionSpec) -> Option<Vec<String>> {
+        let tables = self.subscription_tables(spec).ok()?;
+        let policy = &self.config.policy_tables;
+        Some(
+            tables
+                .into_iter()
+                .filter(|table| {
+                    !self.memberships.values().any(|membership| {
+                        membership.table == *table
+                            && membership.terms.iter().any(|term| term == sub_id)
+                    })
+                })
+                .map(|table| match policy.physical(&table) {
+                    Some(physical) => physical.to_lowercase(),
+                    None => table,
+                })
+                .collect(),
+        )
     }
 
     /// Put back the writes a resync's clear took off the replica, the stored
@@ -14639,43 +14748,21 @@ where
     /// pass reads the subscription's own tables besides the released ones,
     /// since its replacement is the server's whole answer for them, so a row
     /// there nothing delivered again goes even when nothing ever held it. A
-    /// table a membership serves the subscription is that membership's to
-    /// answer for, and a query SQLite cannot prepare names no table, so every
-    /// one is read.
+    /// query SQLite cannot prepare names no table, so every one is read.
     fn clear_subscription_rows(
         &mut self,
         sub_id: &str,
         reason: &FullResyncReason,
     ) -> Result<bool, ClientError> {
-        let declared = subscriptions::declared(&mut self.db)?
-            .into_iter()
-            .find(|record| record.sub_id == sub_id);
-        let aggregate = declared
-            .as_ref()
-            .is_some_and(|record| record.spec.shape != SubscriptionShape::Rows);
+        let declared = subscriptions::declared(&mut self.db)?;
+        let named = declared.iter().find(|record| record.sub_id == sub_id);
+        let aggregate = named.is_some_and(|record| record.spec.shape != SubscriptionShape::Rows);
         if aggregate {
             self.clear_aggregate_resting(sub_id)?;
-        } else if let Some(record) = declared {
-            let answered = match self.subscription_tables(&record.spec) {
-                Ok(tables) => {
-                    let policy = &self.config.policy_tables;
-                    holdings::Released::of(
-                        tables
-                            .into_iter()
-                            .filter(|table| {
-                                !self.memberships.values().any(|membership| {
-                                    membership.table == *table
-                                        && membership.terms.iter().any(|term| term == sub_id)
-                                })
-                            })
-                            .map(|table| match policy.physical(&table) {
-                                Some(physical) => physical.to_lowercase(),
-                                None => table,
-                            }),
-                    )
-                }
-                Err(_) => holdings::Released::every(),
-            };
+        } else if let Some(record) = named {
+            let answered = self
+                .answered_tables(sub_id, &record.spec)
+                .map_or_else(holdings::Released::every, holdings::Released::of);
             self.released.absorb(answered);
         }
         let every_holding =
@@ -14696,6 +14783,19 @@ where
             }
             _ => None,
         };
+        // Every subscription answering for the emptied table lost rows with it.
+        let mut emptied = Vec::new();
+        if let Some(table) = &truncated {
+            for record in declared {
+                if record.spec.shape == SubscriptionShape::Rows
+                    && self
+                        .answered_tables(&record.sub_id, &record.spec)
+                        .is_none_or(|tables| tables.contains(table))
+                {
+                    emptied.push(record.sub_id);
+                }
+            }
+        }
         let released = {
             let _suspended = ExemptWrites::raise(&self.write_flags);
             let config = &self.config;
@@ -14704,6 +14804,9 @@ where
                     return holdings::release_all(db, config);
                 }
                 let released = holdings::release_holder(db, config, sub_id)?;
+                for emptied in &emptied {
+                    subscriptions::invalidate_snapshot(db, emptied)?;
+                }
                 if let Some(table) = &truncated {
                     holdings::release_table(db, config, table)?;
                 }

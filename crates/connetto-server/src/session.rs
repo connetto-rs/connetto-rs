@@ -1505,9 +1505,6 @@ fn take_row_subscription<Key>(state: &mut SessionState<Key>, label: &str) -> Tak
                 .sub_id()
                 .is_none_or(|label| !taken.memberships.iter().any(|ended| ended == label))
         });
-        state
-            .closed_memberships
-            .extend(taken.memberships.iter().cloned());
     }
     taken
 }
@@ -2296,6 +2293,7 @@ struct HandshakeOutcome<Key> {
     key_expiry: BTreeMap<String, u64>,
     /// Known completed subject coverage for the resume cursor.
     cursor_subjects: Option<BTreeSet<String>>,
+    completed_memberships: BTreeSet<String>,
     /// The application schema major the connection declared at the handshake,
     /// the capture major of every entry the connection settles.
     schema_major: Option<Major>,
@@ -2555,9 +2553,6 @@ struct SessionState<Key> {
     /// so the server can re-read the same set without asking the client again
     /// (R7).
     subs: HashMap<String, RowSub>,
-    /// The membership subscriptions this connection was told ended, whose rows
-    /// the client released, so one opened again is read whole.
-    closed_memberships: HashSet<String>,
     /// Reads still arriving in pages, oldest first, so several large
     /// subscriptions take turns rather than one finishing before the next
     /// starts.
@@ -2602,6 +2597,7 @@ struct SessionState<Key> {
     resume_read_budget: Duration,
     /// Known completed subject coverage, absent while unknown or unfinished.
     cursor_subjects: Option<BTreeSet<String>>,
+    completed_memberships: BTreeSet<String>,
     /// The application schema major the connection declared at the handshake,
     /// the capture major of every entry the connection settles.
     schema_major: Option<Major>,
@@ -7424,6 +7420,7 @@ where
                 .cursor_subjects
                 .map(|subjects| subjects.into_iter().collect()),
             schema_major: handshake.schema_major,
+            completed_memberships: handshake.completed_memberships.into_iter().collect(),
         }))
     }
 
@@ -7815,7 +7812,6 @@ where
             outbound_rx: outcome.outbound_rx,
             held_outbound: VecDeque::new(),
             subs: HashMap::new(),
-            closed_memberships: HashSet::new(),
             paging: VecDeque::new(),
             reader_reservation: ReaderReservation::default(),
             missed: Vec::new(),
@@ -7836,6 +7832,7 @@ where
             resume: outcome.resume,
             resume_read_budget: outcome.resume_read_budget,
             cursor_subjects: outcome.cursor_subjects,
+            completed_memberships: outcome.completed_memberships,
             schema_major: outcome.schema_major,
             key_expiry: outcome.key_expiry,
             closing: refused == Reaction::Close,
@@ -11964,7 +11961,6 @@ where
             }
         }
         let members = std::sync::Arc::clone(&reg.member_tables);
-        let snapshot_complete = sub.snapshot_complete;
         let membership_permit = reader_permit.clone();
         match self
             .subscribe_row(transport, sub, state, reg, tier, Some(reader_permit))
@@ -12010,7 +12006,6 @@ where
                             state,
                             tier,
                             member,
-                            snapshot_complete,
                             membership_permit.clone(),
                         )
                         .await
@@ -12109,8 +12104,9 @@ where
     /// subscription that needs it. One already open under the deterministic
     /// label is announced again, naming the term that joined it.
     ///
-    /// `snapshot_complete` is the term's own claim to hold its rows, which
-    /// covers the membership's unless this connection ended it.
+    /// The handshake's claim to hold the membership's rows is spent by the
+    /// first opening, since the client releases them when the membership ends,
+    /// so one opened again on the same connection is read whole.
     ///
     /// It reads under `permit`, the term's own reader-share slot, because the
     /// two reads are one operation and a second slot could be refused while the
@@ -12121,7 +12117,6 @@ where
         state: &mut SessionState<Key>,
         tier: Tier,
         member: &MemberTable,
-        snapshot_complete: bool,
         permit: ReaderPermit,
     ) -> Result<(), SessionError>
     where
@@ -12184,7 +12179,7 @@ where
         })?;
         let query = format!("SELECT {columns} FROM {table} WHERE {predicate}");
         let hidden = Subscribe {
-            snapshot_complete: snapshot_complete && !state.closed_memberships.contains(&label),
+            snapshot_complete: state.completed_memberships.remove(&member.table),
             sub_id: label.clone(),
             spec: SubscriptionSpec::new(query),
         };

@@ -1184,16 +1184,17 @@ CREATE POLICY effects_delete ON effects FOR DELETE USING (true);";
         ));
         let server = Script::default();
         server.say(support::handshake_ack());
-        let connection = ClientBuilder::new(schema, support::Once::new(server.clone()))
+        let mut connection = ClientBuilder::new(schema, support::NeverDial::<Script>::default())
             .signed_in(support::held(owner))
             .durable(
                 DataDir::new(directory.to_path_buf()),
                 keys,
                 connetto_client::MemoryRefreshStore::default(),
             )
-            .connect_driven()
+            .open_driven()
             .await
             .unwrap();
+        connection.attach(server.clone()).await.unwrap();
         (connection, server)
     }
 

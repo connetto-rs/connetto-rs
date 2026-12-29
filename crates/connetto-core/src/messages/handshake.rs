@@ -75,6 +75,9 @@ pub struct Handshake {
     /// Completed subject coverage for `last_cursor`, or `None` while unknown or unfinished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_subjects: Option<Vec<String>>,
+    /// Membership tables whose snapshots completed on the replica, by catalog name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_memberships: Vec<String>,
     /// The writer this connection writes as (R75).
     #[serde(default)]
     pub writer: WriterRequest,
@@ -104,6 +107,7 @@ impl Handshake {
             resume_token: None,
             last_cursor: None,
             cursor_subjects: None,
+            completed_memberships: Vec::new(),
             writer: WriterRequest::default(),
             settled_through: None,
             schema_major: None,

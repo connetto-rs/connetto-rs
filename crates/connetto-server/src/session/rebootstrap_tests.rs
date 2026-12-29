@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,7 +98,6 @@ fn state() -> State {
         outbound_rx: receiver,
         held_outbound: VecDeque::new(),
         subs: HashMap::new(),
-        closed_memberships: HashSet::new(),
         paging: VecDeque::new(),
         reader_reservation: crate::reserve::ReaderReservation::default(),
         missed: Vec::new(),
@@ -119,6 +118,7 @@ fn state() -> State {
         resume: Resume::Fresh,
         resume_read_budget: Duration::from_secs(10),
         cursor_subjects: None,
+        completed_memberships: BTreeSet::new(),
         schema_major: None,
         key_expiry: BTreeMap::new(),
         closing: false,
