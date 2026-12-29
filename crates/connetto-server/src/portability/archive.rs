@@ -74,7 +74,7 @@ impl Replica {
             .map(|roles| roles.role(CallerKind::Authenticated));
         let mut conn =
             SqliteConnection::establish(":memory:").map_err(PortabilityError::ReplicaOpen)?;
-        connetto_core::schema::register_replica_functions(&mut conn, role)
+        connetto_core::schema::register_acting_role(&mut conn, role)
             .and_then(|()| conn.batch_execute(copy.replica_ddl()))
             .map_err(PortabilityError::Replica)?;
         Ok(Self {
