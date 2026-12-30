@@ -6,16 +6,19 @@
 //! moment it ends. Ending a device's entry revokes its key and closes it with
 //! `DeviceRevoked`, while ending several sessions revokes no key.
 
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use connetto_core::auth::ShareLinkKey;
+use connetto_core::auth::{CapabilitySubject, Principal, ShareLinkKey, Subject};
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ControlMessage, FatalError, FatalErrorReason};
 use connetto_core::test_support::share_link;
-use connetto_server::audit::{AuthEvent, AuthOp, ConnettoAuditSchema};
-use connetto_server::defaults::ConnettoAudit;
+use connetto_server::audit::{AccountEventStore, AuthEvent};
 use connetto_server::device_cert::DeviceCertConfig;
-use connetto_server::{InstalledApp, LivenessError, MintedKey, ServerHandle, ServerParts};
+use connetto_server::{
+    AuthConfig, CapabilityIssuer, InstalledApp, LivenessError, MintedKey, ServerHandle,
+    ServerParts, TokenAuthority,
+};
+use connetto_test_harness::share_links::ShareFixture;
 use connetto_test_harness::{Fixture, isolated_session_keyring};
 use diesel::QueryableByName;
 use diesel_async::AsyncPgConnection;
@@ -34,17 +37,19 @@ async fn minted(
     pool: &Pool<AsyncPgConnection>,
     session: connetto_server::SessionId,
     user: &rosetta_uuid::Uuid,
-    subject: ShareLinkKey,
+    link: ShareLinkKey,
 ) {
-    diesel_async::RunQueryDsl::execute(
-        ConnettoAudit::audit_insert(
-            AuthEvent::new(session, Some(*user), AuthOp::CapabilityMinted)
-                .about_key(subject.to_string()),
-        ),
-        &mut pool.get().await.expect("a connection"),
+    AccountEventStore::record(
+        pool,
+        &AuthEvent::capability_minted(session, Some(*user), link),
     )
     .await
     .expect("record the mint");
+}
+
+/// How many of `ops` are `label`.
+fn count(ops: &[String], label: &str) -> usize {
+    ops.iter().filter(|op| *op == label).count()
 }
 
 /// How many provider token rows `session` still has.
@@ -127,22 +132,6 @@ async fn closed_with(
         if let ControlMessage::FatalError(FatalError { reason }) = next_control(client).await {
             return reason;
         }
-    }
-}
-
-/// Wait until the audit table holds every op in `expected`, then return it.
-async fn audit_settles(pool: &Pool<AsyncPgConnection>, expected: &[&str]) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let ops = audit_ops(pool).await;
-        if expected.iter().all(|want| ops.iter().any(|op| op == want)) {
-            return ops;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the audit rows never landed: {ops:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -243,10 +232,15 @@ async fn ending_a_device_entry_revokes_its_key_and_spares_the_others() {
         handle.verify_live(&laptop).await.is_ok(),
         "the other place keeps working"
     );
-    assert!(
-        audit_settles(&served.pool, &["ended_by_owner"])
-            .await
-            .contains(&"ended_by_owner".to_owned())
+    // Core records the end with its cause in the transaction that revoked it.
+    let ops = audit_ops(&served.pool, user).await;
+    assert_eq!(
+        (
+            count(&ops, "ended_by_owner"),
+            count(&ops, "session_revoked")
+        ),
+        (1, 0),
+        "one row for the ended phone and no other end: {ops:?}"
     );
 }
 
@@ -341,10 +335,16 @@ async fn ending_the_others_and_then_all_ends_sessions_and_revokes_no_key() {
         "ending several sessions revokes no device key"
     );
 
-    let ops = audit_settles(&served.pool, &["ended_others", "ended_all"]).await;
-    let count = |label: &str| ops.iter().filter(|op| op.as_str() == label).count();
-    assert_eq!(count("ended_others"), 2, "one row per ended session");
-    assert_eq!(count("ended_all"), 1);
+    let ops = audit_ops(&served.pool, user).await;
+    assert_eq!(
+        (
+            count(&ops, "ended_others"),
+            count(&ops, "ended_all"),
+            count(&ops, "session_revoked"),
+        ),
+        (2, 1, 0),
+        "one row per ended session carrying its cause: {ops:?}"
+    );
 }
 
 #[tokio::test]
@@ -404,7 +404,7 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
         ended.share_keys,
         vec![MintedKey {
             session: phone_session,
-            subject: shared.to_string(),
+            link: shared,
         }],
         "the key the ended session minted, and not the laptop's"
     );
@@ -430,9 +430,57 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
         ended
             .share_keys
             .iter()
-            .map(|key| key.subject.as_str())
+            .map(|key| key.link)
             .collect::<Vec<_>>(),
-        vec![also_shared.to_string()]
+        vec![also_shared]
     );
     assert_eq!(provider_tokens(&served.pool, laptop_session).await, 0);
+}
+
+/// A link the issuer certified for a session is among what that session left
+/// behind when it ends right after, since the mint returns only once its row
+/// is written.
+#[tokio::test]
+async fn a_mint_just_before_an_end_is_answered() {
+    let _keyring = isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served(&fixture).await;
+    let handle = &served.handle;
+
+    let shares = ShareFixture::new(connetto_test_harness::ids::user("alice"));
+    shares.seed(&served.pool).await;
+    let link = ShareLinkKey {
+        namespace_id: shares.namespace_id,
+        id: "00000000-0000-4000-8000-000000000001"
+            .parse()
+            .expect("link id"),
+    };
+    shares.link(&served.pool, link).await;
+
+    let (token, user, _) = mint_tokens(&served.base, "milan").await;
+    let verified = handle.verify_live(&token).await.expect("live");
+    let session = verified.session_id;
+    let mut principal = Principal::unidentified(session);
+    principal
+        .accept(Subject::Identity(verified))
+        .expect("one identity");
+    principal
+        .accept(Subject::Capability(CapabilitySubject::new(link)))
+        .expect("the link it holds");
+    let config = AuthConfig::default();
+    let issuer = CapabilityIssuer::new(
+        Arc::new(TokenAuthority::generate(&config).expect("authority")),
+        served.pool.clone(),
+        &config,
+        served.pool.clone(),
+    );
+    issuer
+        .issue(&principal, link, None)
+        .await
+        .expect("the bearer mints its link");
+
+    let ended = handle.end_session(&user, session).await.expect("end");
+    assert_eq!(ended.sessions, vec![session]);
+    assert_eq!(ended.share_keys, vec![MintedKey { session, link }]);
 }

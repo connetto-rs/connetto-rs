@@ -90,14 +90,12 @@ async fn row_exists(pool: &Pool<AsyncPgConnection>, id: i32) -> bool {
 }
 
 fn shipped_rules() -> connetto_server::rules::Rules {
-    connetto_test_harness::document_rules::<connetto_server::defaults::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            PG_DDL,
-            NO_POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+    connetto_test_harness::document_rules(connetto_translate::Documents::new(
+        PG_DDL,
+        NO_POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("fixture rules")
 }
 

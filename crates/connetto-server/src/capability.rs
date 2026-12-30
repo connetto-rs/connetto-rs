@@ -301,7 +301,6 @@ pub(crate) enum ServiceRole {
     /// `enrolment_service`, device enrolments and certificates.
     Enrolment,
     /// `account_auditor`, account events.
-    #[expect(dead_code, reason = "reserved for the core account event store")]
     AccountAuditor,
     /// `abuse_service`, platform user blocks.
     Abuse,
@@ -330,7 +329,15 @@ pub(crate) async fn act_as(
     conn: &mut AsyncPgConnection,
     role: ServiceRole,
 ) -> diesel::QueryResult<()> {
-    diesel::select(set_config("role", role.name(), true))
+    act_as_named(conn, role.name()).await
+}
+
+/// [`act_as`] for a role named by `role`.
+pub(crate) async fn act_as_named(
+    conn: &mut AsyncPgConnection,
+    role: &str,
+) -> diesel::QueryResult<()> {
+    diesel::select(set_config("role", role, true))
         .execute(conn)
         .await
         .map(drop)
@@ -375,6 +382,16 @@ pub enum ShareError {
     RateLimited {
         /// The retry delay.
         retry_after: Duration,
+    },
+    /// The mint's account event could not be written, so no token is
+    /// handed out.
+    #[error("the mint of share link {link} could not be recorded")]
+    Unrecorded {
+        /// The requested link.
+        link: ShareLinkKey,
+        /// Why the event could not be written.
+        #[source]
+        source: crate::audit::AuditWriteError,
     },
 }
 
@@ -456,18 +473,19 @@ pub struct CapabilityIssuer {
     binding: BindingSettings,
     ttl: Duration,
     max_ttl: Duration,
-    audit: crate::audit::AuditHook,
+    audit: Pool<AsyncPgConnection>,
     reader: Option<ReaderGate>,
 }
 
 impl CapabilityIssuer {
-    /// Build an issuer over the caller-capable reader pool.
+    /// Build an issuer over the caller-capable reader pool, recording each
+    /// mint on the `audit` pool, whose login acts as `account_auditor`.
     #[must_use]
     pub fn new(
         authority: Arc<TokenAuthority>,
         pool: Pool<AsyncPgConnection>,
         config: &AuthConfig,
-        audit: crate::audit::AuditHook,
+        audit: Pool<AsyncPgConnection>,
     ) -> Self {
         Self {
             authority,
@@ -508,11 +526,13 @@ impl CapabilityIssuer {
         self
     }
 
-    /// Sign a caller-visible live link, capped by its deadline.
+    /// Sign a caller-visible live link, capped by its deadline, and record
+    /// the mint before answering the token.
     ///
     /// # Errors
     ///
-    /// Returns [`ShareError`] for denied reads, invalid lifetimes or signing failures.
+    /// Returns [`ShareError`] for denied reads, invalid lifetimes, signing
+    /// failures or a mint that could not be recorded.
     pub async fn issue(
         &self,
         caller: &Principal,
@@ -543,14 +563,16 @@ impl CapabilityIssuer {
         let ttl = capability_lifetime(issued_at, ttl, live.expires_at)
             .ok_or(ShareError::Unauthorized { link })?;
         let token = self.authority.mint_capability(link, issued_at, ttl)?;
-        (self.audit)(
-            crate::audit::AuthEvent::new(
+        crate::audit::AccountEventStore::record(
+            &self.audit,
+            &crate::audit::AuthEvent::capability_minted(
                 caller.session_id(),
                 caller.identity().map(|context| context.user_id),
-                crate::audit::AuthOp::CapabilityMinted,
-            )
-            .about_key(link.to_string()),
-        );
+                link,
+            ),
+        )
+        .await
+        .map_err(|source| ShareError::Unrecorded { link, source })?;
         Ok(IssuedCapability {
             key: link,
             token,

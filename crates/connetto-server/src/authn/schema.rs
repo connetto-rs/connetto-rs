@@ -4,6 +4,8 @@ use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
 use connetto_core::SessionId;
+use connetto_schema::authz_account_operation::AccountOperation;
+use connetto_schema::authz_account_operation::sql_types::AccountOperation as SessionEndSql;
 use connetto_schema::authz_login_refresh::sql_types::LoginRefresh as RefreshSql;
 use connetto_schema::login_sessions_model::{
     GetLoginSessionCreatedAt as _, GetLoginSessionIssuer as _, GetLoginSessionProvider as _,
@@ -18,6 +20,22 @@ use rosetta_uuid::sql_types::Uuid as IdentifierSql;
 
 /// The timestamp type used at PostgreSQL expression boundaries.
 pub type Instant = chrono::DateTime<chrono::Utc>;
+
+/// The account operation core records for a session ended with `cause`.
+pub(super) const fn session_end(cause: super::hooks::EndCause) -> AccountOperation {
+    use super::hooks::EndCause;
+    match cause {
+        EndCause::LoggedOut => AccountOperation::LoggedOut,
+        EndCause::TokenReplayed => AccountOperation::TokenReplayed,
+        EndCause::EndedByOwner => AccountOperation::EndedByOwner,
+        EndCause::EndedOthers => AccountOperation::EndedOthers,
+        EndCause::EndedAll => AccountOperation::EndedAll,
+        EndCause::Banned => AccountOperation::EndedByBan,
+        EndCause::Revoked | EndCause::Erased | EndCause::DatabaseRestored => {
+            AccountOperation::SessionRevoked
+        }
+    }
+}
 
 /// An asynchronous statement on a borrowed connection.
 pub type Statement<'connection, Value> =
@@ -48,6 +66,10 @@ pub(super) type ProviderRow =
 extern "SQL" {
     /// Create a session after checking its account.
     #[sql_name = "authz.create_login_session"]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "core's function takes every column of the new session as its own parameter"
+    )]
     fn create_login_session(
         target_session: IdentifierSql,
         target_user: IdentifierSql,
@@ -56,6 +78,7 @@ extern "SQL" {
         absolute_until: Timestamptz,
         login_provider: Text,
         login_issuer: Text,
+        login_email: Nullable<Text>,
     );
     /// Read a session through the account service.
     #[sql_name = "authz.login_session"]
@@ -71,13 +94,16 @@ extern "SQL" {
         next_hash: Binary,
         idle_until: Timestamptz,
     ) -> RefreshSql;
-    /// Revoke one session and erase its provider tokens.
+    /// Revoke one session, record `cause` as its account event and erase its
+    /// provider tokens.
     #[sql_name = "authz.revoke_login_session"]
-    fn revoke_login_session(target_session: IdentifierSql) -> Bool;
-    /// Revoke an account's sessions except the exemption.
+    fn revoke_login_session(target_session: IdentifierSql, cause: SessionEndSql) -> Bool;
+    /// Revoke an account's sessions except the exemption, recording `cause`
+    /// as the account event of each.
     #[sql_name = "authz.revoke_login_sessions"]
     fn revoke_login_sessions(
         target_user: IdentifierSql,
+        cause: SessionEndSql,
         except_session: Nullable<IdentifierSql>,
     ) -> IdentifierSql;
     /// Revoke every session and erase all provider tokens.

@@ -33,9 +33,6 @@ use rosetta_uuid::Uuid;
 
 connetto_server::connetto_schema! {
     struct TypedAuthSchema;
-
-    audit_row_key: Uuid => rosetta_uuid::sql_types::Uuid,
-    audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
 }
 
 /// A fixed namespace for the deterministic `subject` to `Uuid` mapping,

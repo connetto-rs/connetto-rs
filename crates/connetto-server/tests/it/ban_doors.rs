@@ -142,7 +142,7 @@ async fn a_ban_ends_every_session_of_the_identity_and_shuts_its_doors() {
     let served = served(&fixture).await;
     let handle = &served.handle;
 
-    let (probing, _, _) = mint_tokens(&served.base, "berlin").await;
+    let (probing, banned, _) = mint_tokens(&served.base, "berlin").await;
     let (elsewhere, _, refresh) = mint_tokens(&served.base, "berlin").await;
     let (bystander, _, _) = mint_tokens(&served.base, "milan").await;
 
@@ -176,22 +176,16 @@ async fn a_ban_ends_every_session_of_the_identity_and_shuts_its_doors() {
         handle.verify_live(&bystander).await.is_ok(),
         "a ban names one identity and no one else"
     );
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        let ended = audit_ops(&served.pool)
-            .await
-            .iter()
-            .filter(|op| op.as_str() == "ended_by_ban")
-            .count();
-        if ended == 2 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{ended} ended_by_ban rows, expected 2"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // Core records each end in the transaction that revoked it.
+    let ops = audit_ops(&served.pool, banned).await;
+    assert_eq!(
+        (
+            ops.iter().filter(|op| *op == "ended_by_ban").count(),
+            ops.iter().filter(|op| *op == "session_revoked").count(),
+        ),
+        (2, 0),
+        "one ended_by_ban row per session and no other end: {ops:?}"
+    );
 
     assert_eq!(
         refresh_status(&served.base, &refresh).await,

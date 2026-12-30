@@ -17,9 +17,7 @@ use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource,
     ReconnectEvent, ReconnectPolicy, ResumePoint, SessionManager, loopback, pg_write_target,
 };
-use connetto_test_harness::{
-    ConnettoDefaults, Fixture, RosterAuth, SLOT, engine_ddl, provision_audit,
-};
+use connetto_test_harness::{ConnettoDefaults, Fixture, RosterAuth, SLOT, engine_ddl};
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, bb8::Pool};
 use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl};
@@ -75,7 +73,6 @@ impl Harness {
         bounded("audit fixture", async {
             let fixture = Fixture::acquire().await;
             seed_notes(&fixture).await;
-            provision_audit(fixture.admin()).await;
             fixture.start_replication(&["notes"]).await;
             let writer = author_writer(&fixture).await;
             let ddl = engine_ddl(PG_DDL);

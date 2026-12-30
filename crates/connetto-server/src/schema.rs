@@ -6,22 +6,15 @@
 //! ```
 //! connetto_server::connetto_schema! {
 //!     pub struct AppSchema;
-//!     audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-//!     audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
 //! }
 //! ```
 //!
 //! Every member must be named, so a schema missing one is refused:
 //!
 //! ```compile_fail
-//! use connetto_server::defaults::{
-//!     ConnettoAudit,
-//! };
-//!
 //! struct NoPush;
 //!
 //! impl connetto_server::schema::ConnettoSchema for NoPush {
-//!     type Audit = ConnettoAudit;
 //!     type Bots = connetto_server::defaults::ConnettoBots;
 //! #   #[cfg(feature = "content")]
 //! #   type Files = connetto_file_server::DefaultFileSchema;
@@ -31,14 +24,11 @@
 //! Naming it compiles:
 //!
 //! ```
-//! use connetto_server::defaults::{
-//!     ConnettoAudit, ConnettoBots,
-//! };
+//! use connetto_server::defaults::ConnettoBots;
 //!
 //! struct Complete;
 //!
 //! impl connetto_server::schema::ConnettoSchema for Complete {
-//!     type Audit = ConnettoAudit;
 //!     type Bots = ConnettoBots;
 //!     type Push = connetto_server::defaults::ConnettoPush;
 //! #   #[cfg(feature = "content")]
@@ -46,13 +36,10 @@
 //! }
 //! ```
 
-use crate::audit::ConnettoAuditSchema;
 use crate::bots::ConnettoBotSchema;
 
 /// Every deployment-owned table set.
 pub trait ConnettoSchema: Send + Sync + 'static {
-    /// The audit log of access changes.
-    type Audit: ConnettoAuditSchema;
     /// The push bindings and foreground leases.
     type Push: crate::push::ConnettoPushSchema;
     /// The bot registry: the registration codes, the bots, their list
@@ -71,14 +58,12 @@ pub fn standard_schema() -> &'static str {
     SQL.get_or_init(|| format!("{}\n{}", connetto_schema::SQL, connetto_schema_sync::SQL))
 }
 
-/// Composes the core, layer, application, registry and audit catalog.
+/// Composes the core, layer, application and registry catalog.
 #[must_use]
-pub fn engine_ddl<D: ConnettoSchema>(pg_ddl: &str) -> String {
+pub fn engine_ddl(pg_ddl: &str) -> String {
     let mut ddl = standard_schema().to_owned();
     ddl.push('\n');
     ddl.push_str(&connetto_translate::with_registry(pg_ddl));
-    ddl.push('\n');
-    ddl.push_str(D::Audit::CATALOG_DDL);
     ddl
 }
 
@@ -92,12 +77,12 @@ pub fn engine_ddl<D: ConnettoSchema>(pg_ddl: &str) -> String {
 ///
 /// As [`connetto_translate::cap_policies`], or when the roles document does
 /// not parse.
-pub fn catalog<D: ConnettoSchema>(
+pub fn catalog(
     documents: connetto_translate::Documents<'_>,
 ) -> Result<String, connetto_translate::SchemaError> {
     let cap = connetto_translate::cap_policies(documents.schema(), documents.policies())?;
     let roles = connetto_translate::roles_beside(standard_schema(), documents.roles())?;
-    let mut sql = engine_ddl::<D>(documents.schema());
+    let mut sql = engine_ddl(documents.schema());
     for document in [roles.as_str(), documents.policies(), cap.as_str()] {
         if document.trim().is_empty() {
             continue;
@@ -116,11 +101,7 @@ pub fn catalog<D: ConnettoSchema>(
 macro_rules! connetto_schema {
     (
         $vis:vis struct $name:ident;
-        audit_row_key: $pk:ty => $pk_sql:ty,
-        audit_ddl: $ddl:expr
-        $(,)?
     ) => {
-        $crate::connetto_audit_table!($pk, $pk_sql, $ddl);
         $crate::connetto_push_table!();
         $crate::connetto_bots_tables!();
 
@@ -129,7 +110,6 @@ macro_rules! connetto_schema {
         $vis struct $name;
 
         impl $crate::schema::ConnettoSchema for $name {
-            type Audit = ConnettoAudit;
             type Push = ConnettoPush;
             type Bots = ConnettoBots;
             $crate::__connetto_schema_files!();

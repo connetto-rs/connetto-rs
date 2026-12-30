@@ -76,7 +76,7 @@ pub(crate) fn page_keys(patch: &SnapshotPatch) -> String {
 }
 
 pub(crate) fn catalog(application: &str) -> String {
-    connetto_server::schema::engine_ddl::<connetto_test_harness::ConnettoDefaults>(application)
+    connetto_server::schema::engine_ddl(application)
 }
 
 pub(crate) fn grant_event(

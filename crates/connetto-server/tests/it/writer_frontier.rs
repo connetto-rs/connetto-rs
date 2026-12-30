@@ -365,7 +365,7 @@ where
 }
 
 fn streaming_writer_catalog() -> String {
-    connetto_server::schema::catalog::<ConnettoDefaults>(connetto_translate::Documents::new(
+    connetto_server::schema::catalog(connetto_translate::Documents::new(
         PG_DDL,
         "",
         connetto_test_harness::FIXTURE_ROLES,

@@ -16,9 +16,11 @@
 use diesel::prelude::*;
 use diesel::sql_types::{Bool, Text};
 use diesel::{QueryableByName, sql_query};
-use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::bb8::Pool;
+use diesel_async::{AsyncConnection as _, AsyncPgConnection};
+
+use crate::capability::act_as_named;
 
 /// Something the deployment provisions and connetto only reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +135,14 @@ pub enum Artifact<'a> {
     /// Every partition of a schema major, which the deployment creates with
     /// connetto-schema's `privileged/add-major.sql`.
     MajorPartitions(u32),
+    /// A service role the connecting login must switch to with `SET ROLE`,
+    /// and the functions, by signature, that role must execute.
+    ServiceFunctions {
+        /// The role the login switches to.
+        role: &'a str,
+        /// The functions the role calls.
+        functions: &'a [&'a str],
+    },
 }
 
 const MAJOR_PARTITIONED: [&str; 10] = [
@@ -221,6 +231,10 @@ enum Found {
     KindUnfit(Vec<KindRoleFault>),
     /// A partition of the schema major is absent, naming both.
     MissingPartition { major: u32, partition: String },
+    /// The connecting login may not switch to the service role.
+    RoleUnset,
+    /// The service role may not execute the named function.
+    FunctionDenied(String),
 }
 
 impl Artifact<'_> {
@@ -233,7 +247,7 @@ impl Artifact<'_> {
             | Self::ReadInFull(_)
             | Self::PolicyBoundTable { .. }
             | Self::ServiceAccess { .. } => "table",
-            Self::ActingRole(_) => "role",
+            Self::ActingRole(_) | Self::ServiceFunctions { .. } => "role",
             Self::KindRole(_) => "kind role",
             Self::PublishedTable { .. } => "replicated table",
             Self::CappedTable(_) => "synced table",
@@ -249,7 +263,8 @@ impl Artifact<'_> {
             | Self::Publication(name)
             | Self::Table(name)
             | Self::ActingRole(name)
-            | Self::KindRole(name) => (*name).into(),
+            | Self::KindRole(name)
+            | Self::ServiceFunctions { role: name, .. } => (*name).into(),
             Self::PublishedTable { table, .. }
             | Self::CappedTable(table)
             | Self::ReadInFull(table)
@@ -380,6 +395,35 @@ impl Artifact<'_> {
                 } else {
                     Found::Uncapped(missing)
                 });
+            }
+            Self::ServiceFunctions { role, functions } => {
+                let may_set: Option<bool> =
+                    diesel::select(current_role_holds(to_regrole(*role), "SET"))
+                        .get_result(conn)
+                        .await?;
+                if may_set != Some(true) {
+                    return Ok(Found::RoleUnset);
+                }
+                // Resolved as the role, since the store calls them only after
+                // switching to it and the login itself may not see the schema.
+                return conn
+                    .transaction(async |conn| {
+                        act_as_named(conn, role).await?;
+                        for function in *functions {
+                            let executes: Option<bool> = diesel::select(role_function_privilege(
+                                *role,
+                                to_regprocedure(*function),
+                                "EXECUTE",
+                            ))
+                            .get_result(conn)
+                            .await?;
+                            if executes != Some(true) {
+                                return Ok(Found::FunctionDenied((*function).to_owned()));
+                            }
+                        }
+                        Ok(Found::Fit)
+                    })
+                    .await;
             }
             Self::TableColumn { table, column } => {
                 // A catalogue read the DSL does not model, beside to_regclass, so a statement of its own.
@@ -652,6 +696,36 @@ diesel::define_sql_function! {
     fn pg_get_userbyid(role: diesel::sql_types::Oid) -> Text;
 }
 
+diesel::define_sql_function! {
+    /// Resolve a role by name, `NULL` when there is none.
+    fn to_regrole(name: Text) -> diesel::sql_types::Nullable<diesel::sql_types::Oid>;
+}
+
+diesel::define_sql_function! {
+    /// Resolve a function by its signature, `NULL` when there is none.
+    fn to_regprocedure(signature: Text) -> diesel::sql_types::Nullable<diesel::sql_types::Oid>;
+}
+
+diesel::define_sql_function! {
+    /// Whether the connecting role holds another role's privileges, as `SET`
+    /// asks.
+    #[sql_name = "pg_has_role"]
+    fn current_role_holds(
+        held: diesel::sql_types::Nullable<diesel::sql_types::Oid>,
+        privilege: Text,
+    ) -> diesel::sql_types::Nullable<Bool>;
+}
+
+diesel::define_sql_function! {
+    /// Whether a role may call a function.
+    #[sql_name = "has_function_privilege"]
+    fn role_function_privilege(
+        role: Text,
+        function: diesel::sql_types::Nullable<diesel::sql_types::Oid>,
+        privilege: Text,
+    ) -> diesel::sql_types::Nullable<Bool>;
+}
+
 /// Why the server refused to start.
 #[derive(Debug, thiserror::Error)]
 pub enum PreflightError {
@@ -763,6 +837,20 @@ pub enum PreflightError {
         table: String,
         /// The service role.
         role: String,
+    },
+    /// The connecting login may not switch to a service role.
+    #[error("the connecting login cannot SET ROLE {role}")]
+    ServiceRole {
+        /// The service role.
+        role: String,
+    },
+    /// A service role may not execute a function it calls.
+    #[error("role {role} cannot execute function {function}")]
+    ServiceFunction {
+        /// The service role.
+        role: String,
+        /// The function, by signature.
+        function: String,
     },
     /// A connection logs in or acts as another role than the required one.
     #[error(
@@ -1002,6 +1090,17 @@ pub async fn require(
             }
             Found::MissingPartition { major, partition } => {
                 return Err(PreflightError::MissingMajor { major, partition });
+            }
+            Found::RoleUnset => {
+                return Err(PreflightError::ServiceRole {
+                    role: artifact.name().into_owned(),
+                });
+            }
+            Found::FunctionDenied(function) => {
+                return Err(PreflightError::ServiceFunction {
+                    role: artifact.name().into_owned(),
+                    function,
+                });
             }
         }
     }

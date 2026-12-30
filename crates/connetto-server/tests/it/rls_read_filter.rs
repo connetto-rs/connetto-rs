@@ -10,7 +10,7 @@ use connetto_core::SessionId;
 use connetto_core::auth::{AuthContext, Principal, Subject, UnsetSettings, VerifiedSession};
 use connetto_server::rules::Rules;
 use connetto_server::{Authorization, ValuesRow, WatcherContext};
-use connetto_test_harness::{ConnettoDefaults, FIXTURE_READER, FIXTURE_ROLES, Fixture};
+use connetto_test_harness::{FIXTURE_READER, FIXTURE_ROLES, Fixture};
 use diesel::ExpressionMethods as _;
 use diesel_async::RunQueryDsl;
 use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
@@ -99,14 +99,12 @@ impl Judge {
     async fn new(fixture: &Fixture) -> Self {
         fixture.setup(&[CATALOG_DDL, POLICIES]).await;
         fixture.setup_roles(FIXTURE_ROLES).await;
-        let rules = connetto_test_harness::document_rules::<ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                CATALOG_DDL,
-                POLICIES,
-                FIXTURE_ROLES,
-                FIXTURE_READER,
-            ),
-        )
+        let rules = connetto_test_harness::document_rules(connetto_translate::Documents::new(
+            CATALOG_DDL,
+            POLICIES,
+            FIXTURE_ROLES,
+            FIXTURE_READER,
+        ))
         .expect("fixture rules");
         let watchers = WatcherContext::new(
             rules.catalog_arc().as_ref(),

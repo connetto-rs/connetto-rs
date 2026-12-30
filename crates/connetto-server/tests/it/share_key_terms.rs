@@ -156,9 +156,8 @@ async fn manager_reading(fixture: &Fixture, clock: &ExpiryClock, reads: TierLimi
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     );
-    let rules = connetto_test_harness::document_rules::<ConnettoDefaults>(documents)
-        .expect("membership rules");
-    let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents).expect("catalog");
+    let rules = connetto_test_harness::document_rules(documents).expect("membership rules");
+    let catalog = connetto_server::schema::catalog(documents).expect("catalog");
     let watchers = connetto_server::WatcherContext::new(
         rules.catalog_arc().as_ref(),
         connetto_core::KindRoles::default(),

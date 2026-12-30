@@ -23,15 +23,11 @@ mod app {
 
     connetto_server::connetto_schema! {
         pub struct UuidDefaults;
-
-        audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
     }
 
     pub struct AppSchema;
 
     impl ConnettoSchema for AppSchema {
-        type Audit = ConnettoAudit;
         type Push = ConnettoPush;
         type Bots = ConnettoBots;
         type Files = connetto_file_server::DefaultFileSchema;

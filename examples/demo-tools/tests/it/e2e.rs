@@ -19,11 +19,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use connetto_schema::account_events;
-use connetto_schema::authz_account_operation::AccountOperation;
+use diesel::QueryDsl as _;
 use diesel::sql_query;
 use diesel::sqlite::SqliteConnection;
 use diesel::{Connection, QueryableByName};
-use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
@@ -32,8 +31,8 @@ use tempfile::TempDir;
 use connetto_client::{ReplicaKey, cipher};
 use connetto_test_harness::server_fixture::{
     Authorization, NO_POLICIES, OWNED_PG_DDL, OWNED_POLICIES, PG_DDL, PG_SERIAL, QUERY,
-    artifact_file, audit_ops, exec, mint_refresh_token, mint_token, orders, reset_fixture,
-    served_major, signing_keys, with_user_url,
+    artifact_file, audit_ops, exec, mint_token, mint_tokens, orders, reset_fixture, served_major,
+    signing_keys, with_user_url,
 };
 use connetto_test_harness::{
     Fixture, MOCK_OAUTH_PROVIDER, MockOauth, PUBLICATION, SLOT, provision_cap_policies,
@@ -794,7 +793,6 @@ async fn e2e_rls_write_enforced_owned_lands_foreign_refused() {
     provision_cap_policies(&admin, OWNED_PG_DDL, OWNED_POLICIES).await;
     fixture.start_replication(&["owned"]).await;
     fixture.provision_auth_tables().await;
-    exec(&admin, "GRANT SELECT ON auth_events TO app_reader").await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;
@@ -1604,12 +1602,8 @@ async fn e2e_server_logs_json_to_stdout_with_the_connection_context() {
     );
 }
 
-/// A real logout against a real server leaves exactly one row saying so.
-///
-/// The two audit suites beside this one each attach their own collector, so
-/// they prove the parts and never the whole. This is the only test that
-/// exercises the startup shape check, the ready-made writer and the table
-/// together, through a process nobody handed a collector to.
+/// A real logout against a real server leaves the sign-in and the logout in
+/// `account_events`, through a process nobody handed a collector to.
 #[tokio::test]
 async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
@@ -1621,11 +1615,19 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
     let pool = Pool::builder().build(manager).await.expect("build pool");
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
+    let recorded = async || -> i64 {
+        account_events::table
+            .count()
+            .get_result(&mut pool.get().await.expect("owner connection"))
+            .await
+            .expect("count the account events")
+    };
+    let before_start = recorded().await;
 
     let auth_stack = build_auth_stack().await;
     let reader_url = with_user_url(&url, "app_reader", "app_reader");
     let authorization = Authorization::new(NO_POLICIES);
-    // The server refuses to start without the audit table, which
+    // The server refuses to start without `account_events`, which
     // start_server reports as an exit.
     let (_server, ports) =
         start_server(&auth_stack, Duration::from_secs(20), |ports, auth_pairs| {
@@ -1650,12 +1652,12 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
     let auth_base = ports.auth_base();
 
     assert_eq!(
-        audit_ops(&pool).await,
-        Vec::<String>::new(),
+        recorded().await,
+        before_start,
         "starting the server changes nobody's access, so it records nothing"
     );
 
-    let refresh_token = mint_refresh_token(&auth_base).await;
+    let (_, user, refresh_token) = mint_tokens(&auth_base, "e2e-user").await;
     let agent = reqwest::Client::new();
     let logout = agent
         .post(format!("{auth_base}/auth/logout"))
@@ -1666,27 +1668,12 @@ async fn e2e_a_real_logout_is_recorded_in_the_audit_table() {
         .expect("POST /auth/logout");
     assert!(logout.status().is_success(), "logout: {}", logout.status());
 
-    // The logout row is queued, so it lands shortly after the response. Core
-    // records the sign-in in its own `account_events` transaction.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut ops = audit_ops(&pool).await;
-    while !ops.iter().any(|op| op == "logged_out") && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        ops = audit_ops(&pool).await;
-    }
+    // Core records both in the transactions that sign in and revoke.
     assert_eq!(
-        ops,
-        vec!["logged_out".to_owned()],
-        "the logout leaves one row"
+        audit_ops(&pool, user).await,
+        ["logged_in", "logged_out"],
+        "a sign-in and its logout leave one row each, in order"
     );
-    let mut connection = pool.get().await.expect("owner connection");
-    let sign_ins: i64 = account_events::table
-        .filter(account_events::operation.eq(AccountOperation::LoggedIn))
-        .count()
-        .get_result(&mut connection)
-        .await
-        .expect("count core's sign-ins");
-    assert_eq!(sign_ins, 1, "core records the sign-in once");
 }
 
 /// Removes every artifact the content tests create, so each run starts from

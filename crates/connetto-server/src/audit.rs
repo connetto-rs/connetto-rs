@@ -1,4 +1,5 @@
-//! Account events stored through the deployment's audit schema.
+//! Account events connetto records on core's `account_events`, beside the
+//! sign-ins, session ends and bans core records itself.
 //!
 //! Synchronization events use [`SyncStore`] and the `connetto_sync_events` layer table.
 
@@ -6,286 +7,293 @@ mod sync;
 pub use sync::{SyncEvent, SyncHook, SyncOp, SyncStore, pg_sync_hook};
 
 use connetto_core::SessionId;
-use diesel::deserialize::{self, FromSql, FromSqlRow};
-use diesel::expression::AsExpression;
-use diesel::pg::{Pg, PgValue};
-use diesel::serialize::{self, IsNull, Output, ToSql};
-use diesel_async::AsyncPgConnection;
-use diesel_async::methods::ExecuteDsl;
+use connetto_core::auth::ShareLinkKey;
+use connetto_schema::account_events;
+use connetto_schema::account_events_model::{
+    AccountEvent, GetAccountEventOperation as _, GetAccountEventRowId as _,
+    GetAccountEventRowNamespaceId as _, GetAccountEventTableName as _,
+};
+use connetto_schema::authz_account_operation::AccountOperation;
+use connetto_schema::authz_account_operation::sql_types::AccountOperation as OperationSql;
+use diesel::Queryable;
+use diesel::pg::Pg;
+use diesel::sql_types::{BigInt, Nullable, Record, Text};
 use diesel_async::pooled_connection::bb8::Pool;
-use std::io::Write as _;
-use subql::backend::{Postgres, Value};
+use diesel_async::{AsyncConnection as _, AsyncPgConnection, RunQueryDsl as _};
+use futures_util::TryStreamExt as _;
+use rosetta_uuid::sql_types::Uuid as IdentifierSql;
 
-/// The Postgres enum type backing the `op` column.
-///
-/// A deployment creates it beside the table. Naming it here is what lets the
-/// column bind as its own type rather than as text.
-pub const AUTH_OP_TYPE: &str = "connetto_auth_op";
+use crate::authn::schema::identifier;
+use crate::capability::{ServiceRole, act_as};
 
-/// The Postgres enum type marker for [`AuthOp`].
-#[derive(diesel::SqlType, diesel::query_builder::QueryId)]
-#[diesel(postgres_type(name = "connetto_auth_op"))]
-pub struct AuthOpSql;
+/// The table a share link's account events name it in.
+const SHARE_LINKS: &str = "share_links";
 
-/// What changed about who can reach what.
-///
-/// **A login ending is three values rather than one.** Collapsed, the table
-/// cannot tell an ordinary logout from a stolen credential, which is the most
-/// valuable thing it reports, and the cause is known at the moment the row is
-/// written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, AsExpression, FromSqlRow)]
-#[diesel(sql_type = AuthOpSql)]
-pub enum AuthOp {
-    /// A sign-in created a session, the row naming the provider and issuer it
-    /// came through.
-    LoggedIn,
-    /// The caller ended their own login through the logout endpoint.
-    LoggedOut,
-    /// The embedding application revoked the login itself.
-    SessionRevoked,
-    /// The person ended one of their sessions from their list of signed-in
-    /// places.
-    EndedByOwner,
-    /// The person ended every one of their sessions.
-    EndedAll,
-    /// The person ended every one of their sessions but the current one.
-    EndedOthers,
-    /// A ban ended the session, one row per session of the banned identity
-    /// beside the ban's own row.
-    EndedByBan,
-    /// The theft defence saw a rotated-out refresh token presented and killed
-    /// the login.
-    TokenReplayed,
-    /// A share key was issued over one row.
-    CapabilityMinted,
-    /// A permission changed. Produced by the grant-change watcher (R7).
-    PermissionChange,
-    /// An identity was banned, on crossing an abuse threshold.
-    Banned,
-    /// A ban was lifted through [`BanStore::lift`](crate::ban::BanStore::lift),
-    /// which is the only thing that produces this. An expiry that merely lapses
-    /// leaves its row behind and no record.
-    BanLifted,
+/// What [`AccountEventStore`] needs of the login it connects as, which boot
+/// requires.
+pub const AUDITOR_ACCESS: crate::preflight::Artifact<'static> =
+    crate::preflight::Artifact::ServiceFunctions {
+        role: ServiceRole::AccountAuditor.name(),
+        functions: &[
+            "authz.record_account_event(authz.account_operation,uuid,uuid,uuid,uuid,uuid,uuid,uuid,\
+             text,uuid,uuid,uuid,uuid,text,text,text)",
+            "authz.account_events_for_session(uuid)",
+        ],
+    };
+
+#[diesel::expression::functions::declare_sql_function]
+extern "SQL" {
+    /// Append one account event, answering its identifier.
+    #[sql_name = "authz.record_account_event"]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "core's function takes every column of the row as its own parameter"
+    )]
+    fn record_account_event(
+        event_operation: OperationSql,
+        event_session: Nullable<IdentifierSql>,
+        event_user: Nullable<IdentifierSql>,
+        event_app_namespace: Nullable<IdentifierSql>,
+        event_app: Nullable<IdentifierSql>,
+        event_installation_namespace: Nullable<IdentifierSql>,
+        event_installation: Nullable<IdentifierSql>,
+        event_operator: Nullable<IdentifierSql>,
+        event_table: Nullable<Text>,
+        event_row_namespace: Nullable<IdentifierSql>,
+        event_row: Nullable<IdentifierSql>,
+        event_subject_namespace: Nullable<IdentifierSql>,
+        event_subject: Nullable<IdentifierSql>,
+        event_provider: Nullable<Text>,
+        event_issuer: Nullable<Text>,
+        event_reason: Nullable<Text>,
+    ) -> BigInt;
+    /// The account events of one session.
+    #[sql_name = "authz.account_events_for_session"]
+    fn account_events_for_session(target_session: IdentifierSql)
+    -> Record<account_events::SqlType>;
 }
 
-impl AuthOp {
-    /// The label this value carries in Postgres, and the one the enum type
-    /// declares.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::LoggedIn => "logged_in",
-            Self::LoggedOut => "logged_out",
-            Self::SessionRevoked => "session_revoked",
-            Self::EndedByOwner => "ended_by_owner",
-            Self::EndedAll => "ended_all",
-            Self::EndedOthers => "ended_others",
-            Self::EndedByBan => "ended_by_ban",
-            Self::TokenReplayed => "token_replayed",
-            Self::CapabilityMinted => "capability_minted",
-            Self::PermissionChange => "permission_change",
-            Self::Banned => "banned",
-            Self::BanLifted => "ban_lifted",
-        }
-    }
-}
-
-impl ToSql<AuthOpSql, Pg> for AuthOp {
-    fn to_sql<'b>(&'b self, out: &mut Output<'b, '_, Pg>) -> serialize::Result {
-        out.write_all(self.label().as_bytes())?;
-        Ok(IsNull::No)
-    }
-}
-
-impl FromSql<AuthOpSql, Pg> for AuthOp {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        match bytes.as_bytes() {
-            b"logged_in" => Ok(Self::LoggedIn),
-            b"logged_out" => Ok(Self::LoggedOut),
-            b"session_revoked" => Ok(Self::SessionRevoked),
-            b"ended_by_owner" => Ok(Self::EndedByOwner),
-            b"ended_all" => Ok(Self::EndedAll),
-            b"ended_others" => Ok(Self::EndedOthers),
-            b"ended_by_ban" => Ok(Self::EndedByBan),
-            b"token_replayed" => Ok(Self::TokenReplayed),
-            b"capability_minted" => Ok(Self::CapabilityMinted),
-            b"permission_change" => Ok(Self::PermissionChange),
-            b"banned" => Ok(Self::Banned),
-            b"ban_lifted" => Ok(Self::BanLifted),
-            other => Err(format!(
-                "unrecognised connetto_auth_op label {:?}",
-                String::from_utf8_lossy(other)
-            )
-            .into()),
-        }
-    }
-}
-
-/// One thing that changed about who can reach what.
-///
-/// `at` is not carried: the column defaults to `now()`, so the database clock
-/// decides rather than whichever process happened to emit.
-#[derive(Debug, Clone)]
+/// One account event connetto records.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthEvent {
-    /// The session the change concerns.
-    pub session: Option<SessionId>,
-    /// Who it concerns, absent when the caller has no identity.
-    pub user_id: Option<rosetta_uuid::Uuid>,
-    /// What changed.
-    pub op: AuthOp,
-    /// The table a share key names, absent for everything else.
-    pub table_name: Option<String>,
-    /// The row a share key names, as the typed key values connetto observed on
-    /// it, absent for everything else.
-    ///
-    /// **Not encoded here, deliberately.** connetto does not know what type the
-    /// application stores a row key as, and it is not connetto's to decide: it
-    /// is almost always a distributed id such as a UUID. So the values travel
-    /// as they were read and
-    /// [`ConnettoAuditSchema::row_key`] maps them to the column.
-    pub pk: Option<Vec<Value<Postgres>>>,
-    /// The configured provider a sign-in came through, absent for everything
-    /// else.
-    pub provider: Option<String>,
-    /// The issuer a sign-in's identity was verified from, absent for
-    /// everything else.
-    pub issuer: Option<String>,
-    /// The key a share mint issued, as its grant row names it, absent for
-    /// everything else.
-    pub subject: Option<String>,
+    session: SessionId,
+    user: Option<rosetta_uuid::Uuid>,
+    kind: EventKind,
+}
+
+/// What an [`AuthEvent`] records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EventKind {
+    /// A share link was certified, named as the event's row.
+    CapabilityMinted(ShareLinkKey),
+    /// A change to a permission table resent a subscription, named by the
+    /// table.
+    PermissionChange(String),
 }
 
 impl AuthEvent {
-    /// An event naming no row, which is every kind except a share mint.
+    /// `session` of `user` was handed a token for `link`.
     #[must_use]
-    pub const fn new(session: SessionId, user_id: Option<rosetta_uuid::Uuid>, op: AuthOp) -> Self {
+    pub const fn capability_minted(
+        session: SessionId,
+        user: Option<rosetta_uuid::Uuid>,
+        link: ShareLinkKey,
+    ) -> Self {
         Self {
-            session: Some(session),
-            user_id,
-            op,
-            table_name: None,
-            pk: None,
-            provider: None,
-            issuer: None,
-            subject: None,
+            session,
+            user,
+            kind: EventKind::CapabilityMinted(link),
         }
     }
 
-    /// Name the row this event concerns.
+    /// A change to `table` resent a subscription of `session` of `user`.
     #[must_use]
-    pub fn about_row(mut self, table_name: impl Into<String>, pk: Vec<Value<Postgres>>) -> Self {
-        self.table_name = Some(table_name.into());
-        self.pk = Some(pk);
-        self
+    pub fn permission_change(
+        session: SessionId,
+        user: Option<rosetta_uuid::Uuid>,
+        table: impl Into<String>,
+    ) -> Self {
+        Self {
+            session,
+            user,
+            kind: EventKind::PermissionChange(table.into()),
+        }
     }
 
-    /// Name the provider and issuer a sign-in came through, the shape a login
-    /// row carries.
-    #[must_use]
-    pub fn about_login(mut self, provider: impl Into<String>, issuer: impl Into<String>) -> Self {
-        self.provider = Some(provider.into());
-        self.issuer = Some(issuer.into());
-        self
-    }
-
-    /// Name the key a share mint issued, as the grant row the application
-    /// writes names it.
-    #[must_use]
-    pub fn about_key(mut self, subject: impl Into<String>) -> Self {
-        self.subject = Some(subject.into());
-        self
+    /// The operation's label in `authz.account_operation`.
+    const fn label(&self) -> &'static str {
+        match self.kind {
+            EventKind::CapabilityMinted(_) => "capability_minted",
+            EventKind::PermissionChange(_) => "permission_change",
+        }
     }
 }
 
-/// One share key a session minted, read back from its `capability_minted`
-/// row.
+/// One share link a session was handed a token for, read back from its
+/// `capability_minted` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintedKey {
-    /// The session that minted it.
+    /// The session that was handed the token.
     pub session: SessionId,
-    /// The key, as the application's grant row names it.
-    pub subject: String,
+    /// The share link.
+    pub link: ShareLinkKey,
 }
 
-/// The deployment's audit catalog, insertion and authorized reads.
-pub trait ConnettoAuditSchema: Send + Sync + 'static {
-    /// The tables this member reads and writes, by name, which startup
-    /// requires to exist (R98 decision 5).
-    const TABLES: &'static [&'static str];
+/// Records connetto's account events through `authz.record_account_event`
+/// as `account_auditor`, and reads them back.
+pub struct AccountEventStore;
 
-    /// The audit enum and table declarations used by the server catalog.
-    const CATALOG_DDL: &'static str;
-
-    /// The type this table stores a shared row's key as.
-    type RowKey: core::fmt::Debug + Clone + Send + Sync + 'static;
-
-    /// The whole `INSERT INTO auth_events ...` statement, laundered as one
-    /// executable value, because the diesel trait solver cannot name an insert
-    /// statement type generically.
-    type Insert: ExecuteDsl<AsyncPgConnection> + Send;
-
-    /// Map the key values connetto read off the row to the stored type.
+impl AccountEventStore {
+    /// Append `event` on a connection from `pool`, answering its identifier.
     ///
-    /// `None` when the shape does not fit, which writes no key rather than a
-    /// wrong one. connetto reads a row's key as a list of typed values and
-    /// cannot know which of them the application keys on, so this is where that
-    /// knowledge lives.
-    fn row_key(values: &[Value<Postgres>]) -> Option<Self::RowKey>;
+    /// # Errors
+    ///
+    /// [`AuditWriteError::Connection`] when the pool hands no connection, and
+    /// [`AuditWriteError::Insert`] when the role switch or the function
+    /// fails.
+    pub async fn record(
+        pool: &Pool<AsyncPgConnection>,
+        event: &AuthEvent,
+    ) -> Result<i64, AuditWriteError> {
+        let mut connection = pool.get().await.map_err(AuditWriteError::Connection)?;
+        Self::insert(&mut connection, event)
+            .await
+            .map_err(AuditWriteError::Insert)
+    }
 
-    /// Build the insert for one event.
-    fn audit_insert(event: AuthEvent) -> Self::Insert;
+    /// Append `event` in its own transaction on `connection`, answering its
+    /// identifier.
+    ///
+    /// # Errors
+    ///
+    /// When the role switch or the function fails.
+    pub async fn insert(
+        connection: &mut AsyncPgConnection,
+        event: &AuthEvent,
+    ) -> diesel::QueryResult<i64> {
+        let (operation, table, row) = match &event.kind {
+            EventKind::CapabilityMinted(link) => {
+                (AccountOperation::CapabilityMinted, SHARE_LINKS, Some(*link))
+            }
+            EventKind::PermissionChange(table) => {
+                (AccountOperation::PermissionChange, table.as_str(), None)
+            }
+        };
+        let none = None::<rosetta_uuid::Uuid>;
+        connection
+            .transaction(async |connection| {
+                act_as(connection, ServiceRole::AccountAuditor).await?;
+                diesel::select(record_account_event(
+                    operation,
+                    Some(identifier(event.session)),
+                    event.user,
+                    none,
+                    none,
+                    none,
+                    none,
+                    none,
+                    Some(table),
+                    row.map(|link| link.namespace_id),
+                    row.map(|link| link.id),
+                    none,
+                    none,
+                    None::<&str>,
+                    None::<&str>,
+                    None::<&str>,
+                ))
+                .get_result(connection)
+                .await
+            })
+            .await
+    }
 
-    /// The keys `sessions` minted, from their `capability_minted` rows.
-    fn minted_by(
-        conn: &mut AsyncPgConnection,
-        sessions: Vec<SessionId>,
-    ) -> crate::authn::schema::Statement<'_, Vec<MintedKey>>;
+    /// The share links `sessions` were handed tokens for, in session order.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditWriteError::Connection`] when the pool hands no connection, and
+    /// [`AuditWriteError::Insert`] when the role switch or a read fails.
+    pub async fn minted_by(
+        pool: &Pool<AsyncPgConnection>,
+        sessions: &[SessionId],
+    ) -> Result<Vec<MintedKey>, AuditWriteError> {
+        let mut connection = pool.get().await.map_err(AuditWriteError::Connection)?;
+        connection
+            .transaction(async |connection| {
+                act_as(connection, ServiceRole::AccountAuditor).await?;
+                let mut minted = Vec::new();
+                for session in sessions {
+                    let rows = diesel::select(account_events_for_session(identifier(*session)))
+                        .load_stream::<<AccountEvent as Queryable<account_events::SqlType, Pg>>::Row>(
+                            connection,
+                        )
+                        .await?
+                        .and_then(async |row| {
+                            crate::authn::schema::model::<account_events::SqlType, AccountEvent>(row)
+                        })
+                        .try_collect::<Vec<_>>()
+                        .await?;
+                    minted.extend(
+                        rows.iter()
+                            .filter(|row| {
+                                *row.operation() == AccountOperation::CapabilityMinted
+                                    && row.table_name().as_deref() == Some(SHARE_LINKS)
+                            })
+                            .filter_map(|row| {
+                                Some(MintedKey {
+                                    session: *session,
+                                    link: ShareLinkKey {
+                                        namespace_id: (*row.row_namespace_id())?,
+                                        id: (*row.row_id())?,
+                                    },
+                                })
+                            }),
+                    );
+                }
+                Ok(minted)
+            })
+            .await
+            .map_err(AuditWriteError::Insert)
+    }
 }
 
-/// Records one change to who can reach what.
+/// Records one account event.
 ///
 /// Fired synchronously by the producer, so an implementation that writes to a
 /// database must move the write onto a spawned task rather than blocking the
 /// caller. `08-authorization.md` requires audit writing to stay off the
 /// synchronous hot path, and [`pg_audit_hook`] is the ready-made implementation
-/// that obeys it. Same shape and same wiring point as
-/// [`SessionRevocationHook`](crate::authn::service::SessionRevocationHook),
-/// which is why it is a callback rather than the schema trait itself: the trait
-/// carries an associated statement type and so cannot be a trait object.
+/// that obeys it.
 pub type AuditHook = std::sync::Arc<dyn Fn(AuthEvent) + Send + Sync>;
 
-/// An [`AuditHook`] that appends through the deployment's audit table, `D`'s
-/// [`Audit`] member, on the given pool.
+/// An [`AuditHook`] that appends through [`AccountEventStore`] on the given
+/// pool.
 ///
 /// The hook only queues the event, so the producer is never delayed, and one
 /// writer task drains the queue, so the rows land in the order the hook
 /// received them and the database clock stamps them in that order. Every
 /// producer sharing the hook shares that order. The writer waits for a
 /// connection rather than dropping a row it could not get one for, since a
-/// later row would otherwise land ahead of it. An insert that fails is logged
-/// and dropped rather than propagated: losing an audit row must not fail the
-/// logout, revocation or mint that produced it, nor stall the rows behind it.
+/// later row would otherwise land ahead of it. A row that cannot be written
+/// is logged and dropped rather than propagated, so it never stalls the rows
+/// behind it.
 ///
 /// # Panics
 ///
 /// When called outside a Tokio runtime, which the writer task runs on.
-///
-/// [`Audit`]: crate::schema::ConnettoSchema::Audit
-pub fn pg_audit_hook<D>(pool: Pool<AsyncPgConnection>) -> AuditHook
-where
-    D: crate::schema::ConnettoSchema,
-{
+#[must_use]
+pub fn pg_audit_hook(pool: Pool<AsyncPgConnection>) -> AuditHook {
     let (queue, events) = tokio::sync::mpsc::unbounded_channel();
     // The writer's warnings carry the span the hook was made under, as every
     // task the server spawns for a caller does.
     tokio::spawn(tracing::Instrument::instrument(
-        write_in_order::<D>(pool, events),
+        write_in_order(pool, events),
         tracing::Span::current(),
     ));
     std::sync::Arc::new(move |event: AuthEvent| {
-        let op = event.op;
+        let op = event.label();
         if queue.send(event).is_err() {
-            tracing::warn!(op = op.label(), "audit row dropped, the writer has stopped");
+            tracing::warn!(op, "audit row dropped, the writer has stopped");
         }
     })
 }
@@ -294,27 +302,25 @@ where
 /// hand out a connection.
 const CONNECTION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Drain `events` into the audit table one row at a time, in queue order,
+/// Drain `events` into `account_events` one row at a time, in queue order,
 /// until every hook feeding the queue is gone.
-async fn write_in_order<D>(
+async fn write_in_order(
     pool: Pool<AsyncPgConnection>,
     mut events: tokio::sync::mpsc::UnboundedReceiver<AuthEvent>,
-) where
-    D: crate::schema::ConnettoSchema,
-{
+) {
     while let Some(event) = events.recv().await {
-        let op = event.op;
-        let mut conn = loop {
+        let op = event.label();
+        let mut connection = loop {
             match pool.get().await {
-                Ok(conn) => break conn,
+                Ok(connection) => break connection,
                 Err(error) => {
-                    tracing::warn!(%error, op = op.label(), "audit row waiting for a connection");
+                    tracing::warn!(%error, op, "audit row waiting for a connection");
                     tokio::time::sleep(CONNECTION_RETRY).await;
                 }
             }
         };
-        if let Err(error) = ExecuteDsl::execute(D::Audit::audit_insert(event), &mut conn).await {
-            tracing::warn!(%error, op = op.label(), "audit row dropped, insert failed");
+        if let Err(error) = AccountEventStore::insert(&mut connection, &event).await {
+            tracing::warn!(%error, op, "audit row dropped, insert failed");
         }
     }
 }
@@ -328,183 +334,4 @@ pub enum AuditWriteError {
     /// The insert failed.
     #[error("the audit row could not be inserted")]
     Insert(#[source] diesel::result::Error),
-}
-
-/// Returns reference audit declarations or idempotent provisioning SQL.
-#[macro_export]
-macro_rules! connetto_audit_ddl {
-    ($pk:literal) => {
-        $crate::connetto_audit_ddl!(@ddl $pk, "", "", "", "")
-    };
-    (provision, $pk:literal) => {
-        $crate::connetto_audit_ddl!(
-            @ddl $pk,
-            "DO $$ BEGIN ",
-            " EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
-            "IF NOT EXISTS ",
-            ""
-        )
-    };
-    (@ddl $pk:literal, $before:literal, $after:literal, $guard:literal, $upgrade:literal) => {
-        concat!(
-            $before,
-            "CREATE TYPE connetto_auth_op AS ENUM (",
-            "'logged_in', 'logged_out', 'session_revoked', 'token_replayed', ",
-            "'ended_by_owner', 'ended_all', 'ended_others', 'ended_by_ban', ",
-            "'capability_minted', 'permission_change', 'banned', 'ban_lifted');",
-            $after,
-            $upgrade,
-            " CREATE TABLE ", $guard, "auth_events (",
-            "at TIMESTAMPTZ NOT NULL DEFAULT now(), ",
-            "session UUID, ",
-            "user_id UUID, ",
-            "op connetto_auth_op NOT NULL, ",
-            "table_name TEXT, ",
-            "pk ", $pk, ", ",
-            "subject TEXT, ",
-            "provider TEXT, ",
-            "issuer TEXT);"
-        )
-    };
-}
-
-/// Generate the audit table with the application's shared row key type.
-///
-/// A convenience default only: the table is the deployment's to define however
-/// it likes, and [`ConnettoAuditSchema`] is the real contract, implementable by
-/// hand against any table. The reference SQL, including the
-/// `connetto_auth_op` enum this depends on, is in
-/// `docs/architecture/08-authorization.md`.
-///
-/// The default `row_key` accepts a single-column UUID key, which is what a
-/// distributed id almost always is, and writes no key for anything else rather
-/// than a wrong one. A composite or non-UUID key implements the trait by hand.
-///
-/// Invoked at module scope, it emits the `auth_events` `diesel::table!` module,
-/// an insertable row struct, and a unit struct `ConnettoAudit` implementing the
-/// trait. The caller needs `diesel` in scope.
-///
-/// ```
-/// connetto_server::connetto_audit_table!(
-///     uuid::Uuid, diesel::sql_types::Uuid,
-///     connetto_server::connetto_audit_ddl!("UUID"),
-/// );
-/// ```
-#[doc(hidden)]
-#[macro_export]
-macro_rules! connetto_audit_table {
-    ($pk:ty, $pk_sql:ty, $ddl:expr $(,)?) => {
-        diesel::table! {
-            /// The durable record of changes to who can reach what. Holds state
-            /// changes only: denials go to structured logging.
-            auth_events (at, op) {
-                /// When it happened, defaulted by the column so one clock
-                /// decides rather than whichever process emitted.
-                at -> diesel::sql_types::Timestamptz,
-                /// The session the account event concerns.
-                session -> diesel::sql_types::Nullable<diesel::sql_types::Uuid>,
-                /// Who it concerns, absent when the caller has no identity.
-                user_id -> diesel::sql_types::Nullable<$crate::rosetta_uuid::sql_types::Uuid>,
-                /// What changed, as a closed set both ends agree on.
-                op -> $crate::audit::AuthOpSql,
-                /// The table a share key names, absent for everything else.
-                table_name -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-                /// The row a share key names, absent for everything else.
-                pk -> diesel::sql_types::Nullable<$pk_sql>,
-                /// The key a share mint issued.
-                subject -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-                /// The configured provider a sign-in came through.
-                provider -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-                /// The issuer a sign-in's identity was verified from.
-                issuer -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-            }
-        }
-
-        /// Insertable audit row for [`ConnettoAudit`]. `at` is omitted so the
-        /// column default decides, keeping one clock.
-        #[derive(diesel::Insertable)]
-        #[diesel(table_name = auth_events)]
-        pub struct ConnettoNewAuthEvent {
-            session: Option<$crate::SessionId>,
-            user_id: Option<$crate::rosetta_uuid::Uuid>,
-            op: $crate::audit::AuthOp,
-            table_name: Option<String>,
-            pk: Option<$pk>,
-            provider: Option<String>,
-            issuer: Option<String>,
-            subject: Option<String>,
-        }
-
-        /// The default audit schema.
-        #[derive(Debug, Clone, Copy, Default)]
-        pub struct ConnettoAudit;
-
-        impl $crate::audit::ConnettoAuditSchema for ConnettoAudit {
-            const TABLES: &'static [&'static str] = &["auth_events"];
-            const CATALOG_DDL: &'static str = $ddl;
-            type RowKey = $pk;
-            type Insert = diesel::query_builder::InsertStatement<
-                auth_events::table,
-                <ConnettoNewAuthEvent as diesel::Insertable<auth_events::table>>::Values,
-            >;
-
-            fn row_key(
-                values: &[subql::backend::Value<subql::backend::Postgres>],
-            ) -> Option<Self::RowKey> {
-                match values {
-                    [subql::backend::Value::Uuid(id)] => {
-                        Some(<$pk>::from($crate::rosetta_uuid::Uuid::from(id.as_bytes())))
-                    }
-                    _ => None,
-                }
-            }
-
-            fn audit_insert(event: $crate::audit::AuthEvent) -> Self::Insert {
-                let pk = event.pk.as_deref().and_then(Self::row_key);
-                diesel::insert_into(auth_events::table).values(ConnettoNewAuthEvent {
-                    session: event.session,
-                    user_id: event.user_id,
-                    op: event.op,
-                    table_name: event.table_name,
-                    pk,
-                    provider: event.provider,
-                    issuer: event.issuer,
-                    subject: event.subject,
-                })
-            }
-
-            fn minted_by(
-                conn: &mut diesel_async::AsyncPgConnection,
-                sessions: Vec<$crate::SessionId>,
-            ) -> $crate::authn::schema::Statement<'_, Vec<$crate::audit::MintedKey>> {
-                Box::pin(async move {
-                    use diesel::BoolExpressionMethods as _;
-                    use diesel::ExpressionMethods as _;
-                    let rows: Vec<(Option<$crate::SessionId>, Option<String>)> =
-                        diesel_async::RunQueryDsl::load(
-                            diesel::QueryDsl::select(
-                                diesel::QueryDsl::filter(
-                                    auth_events::table,
-                                    auth_events::session.eq_any(sessions).and(
-                                        auth_events::op.eq($crate::audit::AuthOp::CapabilityMinted),
-                                    ),
-                                ),
-                                (auth_events::session, auth_events::subject),
-                            ),
-                            conn,
-                        )
-                        .await?;
-                    Ok(rows
-                        .into_iter()
-                        .filter_map(|(session, subject)| {
-                            Some($crate::audit::MintedKey {
-                                session: session?,
-                                subject: subject?,
-                            })
-                        })
-                        .collect())
-                })
-            }
-        }
-    };
 }

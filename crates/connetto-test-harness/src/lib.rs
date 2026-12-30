@@ -811,14 +811,6 @@ pub async fn drop_slot(pool: &Pool<AsyncPgConnection>) {
     panic!("replication slot {SLOT} could not be dropped");
 }
 
-/// Apply after connetto-schema's layer declares `connetto_settle_path`.
-pub const AUDIT_DDL: &str = connetto_server::connetto_audit_ddl!(provision, "UUID");
-
-/// Create the reference audit enum and table if missing, as admin.
-pub async fn provision_audit(pool: &Pool<AsyncPgConnection>) {
-    exec(pool, AUDIT_DDL).await;
-}
-
 /// The bot registry tables required by every server.
 pub const BOTS_DDL: &str = connetto_server::defaults::BOTS_DDL;
 
@@ -968,12 +960,6 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
         .iter()
         .copied()
         .chain(connetto_core::bots::REGISTRY_TABLES.iter().copied())
-        .chain(
-            <connetto_server::defaults::ConnettoAudit as
-                connetto_server::audit::ConnettoAuditSchema>::TABLES
-                .iter()
-                .copied(),
-        )
     {
         if table != connetto_server::epoch::POLICY_CHANGES_TABLE && !published.contains(&table) {
             published.push(table);
@@ -1085,7 +1071,6 @@ impl Fixture {
     ) -> Self {
         let admin = pool_when_ready(&admin_url).await;
         standard_schema::provision(&admin).await;
-        provision_audit(&admin).await;
         provision_bot_tables(&admin).await;
         Self {
             admin_url,
@@ -1425,7 +1410,7 @@ impl HarnessAuth {
         documents: connetto_translate::Documents<'_>,
         pool: Pool<AsyncPgConnection>,
     ) -> Self {
-        let rules = document_rules::<ConnettoDefaults>(documents)
+        let rules = document_rules(documents)
             .expect("the fixture documents resolve to a policy generation");
         Self::shipped(
             connetto_server::Authorization::new(&rules, pool).expect("the fixture authorization"),
@@ -1878,10 +1863,10 @@ impl Server {
 /// # Panics
 ///
 /// As [`catalog`].
-pub fn document_rules<D: connetto_server::schema::ConnettoSchema>(
+pub fn document_rules(
     documents: connetto_translate::Documents<'_>,
 ) -> Result<connetto_server::rules::Rules, connetto_server::rules::SetupError> {
-    let ddl = connetto_server::schema::catalog::<D>(documents)
+    let ddl = connetto_server::schema::catalog(documents)
         .map_err(|error| connetto_server::rules::SetupError::Catalog(error.to_string()))?;
     let catalog = catalog(&ddl);
     connetto_server::rules::Rules::of(
@@ -1896,7 +1881,7 @@ pub fn document_rules<D: connetto_server::schema::ConnettoSchema>(
 /// The default deployment's complete server catalog.
 #[must_use]
 pub fn engine_ddl(pg_ddl: &str) -> String {
-    connetto_server::schema::engine_ddl::<ConnettoDefaults>(pg_ddl)
+    connetto_server::schema::engine_ddl(pg_ddl)
 }
 
 /// Wire a harness server: build the materializer, write target, and re-execution
@@ -1943,17 +1928,15 @@ pub async fn spawn_server(
         Box::pin(start_replication_on(&admin_pool, &table_refs)).await;
     }
     let engine_connector = PgReadConnector::with_session_setup(connector_pool.clone());
-    let materializer_ddl =
-        connetto_server::schema::catalog::<ConnettoDefaults>(connetto_translate::Documents::new(
-            &pg_ddl,
-            policies.as_deref().unwrap_or_default(),
-            &roles,
-            &reader,
-        ))
-        .expect("fixture materializer catalog");
+    let materializer_ddl = connetto_server::schema::catalog(connetto_translate::Documents::new(
+        &pg_ddl,
+        policies.as_deref().unwrap_or_default(),
+        &roles,
+        &reader,
+    ))
+    .expect("fixture materializer catalog");
     let served = catalog(&materializer_ddl);
     let mut materializer_builder = Materializer::builder(Arc::clone(&served))
-        .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
         .with_write_catalog(writable)
         .with_read_connector(engine_connector)
         .with_policy_reach(Arc::new(auth.clone()));

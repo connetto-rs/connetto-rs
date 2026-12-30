@@ -194,23 +194,23 @@ Snapshots use the reader pool too, so a database outage can prevent snapshot rea
 
 ## Audit
 
-High-volume denials, connection events and per-row visibility questions go to structured logging. Account events, including permission changes and session invalidations, are persisted to `auth_events`.
+High-volume denials, connection events and per-row visibility questions go to structured logging. Account events, including permission changes and session ends, are persisted to core's `account_events`.
 
 A refused subscription goes the same way. Every refusal carries the one fixed detail [`connetto_core::messages::error::SUBSCRIPTION_REFUSED`], on the server and through the relay, and no frame precedes it, because a frame sequence that varied with the cause would disclose what the fixed text stops disclosing. The cause is logged at `warn` inside the connection context. The kind privilege refusal under [Read authorization](#read-authorization) is the one exception.
 
-The table is a deployment-facing schema contract. [`connetto_server::audit::ConnettoAuditSchema`] supplies its typed operations and `CATALOG_DDL`, and the deployment's `ConnettoSchema::Audit` names that implementation. `connetto_schema!` requires an `audit_ddl` expression describing the deployment's actual audit tables. Their declarations belong only to the server catalog, outside application cap policies and client schema generation.
+Core records sign-ins, bans and every session end with its cause in the transaction that makes the change. connetto records the rest, a minted share link and a permission change that resent a subscription, through `authz.record_account_event` as `account_auditor`, which [`connetto_server::audit::AccountEventStore`] calls. Boot requires the table and probes that the owner login can act as `account_auditor` and execute the functions the store calls. connetto no longer reads or writes `auth_events`, and rows a deployment already has there stay the deployment's.
 
-`AuthOp` covers account operations stored in `auth_events`. `SyncOp` covers `write_forked`, `write_redelivered`, `write_couriered`, `data_downloaded`, `data_erased` and `content_carried`, stored through `SyncStore` in the layer's `connetto_sync_events`. Each synchronization store transaction uses `connetto_sync_service` on the owner pool.
+[`connetto_server::audit::AuthEvent`] has one constructor per operation connetto records. `SyncOp` covers `write_forked`, `write_redelivered`, `write_couriered`, `data_downloaded`, `data_erased` and `content_carried`, stored through `SyncStore` in the layer's `connetto_sync_events`. Each synchronization store transaction uses `connetto_sync_service` on the owner pool.
 
-Both event tables use nullable `UUID` account identifiers. Account events name shared rows through `table_name` and `pk`, and minted keys through `subject`. Synchronization events name writers through `writer_id` and `seq`, deliveries through `path` and `other_path`, and couriers through `courier_user_id`.
+Both event tables use nullable `UUID` account identifiers. A mint names its link as the affected row, `table_name` `share_links` with the link's namespace and id, and a permission change names only the changed table. Synchronization events name writers through `writer_id` and `seq`, deliveries through `path` and `other_path`, and couriers through `courier_user_id`.
 
 `file_id` and `query_list_hash` are 32-byte values, and `archive_size` counts downloaded bytes. Data requests record either `session_id` or `operator_id`, never both. `DataRequester::Operator` takes the operator's `rosetta_uuid::Uuid`.
 
 Recording is always on. Ending a person's sessions answers the share keys those sessions minted, read back from their `capability_minted` rows, so a deployment without the table could miss an intruder's keys without anyone noticing. The reference binary has no switch for it and the mint takes its audit hook, so no mint goes unrecorded.
 
-The account and synchronization hooks each queue events for an ordered writer task. Failures are logged without failing the originating operation. Downloads and erasures await their synchronization records and fail when those records cannot be written.
+The account and synchronization hooks each queue events for an ordered writer task. Failures are logged without failing the originating operation. A mint, downloads and erasures await their records and fail when those records cannot be written, so no token goes out unrecorded.
 
-`SyncStore::courier_receipts` returns distinct requested sequences whose `write_couriered` rows name the authenticated viewer as author or courier. Its private subscription observes `writer_id` and `seq` through `subql`. Client subscriptions to account and synchronization event tables are refused. The layer publishes synchronization events with `REPLICA IDENTITY FULL`, while deployments publish their account audit tables and grant their computed-reader role unfiltered access.
+`SyncStore::courier_receipts` returns distinct requested sequences whose `write_couriered` rows name the authenticated viewer as author or courier. Its private subscription observes `writer_id` and `seq` through `subql`. Client subscriptions to account and synchronization event tables are refused. The layer publishes synchronization events with `REPLICA IDENTITY FULL`. A person reads their own account events under core's `account_events_own_select`.
 
 ## Cost on the change path
 

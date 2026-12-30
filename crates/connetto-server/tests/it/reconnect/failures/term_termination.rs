@@ -78,16 +78,13 @@ async fn term_manager(
     fixture: &Fixture,
 ) -> (Arc<TermManager>, Arc<Mutex<Script>>, Vec<PgChangeEvent>) {
     let ddl = format!("{PG_DDL} {MEMBER_DDL}");
-    let rules =
-        connetto_test_harness::document_rules::<connetto_server::defaults::ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                &ddl,
-                POLICIES,
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
-        .expect("membership rules");
+    let rules = connetto_test_harness::document_rules(connetto_translate::Documents::new(
+        &ddl,
+        POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
+    .expect("membership rules");
     let catalog = format!("{ddl} {POLICIES} {}", connetto_test_harness::FIXTURE_ROLES);
     let parsed = connetto_test_harness::catalog(&catalog);
     let watchers = connetto_server::WatcherContext::new(

@@ -356,9 +356,7 @@ pub async fn seed_photo_share(fixture: &Fixture, keys: &KeyDir) -> Result<PhotoS
         std::sync::Arc::new(authority),
         reader,
         &config,
-        connetto_server::audit::pg_audit_hook::<connetto_server::defaults::ConnettoDefaults>(
-            fixture.admin().clone(),
-        ),
+        fixture.admin().clone(),
     );
     let session_id = connetto_core::SessionId::from_token_hash("demo-share-issuer");
     let mut principal = Principal::unidentified(session_id);

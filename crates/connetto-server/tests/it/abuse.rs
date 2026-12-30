@@ -37,8 +37,6 @@ use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_schema::authz_account_operation::AccountOperation;
 use connetto_schema::{account_events, platform_user_blocks};
-use connetto_server::audit::{AUTH_OP_TYPE, AuthOp, pg_audit_hook};
-use connetto_server::defaults::auth_events;
 use connetto_server::{
     AbuseConfig, AbuseLimits, BanFuture, BannedSessions, ConnectionLimits, Crossing, Enforcement,
     EnforcementFuture, EnforcementPolicy, LoopbackTransport, ManagerBuilder, Materializer, NewBan,
@@ -152,18 +150,7 @@ fn limits(person: u32, connection: u32) -> AbuseConfig {
         .expect("the thresholds a test names are valid")
 }
 
-/// Create the deployment-owned audit table, which connetto emits no DDL for.
-async fn reset_tables(fixture: &Fixture) {
-    for statement in [
-        "DROP TABLE IF EXISTS auth_events".to_owned(),
-        format!("DROP TYPE IF EXISTS {AUTH_OP_TYPE}"),
-        connetto_test_harness::AUDIT_DDL.to_owned(),
-    ] {
-        fixture.exec(&statement).await;
-    }
-}
-
-/// A guard wired to the real ban list and audit sink on the owner pool.
+/// A guard wired to the real ban list on the owner pool.
 fn guard(
     fixture: &Fixture,
     abuse: AbuseConfig,
@@ -185,9 +172,7 @@ fn throttled_guard(
     if let Some(policy) = policy {
         built = built.with_enforcement(policy);
     }
-    let built = Arc::new(built);
-    built.set_audit_hook(pg_audit_hook::<ConnettoDefaults>(fixture.admin().clone()));
-    built
+    Arc::new(built)
 }
 
 /// A manager over `auth`, with the close hook pointing back at it so a ban ends
@@ -407,34 +392,25 @@ async fn await_ban(pool: &Pool<AsyncPgConnection>, user: &str) -> BlockRow {
     }
 }
 
-/// How many `account_events` rows carry `operation`.
-async fn recorded(pool: &Pool<AsyncPgConnection>, operation: AccountOperation) -> i64 {
+/// Every operation `account_events` holds for the fixture identity `name`, in
+/// order.
+async fn recorded(pool: &Pool<AsyncPgConnection>, name: &str) -> Vec<AccountOperation> {
     let mut conn = pool.get().await.expect("owner connection");
     account_events::table
-        .filter(account_events::operation.eq(operation))
-        .count()
-        .get_result(&mut conn)
+        .filter(account_events::user_id.eq(connetto_test_harness::ids::user(name)))
+        .order(account_events::id)
+        .select(account_events::operation)
+        .load(&mut conn)
         .await
-        .expect("count the recorded events")
+        .expect("read the recorded events")
 }
 
-/// How many `auth_events` rows connetto itself recorded carrying `op`.
-async fn recorded_by_connetto(pool: &Pool<AsyncPgConnection>, op: AuthOp) -> i64 {
-    let mut conn = pool.get().await.expect("owner connection");
-    auth_events::table
-        .filter(auth_events::op.eq(op))
-        .count()
-        .get_result(&mut conn)
-        .await
-        .expect("count connetto's events")
-}
-
-/// Wait for one `account_events` row carrying `operation`, since the write is
-/// spawned.
-async fn await_recorded(pool: &Pool<AsyncPgConnection>, operation: AccountOperation) {
+/// Wait for an `account_events` row of `name` carrying `operation`, since the
+/// ban is imposed on a spawned task.
+async fn await_recorded(pool: &Pool<AsyncPgConnection>, name: &str, operation: AccountOperation) {
     let deadline = tokio::time::Instant::now() + SETTLE;
     loop {
-        if recorded(pool, operation).await > 0 {
+        if recorded(pool, name).await.contains(&operation) {
             return;
         }
         assert!(
@@ -464,7 +440,6 @@ async fn expect_dropped(live: Live) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
@@ -489,7 +464,7 @@ async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
         expires_at.is_none(),
         "connetto proposes a permanent ban and nothing overrode it"
     );
-    await_recorded(fixture.admin(), AccountOperation::Banned).await;
+    await_recorded(fixture.admin(), "alice", AccountOperation::Banned).await;
 
     // The live connection ends, telling the caller nothing that distinguishes a
     // ban from any other close.
@@ -520,9 +495,9 @@ async fn a_crossed_threshold_bans_the_person_and_refuses_the_next_handshake() {
         "a ban names one identity and no one else"
     );
     assert_eq!(
-        recorded_by_connetto(fixture.admin(), AuthOp::Banned).await,
-        0,
-        "core's block records the ban, so connetto does not record it twice"
+        recorded(fixture.admin(), "alice").await,
+        [AccountOperation::Banned],
+        "core's block records the ban once, and alice held no login session to end"
     );
 }
 
@@ -559,7 +534,6 @@ impl BannedSessions for TellingBans {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ban_tells_its_banned_sessions_the_banned_identity() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(2, 1), None);
     let (sender, mut told) = tokio::sync::mpsc::unbounded_channel();
     guard.set_banned_sessions(Arc::new(TellingBans(sender)));
@@ -587,7 +561,6 @@ async fn a_ban_tells_its_banned_sessions_the_banned_identity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_application_decides_the_outcome_and_silence_takes_the_proposal() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
 
     // Overriding with a bounded ban.
     let (asked, calls) = watch::channel(0);
@@ -660,7 +633,6 @@ async fn the_application_decides_the_outcome_and_silence_takes_the_proposal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
     let bans = pg_ban_store();
@@ -720,8 +692,8 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
         "the lapsed row stays until something clears it"
     );
     assert_eq!(
-        recorded(fixture.admin(), AccountOperation::BanLifted).await,
-        0,
+        recorded(fixture.admin(), "frank").await,
+        [AccountOperation::Banned],
         "an expiry that merely lapses appears nowhere"
     );
 
@@ -736,7 +708,6 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
         ban_row(fixture.admin(), "frank").await.is_none(),
         "the lift removed the row"
     );
-    await_recorded(fixture.admin(), AccountOperation::BanLifted).await;
     assert!(
         !guard
             .lift_ban(&connetto_test_harness::ids::user("frank"))
@@ -745,14 +716,9 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
         "a second lift finds nothing and records nothing"
     );
     assert_eq!(
-        recorded(fixture.admin(), AccountOperation::BanLifted).await,
-        1,
-        "one lift, one record"
-    );
-    assert_eq!(
-        recorded_by_connetto(fixture.admin(), AuthOp::BanLifted).await,
-        0,
-        "core's block records the lift, so connetto does not record it twice"
+        recorded(fixture.admin(), "frank").await,
+        [AccountOperation::Banned, AccountOperation::BanLifted],
+        "one lift, one record, written by core's block"
     );
 }
 
@@ -766,7 +732,6 @@ async fn an_expiry_lapses_silently_and_only_a_lift_is_recorded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn filtered_reads_drive_no_counter() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, DenyAll, &guard);
 
@@ -851,7 +816,6 @@ async fn filtered_reads_drive_no_counter() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mismatched_shape_is_refused_without_a_counter() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
@@ -916,7 +880,6 @@ async fn a_mismatched_shape_is_refused_without_a_counter() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unidentified_caller_is_closed_and_the_application_is_not_asked() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let (asked, calls) = watch::channel(0);
     let guard = guard(
         &fixture,
@@ -951,7 +914,6 @@ async fn an_unidentified_caller_is_closed_and_the_application_is_not_asked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ban_applies_under_row_level_security_with_no_policy_admitting_anyone() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     fixture
         .setup(&[
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'ban_reader') \
@@ -1019,7 +981,6 @@ async fn an_offline_queue_of_rejected_writes_does_not_reach_the_threshold() {
     const FLUSHED: u64 = 100;
 
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     // The shipped per-person number for this signal, which is the one no rate
     // limit sits above.
     let guard = guard(&fixture, limits(1000, 200), None);
@@ -1085,7 +1046,6 @@ async fn an_offline_queue_of_rejected_writes_does_not_reach_the_threshold() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_persons_tally_survives_signing_out_and_back_in() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(3, 2), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
@@ -1128,7 +1088,6 @@ async fn a_persons_tally_survives_signing_out_and_back_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_person_on_two_connections_accumulates_once_and_both_close() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let guard = guard(&fixture, limits(3, 2), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
@@ -1164,7 +1123,6 @@ async fn one_person_on_two_connections_accumulates_once_and_both_close() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoking_a_share_produces_no_grant_refusal() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     super::share_link_fixture::seed(&fixture).await;
     connetto_test_harness::share_links::revoke(fixture.admin(), super::share_link_fixture::link(1))
         .await;
@@ -1217,7 +1175,6 @@ async fn revoking_a_share_produces_no_grant_refusal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tripped_credential_limit_still_counts_its_refusals() {
     let fixture = Fixture::acquire().await;
-    reset_tables(&fixture).await;
     let abuse = AbuseLimits::new()
         .with_person(PersonLimits::new().with_refused_grants(4, WINDOW))
         .with_connection(ConnectionLimits::new().with_refused_grants(3))

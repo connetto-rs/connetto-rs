@@ -98,7 +98,7 @@ use uuid::Uuid;
 use crate::abuse::{Caller, Reaction};
 use crate::bots::schema::{ListEntry, PgBotRegistry, RegistryError, Verb};
 
-use crate::audit::{AuthEvent, AuthOp, SyncEvent, SyncOp};
+use crate::audit::{AuthEvent, SyncEvent, SyncOp};
 use crate::auth::{Watcher, WatcherContext};
 use crate::catalog_shapes::CatalogShapes;
 use crate::counters;
@@ -5544,10 +5544,11 @@ where
                 grant_table = %grant_row,
                 "a permission change reached this subscription, replacing its rows"
             );
-            self.guard.record(AuthEvent {
-                table_name: Some(grant_row.clone()),
-                ..AuthEvent::new(session, user_id, AuthOp::PermissionChange)
-            });
+            self.guard.record(AuthEvent::permission_change(
+                session,
+                user_id,
+                grant_row.as_str(),
+            ));
         }
     }
 

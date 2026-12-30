@@ -75,7 +75,6 @@ impl Replica {
             applier: Materializer::builder(connetto_test_harness::catalog(&engine_ddl(
                 FANOUT_PG_DDL,
             )))
-            .with_audit_schema::<connetto_server::defaults::ConnettoAudit>()
             .build()
             .expect("applier"),
         }

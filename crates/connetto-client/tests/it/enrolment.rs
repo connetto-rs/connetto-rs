@@ -102,9 +102,6 @@ const APP_PEER_C: &str = "r76-peer-c";
 mod schema {
     connetto_server::connetto_schema! {
         pub struct EnrolmentSchema;
-
-        audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
     }
 }
 

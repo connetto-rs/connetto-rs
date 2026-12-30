@@ -646,7 +646,9 @@ where
     /// Postgres as SQL the classifier reads. `None` for a deployment serving no
     /// membership term, where a subscription never names the caller.
     caller: Option<CallerMappings>,
-    audit_tables: Vec<(TableId, &'static str)>,
+    /// The policy marker and the sync event tables, which only internal
+    /// registrations read.
+    private_tables: Vec<(TableId, &'static str)>,
     storage_layouts: HashMap<SubscriptionId, StorageLayout>,
     computed_columns: HashMap<SubscriptionId, Vec<ColumnType>>,
     storage_encoder: StorageEncoder,
@@ -752,7 +754,6 @@ impl Materializer<RuntimeWritableCatalog> {
             deployment: None,
             caller: None,
             connector: crate::reexec::NoConnector,
-            audit_tables: &[],
             reach: None,
         }
     }
@@ -767,7 +768,6 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
             deployment,
             caller,
             connector,
-            audit_tables,
             reach,
         } = builder;
         let mut shapes = CatalogShapes::of(&catalog)
@@ -779,13 +779,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
                 &caller.kind_roles,
             );
         }
-        let mut private_tables = Vec::with_capacity(audit_tables.len());
-        for name in audit_tables {
-            let id = catalog_helpers::table_id::<Postgres>(&catalog, name).ok_or_else(|| {
-                MaterializerError::Catalog(format!("audit table {name} has no catalog declaration"))
-            })?;
-            private_tables.push((id, *name));
-        }
+        let mut private_tables = Vec::new();
         if let Some(marker) =
             catalog_helpers::table_id::<Postgres>(&catalog, crate::epoch::POLICY_CHANGES_TABLE)
         {
@@ -810,7 +804,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
             shapes: Arc::new(shapes),
             write,
             caller,
-            audit_tables: private_tables,
+            private_tables,
             storage_layouts: HashMap::new(),
             computed_columns: HashMap::new(),
             storage_encoder: StorageEncoder::new(),
@@ -906,7 +900,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
             mut statement,
             parameters,
         } = translate_select(&self.catalog, self.caller.as_ref(), sqlite_sql)?;
-        if let Some(error) = private_relations(&statement, &self.catalog, &self.audit_tables) {
+        if let Some(error) = private_relations(&statement, &self.catalog, &self.private_tables) {
             return Err(error);
         }
         let shape = crate::subscription_shape::classify(self.catalog.as_ref(), &statement);
@@ -991,7 +985,6 @@ where
     deployment: Option<Deployment>,
     caller: Option<CallerMappings>,
     connector: C,
-    audit_tables: &'static [&'static str],
     reach: Option<Arc<dyn RulesReach>>,
 }
 
@@ -1005,7 +998,6 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             deployment,
             caller,
             connector,
-            audit_tables,
             reach,
             ..
         } = self;
@@ -1016,7 +1008,6 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             deployment,
             caller,
             connector,
-            audit_tables,
             reach,
         }
     }
@@ -1044,13 +1035,6 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
         self
     }
 
-    /// Keep the deployment's audit tables private to internal registrations.
-    #[must_use]
-    pub fn with_audit_schema<A: crate::audit::ConnettoAuditSchema>(mut self) -> Self {
-        self.audit_tables = A::TABLES;
-        self
-    }
-
     /// The policy reach shared with authorization.
     #[must_use]
     pub fn with_policy_reach<P: PolicyReach + Send + Sync + 'static>(
@@ -1070,7 +1054,6 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             write,
             deployment,
             caller,
-            audit_tables,
             reach,
             ..
         } = self;
@@ -1081,7 +1064,6 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
             deployment,
             caller,
             connector,
-            audit_tables,
             reach,
         }
     }
@@ -1090,8 +1072,8 @@ impl<W: WritableCatalog, C: ReadConnector> MaterializerBuilder<W, C> {
     ///
     /// # Errors
     ///
-    /// [`MaterializerError::Catalog`] when the catalog lacks an audit table
-    /// or cannot name a table's columns.
+    /// [`MaterializerError::Catalog`] when the catalog cannot name a table's
+    /// columns.
     pub fn build(self) -> Result<Materializer<W, C>, MaterializerError> {
         Materializer::<W, C>::build(self)
     }
@@ -2827,7 +2809,7 @@ where
     /// Whether a client may write `table` at all, judged before its op is planned.
     fn write_target(&self, table: &str) -> Result<(), MaterializerError> {
         if self.table_id(table).is_ok_and(|identity| {
-            self.audit_tables.iter().any(|(private, name)| {
+            self.private_tables.iter().any(|(private, name)| {
                 *private == identity
                     && (*name == crate::epoch::POLICY_CHANGES_TABLE
                         || matches!(
@@ -5011,8 +4993,7 @@ mod membership_term_tests {
     fn own_materializer() -> Materializer {
         let documents = connetto_translate::Documents::new(OWN_DDL, OWN_POLICIES, ROLES, READER);
         let deployment = deployment();
-        let catalog = crate::schema::catalog::<crate::defaults::ConnettoDefaults>(documents)
-            .expect("the cap generates");
+        let catalog = crate::schema::catalog(documents).expect("the cap generates");
         Materializer::builder(connetto_test_harness::catalog(&catalog))
             .with_deployment(deployment)
             .with_caller(mapping())
@@ -5296,32 +5277,6 @@ mod rows_update_merge_tests {
 #[cfg(test)]
 mod audit_privacy_tests {
     use super::*;
-    use crate::audit::ConnettoAuditSchema;
-    use crate::defaults::ConnettoAudit;
-
-    const PRIVATE_DDL: &str = concat!(
-        crate::connetto_audit_ddl!("UUID"),
-        "CREATE TABLE private_receipts (id BIGINT PRIMARY KEY); \
-         CREATE SCHEMA \"Audit.Space\"; \
-         CREATE TABLE \"Audit.Space\".\"Receipt.Log\" (id BIGINT PRIMARY KEY);"
-    );
-
-    fn private_catalog(ddl: &str) -> MaterializerBuilder {
-        MaterializerBuilder {
-            audit_tables: &[
-                "auth_events",
-                "private_receipts",
-                "\"Audit.Space\".\"Receipt.Log\"",
-            ],
-            ..Materializer::builder(connetto_test_harness::catalog(ddl))
-        }
-    }
-
-    #[test]
-    fn a_missing_audit_declaration_refuses_catalog_construction() {
-        let result = private_catalog(ConnettoAudit::CATALOG_DDL).build();
-        assert!(matches!(result, Err(MaterializerError::Catalog(_))));
-    }
 
     #[test]
     fn policy_marker_subscriptions_are_private() {
@@ -5348,23 +5303,21 @@ mod audit_privacy_tests {
 
     #[test]
     fn audit_names_are_private_in_direct_and_nested_client_queries() {
-        let mut materializer = private_catalog(&format!(
-            "CREATE TABLE docs (id BIGINT PRIMARY KEY); \
-             CREATE TABLE \"Receipt.Log\" (id BIGINT PRIMARY KEY); {PRIVATE_DDL}"
-        ))
-        .with_write_catalog(RuntimeWritableCatalog::default())
-        .with_read_connector(crate::reexec::NoConnector)
-        .build()
-        .expect("the catalog builds");
+        let ddl = crate::schema::engine_ddl("CREATE TABLE docs (id BIGINT PRIMARY KEY);");
+        let mut materializer = Materializer::builder(connetto_test_harness::catalog(&ddl))
+            .with_write_catalog(RuntimeWritableCatalog::default())
+            .with_read_connector(crate::reexec::NoConnector)
+            .build()
+            .expect("the catalog builds");
         for sql in [
-            "SELECT * FROM private_receipts",
-            "SELECT * FROM public.PRIVATE_RECEIPTS",
-            "SELECT * FROM docs WHERE id IN (SELECT id FROM private_receipts)",
-            "WITH receipts AS (SELECT * FROM private_receipts) SELECT * FROM receipts",
+            "SELECT * FROM connetto_sync_event_writes",
+            "SELECT * FROM public.CONNETTO_SYNC_EVENT_WRITES",
+            "SELECT * FROM docs WHERE id IN (SELECT seq FROM connetto_sync_event_writes)",
+            "WITH receipts AS (SELECT * FROM connetto_sync_event_writes) SELECT * FROM receipts",
         ] {
             assert!(matches!(
                 materializer.translate_subscription(sql, None),
-                Err(MaterializerError::AuditRead(table)) if table == "private_receipts"
+                Err(MaterializerError::AuditRead(table)) if table == "connetto_sync_event_writes"
             ));
         }
         materializer
@@ -5374,32 +5327,19 @@ mod audit_privacy_tests {
             .register_translated(
                 1,
                 None,
-                "SELECT * FROM private_receipts",
+                "SELECT * FROM connetto_sync_event_writes",
                 &[],
                 None,
                 ReadBudget::new(core::time::Duration::from_secs(5)),
                 None,
             )
             .expect("internal registrations may read audit tables");
-        for sql in [
-            "SELECT * FROM \"Audit.Space\".\"Receipt.Log\"",
-            "SELECT * FROM docs WHERE id IN (SELECT id FROM \"Audit.Space\".\"Receipt.Log\")",
-        ] {
-            assert!(matches!(
-                materializer.translate_subscription(sql, None),
-                Err(MaterializerError::AuditRead(table))
-                    if table == "\"Audit.Space\".\"Receipt.Log\""
-            ));
-        }
-        materializer
-            .translate_subscription("SELECT * FROM \"Receipt.Log\"", None)
-            .expect("the same leaf in the application schema is public");
         assert!(
             materializer
                 .register_sqlite(
                     2,
                     person(),
-                    "SELECT * FROM catalog.\"Audit.Space\".\"Receipt.Log\"",
+                    "SELECT * FROM catalog.public.connetto_sync_event_writes",
                     &[],
                     ReadBudget::new(core::time::Duration::from_secs(5)),
                 )
@@ -5410,11 +5350,8 @@ mod audit_privacy_tests {
 
     #[test]
     fn default_audit_observations_are_internal_only() {
-        let ddl = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
-            "CREATE TABLE docs (id BIGINT PRIMARY KEY);",
-        );
+        let ddl = crate::schema::engine_ddl("CREATE TABLE docs (id BIGINT PRIMARY KEY);");
         let mut materializer = Materializer::builder(connetto_test_harness::catalog(&ddl))
-            .with_audit_schema::<ConnettoAudit>()
             .build()
             .expect("the catalog builds");
         let sql = "SELECT writer_id, seq FROM connetto_sync_event_writes \
@@ -5436,11 +5373,8 @@ mod audit_privacy_tests {
 
     #[test]
     fn sync_events_stay_unwritable_when_the_write_catalog_lists_them() {
-        let ddl = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
-            "CREATE TABLE docs (id BIGINT PRIMARY KEY);",
-        );
+        let ddl = crate::schema::engine_ddl("CREATE TABLE docs (id BIGINT PRIMARY KEY);");
         let materializer = Materializer::builder(connetto_test_harness::catalog(&ddl))
-            .with_audit_schema::<ConnettoAudit>()
             .with_write_catalog(
                 RuntimeWritableCatalog::builder()
                     .writable("connetto_sync_events")

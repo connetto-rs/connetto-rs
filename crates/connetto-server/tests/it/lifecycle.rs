@@ -37,14 +37,12 @@ pub(super) const BOUND: Duration = Duration::from_secs(30);
 
 /// The artifact of `ddl` and `policies` under the fixture's roles.
 pub(super) fn fixture_artifact(ddl: &str, policies: &str) -> connetto_translate::Artifact {
-    connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            ddl,
-            policies,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+    connetto_test_harness::artifact(connetto_translate::Documents::new(
+        ddl,
+        policies,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("the fixture's documents translate")
 }
 
@@ -449,7 +447,6 @@ async fn a_weakened_replica_identity_refuses_a_model_table() {
          THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT, INSERT, UPDATE, DELETE ON owned TO app_reader",
-        "GRANT SELECT ON auth_events TO app_reader",
     ] {
         exec(&pool, stmt).await;
     }
