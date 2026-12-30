@@ -153,8 +153,8 @@ async fn two_nodes_discover_each_other_and_autolink() {
 
     let alice_fp = Fingerprint::of(&alice.leaf);
     let bob_fp = Fingerprint::of(&bob.leaf);
-    da.serve(a_addr.port(), alice_fp);
-    db.serve(b_addr.port(), bob_fp);
+    da.serve(Some(a_addr.port()), alice_fp);
+    db.serve(Some(b_addr.port()), bob_fp);
 
     // Each side reports the other at its bound address, and the dial lands.
     assert_eq!(await_found(&mut da_rx, bob_fp).await, b_addr);
@@ -207,8 +207,8 @@ async fn a_renewal_re_registers_under_a_new_fingerprint() {
     let alice_fp = Fingerprint::of(&alice.leaf);
     let bob_fp = Fingerprint::of(&bob.leaf);
     let renewed_fp = Fingerprint::of(&renewed.leaf);
-    da.serve(a_addr.port(), alice_fp);
-    db.serve(b_addr.port(), bob_fp);
+    da.serve(Some(a_addr.port()), alice_fp);
+    db.serve(Some(b_addr.port()), bob_fp);
 
     // They find each other and link under the old fingerprint.
     await_found(&mut da_rx, bob_fp).await;
@@ -221,7 +221,7 @@ async fn a_renewal_re_registers_under_a_new_fingerprint() {
     alice_node
         .serve(a_addr, renewed.identity())
         .expect("the renewal serves");
-    da.serve(a_addr.port(), renewed_fp);
+    da.serve(Some(a_addr.port()), renewed_fp);
 
     // Bob's browse sees the old instance gone and the new one found, in
     // either order, and the link's renewal reaches his node.
@@ -270,7 +270,7 @@ async fn dropping_the_driver_ends_its_runner() {
         .with_mdns_port(fresh_mdns_port())
         .loopback_only();
     let fp = Fingerprint::of(&alice.leaf);
-    da.serve(a_addr.port(), fp);
+    da.serve(Some(a_addr.port()), fp);
     // Dropping the driver ends its runner, and the event channel closes with
     // it.
     drop(da);
@@ -312,13 +312,13 @@ async fn a_stopped_discovery_serves_again() {
 
     let alice_fp = Fingerprint::of(&alice.leaf);
     let bob_fp = Fingerprint::of(&bob.leaf);
-    da.serve(a_addr.port(), alice_fp);
-    db.serve(b_addr.port(), bob_fp);
+    da.serve(Some(a_addr.port()), alice_fp);
+    db.serve(Some(b_addr.port()), bob_fp);
     await_found(&mut db_rx, alice_fp).await;
     da.stop();
 
     // A serve after a stop advertises again, under a fresh name.
-    da.serve(a_addr.port(), alice_fp);
+    da.serve(Some(a_addr.port()), alice_fp);
     await_found(&mut db_rx, alice_fp).await;
 
     da.stop();
@@ -461,7 +461,7 @@ const PEER_AT: SocketAddr = SocketAddr::new(
 #[tokio::test]
 async fn a_platform_dns_sd_service_serves_in_place_of_mdns() {
     let mut s = scripted(0, false);
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     let mut sink = next_sink(&mut s.sinks).await;
     let registered = Call::Register {
         port: 4000,
@@ -513,7 +513,7 @@ async fn an_off_standing_reports_without_dialing_and_dials_at_the_resume() {
     let (found_tx, mut found) = mpsc::unbounded_channel();
     let discovery =
         Discovery::new(alice_node.clone(), true, found_tx).with_dns_sd(Arc::new(service));
-    discovery.serve(a_addr.port(), alice_fp);
+    discovery.serve(Some(a_addr.port()), alice_fp);
     let mut sink = next_sink(&mut sinks).await;
 
     // The standing goes off before the find, so the browse dials nothing.
@@ -575,7 +575,7 @@ async fn an_off_standing_set_before_the_serve_holds_through_it() {
         Discovery::new(alice_node.clone(), true, found_tx).with_dns_sd(Arc::new(service));
     // The discovery's standing goes off before anything serves.
     discovery.set_peer_links(false);
-    discovery.serve(a_addr.port(), alice_fp);
+    discovery.serve(Some(a_addr.port()), alice_fp);
     let mut sink = next_sink(&mut sinks).await;
     sink(resolved(bob_fp, b_addr));
     assert_eq!(
@@ -606,7 +606,7 @@ async fn an_off_standing_set_before_the_serve_holds_through_it() {
 #[tokio::test]
 async fn a_dns_sd_fault_leaves_the_browse_serving() {
     let mut s = scripted(0, false);
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     let mut sink = next_sink(&mut s.sinks).await;
     sink(DnsSdEvent::Fault("a resolve timed out".to_owned()));
     sink(resolved(s.other, PEER_AT));
@@ -621,7 +621,7 @@ async fn a_dns_sd_fault_leaves_the_browse_serving() {
 #[tokio::test]
 async fn a_refused_advertisement_leaves_the_browse_serving() {
     let mut s = scripted(0, true);
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     let mut sink = next_sink(&mut s.sinks).await;
     sink(resolved(s.other, PEER_AT));
     assert!(matches!(
@@ -634,18 +634,46 @@ async fn a_refused_advertisement_leaves_the_browse_serving() {
     assert_eq!(s.calls.lock().as_slice(), &[] as &[Call]);
 }
 
+/// Without a port the browse runs alone, and a later serve with one
+/// advertises in the same session.
+#[tokio::test]
+async fn a_serve_without_a_port_browses_and_advertises_nothing() {
+    let mut s = scripted(0, false);
+    s.discovery.serve(None, s.own);
+    let mut sink = next_sink(&mut s.sinks).await;
+    sink(resolved(s.other, PEER_AT));
+    assert!(matches!(
+        next_found(&mut s.found).await,
+        DiscoveryEvent::Found { fingerprint, .. } if fingerprint == s.other
+    ));
+    assert_eq!(s.calls.lock().as_slice(), &[] as &[Call]);
+
+    let registered = Call::Register {
+        port: 4000,
+        fingerprint: s.own.to_string(),
+    };
+    s.discovery.serve(Some(4000), s.own);
+    await_calls(&s.calls, std::slice::from_ref(&registered)).await;
+    s.discovery.serve(None, s.own);
+    await_calls(&s.calls, &[registered, Call::Unregister]).await;
+    assert!(
+        s.sinks.try_recv().is_err(),
+        "one session browses throughout"
+    );
+}
+
 /// A service that will not start leaves discovery waiting, and the next
 /// serve opens it again.
 #[tokio::test]
 async fn a_service_that_will_not_start_opens_again_at_the_next_serve() {
     let mut s = scripted(1, false);
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     time::sleep(Duration::from_millis(100)).await;
     assert!(
         s.sinks.try_recv().is_err(),
         "the refused open hands out no session"
     );
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     let mut sink = next_sink(&mut s.sinks).await;
     sink(resolved(s.other, PEER_AT));
     assert!(matches!(
@@ -659,7 +687,7 @@ async fn a_service_that_will_not_start_opens_again_at_the_next_serve() {
 #[tokio::test]
 async fn an_ended_dns_sd_session_ends_the_round_until_the_next_serve() {
     let mut s = scripted(0, false);
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     let sink = next_sink(&mut s.sinks).await;
     let registered = Call::Register {
         port: 4000,
@@ -668,7 +696,7 @@ async fn an_ended_dns_sd_session_ends_the_round_until_the_next_serve() {
     await_calls(&s.calls, std::slice::from_ref(&registered)).await;
     drop(sink);
     await_calls(&s.calls, &[registered.clone(), Call::Unregister]).await;
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     let _sink = next_sink(&mut s.sinks).await;
     await_calls(
         &s.calls,
@@ -682,7 +710,7 @@ async fn an_ended_dns_sd_session_ends_the_round_until_the_next_serve() {
 #[tokio::test]
 async fn an_instance_without_a_readable_fingerprint_is_not_found() {
     let mut s = scripted(0, false);
-    s.discovery.serve(4000, s.own);
+    s.discovery.serve(Some(4000), s.own);
     let mut sink = next_sink(&mut s.sinks).await;
     for value in [None, Some(vec![0xff; 64])] {
         sink(DnsSdEvent::Resolved {

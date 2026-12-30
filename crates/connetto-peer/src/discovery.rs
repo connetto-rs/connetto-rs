@@ -239,7 +239,8 @@ impl std::fmt::Debug for Discovery {
 /// A command for the discovery's runner.
 enum Command {
     /// The standing serves at `port` under `own`, or a renewal moved either.
-    Serve { port: u16, own: Fingerprint },
+    /// A device without a listener has no port and browses only.
+    Serve { port: Option<u16>, own: Fingerprint },
     /// The standing left serving, so the driver stops and forgets.
     Stop,
     /// A node link event, mapped to an instance by the peer's leaf.
@@ -309,8 +310,9 @@ impl Discovery {
     }
 
     /// Start the advertisement and the browse at the node's bound `port`
-    /// under `own`, or re-register when a renewal moved either.
-    pub fn serve(&self, port: u16, own: Fingerprint) {
+    /// under `own`, or re-register when a renewal moved either. Without a
+    /// port nothing is advertised and the browse runs alone.
+    pub fn serve(&self, port: Option<u16>, own: Fingerprint) {
         let started = self.running.fetch_or(true, Ordering::AcqRel);
         if !started {
             let rx = self.rx.lock().take();
@@ -441,7 +443,7 @@ async fn serve_round(
     commands_tx: &mpsc::WeakUnboundedSender<Command>,
     events: &mpsc::UnboundedSender<DiscoveryEvent>,
     policy: &mut Policy,
-    current: &mut (u16, Fingerprint),
+    current: &mut (Option<u16>, Fingerprint),
 ) -> bool {
     let (port, own) = *current;
     let (found_tx, mut found) = mpsc::unbounded_channel();
@@ -456,8 +458,8 @@ async fn serve_round(
         }
     };
     let mut names: HashMap<String, Fingerprint> = HashMap::new();
-    let mut registered = register(session.as_mut(), own, port);
-    if registered.is_none() {
+    let mut registered = port.and_then(|port| register(session.as_mut(), own, port));
+    if port.is_some() && registered.is_none() {
         warn!("the advertisement will not register, so the browse alone serves");
     }
     // The round's retry timers, one per fingerprint, ending with it.
@@ -588,21 +590,21 @@ fn register(session: &mut dyn DnsSdSession, own: Fingerprint, port: u16) -> Opti
     }
 }
 
-/// Drop the old registration and register the renewal, moving the policy's
-/// own fingerprint with it.
+/// Drop the old registration and register the renewal when it has a port,
+/// moving the policy's own fingerprint with it.
 fn re_register(
     session: &mut dyn DnsSdSession,
     registered: &mut Option<String>,
     policy: &mut Policy,
-    port: u16,
+    port: Option<u16>,
     own: Fingerprint,
 ) {
     if let Some(name) = registered.take() {
         session.unregister(&name);
     }
     policy.set_own(own);
-    *registered = register(session, own, port);
-    if registered.is_none() {
+    *registered = port.and_then(|port| register(session, own, port));
+    if port.is_some() && registered.is_none() {
         warn!("the renewed advertisement will not register");
     }
 }

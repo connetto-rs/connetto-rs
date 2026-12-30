@@ -1952,8 +1952,8 @@ pub enum ClientEvent {
     /// `link_peer` refuses until the device renews (R76).
     #[cfg(feature = "peer")]
     CertificateExpired,
-    /// The peer listener could not bind, so the device dials but does not
-    /// serve until the next standing change (R76).
+    /// The peer listener could not bind, so the device finds and dials
+    /// others but does not serve until the next standing change (R76).
     #[cfg(feature = "peer")]
     PeerListenFailed {
         /// The address the listener could not bind.

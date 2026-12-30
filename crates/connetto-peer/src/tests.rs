@@ -1598,6 +1598,51 @@ async fn a_dial_nobody_answers_or_without_an_identity_fails_typed() {
     ));
 }
 
+/// A node whose listener will not bind still dials, and a certificate it
+/// renews reaches the peer it dialled.
+#[tokio::test]
+async fn a_node_whose_listener_will_not_bind_still_dials() {
+    let now = whole_second();
+    let deployment = Deployment::new(15, now);
+    let issuer = deployment.add_issuer(now, [1; 16]);
+    let [alpha, beta] = [("alpha", [1; 16]), ("beta", [2; 16])].map(|(name, serial)| {
+        deployment.device(
+            &issuer,
+            user(name),
+            now,
+            DAY,
+            serial,
+            AttestationLevel::Unproven,
+        )
+    });
+    let (a_tx, _a_rx) = events();
+    let a = node(deployment.root_der(), a_tx);
+    let (b_tx, mut b_rx) = events();
+    let b = node(deployment.root_der(), b_tx);
+    let b_addr = serve(&b, &beta);
+
+    // No interface holds this address, so the bind refuses.
+    let unheld = "192.0.2.1:443".parse().expect("a test-net address");
+    a.serve(unheld, alpha.identity())
+        .expect_err("the listener does not bind");
+    a.link(b_addr).await.expect("the node dials");
+    assert!(matches!(
+        next_events(&mut b_rx, 1).await.as_slice(),
+        [PeerEvent::Linked { .. }]
+    ));
+
+    let renewed = deployment.reissue(&issuer, &alpha, now, 2 * DAY, [17; 16]);
+    a.serve(unheld, renewed.identity())
+        .expect_err("the listener still does not bind");
+    assert_eq!(
+        next_events(&mut b_rx, 1).await,
+        vec![PeerEvent::Renewed {
+            peer: alpha.identity.clone(),
+            expires_at: renewed.not_after(),
+        }]
+    );
+}
+
 /// A peer that closes the link before its hello is unreachable, not a
 /// protocol break.
 #[tokio::test]
