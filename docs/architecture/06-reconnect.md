@@ -12,12 +12,31 @@ The client persists the following in local SQLite across process restarts.
 
 | Item | Description |
 |---|---|
-| `cursor` | The resume cursor, the position of the last frame the client applied to local SQLite, opaque to the client. The server writes thirty-two bytes, the cluster's system identifier, the timeline, the commit LSN of the change's transaction, its transaction id and the change's ordinal in it, all big-endian so byte order is commit order (see Failover). A cursor a `SnapshotEnd` carries is followed by the snapshot's fence, the WAL insert position read inside the snapshot and the snapshot as `pg_current_snapshot()` prints it ([04-subscriptions.md](04-subscriptions.md)). It sits in the single `_connetto_meta` row and is loaded by `load_cursor_and_subjects` in [lib.rs](../../crates/connetto-client/src/lib.rs). |
+| `cursor` | The resume cursor, the position the caught-up subscriptions share, opaque to the client. The server writes thirty-two bytes, the cluster's system identifier, the timeline, the commit LSN of the change's transaction, its transaction id and the change's ordinal in it, all big-endian so byte order is commit order (see Failover). A cursor a `SnapshotEnd` carries is followed by the snapshot's fence, the WAL insert position read inside the snapshot and the snapshot as `pg_current_snapshot()` prints it ([04-subscriptions.md](04-subscriptions.md)). It sits in the single `_connetto_meta` row and is loaded by `load_cursor_and_subjects` in [lib.rs](../../crates/connetto-client/src/lib.rs). |
+| `_connetto_snapshot` | One row per row subscription and hidden membership, whether its snapshot completed, its own cursor when it does not follow the shared one, and whether a catch-up of it applied rows without ending. |
 | `pending_mutations` | The local mutation queue ([03-sync-pipeline.md](03-sync-pipeline.md)). |
 | `subscriptions` | The set of subscriptions to re-declare on reconnect (spec + `sub_id`). |
 | `session_token` | The durable session handle. For an identified run the auth store's session id is the handle, an unidentified run gets one minted at handshake, and the `resume_token` credential returned beside it is what proves the handle on the next connect. The client persists the pair outside the local replica, natively where the refresh token lives and worker-only in the browser. Cursors, the watermark and the connection registry key on it ([12-identity-session-capability.md](12-identity-session-capability.md)). |
 
 The cursor is the client's resume cursor, and the replica records it in the same transaction that applies the frame, so a crash between apply and record loses nothing and the two never disagree. The surface a storage implementation exposes for it is [`connetto_core::Store::last_cursor`] and [`connetto_core::Store::set_last_cursor`].
+
+### One position per subscription
+
+A completed subscription either follows the shared cursor or holds its own. When a connection is accepted, every subscription that follows the shared cursor takes it as its own, so a catch-up moves only the subscription it belongs to. A connection that drops between two catch-ups then resumes each one from where it stopped.
+
+| Event | What moves |
+|---|---|
+| Live patch for a subscription whose delivery ended on this connection | The shared cursor, and every subscription whose delivery ended follows it, since live patches arrive in commit order |
+| Live patch for a completed subscription still catching up | That subscription's own cursor |
+| Live patch for a subscription whose snapshot has not ended | Nothing |
+| Live patch at the cursor its subscription holds, the rows a snapshot missed | Nothing |
+| Refusal of a completed subscription | Nothing. The refused subscription stops following and keeps the position it reached, so a later resume sends it what it missed |
+| `SnapshotEnd` while another completed subscription follows the shared cursor | The ended subscription's own cursor, since live patches of the others can be queued behind the frame with a lower position |
+| `SnapshotEnd` while none does | The shared cursor, which the ended subscription follows |
+
+The client never orders two cursors. It only tests whether a patch carries the one its subscription holds.
+
+A catch-up can put an older value back on a row another subscription already brought up to date, until it reaches the newer change itself. A newer change that takes the row out of its filter reaches it as a departure without values, so the older value stays ([#806](https://github.com/connetto-rs/connetto-rs/issues/806)). When a catch-up that applied rows is released before its end, every other completed subscription holding rows of the same tables loses its completion and is read whole on the next connection.
 
 A caller with no identity has an in-memory local copy ([`connetto_client::Replica::in_memory`]) and no persistent cursor. It has no offline resume and always starts from a fresh snapshot ([12-identity-session-capability.md](12-identity-session-capability.md)).
 
@@ -67,13 +86,14 @@ It is a memory bound and not an abuse defence. One entry per change event, appen
 
 ## Reconnect Handshake
 
-On reconnect the client presents its resume cursor if it holds one. It persists exactly one cursor and sends it in the handshake ([`connetto_core::messages::handshake::Handshake::with_cursor`] when the client holds one), and the server judges it once. Completed subscriptions may replay from that position, while missing or interrupted snapshots require full replacement. The server-side cursor bookkeeping is [17-fan-out.md](17-fan-out.md#per-subscription-cursors).
+On reconnect the client presents its resume cursor if it holds one. It sends the shared cursor ([`connetto_core::messages::handshake::Handshake::with_cursor`]) and the cursor of each completed subscription that holds its own ([`connetto_core::messages::handshake::Handshake::with_resume_cursors`]), and the server judges them all at the handshake. A completed subscription may replay from its position, while missing or interrupted snapshots require full replacement. A subscription's own cursor holds for the whole connection, so one declared again while it catches up replays from there. The server-side cursor bookkeeping is [17-fan-out.md](17-fan-out.md#per-subscription-cursors).
 
 ```text
 Handshake {
   client_id,        // the run's client label, a tab-local id in the browser relay
   resume_token,     // the credential proving the run's handle, absent on a first connect
-  last_cursor,      // the client's resume cursor, absent if never synced
+  last_cursor,      // the client's shared resume cursor, absent if never synced
+  resume_cursors,   // the completed subscriptions resuming from their own cursor, by label
   cursor_subjects,  // completed subject coverage for last_cursor
   completed_memberships, // membership tables with completed snapshots, by catalog name
   grants,           // zero or more opaque grants
@@ -109,9 +129,9 @@ A silent peer is noticed on both sides. The handshake waits at most [`connetto_c
 
 ### Case 1. Client's cursor is within the oplog window
 
-1. The server checks the resume cursor against the oldest retained entry.
+1. The server checks each subscription's resume cursor against the oldest retained entry.
 2. If the cursor is at or after it, the server can replay.
-3. For each re-declared completed subscription, the server reads the oplog entries since the cursor that match the subscription and the caller's [`connetto_core::auth::Principal`], and sends each one. An incomplete subscription receives a full snapshot even when the cursor is within the window.
+3. For each re-declared completed subscription, the server reads the oplog entries since its cursor that match the subscription and the caller's [`connetto_core::auth::Principal`], and sends each one. An incomplete subscription receives a full snapshot even when the cursor is within the window.
 
 **Shared catch-up waves.** A resuming subscription attaches its route, reads a ceiling and enrolls with the manager's walker. One [`connetto_server::session::SessionManager`]-owned task starts immediately when idle and processes the resumes gathered during each walk as the next wave. Its cancellation guard exists before spawning and covers every wave until the queue is empty.
 

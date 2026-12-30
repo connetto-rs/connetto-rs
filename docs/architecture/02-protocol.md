@@ -158,7 +158,7 @@ The replica runs server-derived trigger writes between calls of [`connetto_core:
 - Row and aggregate updates carry the cursor position
 - Frames arrive in commit order on an ordered transport, so the live path applies them in arrival order, with no gap detection and no reorder buffer
 - A gap can only open across a disconnect, and the resume cursor plus catch-up or full resync covers it. [06](06-reconnect.md) owns that path
-- The client stores its highest applied position and sends it in `Handshake.last_cursor` on reconnect
+- The client stores the position its caught-up subscriptions share and sends it in `Handshake.last_cursor` on reconnect, with `Handshake.resume_cursors` for each subscription that resumes from another one
 
 ### Snapshot before updates
 
@@ -200,6 +200,8 @@ A read the server will not serve is refused, never truncated, and every cause re
 In wire version 13, `Subscribe.snapshot_complete` is required, `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query, and the server states the whole life of a hidden membership subscription, `MembershipOpened` naming the subscriptions it serves and `MembershipClosed` its end.
 
 `Handshake.completed_memberships` lists the membership tables whose snapshot completed on the replica, by catalog name. It is empty when absent, and the server then sends every membership whole.
+
+`Handshake.resume_cursors` lists each completed subscription that does not resume from `last_cursor`, hidden memberships included, as its label and its cursor. It is empty when absent, and the server then resumes every subscription from `last_cursor`.
 
 [`connetto_core::version::PROTOCOL_VERSION`] rides on `Handshake.protocol_version`, and the server closes with `FatalErrorReason::ProtocolVersionMismatch` on a mismatch, before the ack. There is no negotiation. A client on the wrong version is disconnected.
 

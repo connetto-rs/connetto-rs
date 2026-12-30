@@ -12,10 +12,10 @@ use connetto_client::{
 };
 use connetto_core::Cursor;
 use connetto_core::messages::{
-    BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, HandshakeAck, LivePatch,
-    MembershipClosed, MembershipOpened, MutationApplied, MutationReject, MutationRejectReason,
-    Pong, RateLimited, SnapshotBegin, SnapshotEnd, SnapshotPatch, SubscriptionSpec, TabDeclare,
-    TabDeclareOutcome, WriterGrant,
+    BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, Handshake, HandshakeAck,
+    LivePatch, MembershipClosed, MembershipOpened, MutationApplied, MutationReject,
+    MutationRejectReason, Pong, RateLimited, SnapshotBegin, SnapshotEnd, SnapshotPatch,
+    SubscriptionSpec, TabDeclare, TabDeclareOutcome, WriterGrant,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_server::{LoopbackTransport, loopback};
@@ -28,11 +28,11 @@ use sqlite_diff_rs::{
 const DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, quantity INTEGER); \
     CREATE TABLE crew_members (id INTEGER PRIMARY KEY, order_id INTEGER); \
     CREATE TABLE reals (id REAL PRIMARY KEY, label TEXT);";
-const ORDERS: &str = "SELECT * FROM orders WHERE quantity > 0";
-const TERM: &str =
+pub(super) const ORDERS: &str = "SELECT * FROM orders WHERE quantity > 0";
+pub(super) const TERM: &str =
     "SELECT * FROM orders WHERE id IN (SELECT order_id FROM crew_members WHERE id > 0)";
 const CREW: &str = "SELECT * FROM crew_members";
-const LABEL: &str = "connetto-membership:crew_members";
+pub(super) const LABEL: &str = "connetto-membership:crew_members";
 const REFUSE_RELEASE: &str = "CREATE TRIGGER refuse_release BEFORE DELETE ON _connetto_holding \
      BEGIN SELECT RAISE(ABORT, 'the release is refused'); END";
 
@@ -337,7 +337,7 @@ impl Patch {
         )
     }
 
-    fn compressed(self) -> Vec<u8> {
+    pub(super) fn compressed(self) -> Vec<u8> {
         zstd::encode_all(self.0.build().as_slice(), 3).expect("compress")
     }
 }
@@ -347,7 +347,7 @@ pub(super) fn inserts(name: &str, ids: &[i64]) -> Patch {
         .fold(Patch::default(), |patch, id| patch.insert(name, *id))
 }
 
-async fn ack_handshake(server: &mut LoopbackTransport) -> Vec<String> {
+pub(super) async fn ack_handshake(server: &mut LoopbackTransport) -> Handshake {
     let Ok(Some(IncomingFrame::Control(ControlMessage::Handshake(handshake)))) =
         server.recv().await
     else {
@@ -372,14 +372,14 @@ async fn ack_handshake(server: &mut LoopbackTransport) -> Vec<String> {
         }))
         .await
         .expect("ack");
-    handshake.completed_memberships
+    handshake
 }
 
 /// A connected client and the server end of its wire, which the test drives
 /// frame by frame.
 pub(super) struct Session {
     pub(super) conn: ConnettoConnection<LoopbackTransport>,
-    server: LoopbackTransport,
+    pub(super) server: LoopbackTransport,
     cursor: u8,
 }
 
@@ -426,13 +426,38 @@ impl Session {
     }
 
     async fn reconnect(&mut self) -> Vec<String> {
+        self.resume().await.completed_memberships
+    }
+
+    /// Drop the wire and connect over a fresh one, returning the handshake
+    /// the client resumed with.
+    pub(super) async fn resume(&mut self) -> Handshake {
         self.conn.disconnect();
         let (mut server, client) = loopback();
-        let (connected, completed) =
+        let (connected, handshake) =
             tokio::join!(self.conn.attach(client), ack_handshake(&mut server));
         connected.expect("resume");
         self.server = server;
-        completed
+        handshake
+    }
+
+    /// Whether the client declared `sub_id` on this wire as holding its rows.
+    pub(super) async fn declared_complete(&mut self, sub_id: &str) -> bool {
+        tokio::time::timeout(core::time::Duration::from_secs(5), async {
+            loop {
+                match self.server.recv().await.expect("the client's next frame") {
+                    Some(IncomingFrame::Control(ControlMessage::Subscribe(subscribe)))
+                        if subscribe.sub_id == sub_id =>
+                    {
+                        break subscribe.snapshot_complete;
+                    }
+                    Some(_) => {}
+                    None => panic!("the client closed before declaring {sub_id}"),
+                }
+            }
+        })
+        .await
+        .expect("a declaration within the bound")
     }
 
     fn next_cursor(&mut self) -> Cursor {
@@ -492,6 +517,11 @@ impl Session {
             })
             .await;
         }
+        self.ended(sub_id).await;
+    }
+
+    /// End the snapshot or the catch-up of `sub_id`.
+    pub(super) async fn ended(&mut self, sub_id: &str) {
         let cursor = self.next_cursor();
         self.control(
             ControlMessage::SnapshotEnd(SnapshotEnd {
@@ -506,6 +536,10 @@ impl Session {
 
     pub(super) async fn live(&mut self, sub_id: &str, patch: Patch) {
         let cursor = self.next_cursor();
+        self.live_at(sub_id, cursor, patch).await;
+    }
+
+    pub(super) async fn live_at(&mut self, sub_id: &str, cursor: Cursor, patch: Patch) {
         self.server
             .send_bulk(BulkMessage::LivePatch(LivePatch::new(
                 sub_id,

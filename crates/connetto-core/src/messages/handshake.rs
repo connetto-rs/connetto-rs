@@ -41,6 +41,16 @@ impl Grant {
     }
 }
 
+/// Where one subscription resumes when it does not resume from
+/// [`Handshake::last_cursor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionCursor {
+    /// The subscription's wire label, a hidden membership's included.
+    pub sub_id: String,
+    /// The position this subscription received everything up to.
+    pub cursor: Cursor,
+}
+
 /// First message a client sends after opening the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handshake {
@@ -72,6 +82,10 @@ pub struct Handshake {
     /// echoed back verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cursor: Option<Cursor>,
+    /// The completed subscriptions that resume from a position of their own.
+    /// Any other resumes from `last_cursor`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_cursors: Vec<SubscriptionCursor>,
     /// Completed subject coverage for `last_cursor`, or `None` while unknown or unfinished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_subjects: Option<Vec<String>>,
@@ -106,6 +120,7 @@ impl Handshake {
             grants: Vec::new(),
             resume_token: None,
             last_cursor: None,
+            resume_cursors: Vec::new(),
             cursor_subjects: None,
             completed_memberships: Vec::new(),
             writer: WriterRequest::default(),
@@ -146,6 +161,16 @@ impl Handshake {
     #[must_use]
     pub fn with_cursor(mut self, cursor: Cursor) -> Self {
         self.last_cursor = Some(cursor);
+        self
+    }
+
+    /// Present the completed subscriptions that resume from a position of their own.
+    #[must_use]
+    pub fn with_resume_cursors(
+        mut self,
+        cursors: impl IntoIterator<Item = SubscriptionCursor>,
+    ) -> Self {
+        self.resume_cursors.extend(cursors);
         self
     }
 
