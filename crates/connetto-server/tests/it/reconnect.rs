@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use connetto_core::messages::{
     AckCredits, BulkMessage, ControlMessage, FullResyncReason, Handshake, SUBSCRIPTION_REFUSED,
-    SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionSpec,
+    SUBSCRIPTION_REFUSED_SCHEMA, Subscribe, SubscriptionCursor, SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{HandshakeAuthority, IncomingFrame, Transport};
@@ -420,6 +420,46 @@ async fn an_empty_catchup_still_sends_its_completion() {
     expect_idle(&mut client).await;
 }
 
+/// A subscription presented with its own cursor resumes from it each time it is declared, and any other from the shared one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_resumes_from_its_own_cursor() {
+    let fixture = Fixture::acquire().await;
+    let (manager, _script, events, _source) = scripted(&fixture, SessionConfig::default()).await;
+    let own = [("orders", cursor_of(&events[0]))];
+    let mut client = open_scripted_with(&manager, "client-a", cursor_of(&events[2]), &own).await;
+    client
+        .send_control(ControlMessage::Subscribe(Subscribe {
+            snapshot_complete: true,
+            sub_id: "shared".to_owned(),
+            spec: SubscriptionSpec::new(QUERY),
+        }))
+        .await
+        .expect("subscribe");
+    expect_catchup_end(&mut client, "shared").await;
+    for _ in 0..2 {
+        subscribe(&mut client).await;
+        expect_patches(&mut client, &events[1..]).await;
+    }
+}
+
+/// The client releases every row at a cursor past the history, so one such cursor resyncs the subscriptions that could have caught up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_cursor_past_the_history_resyncs_every_subscription() {
+    let fixture = Fixture::acquire().await;
+    let (manager, _script, events, _source) = scripted(&fixture, SessionConfig::default()).await;
+    let own = [
+        ("orders", cursor_of(&events[1])),
+        ("other", Cursor::new(vec![1])),
+    ];
+    let mut client = open_scripted_with(&manager, "client-a", cursor_of(&events[2]), &own).await;
+    subscribe(&mut client).await;
+    let ControlMessage::FullResyncRequired(resync) = next_control_bounded(&mut client).await else {
+        panic!("expected a resync");
+    };
+    assert_eq!(resync.sub_id, "orders");
+    assert_eq!(resync.reason, FullResyncReason::CursorBeyondHistory);
+}
+
 /// A resume inside the window still snapshots a read whose snapshot never completed on the replica.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_incomplete_read_snapshots_even_inside_the_window() {
@@ -662,6 +702,16 @@ async fn open_scripted_as(
     name: &str,
     resume: Cursor,
 ) -> LoopbackTransport {
+    open_scripted_with(manager, name, resume, &[]).await
+}
+
+/// [`open_scripted_as`] where each subscription in `own` resumes from its own cursor.
+async fn open_scripted_with(
+    manager: &Arc<ScriptedManager>,
+    name: &str,
+    resume: Cursor,
+    own: &[(&str, Cursor)],
+) -> LoopbackTransport {
     let (server_transport, mut client) = loopback();
     let server = Arc::clone(manager);
     tokio::spawn(async move {
@@ -675,7 +725,11 @@ async fn open_scripted_as(
             connetto_test_harness::ids::user(name)
         )))
         .with_cursor(resume)
-        .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
+        .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>())
+        .with_resume_cursors(own.iter().map(|(label, cursor)| SubscriptionCursor {
+            sub_id: (*label).to_owned(),
+            cursor: cursor.clone(),
+        }));
     client
         .send_control(ControlMessage::Handshake(handshake))
         .await

@@ -602,7 +602,7 @@ where
             .unwrap_or_else(|| REPLICA_PREFIX.to_owned());
         let tier = base.schema.local_tier_ddl().map(str::to_owned);
         let replica = in_memory_replica(tier.as_deref());
-        run_core(
+        Box::pin(run_core(
             &replica,
             base,
             RunInputs {
@@ -617,7 +617,7 @@ where
                 fresh: true,
                 share_key_store: None,
             },
-        )
+        ))
         .await
     }
 }

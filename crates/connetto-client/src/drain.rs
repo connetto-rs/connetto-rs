@@ -516,6 +516,7 @@ where
                 now,
                 cursor_subjects: None,
                 completed_memberships: Vec::new(),
+                resume_cursors: Vec::new(),
             },
         )
         .await
@@ -1336,7 +1337,7 @@ where
                     self.drop_drain_wire().await;
                     return Ok(());
                 }
-                let event = self.rate_limited(limited);
+                let event = self.rate_limited(limited)?;
                 self.notices.push_back(event);
                 return Ok(());
             }

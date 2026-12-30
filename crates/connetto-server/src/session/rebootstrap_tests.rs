@@ -178,6 +178,7 @@ fn state() -> State {
         bind_nonce: [0; 32],
         indeterminate: None,
         resume: Resume::Fresh,
+        resume_cursors: HashMap::new(),
         resume_read_budget: Duration::from_secs(10),
         cursor_subjects: None,
         completed_memberships: BTreeSet::new(),

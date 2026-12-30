@@ -67,7 +67,7 @@ Each record still needs a predicate match and visibility verdict per client. `su
 
 ## Per-subscription cursors
 
-The client persists exactly one cursor. `_connetto_meta` is declared `CHECK (id = 1)` and every live patch overwrites it whatever its subscription, so the client maintains a single session-level resume point ([06-reconnect.md](06-reconnect.md#client-side-state)). The handshake carries one cursor, judged once against the database's timeline history into the one position every re-declared subscription replays from. Server side, [`connetto_server::materializer::Materializer::advance_cursor`] writes a per-`(session, subscription)` cursor into `subql`, which does expose `cursor_for` and `cursors_for_session`, and connetto calls neither. The only observable effect of that bookkeeping is `subql`'s non-monotonic rewind error.
+The client persists one shared cursor in `_connetto_meta`, which a live patch overwrites for every caught-up subscription at once, and a cursor of its own for each subscription at another position ([06-reconnect.md](06-reconnect.md#one-position-per-subscription)). The handshake carries both, each judged against the database's timeline history into the position its subscription replays from. Server side, [`connetto_server::materializer::Materializer::advance_cursor`] writes a per-`(session, subscription)` cursor into `subql`, which does expose `cursor_for` and `cursors_for_session`, and connetto calls neither. The only observable effect of that bookkeeping is `subql`'s non-monotonic rewind error.
 
 ## The materializer lock
 
@@ -81,5 +81,5 @@ Sharding or removing the mutex is declined, with no measurement of the one shape
 
 - **A pull path.** Push only, over one WebSocket with a credit window. The trigger to revisit is a deployment needing more concurrent readers of one shared query than one server's socket budget allows, and [02-protocol.md](02-protocol.md) already contemplates an HTTP fallback and defers it.
 - **Storing the patch instead of the event.** Match and visibility both need the event.
-- **Per-subscription resume cursors as a client-visible capability.** The bookkeeping above stays invisible, and this chapter does not add them to the wire.
+- **Per-subscription resume cursors as an application-visible capability.** They ride the handshake between the client and the server, and no application reads or sets one.
 - **Sharding the materializer mutex.** No evidence, and the one path that could contend has no measurement.

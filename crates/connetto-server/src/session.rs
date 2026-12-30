@@ -2314,6 +2314,8 @@ struct HandshakeOutcome {
     /// When each held share key dies, by its rendering.
     key_expiry: BTreeMap<ShareLinkKey, u64>,
     token_expiry: BTreeMap<ShareLinkKey, u64>,
+    /// Where each subscription presented with its own cursor resumes, by label.
+    resume_cursors: HashMap<String, Resume>,
     /// Known completed subject coverage for the resume cursor.
     cursor_subjects: Option<BTreeSet<ShareLinkKey>>,
     completed_memberships: BTreeSet<String>,
@@ -2614,8 +2616,10 @@ struct SessionState {
     /// deferral named. A write past the frontier that stands behind one waits
     /// behind it rather than closing as a gap.
     deferred: BTreeMap<u64, u64>,
-    /// Where the handshake cursor lets every re-declared subscription resume.
+    /// Where a re-declared subscription absent from `resume_cursors` resumes.
     resume: Resume,
+    /// Where each subscription presented with its own cursor resumes, by label.
+    resume_cursors: HashMap<String, Resume>,
     /// What is left of the connection's wait on reconnect-log reads, which every catchup draws from.
     resume_read_budget: Duration,
     /// Known completed subject coverage, absent while unknown or unfinished.
@@ -7425,7 +7429,23 @@ where
         drop(link_gate);
         // Judged only once registered, so a history read that lands meanwhile
         // either shows here or closes this connection (R73).
-        let resume = self.resume_from(handshake.last_cursor.as_ref());
+        let mut resume = self.resume_from(handshake.last_cursor.as_ref());
+        let mut resume_cursors: HashMap<String, Resume> = handshake
+            .resume_cursors
+            .into_iter()
+            .map(|own| (own.sub_id, self.resume_from(Some(&own.cursor))))
+            .collect();
+        // The client releases every holding when one position is past the
+        // history, so no subscription may then catch up over its missing rows.
+        if resume_cursors
+            .values()
+            .any(|own| *own == Resume::BeyondHistory)
+        {
+            resume = Resume::BeyondHistory;
+        }
+        if resume == Resume::BeyondHistory {
+            resume_cursors.clear();
+        }
         let current_cursor =
             Cursor::new(current_position.map_or_else(Vec::new, |at| self.stamp(at)));
 
@@ -7466,6 +7486,7 @@ where
             resume_expires_at: resume_token.expires_at,
             principal: Arc::new(principal),
             resume,
+            resume_cursors,
             resume_read_budget,
             writer: writer_row
                 .zip(writer_secret)
@@ -7894,6 +7915,7 @@ where
             indeterminate: None,
             deferred: BTreeMap::new(),
             resume: outcome.resume,
+            resume_cursors: outcome.resume_cursors,
             resume_read_budget: outcome.resume_read_budget,
             cursor_subjects: outcome.cursor_subjects,
             completed_memberships: outcome.completed_memberships,
@@ -12161,7 +12183,11 @@ where
         O: 'static,
         S: Send + Sync + 'static,
     {
-        let resync = match state.resume.clone() {
+        let resume = state
+            .resume_cursors
+            .get(&sub.sub_id)
+            .unwrap_or(&state.resume);
+        let resync = match resume.clone() {
             Resume::Fresh => None,
             Resume::BeyondHistory => Some(FullResyncReason::CursorBeyondHistory),
             // A catch-up never shows or hides a row that did not change, so keys

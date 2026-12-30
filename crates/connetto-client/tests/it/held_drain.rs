@@ -15,12 +15,13 @@ use connetto_client::{
 use connetto_core::messages::{
     ControlMessage, FatalError, FatalErrorReason, HandshakeAck, HeldWork, HeldWrite,
     MutationApplied, MutationConflict, MutationReject, MutationRejectReason, NonFatalError, Pong,
-    Provenance, RateLimited, ShareKeysReplaced, WriterGrant, WriterRef, WriterRequest,
-    WriterSecret,
+    Provenance, RateLimited, ShareKeysReplaced, SnapshotBegin, SnapshotEnd, WriterGrant, WriterRef,
+    WriterRequest, WriterSecret,
 };
 use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, LoopbackTransport, MAJOR_DIRECTIVE, Major, SchemaVersion, loopback};
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use tempfile::{TempDir, tempdir};
 use tokio::sync::mpsc;
@@ -1314,6 +1315,66 @@ async fn the_drain_wires_other_frames_reach_the_application_and_the_write_still_
             }),
             ClientEvent::Held(HeldWork::Drained { major: one() }),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limit_on_the_drain_wire_reports_a_position_the_replica_cannot_keep() {
+    let dir = tempdir().expect("temp dir");
+    let (mut conn, old_version) = held_under_number(&dir).await;
+    let (client_end, mut main) = loopback();
+    let answer = async {
+        next_frame(&mut main).await;
+        main.send_control(ack(schema(2, V2_DDL).version(), HELD_NUMBER))
+            .await
+            .expect("answer the handshake");
+    };
+    let (attached, ()) = tokio::join!(conn.attach(client_end), answer);
+    attached.expect("attach to major 2");
+    conn.subscribe("a", "SELECT * FROM items")
+        .await
+        .expect("subscribe");
+    for frame in [
+        ControlMessage::SnapshotBegin(SnapshotBegin {
+            sub_id: "a".to_owned(),
+        }),
+        ControlMessage::SnapshotEnd(SnapshotEnd {
+            sub_id: "a".to_owned(),
+            cursor: Cursor::new(vec![1]),
+        }),
+    ] {
+        main.send_control(frame).await.expect("send a frame");
+    }
+    pump_until(&mut conn, |event| {
+        matches!(event, ClientEvent::SnapshotEnd { .. })
+    })
+    .await;
+
+    let mut old = bound(&mut conn, old_version, HELD_NUMBER).await;
+    conn.conn()
+        .batch_execute(
+            "CREATE TEMP TRIGGER refused BEFORE UPDATE ON main._connetto_snapshot \
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .expect("install the refusal");
+    old.send_control(ControlMessage::RateLimited(RateLimited {
+        related_to: Some("a".to_owned()),
+        retry_after_ms: 10,
+    }))
+    .await
+    .expect("send the rate limit");
+    let refusal = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = conn.pump_one().await {
+                break error;
+            }
+        }
+    })
+    .await
+    .expect("the refusal within the bound");
+    assert!(
+        refusal.to_string().contains("the disk is full"),
+        "{refusal}"
     );
 }
 

@@ -53,7 +53,7 @@ pub use error::{
     refuses_subscription, subscription_refused_shape,
 };
 pub use flow::{AckCredits, Ping, Pong};
-pub use handshake::{Grant, Handshake, HandshakeAck};
+pub use handshake::{Grant, Handshake, HandshakeAck, SubscriptionCursor};
 pub use mutation::{
     ConflictRow, HeldWork, HeldWrite, MutationApplied, MutationConflict, MutationHeader,
     MutationReject, MutationRejectReason, PriorRefusal, WritesSettled,

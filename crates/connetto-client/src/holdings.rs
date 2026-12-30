@@ -530,7 +530,7 @@ pub(crate) fn release_holder(
     config: &ClientConfig,
     holder: &str,
 ) -> Result<Released, ClientError> {
-    crate::subscriptions::invalidate_snapshot(db, holder)?;
+    let replaying = crate::subscriptions::drop_snapshot(db, holder)?;
     let mut tables: BTreeSet<String> = holding::table
         .filter(holding::holder.eq(holder))
         .select(holding::tbl)
@@ -550,10 +550,41 @@ pub(crate) fn release_holder(
         );
         diesel::delete(mine).execute(db)?;
     }
+    if replaying {
+        // The replay stopped short of what the others already received, so a
+        // row they hold too may be older than their position says.
+        for beside in holders_of(db, config, &tables)? {
+            crate::subscriptions::invalidate_snapshot(db, &beside)?;
+        }
+    }
     Ok(Released {
         every: false,
         tables,
     })
+}
+
+/// The holders of this identity holding a row of one of `tables`.
+fn holders_of(
+    db: &mut SqliteConnection,
+    config: &ClientConfig,
+    tables: &BTreeSet<String>,
+) -> Result<Vec<String>, ClientError> {
+    let mut holders = holding::table
+        .filter(holding::tbl.eq_any(tables))
+        .select(holding::holder)
+        .distinct()
+        .load::<String>(db)?;
+    if !config.shared_tables.is_empty() {
+        holders.extend(
+            shared_holding::table
+                .filter(shared_holding::identity.eq(&config.client_id))
+                .filter(shared_holding::tbl.eq_any(tables))
+                .select(shared_holding::holder)
+                .distinct()
+                .load::<String>(db)?,
+        );
+    }
+    Ok(holders)
 }
 
 /// Release every subscription's holding of a row of `table`, a lowercased
@@ -763,6 +794,7 @@ pub(crate) fn prune(
 ) -> Result<Released, ClientError> {
     let mut released = Released::default();
     let mut holders = subscription_holders(db, config)?;
+    holders.extend(crate::subscriptions::abandoned_replays(db)?);
     holders.retain(|holder| !holder.starts_with(MEMBERSHIP_LABEL_PREFIX));
     if holders.is_empty() {
         return Ok(released);

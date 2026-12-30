@@ -142,6 +142,8 @@ mod residual;
 
 mod restart_sequence;
 
+mod resume_cursor;
+
 mod retention;
 
 mod revocation;

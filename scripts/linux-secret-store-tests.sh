@@ -9,7 +9,7 @@
 set -euo pipefail
 
 profile="${CARGO_TEST_PROFILE:-release}"
-nextest=(cargo +stable nextest run --cargo-profile "$profile" --all-features -p connetto-client --run-ignored ignored-only)
+nextest=(cargo +stable nextest run --cargo-profile "$profile" --all-features -p connetto-client --test it --run-ignored ignored-only)
 
 # The demo's secret-store-probe, built under the profile, printed as a path.
 build_probe() {

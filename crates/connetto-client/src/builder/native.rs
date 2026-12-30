@@ -2012,7 +2012,8 @@ where
 
     /// Dial `addr`, refusing by this device's standing before any socket
     /// opens and handing back the peer's identity once the link is live
-    /// (R76).
+    /// (R76). A device that holds a certificate but does not serve it yet
+    /// waits up to 30 seconds to serve before it dials.
     ///
     /// # Errors
     ///
@@ -2021,7 +2022,8 @@ where
     /// certificate past its expiry, which also raises
     /// `ClientEvent::CertificateExpired`, [`PeerError::ClockOutsideWindow`]
     /// with the local clock outside the certificate's window, and
-    /// [`PeerError::Link`] for a failed dial.
+    /// [`PeerError::Link`] for a failed dial, or a device that did not serve
+    /// within the wait.
     #[cfg(feature = "peer")]
     pub async fn link_peer(
         &self,
