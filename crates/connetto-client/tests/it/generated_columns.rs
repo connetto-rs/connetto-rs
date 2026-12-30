@@ -43,12 +43,21 @@ diesel::table! {
 
 /// The client's schema, translated from the server's as a build bakes it.
 fn schema() -> connetto_core::schema::SchemaBundle {
-    connetto_test_harness::bundle(connetto_translate::Documents::new(
-        PG_DDL,
-        POLICIES,
-        connetto_test_harness::FIXTURE_ROLES,
-        connetto_test_harness::FIXTURE_READER,
-    ))
+    connetto_test_harness::artifact_acknowledging::<connetto_test_harness::ConnettoDefaults>(
+        connetto_translate::Documents::new(
+            PG_DDL,
+            POLICIES,
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ),
+        &connetto_translate::Acknowledgements::new().with(
+            connetto_translate::WarningPlace::table("notes"),
+            "the titles written here hold ASCII letters only",
+        ),
+    )
+    .expect("the documents translate")
+    .bundle()
+    .clone()
 }
 
 /// One note of Alice's on the server, which serves and accepts writes to
