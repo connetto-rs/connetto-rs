@@ -12,7 +12,7 @@ use connetto_client::media::{MediaEvent, MediaPort};
 use connetto_core::device_cert::DeviceIdentity;
 use connetto_exchange::media::Media;
 use connetto_file_client::{ContentEvent, FileId, Resolved};
-use connetto_peer::Node;
+use connetto_peer::{Node, PeerEvent};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -408,6 +408,50 @@ async fn a_holder_linking_while_the_others_are_busy_is_asked_at_once() {
         assert!(
             linked_at.elapsed() < Duration::from_secs(5),
             "the new link wakes the fetch before its backoff ends"
+        );
+        assert_eq!(wants(&free), 1);
+    })
+    .await;
+}
+
+/// A holder that links before the busy one answered is asked right after
+/// that answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_linking_before_the_busy_answer_is_asked_in_the_same_round() {
+    let mut camp = Camp::new(pseudorandom(11, 100_000)).await;
+    let device = camp.devices.device("r77", 30);
+    let (busy, busy_addr, mut busy_events) = camp.devices.node(&device);
+    camp.anna.link(busy_addr).await.expect("the link completes");
+    let (free_addr, free) = camp.holder(Fault::None);
+    let port = camp.port();
+    beside(&camp.receiver, port, async {
+        let link_then_answer = async {
+            let (peer, link, request_id) = loop {
+                if let PeerEvent::Media {
+                    peer,
+                    link,
+                    message: Media::Want { request_id, .. },
+                } = busy_events.recv().await.expect("the node stays")
+                {
+                    break (peer, link, request_id);
+                }
+            };
+            camp.anna.link(free_addr).await.expect("the link completes");
+            // The driver greets a new link once it took the link on.
+            while free.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            busy.send_media(&peer, link, Media::Busy { request_id })
+                .await
+                .expect("the answer goes out");
+            std::time::Instant::now()
+        };
+        let (resolved, answered_at) =
+            tokio::join!(camp.receiver.resolve(camp.file_id), link_then_answer);
+        assert_local(&resolved.expect("resolve"), &camp.bytes);
+        assert!(
+            answered_at.elapsed() < Duration::from_secs(5),
+            "the new holder is asked before the backoff ends"
         );
         assert_eq!(wants(&free), 1);
     })
