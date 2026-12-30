@@ -9,9 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use connetto_client::{
     ClientBuilder, ClientEvent, ConnettoConnection, DataDir, MemoryRefreshStore, SyncSchema,
 };
+use connetto_core::Cursor;
 use connetto_core::messages::{
-    ControlMessage, FullResyncReason, MutationApplied, MutationReject, MutationRejectReason,
+    BulkMessage, ControlMessage, FullResyncReason, LivePatch, MutationApplied, MutationReject,
+    MutationRejectReason,
 };
+use connetto_core::traits::IncomingFrame;
 use connetto_server::LoopbackTransport;
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
@@ -301,6 +304,46 @@ async fn a_catch_up_dropped_part_way_makes_a_subscription_sharing_its_table_read
         alice.resume().await;
         assert_eq!(alice.declared_complete("a").await, !replayed);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_departure_that_cannot_read_the_other_holders_applies_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let keys = SharedKeys::default();
+    let mut alice = identity(directory.path(), &keys, "alice").await;
+    alice.holding("a", TAGS, "tags", &[1]).await;
+    alice.holding("b", TAGS, "tags", &[1]).await;
+    alice.resume().await;
+    alice.ended("a").await;
+    alice.live("b", Patch::default().update("tags", 1, 7)).await;
+    let before = store(&mut alice.conn);
+    let fault =
+        Fault::unreadable_holder("connetto_shared", "_connetto_shared_holding", "identity,");
+    let departure = IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+        "b",
+        Cursor::new(vec![0, 0, 0, 0, 0, 0, 0, 5]),
+        Patch::default().depart("tags", 1).compressed(),
+    )));
+    refused(&mut alice, &fault, departure).await;
+    assert_eq!(store(&mut alice.conn), before);
+    alice.resume().await;
+    assert!(alice.declared_complete("a").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_other_holder_of_a_shared_row_a_catch_up_lost_is_read_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let keys = SharedKeys::default();
+    let mut alice = identity(directory.path(), &keys, "alice").await;
+    alice.holding("a", TAGS, "tags", &[1]).await;
+    alice.holding("b", TAGS, "tags", &[1]).await;
+    alice.resume().await;
+    assert!(alice.declared_complete("a").await);
+    alice.ended("a").await;
+    alice.live("b", Patch::default().update("tags", 1, 7)).await;
+    alice.live("b", Patch::default().depart("tags", 1)).await;
+    alice.ended("b").await;
+    assert!(!alice.declared_complete("a").await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

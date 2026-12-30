@@ -223,18 +223,23 @@ pub(crate) fn end_replay(database: &mut SqliteConnection, label: &str) -> Result
     Ok(())
 }
 
+/// Whether a catch-up of `label` applied rows and has not ended.
+pub(crate) fn replaying(database: &mut SqliteConnection, label: &str) -> Result<bool, ClientError> {
+    Ok(snapshot::table
+        .find(label)
+        .select(snapshot::replaying)
+        .first(database)
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// Forget the delivery of `label`, answering whether its catch-up had applied
 /// rows and not ended.
 pub(crate) fn drop_snapshot(
     database: &mut SqliteConnection,
     label: &str,
 ) -> Result<bool, ClientError> {
-    let replaying = snapshot::table
-        .find(label)
-        .select(snapshot::replaying)
-        .first(database)
-        .optional()?
-        .unwrap_or(false);
+    let replaying = replaying(database, label)?;
     diesel::delete(snapshot::table.find(label)).execute(database)?;
     Ok(replaying)
 }

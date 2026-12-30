@@ -875,3 +875,21 @@ async fn a_stale_live_patch_still_settles_its_writes() {
     };
     assert_eq!(pong.nonce, 302);
 }
+
+#[tokio::test]
+async fn a_repeated_row_subscription_leaves_no_route_behind() {
+    let fixture = Fixture::acquire().await;
+    let manager = manager(&fixture).await;
+    let mut state = state();
+    let (mut server, _client) = loopback();
+    for query in [
+        "SELECT * FROM notes",
+        "SELECT * FROM notes",
+        "SELECT * FROM notes WHERE id = 1",
+    ] {
+        subscribe(&manager, &mut server, &mut state, query).await;
+        assert_eq!(manager.routes.lock().await.len(), 1);
+    }
+    manager.unsubscribe_all(state).await;
+    assert_eq!(manager.routes.lock().await.len(), 0);
+}

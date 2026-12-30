@@ -12241,6 +12241,8 @@ where
     /// The route also records the table the subscription reads, taken from the
     /// translated SQL rather than from the client's text, because that is what
     /// a moved grant is matched against (R7).
+    ///
+    /// Another registration holding the label is released.
     async fn attach_row_route(
         &self,
         sub: &Subscribe,
@@ -12274,7 +12276,7 @@ where
             .get(&sub.sub_id)
             .map(|row| (row.first_delivery, row.delivered, row.warned));
         let (first_delivery, delivered, warned) = carried.unwrap_or((None, 0, false));
-        state.subs.insert(
+        let replaced = state.subs.insert(
             sub.sub_id.clone(),
             RowSub {
                 reg: reg.clone(),
@@ -12284,6 +12286,12 @@ where
                 warned,
             },
         );
+        if let Some(RowSub { reg: old, .. }) = replaced
+            && old.consumer_id != reg.consumer_id
+        {
+            self.remove_route(old.consumer_id).await;
+            self.materializer.lock().await.unregister(old.sub_id);
+        }
     }
 
     /// Replace what one subscription holds, because a grant reaching its table

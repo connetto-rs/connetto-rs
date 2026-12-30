@@ -18,7 +18,7 @@ use core::fmt::Write as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use diesel::prelude::*;
-use diesel::sql_types::Text;
+use diesel::sql_types::{Bool, Text};
 use sqlite_diff_rs::{DiffSet, DynTable, PatchsetFormat, PatchsetOp, TableSchema};
 
 use crate::outbox;
@@ -404,6 +404,46 @@ impl PatchHoldings {
             keys.hold(db, &self.identity, holder, &keys.written)?;
         }
         Ok(())
+    }
+
+    /// The holders of this identity besides `holder` holding a row that left it.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the holdings cannot be read.
+    pub(crate) fn left_to_others(
+        &self,
+        db: &mut SqliteConnection,
+        config: &ClientConfig,
+        holder: &str,
+    ) -> Result<BTreeSet<String>, ClientError> {
+        let mut holders = BTreeSet::new();
+        for keys in &self.tables {
+            for chunk in keys.left.chunks(CHUNK) {
+                // The key clause depends on the table's key columns, which only
+                // the catalog knows.
+                let left = diesel::dsl::sql::<Bool>(&format!("key IN ({})", keys.keys_of(chunk)));
+                holders.extend(if keys.shared {
+                    shared_holding::table
+                        .filter(shared_holding::identity.eq(&config.client_id))
+                        .filter(shared_holding::holder.ne(holder))
+                        .filter(shared_holding::tbl.eq(&keys.table))
+                        .filter(left)
+                        .select(shared_holding::holder)
+                        .distinct()
+                        .load::<String>(db)?
+                } else {
+                    holding::table
+                        .filter(holding::holder.ne(holder))
+                        .filter(holding::tbl.eq(&keys.table))
+                        .filter(left)
+                        .select(holding::holder)
+                        .distinct()
+                        .load::<String>(db)?
+                });
+            }
+        }
+        Ok(holders)
     }
 
     /// For a departure batch, after [`release`](Self::release): delete each
