@@ -199,6 +199,8 @@ A read the server will not serve is refused, never truncated, and every cause re
 
 In wire version 14, `Subscribe.snapshot_complete` is required, `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query, the server states the whole life of a hidden membership subscription, `MembershipOpened` naming the subscriptions it serves and `MembershipClosed` its end, and a share key is named by its share link, the namespace and id of the link it presents, in `Handshake.cursor_subjects`, in the grant and revocation messages and in `ShareKeysDropped`.
 
+`Handshake.completed_memberships` lists the membership tables whose snapshot completed on the replica, by catalog name. It is empty when absent, and the server then sends every membership whole.
+
 [`connetto_core::version::PROTOCOL_VERSION`] rides on `Handshake.protocol_version`, and the server closes with `FatalErrorReason::ProtocolVersionMismatch` on a mismatch, before the ack. There is no negotiation. A client on the wrong version is disconnected.
 
 The version bumps on any breaking change to `ControlMessage`, `BulkMessage`, framing, or compression discipline, which is the doctrine the constant carries. Compatible additive changes, a new optional field on an existing struct, do not require a bump, because MessagePack-encoded named structs tolerate unknown and missing fields at the serde layer. Adding a variant to [`connetto_core::messages::FullResyncReason`] or [`connetto_core::messages::FatalErrorReason`] is a breaking change, because neither enum has a forward-compatible fallback for an unknown value.

@@ -328,6 +328,7 @@ mod subscribe_window;
 mod subscription_translate;
 
 mod typed_binds;
+mod typed_uploads;
 
 mod throttle;
 

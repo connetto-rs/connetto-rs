@@ -189,7 +189,7 @@ fn expanded_update_changeset() -> Vec<u8> {
 
 /// A patchset that inserts one full row of `table`. A patchset carries no
 /// prior image, so no conflict is planned for it.
-fn patchset_insert(table: SimpleTable, values: Vec<Value<String, Vec<u8>>>) -> Vec<u8> {
+pub(super) fn patchset_insert(table: SimpleTable, values: Vec<Value<String, Vec<u8>>>) -> Vec<u8> {
     let insert = values.into_iter().enumerate().fold(
         Insert::<_, String, Vec<u8>>::from(table),
         |insert, (ordinal, value)| {

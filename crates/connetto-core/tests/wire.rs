@@ -219,6 +219,19 @@ fn a_known_empty_subject_checkpoint_survives_the_wire_distinct_from_an_unspecifi
 }
 
 #[test]
+fn completed_memberships_round_trip_and_default_empty() {
+    let mut handshake = Handshake::new(PROTOCOL_VERSION, "client-a");
+    let empty = serde_json::to_value(&handshake).expect("encode handshake");
+    assert!(empty.get("completed_memberships").is_none());
+    assert_eq!(
+        serde_json::from_value::<Handshake>(empty).expect("decode handshake"),
+        handshake,
+    );
+    handshake.completed_memberships = vec!["team_members".into(), "project_members".into()];
+    round_trip_control(&ControlMessage::Handshake(handshake));
+}
+
+#[test]
 fn subscription_requires_snapshot_completion() {
     let missing = serde_json::json!({
         "sub_id": "orders",

@@ -58,8 +58,7 @@ const PG_DDL: &str = "-- connetto:major 1\n\
                       CREATE TABLE mod_notes (id INT PRIMARY KEY, about TEXT, kind TEXT, body TEXT);\
                       CREATE TABLE stamps (at TIMESTAMPTZ PRIMARY KEY, owner TEXT, body TEXT);\
                       CREATE TABLE amounts (k NUMERIC(10,2) PRIMARY KEY, owner TEXT, price NUMERIC(10,2));\
-                      CREATE TABLE media (id INT PRIMARY KEY, owner TEXT, content_id BYTEA, title TEXT);\
-                      CREATE TABLE labels (id INT PRIMARY KEY, owner TEXT, name TEXT CHECK (name = lower(name)));";
+                      CREATE TABLE media (id INT PRIMARY KEY, owner TEXT, content_id BYTEA, title TEXT);";
 /// The harness's fixture roles, granting this fixture's tables to anonymous
 /// and signed-in callers alone, as a deployment over the core does. A grant on
 /// every table in `public` would reopen the core's revoked views, and a bot
@@ -82,8 +81,11 @@ const ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
      GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer \
        TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
-     GRANT SELECT, INSERT, UPDATE, DELETE ON records, mod_notes, stamps, amounts, media, labels \
+     GRANT SELECT, INSERT, UPDATE, DELETE ON records, mod_notes, stamps, amounts, media \
        TO anon, authenticated;";
+/// A record is visible to its owner or a named share key, a note only when it
+/// is kind `visible`, which the owner-declared query overrides, and a stamp,
+/// an amount or a media row to its owner.
 const POLICIES: &str = "ALTER TABLE records ENABLE ROW LEVEL SECURITY;\n\
      CREATE POLICY records_p ON records USING (\
          owner = current_setting('app.user_id', true) \
@@ -97,9 +99,7 @@ const POLICIES: &str = "ALTER TABLE records ENABLE ROW LEVEL SECURITY;\n\
      ALTER TABLE amounts ENABLE ROW LEVEL SECURITY;\n\
      CREATE POLICY amounts_p ON amounts USING (owner = current_setting('app.user_id', true));\n\
      ALTER TABLE media ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY media_p ON media USING (owner = current_setting('app.user_id', true));\n\
-     ALTER TABLE labels ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY labels_p ON labels USING (owner = current_setting('app.user_id', true));";
+     CREATE POLICY media_p ON media USING (owner = current_setting('app.user_id', true));";
 
 diesel::table! {
     records (id) {
@@ -205,7 +205,6 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
     exec(pool, "DROP TABLE IF EXISTS stamps CASCADE").await;
     exec(pool, "DROP TABLE IF EXISTS amounts CASCADE").await;
     exec(pool, "DROP TABLE IF EXISTS media CASCADE").await;
-    exec(pool, "DROP TABLE IF EXISTS labels CASCADE").await;
     reset_audit_table(pool).await;
     let mut conn = pool.get().await.expect("a connection");
     conn.batch_execute(PG_DDL).await.expect("the tables create");
@@ -224,7 +223,7 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
     exec(pool, "GRANT SELECT ON auth_events TO app_reader").await;
     exec(
         pool,
-        "GRANT SELECT ON records, mod_notes, stamps, amounts, media, labels TO app_reader",
+        "GRANT SELECT ON records, mod_notes, stamps, amounts, media TO app_reader",
     )
     .await;
     exec(pool, "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader").await;
@@ -282,14 +281,7 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
         .await
         .expect("seed notes");
     fixture
-        .start_replication(&[
-            "records",
-            "mod_notes",
-            "stamps",
-            "amounts",
-            "media",
-            "labels",
-        ])
+        .start_replication(&["records", "mod_notes", "stamps", "amounts", "media"])
         .await;
 }
 
@@ -1314,63 +1306,6 @@ async fn a_download_pages_through_a_table_keyed_by_a_timestamp() {
         bodies.into_iter().map(|row| row.body).collect::<Vec<_>>(),
         expected,
         "every one of alice's stamps arrives once and none of bob's"
-    );
-}
-
-/// A table whose replica calls one of connetto's SQL functions, here the case
-/// fold its check translates to, downloads its owner's rows.
-#[tokio::test]
-async fn a_download_carries_a_table_whose_replica_folds_case() {
-    #[derive(QueryableByName)]
-    struct Name {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        name: String,
-    }
-
-    let _keyring = isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    let pool = admin_pool(&fixture).await;
-    reset_portability_fixture(&pool, &fixture).await;
-    fixture.provision_auth_tables().await;
-    exec(
-        &pool,
-        &format!(
-            "INSERT INTO labels (id, owner, name) VALUES (1, '{}', 'groceries'), (2, '{}', 'travel')",
-            connetto_test_harness::ids::user("alice"),
-            connetto_test_harness::ids::user("bob"),
-        ),
-    )
-    .await;
-    let list = PortabilityList::new("r61-fixture").query(PortabilityQuery::new(
-        "SELECT id, owner, name FROM labels",
-        "labels",
-    ));
-
-    let (builder, _idp, _keys) = portability_builder(&fixture, list).await;
-    let parts = builder.build().await.expect("the deployment assembles");
-    let mut sink = BytesSink::default();
-    parts
-        .handle
-        .download_data(
-            connetto_test_harness::ids::user("alice"),
-            &DataRequester::Operator(connetto_test_harness::ids::user("marco")),
-            &mut sink,
-        )
-        .await
-        .expect("the download finishes");
-
-    let (data, _manifest) = unzip_rows(&sink.bytes);
-    let (mut db, _file) = archive_db(&data);
-    let names: Vec<Name> = diesel::RunQueryDsl::load(
-        diesel::sql_query("SELECT name FROM labels ORDER BY id"),
-        &mut db,
-    )
-    .expect("read the labels");
-    assert_eq!(
-        names.into_iter().map(|row| row.name).collect::<Vec<_>>(),
-        ["groceries"],
-        "alice's label arrives and bob's does not"
     );
 }
 

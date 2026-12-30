@@ -178,41 +178,6 @@ pub const BOT_LIST_WILDCARD: &str = "*";
 /// which the application registers on every replica connection it opens.
 pub const UUID_FUNCTION: &str = "uuidv4";
 
-/// The function a translated `jsonb` value passes through, answering the text
-/// PostgreSQL prints for it.
-pub const JSONB_FUNCTION: &str = "connetto_jsonb";
-
-/// The function a translated `->>` or `#>>` calls, answering the text it
-/// extracts as PostgreSQL does.
-pub const JSONB_TEXT_FUNCTION: &str = "connetto_jsonb_text";
-
-/// The collation a translated `jsonb` column declares, ordering documents as
-/// `jsonb`'s btree operator class does.
-pub const JSONB_COLLATION: &str = "connetto_jsonb";
-
-/// pg2sqlite's `jsonb` functions and collation under [`JSONB_FUNCTION`],
-/// [`JSONB_TEXT_FUNCTION`] and [`JSONB_COLLATION`], the set the translation
-/// names and every replica connection registers.
-#[cfg(feature = "sqlite-functions")]
-#[must_use]
-pub fn jsonb_functions() -> pg2sqlite_runtime::JsonbFunctions {
-    pg2sqlite_runtime::JsonbFunctions::new(JSONB_FUNCTION, JSONB_TEXT_FUNCTION, JSONB_COLLATION)
-}
-
-/// The SQLite function a translated `lower` calls, folding as the server does.
-pub const LOWER_FUNCTION: &str = "connetto_lower";
-
-/// The SQLite function a translated `upper` calls, folding as the server does.
-pub const UPPER_FUNCTION: &str = "connetto_upper";
-
-/// pg2sqlite's case folds under [`LOWER_FUNCTION`] and [`UPPER_FUNCTION`],
-/// which the translation names and every replica connection registers.
-#[cfg(feature = "sqlite-functions")]
-#[must_use]
-pub fn case_fold_functions() -> pg2sqlite_runtime::CaseFoldFunctions {
-    pg2sqlite_runtime::CaseFoldFunctions::new(LOWER_FUNCTION, UPPER_FUNCTION)
-}
-
 /// The SQLite function of the role a replica connection acts as. A statement
 /// a policy or a grant gates fails where it is not a role of the deployment.
 pub const ACTING_ROLE_FUNCTION: &str = "connetto_acting_role";
@@ -239,24 +204,6 @@ pub fn register_acting_role(
         SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
         move || role.clone(),
     )
-}
-
-/// Registers on `conn` the [`jsonb_functions`] and the
-/// [`case_fold_functions`], which a translated replica's DDL may call before
-/// any row exists, and `role` as [`register_acting_role`] does.
-///
-/// # Errors
-///
-/// SQLite's refusal of a registration.
-#[cfg(feature = "sqlite-functions")]
-pub fn register_replica_functions(
-    conn: &mut diesel::sqlite::SqliteConnection,
-    role: Option<&str>,
-) -> diesel::QueryResult<()> {
-    jsonb_functions()
-        .register(conn)
-        .and_then(|()| case_fold_functions().register(conn))
-        .and_then(|()| register_acting_role(conn, role))
 }
 
 /// The SQLite function connetto registers on every replica connection and

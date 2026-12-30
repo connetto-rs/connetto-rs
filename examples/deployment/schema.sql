@@ -1,7 +1,7 @@
 -- Apply connetto-schema core and layer, this file, connetto_file_server::DEPLOYMENT_DDL,
 -- roles.sql, content.sql, policies.sql, then seed.sql.
 -- The application schema major R31 routes and refuses connections by.
--- connetto:major 7
+-- connetto:major 8
 CREATE TABLE orders (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), owner_id UUID NOT NULL, quantity BIGINT NOT NULL CHECK (quantity >= 0), created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 
 -- Order lines keyed by order and line number.

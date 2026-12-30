@@ -145,20 +145,24 @@ async fn term_manager(
 async fn term_client(
     manager: &Arc<TermManager>,
     resume: Cursor,
+    completed_memberships: &[&str],
 ) -> (LoopbackTransport, SessionTask) {
     let (server, mut client) = loopback();
     let serving = Arc::clone(manager);
     let task = tokio::spawn(async move { serving.serve(server).await });
+    let mut handshake = Handshake::new(PROTOCOL_VERSION, "gone")
+        .with_grant(connetto_core::messages::Grant::new(format!(
+            "user:{}",
+            connetto_test_harness::ids::user("gone")
+        )))
+        .with_cursor(resume)
+        .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
+    handshake.completed_memberships = completed_memberships
+        .iter()
+        .map(|table| (*table).to_owned())
+        .collect();
     client
-        .send_control(ControlMessage::Handshake(
-            Handshake::new(PROTOCOL_VERSION, "gone")
-                .with_grant(connetto_core::messages::Grant::new(format!(
-                    "user:{}",
-                    connetto_test_harness::ids::user("gone")
-                )))
-                .with_cursor(resume)
-                .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>()),
-        ))
+        .send_control(ControlMessage::Handshake(handshake))
         .await
         .expect("handshake");
     assert!(matches!(
@@ -216,13 +220,103 @@ async fn expect_closed(client: &mut LoopbackTransport, task: SessionTask) {
     ended.expect("the session closes cleanly");
 }
 
+async fn expect_membership_reads(client: &mut LoopbackTransport, completed_memberships: &[&str]) {
+    let mut mirrored = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let ControlMessage::MembershipOpened(opened) = next_control(client).await else {
+            panic!("expected membership announcement");
+        };
+        if !completed_memberships.contains(&opened.member_table.as_str()) {
+            let ControlMessage::SnapshotBegin(begin) = next_control(client).await else {
+                panic!("an incomplete membership needs a snapshot");
+            };
+            assert_eq!(begin.sub_id, opened.sub_id);
+            let BulkMessage::SnapshotPatch(patch) = next_bulk(client).await else {
+                panic!("expected membership snapshot data");
+            };
+            assert_eq!(patch.sub_id, opened.sub_id);
+        }
+        expect_catchup_end(client, &opened.sub_id).await;
+        mirrored.insert(opened.member_table);
+    }
+    assert_eq!(
+        mirrored,
+        std::collections::BTreeSet::from([
+            "order_members".to_owned(),
+            "quantity_members".to_owned(),
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_snapshots_incomplete_memberships_without_reusing_completion() {
+    let fixture = acquire_fixture().await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for completed_memberships in [&[][..], &["order_members"][..]] {
+            let (manager, _script, events) = term_manager(&fixture).await;
+            let (mut client, task) =
+                term_client(&manager, cursor_of(&events[0]), completed_memberships).await;
+            expect_patches_before_truncate(&mut client, &events[1..]).await;
+            expect_catchup_end(&mut client, "orders").await;
+            expect_membership_reads(&mut client, completed_memberships).await;
+            client
+                .send_control(ControlMessage::Unsubscribe(
+                    connetto_core::messages::Unsubscribe {
+                        sub_id: "orders".to_owned(),
+                    },
+                ))
+                .await
+                .expect("unsubscribe term");
+            let mut closed = std::collections::BTreeSet::new();
+            for _ in 0..2 {
+                let ControlMessage::MembershipClosed(ended) = next_control(&mut client).await
+                else {
+                    panic!("ending the term closes its memberships");
+                };
+                closed.insert(ended.sub_id);
+            }
+            assert_eq!(
+                closed,
+                std::collections::BTreeSet::from([
+                    ORDER_MEMBERS.to_owned(),
+                    "connetto-membership:quantity_members".to_owned(),
+                ])
+            );
+            client
+                .send_control(ControlMessage::Subscribe(Subscribe {
+                    snapshot_complete: true,
+                    sub_id: "orders".to_owned(),
+                    spec: SubscriptionSpec::new(TERM_QUERY),
+                }))
+                .await
+                .expect("reopen term");
+            expect_patches_before_truncate(&mut client, &events[1..]).await;
+            expect_catchup_end(&mut client, "orders").await;
+            expect_membership_reads(&mut client, &[]).await;
+            client.close().await.expect("close peer");
+            tokio::time::timeout(WAIT, task)
+                .await
+                .expect("session finishes before deadline")
+                .expect("session did not panic")
+                .expect("session closed cleanly");
+        }
+    })
+    .await
+    .expect("membership reconnect completes before deadline");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fatal_during_membership_catchup_opens_no_next_membership() {
     let fixture = acquire_fixture().await;
     tokio::time::timeout(Duration::from_secs(90), async {
         let (manager, script, events) = term_manager(&fixture).await;
         let (arrived, release) = hold_page(&script);
-        let (mut client, task) = term_client(&manager, cursor_of(&events[0])).await;
+        let (mut client, task) = term_client(
+            &manager,
+            cursor_of(&events[0]),
+            &["order_members", "quantity_members"],
+        )
+        .await;
         page_arrived(&arrived).await;
         let (member_arrived, _member_release) = hold_page(&script);
         release.notify_one();
@@ -246,7 +340,12 @@ async fn a_live_term_opens_each_membership_and_keeps_serving() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let (manager, script, events) = term_manager(&fixture).await;
         let (arrived, release) = hold_page(&script);
-        let (mut client, task) = term_client(&manager, cursor_of(&events[0])).await;
+        let (mut client, task) = term_client(
+            &manager,
+            cursor_of(&events[0]),
+            &["order_members", "quantity_members"],
+        )
+        .await;
         page_arrived(&arrived).await;
         release.notify_one();
         expect_patches_before_truncate(&mut client, &events[1..]).await;
@@ -356,7 +455,12 @@ async fn a_membership_names_its_terms_and_closes_with_the_last() {
     let fixture = acquire_fixture().await;
     tokio::time::timeout(Duration::from_secs(90), async {
         let (manager, _script, events) = term_manager(&fixture).await;
-        let (mut client, _task) = term_client(&manager, cursor_of(&events[0])).await;
+        let (mut client, _task) = term_client(
+            &manager,
+            cursor_of(&events[0]),
+            &["order_members", "quantity_members"],
+        )
+        .await;
         let frames = frames_through_pong(&mut client, 1).await;
         assert_eq!(
             opened(&frames),
@@ -395,7 +499,12 @@ async fn a_membership_reopened_after_its_end_is_sent_whole() {
     let fixture = acquire_fixture().await;
     tokio::time::timeout(Duration::from_secs(90), async {
         let (manager, _script, events) = term_manager(&fixture).await;
-        let (mut client, _task) = term_client(&manager, cursor_of(&events[0])).await;
+        let (mut client, _task) = term_client(
+            &manager,
+            cursor_of(&events[0]),
+            &["order_members", "quantity_members"],
+        )
+        .await;
         let begins = |frames: &[IncomingFrame]| {
             frames
                 .iter()
@@ -432,7 +541,12 @@ async fn a_membership_ended_by_itself_is_closed() {
     let fixture = acquire_fixture().await;
     tokio::time::timeout(Duration::from_secs(90), async {
         let (manager, _script, events) = term_manager(&fixture).await;
-        let (mut client, _task) = term_client(&manager, cursor_of(&events[0])).await;
+        let (mut client, _task) = term_client(
+            &manager,
+            cursor_of(&events[0]),
+            &["order_members", "quantity_members"],
+        )
+        .await;
         frames_through_pong(&mut client, 1).await;
         unsubscribe(&mut client, ORDER_MEMBERS).await;
         assert_eq!(

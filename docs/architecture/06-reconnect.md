@@ -75,6 +75,7 @@ Handshake {
   resume_token,     // the credential proving the run's handle, absent on a first connect
   last_cursor,      // the client's resume cursor, absent if never synced
   cursor_subjects,  // completed subject coverage for last_cursor
+  completed_memberships, // membership tables with completed snapshots, by catalog name
   grants,           // zero or more opaque grants
   writer,           // issue a number, or present a number/device
   settled_through,  // prune the server's settled records at or below this
@@ -100,7 +101,7 @@ The handle is real and everything operational keys on it. The per-subscription c
 
 A grant that fails to resolve does not end the connection. The handshake succeeds on whatever resolved ([12-identity-session-capability.md](12-identity-session-capability.md)).
 
-After `HandshakeAck`, the client re-sends all its `Subscribe` messages, each carrying `snapshot_complete`.
+After `HandshakeAck`, the client re-sends all its `Subscribe` messages with `snapshot_complete` from the exact identifier, query and typed binds. Completion survives a restart, grace retention and a stored declaration's hold, but ends when the last interest expires or the declaration changes. A table reset invalidates affected holders, and a history reset invalidates all holders before another cursor can cover their rows.
 
 A silent peer is noticed on both sides. The handshake waits at most [`connetto_client::builder::SyncTuning::answer_within`] (10 s) from the `Handshake` send to the `HandshakeAck`, so a server frozen mid-dial costs one backoff and a redial. Once connected, the client sends `Ping` after [`connetto_client::builder::SyncTuning::probe_after`] (15 s) with no inbound frame and drops the transport after `answer_within` more with none, which shows the application `SyncStatus::Offline` and starts this flow. Every deadline compares real elapsed time, so a timer a throttled tab fires late never drops a link that received a frame. The server closes a session that sent nothing for [`connetto_server::session::SessionConfig::idle_limit`] (60 s) through the exit a dropped socket takes, releasing its registration and subscriptions.
 
