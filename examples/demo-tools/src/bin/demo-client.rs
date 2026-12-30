@@ -14,9 +14,9 @@
 //!   token). The replica is encrypted at rest under a key kept in the OS
 //!   keyring, one entry per path. A client with no token keeps its replica in
 //!   memory.
-//! - `CONNETTO_KEYS`: share keys, comma separated, each written as its grant,
-//!   `=`, and the subject it renders as (default none). Each is checked on its
-//!   own, so an expired one costs the caller only what that key opened.
+//! - `CONNETTO_KEYS`: share keys, a JSON array of `[grant, link]` pairs whose
+//!   link is a `{"namespace_id", "id"}` object (default none). Each is checked
+//!   on its own, so an expired one costs the caller only what that key opened.
 //! - `CONNETTO_SUB_ID`: subscription id (default `default`).
 //! - `CONNETTO_QUERY`: the row subscription `SELECT` (required).
 //! - `CONNETTO_KEY_STORE`: `keyutils` keeps the replica keys in the kernel
@@ -43,7 +43,7 @@ use connetto_client::{
     ClientBuilder, ClientError, ClientEvent, ConnettoConnection, ContentPlace, Gate, Grant,
     HeldCredential, Located, NativeTransport, ReplicaPlace, SyncSchema,
 };
-use connetto_core::auth::CapabilitySubject;
+use connetto_core::auth::{CapabilitySubject, ShareLinkKey};
 use connetto_demo_tools::env::{read_artifact, var_or};
 use diesel::connection::SimpleConnection;
 
@@ -71,22 +71,16 @@ impl ReplicaPlace for DbPath {
 }
 
 /// The share keys `CONNETTO_KEYS` names.
-fn share_keys() -> Result<Vec<(Grant, CapabilitySubject<String>)>> {
-    std::env::var("CONNETTO_KEYS")
-        .ok()
-        .iter()
-        .flat_map(|keys| keys.split(','))
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            let (grant, subject) = key
-                .split_once('=')
-                .ok_or_else(|| anyhow!("a CONNETTO_KEYS entry is grant=subject, got {key}"))?;
-            Ok((
-                Grant::new(grant.to_owned()),
-                CapabilitySubject::new(subject.to_owned()),
-            ))
-        })
-        .collect()
+fn share_keys() -> Result<Vec<(Grant, CapabilitySubject)>> {
+    let Ok(keys) = std::env::var("CONNETTO_KEYS") else {
+        return Ok(Vec::new());
+    };
+    let keys: Vec<(String, ShareLinkKey)> = serde_json::from_str(&keys)
+        .context("CONNETTO_KEYS is a JSON array of [grant, link] pairs")?;
+    Ok(keys
+        .into_iter()
+        .map(|(grant, link)| (Grant::new(grant), CapabilitySubject::new(link)))
+        .collect())
 }
 
 /// Connect as the environment says, returning the connected, unstarted

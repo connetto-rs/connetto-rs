@@ -38,7 +38,7 @@ impl connetto_client::LiveSpec for PhotosById {
         T::Error: core::fmt::Display,
     {
         photo::photos::table
-            .order(photo::photos::id)
+            .order((photo::photos::namespace_id, photo::photos::id))
             .select(photo::Photo::as_select())
     }
 }
@@ -189,9 +189,10 @@ async fn a_pinned_photo_stays_local_and_heals_the_lost_server_copy() {
         .expect("unpin the kept photo");
     assert!(content.content_pins().await.expect("list pins").is_empty());
     assert!(
-        live.rows()
-            .iter()
-            .any(|photo| photo.id == loose_photo && photo.content_state.as_deref() == Some("lost")),
+        live.rows().iter().any(|photo| {
+            (photo.namespace_id, photo.id) == loose_photo
+                && photo.content_state.as_deref() == Some("lost")
+        }),
         "no device holds the unpinned photo, so it stays lost"
     );
 

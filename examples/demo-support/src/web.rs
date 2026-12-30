@@ -44,6 +44,9 @@ pub fn demo_builder() -> WebClientBuilder {
                 .with_max_backoff(Duration::from_secs(2)),
         )
         .with_upstream("db-upstream", crate::DEMO_QUERY)
+        .with_upstream("db-photo-users", "SELECT * FROM users")
+        .with_upstream("db-photo-resources", "SELECT * FROM resources")
+        .with_upstream("db-photo-user-grants", "SELECT * FROM user_grants")
         .with_upstream("db-photos-upstream", crate::PHOTO_QUERY)
         .with_upstream("db-products-upstream", crate::PRODUCT_QUERY)
         .with_content_namespace("connetto-photo-content")
@@ -673,6 +676,9 @@ pub async fn boot_with(db_prefix: &'static str, auth_db: &'static str) -> Result
     connetto_web::logging::init_console();
     WebClientBuilder::new(crate::DEMO_WS_URL, crate::demo_schema())
         .with_upstream("db-upstream", crate::DEMO_QUERY)
+        .with_upstream("db-photo-users", "SELECT * FROM users")
+        .with_upstream("db-photo-resources", "SELECT * FROM resources")
+        .with_upstream("db-photo-user-grants", "SELECT * FROM user_grants")
         .with_upstream("db-photos-upstream", crate::PHOTO_QUERY)
         .with_upstream("db-products-upstream", crate::PRODUCT_QUERY)
         .with_content_namespace("connetto-photo-content")
@@ -708,7 +714,10 @@ pub async fn stage_photo(
     identity: &rosetta_uuid::Uuid,
     team: Option<&crate::TeamIdentity>,
 ) -> Result<
-    (connetto_file_core::FileId, rosetta_uuid::Uuid),
+    (
+        connetto_file_core::FileId,
+        (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
+    ),
     connetto_web::TabStageError<diesel::result::Error>,
 > {
     let buffer = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())

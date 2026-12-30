@@ -44,15 +44,8 @@ const SUB: &str = "orders";
 /// How long any one expected frame or database state is given.
 const WAIT: Duration = Duration::from_secs(120);
 
-type Manager = SessionManager<
-    PgSnapshotSource,
-    RosterAuth,
-    ConnettoDefaults,
-    NoConnector,
-    PgOplog,
-    String,
-    NoSigner,
->;
+type Manager =
+    SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, NoConnector, PgOplog, NoSigner>;
 
 async fn next_frame(client: &mut LoopbackTransport, what: &str) -> IncomingFrame {
     let frame = tokio::time::timeout(WAIT, client.recv())
@@ -84,7 +77,7 @@ async fn connect(manager: &Arc<Manager>, cursor: Option<Cursor>) -> LoopbackTran
     if let Some(cursor) = cursor {
         handshake = handshake
             .with_cursor(cursor)
-            .with_cursor_subjects(core::iter::empty::<&str>());
+            .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
     }
     client
         .send_control(ControlMessage::Handshake(handshake))

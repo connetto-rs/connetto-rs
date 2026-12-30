@@ -118,8 +118,10 @@ pub fn act(action: Action) {
 
 /// Each photo's display source by row id, which the core resolves through
 /// its content store, empty when the core cannot answer.
-pub async fn photo_sources(rows: Vec<support::Photo>) -> HashMap<String, String> {
-    ask("photo_sources", &PhotoSources { photos: &rows }).await
+pub async fn photo_sources(rows: Vec<support::Photo>) -> HashMap<support::PhotoKey, String> {
+    let sources: Vec<(support::PhotoKey, String)> =
+        ask("photo_sources", &PhotoSources { photos: &rows }).await;
+    sources.into_iter().collect()
 }
 
 /// The account each still-provisional team note came from, by note id, which

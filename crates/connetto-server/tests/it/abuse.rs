@@ -27,15 +27,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use connetto_core::PROTOCOL_VERSION;
 use connetto_core::SessionId;
-use connetto_core::auth::Principal;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, Grant, Handshake, SUBSCRIPTION_REFUSED, Subscribe,
     SubscriptionShape, SubscriptionSpec, subscription_refused_shape,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_core::{Cursor, PROTOCOL_VERSION};
 use connetto_schema::authz_account_operation::AccountOperation;
 use connetto_schema::{account_events, platform_user_blocks};
 use connetto_server::audit::{AUTH_OP_TYPE, AuthOp, pg_audit_hook};
@@ -43,12 +42,10 @@ use connetto_server::defaults::auth_events;
 use connetto_server::{
     AbuseConfig, AbuseLimits, BanFuture, BannedSessions, ConnectionLimits, Crossing, Enforcement,
     EnforcementFuture, EnforcementPolicy, LoopbackTransport, ManagerBuilder, Materializer, NewBan,
-    NoConnector, PageSpec, PersonLimits, RequestGuard, SessionManager, SnapshotEstimate,
-    SnapshotPage, SnapshotSource, ThrottleConfig, TierLimits, loopback, pg_ban_store,
-    pg_write_target,
+    NoConnector, PersonLimits, RequestGuard, SessionManager, ThrottleConfig, TierLimits, loopback,
+    pg_ban_store, pg_write_target,
 };
 use connetto_test_harness::change_feed::ChangeFeed;
-use connetto_test_harness::wire_tables::orders_table;
 use connetto_test_harness::{
     ConnettoDefaults, Fixture, RosterAuth, RowValue, WITHHELD_ID, insert_changeset,
 };
@@ -56,10 +53,11 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
 use subql::backend::Pg18;
 use subql::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
 use tokio::sync::watch;
+
+use super::throttle::SeedSnapshot;
 
 const PG_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -70,82 +68,8 @@ const GHOST: &str = "SELECT * FROM nosuch WHERE quantity > 0";
 const WINDOW: Duration = Duration::from_secs(300);
 /// How long a test waits for work that rides a spawned task.
 const SETTLE: Duration = Duration::from_secs(5);
-/// The capability whose relation the application deleted. The token still checks
-/// out, so nothing about the handshake changes and the rows simply stop matching.
-const REVOKED_KEY: &str = "key:gone";
-
-/// A snapshot source with one row, and none at all for a caller whose only
-/// share key was withdrawn.
-struct KeyedSnapshot;
-
-impl SnapshotSource for KeyedSnapshot {
-    type Error = std::convert::Infallible;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the trait method is async and this body finishes without awaiting"
-    )]
-    async fn estimate(
-        &self,
-        _select_sql: &str,
-        _binds: &[subql::backend::Value<subql::backend::Postgres>],
-        _caller: &Principal,
-    ) -> Result<SnapshotEstimate, Self::Error> {
-        Ok(SnapshotEstimate {
-            rows: 0.0,
-            width: 0,
-        })
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the trait method is async and this body finishes without awaiting"
-    )]
-    async fn snapshot_page(
-        &self,
-        _select_sql: &str,
-        _binds: &[subql::backend::Value<subql::backend::Postgres>],
-        auth: &Principal,
-        _page: &PageSpec,
-    ) -> Result<SnapshotPage, Self::Error> {
-        let withdrawn = auth
-            .capabilities()
-            .iter()
-            .any(|subject| subject.key() == REVOKED_KEY);
-        if withdrawn {
-            return Ok(SnapshotPage {
-                patchset: Vec::new(),
-                cursor: Cursor::new(Vec::new()),
-                next: None,
-                filled: false,
-                widest_row: 0,
-                rows: 0,
-                bytes: 0,
-            });
-        }
-        let table = orders_table();
-        let insert = Insert::<_, String, Vec<u8>>::from(table)
-            .set(0, Value::Integer(1))
-            .expect("set id")
-            .set(1, Value::Real(1.0))
-            .expect("set price")
-            .set(2, Value::Integer(3))
-            .expect("set quantity")
-            .set(3, Value::Text("seed".to_owned()))
-            .expect("set status");
-        Ok(SnapshotPage {
-            patchset: PatchSet::<SimpleTable, String, Vec<u8>>::new()
-                .insert(insert)
-                .build(),
-            cursor: Cursor::new(Vec::new()),
-            next: None,
-            filled: false,
-            widest_row: 0,
-            rows: 0,
-            bytes: 0,
-        })
-    }
-}
+/// The share key of the fixture's first link, which the revocation test revokes.
+const REVOKED_KEY: &str = super::share_link_fixture::FIRST;
 
 /// Withholds every row from every reader and refuses every write, which is the
 /// two shapes a policy denial takes.
@@ -154,7 +78,7 @@ struct DenyAll;
 wide_policy_reach!(DenyAll, [0]);
 
 impl VisibilityPolicy for DenyAll {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = std::convert::Infallible;
     type Version = Pg18;
 
@@ -272,17 +196,16 @@ fn manager<A>(
     fixture: &Fixture,
     auth: A,
     guard: &Arc<RequestGuard>,
-) -> Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>
+) -> Arc<SessionManager<SeedSnapshot, A, ConnettoDefaults>>
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
-        + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let manager = ManagerBuilder::new(
         Materializer::builder(connetto_test_harness::catalog(PG_DDL))
             .build()
             .expect("build materializer"),
-        KeyedSnapshot,
+        SeedSnapshot,
         auth,
         Arc::new(TestGrantChecker),
         NoConnector,
@@ -311,13 +234,12 @@ struct Live {
 
 /// Open a connection presenting `grants`, expecting the handshake to succeed.
 async fn connect<A>(
-    manager: &Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>,
+    manager: &Arc<SessionManager<SeedSnapshot, A, ConnettoDefaults>>,
     client_id: &str,
     grants: &[&str],
 ) -> Live
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
-        + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();
@@ -349,13 +271,12 @@ where
 /// what a banned caller sees and what a caller whose subscription failed sees,
 /// so neither learns which happened.
 async fn handshake_accepted<A>(
-    manager: &Arc<SessionManager<KeyedSnapshot, A, ConnettoDefaults>>,
+    manager: &Arc<SessionManager<SeedSnapshot, A, ConnettoDefaults>>,
     client_id: &str,
     grants: &[&str],
 ) -> bool
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
-        + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     let (server_end, mut client) = loopback();
@@ -443,7 +364,7 @@ async fn probe(client: &mut LoopbackTransport, sub_id: &str) {
 ///
 /// Every test here either has its handshake refused, or probes a table that
 /// does not resolve and is refused before any row moves, or takes a snapshot
-/// from the `KeyedSnapshot` stub, and connetto routes a snapshot through the
+/// from the `SeedSnapshot` stub, and connetto routes a snapshot through the
 /// database rather than through the policy. The one test that dispatches a
 /// change installs `DenyAll` instead, because a filtered read is what it is
 /// about. So the roster grants nobody, and `granting_nobody` is greppable as
@@ -1239,20 +1160,22 @@ async fn one_person_on_two_connections_accumulates_once_and_both_close() {
     expect_dropped(laptop).await;
 }
 
-/// Revoking a share produces no refusal at all, which is the correction this
-/// phase rests on.
-///
-/// The per-connection refusal threshold is one, so a single refusal would close
-/// this connection. The withdrawn key still checks out, so the handshake
-/// completes, the caller counts nothing, and the rows simply stop matching.
+/// A revoked link is dropped without metering a grant refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoking_a_share_produces_no_grant_refusal() {
     let fixture = Fixture::acquire().await;
     reset_tables(&fixture).await;
+    super::share_link_fixture::seed(&fixture).await;
+    connetto_test_harness::share_links::revoke(fixture.admin(), super::share_link_fixture::link(1))
+        .await;
     let guard = guard(&fixture, limits(2, 1), None);
     let manager = manager(&fixture, silent_policy(), &guard);
 
     let mut live = connect(&manager, "holder", &[REVOKED_KEY]).await;
+    let ControlMessage::ShareKeysDropped { links } = next_control(&mut live.client).await else {
+        panic!("expected the revoked link notice");
+    };
+    assert_eq!(links, [super::share_link_fixture::link(1)]);
     let settled = subscribe(&mut live.client, "shared", QUERY).await;
     assert!(
         matches!(settled, ControlMessage::SnapshotEnd(_)),
@@ -1273,7 +1196,7 @@ async fn revoking_a_share_produces_no_grant_refusal() {
     assert_eq!(pong.nonce, 3);
     assert!(
         ban_row(fixture.admin(), REVOKED_KEY).await.is_none(),
-        "a withdrawn share is the application deleting its own relation, never a ban"
+        "a revoked share link does not ban its bearer"
     );
 
     live.client.close().await.expect("close");

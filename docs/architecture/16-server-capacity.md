@@ -36,7 +36,7 @@ The guarantee is arithmetic rather than behavioural. It detects nothing, has no 
 
 An unidentified caller whose share is full queues for 1 second, and a share still full past that is refused. The refusal is a `RateLimited` reason carrying the queue window as its `retry_after_ms`, a fatal error that ends the connection when it reaches the handshake, or a control message that defers the refused mutation, which stays in the client's pending queue. The change path is not what occupies the reader pool. Visibility questions are issued one at a time by the single change-ingest task, so that path holds exactly one connection at any moment whatever the subscription count.
 
-A share key does not confer the reserved standing. Standing here means the deployment can take it away, and a key's withdrawal is deleting the relation behind it while the grant check makes no store call, so a withdrawn key keeps resolving until it expires ([12-identity-session-capability.md](12-identity-session-capability.md)). Lifting a key holder would hand a leaked key a reserved connection for the rest of its lifetime, exactly while the deployment is trying to cut it off.
+Reserved standing requires an identity, so a caller holding only share links uses the unidentified allowance.
 
 The meter of record is `meter_key` in [capability.rs](../../crates/connetto-server/src/capability.rs). A grant whose storage key is `user:<id>/keys:<...>` meters under that key, and every other caller meters under the handle its session mints per run.
 

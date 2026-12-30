@@ -87,7 +87,7 @@ impl Tier {
     /// deployment is trying to cut it off. The reserve is for callers the
     /// deployment can actually remove.
     #[must_use]
-    pub fn of<Key>(principal: &connetto_core::auth::Principal<Key>) -> Self {
+    pub fn of(principal: &connetto_core::auth::Principal) -> Self {
         if principal.identity().is_some() {
             Self::Identified
         } else {
@@ -1085,9 +1085,7 @@ mod tests {
         SessionId::from_uuid(uuid::Uuid::new_v4())
     }
 
-    /// A share key leaves its holder in the unreserved share, because a
-    /// withdrawn key keeps resolving until it expires and the reserve is for
-    /// callers a deployment can remove.
+    /// A share link alone leaves its holder in the unreserved share.
     #[test]
     fn a_share_key_confers_no_reserved_standing() {
         use connetto_core::auth::VerifiedSession;
@@ -1098,12 +1096,17 @@ mod tests {
 
         let mut key_only: Principal = Principal::unidentified(handle());
         key_only
-            .accept(Subject::Capability(CapabilitySubject::new("key:k1")))
+            .accept(Subject::Capability(CapabilitySubject::new(
+                connetto_core::auth::ShareLinkKey {
+                    namespace_id: uuid::Uuid::from_bytes([1; 16]).into(),
+                    id: uuid::Uuid::from_bytes([2; 16]).into(),
+                },
+            )))
             .expect("a capability never conflicts");
         assert_eq!(
             Tier::of(&key_only),
             Tier::Anonymous,
-            "a key the deployment cannot cut off buys no reserved connection"
+            "a share link alone buys no reserved connection"
         );
 
         let mut signed_in: Principal = Principal::unidentified(handle());

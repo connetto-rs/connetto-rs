@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use connetto_core::SessionId;
-use connetto_core::auth::CapabilityKey;
 use connetto_core::messages::{
     ControlMessage, CourierAuditAnswer, CourierAuditOutcome, CourierAuditRequest,
 };
@@ -111,22 +110,21 @@ fn answer(outbound: &OutboundTx, request_id: String, outcome: CourierAuditOutcom
     )));
 }
 
-impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
+impl<Snap, Auth, C, O, D, S> SessionManager<Snap, Auth, D, C, O, S>
 where
-    Snap: SnapshotSource<Key> + 'static,
-    Auth: PolicyReach<Watcher = crate::auth::Watcher<Key>, Version = Pg18> + 'static,
+    Snap: SnapshotSource + 'static,
+    Auth: PolicyReach<Watcher = crate::auth::Watcher, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
     O: Oplog + 'static,
-    Key: CapabilityKey,
     D: ConnettoSchema,
     S: ContentTicketSigner + 'static,
 {
     pub(super) async fn handle_courier_audit(
         self: &Arc<Self>,
         request: CourierAuditRequest,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) {
         if !request.is_well_formed() || state.principal.identity().is_none() {
             self.cancel_courier_audit(&request.request_id, state).await;
@@ -228,7 +226,7 @@ where
 
     async fn courier_audit_owner(
         &self,
-        state: &SessionState<Key>,
+        state: &SessionState,
         deadline: Instant,
     ) -> Result<Owner, CourierAuditOutcome> {
         let sessions = timeout_at(deadline, self.sessions.lock())
@@ -246,7 +244,7 @@ where
         audit: &mut AuditState,
         owner: Owner,
         request: CourierAuditRequest,
-        state: &SessionState<Key>,
+        state: &SessionState,
         deadline: Instant,
     ) {
         let outstanding = audit
@@ -489,7 +487,7 @@ where
         }
     }
 
-    pub(super) async fn cancel_courier_audit(&self, request_id: &str, state: &SessionState<Key>) {
+    pub(super) async fn cancel_courier_audit(&self, request_id: &str, state: &SessionState) {
         let _gate = self.dispatch_gate.lock().await;
         let owner = {
             let sessions = self.sessions.lock().await;

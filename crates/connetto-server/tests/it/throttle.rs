@@ -50,7 +50,7 @@ const WINDOW: Duration = Duration::from_secs(300);
 
 /// A snapshot source that always succeeds, so a refusal in these tests is the
 /// throttle and never the backing store.
-struct SeedSnapshot;
+pub(super) struct SeedSnapshot;
 
 impl SnapshotSource for SeedSnapshot {
     type Error = std::convert::Infallible;

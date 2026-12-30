@@ -11,8 +11,8 @@
 //!   subscriptions keyed by a caller-chosen consumer id.
 //! * [`Materializer::dispatch`] runs one CDC [`PgChangeEvent`] through matching,
 //!   folds the matched event into a `sqlite-diff-rs` patchset with
-//!   [`pgoutput_patchset`], compresses it, and returns one [`MatchedPatch`]
-//!   per notified consumer.
+//!   [`pgoutput_patchset_builder`], turns it into the wire's shape,
+//!   compresses it, and returns one [`MatchedPatch`] per notified consumer.
 //! * [`Materializer::advance_cursor`] moves the per-`(session, subscription)`
 //!   resume cursor. The session layer owns session ids, so cursor advancement
 //!   lives above this core.
@@ -40,8 +40,8 @@ use pg2sqlite::prelude::ReverseTranslator;
 use pg2sqlite::reversed::{ParameterType, ReversedStatement};
 use sql_traits::structs::{Deployment, TargetName};
 use sqlite_diff_rs::{
-    ChangesetOp, ChangesetUpdatePairExt, DiffOps, DynTable, Indirect, Insert, ParsedDiffSet,
-    PatchDelete, PatchSet, PatchsetFormat, PatchsetOp, SchemaWithPK, TableSchema, Update, Value,
+    ChangesetOp, ChangesetUpdatePairExt, DiffOps, Indirect, Insert, ParsedDiffSet, PatchDelete,
+    PatchSet, PatchsetFormat, PatchsetOp, SchemaWithPK, TableSchema, Update, Value,
 };
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Distinct, Expr, GroupByExpr, Ident, ObjectNamePart, Select,
@@ -57,7 +57,7 @@ use subql::backend::{
 };
 use subql::emit::{
     StorageClass, StorageEncoder, StorageError, StorageLayout, StorageType, WireTable,
-    pgoutput_changeset_builder, pgoutput_patchset, pgoutput_patchset_builder,
+    pgoutput_changeset_builder, pgoutput_patchset_builder,
 };
 use subql::patchset::SqliteAdapter;
 use subql::reexec::{
@@ -389,6 +389,9 @@ pub(crate) struct WritePlan {
     /// Per catalog table name, the columns its inserts left out that the
     /// caller's kind may read, compared with the stored row after the apply.
     pub insert_comparisons: HashMap<String, Vec<ColumnId>>,
+    /// The upload in the catalog's shape, which the apply runs, when it names
+    /// a table generating a column.
+    pub catalog_shaped: Option<Vec<u8>>,
 }
 
 /// The current server row for a conflicting op.
@@ -690,33 +693,28 @@ pub struct CallerMappings {
     /// Boxed, since the options are some 650 bytes and every materializer
     /// carries them inside the server's assembly future.
     options: Box<Pg2SqliteOptions>,
-    subjects_setting: &'static str,
     /// The role each kind's reads run as, which subql plans each membership
     /// term for.
     kind_roles: KindRoles,
 }
 
 impl CallerMappings {
-    /// The caller functions of a deployment whose server logs in as
-    /// `reader_role` and reads as the role `kind_roles` names for each
-    /// caller's kind, with the settings `Key` binds, `unset` naming the ones
-    /// a caller may leave unset.
+    /// The caller functions for the deployment's roles and settings.
     ///
     /// # Errors
     ///
     /// As [`connetto_translate::deployment`].
-    pub fn of<Key: connetto_core::auth::CapabilityKey>(
+    pub fn of(
         reader_role: &str,
         kind_roles: &KindRoles,
         unset: connetto_core::auth::UnsetSettings,
     ) -> Result<Self, connetto_translate::SchemaError> {
         Ok(Self {
-            options: Box::new(connetto_translate::query_options::<Key>(
+            options: Box::new(connetto_translate::query_options(
                 reader_role,
                 kind_roles,
                 unset,
             )?),
-            subjects_setting: Key::SETTING,
             kind_roles: kind_roles.clone(),
         })
     }
@@ -975,7 +973,7 @@ impl<W: WritableCatalog, C: ReadConnector> Materializer<W, C> {
     pub fn subject_set_function(&self) -> Option<&str> {
         self.caller
             .as_ref()
-            .and_then(|caller| caller.function(caller.subjects_setting))
+            .and_then(|caller| caller.function(connetto_core::auth::DEFAULT_LINK_IDS_SETTING))
     }
 }
 
@@ -1217,12 +1215,9 @@ fn cast_text_parameters(statement: &mut Statement, parameters: &BTreeMap<u32, Pa
 }
 
 /// One term's seed: the compared columns and the value rows the caller's
-/// subjects currently match, each row carrying the subject that grants it and
-/// then one cell per column in the stated order.
-pub type TermValueRows = (
-    Vec<String>,
-    Vec<(PgValue<Postgres>, Vec<PgValue<Postgres>>)>,
-);
+/// subjects currently match, each row carrying the subject that grants it, one
+/// value per subject column, and then one cell per column in the stated order.
+pub type TermValueRows = (Vec<String>, Vec<subql::StatedTermRow<Pg18>>);
 
 /// What a term registration is seeded with: the value a caller comparison
 /// admits, the subjects a membership subquery matches the caller by, and the
@@ -1236,11 +1231,11 @@ pub struct TermSeed {
     /// registered SQL compares one session value, so a union there would
     /// deliver rows the source query does not.
     pub subscriber: Option<PgValue<Postgres>>,
-    /// Every subject the caller holds, typed at the subject column's kind, the
-    /// identity and each capability key it carries. A membership row naming
-    /// any of them admits rows, so a subject left out admits fewer rows than
-    /// the query itself returns.
-    pub subjects: Vec<PgValue<Postgres>>,
+    /// One row per share link the caller holds, its `namespace_id` and `id`
+    /// in the order the deployment declares `app.link_ids`'s fields. A
+    /// membership row naming any of them admits rows, so a link left out
+    /// admits fewer rows than the query itself returns.
+    pub subject_rows: Vec<Vec<PgValue<Postgres>>>,
     /// Per term, its columns and value rows.
     pub term_values: Vec<TermValueRows>,
 }
@@ -2199,7 +2194,7 @@ where
     fn fold(&self, event: &PgChangeEvent) -> Result<(WirePatchSet, Vec<u8>), MaterializerError> {
         let folded = pgoutput_patchset_builder(&self.catalog, std::slice::from_ref(event.change()))
             .map_err(|err| MaterializerError::Emit(format!("{err}")))?;
-        let payload = compress(&folded.build())?;
+        let payload = compress(&self.shapes.wire_patch(&folded)?)?;
         Ok((folded, payload))
     }
 
@@ -2210,7 +2205,7 @@ where
     fn encode(&self, event: &PgChangeEvent) -> Result<Encoded, MaterializerError> {
         let (folded, payload) = self.fold(event)?;
         let departure = if matches!(event.kind(), EventKind::Update) {
-            Self::departure_patchset(&folded)
+            self.departure_patchset(&folded)?
                 .map(|bytes| compress(&bytes))
                 .transpose()?
         } else {
@@ -2225,7 +2220,7 @@ where
                 if let Some(shown) = self.shapes.shown(kind, table)
                     && !narrowed.iter().any(|payload| payload.columns == *shown)
                 {
-                    let bytes = compress(&narrow(&folded, shown)?.build())?;
+                    let bytes = compress(&self.shapes.wire_patch(&narrow(&folded, shown)?)?)?;
                     let unseen = changed.as_ref().is_some_and(|changed| {
                         changed
                             .iter()
@@ -2289,7 +2284,9 @@ where
         shown: &[ColumnId],
     ) -> Result<Vec<u8>, MaterializerError> {
         let (folded, _) = self.fold(event)?;
-        Ok(compress(&narrow(&folded, shown)?.build())?)
+        Ok(compress(
+            &self.shapes.wire_patch(&narrow(&folded, shown)?)?,
+        )?)
     }
 
     /// The columns `consumer`'s client copy shows of `event`'s table, when it
@@ -2571,7 +2568,8 @@ where
     ) -> Result<Option<Vec<u8>>, MaterializerError> {
         let built = pgoutput_patchset_builder(&self.catalog, std::slice::from_ref(event.change()))
             .map_err(|err| MaterializerError::Emit(format!("{err}")))?;
-        Ok(Self::departure_patchset(&built)
+        Ok(self
+            .departure_patchset(&built)?
             .map(|bytes| compress(&bytes))
             .transpose()?)
     }
@@ -2586,9 +2584,7 @@ where
     /// [`MaterializerError::Emit`] when the event cannot be folded, and
     /// [`MaterializerError::Compression`] on a compression failure.
     pub fn encode_patch(&self, event: &PgChangeEvent) -> Result<Vec<u8>, MaterializerError> {
-        let raw = pgoutput_patchset(&self.catalog, std::slice::from_ref(event.change()))
-            .map_err(|err| MaterializerError::Emit(format!("{err}")))?;
-        Ok(compress(&raw)?)
+        Ok(self.fold(event)?.1)
     }
 
     /// A patchset carrying one delete for the row `built` describes, marked
@@ -2610,12 +2606,16 @@ where
     /// The bytes are the same for every consumer that lost the same row, so
     /// this is built once per event and cloned, exactly as the ordinary payload
     /// is.
-    fn departure_patchset(built: &PatchSet<WireTable, String, Vec<u8>>) -> Option<Vec<u8>> {
-        let op = built.iter().next()?;
-        let bytes = PatchSet::<WireTable, String, Vec<u8>>::new()
-            .delete(PatchDelete::new(op.table().clone(), op.primary_key()).indirect(true))
-            .build();
-        Some(bytes)
+    fn departure_patchset(
+        &self,
+        built: &PatchSet<WireTable, String, Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, MaterializerError> {
+        let Some(op) = built.iter().next() else {
+            return Ok(None);
+        };
+        let departure = PatchSet::<WireTable, String, Vec<u8>>::new()
+            .delete(PatchDelete::new(op.table().clone(), op.primary_key()).indirect(true));
+        Ok(Some(self.shapes.wire_patch(&departure)?))
     }
 
     /// A compressed patchset carrying one plain delete for the row `event`
@@ -2651,10 +2651,9 @@ where
         let Some(op) = built.iter().next() else {
             return Ok(None);
         };
-        let bytes = PatchSet::<WireTable, String, Vec<u8>>::new()
-            .delete(PatchDelete::new(op.table().clone(), op.primary_key()))
-            .build();
-        Ok(Some(compress(&bytes)?))
+        let withdrawal = PatchSet::<WireTable, String, Vec<u8>>::new()
+            .delete(PatchDelete::new(op.table().clone(), op.primary_key()));
+        Ok(Some(compress(&self.shapes.wire_patch(&withdrawal)?)?))
     }
 
     /// The `(table, primary-key bytes)` identity of a CDC event, which its
@@ -2695,7 +2694,7 @@ where
     /// updates and deletes, the read that detects a stale-version conflict.
     /// An insert's `NULL` in a column `kind` holds no `INSERT` on is left
     /// unassigned (R108 decision 8). Rejects a mutation whose target table is
-    /// not writable, whose table shape disagrees with the catalog's, or an
+    /// not writable, whose table shape disagrees with the wire's, or an
     /// update or delete uploaded as a patchset (patchsets carry no prior
     /// image, so a conflict cannot be detected).
     ///
@@ -2711,8 +2710,36 @@ where
         kind: CallerKind,
     ) -> Result<WritePlan, MaterializerError> {
         let bytes = decompress(payload_zstd)?;
-        let parsed = ParsedDiffSet::parse(&bytes)
-            .map_err(|err| MaterializerError::Parse(format!("{err}")))?;
+        let parse = |bytes: &[u8]| {
+            ParsedDiffSet::parse(bytes).map_err(|err| MaterializerError::Parse(format!("{err}")))
+        };
+        let uploaded = parse(&bytes)?;
+        match &uploaded {
+            ParsedDiffSet::Changeset(diff) => {
+                for op in diff.iter() {
+                    self.admit_upload(op.table())?;
+                }
+            }
+            ParsedDiffSet::Patchset(diff) => {
+                for op in diff.iter() {
+                    let table = op.table();
+                    match op {
+                        PatchsetOp::Insert { .. } => self.admit_upload(table)?,
+                        // A patchset carries no prior image, so an update or
+                        // delete cannot be conflict-checked. Fail closed.
+                        PatchsetOp::Update { .. } | PatchsetOp::Delete { .. } => {
+                            self.write_target(table.name())?;
+                            return Err(MaterializerError::MissingVersion(table.name().clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let catalog_shaped = self.shapes.catalog_upload(&uploaded)?;
+        let parsed = match &catalog_shaped {
+            Some(widened) => parse(widened)?,
+            None => uploaded,
+        };
         let mut ops = Vec::new();
         match parsed {
             ParsedDiffSet::Changeset(diff) => {
@@ -2728,6 +2755,7 @@ where
         }
         let mut insert_comparisons = HashMap::new();
         for op in &mut ops {
+            self.leave_generated(op);
             if let Some(grants) = &self.grants
                 && matches!(op.write, PlannedWrite::Insert { .. })
             {
@@ -2753,7 +2781,41 @@ where
         Ok(WritePlan {
             ops,
             insert_comparisons,
+            catalog_shaped,
         })
+    }
+
+    /// Refuse an upload op on `table` unless a client may write the table and
+    /// the upload carries it as the wire does.
+    fn admit_upload(&self, table: &TableSchema<String>) -> Result<(), MaterializerError> {
+        let name = table.name();
+        self.write_target(name)?;
+        let table_id = self.table_id(name)?;
+        self.require_upload_shape(name, table_id, table)
+    }
+
+    /// `op` reading none of the columns its table generates, which the
+    /// upload left out and Postgres computes, so each is absent from every
+    /// row image and never assigned.
+    fn leave_generated(&self, op: &mut PlannedOp) {
+        let generated = self.shapes.generated(op.table_id);
+        if generated.is_empty() {
+            return;
+        }
+        let missing = |row: &mut Vec<PgValue<Postgres>>| {
+            for &position in generated {
+                row[position] = PgValue::Missing;
+            }
+        };
+        match &mut op.write {
+            PlannedWrite::Insert { new, assigned } => {
+                missing(new);
+                assigned.retain(|column| generated.binary_search(&usize::from(*column)).is_err());
+            }
+            PlannedWrite::Delete { old, .. } => missing(old),
+            // An update's untouched slots already read absent and unassigned.
+            PlannedWrite::Update { .. } => {}
+        }
     }
 
     /// Resolve `table` in the catalog, or report the schema mismatch.
@@ -2792,7 +2854,7 @@ where
         }
     }
 
-    /// The upload's table shape against the catalog's, one arity and one key
+    /// The upload's table shape against the wire's, one arity and one key
     /// each. A column the live table gained after the catalog was built is a
     /// shape the catalog does not know, and it is refused as a schema
     /// mismatch rather than an out-of-range apply failure.
@@ -2802,24 +2864,21 @@ where
         table_id: TableId,
         schema: &TableSchema<String>,
     ) -> Result<(), MaterializerError> {
-        let shape = self.shapes.shape(table_id);
-        let uploaded: Vec<usize> = schema.primary_key_columns().collect();
-        let expected: Vec<usize> = shape.inner().primary_key_columns().collect();
-        if schema.number_of_columns() != shape.inner().number_of_columns() || uploaded != expected {
+        if !self.shapes.fits_wire(table_id, schema) {
             return Err(MaterializerError::SchemaMismatch(table.to_owned()));
         }
         Ok(())
     }
 
+    /// Plan one op of an upload [`Self::admit_upload`] admitted, rebuilt in
+    /// the catalog's shape.
     fn plan_changeset_op(
         &self,
         op: &ChangesetOp<'_, TableSchema<String>, String, Vec<u8>>,
     ) -> Result<PlannedOp, MaterializerError> {
         let schema = op.table();
         let table = schema.name().clone();
-        self.write_target(&table)?;
         let table_id = self.table_id(&table)?;
-        self.require_upload_shape(&table, table_id, schema)?;
         let db = self.catalog();
         let pk_values = op.primary_key();
         let (write, conflict) = match op {
@@ -2906,16 +2965,16 @@ where
         })
     }
 
+    /// Plan one op of an upload [`Self::admit_upload`] admitted, rebuilt in
+    /// the catalog's shape.
     fn plan_patchset_op(
         &self,
         op: &PatchsetOp<'_, TableSchema<String>, String, Vec<u8>>,
     ) -> Result<PlannedOp, MaterializerError> {
         let table = op.table().name().clone();
-        self.write_target(&table)?;
         match op {
             PatchsetOp::Insert { values, .. } => {
                 let table_id = self.table_id(&table)?;
-                self.require_upload_shape(&table, table_id, op.table())?;
                 Ok(PlannedOp {
                     table_id,
                     write: PlannedWrite::Insert {
@@ -3092,7 +3151,7 @@ where
     /// the seed query answered is the subquery's own text rather than SQL
     /// rebuilt from resolved names (R63).
     ///
-    /// `subscriber` and `subjects` state the caller the registration will
+    /// `subscriber` and `subject_rows` state the caller the registration will
     /// carry, and `caller` its bot list, because a complete classified read
     /// rule describes one more caller-reading term than the filter names, and
     /// with the caller unstated the rule keeps query-only matching.
@@ -3109,16 +3168,14 @@ where
         pg_sql: &str,
         binds: &[PgValue<Postgres>],
         subscriber: Option<PgValue<Postgres>>,
-        subjects: Vec<PgValue<Postgres>>,
+        subject_rows: Vec<Vec<PgValue<Postgres>>>,
     ) -> Result<Vec<subql::term::TermDescription>, MaterializerError> {
         let mut request = self
             .request(consumer_id, Some(caller), pg_sql)
-            .binds(binds.to_vec());
-        if subscriber.is_some() || !subjects.is_empty() {
-            if let Some(subscriber) = subscriber {
-                request = request.subscriber(subscriber);
-            }
-            request = request.subjects(subjects);
+            .binds(binds.to_vec())
+            .subject_rows(subject_rows);
+        if let Some(subscriber) = subscriber {
+            request = request.subscriber(subscriber);
         }
         self.engine
             .describe_terms(&request)
@@ -3349,12 +3406,8 @@ fn seeded(
         if let Some(subscriber) = seed.subscriber {
             request = request.subscriber(subscriber);
         }
-        request = request.subjects(seed.subjects);
+        request = request.subject_rows(seed.subject_rows);
         for (columns, rows) in seed.term_values {
-            let rows = rows
-                .into_iter()
-                .map(|(subject, values)| (vec![subject], values))
-                .collect();
             request = request.term_values(columns, rows);
         }
     }
@@ -4065,7 +4118,7 @@ mod widen_tests {
                     .build(),
             )
             .with_caller(
-                CallerMappings::of::<String>(
+                CallerMappings::of(
                     "app_reader",
                     KindRoles::defaults(),
                     connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -4545,7 +4598,7 @@ mod wire_contract {
 
 #[cfg(test)]
 fn deployment() -> Deployment {
-    connetto_translate::deployment::<String>(
+    connetto_translate::deployment(
         connetto_test_harness::FIXTURE_READER,
         KindRoles::defaults(),
         connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -4554,11 +4607,9 @@ fn deployment() -> Deployment {
 }
 
 #[cfg(test)]
-fn test_request(identity: &str, keys: &[&str], bot_list: &str) -> Request {
+fn test_request(identity: &str, bot_list: &str) -> Request {
     use crate::capability::{BindingSettings, CallerBinding};
-    use connetto_core::auth::{
-        AuthContext, CapabilitySubject, Principal, Subject, VerifiedSession,
-    };
+    use connetto_core::auth::{AuthContext, Principal, Subject, VerifiedSession};
 
     let session = connetto_core::SessionId::from_uuid(uuid::Uuid::from_bytes([1; 16]));
     let mut principal: Principal = Principal::unidentified(session);
@@ -4569,11 +4620,6 @@ fn test_request(identity: &str, keys: &[&str], bot_list: &str) -> Request {
             bot_list: None,
         }))
         .expect("the identity is accepted");
-    for key in keys {
-        principal
-            .accept(Subject::Capability(CapabilitySubject::new(*key)))
-            .expect("the capability is accepted");
-    }
     let mut request = CallerBinding::of(
         &principal,
         &BindingSettings::default().with_kind_roles(KindRoles::defaults().clone()),
@@ -4588,7 +4634,7 @@ fn test_request(identity: &str, keys: &[&str], bot_list: &str) -> Request {
 #[cfg(test)]
 fn person() -> RequestCaller<'static> {
     static REQUEST: std::sync::LazyLock<Request> =
-        std::sync::LazyLock::new(|| test_request("alice", &[], connetto_core::BOT_LIST_WILDCARD));
+        std::sync::LazyLock::new(|| test_request("alice", connetto_core::BOT_LIST_WILDCARD));
     RequestCaller {
         kind: CallerKind::Authenticated,
         request: &REQUEST,
@@ -4696,7 +4742,7 @@ mod membership_term_tests {
     }
 
     fn mapping() -> CallerMappings {
-        CallerMappings::of::<String>(
+        CallerMappings::of(
             READER,
             KindRoles::defaults(),
             connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -4757,10 +4803,10 @@ mod membership_term_tests {
         // a key grants that this query never returns.
         let seed = TermSeed {
             subscriber: Some(subject.clone()),
-            subjects: Vec::new(),
+            subject_rows: Vec::new(),
             term_values: vec![(
                 vec![membership.pairs[0].column.clone()],
-                vec![(subject, vec![PgValue::Int(7)])],
+                vec![(vec![subject], vec![PgValue::Int(7)])],
             )],
         };
         let registration = match mat.register_translated(
@@ -4797,10 +4843,10 @@ mod membership_term_tests {
             typed_subscriber(&alice(), ScalarFamily::Uuid).expect("the identity is a uuid");
         TermSeed {
             subscriber: Some(subject.clone()),
-            subjects: Vec::new(),
+            subject_rows: Vec::new(),
             term_values: vec![(
                 vec!["project_id".to_owned()],
-                vec![(subject, vec![PgValue::Int(7)])],
+                vec![(vec![subject], vec![PgValue::Int(7)])],
             )],
         }
     }
@@ -4953,14 +4999,11 @@ mod membership_term_tests {
              so it is refused rather than described, got {described:?}"
         );
     }
-    /// The catalog every connetto table carries, identity or subject set on
-    /// one column, beside the query the caller sends, which names no term.
     const OWN_DDL: &str =
         "CREATE TABLE items (id BIGINT PRIMARY KEY, owner TEXT NOT NULL, label TEXT NOT NULL);";
     const OWN_POLICIES: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY items_p ON items FOR ALL USING (\n\
          owner = current_setting('app.user_id', true)\n\
-         OR owner = ANY(string_to_array(current_setting('app.subjects', true), ','))\n\
          );";
     const OWN_QUERY: &str = "SELECT * FROM items";
 
@@ -4983,31 +5026,26 @@ mod membership_term_tests {
         mat: &mut Materializer,
         consumer_id: u64,
         identity: &str,
-        keys: &[&str],
         bot_list: &str,
     ) -> Registration {
-        let request = test_request(identity, keys, bot_list);
+        let request = test_request(identity, bot_list);
         let caller = RequestCaller {
             kind: CallerKind::Authenticated,
             request: &request,
         };
-        let subscriber = PgValue::String(identity.to_owned());
-        let subjects: Vec<PgValue<Postgres>> = keys
-            .iter()
-            .map(|key| PgValue::String((*key).to_owned()))
-            .collect();
+        let subscriber = PgValue::String(connetto_test_harness::ids::user(identity).to_string());
         mat.describe_terms(
             consumer_id,
             caller,
             OWN_QUERY,
             &[],
             Some(subscriber.clone()),
-            subjects.clone(),
+            Vec::new(),
         )
         .expect("the query describes");
         let seed = Some(TermSeed {
             subscriber: Some(subscriber),
-            subjects,
+            subject_rows: Vec::new(),
             term_values: Vec::new(),
         });
         mat.register_translated(
@@ -5040,7 +5078,10 @@ mod membership_term_tests {
     fn own_event(owner: &str) -> PgChangeEvent {
         let mut data = pg_walstream::RowData::with_capacity(3);
         data.push(Arc::from("id"), pg_walstream::ColumnValue::text("1"));
-        data.push(Arc::from("owner"), pg_walstream::ColumnValue::text(owner));
+        data.push(
+            Arc::from("owner"),
+            pg_walstream::ColumnValue::text(&connetto_test_harness::ids::user(owner).to_string()),
+        );
         data.push(Arc::from("label"), pg_walstream::ColumnValue::text("x"));
         let change = ChangeEvent::insert("public", "items", 0, data, pg_walstream::Lsn::new(1));
         PgChangeEvent::new(change, PgCommitPosition::new(PgLsn(1), PgXid(1), 1))
@@ -5053,24 +5094,19 @@ mod membership_term_tests {
     #[tokio::test]
     async fn a_read_rule_folds_into_a_plain_query() {
         let mut mat = own_materializer();
-        for (consumer_id, identity, keys, bot_list) in [
-            (1, "alice", &["team:a"][..], "*"),
-            (2, "bob", &[], "*"),
-            (3, "alice", &[], "items:insert"),
-            (4, "alice", &[], "items:insert,items:read"),
+        for (consumer_id, identity, bot_list) in [
+            (1, "alice", "*"),
+            (2, "bob", "*"),
+            (3, "alice", "items:insert"),
+            (4, "alice", "items:insert,items:read"),
         ] {
-            let registration = own_registration(&mut mat, consumer_id, identity, keys, bot_list);
+            let registration = own_registration(&mut mat, consumer_id, identity, bot_list);
             assert!(matches!(registration, Registration::Row(_)));
         }
         assert_eq!(
             own_reached(&mut mat, "alice").await,
             [1, 4],
             "the row admits alice and the bot of hers that lists the read"
-        );
-        assert_eq!(
-            own_reached(&mut mat, "team:a").await,
-            [1],
-            "the row names a subject only alice holds"
         );
         assert_eq!(
             own_reached(&mut mat, "bob").await,
@@ -5092,12 +5128,13 @@ mod membership_term_tests {
         const QUERY: &str = "SELECT * FROM items WHERE id > 0";
         let mut mat = own_materializer();
         for (consumer_id, identity) in [(1, "user-0"), (2, "user-1")] {
-            let request = test_request(identity, &[], connetto_core::BOT_LIST_WILDCARD);
+            let request = test_request(identity, connetto_core::BOT_LIST_WILDCARD);
             let caller = RequestCaller {
                 kind: CallerKind::Authenticated,
                 request: &request,
             };
-            let subscriber = PgValue::String(identity.to_owned());
+            let subscriber =
+                PgValue::String(connetto_test_harness::ids::user(identity).to_string());
             let terms = mat
                 .describe_terms(
                     consumer_id,
@@ -5114,7 +5151,7 @@ mod membership_term_tests {
             );
             let seed = TermSeed {
                 subscriber: Some(subscriber),
-                subjects: Vec::new(),
+                subject_rows: Vec::new(),
                 term_values: Vec::new(),
             };
             let registration = mat

@@ -38,6 +38,7 @@ object_store = { version = "0.11", features = ["aws"] }
 # Compact binary serialization for ticket payloads.
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde = { workspace = true }
+serde_json = "1"
 # URL-safe base64 for ticket token encoding.
 base64 = "0.22"
 bytes = "1"
@@ -46,13 +47,13 @@ url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 [dev-dependencies]
+connetto-test-harness = { path = "../connetto-test-harness" }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
 # The pool of PostgreSQL 18 clusters each DB integration test leases one of.
 pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "test-support"] }
 # object_store local filesystem is always available without a feature flag.
 object_store = { version = "0.11" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde_json = "1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

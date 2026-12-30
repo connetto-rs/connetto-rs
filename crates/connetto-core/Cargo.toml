@@ -50,7 +50,7 @@ sqlite-shape = ["diesel/sqlite"]
 sqlite-functions = ["diesel/sqlite", "pg2sqlite-runtime/diesel"]
 # Fakes the client and browser test suites share, chiefly a transport that answers
 # a handshake and nothing else. Test-only: no production build enables it.
-test-support = []
+test-support = ["uuid/v5"]
 # The stdout destination a native program installs (R12). Off by default: a
 # library emits through `tracing` and installs nothing, so only a program pays
 # for a subscriber. Browser programs install `connetto_web::logging` instead.
@@ -62,6 +62,7 @@ device-cert = ["dep:rcgen", "dep:x509-parser", "dep:time", "dep:ring"]
 
 [dependencies]
 serde.workspace = true
+serde_json = "1"
 serde_bytes.workspace = true
 rmp-serde.workspace = true
 pushups-token.workspace = true
@@ -96,7 +97,6 @@ time = { version = "0.3", default-features = false, optional = true }
 ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
-serde_json = "1"
 # The logging test reads the exact bytes the stdout destination writes, so it
 # emits through the facade and supplies its own `MakeWriter`.
 tracing = { version = "0.1", default-features = false, features = ["std"] }

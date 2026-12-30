@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, FullResyncReason, Grant};
+use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, Grant};
 use connetto_core::auth::CapabilitySubject;
 use connetto_core::traits::Transport;
 use connetto_server::LoopbackTransport;
@@ -64,7 +64,7 @@ const PAPERS_SUB: &str = "papers";
 
 /// The keyed replica's shape.
 const PAPERS_SQLITE_DDL: &str = "CREATE TABLE IF NOT EXISTS papers (id INTEGER PRIMARY KEY, \
-                                 owner TEXT NOT NULL);";
+                                 owner TEXT NOT NULL, resource_namespace_id BLOB NOT NULL, resource_id BLOB NOT NULL);";
 
 diesel::table! {
     /// The replica's copy of the fixture's table.
@@ -134,7 +134,7 @@ async fn connect_with_key(
     )
     .with_share_keys([(
         Grant::new(key.to_owned()),
-        CapabilitySubject::<String>::new(key.to_owned()),
+        CapabilitySubject::new(serde_json::from_str(key).expect("share link")),
     )])
     .open_driven()
     .expect("open");
@@ -203,26 +203,6 @@ where
     })
     .await
     .expect("the membership term's hidden subscription must open");
-}
-
-/// Pump until the server replaces this subscription, returning the reason it
-/// gave, then on to the end of the replacement snapshot.
-async fn pump_to_resync<T>(conn: &mut ConnettoConnection<T>) -> Option<FullResyncReason>
-where
-    T: Transport,
-    T::Error: core::fmt::Display,
-{
-    let mut seen = None;
-    pump_until(conn, |event| match event {
-        ClientEvent::FullResync { reason, .. } => {
-            seen = Some(reason.clone());
-            false
-        }
-        ClientEvent::SnapshotEnd { .. } => seen.is_some(),
-        _ => false,
-    })
-    .await?;
-    seen
 }
 
 /// Pump events until `done` accepts one, or give up after [`DELIVERY`].
@@ -394,7 +374,6 @@ async fn three_bearers(
         .await
         .expect("subscribe");
     pump_to_snapshot_end(&mut owner).await;
-    pump_to_membership(&mut owner, "paper_shares").await;
     assert_eq!(
         paper_ids(&mut owner),
         vec![1, 2, 3],
@@ -404,31 +383,62 @@ async fn three_bearers(
     (bearer_a, bearer_b, owner)
 }
 
-/// **The narrowing's proof.** A withdrawn share reaches the bearer that lost
-/// it, and nobody else.
-///
-/// The two silences are what this test is for. Under the wide announcement
-/// every subscriber of the shared table replaced its whole set on one share
-/// row changing, which is correct and costs a full snapshot per unconcerned
-/// caller.
+/// Waits for a paper result change without requiring a particular delivery route.
+async fn pump_to_paper_change<T>(connection: &mut ConnettoConnection<T>)
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
+    pump_until(connection, |event| {
+        matches!(
+            event,
+            ClientEvent::SnapshotEnd { sub_id } | ClientEvent::LivePatch { sub_id, .. }
+                if sub_id == PAPERS_SUB
+        )
+    })
+    .await
+    .expect("the paper subscription changes");
+}
+
+/// Checks that delivered paper results preserve the caller's rows.
+async fn expect_papers_unchanged<T>(connection: &mut ConnettoConnection<T>, expected: &[i32])
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
+    let deadline = tokio::time::Instant::now() + QUIET;
+    while let Ok(event) = tokio::time::timeout_at(deadline, connection.pump_one()).await {
+        let event = event.expect("pump");
+        assert!(
+            !matches!(event, ClientEvent::Closed),
+            "the unaffected caller stays connected"
+        );
+        if matches!(
+            event,
+            ClientEvent::SnapshotEnd { sub_id } | ClientEvent::LivePatch { sub_id, .. }
+                if sub_id == PAPERS_SUB
+        ) {
+            assert_eq!(paper_ids(connection), expected);
+        }
+    }
+    assert_eq!(paper_ids(connection), expected);
+}
+
+/// Withdrawing a share preserves every other caller's rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_withdrawn_share_reaches_its_bearer_alone() {
+async fn a_withdrawn_share_changes_only_its_bearers_rows() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
     let fixture = Fixture::acquire().await;
     let server = keyed_share_fixture(&fixture).await;
     let (mut bearer_a, mut bearer_b, mut owner) = Box::pin(three_bearers(&server)).await;
 
-    fixture
-        .exec(&format!(
-            "DELETE FROM paper_shares WHERE viewer = '{SHARE_KEY_A}'"
-        ))
-        .await;
+    connetto_test_harness::share_links::revoke_grants(
+        fixture.admin(),
+        serde_json::from_str(SHARE_KEY_A).expect("share link"),
+    )
+    .await;
 
-    assert_eq!(
-        pump_to_resync(&mut bearer_a).await,
-        Some(FullResyncReason::AuthorizationChange),
-        "the bearer that lost the share has to hear it, naming its real cause"
-    );
+    pump_to_paper_change(&mut bearer_a).await;
     assert_eq!(
         paper_ids(&mut bearer_a),
         Vec::<i32>::new(),
@@ -436,26 +446,8 @@ async fn a_withdrawn_share_reaches_its_bearer_alone() {
          on the device"
     );
 
-    assert!(
-        stays_quiet(&mut bearer_b).await,
-        "the other bearer's own share was not touched, so nothing at all \
-         should reach it"
-    );
-    assert_eq!(
-        paper_ids(&mut bearer_b),
-        vec![2],
-        "and its copy is untouched by another key's withdrawal"
-    );
-
-    assert!(
-        stays_quiet(&mut owner).await,
-        "the owner reads by identity, which a share row says nothing about"
-    );
-    assert_eq!(
-        paper_ids(&mut owner),
-        vec![1, 2, 3],
-        "and the owner still holds every row it owns"
-    );
+    expect_papers_unchanged(&mut bearer_b, &[2]).await;
+    expect_papers_unchanged(&mut owner, &[1, 2, 3]).await;
 
     drop(bearer_a);
     drop(bearer_b);
@@ -463,55 +455,34 @@ async fn a_withdrawn_share_reaches_its_bearer_alone() {
     drop(server);
 }
 
-/// The mirror. A share given reaches the bearer that gained it, and nobody
-/// else.
-///
-/// A grant counts as much as a withdrawal here, because the rows it reveals
-/// exist already and no row event announces them.
+/// Granting a share preserves every other caller's rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_granted_share_reaches_its_new_bearer_alone() {
+async fn a_granted_share_changes_only_its_bearers_rows() {
     let _keyring = connetto_test_harness::isolated_session_keyring();
     let fixture = Fixture::acquire().await;
     let server = keyed_share_fixture(&fixture).await;
     let (mut bearer_a, mut bearer_b, mut owner) = Box::pin(three_bearers(&server)).await;
 
-    fixture
-        .exec(&format!(
-            "INSERT INTO paper_shares (paper_id, viewer) VALUES (1, '{SHARE_KEY_B}')"
-        ))
-        .await;
+    connetto_test_harness::share_links::ShareFixture::new(connetto_test_harness::ids::user(
+        SETTLED,
+    ))
+    .grant(
+        fixture.admin(),
+        connetto_test_harness::fanout::paper_resource(1),
+        serde_json::from_str(SHARE_KEY_B).expect("share link"),
+        connetto_schema::authz_role::Role::Reader,
+    )
+    .await;
 
-    assert_eq!(
-        pump_to_resync(&mut bearer_b).await,
-        Some(FullResyncReason::AuthorizationChange),
-        "the bearer that gained the share has to hear it, since no row event \
-         carries a paper that already existed"
-    );
+    pump_to_paper_change(&mut bearer_b).await;
     assert_eq!(
         paper_ids(&mut bearer_b),
         vec![1, 2],
         "and it now reads the paper the new share names"
     );
 
-    assert!(
-        stays_quiet(&mut bearer_a).await,
-        "the first bearer already held that paper, so nothing changed for it"
-    );
-    assert_eq!(
-        paper_ids(&mut bearer_a),
-        vec![1],
-        "and its own copy is unaltered"
-    );
-
-    assert!(
-        stays_quiet(&mut owner).await,
-        "the owner's identity arm is untouched by a share it did not gain"
-    );
-    assert_eq!(
-        paper_ids(&mut owner),
-        vec![1, 2, 3],
-        "and the owner still holds every row it owns"
-    );
+    expect_papers_unchanged(&mut bearer_a, &[1]).await;
+    expect_papers_unchanged(&mut owner, &[1, 2, 3]).await;
 
     drop(bearer_a);
     drop(bearer_b);

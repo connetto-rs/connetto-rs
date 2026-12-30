@@ -29,7 +29,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 diesel = { workspace = true, features = ["sqlite", "postgres_backend"] }
 diesel-async = { version = "0.10", default-features = false, features = ["postgres"] }
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "postgres", "serde"] }
+# `CONNETTO_KEYS` is a JSON array of grant and share link pairs.
+serde_json = "1"
 connetto-schema = { workspace = true }
+uuid = "1"
 tokio = { workspace = true, features = ["fs", "signal"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 # `CONNETTO_SUNSET` is an RFC 3339 instant the server validates at boot (R107).
@@ -47,7 +50,6 @@ diesel-async = { version = "0.10", default-features = false, features = ["postgr
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "x509-parser"] }
 ring = "0.17"
-serde_json = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "v5"] }
 

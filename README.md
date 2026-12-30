@@ -18,7 +18,7 @@ On the client, a SQLite replica on native and in the browser is read with Diesel
 |---|---|
 | Sync loop | Optimistic writes applied under RLS, CDC through `subql`, live row subscriptions, reconnect with catch-up or resync |
 | Aggregates | `COUNT`, `SUM`, `AVG`, variance and grouped folds per change, `MIN`, `MAX`, joins and rows re-executed per viewer |
-| Identity | OAuth 2.0 and OIDC login, durable sessions a person lists and ends, grants, shareable capabilities, audit table, throttling and bans, revoked devices that wipe themselves, bots registered by one-time code and held to their declared tables |
+| Identity | OAuth 2.0 and OIDC login, durable sessions a person lists and ends, grants, revocable share links, audit table, throttling and bans, revoked devices that wipe themselves, bots registered by one-time code and held to their declared tables |
 | Authorization | PostgreSQL row-level security, `PostgresPolicy` verdicts and `PolicyReach` for access changes |
 | Clients | One builder per platform, a native Diesel connection on desktop, Android and iOS, a browser client on a worker over OPFS, Dioxus and Yew hooks |
 | At rest | SQLCipher on every target with keyring or IndexedDB custody, passkey unlock in the browser and biometric or PIN unlock on Apple, Android and Windows, a device-private tier whose references SQLite enforces, retention, several accounts that keep the tables a deployment declares public in one store per device |

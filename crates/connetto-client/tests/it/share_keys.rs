@@ -11,14 +11,18 @@ use std::time::{Duration, SystemTime};
 diesel::table! {
     notes (id) {
         id -> BigInt,
-        owner -> Text,
+        owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_namespace_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
 diesel::table! {
     visible (id) {
         id -> BigInt,
-        owner -> Text,
+        owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_namespace_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -28,14 +32,10 @@ fn schema() -> SyncSchema {
             "-- connetto:major 1",
             "",
             connetto_core::ReplicaCopy::new(
-                "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL); \
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner BLOB, link_namespace_id BLOB, link_id BLOB); \
                  CREATE VIEW visible AS SELECT * FROM notes \
-                 WHERE owner = lower(substr(hex(current_app_user()), 1, 8) || '-' \
-                 || substr(hex(current_app_user()), 9, 4) || '-' \
-                 || substr(hex(current_app_user()), 13, 4) || '-' \
-                 || substr(hex(current_app_user()), 17, 4) || '-' \
-                 || substr(hex(current_app_user()), 21, 12)) \
-        OR instr(',' || current_app_subjects() || ',', ',' || owner || ',') > 0;",
+                 WHERE owner = current_app_user() \
+        OR (link_namespace_id, link_id) IN (SELECT unhex(replace(json_extract(held_link.value, '$.namespace_id'), '-', '')), unhex(replace(json_extract(held_link.value, '$.id'), '-', '')) FROM json_each(current_link_ids()) AS held_link);",
                 vec![("visible".to_owned(), "notes".to_owned())],
                 vec!["visible".to_owned()],
             ),
@@ -46,14 +46,28 @@ fn schema() -> SyncSchema {
 }
 
 fn seed(conn: &mut ConnettoConnection<LoopbackTransport>) {
+    let first_link = connetto_core::test_support::share_link("key:a");
+    let second_link = connetto_core::test_support::share_link("key:b");
     diesel::insert_into(notes::table)
         .values([
             (
                 notes::id.eq(1),
-                notes::owner.eq(connetto_test_harness::ids::user("alice").to_string()),
+                notes::owner.eq(Some(connetto_test_harness::ids::user("alice"))),
+                notes::link_namespace_id.eq(None::<rosetta_uuid::Uuid>),
+                notes::link_id.eq(None::<rosetta_uuid::Uuid>),
             ),
-            (notes::id.eq(2), notes::owner.eq("key:a".to_owned())),
-            (notes::id.eq(3), notes::owner.eq("key:b".to_owned())),
+            (
+                notes::id.eq(2),
+                notes::owner.eq(None::<rosetta_uuid::Uuid>),
+                notes::link_namespace_id.eq(Some(first_link.namespace_id)),
+                notes::link_id.eq(Some(first_link.id)),
+            ),
+            (
+                notes::id.eq(3),
+                notes::owner.eq(None::<rosetta_uuid::Uuid>),
+                notes::link_namespace_id.eq(Some(second_link.namespace_id)),
+                notes::link_id.eq(Some(second_link.id)),
+            ),
         ])
         .execute(conn.conn())
         .expect("seed cached rows");
@@ -68,6 +82,35 @@ fn visible_ids(conn: &mut ConnettoConnection<LoopbackTransport>) -> Vec<i64> {
 }
 
 #[tokio::test]
+async fn a_link_never_authorizes_the_same_id_in_another_namespace() {
+    let link = connetto_core::test_support::share_link("key:a");
+    let other_namespace = connetto_core::test_support::share_link("other-namespace").id;
+    let mut connection = ClientBuilder::new(
+        schema(),
+        super::support::NeverDial::<LoopbackTransport>::default(),
+    )
+    .with_share_keys([(Grant::new("held"), CapabilitySubject::new(link))])
+    .open_driven()
+    .unwrap();
+    diesel::insert_into(notes::table)
+        .values([
+            (
+                notes::id.eq(1),
+                notes::link_namespace_id.eq(Some(link.namespace_id)),
+                notes::link_id.eq(Some(link.id)),
+            ),
+            (
+                notes::id.eq(2),
+                notes::link_namespace_id.eq(Some(other_namespace)),
+                notes::link_id.eq(Some(link.id)),
+            ),
+        ])
+        .execute(connection.conn())
+        .unwrap();
+    assert_eq!(visible_ids(&mut connection), vec![1]);
+}
+
+#[tokio::test]
 async fn a_running_replica_reveals_and_hides_cached_rows_when_its_key_changes() {
     let mut conn = ClientBuilder::new(
         schema(),
@@ -79,7 +122,7 @@ async fn a_running_replica_reveals_and_hides_cached_rows_when_its_key_changes() 
     seed(&mut conn);
     assert_eq!(visible_ids(&mut conn), vec![1]);
 
-    let subject = CapabilitySubject::<String>::new("key:a");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("key:a"));
     conn.add_share_key(&Grant::new("grant-a"), &subject)
         .await
         .expect("add a key offline");
@@ -101,7 +144,7 @@ async fn a_running_replica_reveals_and_hides_cached_rows_when_its_key_changes() 
 
 #[tokio::test]
 async fn removing_a_subject_removes_all_its_grants_and_preserves_other_access() {
-    let subject = CapabilitySubject::<String>::new("key:a");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("key:a"));
     let mut conn = ClientBuilder::new(
         schema(),
         super::support::NeverDial::<LoopbackTransport>::default(),
@@ -111,7 +154,7 @@ async fn removing_a_subject_removes_all_its_grants_and_preserves_other_access() 
         (Grant::new("grant-a-second"), subject.clone()),
         (
             Grant::new("grant-b"),
-            CapabilitySubject::<String>::new("key:b"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("key:b")),
         ),
     ])
     .signed_in(super::support::held("alice"))
@@ -144,7 +187,7 @@ async fn an_open_live_query_refreshes_after_an_offline_key_change() {
         .expect("watch policy rows offline");
     assert_eq!(query.rows(), vec![1]);
 
-    let subject = CapabilitySubject::<String>::new("key:a");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("key:a"));
     client
         .add_share_key(&Grant::new("grant-a"), &subject)
         .await
@@ -173,12 +216,12 @@ async fn an_open_live_query_refreshes_after_an_offline_key_change() {
 
 #[tokio::test]
 async fn a_pump_without_a_reconnect_driver_expires_a_key_while_offline() {
-    let subject = CapabilitySubject::<String>::new("key:a");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("key:a"));
     let authority =
         connetto_server::TokenAuthority::generate(&connetto_server::AuthConfig::default())
             .expect("create token authority");
     let grant = authority
-        .mint_capability(&subject, SystemTime::now(), Duration::from_secs(2))
+        .mint_capability(*subject.key(), SystemTime::now(), Duration::from_secs(2))
         .expect("mint a short-lived share key");
     let mut conn = ClientBuilder::new(
         schema(),
@@ -250,7 +293,7 @@ impl TestGate {
 
 #[tokio::test]
 async fn locked_changes_preserve_the_keys_and_visibility_seen_after_unlock() {
-    let subject = CapabilitySubject::<String>::new("key:a");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("key:a"));
     let mut conn = ClientBuilder::new(
         schema(),
         super::support::NeverDial::<LoopbackTransport>::default(),
@@ -274,7 +317,7 @@ async fn locked_changes_preserve_the_keys_and_visibility_seen_after_unlock() {
         client
             .add_share_key(
                 &Grant::new("grant-b"),
-                &CapabilitySubject::<String>::new("key:b")
+                &CapabilitySubject::new(connetto_core::test_support::share_link("key:b"))
             )
             .await,
         Err(ClientError::Locked)
@@ -310,12 +353,12 @@ async fn locked_changes_preserve_the_keys_and_visibility_seen_after_unlock() {
 
 #[tokio::test]
 async fn an_unfinished_redial_does_not_hold_back_key_expiry() {
-    let subject = CapabilitySubject::<String>::new("key:a");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("key:a"));
     let authority =
         connetto_server::TokenAuthority::generate(&connetto_server::AuthConfig::default())
             .expect("create token authority");
     let grant = authority
-        .mint_capability(&subject, SystemTime::now(), Duration::from_secs(3))
+        .mint_capability(*subject.key(), SystemTime::now(), Duration::from_secs(3))
         .expect("mint a short-lived key");
     let attempts = Arc::new(AtomicUsize::new(0));
     let (entered, dialing) = tokio::sync::oneshot::channel();
@@ -378,10 +421,15 @@ diesel::table! {
     papers (id) {
         id -> Integer,
         owner -> Text,
+        resource_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        resource_id -> rosetta_uuid::sql_types::Uuid,
     }
 }
 
-async fn wait_for_papers(query: &mut connetto_client::LiveQuery<(i32, String)>, wanted: &[i32]) {
+async fn wait_for_papers(
+    query: &mut connetto_client::LiveQuery<(i32, String, rosetta_uuid::Uuid, rosetta_uuid::Uuid)>,
+    wanted: &[i32],
+) {
     tokio::time::timeout(Duration::from_secs(20), async {
         while query.rows().iter().map(|row| row.0).collect::<Vec<_>>() != wanted {
             query.changed().await.expect("the server refresh arrives");
@@ -400,7 +448,7 @@ async fn live_key_changes_reconcile_overlapping_subscriptions_without_redial() {
     let server = keyed_share_fixture(&fixture).await;
     let mut conn = ClientBuilder::new(
         super::support::bundle(
-            "CREATE TABLE papers (id INTEGER PRIMARY KEY, owner TEXT NOT NULL);",
+            "CREATE TABLE papers (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, resource_namespace_id BLOB NOT NULL, resource_id BLOB NOT NULL);",
         ),
         super::support::NeverDial::<LoopbackTransport>::default(),
     )
@@ -419,11 +467,17 @@ async fn live_key_changes_reconcile_overlapping_subscriptions_without_redial() {
         .live(OverlappingPapers, connetto_client::Lifetime::Element)
         .await
         .expect("watch an overlapping predicate");
-    assert_eq!(first.rows(), [] as [(i32, String); 0]);
-    assert_eq!(overlapping.rows(), [] as [(i32, String); 0]);
+    assert_eq!(
+        first.rows(),
+        [] as [(i32, String, rosetta_uuid::Uuid, rosetta_uuid::Uuid); 0]
+    );
+    assert_eq!(
+        overlapping.rows(),
+        [] as [(i32, String, rosetta_uuid::Uuid, rosetta_uuid::Uuid); 0]
+    );
 
-    let a = CapabilitySubject::<String>::new(SHARE_KEY_A);
-    let b = CapabilitySubject::<String>::new(SHARE_KEY_B);
+    let a = CapabilitySubject::new(serde_json::from_str(SHARE_KEY_A).expect("share link"));
+    let b = CapabilitySubject::new(serde_json::from_str(SHARE_KEY_B).expect("share link"));
     client
         .add_share_key(&Grant::new(SHARE_KEY_A), &a)
         .await
@@ -539,14 +593,14 @@ super::support::live_spec!(
 
 super::support::live_spec!(
     Papers,
-    (i32, String),
-    connetto_client::LiveQuery<(i32, String)>,
+    (i32, String, rosetta_uuid::Uuid, rosetta_uuid::Uuid),
+    connetto_client::LiveQuery<(i32, String, rosetta_uuid::Uuid, rosetta_uuid::Uuid)>,
     papers::table.filter(papers::id.gt(0)).order(papers::id)
 );
 
 super::support::live_spec!(
     OverlappingPapers,
-    (i32, String),
-    connetto_client::LiveQuery<(i32, String)>,
+    (i32, String, rosetta_uuid::Uuid, rosetta_uuid::Uuid),
+    connetto_client::LiveQuery<(i32, String, rosetta_uuid::Uuid, rosetta_uuid::Uuid)>,
     papers::table.filter(papers::id.ge(2)).order(papers::id)
 );

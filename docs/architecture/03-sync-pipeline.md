@@ -29,7 +29,7 @@ The connection writes as a writer. A native device with an enrolled key writes a
 On receiving a `MutationHeader` and its `MutationPatch`:
 
 1. Decompress and parse the patchset. A payload that does not parse is refused with `Malformed`, and one naming tables or columns outside the current schema with `SchemaMismatch`
-2. Open one transaction and bind the caller, `SET LOCAL app.user_id` plus the held share keys and the writer the connection writes as, so Postgres row-level-security gates the writes
+2. Open one transaction and bind the caller, `SET LOCAL app.user_id` plus held links in `app.link_ids` and the writer the connection writes as, so Postgres row-level-security gates the writes
 3. For each version-bearing op, probe the row. `WHERE id = ? AND updated_at = ?` against the op's recorded old `updated_at`. A stale or missing row rolls the transaction back and replies `MutationConflict` carrying the server's current copy when the row still exists
 4. Apply the changeset. A row-level-security refusal, a `WITH CHECK` violation or an `UPDATE`/`DELETE` finding no visible row, rolls back and replies `MutationReject` with `Unauthorized`. A constraint violation replies `Constraint`
 5. On commit, `MutationApplied` with the sequence, which is what retires the client's pending record

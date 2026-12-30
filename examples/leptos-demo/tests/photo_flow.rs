@@ -29,7 +29,9 @@ impl connetto_client::LiveSpec for PhotosById {
         T: connetto_core::traits::Transport + connetto_core::traits::MaybeSend + 'static,
         T::Error: core::fmt::Display,
     {
-        photos::table.order(photos::id).select(Photo::as_select())
+        photos::table
+            .order((photos::namespace_id, photos::id))
+            .select(Photo::as_select())
     }
 }
 
@@ -87,7 +89,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    photos (id) {
+    photos (namespace_id, id) {
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
         owner_id -> rosetta_uuid::sql_types::Uuid,
@@ -109,6 +112,7 @@ struct Order {
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
+    namespace_id: rosetta_uuid::Uuid,
     id: rosetta_uuid::Uuid,
     order_id: rosetta_uuid::Uuid,
     owner_id: rosetta_uuid::Uuid,
@@ -285,14 +289,21 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
     let client_id = rosetta_uuid::Uuid::new_v4().to_string();
     let _tab_lock = locks::hold_lock(&locks::tab_lock_name(&client_id)).await;
     let (content, mut conn) = connect_tab(&client_id).await;
-    conn.subscribe("photo-test-photos", "SELECT * FROM photos")
-        .await
-        .expect("subscribe");
-    loop {
-        let event = conn.pump_one().await.expect("pump");
-        assert_ne!(event, ClientEvent::Closed, "connection closed early");
-        if matches!(event, ClientEvent::SnapshotEnd { .. }) {
-            break;
+    for (subscription, query) in [
+        ("photo-test-users", "SELECT * FROM users"),
+        ("photo-test-resources", "SELECT * FROM resources"),
+        ("photo-test-user-grants", "SELECT * FROM user_grants"),
+        ("photo-test-photos", "SELECT * FROM photos"),
+    ] {
+        conn.subscribe(subscription, query)
+            .await
+            .expect("subscribe");
+        loop {
+            let event = conn.pump_one().await.expect("pump");
+            assert_ne!(event, ClientEvent::Closed, "connection closed early");
+            if matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == subscription) {
+                break;
+            }
         }
     }
     stage("photos subscription ready");
@@ -312,44 +323,8 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
     let bytes = photo_bytes();
     let blob = blob_of(&bytes);
     let (file_id, photo_id) = content
-        .stage(&blob, MimeClass::Jpeg, &client, |conn, file_id| {
-            conn.transaction(|conn| {
-                let before_orders: std::collections::HashSet<rosetta_uuid::Uuid> = orders::table
-                    .select(orders::id)
-                    .load::<rosetta_uuid::Uuid>(conn)?
-                    .into_iter()
-                    .collect();
-                diesel::insert_into(orders::table)
-                    .values((orders::owner_id.eq(identity), orders::quantity.eq(1_i64)))
-                    .execute(conn)?;
-                let order_id = orders::table
-                    .select(orders::id)
-                    .load::<rosetta_uuid::Uuid>(conn)?
-                    .into_iter()
-                    .find(|id| !before_orders.contains(id))
-                    .expect("minted order id");
-                let before_photos: std::collections::HashSet<rosetta_uuid::Uuid> = photos::table
-                    .select(photos::id)
-                    .load::<rosetta_uuid::Uuid>(conn)?
-                    .into_iter()
-                    .collect();
-                diesel::insert_into(photos::table)
-                    .values((
-                        photos::order_id.eq(order_id),
-                        photos::owner_id.eq(identity),
-                        photos::content_id.eq(file_id.as_bytes().to_vec()),
-                        photos::content_state.eq::<Option<String>>(None),
-                    ))
-                    .execute(conn)?;
-                Ok::<rosetta_uuid::Uuid, diesel::result::Error>(
-                    photos::table
-                        .select(photos::id)
-                        .load::<rosetta_uuid::Uuid>(conn)?
-                        .into_iter()
-                        .find(|id| !before_photos.contains(id))
-                        .expect("minted photo id"),
-                )
-            })
+        .stage(&blob, MimeClass::Jpeg, &client, |connection, file_id| {
+            connetto_demo_support::stage_photo_row(connection, file_id, &identity, None, None)
         })
         .await
         .expect("stage photo and insert rows");
@@ -361,7 +336,10 @@ async fn a_photo_round_trips_through_stage_commit_resolve_and_http_fetch() {
         if let Some(p) = live
             .rows()
             .iter()
-            .find(|p| p.id == photo_id && p.content_state.as_deref() == Some("available"))
+            .find(|photo| {
+                (photo.namespace_id, photo.id) == photo_id
+                    && photo.content_state.as_deref() == Some("available")
+            })
             .cloned()
         {
             break p;

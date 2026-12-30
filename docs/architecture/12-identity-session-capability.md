@@ -8,7 +8,7 @@ A session, an identity, and a capability are three separate things, and this cha
 |---|---|---|---|---|
 | **Session** | An opaque durable handle for one client's operational state | Server, at login for an identified run and at handshake for an unidentified one | Reconnects, restarts, leader failover | The exactly-once watermark, subscription cursors, the pending buffer |
 | **Identity** | A verified statement of who the caller is | Identity provider, mapped at login | Its refresh window | The Postgres setting the read and write paths bind, and the local replica's name |
-| **Capability** | A connetto-signed token asserting the bearer is a named subject | connetto, on an authenticated request | Its expiry, or until its relation is withdrawn | Nothing. The model decides what its subject may do |
+| **Capability** | A signed grant naming a `share_links` row | connetto, after a caller-bound link read | Token expiry, link expiry, revocation or deletion | Access through the link's grants |
 
 A session always exists, an identity may or may not, and a capability may be held zero or many times with or without an identity. All four arrival cases are real. The fourth, a signed-in user holding a key to somebody else's resource, is the one a single-credential shape cannot express.
 
@@ -32,52 +32,19 @@ An identity is optional. `Principal` carries it or does not, alongside whatever 
 
 ### Capability
 
-A capability is a token connetto minted and signed, asserting one thing. That the bearer is a named subject, for example `key:abc123`. It says nothing about what that subject may do.
+A capability is a signed grant naming a `ShareLinkKey`, the `(namespace_id, id)` of a `share_links` row, with both fields typed as `rosetta_uuid::Uuid` and rendered as `namespace/id`.
 
-| Grant | What the signature proves | Who decides what it may do |
-|---|---|---|
-| Login token | the bearer is `user:alice` | the authorization model |
-| Share key | the bearer is `key:abc123` | the authorization model |
+The caller writes the link and its `grants` through ordinary synced writes, then calls `CapabilityIssuer::issue(principal, link, ttl)` on the server. The issuer reads the link as the caller and signs only a visible, unrevoked, unexpired link. The token expires at the earlier of the requested lifetime and the link's `expires_at`, subject to the configured lifetime ceiling.
 
-A capability must not carry its own permission. A permission living inside the token would split authorization between the token's contents and the model, which is the divergence the single policy source exists to prevent. The permission is a relation on the subject, `document:readme#viewer@key:abc123`, derived from a Postgres row the application owns.
+The link's grants and their roles decide access through PostgreSQL and translated replica policies. `Principal` and `CapabilitySubject` carry concrete share links. Held links bind `DEFAULT_LINK_IDS_SETTING`, `app.link_ids`, as a `JSON` array of objects containing `namespace_id` and `id`, and the replica's `current_link_ids` supplies the same value.
 
-Withdrawal is immediate. Revoking a share key deletes the relation, a Postgres row change that is the notice the refresh path [08-authorization.md](08-authorization.md) already defines. The token stays cryptographically valid and names a subject with no permissions left. Verification is arithmetic, and [The grant list](#the-grant-list) states the rule in full. A share key still needs an expiry, a second bound beside withdrawal, because a bearer token that never expires is a permanent secret. `AuthConfig` carries `capability_ttl` and a `capability_max_ttl` ceiling, and a mint asking for longer than the ceiling is refused rather than quietly shortened. The grant check reports each key's `exp`, and the session drops the key at that second and resends every subscription it reached, so the expiry holds on an open connection too. Custom handshake authorities may accept grants without an expiry, and a subject named by several accepted grants remains held while any of them is valid.
+`ShareLinkKey::subjects` returns sorted, deduplicated key renderings for cursor coverage, content attribution and metering. `ShareLinkKey::link_ids` supplies the optional `JSON` binding, with no identity included.
 
-Minting is a library call the application invokes from its own handler, so the application keeps its routing and rate limits and connetto gains no endpoint beside the five on [`connetto_server::auth_router`] in [http.rs](../../crates/connetto-server/src/authn/http.rs). Creating a share key is itself an action needing authorization, because a caller must not be able to share what it cannot read, and the check goes through the same trait that answers every other authorization question. The call returns the subject id it minted, and the application writes the row that grants the relation to that subject. connetto receives only the key the application extracted, on the handshake or through `add_share_key` on a running client ([13-client-connection.md](13-client-connection.md)).
+The application carries the signed grant in a URL fragment and removes it after handing it to the client. A fragment stays out of HTTP requests and the `Referer` header, but may remain in browser history.
 
-A link carries the key in its fragment, which never leaves the user agent ([RFC 3986 section 3.5](https://www.rfc-editor.org/rfc/rfc3986#section-3.5)), keeping it out of the HTTP request, server logs and the `Referer` header. On a phone it is a Universal Link or a verified Android App Link, which [RFC 8252 section 7.2](https://www.rfc-editor.org/rfc/rfc8252#section-7.2) prefers over a custom scheme. The page removes the fragment after handing the key to the client, but earlier history entries still hold it, so a link key should be short-lived and revocable.
+The server checks held links as the caller at handshake and replacement and watches their rows during the session. Revocation, deletion or expiry removes a held link and resends affected subscriptions. `ShareKeysDropped { links }` tells the client to delete the links from `ShareKeyStore`, stop presenting them, propagate the change to relay tabs and raise the application event.
 
-The subject is the deployment's own type, not a string. `CapabilitySubject<Key = String>` mirrors `AuthContext<Id>`. The key's serde encoding is what the signed token's `sub` claim carries and its `Display` rendering is what a policy compares against. The type implements `CapabilityKey` in [auth.rs](../../crates/connetto-core/src/auth.rs), where the deployment says which Postgres setting the held keys are bound to and how a held set is packed into that one value. Minting is a separate `MintCapabilityKey` beside the issuer in [capability.rs](../../crates/connetto-server/src/capability.rs), because a replica needs the packing but has no business making a bearer secret. `String` implements both, minting `key:` plus a version 4 UUID, and is the default.
-
-A policy can only compare against a value the transaction bound, and a caller may hold several keys, so the set travels as one text value under a second setting beside `app.user_id`, `app.subjects` by default.
-
-```sql
-viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))
-```
-
-The identity is deliberately not in that list. It stays bound once, at `app.user_id`, so no existing policy changes and there is no second place the identity could disagree with itself. Connetto refuses to sign a key whose rendering contains the separator, the one way a delimited list could grant a neighbouring key's access. A caller holding no key binds the absent value [08-authorization.md](08-authorization.md) describes rather than leaving the setting unbound, because an unbound custom setting reads as `''` to the next caller on a pooled connection.
-
-A commit is attributed to each key, not to the packed set, because a row owned by the joined list matches no single subject and its uploader could not see it. The content path's `connetto_set_content_state` setter is called once per key the caller holds, so a deployment storing the value as the owner ends with one row per key and the caller sees its own upload under any of them. The setter is called more than once for one commit and must be idempotent, which the `ON CONFLICT DO NOTHING` shape the file chapter recommends satisfies.
-
-A replica answers the same membership arm. pg2sqlite translates the membership test into a delimiter-surrounded `instr` search over the delimited value, so the spelling above reaches the replica unchanged. A deployment declares the setting a held set in its translation (`SessionVariableMapping::holding_set`) and its replica answers it through the subjects function every build registers (`with_share_keys` on the native or browser builder). The grant is what the server reads the key into, and the subject is what the replica compares locally. A holder of neither sees the arm admit nothing, on both ends.
-
-Connetto checks the caller may read the resource the mint call names, and the application writes the permission row on its own connection. Nothing in connetto stops that row naming a different resource. What stops it is the deployment's own policy on the sharing table, a `WITH CHECK` requiring the shared row to be visible, evaluated by Postgres as the sharer. A connetto-owned generic table could only name a row by the `pk` encoding, which no policy can compute, so connetto writing the row was rejected.
-
-A share certifies reading and the write verbs named by `ShareLevel`, drawn from `update` and `delete`. The mint asks the write question once per named verb about the row as it stands, and refuses the share if any verb is denied. `IssuedCapability::level` reports the certified verbs.
-
-Connetto asks `VisibilityPolicy::may_write`, implemented by `subql`'s `PostgresPolicy` through `rlsish` on the reader pool.
-
-| Verb | How it is certified |
-|---|---|
-| `UpdateUsing` on an existing row | a locking read judged under the update policies' `USING` clauses |
-| `Delete` on an existing row | the table's delete policies |
-| `Insert` or `UpdateCheck` on a resulting row | the operation's check policies |
-
-An undecidable answer surfaces as `ShareError::WriteUndecidable` in [capability.rs](../../crates/connetto-server/src/capability.rs), and the mint certifies nothing.
-
-The application names the verbs rather than connetto inferring them from a two-valued level, because only the application knows what its own relation means. A guess of updating and deleting together would bar a sharer on an append-only or soft-delete table from minting a write share, and updating alone would hand a bearer the right to delete unchecked.
-
-The level is in the reply and not in the token, so what makes it binding is the deployment's own `WITH CHECK` on the sharing table, exactly as it is for the read half.
+Content commits attribute each held link separately through the idempotent `connetto_set_content_state` setter.
 
 ## A content ticket is not a capability
 
@@ -119,9 +86,9 @@ Two logins on one handshake leave the caller unidentified. A run has one identit
 
 A grant that fails to check does not end the connection. The handshake succeeds on whatever was accepted, and a caller who presented an expired key beside a valid login is signed in and sees less. An expired key beside a valid login is the ordinary case.
 
-The reply says nothing about the failure. No reason, and not which grant it was. Not allowed, no longer allowed, and never existed are indistinguishable, because a caller who could tell a withdrawn key from a guessed one would hold an oracle over other people's keys. The application cannot tell a user whether to retry or to obtain a new key, only that it is seeing less than it asked for. A login token that expired or whose run was revoked is refused the same silent way, and what tells the client is its own silent refresh failing. No fatal reason names a refused grant, because nothing the handshake learns about a grant can end the connection.
+A failed signature or claims check is silent and leaves the connection running with the grants it accepted.
 
-Revocation of a share is quieter still. A capability is withdrawn by deleting the relation that grants it, and the grant check makes no store call, so a revoked key is not refused at all. It resolves, the subject enters the `Principal`, and the rows simply stop matching the policy. The vanishing is active rather than incidental. The change log carries the withdrawn grant row, the server works out which subscriptions its rules reach, and each one is replaced from the server side, so the rows leave the device instead of waiting for the client to re-read. It is also why no wire signal can report revocation. There is no refusal to report.
+Revoked, expired or deleted links with valid tokens are dropped without charging the refused-grant meter, and `ShareKeysDropped` names those links to the client.
 
 `HandshakeAck` gains no field about refusals, and neither `session_token` nor `resume_token` says anything about a grant. `session_token` is the run's handle in the clear, and the application has to read it because a synced row written before anybody signed in is attributed to it. `resume_token` is a bearer secret proving that handle is this caller's.
 

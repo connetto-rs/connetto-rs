@@ -4,9 +4,11 @@
 use core::time::Duration;
 
 use connetto_client::{ClientBuilder, ClientError, Colleague, Snapshot};
+use connetto_schema::authz_grantee_kind::GranteeKind;
 use connetto_schema::authz_membership_state::MembershipState;
 use connetto_schema::authz_resource_kind::ResourceKind;
-use connetto_schema::{memberships, organizations, resources, teams, users};
+use connetto_schema::authz_role::Role;
+use connetto_schema::{grants, memberships, organizations, resources, teams, user_grants, users};
 use connetto_web::builder::WebClientBuilder;
 use connetto_web::{BrowserSocket, ChangeAuthor, ChangeStreamError, StandaloneWorker, workers};
 use diesel::prelude::*;
@@ -133,12 +135,63 @@ pub fn snapshot() -> Result<Snapshot, ClientError> {
                     ))
                     .execute(connection)?;
             }
+            for account in [visitor, teammate] {
+                let namespace = identity(&format!("namespace:{account}"));
+                diesel::insert_into(resources::table)
+                    .values((
+                        resources::namespace_id.eq(namespace),
+                        resources::id.eq(account),
+                        resources::kind.eq(ResourceKind::Project),
+                        resources::organization_namespace_id.eq(team.namespace_id),
+                        resources::organization_id.eq(organization),
+                        resources::parent_namespace_id.eq(team.namespace_id),
+                        resources::parent_id.eq(organization),
+                        resources::parent_kind.eq(ResourceKind::Organization),
+                    ))
+                    .execute(connection)?;
+                diesel::insert_into(user_grants::table)
+                    .values((
+                        user_grants::resource_namespace_id.eq(namespace),
+                        user_grants::resource_id.eq(account),
+                        user_grants::resource_kind.eq(ResourceKind::Project),
+                        user_grants::organization_namespace_id.eq(team.namespace_id),
+                        user_grants::organization_id.eq(organization),
+                        user_grants::user_id.eq(account),
+                        user_grants::role.eq(Role::Admin),
+                    ))
+                    .execute(connection)?;
+            }
             diesel::insert_into(teams::table)
                 .values((
                     teams::namespace_id.eq(team.namespace_id),
                     teams::id.eq(team.id),
                     teams::organization_namespace_id.eq(team.namespace_id),
                     teams::organization_id.eq(organization),
+                ))
+                .execute(connection)?;
+            diesel::insert_into(resources::table)
+                .values((
+                    resources::namespace_id.eq(team.namespace_id),
+                    resources::id.eq(team.id),
+                    resources::kind.eq(ResourceKind::Project),
+                    resources::organization_namespace_id.eq(team.namespace_id),
+                    resources::organization_id.eq(organization),
+                    resources::parent_namespace_id.eq(team.namespace_id),
+                    resources::parent_id.eq(organization),
+                    resources::parent_kind.eq(ResourceKind::Organization),
+                ))
+                .execute(connection)?;
+            diesel::insert_into(grants::table)
+                .values((
+                    grants::resource_namespace_id.eq(team.namespace_id),
+                    grants::resource_id.eq(team.id),
+                    grants::resource_kind.eq(ResourceKind::Project),
+                    grants::organization_namespace_id.eq(team.namespace_id),
+                    grants::organization_id.eq(organization),
+                    grants::grantee_namespace_id.eq(team.namespace_id),
+                    grants::grantee_id.eq(team.id),
+                    grants::grantee_kind.eq(GranteeKind::Team),
+                    grants::role.eq(Role::Writer),
                 ))
                 .execute(connection)?;
             diesel::insert_into(team_names::table)

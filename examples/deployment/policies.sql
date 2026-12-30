@@ -8,62 +8,70 @@ CREATE POLICY orders_p ON orders USING (owner_id = NULLIF(current_setting('app.u
 ALTER TABLE order_lines ENABLE ROW LEVEL SECURITY;
 CREATE POLICY order_lines_p ON order_lines USING (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid);
 
--- The photo rows are visible to the owner of the order they hang off, and the
--- owner is repeated on the row as it is on order_lines, so the comparison
--- settles from the row itself. The file server's visibility function consults
--- exactly this table under the caller's identity.
---
--- This one also admits a caller holding a share key naming the owner, which
--- is chapter 12's union row. The keys arrive as one delimited setting because
--- a policy compares against bound values, and both ends read that setting the
--- same way: Postgres splits it with string_to_array, and the replica's
--- translation turns the whole membership test into a search over the same
--- string.
---
--- A photo posted to a team is visible to every member of the team, the way
--- the team's notes are, so a member's device in camp can be served it by
--- another member's. Only its owner writes a photo, and only into a team the
--- owner belongs to, so a member removed from a team has the photos it posts
--- there refused.
+-- Photos admit their owner and the holders of core grants.
 ALTER TABLE photos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY photos_resource_live ON photos AS RESTRICTIVE USING (
+  EXISTS (
+    SELECT 1 FROM resources resource
+    WHERE resource.namespace_id = photos.namespace_id AND resource.id = photos.id
+      AND resource.created_by_id = photos.owner_id AND NOT resource.archived
+  )
+) WITH CHECK (
+  EXISTS (
+    SELECT 1 FROM resources resource
+    WHERE resource.namespace_id = photos.namespace_id AND resource.id = photos.id
+      AND resource.created_by_id = photos.owner_id AND NOT resource.archived
+  )
+);
 CREATE POLICY photos_read ON photos FOR SELECT USING (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
-);
-CREATE POLICY photos_team_read ON photos FOR SELECT TO authenticated USING (
-  (team_namespace_id, team_id) IN (SELECT team_namespace_id, team_id FROM team_members WHERE user_id = NULLIF(current_setting('app.user_id', true), '')::uuid)
+  OR (organization_namespace_id, organization_id) IN (SELECT * FROM authz.organization_resources_with('ownable', 'reader'))
+  OR (namespace_id, id) IN (SELECT * FROM authz.residual_read_resources('reader', true))
 );
 CREATE POLICY photos_insert ON photos FOR INSERT TO authenticated WITH CHECK (
-  (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
+  owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
   AND (team_id IS NULL
     OR (team_namespace_id, team_id) IN (SELECT team_namespace_id, team_id FROM team_members WHERE user_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
 );
-CREATE POLICY photos_update ON photos FOR UPDATE TO authenticated USING (
+CREATE POLICY photos_update ON photos FOR UPDATE USING (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
+  OR EXISTS (
+    SELECT 1 FROM grants permission
+    WHERE permission.resource_namespace_id = photos.namespace_id
+      AND permission.resource_id = photos.id
+      AND permission.resource_kind = 'ownable'
+      AND permission.role >= 'writer'
+      AND NOT permission.resource_archived
+      AND (permission.expires_at IS NULL OR permission.expires_at > now())
+      AND (permission.grantee_namespace_id, permission.grantee_id) IN (SELECT * FROM authz.caller_grantees())
+  )
 ) WITH CHECK (
   (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
+    OR EXISTS (
+      SELECT 1 FROM grants permission
+      WHERE permission.resource_namespace_id = photos.namespace_id
+        AND permission.resource_id = photos.id
+        AND permission.resource_kind = 'ownable'
+        AND permission.role >= 'writer'
+        AND NOT permission.resource_archived
+        AND (permission.expires_at IS NULL OR permission.expires_at > now())
+        AND (permission.grantee_namespace_id, permission.grantee_id) IN (SELECT * FROM authz.caller_grantees())
+    ))
   AND (team_id IS NULL
     OR (team_namespace_id, team_id) IN (SELECT team_namespace_id, team_id FROM team_members WHERE user_id = NULLIF(current_setting('app.user_id', true), '')::uuid))
-);
-CREATE POLICY photos_anon_insert ON photos FOR INSERT TO anon WITH CHECK (
-  (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
-  AND team_id IS NULL
-);
-CREATE POLICY photos_anon_update ON photos FOR UPDATE TO anon USING (
-  owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
-) WITH CHECK (
-  (owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-    OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ',')))
-  AND team_id IS NULL
 );
 CREATE POLICY photos_delete ON photos FOR DELETE USING (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
-  OR owner_id::text = ANY(string_to_array(current_setting('app.subjects', true), ','))
+  OR EXISTS (
+    SELECT 1 FROM grants permission
+    WHERE permission.resource_namespace_id = photos.namespace_id
+      AND permission.resource_id = photos.id
+      AND permission.resource_kind = 'ownable'
+      AND permission.role >= 'writer'
+      AND NOT permission.resource_archived
+      AND (permission.expires_at IS NULL OR permission.expires_at > now())
+      AND (permission.grantee_namespace_id, permission.grantee_id) IN (SELECT * FROM authz.caller_grantees())
+  )
 );
 
 -- Every account reads the team labels.

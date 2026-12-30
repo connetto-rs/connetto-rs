@@ -71,7 +71,7 @@ type Manager<A> = SessionManager<PgSnapshotSource, A, ConnettoDefaults, PgReadCo
 
 fn connect_to<A>(manager: &Arc<Manager<A>>) -> Client
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,
@@ -107,7 +107,7 @@ fn full_manager<A>(
     oplog: PgOplog,
 ) -> Arc<Manager<A>>
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,
@@ -157,7 +157,7 @@ fn start_ingest<A>(
     in_place: &Arc<AtomicU32>,
 ) -> tokio::task::JoinHandle<()>
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,

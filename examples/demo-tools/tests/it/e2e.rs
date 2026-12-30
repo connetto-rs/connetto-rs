@@ -1707,8 +1707,10 @@ const CONTENT_DROP_STATEMENTS: &[&str] = &[
 /// the functions themselves. Its photos carry no owner, so the owner
 /// function names nobody.
 const CONTENT_CONTRACT_STATEMENTS: &[&str] = &[
-    "CREATE TABLE photos (content_id BYTEA PRIMARY KEY, content_state TEXT NOT NULL \
-     DEFAULT 'staged')",
+    "CREATE TABLE photos (namespace_id UUID NOT NULL, id UUID NOT NULL, \
+     resource_kind authz.resource_kind NOT NULL GENERATED ALWAYS AS ('ownable'::authz.resource_kind) STORED, \
+     content_id BYTEA NOT NULL, content_state TEXT NOT NULL DEFAULT 'staged', \
+     PRIMARY KEY (namespace_id, id))",
     "CREATE OR REPLACE FUNCTION connetto_visible_files(p_file_ids BYTEA[]) RETURNS BYTEA[] \
      LANGUAGE sql SECURITY INVOKER SET search_path TO '' AS $$ \
      SELECT ARRAY(SELECT f FROM UNNEST(p_file_ids) AS f \
@@ -2168,7 +2170,10 @@ async fn e2e_content_ticket_round_trips_over_a_live_session() {
                     visible_asked = true;
                     exec(
                         &pool,
-                        &format!("INSERT INTO photos VALUES (decode('{hex}', 'hex'), 'staged')"),
+                        &format!(
+                            "INSERT INTO photos (namespace_id, id, content_id, content_state) \
+                             VALUES (gen_random_uuid(), gen_random_uuid(), decode('{hex}', 'hex'), 'staged')"
+                        ),
                     )
                     .await;
                     client

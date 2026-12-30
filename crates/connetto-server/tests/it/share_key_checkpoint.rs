@@ -5,7 +5,12 @@ use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
 
 use super::*;
 
-const ROWS: &str = "INSERT INTO items VALUES (1, 'key:a'), (2, 'key:b'), (3, 'public')";
+diesel::table! {
+    items (id) {
+        id -> Int4,
+        label -> Text,
+    }
+}
 
 type CheckpointManager = Arc<SessionManager<SnapshotAtLogPosition, RosterAuth, ConnettoDefaults>>;
 
@@ -40,18 +45,41 @@ impl SnapshotSource for SnapshotAtLogPosition {
 }
 
 async fn manager(fixture: &Fixture, credits: u32) -> (CheckpointManager, Cursor) {
+    crate::share_link_fixture::seed(fixture).await;
     fixture
         .setup(&[
             "DROP TABLE IF EXISTS items CASCADE",
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_reader') THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
             "CREATE TABLE items (id INT PRIMARY KEY, label TEXT)",
             "ALTER TABLE items ENABLE ROW LEVEL SECURITY",
-            "CREATE POLICY items_p ON items USING (label = 'public' OR label = ANY(string_to_array(current_setting('app.subjects', true), ',')))",
+            "CREATE POLICY items_p ON items USING (label = 'public' OR EXISTS (SELECT 1 FROM resources WHERE resources.namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid AND resources.id::text = items.label))",
             "GRANT USAGE ON SCHEMA public TO app_reader",
             "GRANT SELECT ON items TO app_reader",
         ])
         .await;
-    fixture.exec(ROWS).await;
+    fixture
+        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
+        .await;
+    {
+        use diesel::ExpressionMethods as _;
+        use diesel_async::RunQueryDsl as _;
+        let mut connection = fixture.admin().get().await.expect("fixture connection");
+        diesel::insert_into(items::table)
+            .values([
+                (
+                    items::id.eq(1),
+                    items::label.eq("a18f0000-0000-4000-8001-000000000001"),
+                ),
+                (
+                    items::id.eq(2),
+                    items::label.eq("a18f0000-0000-4000-8001-000000000002"),
+                ),
+                (items::id.eq(3), items::label.eq("public")),
+            ])
+            .execute(&mut connection)
+            .await
+            .expect("seed items");
+    }
     let reader = connetto_test_harness::pool_for(&connetto_test_harness::with_user(
         fixture.admin_url(),
         "app_reader",
@@ -59,8 +87,9 @@ async fn manager(fixture: &Fixture, credits: u32) -> (CheckpointManager, Cursor)
     ))
     .await;
     let cursor = Arc::new(OnceLock::new());
+    let catalog = crate::share_link_fixture::catalog(PG_DDL);
     let manager = ManagerBuilder::new(
-        Materializer::builder(connetto_test_harness::catalog(PG_DDL))
+        Materializer::builder(connetto_test_harness::catalog(&catalog))
             .build()
             .expect("materializer"),
         SnapshotAtLogPosition {
@@ -68,10 +97,11 @@ async fn manager(fixture: &Fixture, credits: u32) -> (CheckpointManager, Cursor)
                 reader,
                 connetto_test_harness::catalog(PG_DDL),
             )
-            .expect("RLS snapshot source"),
+            .expect("RLS snapshot source")
+            .with_kind_roles(connetto_core::KindRoles::default()),
             cursor: Arc::clone(&cursor),
         },
-        RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
+        RosterAuth::granting_nobody(crate::served_tables(&catalog)),
         Arc::new(TestGrantChecker),
         NoConnector,
         pg_write_target::<ConnettoDefaults>(
@@ -122,7 +152,11 @@ async fn connect(
     if let Some((cursor, subjects)) = resume {
         handshake = handshake.with_cursor(cursor.clone());
         if let Some(subjects) = subjects {
-            handshake = handshake.with_cursor_subjects(subjects.iter().copied());
+            handshake = handshake.with_cursor_subjects(
+                subjects
+                    .iter()
+                    .map(|subject| serde_json::from_str(subject).expect("share link")),
+            );
         }
     }
     client
@@ -236,7 +270,12 @@ async fn unfinished_replacements_restore_each_subscription_after_repeated_key_ch
     let (manager, cursor) = manager(&fixture, 2).await;
     let left = "SELECT * FROM items WHERE id < 3";
     let right = "SELECT * FROM items WHERE id > 1";
-    let mut original = connect(&manager, &["key:a"], None).await;
+    let mut original = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#],
+        None,
+    )
+    .await;
     assert_eq!(
         read_query(&mut original, "left", left, 105).await.0,
         BTreeSet::from([1])
@@ -245,10 +284,20 @@ async fn unfinished_replacements_restore_each_subscription_after_repeated_key_ch
         read_query(&mut original, "right", right, 106).await.0,
         BTreeSet::from([3])
     );
-    swap_without_credit(&mut original, "to-b", &["key:b"]).await;
+    swap_without_credit(
+        &mut original,
+        "to-b",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+    )
+    .await;
     drop(original);
 
-    let mut first = connect(&manager, &["key:b"], Some((&cursor, None))).await;
+    let mut first = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+        Some((&cursor, None)),
+    )
+    .await;
     assert_eq!(
         read_query(&mut first, "left", left, 107).await,
         (BTreeSet::from([2]), true)
@@ -257,11 +306,26 @@ async fn unfinished_replacements_restore_each_subscription_after_repeated_key_ch
         read_query(&mut first, "right", right, 108).await,
         (BTreeSet::from([2, 3]), true)
     );
-    swap_without_credit(&mut first, "to-a", &["key:a"]).await;
-    swap_without_credit(&mut first, "back-to-b", &["key:b"]).await;
+    swap_without_credit(
+        &mut first,
+        "to-a",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#],
+    )
+    .await;
+    swap_without_credit(
+        &mut first,
+        "back-to-b",
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+    )
+    .await;
     drop(first);
 
-    let mut second = connect(&manager, &["key:b"], Some((&cursor, None))).await;
+    let mut second = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+        Some((&cursor, None)),
+    )
+    .await;
     assert_eq!(
         read_query(&mut second, "left", left, 109).await,
         (BTreeSet::from([2]), true)
@@ -278,7 +342,12 @@ async fn a_key_change_invalidates_known_coverage_for_subscriptions_replayed_late
     let (manager, cursor) = manager(&fixture, 2).await;
     let public = "SELECT * FROM items WHERE id = 3";
     let private = "SELECT * FROM items WHERE id < 3";
-    let mut original = connect(&manager, &["key:b"], None).await;
+    let mut original = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+        None,
+    )
+    .await;
     assert_eq!(
         read_query(&mut original, "public", public, 301).await.0,
         BTreeSet::from([3]),
@@ -289,12 +358,29 @@ async fn a_key_change_invalidates_known_coverage_for_subscriptions_replayed_late
     );
     drop(original);
 
-    let mut resumed = connect(&manager, &["key:b"], Some((&cursor, Some(&["key:b"])))).await;
+    let mut resumed = connect(
+        &manager,
+        &[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#],
+        Some((
+            &cursor,
+            Some(&[r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#]),
+        )),
+    )
+    .await;
     assert_eq!(
         read_query(&mut resumed, "public", public, 303).await,
         (BTreeSet::new(), false),
     );
-    for (id, key) in [("away", "key:a"), ("back", "key:b")] {
+    for (id, key) in [
+        (
+            "away",
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000001"}"#,
+        ),
+        (
+            "back",
+            r#"{"namespace_id":"a18f0000-0000-4000-8000-000000000000","id":"a18f0000-0000-4000-8002-000000000002"}"#,
+        ),
+    ] {
         swap(&mut resumed, id, &[key]).await;
         controls_until(&mut resumed, is_answer(id)).await;
     }

@@ -59,13 +59,38 @@ const PG_DDL: &str = "-- connetto:major 1\n\
                       CREATE TABLE stamps (at TIMESTAMPTZ PRIMARY KEY, owner TEXT, body TEXT);\
                       CREATE TABLE amounts (k NUMERIC(10,2) PRIMARY KEY, owner TEXT, price NUMERIC(10,2));\
                       CREATE TABLE media (id INT PRIMARY KEY, owner TEXT, content_id BYTEA, title TEXT);";
+/// The harness's fixture roles, granting this fixture's tables to anonymous
+/// and signed-in callers alone, as a deployment over the core does. A grant on
+/// every table in `public` would reopen the core's revoked views, and a bot
+/// kind reading `records` would call a core function it may not execute.
+const ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
+     GRANT USAGE ON SCHEMA public TO app_reader;\n\
+     CREATE ROLE anon NOLOGIN;\n\
+     CREATE ROLE authenticated NOLOGIN;\n\
+     CREATE ROLE bot_installation NOLOGIN;\n\
+     CREATE ROLE bot NOLOGIN;\n\
+     CREATE ROLE delegated NOLOGIN;\n\
+     CREATE ROLE connetto_sync_service NOLOGIN;\n\
+     CREATE ROLE account_service NOLOGIN;\n\
+     CREATE ROLE enrolment_service NOLOGIN;\n\
+     CREATE ROLE account_auditor NOLOGIN;\n\
+     CREATE ROLE abuse_service NOLOGIN;\n\
+     CREATE ROLE identity_writer NOLOGIN;\n\
+     GRANT anon, authenticated, bot_installation, bot, delegated TO app_reader \
+       WITH INHERIT FALSE, SET TRUE;\n\
+     GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer \
+       TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
+     GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
+     GRANT SELECT, INSERT, UPDATE, DELETE ON records, mod_notes, stamps, amounts, media \
+       TO anon, authenticated;";
 /// A record is visible to its owner or a named share key, a note only when it
 /// is kind `visible`, which the owner-declared query overrides, and a stamp,
 /// an amount or a media row to its owner.
 const POLICIES: &str = "ALTER TABLE records ENABLE ROW LEVEL SECURITY;\n\
      CREATE POLICY records_p ON records USING (\
          owner = current_setting('app.user_id', true) \
-         OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')));\n\
+         OR owner IN (SELECT id::text FROM authz.residual_read_resources('reader', true) \
+             WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid));\n\
      ALTER TABLE mod_notes ENABLE ROW LEVEL SECURITY;\n\
      CREATE POLICY notes_p ON mod_notes USING (\
          about = current_setting('app.user_id', true) AND kind = 'visible');\n\
@@ -151,6 +176,28 @@ fn record_list() -> PortabilityList {
         )
 }
 
+/// Seeds a resource and its link grant.
+async fn seed_shared_resource(pool: &Pool<AsyncPgConnection>) -> rosetta_uuid::Uuid {
+    let shares = connetto_test_harness::share_links::ShareFixture::new(
+        connetto_test_harness::ids::user("share-owner"),
+    );
+    let link =
+        serde_json::from_str(connetto_test_harness::fanout::SHARE_KEY_A).expect("share link");
+    let resource = connetto_test_harness::fanout::paper_resource(1);
+    shares.seed(pool).await;
+    shares.resource(pool, resource).await;
+    shares.link(pool, link).await;
+    shares
+        .grant(
+            pool,
+            resource,
+            link,
+            connetto_schema::authz_role::Role::Reader,
+        )
+        .await;
+    resource
+}
+
 /// Reset the portability fixture the way e2e resets its own.
 async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
     exec(pool, "DROP TABLE IF EXISTS records CASCADE").await;
@@ -180,9 +227,8 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
     )
     .await;
     exec(pool, "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader").await;
-    fixture
-        .setup_roles(connetto_test_harness::FIXTURE_ROLES)
-        .await;
+    fixture.setup_roles(ROLES).await;
+    let resource_owner = seed_shared_resource(pool).await.to_string();
     let mut conn = pool.get().await.expect("a connection");
     let alice = connetto_test_harness::ids::user("alice").to_string();
     let bob = connetto_test_harness::ids::user("bob").to_string();
@@ -202,7 +248,7 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
             ),
             (
                 records::id.eq(3),
-                records::owner.eq("key:shared"),
+                records::owner.eq(resource_owner.as_str()),
                 records::body.eq("shared"),
                 records::secret.eq("shared secret"),
             ),
@@ -276,7 +322,17 @@ async fn portability_builder_base(
     );
     let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        super::lifecycle::fixture_artifact(PG_DDL, POLICIES),
+        connetto_test_harness::artifact_acknowledging::<connetto_test_harness::ConnettoDefaults>(
+            connetto_translate::Documents::new(
+                PG_DDL,
+                POLICIES,
+                ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            )
+            .with_core(connetto_schema::SQL),
+            &connetto_translate::Acknowledgements::new().with_core(),
+        )
+        .expect("the fixture's documents translate"),
         token,
     )
     .auth_hooks(std::sync::Arc::new(connetto_server::DefaultAuthHooks))
@@ -470,8 +526,7 @@ fn assert_alice_archive(data: &[u8]) {
             owner: connetto_test_harness::ids::user("alice").to_string(),
             body: "alice visible".to_owned(),
         }],
-        "bob's row is not alice's, and the share key's row is a subject the \
-         download's caller does not hold"
+        "the download excludes another user's row and an unheld share link's resource"
     );
     let notes: Vec<NoteRow> = diesel::RunQueryDsl::load(
         diesel::sql_query("SELECT id, about, kind, body FROM mod_notes ORDER BY id"),

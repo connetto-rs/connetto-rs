@@ -4,7 +4,9 @@ use core::convert::Infallible;
 use core::future::ready;
 use std::sync::Arc;
 
-use connetto_core::auth::{DEFAULT_SUBJECTS_SETTING, DEFAULT_USER_SETTING, Principal};
+use connetto_core::auth::{
+    DEFAULT_LINK_IDS_SETTING, DEFAULT_USER_SETTING, Principal, ShareLinkKey,
+};
 use connetto_server::Watcher;
 use sql_traits::prelude::DatabaseLike;
 use subql::backend::{Pg18, Value};
@@ -43,8 +45,7 @@ pub const WITHHELD_ID: i64 = 4242;
 // so a fixture cannot arrive at it by accident.
 #[derive(Debug, Clone)]
 pub struct RosterAuth {
-    /// Identities and share-key subjects this grants.
-    names: Vec<String>,
+    links: Vec<ShareLinkKey>,
     identities: Vec<rosetta_uuid::Uuid>,
     /// Whether the caller carrying neither an identity nor a share key is
     /// granted.
@@ -66,7 +67,7 @@ impl RosterAuth {
     #[must_use]
     pub fn granting_nobody(tables: impl Into<Arc<[TableId]>>) -> Self {
         Self {
-            names: Vec::new(),
+            links: Vec::new(),
             identities: Vec::new(),
             unnamed: false,
             withheld: Vec::new(),
@@ -79,11 +80,12 @@ impl RosterAuth {
     #[must_use]
     pub fn and(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
-        if !name.starts_with("key:") {
+        if let Ok(link) = serde_json::from_str::<ShareLinkKey>(&name) {
+            self.links.push(link);
+        } else {
             self.identities
                 .push(name.parse().unwrap_or_else(|_| crate::ids::user(&name)));
         }
-        self.names.push(name);
         self
     }
 
@@ -125,7 +127,7 @@ impl RosterAuth {
         if caller
             .capabilities()
             .iter()
-            .any(|subject| self.names.contains(subject.key()))
+            .any(|subject| self.links.contains(subject.key()))
         {
             return true;
         }
@@ -153,7 +155,7 @@ impl RosterAuth {
 }
 
 impl VisibilityPolicy for RosterAuth {
-    type Watcher = Watcher<String>;
+    type Watcher = Watcher;
     type Error = Infallible;
     type Version = Pg18;
 
@@ -239,7 +241,7 @@ impl PolicyReach for RosterAuth {
     }
 
     fn depending(&self, setting: &str, watcher: &Self::Watcher) -> Arc<[TableId]> {
-        let subjects_reach = setting.eq_ignore_ascii_case(DEFAULT_SUBJECTS_SETTING)
+        let subjects_reach = setting.eq_ignore_ascii_case(DEFAULT_LINK_IDS_SETTING)
             && !watcher
                 .principal
                 .identity()
@@ -291,7 +293,7 @@ mod tests {
         }
     }
 
-    fn signed_in(user: &str) -> Watcher<String> {
+    fn signed_in(user: &str) -> Watcher {
         let mut principal = Principal::unidentified(SessionId::from_token_hash(user));
         principal
             .accept(Subject::Identity(VerifiedSession {
@@ -303,21 +305,23 @@ mod tests {
         WatcherContext::default().watcher(Arc::new(principal))
     }
 
-    fn holding_a_key(key: &str) -> Watcher<String> {
+    fn holding_a_key(key: &str) -> Watcher {
         let mut principal = Principal::unidentified(SessionId::from_token_hash(key));
         principal
-            .accept(Subject::Capability(CapabilitySubject::new(key)))
+            .accept(Subject::Capability(CapabilitySubject::new(
+                connetto_core::test_support::share_link(key),
+            )))
             .expect("a capability");
         WatcherContext::default().watcher(Arc::new(principal))
     }
 
-    fn nobody() -> Watcher<String> {
+    fn nobody() -> Watcher {
         WatcherContext::default().watcher(Arc::new(Principal::unidentified(
             SessionId::from_token_hash("nobody"),
         )))
     }
 
-    async fn verdicts(auth: &RosterAuth, key: i64, watchers: &[Watcher<String>]) -> Vec<Verdict> {
+    async fn verdicts(auth: &RosterAuth, key: i64, watchers: &[Watcher]) -> Vec<Verdict> {
         let mut answers = vec![Verdict::Deny; watchers.len()];
         auth.may_see(&Row(key), watchers, &mut answers)
             .await
@@ -339,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn a_roster_granting_nobody_refuses_every_caller() {
         let auth = RosterAuth::granting_nobody([0]);
-        let watchers = vec![signed_in("alice"), holding_a_key("key:abc"), nobody()];
+        let watchers = vec![signed_in("alice"), holding_a_key("abc"), nobody()];
         assert_eq!(
             verdicts(&auth, 1, &watchers).await,
             vec![Verdict::Deny; 3],
@@ -348,14 +352,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_share_key_is_named_with_its_prefix() {
-        let auth = RosterAuth::granting("key:abc", [0]);
+    async fn a_share_key_is_named_by_its_namespace_and_id() {
+        let auth = RosterAuth::granting(
+            serde_json::to_string(&connetto_core::test_support::share_link("abc"))
+                .expect("share link grant"),
+            [0],
+        );
         assert_eq!(
-            verdicts(&auth, 1, &[holding_a_key("key:abc")]).await,
+            verdicts(&auth, 1, &[holding_a_key("abc")]).await,
             vec![Verdict::Allow]
         );
         assert_eq!(
-            verdicts(&auth, 1, &[holding_a_key("key:def")]).await,
+            verdicts(&auth, 1, &[holding_a_key("def")]).await,
             vec![Verdict::Deny],
             "another key is another subject"
         );

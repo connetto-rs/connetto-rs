@@ -16,17 +16,23 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use connetto_core::auth::ShareLinkKey;
 use connetto_core::messages::{
     AggregateUpdate, ControlMessage, FullResyncReason, SUBSCRIPTION_REFUSED, SubscriptionShape,
     SubscriptionSpec,
 };
 use connetto_core::test_support::TestGrantChecker;
+use connetto_schema::authz_role::Role;
 use connetto_server::{
     AbuseConfig, ManagerBuilder, Materializer, PgReadConnector, PgSnapshotSource, RequestGuard,
     RuntimeWritableCatalog, SessionConfig, SessionManager, ThrottleConfig, TierLimits,
     pg_write_target,
 };
+use connetto_test_harness::fanout::{SHARE_KEY_A, SHARE_KEY_B, paper_resource};
+use connetto_test_harness::share_links::ShareFixture;
 use connetto_test_harness::{Client, ConnettoDefaults, Fixture, RosterAuth, pool_for, with_user};
+use diesel::ExpressionMethods;
+use diesel_async::RunQueryDsl;
 
 use super::share_key_clock::ExpiryClock;
 
@@ -43,9 +49,48 @@ type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, Pg
 /// The policy every identity-only case installs.
 const OWNER_IS_CALLER: &str = "owner = current_setting('app.user_id', true)";
 
-/// A policy admitting the identity or any packed capability subject, which is
-/// chapter 08's union row.
-const OWNER_IS_CALLER_OR_SUBJECT: &str = "owner = current_setting('app.user_id', true) OR owner = ANY(string_to_array(current_setting('app.subjects', true), ','))";
+const OWNER_IS_CALLER_OR_SUBJECT: &str = "owner = current_setting('app.user_id', true) OR owner IN (SELECT id::text FROM authz.residual_read_resources('reader', true) WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid)";
+
+diesel::table! {
+    notes (id) {
+        id -> Integer,
+        owner -> Nullable<Text>,
+    }
+}
+
+async fn shared_notes(fixture: &Fixture) {
+    let shares = ShareFixture::new(connetto_test_harness::ids::user("share-owner"));
+    shares.seed(fixture.admin()).await;
+    for (number, token) in [(1, SHARE_KEY_A), (2, SHARE_KEY_B)] {
+        let key: ShareLinkKey = serde_json::from_str(token).expect("share link");
+        shares.link(fixture.admin(), key).await;
+        shares
+            .resource(fixture.admin(), paper_resource(number))
+            .await;
+        shares
+            .grant(fixture.admin(), paper_resource(number), key, Role::Reader)
+            .await;
+    }
+    let mut connection = fixture.admin().get().await.expect("admin connection");
+    diesel::insert_into(notes::table)
+        .values(&[
+            (
+                notes::id.eq(1),
+                notes::owner.eq(paper_resource(1).to_string()),
+            ),
+            (
+                notes::id.eq(2),
+                notes::owner.eq(paper_resource(1).to_string()),
+            ),
+            (
+                notes::id.eq(3),
+                notes::owner.eq(paper_resource(2).to_string()),
+            ),
+        ])
+        .execute(&mut connection)
+        .await
+        .expect("seed shared notes");
+}
 
 /// Provision the RLS table and the reader role, then build the manager whose
 /// connector reads as that role.
@@ -64,7 +109,8 @@ async fn manager_under(fixture: &Fixture, policy: &str, session: SessionConfig) 
             "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
             format!("CREATE POLICY notes_p ON notes USING ({policy})").as_str(),
             "GRANT USAGE ON SCHEMA public TO app_reader",
-            "GRANT SELECT ON notes TO app_reader",
+            "GRANT SELECT ON notes TO app_reader, anon, authenticated",
+            "GRANT anon, authenticated TO app_reader",
         ])
         .await;
     let reader = pool_for(&with_user(fixture.admin_url(), "app_reader", "app_reader")).await;
@@ -81,11 +127,13 @@ async fn manager_under(fixture: &Fixture, policy: &str, session: SessionConfig) 
             .build()
             .expect("build materializer"),
         PgSnapshotSource::new(admin.clone(), connetto_test_harness::catalog(PG_DDL))
-            .expect("snapshot source"),
+            .expect("snapshot source")
+            .with_kind_roles(connetto_core::KindRoles::defaults().clone()),
         RosterAuth::granting_nobody(crate::served_tables(PG_DDL)),
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(reader),
-        pg_write_target::<ConnettoDefaults>(admin, connetto_test_harness::catalog(PG_DDL)),
+        pg_write_target::<ConnettoDefaults>(admin, connetto_test_harness::catalog(PG_DDL))
+            .with_kind_roles(connetto_core::KindRoles::defaults().clone()),
     )
     .with_guard(guard)
     .with_session(session)
@@ -142,12 +190,10 @@ async fn an_unidentified_caller_keeps_the_rls_aggregate_refusal() {
 async fn a_key_only_viewer_gets_its_own_statistic() {
     let fixture = Fixture::acquire().await;
     let manager = manager_under(&fixture, OWNER_IS_CALLER_OR_SUBJECT, SessionConfig::new()).await;
-    fixture
-        .exec("INSERT INTO notes VALUES (1, 'key:k1'), (2, 'key:k1'), (10, 'f7d8be13-2a72-5104-bd02-7a5964737a91')")
-        .await;
+    shared_notes(&fixture).await;
 
     let mut holder = connect(&manager);
-    holder.handshake_with("holder-k1", "key:k1").await;
+    holder.handshake_with("holder-k1", SHARE_KEY_A).await;
     holder
         .subscribe_spec(
             "mine",
@@ -170,12 +216,10 @@ async fn an_expired_key_replaces_the_statistic_it_answered() {
     let fixture = Fixture::acquire().await;
     let clock = ExpiryClock::new();
     let manager = manager_under(&fixture, OWNER_IS_CALLER_OR_SUBJECT, clock.session_config()).await;
-    fixture
-        .exec("INSERT INTO notes VALUES (1, 'key:k1'), (2, 'key:k1'), (3, 'key:k2')")
-        .await;
+    shared_notes(&fixture).await;
     let mut holder = connect(&manager);
     holder
-        .handshake_presenting("holder", &[&clock.grant("key:k1"), "key:k2"], None)
+        .handshake_presenting("holder", &[&clock.grant(SHARE_KEY_A), SHARE_KEY_B], None)
         .await;
     holder
         .subscribe_spec(
@@ -200,11 +244,9 @@ async fn an_expired_key_replaces_the_statistic_it_answered() {
 async fn a_key_swap_replaces_the_statistic_the_old_keys_answered() {
     let fixture = Fixture::acquire().await;
     let manager = manager_under(&fixture, OWNER_IS_CALLER_OR_SUBJECT, SessionConfig::new()).await;
-    fixture
-        .exec("INSERT INTO notes VALUES (1, 'key:k1'), (2, 'key:k1'), (3, 'key:k2')")
-        .await;
+    shared_notes(&fixture).await;
     let mut holder = connect(&manager);
-    holder.handshake_with("holder", "key:k1").await;
+    holder.handshake_with("holder", SHARE_KEY_A).await;
     holder
         .subscribe_spec(
             "mine",
@@ -213,7 +255,7 @@ async fn a_key_swap_replaces_the_statistic_the_old_keys_answered() {
         .await;
     assert_eq!(count_of(&next_aggregate(&mut holder, "mine").await), 2);
 
-    holder.replace_share_keys("swap", &["key:k2"]).await;
+    holder.replace_share_keys("swap", &[SHARE_KEY_B]).await;
 
     let ControlMessage::FullResyncRequired(notice) = holder.next_control().await else {
         panic!("expected the old statistic to be dropped first");

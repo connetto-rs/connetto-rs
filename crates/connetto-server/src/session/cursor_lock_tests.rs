@@ -31,7 +31,7 @@ struct GatedAuthorization {
 }
 
 impl VisibilityPolicy for GatedAuthorization {
-    type Watcher = Watcher<String>;
+    type Watcher = Watcher;
     type Error = io::Error;
     type Version = Pg18;
 
@@ -182,7 +182,7 @@ async fn handshake(client: &mut LoopbackTransport, cursor: Cursor) {
                     ids::user("gone")
                 )))
                 .with_cursor(cursor)
-                .with_cursor_subjects(core::iter::empty::<&str>()),
+                .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>()),
         ))
         .await
         .expect("handshake");

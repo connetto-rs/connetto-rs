@@ -94,7 +94,7 @@ When the browser refuses OPFS, the client boots the full topology on an in-memor
 
 The pool is one per origin, so a DB worker booted while another context still holds it would open its replica in memory. The boot installs through `ReplicaStorage::acquire`, which waits for the alive lock to be free and then for the pool's lock file and every slot file to open, probing every 50 ms because OPFS announces no release of a terminated worker's handles. A context that installed the pool itself skips the wait, and the boot fails with `BootError::Storage` when the pool stays held for 10 s. A page or test that keeps a database of its own outside the DB worker opens it through `ReplicaStorage::in_memory`, and one that prepares the pool before spawning a worker hands it over with `ReplicaStorage::release`.
 
-The replica's key and the share-key set are the one use of IndexedDB in the topology, and [key custody](14-at-rest-encryption.md#browser-key-store) owns that store. The database never runs on IndexedDB, and no SQLite adapter over it exists.
+The replica's key and signed grants paired with concrete `ShareLinkKey` values live in IndexedDB, and [key custody](14-at-rest-encryption.md#browser-key-store) owns that store. The database never runs on IndexedDB, and no SQLite adapter over it exists.
 
 ## Transport
 

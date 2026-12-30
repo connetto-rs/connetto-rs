@@ -18,7 +18,7 @@ struct BundleRecord<'a> {
     local_tier_deferred_checks: Option<Cow<'a, DeferredChecks>>,
     replica: Cow<'a, ReplicaCopy>,
     tier_history: Cow<'a, TierHistory>,
-    subjects_may_be_unset: bool,
+    link_ids_may_be_unset: bool,
     /// The role each kind acts as, in [`CallerKind::ALL`] order.
     kind_roles: Option<[Cow<'a, str>; 5]>,
 }
@@ -46,7 +46,7 @@ impl<'a> From<&'a SchemaBundle> for BundleRecord<'a> {
                 .map(Cow::Borrowed),
             replica: Cow::Borrowed(&bundle.replica),
             tier_history: Cow::Borrowed(&bundle.tier_history),
-            subjects_may_be_unset: bundle.unset_settings.subjects_may_be_unset(),
+            link_ids_may_be_unset: bundle.unset_settings.link_ids_may_be_unset(),
             kind_roles: bundle
                 .kind_roles
                 .as_ref()
@@ -66,8 +66,8 @@ impl TryFrom<BundleRecord<'_>> for SchemaBundle {
             record.local_tier_ddl,
         )?
         .with_local_tier_deferred_checks(record.local_tier_deferred_checks.map(Cow::into_owned))
-        .with_unset_settings(if record.subjects_may_be_unset {
-            UnsetSettings::ALWAYS_BOUND.with_subjects()
+        .with_unset_settings(if record.link_ids_may_be_unset {
+            UnsetSettings::ALWAYS_BOUND.with_link_ids()
         } else {
             UnsetSettings::ALWAYS_BOUND
         })
@@ -184,7 +184,7 @@ mod tests {
         )
         .expect("the source declares major 2")
         .with_local_tier_deferred_checks(Some(DeferredChecks::new("SELECT 3", "SELECT 4;")))
-        .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_subjects())
+        .with_unset_settings(UnsetSettings::ALWAYS_BOUND.with_link_ids())
         .with_kind_roles(KindRoles::default().with_role(CallerKind::Bot, "robot"))
         .with_tier_history(TierHistory::new(
             major(1),

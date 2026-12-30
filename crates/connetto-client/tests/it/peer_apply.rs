@@ -38,7 +38,8 @@ use super::support::{self, Script};
 const PLAIN_DDL: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, owner BLOB NOT NULL, \
                           status TEXT NOT NULL); \
                           CREATE TABLE boards (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
-                          CREATE TABLE shares (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
+                          CREATE TABLE shares (id INTEGER PRIMARY KEY, link_namespace_id BLOB NOT NULL, \
+                          link_id BLOB NOT NULL); \
                           CREATE TABLE pairs (a INTEGER NOT NULL, b INTEGER NOT NULL, \
                           label TEXT NOT NULL, PRIMARY KEY (b, a)); \
                           CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL); \
@@ -50,7 +51,8 @@ const POLICY_SCHEMA: &str = "-- connetto:major 1\n \
                              CREATE TABLE orders (id INTEGER PRIMARY KEY, owner UUID NOT NULL, \
                              status TEXT NOT NULL); \
                              CREATE TABLE boards (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
-                             CREATE TABLE shares (id INTEGER PRIMARY KEY, label TEXT NOT NULL); \
+                             CREATE TABLE shares (id INTEGER PRIMARY KEY, link_namespace_id UUID NOT NULL, \
+                             link_id UUID NOT NULL); \
                              CREATE TABLE pairs (a INTEGER NOT NULL, b INTEGER NOT NULL, \
                              label TEXT NOT NULL, PRIMARY KEY (b, a)); \
                              ALTER TABLE orders ENABLE ROW LEVEL SECURITY; \
@@ -61,7 +63,7 @@ const POLICY_SCHEMA: &str = "-- connetto:major 1\n \
 /// Every person reads `orders` but writes only rows they own, so the receiver
 /// sees an author's rows. `boards` admits every person, so two authors can
 /// collide on one row, and the generated bot cap still holds a bot to its
-/// list. `shares` takes a row labelled with a share key the caller holds.
+/// list. `shares` admits a row through its share link.
 /// `pairs` is open, its key declared in the other order than its columns.
 const POLICIES: &str = "CREATE POLICY orders_read ON orders FOR SELECT USING (true); \
                         CREATE POLICY orders_insert ON orders FOR INSERT \
@@ -75,7 +77,9 @@ const POLICIES: &str = "CREATE POLICY orders_read ON orders FOR SELECT USING (tr
                         CREATE POLICY pairs_open ON pairs FOR ALL USING (true) WITH CHECK (true); \
                         CREATE POLICY shares_read ON shares FOR SELECT USING (true); \
                         CREATE POLICY shares_insert ON shares FOR INSERT WITH CHECK \
-                        (label = ANY (string_to_array(current_setting('app.subjects', true), ',')));";
+                        ((link_namespace_id, link_id) IN \
+                        (SELECT namespace_id, id FROM jsonb_to_recordset(NULLIF(current_setting('app.link_ids', true), '')::jsonb) \
+                        AS held_link(namespace_id uuid, id uuid)));";
 
 /// Update one order's owner and status through the connection's capture.
 fn update_order<T>(conn: &mut ConnettoConnection<T>, id: i64, owner: &str, status: &str)
@@ -1795,15 +1799,29 @@ where
     .expect("read the shares")
 }
 
+diesel::table! {
+    shares (id) {
+        id -> Integer,
+        link_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        link_id -> rosetta_uuid::sql_types::Uuid,
+    }
+}
+
 /// An author is judged holding no share keys, never the receiver's, and the
 /// receiver's own key admits its writes again once the apply is over.
 #[tokio::test]
 async fn an_author_is_judged_without_the_receivers_share_keys() {
+    let link = connetto_core::test_support::share_link("key:a");
     let bodies = captured(
         PLAIN_DDL,
         [&|conn| {
-            conn.conn()
-                .batch_execute("INSERT INTO shares (id, label) VALUES (1, 'key:a')")
+            diesel::insert_into(shares::table)
+                .values((
+                    shares::id.eq(1),
+                    shares::link_namespace_id.eq(link.namespace_id),
+                    shares::link_id.eq(link.id),
+                ))
+                .execute(conn.conn())
                 .expect("insert the share");
         }],
     )
@@ -1824,8 +1842,13 @@ async fn an_author_is_judged_without_the_receivers_share_keys() {
         "the author holds no key:a, it {out:?}"
     );
     assert_eq!(share_ids(&mut recv), None);
-    recv.conn()
-        .batch_execute("INSERT INTO shares (id, label) VALUES (2, 'key:a')")
+    diesel::insert_into(shares::table)
+        .values((
+            shares::id.eq(2),
+            shares::link_namespace_id.eq(link.namespace_id),
+            shares::link_id.eq(link.id),
+        ))
+        .execute(recv.conn())
         .expect("the receiver's own key admits its write");
     assert_eq!(share_ids(&mut recv), Some("2".to_owned()));
 }

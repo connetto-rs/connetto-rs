@@ -16,6 +16,7 @@ serde_json = { version = "1", optional = true }
 # The deployment every demo here runs against, documents and all.
 connetto-demo-deployment = { path = "../deployment", optional = true }
 connetto-core = { path = "../../crates/connetto-core", optional = true }
+connetto-schema = { workspace = true, features = ["sqlite"], optional = true }
 # FileId and MimeClass for the staging row and the mime guess, on every target.
 connetto-file-core = { path = "../../crates/connetto-file-core", optional = true }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"], optional = true }
@@ -88,8 +89,6 @@ web = ["client", "dep:connetto-web", "dep:serde_json", "dep:uuid", "dep:wasm-bin
 connetto-client = { path = "../../crates/connetto-client", default-features = false, optional = true }
 connetto-web = { path = "../../crates/connetto-web", optional = true }
 js-sys = { version = "0.3", optional = true }
-# The core rows the standalone browser build seeds into its own store.
-connetto-schema = { workspace = true, features = ["sqlite"], optional = true }
 uuid = { version = "1", default-features = false, features = ["v5"], optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }

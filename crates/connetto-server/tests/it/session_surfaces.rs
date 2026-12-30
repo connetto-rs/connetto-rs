@@ -8,8 +8,10 @@
 
 use std::time::{Duration, Instant};
 
+use connetto_core::auth::ShareLinkKey;
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ControlMessage, FatalError, FatalErrorReason};
+use connetto_core::test_support::share_link;
 use connetto_server::audit::{AuthEvent, AuthOp, ConnettoAuditSchema};
 use connetto_server::defaults::ConnettoAudit;
 use connetto_server::device_cert::DeviceCertConfig;
@@ -20,7 +22,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl as _;
 use diesel_async::pooled_connection::bb8::Pool;
 use rcgen::PublicKeyData as _;
-use subql::backend::Value;
 use tokio::net::TcpListener;
 
 use super::device_identity::{challenge_nonce, enrol_request};
@@ -28,20 +29,17 @@ use super::enrolment::{device_key, rooted_issuer};
 use super::lifecycle::{admin_pool, builder_over, live_session, next_control, wait_ready};
 use connetto_test_harness::server_fixture::{PG_SERIAL, audit_ops, mint_tokens, reset_fixture};
 
-/// Record that `session` of `user` minted `subject` over `orders` row `row`,
-/// as a mint through `CapabilityIssuer` records it.
+/// Record a session's share link mint.
 async fn minted(
     pool: &Pool<AsyncPgConnection>,
     session: connetto_server::SessionId,
     user: &rosetta_uuid::Uuid,
-    subject: &str,
-    row: uuid::Uuid,
+    subject: ShareLinkKey,
 ) {
     diesel_async::RunQueryDsl::execute(
         ConnettoAudit::audit_insert(
             AuthEvent::new(session, Some(*user), AuthOp::CapabilityMinted)
-                .about_row("orders", vec![Value::Uuid(row.into_bytes().into())])
-                .about_key(subject),
+                .about_key(subject.to_string()),
         ),
         &mut pool.get().await.expect("a connection"),
     )
@@ -377,16 +375,10 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
     let (laptop, _, _) = mint_tokens(&served.base, "milan").await;
     let phone_session = handle.verify_live(&phone).await.expect("live").session_id;
     let laptop_session = handle.verify_live(&laptop).await.expect("live").session_id;
-    let (shared, also_shared) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    minted(&served.pool, phone_session, &user, "key:berlin", shared).await;
-    minted(
-        &served.pool,
-        laptop_session,
-        &user,
-        "key:milan",
-        also_shared,
-    )
-    .await;
+    let shared = share_link("berlin");
+    let also_shared = share_link("milan");
+    minted(&served.pool, phone_session, &user, shared).await;
+    minted(&served.pool, laptop_session, &user, also_shared).await;
     let bot = uuid::Uuid::new_v4();
     for statement in [
         format!(
@@ -412,9 +404,7 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
         ended.share_keys,
         vec![MintedKey {
             session: phone_session,
-            subject: "key:berlin".to_owned(),
-            table: "orders".to_owned(),
-            row: Some(shared),
+            subject: shared.to_string(),
         }],
         "the key the ended session minted, and not the laptop's"
     );
@@ -442,7 +432,7 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
             .iter()
             .map(|key| key.subject.as_str())
             .collect::<Vec<_>>(),
-        vec!["key:milan"]
+        vec![also_shared.to_string()]
     );
     assert_eq!(provider_tokens(&served.pool, laptop_session).await, 0);
 }

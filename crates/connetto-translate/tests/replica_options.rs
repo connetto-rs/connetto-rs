@@ -52,7 +52,7 @@ GRANT SELECT, INSERT ON note_log TO authenticated;
 /// ships, so no option of that replica stays private to connetto.
 #[test]
 fn a_deployment_over_the_exported_set_builds_the_shipped_replica() {
-    let bundle = translate::<String>(
+    let bundle = translate(
         Documents::new(SCHEMA, POLICIES, ROLES, READER)
             .with_unset_settings(UnsetSettings::ALWAYS_BOUND),
     )
@@ -62,9 +62,8 @@ fn a_deployment_over_the_exported_set_builds_the_shipped_replica() {
         assert!(shipped.contains(function), "the replica calls {function}");
     }
 
-    let server =
-        query_options::<String>(READER, KindRoles::defaults(), UnsetSettings::ALWAYS_BOUND)
-            .expect("the deployment's description holds");
+    let server = query_options(READER, KindRoles::defaults(), UnsetSettings::ALWAYS_BOUND)
+        .expect("the deployment's description holds");
     let layered = server.get_session_variables().iter().cloned().fold(
         replica_options()
             .with_deployment(server.get_deployment().expect("a deployment").clone())

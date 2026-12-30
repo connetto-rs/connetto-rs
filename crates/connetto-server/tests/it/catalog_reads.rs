@@ -97,7 +97,7 @@ async fn a_seed_over_a_table_outside_the_catalog_names_it() {
         .term_seed(
             "SELECT member, note_id FROM late_members",
             "late_members",
-            "member",
+            &["member".to_owned()],
             &["note_id".to_owned()],
             &caller,
         )

@@ -37,10 +37,10 @@ fn expired_grant() -> Grant {
     Grant::new("eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJleHAiOjEwMDB9.notation-a-signature")
 }
 
-const SQLITE_DDL: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL); \
+const SQLITE_DDL: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner BLOB, link_namespace_id BLOB, link_id BLOB); \
          CREATE VIEW visible AS SELECT * FROM notes \
-         WHERE owner = current_app_user() \
-            OR instr(',' || current_app_subjects() || ',', ',' || owner || ',') > 0;";
+         WHERE owner = unhex(replace(current_app_user(), '-', '')) \
+            OR (link_namespace_id, link_id) IN (SELECT unhex(replace(json_extract(held_link.value, '$.namespace_id'), '-', '')), unhex(replace(json_extract(held_link.value, '$.id'), '-', '')) FROM json_each(current_link_ids()) AS held_link);";
 
 fn schema() -> SyncSchema {
     SyncSchema::new(
@@ -64,7 +64,9 @@ diesel::table! {
         /// Row identifier.
         id -> Integer,
         /// The subject the row belongs to.
-        owner -> Text,
+        owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_namespace_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -74,7 +76,9 @@ diesel::table! {
         /// Row identifier.
         id -> Integer,
         /// The subject the row belongs to.
-        owner -> Text,
+        owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_namespace_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        link_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
     }
 }
 
@@ -221,10 +225,20 @@ fn replica_name(user: &str) -> String {
 
 /// The seed every visibility test reads back, one row per subject.
 fn seed(conn: &mut ConnettoConnection<FakeTransport>) {
+    let first_link = connetto_core::test_support::share_link("a1");
+    let second_link = connetto_core::test_support::share_link("s1");
     diesel::insert_into(notes::table)
         .values([
-            (notes::id.eq(1), notes::owner.eq("a1")),
-            (notes::id.eq(2), notes::owner.eq("s1")),
+            (
+                notes::id.eq(1),
+                notes::link_namespace_id.eq(Some(first_link.namespace_id)),
+                notes::link_id.eq(Some(first_link.id)),
+            ),
+            (
+                notes::id.eq(2),
+                notes::link_namespace_id.eq(Some(second_link.namespace_id)),
+                notes::link_id.eq(Some(second_link.id)),
+            ),
         ])
         .execute(conn.conn())
         .expect("seed the rows");
@@ -246,7 +260,7 @@ async fn durable_build(
     dir: &Path,
     keys: super::support::SharedKeys,
     share: SharedStore,
-    builder_keys: Vec<(Grant, CapabilitySubject<String>)>,
+    builder_keys: Vec<(Grant, CapabilitySubject)>,
 ) -> Result<ConnettoConnection<FakeTransport>, connetto_client::ClientError> {
     let credential = super::support::held(user);
     ClientBuilder::new(
@@ -303,7 +317,10 @@ async fn a_durable_restart_presents_the_stored_share_key() {
             dir.path(),
             keys.clone(),
             share.clone(),
-            vec![(grant("first"), CapabilitySubject::<String>::new("a1"))],
+            vec![(
+                grant("first"),
+                CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
+            )],
         )
         .await
         .expect("the build connects");
@@ -320,9 +337,53 @@ async fn a_durable_restart_presents_the_stored_share_key() {
     let held = held_set("alice", &share).expect("the build persisted the set");
     let expected = ShareKeySet::new(vec![(
         grant("first"),
-        CapabilitySubject::<String>::new("a1"),
+        CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
     )]);
     assert_eq!(held, expected, "the stored set is the builder's, unchanged");
+}
+
+#[tokio::test]
+async fn a_server_dropped_link_stays_absent_after_a_durable_restart() {
+    use connetto_core::messages::ControlMessage;
+    use connetto_core::traits::IncomingFrame;
+    let directory = tempfile::tempdir().unwrap();
+    let keys = seeded_keys("alice").await;
+    let store = SharedStore::default();
+    let link = connetto_core::test_support::share_link("a1");
+    let script = super::support::Script::default();
+    script.say(super::support::handshake_ack());
+    let mut connection = ClientBuilder::new(schema(), super::support::Once::new(script.clone()))
+        .with_share_keys([(grant("revoked"), CapabilitySubject::new(link))])
+        .signed_in(super::support::held("alice"))
+        .durable(
+            DataDir::new(directory.path().to_path_buf()),
+            keys.clone(),
+            store.clone(),
+        )
+        .connect_driven()
+        .await
+        .unwrap();
+    script.say(IncomingFrame::Control(ControlMessage::ShareKeysDropped {
+        links: vec![link],
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let connetto_client::ClientEvent::ShareKeysDropped { links } =
+                connection.pump_one().await.unwrap()
+            {
+                assert_eq!(links, vec![link]);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(held_set("alice", &store), Some(ShareKeySet::new([])));
+    drop(connection);
+    let mut restarted = durable_build("alice", directory.path(), keys, store, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(restarted.relay_identity().unwrap().link_ids, None);
 }
 
 #[tokio::test]
@@ -330,7 +391,7 @@ async fn runtime_additions_and_removals_survive_durable_restarts() {
     let dir = tempfile::tempdir().expect("a directory");
     let keys = seeded_keys("alice").await;
     let share = SharedStore::default();
-    let subject = CapabilitySubject::<String>::new("a1");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("a1"));
     let mut conn = durable_build("alice", dir.path(), keys.clone(), share.clone(), Vec::new())
         .await
         .expect("open the empty set");
@@ -356,10 +417,7 @@ async fn runtime_additions_and_removals_survive_durable_restarts() {
         .await
         .expect("restart after the removal");
     assert_eq!(visible_ids(&mut conn), Vec::<i32>::new());
-    assert_eq!(
-        held_set("alice", &share),
-        Some(ShareKeySet::new::<String>([]))
-    );
+    assert_eq!(held_set("alice", &share), Some(ShareKeySet::new([])));
 }
 
 #[tokio::test]
@@ -372,7 +430,7 @@ async fn builder_and_stored_pairs_form_one_set() {
         &share,
         &ShareKeySet::new(vec![(
             grant("stored"),
-            CapabilitySubject::<String>::new("s1"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("s1")),
         )]),
     )
     .await;
@@ -382,7 +440,10 @@ async fn builder_and_stored_pairs_form_one_set() {
         dir.path(),
         keys,
         share.clone(),
-        vec![(grant("builder"), CapabilitySubject::<String>::new("a1"))],
+        vec![(
+            grant("builder"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
+        )],
     )
     .await
     .expect("the build connects");
@@ -392,8 +453,14 @@ async fn builder_and_stored_pairs_form_one_set() {
 
     let held = held_set("alice", &share).expect("the build persisted the set");
     let expected = ShareKeySet::new(vec![
-        (grant("builder"), CapabilitySubject::<String>::new("a1")),
-        (grant("stored"), CapabilitySubject::<String>::new("s1")),
+        (
+            grant("builder"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
+        ),
+        (
+            grant("stored"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("s1")),
+        ),
     ]);
     assert_eq!(
         held, expected,
@@ -410,8 +477,14 @@ async fn expired_grants_are_dropped_before_the_set_is_held() {
         "alice",
         &share,
         &ShareKeySet::new(vec![
-            (expired_grant(), CapabilitySubject::<String>::new("s1")),
-            (grant("live"), CapabilitySubject::<String>::new("a1")),
+            (
+                expired_grant(),
+                CapabilitySubject::new(connetto_core::test_support::share_link("s1")),
+            ),
+            (
+                grant("live"),
+                CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
+            ),
         ]),
     )
     .await;
@@ -423,7 +496,10 @@ async fn expired_grants_are_dropped_before_the_set_is_held() {
         dir.path(),
         keys,
         share.clone(),
-        vec![(expired_grant(), CapabilitySubject::<String>::new("s1"))],
+        vec![(
+            expired_grant(),
+            CapabilitySubject::new(connetto_core::test_support::share_link("s1")),
+        )],
     )
     .await
     .expect("the build connects");
@@ -437,7 +513,7 @@ async fn expired_grants_are_dropped_before_the_set_is_held() {
     let held = held_set("alice", &share).expect("the build persisted the set");
     let expected = ShareKeySet::new(vec![(
         grant("live"),
-        CapabilitySubject::<String>::new("a1"),
+        CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
     )]);
     assert_eq!(
         held, expected,
@@ -482,7 +558,10 @@ async fn share_keys_are_isolated_per_identity() {
             alice_dir.path(),
             seeded_keys("alice").await,
             share.clone(),
-            vec![(grant("alice"), CapabilitySubject::<String>::new("a1"))],
+            vec![(
+                grant("alice"),
+                CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
+            )],
         )
         .await
         .expect("alice connects");
@@ -510,7 +589,7 @@ async fn share_keys_are_isolated_per_identity() {
         held_set("alice", &share),
         Some(ShareKeySet::new([(
             grant("alice"),
-            CapabilitySubject::<String>::new("a1"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
         )])),
     );
 }
@@ -557,7 +636,7 @@ async fn forget_removes_the_share_key_record() {
         &share,
         &ShareKeySet::new(vec![(
             grant("first"),
-            CapabilitySubject::<String>::new("a1"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
         )]),
     )
     .await;
@@ -587,7 +666,10 @@ async fn the_share_key_record_is_never_offered_as_an_account() {
         .await
         .expect("store an account");
     let record = share_record("alice");
-    let set = ShareKeySet::new([(grant("first"), CapabilitySubject::<String>::new("a1"))]);
+    let set = ShareKeySet::new([(
+        grant("first"),
+        CapabilitySubject::new(connetto_core::test_support::share_link("a1")),
+    )]);
     ShareKeyStore::save(&share, &record, &set)
         .await
         .expect("save share keys");
@@ -605,7 +687,7 @@ async fn a_locked_expiry_defers_its_secret_write_until_unlock() {
     let dir = tempfile::tempdir().expect("replica directory");
     let keys = seeded_keys("alice").await;
     let share = SharedStore::default();
-    let subject = CapabilitySubject::<String>::new("a1");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("a1"));
     let authority =
         connetto_server::TokenAuthority::generate(&connetto_server::AuthConfig::default())
             .expect("token authority");
@@ -615,7 +697,7 @@ async fn a_locked_expiry_defers_its_secret_write_until_unlock() {
     seed(&mut conn);
     conn.disconnect();
     let token = authority
-        .mint_capability(&subject, SystemTime::now(), Duration::from_secs(3))
+        .mint_capability(*subject.key(), SystemTime::now(), Duration::from_secs(3))
         .expect("short-lived key");
     conn.add_share_key(&Grant::new(token), &subject)
         .await
@@ -649,7 +731,7 @@ async fn a_locked_expiry_defers_its_secret_write_until_unlock() {
             }
         }
         loop {
-            if held_set("alice", &share) == Some(ShareKeySet::new::<String>([])) {
+            if held_set("alice", &share) == Some(ShareKeySet::new([])) {
                 break;
             }
             share.changed.notified().await;
@@ -677,7 +759,7 @@ async fn a_failed_removal_preserves_durable_keys_and_local_visibility() {
     let dir = tempfile::tempdir().expect("replica directory");
     let share = SharedStore::default();
     let keys = seeded_keys("alice").await;
-    let subject = CapabilitySubject::<String>::new("a1");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("a1"));
     let mut conn = durable_build(
         "alice",
         dir.path(),
@@ -712,7 +794,7 @@ async fn an_expiry_save_failure_hides_rows_and_stops_connected_or_offline_pumps(
     for connected in [false, true] {
         let dir = tempfile::tempdir().expect("replica directory");
         let share = SharedStore::default();
-        let subject = CapabilitySubject::<String>::new("a1");
+        let subject = CapabilitySubject::new(connetto_core::test_support::share_link("a1"));
         let authority =
             connetto_server::TokenAuthority::generate(&connetto_server::AuthConfig::default())
                 .expect("token authority");
@@ -728,7 +810,7 @@ async fn an_expiry_save_failure_hides_rows_and_stops_connected_or_offline_pumps(
         seed(&mut conn);
         conn.disconnect();
         let token = authority
-            .mint_capability(&subject, SystemTime::now(), Duration::from_secs(5))
+            .mint_capability(*subject.key(), SystemTime::now(), Duration::from_secs(5))
             .expect("short-lived key");
         conn.add_share_key(&Grant::new(token), &subject)
             .await
@@ -786,7 +868,7 @@ async fn an_expiry_save_failure_terminates_recovery_during_backoff_or_dial() {
     for during_dial in [false, true] {
         let dir = tempfile::tempdir().expect("replica directory");
         let share = SharedStore::default();
-        let subject = CapabilitySubject::<String>::new("a1");
+        let subject = CapabilitySubject::new(connetto_core::test_support::share_link("a1"));
         let authority =
             connetto_server::TokenAuthority::generate(&connetto_server::AuthConfig::default())
                 .expect("token authority");
@@ -830,7 +912,7 @@ async fn an_expiry_save_failure_terminates_recovery_during_backoff_or_dial() {
         // The key's five seconds start after setup, so a slow setup cannot
         // spend them before recovery runs.
         let token = authority
-            .mint_capability(&subject, SystemTime::now(), Duration::from_secs(5))
+            .mint_capability(*subject.key(), SystemTime::now(), Duration::from_secs(5))
             .expect("short-lived key");
         client
             .add_share_key(&Grant::new(token), &subject)
@@ -878,7 +960,7 @@ async fn an_unlocked_expiry_persists_the_reduced_set_before_restart() {
     let dir = tempfile::tempdir().expect("replica directory");
     let keys = seeded_keys("alice").await;
     let share = SharedStore::default();
-    let subject = CapabilitySubject::<String>::new("a1");
+    let subject = CapabilitySubject::new(connetto_core::test_support::share_link("a1"));
     let authority =
         connetto_server::TokenAuthority::generate(&connetto_server::AuthConfig::default())
             .expect("token authority");
@@ -887,7 +969,7 @@ async fn an_unlocked_expiry_persists_the_reduced_set_before_restart() {
         .expect("open durable replica");
     seed(&mut conn);
     let token = authority
-        .mint_capability(&subject, SystemTime::now(), Duration::from_secs(3))
+        .mint_capability(*subject.key(), SystemTime::now(), Duration::from_secs(3))
         .expect("short-lived key");
     conn.add_share_key(&Grant::new(token), &subject)
         .await
@@ -896,10 +978,7 @@ async fn an_unlocked_expiry_persists_the_reduced_set_before_restart() {
     let wait = conn.share_key_timer().expect("expiry timer").wait();
     tokio::time::sleep(wait + Duration::from_millis(20)).await;
     assert!(conn.process_share_keys(true).await.expect("persist expiry"));
-    assert_eq!(
-        held_set("alice", &share),
-        Some(ShareKeySet::new::<String>([]))
-    );
+    assert_eq!(held_set("alice", &share), Some(ShareKeySet::new([])));
     assert_eq!(visible_ids(&mut conn), Vec::<i32>::new());
     drop(conn);
     let mut reopened = durable_build("alice", dir.path(), keys, share, Vec::new())

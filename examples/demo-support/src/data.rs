@@ -13,6 +13,8 @@ use connetto_client::{
 use connetto_core::messages::{FatalErrorReason, FullResyncReason, SyncStatus};
 use connetto_core::traits::{MaybeSend, Transport};
 use connetto_file_core::{FileId, MimeClass};
+use connetto_schema::authz_resource_kind::ResourceKind;
+use connetto_schema::{resources, users};
 use diesel::prelude::*;
 use diesel::sqlite::pragma::{FreelistCount, PageCount, SchemaPragma};
 use rosetta_uuid::Uuid;
@@ -57,9 +59,15 @@ diesel::table! {
 
 diesel::table! {
     /// The synced photo rows.
-    photos (id) {
+    photos (namespace_id, id) {
         /// The client-minted key.
         id -> rosetta_uuid::sql_types::Uuid,
+        /// The ownable's namespace.
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// The organization's namespace.
+        organization_namespace_id -> rosetta_uuid::sql_types::Uuid,
+        /// The containing organization.
+        organization_id -> rosetta_uuid::sql_types::Uuid,
         /// The parent order.
         order_id -> rosetta_uuid::sql_types::Uuid,
         /// Who owns the parent order.
@@ -196,6 +204,8 @@ pub struct Note {
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct Photo {
+    /// The row's namespace.
+    pub namespace_id: Uuid,
     /// The row's id.
     pub id: Uuid,
     /// The order the row belongs to.
@@ -214,6 +224,17 @@ pub struct Photo {
     pub team_namespace_id: Option<Uuid>,
     /// The team allowed to read the photo.
     pub team_id: Option<Uuid>,
+}
+
+/// A photo's namespace and identifier.
+pub type PhotoKey = (Uuid, Uuid);
+
+impl Photo {
+    /// The photo's namespace and identifier.
+    #[must_use]
+    pub fn key(&self) -> PhotoKey {
+        (self.namespace_id, self.id)
+    }
 }
 
 /// One row of the shared `products` catalogue.
@@ -291,6 +312,10 @@ pub fn status_label(event: &ClientEvent) -> Option<String> {
     match event {
         ClientEvent::Reconnecting { attempt } => Some(format!("reconnecting (attempt {attempt})")),
         ClientEvent::Reconnected => Some("reconnected".to_owned()),
+        ClientEvent::ShareKeysDropped { links } => Some(format!(
+            "{} share links are no longer available",
+            links.len()
+        )),
         ClientEvent::SyncStatus(status) => Some(match status {
             SyncStatus::Connected => "online".to_owned(),
             SyncStatus::Offline => "offline".to_owned(),
@@ -536,33 +561,84 @@ pub fn make_photo_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(output)
 }
 
-/// Inserts one orders row and a photos row referencing it in one transaction, answering with the photo id.
-///
-/// The inserts name their `id` and `owner_id` and omit `created_at`, which the orders table's `now()` default mints.
+/// Inserts a photo ownable, its optional team grant, its order and its metadata in one transaction.
 ///
 /// # Errors
 ///
-/// A diesel error when either insert fails.
+/// A database error when the project lookup or a write fails.
 pub fn stage_photo_row(
-    conn: &mut diesel::SqliteConnection,
+    connection: &mut diesel::SqliteConnection,
     file_id: FileId,
     owner_id: &Uuid,
     thumb_id: Option<FileId>,
     team: Option<&TeamIdentity>,
-) -> Result<Uuid, diesel::result::Error> {
-    conn.transaction(|conn| {
+) -> Result<(Uuid, Uuid), diesel::result::Error> {
+    connection.transaction(|connection| {
         let order_id = Uuid::new_v4();
-        let photo_id = Uuid::new_v4();
         diesel::insert_into(orders::table)
             .values((
                 orders::id.eq(order_id),
                 orders::owner_id.eq(owner_id),
                 orders::quantity.eq(1_i64),
             ))
-            .execute(conn)?;
+            .execute(connection)?;
+        stage_photo_for_order(connection, file_id, owner_id, thumb_id, team, &order_id)
+    })
+}
+
+/// Inserts a photo ownable and its metadata for an existing order, under `team`'s project when one is given and the owner's own project otherwise.
+///
+/// # Errors
+///
+/// A database error when the project lookup or a write fails.
+pub fn stage_photo_for_order(
+    connection: &mut diesel::SqliteConnection,
+    file_id: FileId,
+    owner_id: &Uuid,
+    thumb_id: Option<FileId>,
+    team: Option<&TeamIdentity>,
+    order_id: &Uuid,
+) -> Result<(Uuid, Uuid), diesel::result::Error> {
+    connection.transaction(|connection| {
+        let photo_id = Uuid::new_v4();
+        let namespace_id = users::table
+            .find(owner_id)
+            .select(users::owned_namespace_id)
+            .first::<Uuid>(connection)?;
+        let (parent_namespace, parent_id) = team.map_or((namespace_id, *owner_id), |team| {
+            (team.namespace_id, team.id)
+        });
+        let (project_namespace, project_id, organization_namespace, organization_id) =
+            resources::table
+                .filter(resources::kind.eq(ResourceKind::Project))
+                .filter(resources::namespace_id.eq(parent_namespace))
+                .filter(resources::id.eq(parent_id))
+                .select((
+                    resources::namespace_id,
+                    resources::id,
+                    resources::organization_namespace_id,
+                    resources::organization_id,
+                ))
+                .first::<(Uuid, Uuid, Uuid, Uuid)>(connection)?;
+        diesel::insert_into(resources::table)
+            .values((
+                resources::namespace_id.eq(namespace_id),
+                resources::id.eq(photo_id),
+                resources::kind.eq(ResourceKind::Ownable),
+                resources::organization_namespace_id.eq(organization_namespace),
+                resources::organization_id.eq(organization_id),
+                resources::parent_namespace_id.eq(project_namespace),
+                resources::parent_id.eq(project_id),
+                resources::parent_kind.eq(ResourceKind::Project),
+                resources::created_by_id.eq(owner_id),
+            ))
+            .execute(connection)?;
         diesel::insert_into(photos::table)
             .values((
                 photos::id.eq(photo_id),
+                photos::namespace_id.eq(namespace_id),
+                photos::organization_namespace_id.eq(organization_namespace),
+                photos::organization_id.eq(organization_id),
                 photos::order_id.eq(order_id),
                 photos::owner_id.eq(owner_id),
                 photos::content_id.eq(file_id.as_bytes().as_slice()),
@@ -570,8 +646,8 @@ pub fn stage_photo_row(
                 photos::team_namespace_id.eq(team.map(|team| team.namespace_id)),
                 photos::team_id.eq(team.map(|team| team.id)),
             ))
-            .execute(conn)?;
-        Ok(photo_id)
+            .execute(connection)?;
+        Ok((namespace_id, photo_id))
     })
 }
 
@@ -665,7 +741,50 @@ impl KeyedSpec for NotesRows {
     }
 }
 
-/// The photos rows, oldest first.
+/// The account namespaces used when staging photos.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhotoAccounts;
+
+impl LiveSpec for PhotoAccounts {
+    const NAME: &'static str = "photo_accounts";
+    type Row = (Uuid, Uuid);
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        users::table.select((users::id, users::owned_namespace_id))
+    }
+}
+
+/// The projects containing staged photo ownables.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhotoProjects;
+
+impl LiveSpec for PhotoProjects {
+    const NAME: &'static str = "photo_projects";
+    type Row = (Uuid, Uuid, Uuid, Uuid);
+    type Handle = LiveQuery<Self::Row>;
+
+    fn query<T>(&self) -> impl Watchable<T, Self::Row, Handle = Self::Handle> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        resources::table
+            .filter(resources::kind.eq(ResourceKind::Project))
+            .select((
+                resources::namespace_id,
+                resources::id,
+                resources::organization_namespace_id,
+                resources::organization_id,
+            ))
+    }
+}
+
+/// The photos ordered by namespace and identifier.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhotosRows;
 
@@ -679,15 +798,17 @@ impl LiveSpec for PhotosRows {
         T: Transport + MaybeSend + 'static,
         T::Error: core::fmt::Display,
     {
-        photos::table.order(photos::id.asc())
+        photos::table
+            .order((photos::namespace_id.asc(), photos::id.asc()))
+            .select(Photo::as_select())
     }
 }
 
 impl KeyedSpec for PhotosRows {
-    type Key = Uuid;
+    type Key = (Uuid, Uuid);
 
-    fn key(row: &Photo) -> Uuid {
-        row.id
+    fn key(row: &Photo) -> Self::Key {
+        row.key()
     }
 }
 
@@ -1283,10 +1404,37 @@ mod photo_tests {
         let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
         conn.batch_execute(
             "CREATE TABLE orders (id BLOB PRIMARY KEY, owner_id BLOB NOT NULL, quantity INTEGER NOT NULL);
-             CREATE TABLE photos (id BLOB PRIMARY KEY, order_id BLOB NOT NULL, owner_id BLOB NOT NULL,
-                 content_id BLOB NOT NULL, content_state TEXT, thumb_id BLOB, thumb_state TEXT, team_namespace_id BLOB, team_id BLOB);",
+             CREATE TABLE photos (id BLOB NOT NULL, namespace_id BLOB NOT NULL,
+                 organization_namespace_id BLOB NOT NULL, organization_id BLOB NOT NULL,
+                 resource_kind TEXT NOT NULL GENERATED ALWAYS AS ('ownable') STORED,
+                 order_id BLOB NOT NULL, owner_id BLOB NOT NULL,
+                 content_id BLOB NOT NULL, content_state TEXT, thumb_id BLOB, thumb_state TEXT, team_namespace_id BLOB, team_id BLOB,
+                 PRIMARY KEY (namespace_id, id));
+             CREATE TABLE users (id BLOB PRIMARY KEY, owned_namespace_id BLOB NOT NULL);
+             CREATE TABLE resources (namespace_id BLOB NOT NULL, id BLOB NOT NULL, kind TEXT NOT NULL,
+                 organization_namespace_id BLOB NOT NULL, organization_id BLOB NOT NULL,
+                 parent_namespace_id BLOB, parent_id BLOB, parent_kind TEXT, created_by_id BLOB);",
         )
         .unwrap();
+        diesel::insert_into(users::table)
+            .values((
+                users::id.eq(user("author")),
+                users::owned_namespace_id.eq(user("author-namespace")),
+            ))
+            .execute(&mut conn)
+            .unwrap();
+        for (namespace, project) in [("author-namespace", "author"), ("namespace", "team")] {
+            diesel::insert_into(resources::table)
+                .values((
+                    resources::namespace_id.eq(user(namespace)),
+                    resources::id.eq(user(project)),
+                    resources::kind.eq(ResourceKind::Project),
+                    resources::organization_namespace_id.eq(user("namespace")),
+                    resources::organization_id.eq(user("organization")),
+                ))
+                .execute(&mut conn)
+                .unwrap();
+        }
         let full = FileId::from_bytes([1; 32]);
         let thumb = FileId::from_bytes([2; 32]);
         let identity = TeamIdentity {
@@ -1295,7 +1443,13 @@ mod photo_tests {
         };
         for (thumbnail, team) in [(Some(thumb), Some(&identity)), (None, None)] {
             let id = stage_photo_row(&mut conn, full, &user("author"), thumbnail, team).unwrap();
-            let row = photos::table.find(id).first::<Photo>(&mut conn).unwrap();
+            let row = photos::table
+                .find(id)
+                .select(Photo::as_select())
+                .first::<Photo>(&mut conn)
+                .unwrap();
+            assert_eq!(row.key(), id);
+            assert_eq!(row.namespace_id, user("author-namespace"));
             assert_eq!(row.content_id, full.as_bytes());
             assert_eq!(
                 row.thumb_id.as_deref(),
@@ -1305,6 +1459,16 @@ mod photo_tests {
             assert_eq!(row.team_id, team.map(|team| team.id));
             assert_eq!(row.thumb_state, None);
             assert_eq!(row.content_state, None);
+            let parent = resources::table
+                .filter(resources::namespace_id.eq(id.0))
+                .filter(resources::id.eq(id.1))
+                .select((resources::parent_namespace_id, resources::parent_id))
+                .first::<(Option<Uuid>, Option<Uuid>)>(&mut conn)
+                .unwrap();
+            let expected = team.map_or((user("author-namespace"), user("author")), |team| {
+                (team.namespace_id, team.id)
+            });
+            assert_eq!(parent, (Some(expected.0), Some(expected.1)));
         }
     }
 }
@@ -1326,6 +1490,7 @@ mod live_spec_tests {
                 .expect("a valid instant"),
         };
         let photo = Photo {
+            namespace_id: user("alice-namespace"),
             id: Uuid::new_v4(),
             order_id: order.id,
             owner_id: user("alice"),

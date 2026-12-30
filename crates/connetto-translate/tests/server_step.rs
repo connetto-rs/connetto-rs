@@ -95,7 +95,7 @@ impl Server {
     }
 
     fn run(&self, step: ServerStep<'_>) -> Result<StepReport, SchemaError> {
-        step.run::<String>(self.connect())
+        step.run(self.connect())
     }
 
     /// Apply `sql` to the maintenance database, for good.
@@ -330,7 +330,7 @@ fn an_unreachable_server_is_reported_by_its_database() {
     let applied = applied_sql("");
     let step = ServerStep::new(documents(), &applied, OWNER, &["public"]);
     let refusal = step
-        .run::<String>(|_| PgConnection::establish("host=/nonexistent dbname=none"))
+        .run(|_| PgConnection::establish("host=/nonexistent dbname=none"))
         .expect_err("no server listens there");
     assert!(
         matches!(&refusal, SchemaError::Connect { database, .. } if database == "postgres"),
@@ -349,7 +349,7 @@ fn documents_that_do_not_hold_are_refused_before_a_server_is_reached() {
     let broken = "not a Postgres document";
     let step = |documents| ServerStep::new(documents, &applied, OWNER, &["public"]);
     let refusal = |step: ServerStep<'_>| {
-        step.run::<String>(no_server)
+        step.run(no_server)
             .expect_err("the step refuses its documents")
     };
 
@@ -426,7 +426,7 @@ fn a_connection_lost_at_any_point_leaves_nothing_behind() {
     let mut reached = 0;
     loop {
         let mut left = reached;
-        let outcome = step.run::<String>(|database| {
+        let outcome = step.run(|database| {
             if left == 0 {
                 return PgConnection::establish("host=/nonexistent dbname=none");
             }
@@ -452,7 +452,7 @@ fn a_session_that_refuses_the_owner_role_is_reported() {
     let step = ServerStep::new(documents(), &applied, OWNER, &["public"]);
     let mut connect = server.connect();
     let refusal = step
-        .run::<String>(|database| {
+        .run(|database| {
             let mut connection = connect(database)?;
             if database != "postgres" {
                 // An aborted transaction refuses whatever follows.
@@ -555,7 +555,7 @@ fn a_role_that_cannot_be_dropped_is_reported() {
         Ok::<_, diesel::ConnectionError>(())
     };
     let refusal = step
-        .run::<String>(|database| {
+        .run(|database| {
             if database != "postgres" {
                 hold("held_by_owner", OWNER)?;
             }
@@ -743,7 +743,7 @@ fn the_demo_deployment_translates_as_it_does_without_a_server() {
     let step = ServerStep::new(documents, &applied, "postgres", &schemas)
         .with_acknowledgements(&acknowledged);
     let artifact = server.run(step).expect("the step runs").artifact;
-    let local = translate::<String>(documents).expect("the documents translate");
+    let local = translate(documents).expect("the documents translate");
     let (stepped, plain) = (artifact.bundle().replica(), local.replica());
     assert_eq!(objects(stepped), objects(plain));
     assert_eq!(stepped.tables(), plain.tables());

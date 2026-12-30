@@ -817,7 +817,9 @@ async fn held_writer_after_key_expiry(
         + 5;
     let grant: Grant =
         super::share_key_protocol::mint(Some(i64::try_from(expires).expect("expiry fits")));
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject = connetto_core::auth::CapabilitySubject::new(
+        connetto_core::test_support::share_link("key:a"),
+    );
     conn.add_share_key(&grant, &subject)
         .await
         .expect("hold an expiring key");
@@ -1446,7 +1448,9 @@ async fn a_drain_wire_that_cannot_take_a_share_key_replacement_is_dropped() {
     next_write(&mut old).await;
     drop(old);
     let grant: Grant = super::share_key_protocol::mint(None);
-    let subject = connetto_core::auth::CapabilitySubject::<String>::new("key:a");
+    let subject = connetto_core::auth::CapabilitySubject::new(
+        connetto_core::test_support::share_link("key:a"),
+    );
     conn.add_share_key(&grant, &subject)
         .await
         .expect("hold a new key");

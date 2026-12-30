@@ -26,7 +26,7 @@ use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
-const DDL: &str = "CREATE TABLE photos (id BLOB PRIMARY KEY DEFAULT (uuidv4()) CHECK (length(id) = 16) NOT NULL, content_state TEXT) STRICT;";
+const DDL: &str = "CREATE TABLE photos (namespace_id BLOB NOT NULL CHECK (length(namespace_id) = 16), id BLOB NOT NULL CHECK (length(id) = 16), resource_kind TEXT NOT NULL GENERATED ALWAYS AS ('ownable') STORED, content_state TEXT, PRIMARY KEY (namespace_id, id)) STRICT;";
 const QUERY: &str = "SELECT * FROM photos";
 /// The worker's upstream subscription id: it must match the hub's reconnect
 /// spec so the refusal maps to the tab subscriptions reading those tables.

@@ -66,6 +66,7 @@ pub mod relay;
 pub mod roster;
 pub mod router;
 pub mod server_fixture;
+pub mod share_links;
 pub mod stack;
 pub mod standard_schema;
 pub mod standby;
@@ -78,8 +79,8 @@ mod container_slot;
 pub use container_slot::{CONTAINER_SLOTS, ContainerSlot, container_slot};
 mod cluster;
 pub use cluster::{
-    LeasedCluster, OWNER, artifact, artifact_over, bundle, bundle_sharing, catalog, run_step,
-    tier_ddl,
+    LeasedCluster, OWNER, artifact, artifact_acknowledging, artifact_over, bundle, bundle_sharing,
+    catalog, run_step, tier_ddl,
 };
 
 pub use roster::{RosterAuth, WITHHELD_ID, served_tables};
@@ -1359,9 +1360,9 @@ pub enum HarnessAuth {
     /// A fixture's explicit caller roster.
     Roster(RosterAuth),
     /// The shipped PostgreSQL policy.
-    Shipped(Box<connetto_server::Authorization<String>>),
+    Shipped(Box<connetto_server::Authorization>),
     /// The shipped policy behind an outage switch.
-    Reachable(Arc<AtomicBool>, Box<connetto_server::Authorization<String>>),
+    Reachable(Arc<AtomicBool>, Box<connetto_server::Authorization>),
 }
 
 /// A policy question that could not be answered.
@@ -1397,7 +1398,7 @@ impl HarnessAuth {
 
     /// Use the shipped PostgreSQL policy.
     #[must_use]
-    pub fn shipped(auth: connetto_server::Authorization<String>) -> Self {
+    pub fn shipped(auth: connetto_server::Authorization) -> Self {
         Self::Shipped(Box::new(auth))
     }
 
@@ -1433,10 +1434,7 @@ impl HarnessAuth {
 
     /// Stage an outage while the flag is lowered.
     #[must_use]
-    pub fn reachable(
-        reachable: Arc<AtomicBool>,
-        auth: connetto_server::Authorization<String>,
-    ) -> Self {
+    pub fn reachable(reachable: Arc<AtomicBool>, auth: connetto_server::Authorization) -> Self {
         Self::Reachable(reachable, Box::new(auth))
     }
 
@@ -1451,7 +1449,7 @@ impl HarnessAuth {
 }
 
 impl VisibilityPolicy for HarnessAuth {
-    type Watcher = Watcher<String>;
+    type Watcher = Watcher;
     type Error = HarnessAuthError;
     type Version = Pg18;
 
@@ -1658,7 +1656,6 @@ type HarnessManager = SessionManager<
     ConnettoDefaults,
     PgReadConnector,
     InMemoryOplog,
-    String,
     BoxSigner,
 >;
 
@@ -1887,7 +1884,7 @@ pub fn document_rules<D: connetto_server::schema::ConnettoSchema>(
     let ddl = connetto_server::schema::catalog::<D>(documents)
         .map_err(|error| connetto_server::rules::SetupError::Catalog(error.to_string()))?;
     let catalog = catalog(&ddl);
-    connetto_server::rules::Rules::of::<String>(
+    connetto_server::rules::Rules::of(
         Arc::clone(&catalog),
         catalog,
         documents.reader_role(),
@@ -2201,7 +2198,7 @@ impl Client {
         client_id: &str,
         grant: &str,
         cursor: Cursor,
-        cursor_subjects: Option<&[&str]>,
+        cursor_subjects: Option<&[connetto_core::auth::ShareLinkKey]>,
     ) -> HandshakeAck {
         let mut handshake = Handshake::new(PROTOCOL_VERSION, client_id)
             .with_grant(Grant::new(grant))

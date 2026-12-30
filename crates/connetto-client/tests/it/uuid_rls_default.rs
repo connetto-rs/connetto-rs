@@ -67,7 +67,7 @@ diesel::table! {
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(
-            connetto_translate::deployment::<String>(
+            connetto_translate::deployment(
                 connetto_test_harness::FIXTURE_READER,
                 connetto_core::KindRoles::defaults(),
                 connetto_translate::UnsetSettings::ALWAYS_BOUND,

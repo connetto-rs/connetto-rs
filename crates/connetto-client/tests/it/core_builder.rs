@@ -665,9 +665,9 @@ async fn a_replica_whose_key_the_platform_lost_is_wiped_and_started_fresh() {
 /// and each answers as nobody does.
 #[test]
 fn an_anonymous_build_answers_the_caller_and_subjects_functions_as_nobody() {
-    let ddl = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT); \
+    let ddl = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner BLOB, link_namespace_id BLOB, link_id BLOB); \
                CREATE VIEW visible AS SELECT * FROM notes \
-               WHERE owner = current_app_user() OR owner = current_app_subjects();";
+               WHERE owner = unhex(replace(current_app_user(), '-', '')) OR (link_namespace_id, link_id) IN (SELECT unhex(replace(json_extract(held_link.value, '$.namespace_id'), '-', '')), unhex(replace(json_extract(held_link.value, '$.id'), '-', '')) FROM json_each(current_link_ids()) AS held_link);";
     let schema = SyncSchema::new(
         SchemaBundle::new(
             SOURCE,
@@ -686,7 +686,7 @@ fn an_anonymous_build_answers_the_caller_and_subjects_functions_as_nobody() {
         .expect("a schema whose views call both functions opens anonymous");
     let subjects: Option<String> = diesel::select(diesel::dsl::sql::<
         diesel::sql_types::Nullable<diesel::sql_types::Text>,
-    >("current_app_subjects()"))
+    >("current_link_ids()"))
     .get_result(conn.conn())
     .expect("the subjects function is registered");
     assert_eq!(subjects, None, "a caller holding no key answers NULL");

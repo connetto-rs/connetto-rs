@@ -123,8 +123,8 @@ use crate::throttle::{ReadLimits, Tier};
 use crate::timeline::{Position, TimelineError, TimelineHistory};
 use crate::write_target::{PgWriteTarget, SettleSpec, Settlement, WriteError, WriteOutcome};
 use crate::writer_schema::{self, SettlePath, SettledOutcome, SettledRow, WriterRow};
-use connetto_core::auth::CapabilityKey;
 use connetto_core::auth::CapabilitySubject;
+use connetto_core::auth::{DEFAULT_LINK_IDS_SETTING, ShareLinkKey};
 
 /// One page of a subscription's initial rows, produced by a [`SnapshotSource`].
 pub struct SnapshotPage {
@@ -190,16 +190,16 @@ pub struct SnapshotEstimate {
 /// The caller's own membership rows for a term at registration, read by a
 /// [`SnapshotSource`] that can run the seed under the caller's own binding.
 pub struct TermSeedRead {
-    /// The value rows the membership rows admit, each the subject granting it
-    /// and then one cell per compared pair in the term's stated order,
-    /// decoded the same way the snapshot decodes, so the seed and the
-    /// snapshot agree by construction.
+    /// The value rows the membership rows admit, each the subject granting it,
+    /// one cell per subject column, and then one cell per compared pair in the
+    /// term's stated order, decoded the same way the snapshot decodes, so the
+    /// seed and the snapshot agree by construction.
     ///
     /// The subject rides along because a caller is a set. A value two of its
     /// subjects grant has to survive either one of them losing its
     /// membership, and only the row's own subject says which withdrawal
     /// touches it.
-    pub rows: Vec<(PgValue<Postgres>, Vec<PgValue<Postgres>>)>,
+    pub rows: Vec<subql::StatedTermRow<Pg18>>,
     /// Whether the membership table is carried by the publication this source
     /// was configured with, or `None` when it has none to check against.
     pub published: Option<bool>,
@@ -213,106 +213,104 @@ const fn caller_of(term: &TermDescription) -> TermCaller {
     }
 }
 
-/// The one column whose value names each subject `term` admits.
+/// The columns naming each subject a described term admits, in the order the
+/// caller states a subject's values.
+#[derive(Debug)]
+enum SubjectColumns<'term> {
+    /// The one column compared with the caller's identity.
+    Identity(&'term subql::term::TermSubjectColumn),
+    /// The columns compared with a held share link's `namespace_id` and `id`,
+    /// the order the deployment declares `app.link_ids`'s fields in.
+    Link([&'term subql::term::TermSubjectColumn; 2]),
+}
+
+impl SubjectColumns<'_> {
+    /// The columns by the names the database stores.
+    fn names(&self) -> Vec<String> {
+        match self {
+            Self::Identity(column) => vec![column.column.clone()],
+            Self::Link(columns) => columns.iter().map(|column| column.column.clone()).collect(),
+        }
+    }
+}
+
+/// The columns naming each subject `term` admits.
 ///
 /// # Errors
 ///
-/// [`SubscribeRefusal::RowSubjects`] when a subject is a row the request
-/// carries or spans several columns, since a caller is seeded as single
-/// values and such a term would admit nobody in silence.
-fn subject_column(
-    term: &TermDescription,
-) -> Result<&subql::term::TermSubjectColumn, SubscribeRefusal> {
+/// [`SubscribeRefusal::WideIdentity`] for an identity compared with other
+/// than one column, [`SubscribeRefusal::Mistyped`] for a link compared with
+/// other than two UUID columns, and [`SubscribeRefusal::SubjectSet`] for a
+/// set of single subjects, which this server never states.
+fn subject_columns(term: &TermDescription) -> Result<SubjectColumns<'_>, SubscribeRefusal> {
     let columns = match term {
         TermDescription::Membership(membership) => &membership.member_subjects,
         TermDescription::Caller(caller) => &caller.columns,
     };
     match (caller_of(term), columns.as_slice()) {
-        (TermCaller::Identity | TermCaller::Subjects, [column]) => Ok(column),
-        _ => Err(SubscribeRefusal::RowSubjects),
-    }
-}
-
-/// The one kind every term reading `side` compares at.
-///
-/// The engine builds one subscriber and one subject set per registration, so
-/// two terms reading the same side at different kinds cannot share it. They
-/// are refused rather than served at whichever kind came first, which would
-/// admit nobody in silence for the other.
-fn one_kind(terms: &[TermDescription], side: TermCaller) -> Result<ScalarFamily, SubscribeRefusal> {
-    let mut shared = None;
-    for term in terms.iter().filter(|term| caller_of(term) == side) {
-        let kind = subject_column(term)?.kind;
-        if shared.is_some_and(|held| held != kind) {
-            return Err(SubscribeRefusal::Mistyped);
+        (TermCaller::Identity, [column]) => Ok(SubjectColumns::Identity(column)),
+        (TermCaller::Identity, _) => Err(SubscribeRefusal::WideIdentity),
+        (TermCaller::Rows, [namespace, id])
+            if namespace.kind == ScalarFamily::Uuid && id.kind == ScalarFamily::Uuid =>
+        {
+            Ok(SubjectColumns::Link([namespace, id]))
         }
-        shared = Some(kind);
+        (TermCaller::Rows, _) => Err(SubscribeRefusal::Mistyped),
+        (TermCaller::Subjects, _) => Err(SubscribeRefusal::SubjectSet),
     }
-    shared.ok_or(SubscribeRefusal::Mistyped)
 }
 
-/// Every subject the caller holds, typed at the compared column's kind, the
-/// identity first when it has one and then each capability key.
+/// The caller's identity at the kind every identity term compares, or `None`
+/// when no term reads the identity.
 ///
-/// A caller is a set, the same set [`CallerBinding`](crate::capability) hands
-/// Postgres, so a membership row naming any of them moves what the filter
-/// admits here exactly as it does in the database.
-///
-/// Each key has to render here exactly as `CallerBinding` packs it into
-/// `app.subjects` through [`CapabilityKey::subjects`], because that packed list
-/// is what the membership subquery compares against in SQL. A change to
-/// either rendering that the other does not follow leaves the seed matching
-/// no membership row while the database still matches one, which admits
-/// fewer rows in silence.
-///
-/// A subject that cannot be built at the column's kind refuses the whole
-/// registration rather than being dropped from the set, because a seed short
-/// one subject admits fewer rows than the query the caller registered
-/// returns, and nothing later repairs that.
-///
-/// An empty set is refused too: a filter reading the subject set could never
-/// deliver to a caller holding none.
-fn caller_subjects<Key: CapabilityKey>(
+/// The engine builds one subscriber per registration, so two identity terms
+/// at different kinds cannot share it. They are refused rather than served at
+/// whichever kind came first, which would admit nobody in silence for the
+/// other.
+fn term_subscriber(
     identity: Option<&AuthContext>,
-    capabilities: &[CapabilitySubject<Key>],
-    kind: ScalarFamily,
-) -> Result<Vec<PgValue<Postgres>>, SubscribeRefusal> {
-    let mut subjects = Vec::with_capacity(1 + capabilities.len());
-    if let Some(identity) = identity {
-        subjects.push(
-            typed_subscriber(&identity.user_id.to_string(), kind)
-                .ok_or(SubscribeRefusal::Mistyped)?,
-        );
-    }
-    for capability in capabilities {
-        let subject = typed_subscriber(&capability.key().to_string(), kind)
-            .ok_or(SubscribeRefusal::Mistyped)?;
-        if !subjects.contains(&subject) {
-            subjects.push(subject);
+    terms: &[TermDescription],
+) -> Result<Option<PgValue<Postgres>>, SubscribeRefusal> {
+    let mut shared = None;
+    for term in terms {
+        if let SubjectColumns::Identity(column) = subject_columns(term)? {
+            if shared.is_some_and(|held| held != column.kind) {
+                return Err(SubscribeRefusal::Mistyped);
+            }
+            shared = Some(column.kind);
         }
     }
-    if subjects.is_empty() {
-        return Err(SubscribeRefusal::Anonymous);
-    }
-    Ok(subjects)
+    let Some(kind) = shared else {
+        return Ok(None);
+    };
+    let identity = identity.ok_or(SubscribeRefusal::Anonymous)?;
+    typed_subscriber(&identity.user_id.to_string(), kind)
+        .map(Some)
+        .ok_or(SubscribeRefusal::Mistyped)
 }
 
-/// The client-dialect test for "this column names one of the caller's
-/// subjects", in the one shape the reverse translation reads as a membership
-/// over a delimited setting.
-///
-/// Spelled the way pg2sqlite emits it rather than the obvious way, because
-/// the recognizer matches this guarded form and reads a bare `instr` search
-/// as a position query instead. The guards are what make it agree with
-/// `= ANY(string_to_array(...))` on the cases a plain substring search gets
-/// wrong: an unset setting, an empty one, and a column value that itself
-/// contains the delimiter.
-pub fn subject_set_reach(function: &str, column: &str, separator: char) -> String {
+/// One row per share link `principal` holds, `namespace_id` then `id`, the
+/// links its binding puts in `app.link_ids` and the field order the
+/// deployment declares there.
+fn link_rows(principal: &Principal) -> Vec<Vec<PgValue<Postgres>>> {
+    let uuid = |value: rosetta_uuid::Uuid| PgValue::Uuid(<[u8; 16]>::from(value).into());
+    principal
+        .capabilities()
+        .iter()
+        .map(|capability| {
+            let link = capability.key();
+            vec![uuid(link.namespace_id), uuid(link.id)]
+        })
+        .collect()
+}
+
+/// Match a UUID column pair against the caller's link objects.
+pub fn subject_set_reach(function: &str, namespace_column: &str, id_column: &str) -> String {
     format!(
-        "CASE WHEN {function}() IS NOT NULL THEN {function}() <> '' \
-         AND instr({column}, '{separator}') = 0 \
-         AND instr('{separator}' || {function}() || '{separator}', \
-         '{separator}' || {column} || '{separator}') > 0 END"
+        "({namespace_column}, {id_column}) IN (SELECT \
+         unhex(replace(replace(replace(json_extract(value, '$.namespace_id'), '-', ''), '{{', ''), '}}', '')), \
+         unhex(replace(replace(replace(json_extract(value, '$.id'), '-', ''), '{{', ''), '}}', '')) \
+         FROM json_each({function}()))"
     )
 }
 
@@ -321,34 +319,33 @@ pub fn subject_set_reach(function: &str, column: &str, separator: char) -> Strin
 enum MirrorGap {
     /// No identity function, and a term over the table reads the identity.
     Identity,
-    /// No subject-set function, and a term over the table reads the set.
-    Subjects,
+    /// No link function, and a term over the table reads the held links.
+    Links,
 }
 
-/// What the mirror over `member` reads under: one reach per caller kind a
-/// term over that table declares, joined by `OR`.
-///
-/// Joined rather than one mirror per kind, because the mirror is keyed by
-/// table and opened once. A table watched by an identity term and a
-/// subject-set term at once is mirrored under both, and dropping either
-/// would leave that kind's membership moves undelivered with nothing said.
+/// The filter naming the caller's own rows of `member`, under the
+/// deployment's client-dialect identity and link functions.
 fn mirror_predicate(
     member: &MemberTable,
     identity_function: Option<&str>,
-    subjects_function: Option<&str>,
-    separator: char,
+    link_function: Option<&str>,
 ) -> Result<String, MirrorGap> {
-    let subject = connetto_core::quote_ident(&member.subject);
-    let mut reaches: Vec<String> = Vec::new();
-    if member.identity {
-        let function = identity_function.ok_or(MirrorGap::Identity)?;
-        reaches.push(format!("{subject} = {function}()"));
+    match member.subjects.as_slice() {
+        [namespace, id] if member.links => {
+            let function = link_function.ok_or(MirrorGap::Links)?;
+            Ok(subject_set_reach(
+                function,
+                &connetto_core::quote_ident(namespace),
+                &connetto_core::quote_ident(id),
+            ))
+        }
+        [subject] if member.identity => {
+            let function = identity_function.ok_or(MirrorGap::Identity)?;
+            let subject = connetto_core::quote_ident(subject);
+            Ok(format!("{subject} = {function}()"))
+        }
+        _ => Ok(String::new()),
     }
-    if member.subjects {
-        let function = subjects_function.ok_or(MirrorGap::Subjects)?;
-        reaches.push(subject_set_reach(function, &subject, separator));
-    }
-    Ok(reaches.join(" OR "))
 }
 
 /// One membership table a subscription's term watches, and how the mirror
@@ -361,12 +358,12 @@ fn mirror_predicate(
 struct MemberTable {
     /// The membership table, by catalog name.
     table: String,
-    /// The column naming the subject a row admits.
-    subject: String,
+    /// The columns naming the subject a row admits.
+    subjects: Vec<String>,
     /// Whether a term over this table compares that column to the identity.
     identity: bool,
-    /// Whether a term over this table compares it to the subject set.
-    subjects: bool,
+    /// Whether a term over this table compares those columns to the held links.
+    links: bool,
 }
 
 /// The membership tables a filter's terms watch, one entry per table and
@@ -405,22 +402,22 @@ fn member_tables_of(
                 },
             ));
         }
-        let subject = &subject_column(term)?.column;
+        let subjects = subject_columns(term)?.names();
         let held = tables.iter().position(|held| {
-            held.table == membership.member_table.name && held.subject == *subject
+            held.table == membership.member_table.name && held.subjects == subjects
         });
         let at = held.unwrap_or_else(|| {
             tables.push(MemberTable {
                 table: membership.member_table.name.to_string(),
-                subject: subject.clone(),
+                subjects,
                 identity: false,
-                subjects: false,
+                links: false,
             });
             tables.len() - 1
         });
         let entry = &mut tables[at];
         entry.identity |= membership.caller == TermCaller::Identity;
-        entry.subjects |= membership.caller == TermCaller::Subjects;
+        entry.links |= membership.caller == TermCaller::Rows;
     }
     Ok(tables.into())
 }
@@ -465,14 +462,18 @@ enum SubscribeRefusal {
     /// A membership term filters for a caller, and this one has no identity.
     #[error("a membership term needs an identified caller")]
     Anonymous,
-    /// The identity cannot be read at the membership column's kind. A
-    /// mistyped subscriber would admit nobody in silence, so it refuses.
-    #[error("the caller's identity cannot be read at the membership column's kind")]
+    /// The caller's identity or links cannot be read at the compared columns'
+    /// kinds. A mistyped subject would admit nobody in silence, so it refuses.
+    #[error("the caller's values cannot be read at the compared columns' kinds")]
     Mistyped,
-    /// A term names its caller by a row of values, which a registration
-    /// stating single values cannot seed.
-    #[error("the filter names its caller by a row of values, which this server does not serve")]
-    RowSubjects,
+    /// A term compares the caller's identity with other than one column, so
+    /// no single value it holds names a subject.
+    #[error("the filter compares the caller's identity with other than one column")]
+    WideIdentity,
+    /// A term compares a set of single subjects, and this server states its
+    /// callers' share links as rows of `namespace_id` and `id`.
+    #[error("the filter compares a set of single subjects, which this server does not state")]
+    SubjectSet,
     /// The membership table is not replicated, so no membership change would
     /// ever move rows and the term would go stale silently.
     #[error(
@@ -561,7 +562,7 @@ fn membership_label(member_table: &str) -> String {
     async_fn_in_trait,
     reason = "the futures are bound by MaybeSend, which is Send on native, so the auto trait warning does not apply"
 )]
-pub trait SnapshotSource<Key = String>: Send + Sync {
+pub trait SnapshotSource: Send + Sync {
     /// Snapshot-source error.
     ///
     /// [`FailedRead`] because the session answers each failure class
@@ -581,7 +582,7 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
         &self,
         select_sql: &str,
         binds: &[PgValue<Postgres>],
-        caller: &Principal<Key>,
+        caller: &Principal,
     ) -> Result<SnapshotEstimate, Self::Error>;
 
     /// Produce one page of the initial rows for `select_sql`, authorized as
@@ -612,7 +613,7 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
         &self,
         select_sql: &str,
         binds: &[PgValue<Postgres>],
-        caller: &Principal<Key>,
+        caller: &Principal,
         page: &PageSpec,
     ) -> Result<SnapshotPage, Self::Error>;
 
@@ -620,10 +621,10 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
     /// `seed_sql` run as `caller` under the same binding the snapshot uses,
     /// plus whether `member_table` is carried by the configured publication.
     ///
-    /// `member_subject` names the column the seed projects first, the subject
-    /// granting each row, and `member_keys` names the columns it projects
-    /// after it in order, one per compared pair. The source resolves all of
-    /// them against its own catalog to pick each row's cells.
+    /// `member_subjects` names the columns the seed projects first, the
+    /// subject granting each row, and `member_keys` names the columns it
+    /// projects after them in order, one per compared pair. The source
+    /// resolves all of them against its own catalog to pick each row's cells.
     ///
     /// The default cannot seed and returns `Ok(None)`, which refuses the
     /// registration: a term served without its seed admits nobody in silence,
@@ -636,11 +637,11 @@ pub trait SnapshotSource<Key = String>: Send + Sync {
         &self,
         seed_sql: &str,
         member_table: &str,
-        member_subject: &str,
+        member_subjects: &[String],
         member_keys: &[String],
-        caller: &Principal<Key>,
+        caller: &Principal,
     ) -> impl Future<Output = Result<Option<TermSeedRead>, Self::Error>> + Send {
-        let _ = (seed_sql, member_table, member_subject, member_keys, caller);
+        let _ = (seed_sql, member_table, member_subjects, member_keys, caller);
         core::future::ready(Ok(None))
     }
 
@@ -1467,7 +1468,7 @@ struct TakenRows {
 /// subscription no other term still needs (R27 decision 7). No frame queued
 /// for an ended membership outlives it. Synchronous so the callers' futures
 /// stay no deeper than their own awaits.
-fn take_row_subscription<Key>(state: &mut SessionState<Key>, label: &str) -> TakenRows {
+fn take_row_subscription(state: &mut SessionState, label: &str) -> TakenRows {
     state.paging.retain(|read| read.label != label);
     let Some(row) = state.subs.remove(label) else {
         return TakenRows::default();
@@ -1511,9 +1512,9 @@ fn take_row_subscription<Key>(state: &mut SessionState<Key>, label: &str) -> Tak
 
 /// Tell the client which of its subscriptions the membership subscription
 /// `label` over `member` serves.
-async fn announce_membership<T: Transport, Key>(
+async fn announce_membership<T: Transport>(
     transport: &mut T,
-    state: &SessionState<Key>,
+    state: &SessionState,
     label: String,
     member: &MemberTable,
 ) -> Result<(), SessionError> {
@@ -1624,7 +1625,7 @@ impl Resume {
 
 /// The word for a checked subject in the log, so a refusal can be counted and
 /// filtered by kind without parsing a sentence.
-const fn subject_kind<Key>(subject: &Subject<Key>) -> &'static str {
+const fn subject_kind(subject: &Subject) -> &'static str {
     match subject {
         Subject::Identity(_) => "user",
         Subject::Capability(_) => "key",
@@ -1662,16 +1663,34 @@ impl GrantSource<'_> {
     }
 }
 
-/// The renderings of a set of held keys, as a policy compares them.
-fn rendered_keys<Key: CapabilityKey>(keys: &[CapabilitySubject<Key>]) -> BTreeSet<String> {
-    keys.iter().map(|key| key.key().to_string()).collect()
+/// Returns the distinct held share links.
+fn held_links(keys: &[CapabilitySubject]) -> BTreeSet<ShareLinkKey> {
+    keys.iter().map(|key| *key.key()).collect()
 }
-/// What a list of grants resolved to.
-struct ResolvedGrants<Key> {
+/// The earlier of the signed token deadline and the link's current deadline.
+fn link_deadline(token: Option<u64>, row: Option<SystemTime>) -> Option<u64> {
+    let row = row.map(|deadline| {
+        deadline
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    });
+    match (token, row) {
+        (Some(token), Some(row)) => Some(token.min(row)),
+        (token, row) => token.or(row),
+    }
+}
+
+struct LiveLinks {
+    deadlines: BTreeMap<ShareLinkKey, u64>,
+    dropped: Vec<ShareLinkKey>,
+}
+
+struct ResolvedGrants {
     /// The caller the grants name, on the handle they were checked for.
-    principal: Principal<Key>,
-    /// When each resolved key dies, in Unix seconds by its rendering.
-    key_expiry: BTreeMap<String, u64>,
+    principal: Principal,
+    /// The signed expiry of each resolved share link.
+    key_expiry: BTreeMap<ShareLinkKey, u64>,
     /// How many grants were refused.
     refusals: u32,
     /// The wait the refused-grant limit imposed, when it was crossed.
@@ -1687,7 +1706,7 @@ fn key_change_reaches(reg: &RowRegistration, key_tables: &[String]) -> bool {
 }
 
 /// Resolve when the earliest held key dies, and never while none is held.
-async fn next_key_expiry(expiry: &BTreeMap<String, u64>, config: &SessionConfig) {
+async fn next_key_expiry(expiry: &BTreeMap<ShareLinkKey, u64>, config: &SessionConfig) {
     let Some(&earliest) = expiry.values().min() else {
         return core::future::pending().await;
     };
@@ -1867,6 +1886,7 @@ enum Outbound {
     /// queue. Used for session-wide notifications such as delivery paused or
     /// resumed.
     Control(ControlMessage),
+    RefreshShareLink(ShareLinkKey),
     /// Re-read one row subscription and replace what the client holds, because
     /// a grant reaching its table moved (R7), a table it reads was emptied
     /// (R48) or the caller's keys changed. Carried as an instruction rather
@@ -1918,7 +1938,7 @@ type RowOwner = (u64, SubscriptionId);
 
 /// Whether the row subscription labelled `label` is still the registration
 /// `owner` names.
-fn holds_label<Key>(state: &SessionState<Key>, label: &str, owner: RowOwner) -> bool {
+fn holds_label(state: &SessionState, label: &str, owner: RowOwner) -> bool {
     state
         .subs
         .get(label)
@@ -1927,7 +1947,7 @@ fn holds_label<Key>(state: &SessionState<Key>, label: &str, owner: RowOwner) -> 
 
 /// Whether the computed subscription labelled `label` is still the one `owner`
 /// names.
-fn holds_computed<Key>(state: &SessionState<Key>, label: &str, owner: SubscriptionId) -> bool {
+fn holds_computed(state: &SessionState, label: &str, owner: SubscriptionId) -> bool {
     state
         .computed_subs
         .get(label)
@@ -1935,9 +1955,9 @@ fn holds_computed<Key>(state: &SessionState<Key>, label: &str, owner: Subscripti
 }
 
 /// Hand `marker` to the client behind the patches its credits hold back.
-async fn send_settled<T: Transport, Key>(
+async fn send_settled<T: Transport>(
     transport: &mut T,
-    state: &mut SessionState<Key>,
+    state: &mut SessionState,
     marker: connetto_core::messages::WritesSettled,
 ) -> Result<(), SessionError> {
     enqueue_and_flush(
@@ -1954,9 +1974,9 @@ async fn send_settled<T: Transport, Key>(
 /// Discard `patch`, issued for a registration that no longer holds its label,
 /// still sending its `marker`, because a marker is the writer's one answer for
 /// its writes.
-async fn drop_stale_patch<T: Transport, Key>(
+async fn drop_stale_patch<T: Transport>(
     transport: &mut T,
-    state: &mut SessionState<Key>,
+    state: &mut SessionState,
     patch: &LivePatch,
     marker: Option<connetto_core::messages::WritesSettled>,
 ) -> Result<(), SessionError> {
@@ -2029,7 +2049,7 @@ impl From<&'static str> for Refusal {
 /// Route from a `subql` consumer id back to the owning session's outbound
 /// channel.
 #[derive(Clone)]
-struct Route<Key> {
+struct Route {
     /// The durable handle folded to the `u64` subql keys this session's
     /// per-subscription cursors on, stable across reconnects.
     session_key: u64,
@@ -2042,7 +2062,7 @@ struct Route<Key> {
     /// The subscribing session's caller, consulted per event for the read
     /// filter before a live patch is delivered. Shared rather than copied,
     /// because the fan-out clones one route per subscriber per event.
-    principal: Arc<Principal<Key>>,
+    principal: Arc<Principal>,
     /// The table this subscription reads, absent when the translated SQL names
     /// none the parser recognises. What a moved grant is matched against (R7).
     table: Option<String>,
@@ -2067,7 +2087,7 @@ struct Route<Key> {
     held: Option<Arc<ReadFence>>,
 }
 
-impl<Key> Route<Key> {
+impl Route {
     /// The registration this route delivers for.
     fn owner(&self) -> RowOwner {
         (self.consumer_id, self.sub_id)
@@ -2137,6 +2157,7 @@ impl Outbound {
                 .saturating_add(len_bytes(sub_id.len()))
                 .saturating_add(len_bytes(detail.len())),
             Self::Fatal(_) | Self::Drop => 0,
+            Self::RefreshShareLink(_) => OUTBOUND_ITEM_BYTES,
             // Rare and of any shape, so it is measured by its encoding.
             Self::Control(msg) => OUTBOUND_ITEM_BYTES.saturating_add(
                 connetto_core::codec::encode_control(msg).map_or(0, |frame| len_bytes(frame.len())),
@@ -2228,6 +2249,7 @@ struct LiveSession {
     connection_num: u64,
     tx: OutboundTx,
     user: Option<rosetta_uuid::Uuid>,
+    links: BTreeSet<ShareLinkKey>,
 }
 
 /// One author's open provisional question on one connection (R77 decision 11):
@@ -2265,10 +2287,10 @@ struct ProvisionalSessionQ {
 }
 
 /// What a completed handshake establishes for the run loop.
-struct HandshakeOutcome<Key> {
+struct HandshakeOutcome {
     connection_num: u64,
     resume_expires_at: SystemTime,
-    principal: Arc<Principal<Key>>,
+    principal: Arc<Principal>,
     resume: Resume,
     /// What is left of the connection's wait on reconnect-log reads after the handshake's.
     resume_read_budget: Duration,
@@ -2290,11 +2312,12 @@ struct HandshakeOutcome<Key> {
     /// The receiving half of the outbound channel, drained by the run loop.
     outbound_rx: mpsc::UnboundedReceiver<Outbound>,
     /// When each held share key dies, by its rendering.
-    key_expiry: BTreeMap<String, u64>,
+    key_expiry: BTreeMap<ShareLinkKey, u64>,
+    token_expiry: BTreeMap<ShareLinkKey, u64>,
     /// Where each subscription presented with its own cursor resumes, by label.
     resume_cursors: HashMap<String, Resume>,
     /// Known completed subject coverage for the resume cursor.
-    cursor_subjects: Option<BTreeSet<String>>,
+    cursor_subjects: Option<BTreeSet<ShareLinkKey>>,
     completed_memberships: BTreeSet<String>,
     /// The application schema major the connection declared at the handshake,
     /// the capture major of every entry the connection settles.
@@ -2398,7 +2421,7 @@ fn page_rows(budget: u64, width: u32) -> u32 {
 /// question. This is so the developer hears it from connetto rather than from
 /// a complaint about a slow device. `budget` floors the comparison, so a tiny
 /// first delivery does not warn on its second frame.
-fn note_delivered<Key>(state: &mut SessionState<Key>, label: &str, bytes: u64, budget: u64) {
+fn note_delivered(state: &mut SessionState, label: &str, bytes: u64, budget: u64) {
     let Some(row) = state.subs.get_mut(label) else {
         return;
     };
@@ -2544,7 +2567,7 @@ struct WriterSession {
     writer: connetto_core::messages::WriterRef,
 }
 
-struct SessionState<Key> {
+struct SessionState {
     credits: u32,
     pending: VecDeque<Deliverable>,
     input: HeldInput,
@@ -2567,7 +2590,7 @@ struct SessionState<Key> {
     computed_subs: HashMap<String, ComputedSub>,
     outbound: OutboundTx,
     /// The caller, established at handshake and consulted per read and write.
-    principal: Arc<Principal<Key>>,
+    principal: Arc<Principal>,
     /// The `MutationHeader` awaiting its paired `MutationPatch`.
     pending_header: Option<MutationHeader>,
     /// The writer this connection writes as (R75), resolved at the handshake
@@ -2600,14 +2623,15 @@ struct SessionState<Key> {
     /// What is left of the connection's wait on reconnect-log reads, which every catchup draws from.
     resume_read_budget: Duration,
     /// Known completed subject coverage, absent while unknown or unfinished.
-    cursor_subjects: Option<BTreeSet<String>>,
+    cursor_subjects: Option<BTreeSet<ShareLinkKey>>,
     completed_memberships: BTreeSet<String>,
     /// The application schema major the connection declared at the handshake,
     /// the capture major of every entry the connection settles.
     schema_major: Option<Major>,
     /// When each held share key dies, in Unix seconds by the key's rendering,
     /// which the run loop sleeps until (R95).
-    key_expiry: BTreeMap<String, u64>,
+    key_expiry: BTreeMap<ShareLinkKey, u64>,
+    token_expiry: BTreeMap<ShareLinkKey, u64>,
     /// Set when a per-connection abuse threshold crossed, so the run loop ends
     /// after the frame that crossed it. A caller with no identity has no name
     /// to ban, so closing the socket is the whole outcome.
@@ -2616,7 +2640,7 @@ struct SessionState<Key> {
     enrol_challenge: Option<crate::device_cert::PendingChallenge>,
     /// The courier range open on this connection, one at a time (R78
     /// decision 30).
-    courier: Option<CourierRun<Key>>,
+    courier: Option<CourierRun>,
     /// The courier notice frames this connection was sent, by frame id, each
     /// holding the notice rows the frame carried, so its ack deletes exactly
     /// those (R78 decision 39).
@@ -2642,7 +2666,7 @@ const CATCHUP_PAGE: usize = 1_000;
 const CATCHUP_MATCH_CHUNK: usize = 64;
 
 /// One resuming row subscription, waiting for the catch-up walk that serves it.
-struct Enrollment<Key> {
+struct Enrollment {
     consumer_id: u64,
     /// The client's label, which every replayed patch carries.
     label: String,
@@ -2654,7 +2678,7 @@ struct Enrollment<Key> {
     fence: Option<Arc<ReadFence>>,
     /// The log's position just after the route stood, past which the live path delivers.
     ceiling: Option<PgCommitPosition>,
-    principal: Arc<Principal<Key>>,
+    principal: Arc<Principal>,
     /// The connection's send budget, which every replayed patch is counted against before it is sent to `deliveries`.
     queue: Arc<SendQueue>,
     /// Where this subscription's deliveries go, drained by its own session under credits.
@@ -2733,17 +2757,17 @@ enum Drained {
 }
 
 /// Serializes catch-up waves independently of their member sessions.
-struct CatchupWalker<Key> {
-    state: parking_lot::Mutex<WalkerState<Key>>,
+struct CatchupWalker {
+    state: parking_lot::Mutex<WalkerState>,
     changed: Notify,
 }
 
-struct WalkerState<Key> {
+struct WalkerState {
     walking: bool,
-    waiting: Vec<Enrollment<Key>>,
+    waiting: Vec<Enrollment>,
 }
 
-impl<Key> CatchupWalker<Key> {
+impl CatchupWalker {
     fn new() -> Self {
         Self {
             state: parking_lot::Mutex::new(WalkerState {
@@ -2754,7 +2778,7 @@ impl<Key> CatchupWalker<Key> {
         }
     }
 
-    fn enroll(&self, enrollment: Enrollment<Key>) -> Option<Vec<Enrollment<Key>>> {
+    fn enroll(&self, enrollment: Enrollment) -> Option<Vec<Enrollment>> {
         let mut state = self.state.lock();
         state.waiting.push(enrollment);
         if state.walking {
@@ -2766,13 +2790,13 @@ impl<Key> CatchupWalker<Key> {
 }
 
 /// Releases pending members if their worker unwinds or is canceled.
-struct CatchupGuard<Key> {
-    walker: Arc<CatchupWalker<Key>>,
+struct CatchupGuard {
+    walker: Arc<CatchupWalker>,
     held: bool,
 }
 
-impl<Key> CatchupGuard<Key> {
-    fn next_wave(&mut self) -> Option<Vec<Enrollment<Key>>> {
+impl CatchupGuard {
+    fn next_wave(&mut self) -> Option<Vec<Enrollment>> {
         let mut state = self.walker.state.lock();
         state
             .waiting
@@ -2787,7 +2811,7 @@ impl<Key> CatchupGuard<Key> {
     }
 }
 
-impl<Key> Drop for CatchupGuard<Key> {
+impl Drop for CatchupGuard {
     fn drop(&mut self) {
         if self.held {
             let mut state = self.walker.state.lock();
@@ -2798,12 +2822,12 @@ impl<Key> Drop for CatchupGuard<Key> {
 }
 
 /// Wakes the worker when this session stops receiving catch-up deliveries.
-struct CatchupReceiver<Key> {
+struct CatchupReceiver {
     received: mpsc::UnboundedReceiver<WaveMsg>,
-    walker: Arc<CatchupWalker<Key>>,
+    walker: Arc<CatchupWalker>,
 }
 
-impl<Key> Drop for CatchupReceiver<Key> {
+impl Drop for CatchupReceiver {
     fn drop(&mut self) {
         self.received.close();
         self.walker.changed.notify_one();
@@ -2811,8 +2835,8 @@ impl<Key> Drop for CatchupReceiver<Key> {
 }
 
 /// One member of the wave being walked.
-struct Member<Key> {
-    enrollment: Enrollment<Key>,
+struct Member {
+    enrollment: Enrollment,
     active: bool,
     /// Whether this wave has sent the member a record yet.
     sent: bool,
@@ -2827,8 +2851,8 @@ enum Before {
     Gap(PgCommitPosition),
 }
 
-impl<Key> Member<Key> {
-    fn new(enrollment: Enrollment<Key>) -> Self {
+impl Member {
+    fn new(enrollment: Enrollment) -> Self {
         Self {
             enrollment,
             active: true,
@@ -2934,7 +2958,7 @@ impl<Key> Member<Key> {
 struct WaveFailed;
 
 /// End the walk with `err` for every member still served.
-fn fail_wave<Key>(members: &mut [Member<Key>], err: &SessionError) -> WaveFailed {
+fn fail_wave(members: &mut [Member], err: &SessionError) -> WaveFailed {
     for member in members.iter_mut() {
         // Each member's session ends with its own copy, keeping the variants a caller tells apart.
         let own = match err {
@@ -2962,10 +2986,10 @@ type Narrowed = HashMap<usize, NarrowedPatch>;
 /// distinct set of columns (R108 decisions P2 and P7). A delete carries only
 /// the key and a departing member receives the departure notice, so neither
 /// needs one.
-fn narrowed_for<C: ReadConnector, Key>(
+fn narrowed_for<C: ReadConnector>(
     materializer: &Materializer<RuntimeWritableCatalog, C>,
     event: &PgChangeEvent,
-    members: &[Member<Key>],
+    members: &[Member],
     reached: &[(usize, bool)],
 ) -> Narrowed {
     let mut narrowed = Narrowed::new();
@@ -2997,17 +3021,10 @@ fn narrowed_for<C: ReadConnector, Key>(
 /// Fronts a shared [`Materializer`], routes CDC output to sessions, and runs the
 /// write path against a visibility policy, the Postgres write target, and a
 /// re-execution connector for aggregate subscriptions.
-pub struct SessionManager<
-    Snap,
-    Auth,
-    D,
-    C = NoConnector,
-    O = InMemoryOplog,
-    Key = String,
-    S = NoSigner,
-> where
-    Snap: SnapshotSource<Key>,
-    Auth: PolicyReach<Watcher = Watcher<Key>, Version = Pg18>,
+pub struct SessionManager<Snap, Auth, D, C = NoConnector, O = InMemoryOplog, S = NoSigner>
+where
+    Snap: SnapshotSource,
+    Auth: PolicyReach<Watcher = Watcher, Version = Pg18>,
     C: ReadConnector,
     O: Oplog,
     D: ConnettoSchema,
@@ -3021,7 +3038,7 @@ pub struct SessionManager<
     /// Every catalog table's columns, shared with the materializer, which the
     /// session's own reads project without the materializer's mutex.
     shapes: Arc<CatalogShapes>,
-    routes: Mutex<HashMap<u64, Route<Key>>>,
+    routes: Mutex<HashMap<u64, Route>>,
     /// Held across one event's dispatch and fan-out, and by a session swapping
     /// its share keys, so no patch filtered under the old keys is queued behind
     /// the swap's resends (R95).
@@ -3047,14 +3064,14 @@ pub struct SessionManager<
     /// identity without changing the manager's type. Required at construction
     /// with no default, because the deleted trusting default was itself the
     /// spoofing hole (R2).
-    authority: Arc<dyn HandshakeAuthority<Key>>,
+    authority: Arc<dyn HandshakeAuthority>,
     connector: C,
     oplog: O,
     target: PgWriteTarget<D>,
     next_session: AtomicU64,
     next_consumer: AtomicU64,
     /// The one catch-up walk every resuming row subscription shares.
-    catchup: Arc<CatchupWalker<Key>>,
+    catchup: Arc<CatchupWalker>,
     config: SessionConfig,
     /// Every counter connetto keeps about a caller, shared with the auth
     /// service so the four abuse signals are defined once each.
@@ -3149,10 +3166,6 @@ impl Drop for OpenSessionTally {
     }
 }
 
-/// The manager over the `String` ids and keys every construction shares.
-pub(crate) type ConnettoManager<Snap, Auth, D, C, O, S> =
-    SessionManager<Snap, Auth, D, C, O, String, S>;
-
 /// End the connection for a courier frame no conforming client sends (R78
 /// decision 29), telling the client why.
 ///
@@ -3179,9 +3192,9 @@ async fn courier_violation<T: Transport>(
 /// # Errors
 ///
 /// [`SessionError`] when the transport fails.
-async fn answer_courier<T: Transport, Key>(
+async fn answer_courier<T: Transport>(
     transport: &mut T,
-    run: CourierRun<Key>,
+    run: CourierRun,
 ) -> Result<(), SessionError> {
     let (request_id, outcome) = run.finish();
     transport
@@ -3210,18 +3223,18 @@ const SUNSET_WATCH_CADENCE: Duration = Duration::from_secs(1);
 /// The weak handle ends the task within one cadence of the manager dropping,
 /// so a dropped manager leaks no watch.
 async fn sunset_watch<Snap, Auth, D, C, O, S>(
-    manager: Weak<ConnettoManager<Snap, Auth, D, C, O, S>>,
+    manager: Weak<SessionManager<Snap, Auth, D, C, O, S>>,
     sunset: time::OffsetDateTime,
 ) where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
+    Auth: PolicyReach<Watcher = Watcher, Version = Pg18>,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector,
     C::Error: FailedRead,
     O: Oplog,
     D: ConnettoSchema,
     S: ContentTicketSigner,
-    ConnettoManager<Snap, Auth, D, C, O, S>: Send + Sync + 'static,
+    SessionManager<Snap, Auth, D, C, O, S>: Send + Sync + 'static,
 {
     let mut ticker = tokio::time::interval(SUNSET_WATCH_CADENCE);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3261,10 +3274,10 @@ pub(crate) fn assemble_manager<Snap, Auth, C, O, D, S>(
     withdrawal_source: Option<Snap>,
     bot_registry: Option<PgBotRegistry<D::Bots>>,
     push: Option<Arc<dyn crate::push::PushStore>>,
-) -> Arc<ConnettoManager<Snap, Auth, D, C, O, S>>
+) -> Arc<SessionManager<Snap, Auth, D, C, O, S>>
 where
     Snap: SnapshotSource + 'static,
-    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18> + 'static,
+    Auth: PolicyReach<Watcher = Watcher, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
@@ -3273,7 +3286,7 @@ where
     S: ContentTicketSigner + 'static,
     // The sunset watch spawns on the manager's weak handle, which the
     // runtime shares across threads (R107).
-    ConnettoManager<Snap, Auth, D, C, O, S>: Send + Sync,
+    SessionManager<Snap, Auth, D, C, O, S>: Send + Sync,
 {
     let sunset = config.sunset;
     let has_major = config.schema_major.is_some();
@@ -3357,16 +3370,15 @@ enum BindVerdict {
     Revoked,
 }
 
-impl<Snap, Auth, C, O, Key, D, S> SessionManager<Snap, Auth, D, C, O, Key, S>
+impl<Snap, Auth, C, O, D, S> SessionManager<Snap, Auth, D, C, O, S>
 where
     // Tasks spawned on the manager's handle need it `'static` (R77 decision 11).
-    Snap: SnapshotSource<Key> + 'static,
-    Auth: PolicyReach<Watcher = Watcher<Key>, Version = Pg18> + 'static,
+    Snap: SnapshotSource + 'static,
+    Auth: PolicyReach<Watcher = Watcher, Version = Pg18> + 'static,
     Auth::Error: core::fmt::Display + FailedAuthorization,
     C: ReadConnector + 'static,
     C::Error: FailedRead,
     O: Oplog + 'static,
-    Key: CapabilityKey,
     D: ConnettoSchema,
     S: ContentTicketSigner + 'static,
 {
@@ -3620,7 +3632,7 @@ where
 
     /// Who a signal is attributed to: the handle for the rate limit, the person
     /// for the abuse tally.
-    pub(crate) fn caller(principal: &Principal<Key>) -> Caller<'_> {
+    pub(crate) fn caller(principal: &Principal) -> Caller<'_> {
         Caller {
             session: principal.session_id(),
             user: principal.identity().map(|identity| &identity.user_id),
@@ -3976,6 +3988,7 @@ where
         session_id: SessionId,
         connection_num: u64,
         user: Option<rosetta_uuid::Uuid>,
+        capabilities: &[CapabilitySubject],
         tx: &OutboundTx,
     ) -> bool {
         let superseded = {
@@ -3989,6 +4002,10 @@ where
                     connection_num,
                     tx: tx.clone(),
                     user,
+                    links: capabilities
+                        .iter()
+                        .map(|capability| *capability.key())
+                        .collect(),
                 },
             )
         };
@@ -4585,7 +4602,7 @@ where
         self.revalidate_provisional_targets(&targets).await;
     }
 
-    async fn add_route(&self, consumer_id: u64, route: Route<Key>) {
+    async fn add_route(&self, consumer_id: u64, route: Route) {
         self.routes.lock().await.insert(consumer_id, route);
     }
 
@@ -4749,7 +4766,10 @@ where
             self.revalidate_one_locked(session_id, &key).await;
         }
         self.dispose_read_failure(Some(event), applied).await?;
-        self.announce_grant_moves(event).await;
+        self.announce_link_change(event).await;
+        if self.event_table(event) != "share_links" {
+            self.announce_grant_moves(event).await;
+        }
         Ok(())
     }
 
@@ -4873,7 +4893,7 @@ where
     async fn judge(
         &self,
         event: &PgChangeEvent,
-        watchers: &[Watcher<Key>],
+        watchers: &[Watcher],
         kept_matters: bool,
     ) -> Result<(Vec<Transition>, Vec<bool>), SessionError> {
         if watchers.is_empty() {
@@ -4922,8 +4942,8 @@ where
     async fn fan_out_rows(
         &self,
         event: &PgChangeEvent,
-        deliveries: Vec<(MatchedPatch, Route<Key>)>,
-    ) -> Result<(), (SessionError, Vec<(MatchedPatch, Route<Key>)>)> {
+        deliveries: Vec<(MatchedPatch, Route)>,
+    ) -> Result<(), (SessionError, Vec<(MatchedPatch, Route)>)> {
         let watchers: Vec<_> = deliveries
             .iter()
             .map(|(_, route)| self.watchers.watcher(Arc::clone(&route.principal)))
@@ -5115,7 +5135,7 @@ where
     /// security, which is the snapshot-time visibility question, so a row the
     /// policy forbids never arrives however much the term admits it. Returns
     /// whether the move was served.
-    async fn move_in(&self, route: &Route<Key>, term_move: &TermMove, cursor: &[u8]) -> bool {
+    async fn move_in(&self, route: &Route, term_move: &TermMove, cursor: &[u8]) -> bool {
         let Some(sql) = narrowed_sql(&route.pg_sql, &term_move.pairs) else {
             return false;
         };
@@ -5134,7 +5154,11 @@ where
             // empty patch would say something moved when nothing did.
             return true;
         }
-        let Ok(payload) = compress(&snapshot.patchset) else {
+        let Ok(payload) = self
+            .shapes
+            .wire_bytes(snapshot.patchset)
+            .and_then(|patchset| Ok(compress(&patchset)?))
+        else {
             return false;
         };
         self.send_move(route, cursor, payload).await
@@ -5153,7 +5177,7 @@ where
         source: &Snap,
         sql: &str,
         binds: &[PgValue<Postgres>],
-        route: &Route<Key>,
+        route: &Route,
     ) -> Option<SnapshotPage> {
         let limits = self.guard.read_limits(Tier::of(&route.principal));
         // The same page budget the subscription's own read uses, so a move
@@ -5207,7 +5231,7 @@ where
     async fn move_out(
         &self,
         cause: Option<&PgChangeEvent>,
-        route: &Route<Key>,
+        route: &Route,
         term_move: &TermMove,
         cursor: &[u8],
     ) -> bool {
@@ -5275,7 +5299,11 @@ where
         if !any {
             return true;
         }
-        let Ok(payload) = compress(&deletes.build()) else {
+        let Ok(payload) = self
+            .shapes
+            .wire_patch(&deletes)
+            .and_then(|patchset| Ok(compress(&patchset)?))
+        else {
             return false;
         };
         self.send_move(route, cursor, payload).await
@@ -5284,7 +5312,7 @@ where
     /// Advance the subscription's cursor to the causing event and queue one
     /// live patch for it. Returns whether it was queued, and a refused advance
     /// is logged, since the caller replaces the subscription in its place.
-    async fn send_move(&self, route: &Route<Key>, cursor: &[u8], payload: Vec<u8>) -> bool {
+    async fn send_move(&self, route: &Route, cursor: &[u8], payload: Vec<u8>) -> bool {
         let advanced = {
             counters::timed_lock(&self.materializer)
                 .await
@@ -5410,7 +5438,7 @@ where
         &self,
         event: &PgChangeEvent,
         reached: TableId,
-        principal: &Arc<Principal<Key>>,
+        principal: &Arc<Principal>,
     ) -> bool {
         let changed = event.table_id(self.catalog.as_ref());
         if changed == reached || !self.auth.reaching(changed).contains(&reached) {
@@ -5432,15 +5460,29 @@ where
             || concerned[0]
     }
 
-    /// Tell every live subscription a moved grant reaches to replace its rows.
-    ///
-    /// The instruction goes on the session's own outbound queue, so the notice
-    /// and its replacement are produced by the task that holds the transport.
-    /// A dropped receiver just means the client has gone.
-    ///
-    /// One audit row per connection told, which is connetto's own act: a
-    /// permission change nobody is connected for records nothing here, and the
-    /// grant row itself is the application's to keep (R7 decision 8).
+    /// Ask every live holder to reread a changed link as its caller.
+    async fn announce_link_change(&self, event: &PgChangeEvent) {
+        if !matches!(event.kind(), EventKind::Update | EventKind::Delete)
+            || self.event_table(event) != "share_links"
+        {
+            return;
+        }
+        let values = self.event_key(event);
+        let [PgValue::Uuid(namespace_id), PgValue::Uuid(identifier)] = values.as_slice() else {
+            return;
+        };
+        let link = ShareLinkKey {
+            namespace_id: (*namespace_id.as_bytes()).into(),
+            id: (*identifier.as_bytes()).into(),
+        };
+        for session in self.sessions.lock().await.values() {
+            if session.links.contains(&link) {
+                let _ = session.tx.send(Outbound::RefreshShareLink(link));
+            }
+        }
+    }
+
+    /// Resend subscriptions reached by a changed permission table.
     async fn announce_grant_moves(&self, event: &PgChangeEvent) {
         let reaching = self.auth.reaching(event.table_id(self.catalog.as_ref()));
         if reaching.is_empty() || event.kind() == EventKind::Truncate {
@@ -5496,17 +5538,16 @@ where
                 .collect()
         };
         let grant_row = self.event_table(event);
-        let grant_key = self.event_key(event);
         for (session, user_id, label) in told {
             tracing::info!(
                 sub_id = %label,
                 grant_table = %grant_row,
                 "a permission change reached this subscription, replacing its rows"
             );
-            self.guard.record(
-                AuthEvent::new(session, user_id, AuthOp::PermissionChange)
-                    .about_row(grant_row.clone(), grant_key.clone()),
-            );
+            self.guard.record(AuthEvent {
+                table_name: Some(grant_row.clone()),
+                ..AuthEvent::new(session, user_id, AuthOp::PermissionChange)
+            });
         }
     }
 
@@ -7094,7 +7135,7 @@ where
         transport: &mut T,
         handshake: Handshake,
         nonce: [u8; 32],
-    ) -> Result<Option<HandshakeOutcome<Key>>, SessionError> {
+    ) -> Result<Option<HandshakeOutcome>, SessionError> {
         if handshake.protocol_version != PROTOCOL_VERSION {
             // Outside any connection context on purpose: no session exists yet,
             // so the handle is absent rather than a stand-in.
@@ -7186,8 +7227,8 @@ where
             connection = connection_num,
         );
         let ResolvedGrants {
-            principal,
-            key_expiry,
+            mut principal,
+            key_expiry: mut token_expiry,
             refusals: refused_grants,
             wait: grant_wait,
         } = self
@@ -7336,7 +7377,6 @@ where
                 .await
                 .map_err(|err| SessionError::WriteTarget(err.detail()))?;
         }
-        drop(reader_permit);
         let resume_token = self
             .authority
             .mint_handle(session_id)
@@ -7346,11 +7386,33 @@ where
         // fire as soon as the ack arrives. Without the entry already in the map
         // those calls see None and the fatal frame is never delivered.
         let (outbound_tx, outbound_rx) = outbound_channel(self.config.send_queue_bytes);
+        let link_gate = self.dispatch_gate.lock().await;
+        let LiveLinks {
+            deadlines: key_expiry,
+            dropped,
+        } = self.live_links(&principal, &token_expiry).await?;
+        if !dropped.is_empty() {
+            principal = principal.with_capabilities(
+                principal
+                    .capabilities()
+                    .iter()
+                    .filter(|held| !dropped.contains(held.key()))
+                    .cloned(),
+            );
+            for link in &dropped {
+                token_expiry.remove(link);
+            }
+            let _ = outbound_tx.send(Outbound::Control(ControlMessage::ShareKeysDropped {
+                links: dropped,
+            }));
+        }
+        drop(reader_permit);
         if !self
             .register_connection(
                 session_id,
                 connection_num,
                 principal.identity().map(|identity| identity.user_id),
+                principal.capabilities(),
                 &outbound_tx,
             )
             .await
@@ -7364,6 +7426,7 @@ where
                 .await;
             return Ok(None);
         }
+        drop(link_gate);
         // Judged only once registered, so a history read that lands meanwhile
         // either shows here or closes this connection (R73).
         let mut resume = self.resume_from(handshake.last_cursor.as_ref());
@@ -7437,6 +7500,7 @@ where
             outbound_tx,
             outbound_rx,
             key_expiry,
+            token_expiry,
             cursor_subjects: handshake
                 .cursor_subjects
                 .map(|subjects| subjects.into_iter().collect()),
@@ -7450,7 +7514,7 @@ where
         &self,
         transport: &mut T,
         tier: Tier,
-        principal: &Principal<Key>,
+        principal: &Principal,
         refused_grants: u32,
         span: &tracing::Span,
     ) -> Option<ReaderPermit> {
@@ -7535,7 +7599,7 @@ where
         &self,
         transport: &mut T,
         patch: &MutationPatch,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<Option<ReaderPermit>, SessionError> {
         let client_seq = patch.client_seq;
         let permit = match self.guard.reader_permit(Tier::of(&state.principal)).await {
@@ -7628,7 +7692,7 @@ where
         &self,
         transport: &mut T,
         request_id: &str,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<Option<ReaderPermit>, SessionError> {
         match self.guard.reader_permit(Tier::of(&state.principal)).await {
             Ok(permit) => Ok(Some(permit)),
@@ -7661,7 +7725,7 @@ where
     /// and an attacker who can cause an outage cannot suspend their own ban.
     async fn refuse_if_banned(
         &self,
-        principal: &Principal<Key>,
+        principal: &Principal,
         span: &tracing::Span,
     ) -> Result<bool, SessionError> {
         let Some(identity) = principal.identity() else {
@@ -7730,7 +7794,7 @@ where
         handle: SessionId,
         grants: &[Grant],
         source: GrantSource<'_>,
-    ) -> ResolvedGrants<Key> {
+    ) -> ResolvedGrants {
         let mut resolved = ResolvedGrants {
             principal: Principal::unidentified(handle),
             key_expiry: BTreeMap::new(),
@@ -7754,7 +7818,7 @@ where
                 }) => {
                     let kind = subject_kind(&subject);
                     let key = match &subject {
-                        Subject::Capability(capability) => Some(capability.key().to_string()),
+                        Subject::Capability(capability) => Some(*capability.key()),
                         Subject::Identity(_) => None,
                     };
                     let ambiguous = resolved.principal.accept(subject).is_err();
@@ -7821,7 +7885,7 @@ where
     }
 
     /// Initializes a registered connection from its completed handshake.
-    fn session_state(&self, outcome: HandshakeOutcome<Key>) -> SessionState<Key> {
+    fn session_state(&self, outcome: HandshakeOutcome) -> SessionState {
         let refused = self
             .guard
             .refused_grants(Self::caller(&outcome.principal), outcome.refused_grants);
@@ -7857,6 +7921,7 @@ where
             completed_memberships: outcome.completed_memberships,
             schema_major: outcome.schema_major,
             key_expiry: outcome.key_expiry,
+            token_expiry: outcome.token_expiry,
             closing: refused == Reaction::Close,
             enrol_challenge: None,
             courier: None,
@@ -7869,7 +7934,7 @@ where
     async fn run_session<T: Transport>(
         self: Arc<Self>,
         mut transport: T,
-        outcome: HandshakeOutcome<Key>,
+        outcome: HandshakeOutcome,
     ) -> Result<(), SessionError>
     where
         Snap: 'static,
@@ -7940,7 +8005,11 @@ where
                         state.presence_renewal = Some(tokio::time::Instant::now() + lease / 2);
                     }
                 }
-                () = next_key_expiry(&state.key_expiry, &self.config) => self.expire_keys(&mut state).await,
+                () = next_key_expiry(&state.key_expiry, &self.config) => {
+                    if let Err(error) = self.expire_keys(&mut state).await {
+                        break (Err(error), "link_expiry_failed");
+                    }
+                },
                 // Only an inbound frame moves `last_inbound`, so this is the client's silence.
                 () = tokio::time::sleep_until(last_inbound + self.config.idle_limit()) => break (Ok(()), "idle"),
             }
@@ -7951,7 +8020,7 @@ where
         ended.and(cleanup)
     }
 
-    async fn end_session(&self, state: SessionState<Key>) -> Result<(), SessionError> {
+    async fn end_session(&self, state: SessionState) -> Result<(), SessionError> {
         let cleared = match &self.push {
             Some(store) => store
                 .clear(state.session_id, state.foreground_mark)
@@ -7976,7 +8045,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         incoming: Result<Option<IncomingFrame>, T::Error>,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<bool, SessionError>
     where
         Snap: 'static,
@@ -8026,7 +8095,7 @@ where
         }
     }
 
-    async fn unregister_writer_session(&self, state: &SessionState<Key>) {
+    async fn unregister_writer_session(&self, state: &SessionState) {
         if let Some(BoundWriter { row, .. }) = &state.writer {
             let mut live = self.writer_sessions.lock().await;
             if let Some(set) = live.get_mut(&row.writer)
@@ -8049,10 +8118,11 @@ where
         &self,
         transport: &mut T,
         outbound: Outbound,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<bool, SessionError> {
         match outbound {
             Outbound::WritesSettled(marker) => send_settled(transport, state, marker).await?,
+            Outbound::RefreshShareLink(link) => self.refresh_held_link(state, link).await?,
             Outbound::Live {
                 patch,
                 marker,
@@ -8153,10 +8223,27 @@ where
         Ok(true)
     }
 
+    /// Refreshes a link while the session still holds it.
+    async fn refresh_held_link(
+        &self,
+        state: &mut SessionState,
+        link: ShareLinkKey,
+    ) -> Result<(), SessionError> {
+        if state
+            .principal
+            .capabilities()
+            .iter()
+            .any(|held| *held.key() == link)
+        {
+            self.refresh_links(state).await?;
+        }
+        Ok(())
+    }
+
     async fn deliver_live<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         patch: LivePatch,
         marker: Option<connetto_core::messages::WritesSettled>,
     ) -> Result<(), SessionError> {
@@ -8185,7 +8272,7 @@ where
     }
 
     /// Drop every route and registration this connection held.
-    async fn unsubscribe_all(&self, state: SessionState<Key>) {
+    async fn unsubscribe_all(&self, state: SessionState) {
         for row in state.subs.into_values() {
             let (consumer_id, sub_id) = (row.reg.consumer_id, row.reg.sub_id);
             self.remove_route(consumer_id).await;
@@ -8201,10 +8288,88 @@ where
         }
     }
 
-    fn key_tables(&self, principal: &Arc<Principal<Key>>) -> Vec<String> {
+    async fn live_links(
+        &self,
+        principal: &Principal,
+        token_expiry: &BTreeMap<ShareLinkKey, u64>,
+    ) -> Result<LiveLinks, SessionError> {
+        let mut deadlines = BTreeMap::new();
+        let mut dropped = Vec::new();
+        let now = self
+            .config
+            .key_expiry_now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for held in principal.capabilities() {
+            let link = *held.key();
+            let Some(row) = self
+                .target
+                .live_share_link(principal, link)
+                .await
+                .map_err(|error| SessionError::Snapshot(error.to_string()))?
+            else {
+                dropped.push(link);
+                continue;
+            };
+            if let Some(deadline) = link_deadline(token_expiry.get(&link).copied(), row.expires_at)
+            {
+                if deadline <= now {
+                    dropped.push(link);
+                } else {
+                    deadlines.insert(link, deadline);
+                }
+            }
+        }
+        Ok(LiveLinks { deadlines, dropped })
+    }
+
+    async fn drop_links_locked(&self, state: &mut SessionState, dropped: &[ShareLinkKey]) {
+        if !state
+            .principal
+            .capabilities()
+            .iter()
+            .any(|held| dropped.contains(held.key()))
+        {
+            return;
+        }
+        let next = state.principal.with_capabilities(
+            state
+                .principal
+                .capabilities()
+                .iter()
+                .filter(|held| !dropped.contains(held.key()))
+                .cloned(),
+        );
+        for link in dropped {
+            state.key_expiry.remove(link);
+            state.token_expiry.remove(link);
+        }
+        let reached = self.reached_by_keys(state);
+        self.swap_keys_locked(state, next, reached, None).await;
+    }
+
+    async fn refresh_links(&self, state: &mut SessionState) -> Result<(), SessionError> {
+        let _gate = self.dispatch_gate.lock().await;
+        let LiveLinks { deadlines, dropped } = self
+            .live_links(&state.principal, &state.token_expiry)
+            .await?;
+        self.drop_links_locked(state, &dropped).await;
+        state.key_expiry = deadlines;
+        if !dropped.is_empty() {
+            let _ = state
+                .outbound
+                .send(Outbound::Control(ControlMessage::ShareKeysDropped {
+                    links: dropped,
+                }));
+        }
+        Ok(())
+    }
+
+    fn key_tables(&self, principal: &Arc<Principal>) -> Vec<String> {
         let watcher = self.watchers.watcher(Arc::clone(principal));
         self.auth
-            .depending(Key::SETTING, &watcher)
+            .depending(DEFAULT_LINK_IDS_SETTING, &watcher)
             .iter()
             .filter_map(|table| usize::try_from(*table).ok())
             .filter_map(|table| self.catalog.table_by_id(table))
@@ -8218,29 +8383,49 @@ where
     /// the refused-grant limit closes the session as it closes a handshake. A
     /// change costs one subscription allowance per subscription it reaches, and
     /// its answer is queued behind their resends.
-    async fn replace_share_keys(&self, req: ReplaceShareKeys, state: &mut SessionState<Key>) {
-        let ReplaceShareKeys { request_id, keys } = req;
+    async fn replace_share_keys(
+        &self,
+        request: ReplaceShareKeys,
+        state: &mut SessionState,
+    ) -> Result<(), SessionError> {
+        let ReplaceShareKeys { request_id, keys } = request;
         let resolved = self
             .resolve_grants(state.session_id, &keys, GrantSource::Swap(&request_id))
             .await;
         let reaction = self
             .guard
             .refused_grants(Self::caller(&state.principal), resolved.refusals);
-        if reaction == Reaction::Close {
-            state.closing = true;
-        }
+        state.closing |= reaction == Reaction::Close;
         if let Some(wait) = resolved.wait {
             let _ = state.outbound.send(Outbound::Fatal(FatalError::new(
                 FatalErrorReason::RateLimited {
                     retry_after_ms: retry_ms(wait),
                 },
             )));
-            return;
+            return Ok(());
         }
-        let next = state
+        let _gate = self.dispatch_gate.lock().await;
+        let presented = state
             .principal
             .with_capabilities(resolved.principal.into_capabilities());
-        if rendered_keys(next.capabilities()) != rendered_keys(state.principal.capabilities()) {
+        let LiveLinks { deadlines, dropped } =
+            self.live_links(&presented, &resolved.key_expiry).await?;
+        self.drop_links_locked(state, &dropped).await;
+        let next = presented.with_capabilities(
+            presented
+                .capabilities()
+                .iter()
+                .filter(|held| !dropped.contains(held.key()))
+                .cloned(),
+        );
+        if !dropped.is_empty() {
+            let _ = state
+                .outbound
+                .send(Outbound::Control(ControlMessage::ShareKeysDropped {
+                    links: dropped,
+                }));
+        }
+        if held_links(next.capabilities()) != held_links(state.principal.capabilities()) {
             let reached = self.reached_by_keys(state);
             let tier = Tier::of(&state.principal);
             let permit = if reached.0.is_empty() {
@@ -8262,7 +8447,7 @@ where
                                     retry_after_ms: retry_ms(wait),
                                 }),
                             ));
-                            return;
+                            return Ok(());
                         }
                     }
                 };
@@ -8285,49 +8470,30 @@ where
                             retry_after_ms,
                         },
                     )));
-                return;
+                return Ok(());
             }
-            self.swap_keys(state, next, reached, permit).await;
+            self.swap_keys_locked(state, next, reached, permit).await;
         }
-        state.key_expiry = resolved.key_expiry;
+        state.token_expiry = resolved.key_expiry;
+        state
+            .token_expiry
+            .retain(|key, _| deadlines.contains_key(key));
+        state.key_expiry = deadlines;
         let _ = state
             .outbound
             .send(Outbound::Control(ControlMessage::ShareKeysReplaced(
                 ShareKeysReplaced { request_id },
             )));
+        Ok(())
     }
-    /// Drop every held key whose expiry has passed (R95).
-    async fn expire_keys(&self, state: &mut SessionState<Key>) {
-        let now = self
-            .config
-            .key_expiry_now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let (expired, live): (BTreeMap<String, u64>, BTreeMap<String, u64>) =
-            core::mem::take(&mut state.key_expiry)
-                .into_iter()
-                .partition(|(_, at)| *at <= now);
-        state.key_expiry = live;
-        if expired.is_empty() {
-            return;
-        }
-        tracing::info!(keys = expired.len(), "held share keys expired");
-        let next = state.principal.with_capabilities(
-            state
-                .principal
-                .capabilities()
-                .iter()
-                .filter(|held| !expired.contains_key(&held.key().to_string()))
-                .cloned(),
-        );
-        let reached = self.reached_by_keys(state);
-        self.swap_keys(state, next, reached, None).await;
+    /// Refresh deadlines before dropping links whose expiration has passed.
+    async fn expire_keys(&self, state: &mut SessionState) -> Result<(), SessionError> {
+        self.refresh_links(state).await
     }
 
     /// The labels of the row and the computed subscriptions a change of the
     /// caller's share keys reaches.
-    fn reached_by_keys(&self, state: &SessionState<Key>) -> (Vec<String>, Vec<String>) {
+    fn reached_by_keys(&self, state: &SessionState) -> (Vec<String>, Vec<String>) {
         let key_tables = self.key_tables(&state.principal);
         let rows = state
             .subs
@@ -8349,15 +8515,37 @@ where
     ///
     /// The dispatch gate is held throughout, so every patch filtered under the
     /// old keys is queued before the first resend and none after it.
+    #[cfg(test)]
     async fn swap_keys(
         &self,
-        state: &mut SessionState<Key>,
-        next: Principal<Key>,
+        state: &mut SessionState,
+        next: Principal,
         (rows, computed): (Vec<String>, Vec<String>),
         reader_permit: Option<ReaderPermit>,
     ) {
         let _gate = self.dispatch_gate.lock().await;
+        self.swap_keys_locked(state, next, (rows, computed), reader_permit)
+            .await;
+    }
+
+    async fn swap_keys_locked(
+        &self,
+        state: &mut SessionState,
+        next: Principal,
+        (rows, computed): (Vec<String>, Vec<String>),
+        reader_permit: Option<ReaderPermit>,
+    ) {
         state.principal = Arc::new(next);
+        if let Some(session) = self.sessions.lock().await.get_mut(&state.session_id)
+            && session.connection_num == state.connection_num
+        {
+            session.links = state
+                .principal
+                .capabilities()
+                .iter()
+                .map(|held| *held.key())
+                .collect();
+        }
         state.cursor_subjects = None;
         {
             let mut routes = self.routes.lock().await;
@@ -8405,7 +8593,7 @@ where
     /// can no longer be served.
     async fn register_again(
         &self,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         label: &str,
         rules_changed: bool,
     ) -> Result<(), Refusal> {
@@ -8458,7 +8646,7 @@ where
     async fn rebootstrap_computed<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         sub_id: String,
         retired_id: SubscriptionId,
     ) -> Result<(), SessionError> {
@@ -8534,7 +8722,7 @@ where
         &self,
         transport: &mut T,
         req: ContentTicketRequest,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id;
         let caller = crate::capability::rendered_caller(&state.principal);
@@ -8633,7 +8821,7 @@ where
         file_id: [u8; 32],
         verb: ContentVerb,
         request_id: &str,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<Option<ContentCarry>, &'static str> {
         let Some(for_owner) = for_owner else {
             return Ok(None);
@@ -8662,7 +8850,7 @@ where
         &self,
         transport: &mut T,
         req: DevicesRequest,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id;
         let answer = match self.enrolling(state) {
@@ -8687,7 +8875,7 @@ where
         &self,
         transport: &mut T,
         req: RevokeDeviceRequest,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id;
         let key = KeyId::from_bytes(req.key_id);
@@ -8731,11 +8919,7 @@ where
     /// Hand an identified session the current revocation lists after its
     /// handshake. A list that cannot be built is logged, and the session
     /// runs without it until the next change.
-    async fn send_revocation_lists<T: Transport>(
-        &self,
-        transport: &mut T,
-        state: &SessionState<Key>,
-    ) {
+    async fn send_revocation_lists<T: Transport>(&self, transport: &mut T, state: &SessionState) {
         let Ok((enrolment, _)) = self.enrolling(state) else {
             return;
         };
@@ -8763,7 +8947,7 @@ where
     async fn send_courier_notices<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) {
         let Some(identity) = state.principal.identity() else {
             return;
@@ -8884,7 +9068,7 @@ where
     /// The installed enrolment and the account enrolling, or why this session cannot enrol.
     fn enrolling(
         &self,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<
         (
             Arc<crate::device_cert::DeviceEnrolment<D>>,
@@ -8905,7 +9089,7 @@ where
     }
 
     /// The answer to an enrolment nonce request: the nonce or the refusal.
-    fn enrol_challenge(&self, request_id: String, state: &mut SessionState<Key>) -> ControlMessage {
+    fn enrol_challenge(&self, request_id: String, state: &mut SessionState) -> ControlMessage {
         let answer = self
             .enrolling(state)
             .and_then(|(enrolment, _)| enrolment.challenge(&mut state.enrol_challenge));
@@ -8925,7 +9109,7 @@ where
         &self,
         transport: &mut T,
         req: EnrolRequest,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let request_id = req.request_id.clone();
         let answer = match self.enrolling(state) {
@@ -8958,7 +9142,7 @@ where
         &self,
         transport: &mut T,
         sub_id: &str,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let ended = self.end_row_subscription(state, sub_id).await;
         if let Some(ComputedSub {
@@ -8974,11 +9158,7 @@ where
 
     /// Release one row subscription and the memberships only it needed,
     /// returning the labels of the memberships that ended.
-    async fn end_row_subscription(
-        &self,
-        state: &mut SessionState<Key>,
-        label: &str,
-    ) -> Vec<String> {
+    async fn end_row_subscription(&self, state: &mut SessionState, label: &str) -> Vec<String> {
         let taken = take_row_subscription(state, label);
         for (consumer_id, sub_id) in taken.registrations {
             self.remove_route(consumer_id).await;
@@ -8991,7 +9171,7 @@ where
     async fn bind_push(
         &self,
         binding: connetto_core::messages::PushBinding,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<(), SessionError> {
         if let (Some(store), Some(lease)) = (&self.push, self.config.presence_lease) {
             let binding = crate::push::Binding::new(
@@ -9010,7 +9190,7 @@ where
     async fn set_presence(
         &self,
         foreground: bool,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         if let (Some(store), Some(lease)) = (&self.push, self.config.presence_lease) {
             state.foreground = foreground;
@@ -9035,7 +9215,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         msg: ControlMessage,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError>
     where
         Snap: 'static,
@@ -9118,10 +9298,7 @@ where
             ControlMessage::RevokeDeviceRequest(req) => {
                 self.handle_revoke_request(transport, req, state).await
             }
-            ControlMessage::ReplaceShareKeys(req) => {
-                self.replace_share_keys(req, state).await;
-                Ok(())
-            }
+            ControlMessage::ReplaceShareKeys(req) => self.replace_share_keys(req, state).await,
             ControlMessage::BindDevice(bind) => {
                 tracing::debug!(request_id = %bind.request_id, "device bind requested");
                 self.handle_bind_device(transport, bind, state).await
@@ -9188,7 +9365,7 @@ where
     async fn handle_courier_notice_ack(
         &self,
         ack: CourierNoticeAck,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let Some(ids) = state.notices.remove(&ack.notice_id) else {
             return Ok(());
@@ -9211,7 +9388,7 @@ where
         &self,
         transport: &mut T,
         bind: BindDevice,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let outcome = match state.principal.identity() {
             Some(identity) => match self.bind_device(identity.user_id, &bind, state).await? {
@@ -9246,7 +9423,7 @@ where
         &self,
         user_id: rosetta_uuid::Uuid,
         bind: &BindDevice,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<BindVerdict, SessionError> {
         let enrolment = self
             .device_enrolment
@@ -9331,7 +9508,7 @@ where
         &self,
         transport: &mut T,
         retire: RetireWriter,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let outcome = match state.principal.identity() {
             Some(identity) => {
@@ -9374,7 +9551,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         ask: ProvisionalStatus,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let refused = || {
             ControlMessage::NonFatalError(NonFatalError {
@@ -9657,7 +9834,7 @@ where
         &self,
         transport: &mut T,
         range: CourierRange,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         if state.courier.is_some() {
             return courier_violation(transport, &CourierViolation::RangeOpen).await;
@@ -9719,7 +9896,7 @@ where
         &self,
         transport: &mut T,
         body: CourierBody,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let Some(run) = state.courier.as_mut() else {
             return courier_violation(transport, &CourierViolation::NoRange).await;
@@ -9872,7 +10049,7 @@ where
         offer: &[u8],
         rows: Vec<ManifestRow>,
         bodies: u32,
-    ) -> Result<CourierRun<Key>, SessionError> {
+    ) -> Result<CourierRun, SessionError> {
         let author = match self.courier_checks(author, offer, &rows, bodies).await? {
             Ok(author) => author,
             Err(refusal) => return Ok(CourierRun::refused(request_id, rows, bodies, refusal)),
@@ -10017,7 +10194,7 @@ where
     /// When one identity cannot settle one run, a guarantee `accept` upholds.
     async fn courier_settle_row(
         &self,
-        mut slot: Slot<'_, Key>,
+        mut slot: Slot<'_>,
         changeset: &[u8],
         payload: &[u8],
     ) -> Result<(), SessionError> {
@@ -10097,7 +10274,7 @@ where
     /// # Panics
     ///
     /// When one identity cannot settle one run, a guarantee `accept` upholds.
-    async fn courier_applier(&self, author: &CourierAuthor) -> Result<Applier<Key>, SessionError> {
+    async fn courier_applier(&self, author: &CourierAuthor) -> Result<Applier, SessionError> {
         let writer = match author.writer {
             Some(writer) => writer,
             // A live enrolment that never bound takes its row at frontier 0.
@@ -10183,7 +10360,7 @@ where
     )]
     async fn courier_entry(
         &self,
-        author: &Arc<Principal<Key>>,
+        author: &Arc<Principal>,
         session_id: uuid::Uuid,
         major: Option<Major>,
         writer: i64,
@@ -10303,7 +10480,7 @@ where
     /// Returns an error if the writer tables fail or provenance skips the original frontier.
     async fn courier_original(
         &self,
-        author: &Arc<Principal<Key>>,
+        author: &Arc<Principal>,
         session_id: uuid::Uuid,
         major: Option<Major>,
         origin: Option<Origin>,
@@ -10370,7 +10547,7 @@ where
     /// [`SessionError::WriteTarget`] when the writer tables fail.
     async fn courier_settle_refusal(
         &self,
-        author: &Principal<Key>,
+        author: &Principal,
         settle: &SettleSpec,
         reason: MutationRejectReason,
     ) -> Result<SettledOutcome, SessionError> {
@@ -10449,7 +10626,7 @@ where
     async fn complete_update_images(
         &self,
         plan: &mut crate::materializer::WritePlan,
-        caller: &Principal<Key>,
+        caller: &Principal,
     ) {
         let Some(source) = self.withdrawal_source.get() else {
             return;
@@ -10542,7 +10719,7 @@ where
     pub(crate) async fn write_authorized(
         &self,
         plan: &crate::materializer::WritePlan,
-        caller: &Arc<Principal<Key>>,
+        caller: &Arc<Principal>,
     ) -> WriteVerdict {
         // The privileges come first, so a refusal PostgreSQL would answer
         // names the table and the kind rather than reading as a policy denial.
@@ -10625,7 +10802,7 @@ where
         &self,
         transport: &mut T,
         patch: MutationPatch,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let client_seq = patch.client_seq;
         let Some(header) = state.pending_header.take() else {
@@ -10794,7 +10971,7 @@ where
     /// Re-read the connection's writer row while the database fails transiently and the write retry budget lasts.
     async fn refresh_writer_row_with_retry(
         &self,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         seq: u64,
     ) -> Result<(), WriteError> {
         let policy =
@@ -10815,7 +10992,7 @@ where
     }
 
     /// Re-read the connection's writer row, so the next write takes its sequence and chain hash from where the frontier stands.
-    async fn refresh_writer_row(&self, state: &mut SessionState<Key>) -> Result<(), WriteError> {
+    async fn refresh_writer_row(&self, state: &mut SessionState) -> Result<(), WriteError> {
         let Some(bound) = state.writer.as_mut() else {
             return Ok(());
         };
@@ -10843,10 +11020,7 @@ where
         Ok(())
     }
 
-    async fn queue_batch_frontier(
-        &self,
-        state: &mut SessionState<Key>,
-    ) -> Result<(), SessionError> {
+    async fn queue_batch_frontier(&self, state: &mut SessionState) -> Result<(), SessionError> {
         self.refresh_writer_row(state)
             .await
             .map_err(|error| SessionError::WriteTarget(error.detail()))?;
@@ -10890,7 +11064,7 @@ where
         seq: u64,
         bytes: &[u8],
         provenance: Option<Provenance>,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         // A pruned record stands settled, so the client retires its copy.
         let Some(row) = self
@@ -10957,7 +11131,7 @@ where
         transport: &mut T,
         seq: u64,
         row: &SettledRow,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         self.answer_outcome(transport, seq, &row.outcome, state)
             .await
@@ -10970,7 +11144,7 @@ where
         transport: &mut T,
         seq: u64,
         outcome: &SettledOutcome,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         match outcome {
             SettledOutcome::Applied => self.ack(transport, seq).await,
@@ -11044,7 +11218,7 @@ where
         patch: &MutationPatch,
         seq: u64,
         bytes: &[u8],
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let writer_row = &state
             .writer
@@ -11199,7 +11373,7 @@ where
         provenance: &Provenance,
         major: Option<Major>,
         bytes: &[u8],
-        caller: &Arc<Principal<Key>>,
+        caller: &Arc<Principal>,
         session_id: uuid::Uuid,
     ) -> Result<Option<(i64, u64, [u8; 32], [u8; 32])>, SessionError> {
         let user_id = caller.identity().map(|identity| identity.user_id);
@@ -11308,7 +11482,7 @@ where
 
     fn recorded_outcome(
         &self,
-        caller: &Principal<Key>,
+        caller: &Principal,
         settle: &SettleSpec,
         settlement: Settlement,
     ) -> SettledOutcome {
@@ -11347,7 +11521,7 @@ where
         outcome: Result<WriteOutcome, WriteError>,
         seq: u64,
         settle: &SettleSpec,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         match outcome {
             Ok(WriteOutcome::Applied) => {
@@ -11418,7 +11592,7 @@ where
         transport: &mut T,
         settle: &SettleSpec,
         reason: MutationRejectReason,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         self.settle_refused(transport, settle, &SettledOutcome::Rejected(reason), state)
             .await
@@ -11432,7 +11606,7 @@ where
         transport: &mut T,
         settle: &SettleSpec,
         refused: &PriorRefusal,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let outcome = match refused {
             PriorRefusal::Rejected(reason) => SettledOutcome::Rejected(reason.clone()),
@@ -11453,7 +11627,7 @@ where
         transport: &mut T,
         settle: &SettleSpec,
         outcome: &SettledOutcome,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let settlement = self
             .target
@@ -11476,7 +11650,7 @@ where
     /// retry budget lasts.
     pub(crate) async fn commit_with_retry(
         &self,
-        caller: &Principal<Key>,
+        caller: &Principal,
         plan: &crate::materializer::WritePlan,
         payload_zstd: &[u8],
         settle: &SettleSpec,
@@ -11524,7 +11698,7 @@ where
         transport: &mut T,
         client_seq: u64,
         reason: MutationRejectReason,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         let reaction = self.guard.rejected_write(Self::caller(&state.principal));
         if reaction == Reaction::Close {
@@ -11576,59 +11750,17 @@ where
             .map_err(transport_err)
     }
 
-    /// Build the term seed one described filter needs.
-    ///
-    /// A filter naming no term still carries the caller, so a read rule that
-    /// settles to no term folds into the registration instead of leaving the
-    /// plain query.
-    ///
-    /// Each term says which of the caller's values its own SQL reads.
-    /// A term written against the identity is seeded from the subscriber and
-    /// a term written against the subject set from the subjects, because
-    /// seeding one from the other would admit rows the registered query does
-    /// not return, or refuse rows it does.
-    ///
-    /// Refuses rather than narrows. A value that cannot be built at the
-    /// compared column's kind turns the registration away, since a seed short
-    /// one subject admits fewer rows than the query the caller sent returns
-    /// and no later membership change repairs it.
+    /// Seed every term with the caller's identity, its held links and the
+    /// membership values each membership term reads as the caller.
     async fn seed_for_terms(
         &self,
         terms: &[TermDescription],
-        principal: &Principal<Key>,
+        principal: &Principal,
     ) -> Result<TermSeed, SubscribeRefusal> {
         let seed = match terms {
             [] => Self::caller_seed(principal),
             all => {
-                for term in all {
-                    subject_column(term)?;
-                }
-                let reads_identity = all
-                    .iter()
-                    .any(|term| caller_of(term) == TermCaller::Identity);
-                let reads_subjects = all
-                    .iter()
-                    .any(|term| caller_of(term) == TermCaller::Subjects);
-                // One kind per side, checked only among the terms that read
-                // that side: the engine builds one subscriber and one subject
-                // set per registration, and a filter may legitimately compare
-                // the identity on one column's kind and the set on another.
-                let subscriber = if reads_identity {
-                    let identity = principal.identity().ok_or(SubscribeRefusal::Anonymous)?;
-                    let kind = one_kind(all, TermCaller::Identity)?;
-                    Some(
-                        typed_subscriber(&identity.user_id.to_string(), kind)
-                            .ok_or(SubscribeRefusal::Mistyped)?,
-                    )
-                } else {
-                    None
-                };
-                let subjects = if reads_subjects {
-                    let kind = one_kind(all, TermCaller::Subjects)?;
-                    caller_subjects(principal.identity(), principal.capabilities(), kind)?
-                } else {
-                    Vec::new()
-                };
+                let subscriber = term_subscriber(principal.identity(), all)?;
                 let mut term_values = Vec::new();
                 for term in all {
                     // A caller comparison seeds itself from the value it
@@ -11646,7 +11778,7 @@ where
                         .term_seed(
                             &membership.seed_sql,
                             &membership.member_table.name,
-                            &subject_column(term)?.column,
+                            &subject_columns(term)?.names(),
                             &member_keys,
                             principal,
                         )
@@ -11665,11 +11797,12 @@ where
                     // Registration refuses a null cell inside a stated row,
                     // and a null subject with it, so a row carrying either is
                     // dropped whole rather than half-stated.
-                    let rows: Vec<(PgValue<Postgres>, Vec<PgValue<Postgres>>)> = read
+                    let rows: Vec<subql::StatedTermRow<Pg18>> = read
                         .rows
                         .into_iter()
                         .filter(|(subject, values)| {
-                            !core::iter::once(subject)
+                            !subject
+                                .iter()
                                 .chain(values)
                                 .any(|value| matches!(value, PgValue::Missing | PgValue::Null))
                         })
@@ -11683,7 +11816,7 @@ where
                 }
                 TermSeed {
                     subscriber,
-                    subjects,
+                    subject_rows: link_rows(principal),
                     term_values,
                 }
             }
@@ -11691,38 +11824,24 @@ where
         Ok(seed)
     }
 
-    /// The caller seed for a filter naming no membership term.
-    fn caller_seed(principal: &Principal<Key>) -> TermSeed {
+    /// The caller seed for a filter naming no membership term, also what a
+    /// filter's terms are described under.
+    fn caller_seed(principal: &Principal) -> TermSeed {
         TermSeed {
             subscriber: principal
                 .identity()
                 .map(|identity| PgValue::Uuid(<[u8; 16]>::from(identity.user_id).into())),
-            subjects: principal
-                .capabilities()
-                .iter()
-                .map(|subject| PgValue::String(subject.key().to_string()))
-                .collect(),
+            subject_rows: link_rows(principal),
             term_values: Vec::new(),
         }
     }
 
-    /// Translate and register one subscription, seeding a membership term.
-    ///
-    /// A filter naming no term registers as before. A term is seeded per R27:
-    /// every subject the caller holds typed at the subject column's own catalog
-    /// kind and the values read from the membership table as the caller,
-    /// each value row under the subject granting it. The materializer
-    /// lock is held across the seed read and the register (decision 11), so
-    /// no dispatch lands between the seed's snapshot and the engine watching,
-    /// which would silently lose that membership change for good. The
-    /// lock-then-connection order cannot deadlock: no other path holds this
-    /// lock and a pooled connection at once, verified against
-    /// `dispatch_event` and `handle_mutation`.
+    /// Hold the materializer lock from seed read through registration so dispatch cannot overtake the seed.
     async fn register_subscription(
         &self,
         consumer_id: u64,
         sub: &Subscribe,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<Registered, SubscribeRefusal> {
         let mut materializer = self.materializer.lock().await;
         let watcher = self.watchers.watcher(Arc::clone(&state.principal));
@@ -11741,30 +11860,26 @@ where
         let pg_sql = translated.sql;
         let read_sql = translated.read_sql;
         // The rule's caller-reading term only describes when the caller is stated.
-        let subscriber = state
-            .principal
-            .identity()
-            .map(|identity| PgValue::Uuid(<[u8; 16]>::from(identity.user_id).into()));
-        let subjects: Vec<PgValue<Postgres>> = state
-            .principal
-            .capabilities()
-            .iter()
-            .map(|subject| PgValue::String(subject.key().to_string()))
-            .collect();
+        let stated = Self::caller_seed(&state.principal);
         // Describing asks the plain compiler, which refuses shapes the
         // re-execution wrapper goes on to accept (a `MAX` aggregate, say), so
         // a refusal here is not one: registration below is the authority and
         // re-raises anything genuinely refused, term problems included, since
         // subql describes and registers through one compile path.
         let terms = materializer
-            .describe_terms(consumer_id, caller, &pg_sql, &binds, subscriber, subjects)
+            .describe_terms(
+                consumer_id,
+                caller,
+                &pg_sql,
+                &binds,
+                stated.subscriber,
+                stated.subject_rows,
+            )
             .unwrap_or_default();
         let member_tables = member_tables_of(&terms, materializer.catalog())?;
         let term_tables = term_tables_of(&terms);
         let seed = Some(self.seed_for_terms(&terms, &state.principal).await?);
-        let reads_subjects = terms
-            .iter()
-            .any(|term| caller_of(term) == TermCaller::Subjects);
+        let reads_subjects = terms.iter().any(|term| caller_of(term) == TermCaller::Rows);
         // Engine-driven reads run on the dispatch path, so they spend the
         // shared re-execution bound: a slow read delays everyone's stream.
         let viewer = self.viewer_read_setup(state);
@@ -11796,10 +11911,7 @@ where
     ///
     /// A share key is somebody to read as, so only a caller holding neither an
     /// identity nor a subject is refused.
-    fn viewer_read_setup(
-        &self,
-        state: &SessionState<Key>,
-    ) -> Option<crate::reexec::ConnettoReadSetup> {
+    fn viewer_read_setup(&self, state: &SessionState) -> Option<crate::reexec::ConnettoReadSetup> {
         let binding = crate::capability::CallerBinding::of(&state.principal, self.target.binding());
         // Both settings are bound either way, an unheld half taking the value
         // its declaration reads as absent, so what decides the offer is what
@@ -11816,7 +11928,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError>
     where
         Snap: 'static,
@@ -11947,7 +12059,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         tier: Tier,
         reg: RowRegistration,
         reader_permit: ReaderPermit,
@@ -12059,7 +12171,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         reg: RowRegistration,
         tier: Tier,
         permit: Option<ReaderPermit>,
@@ -12083,7 +12195,7 @@ where
             Resume::At(..)
                 if key_change_reaches(&reg, &self.key_tables(&state.principal))
                     && state.cursor_subjects.as_ref().is_none_or(|subjects| {
-                        *subjects != rendered_keys(state.principal.capabilities())
+                        *subjects != held_links(state.principal.capabilities())
                     }) =>
             {
                 Some(FullResyncReason::AuthorizationChange)
@@ -12140,7 +12252,7 @@ where
     async fn open_membership_subscription<T: Transport>(
         self: &Arc<Self>,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         tier: Tier,
         member: &MemberTable,
         permit: ReaderPermit,
@@ -12173,7 +12285,7 @@ where
         // identity. A term subscription only exists because the application's
         // query named this function, so the mapping is present whenever this
         // runs, and its absence is a server-side defect.
-        let (identity_function, subjects_function) = {
+        let (identity_function, link_function) = {
             let materializer = self.materializer.lock().await;
             (
                 materializer.caller_function().map(str::to_owned),
@@ -12190,17 +12302,16 @@ where
         let predicate = mirror_predicate(
             member,
             identity_function.as_deref(),
-            subjects_function.as_deref(),
-            Key::SEPARATOR,
+            link_function.as_deref(),
         )
         .map_err(|gap| {
             SessionError::Snapshot(match gap {
                 MirrorGap::Identity => {
                     "a membership subscription needs the deployment's caller mapping".to_owned()
                 }
-                MirrorGap::Subjects => "a membership subscription over a subject-set term needs \
-                     the deployment's subject mapping"
-                    .to_owned(),
+                MirrorGap::Links => {
+                    "a membership subscription needs the deployment's link mapping".to_owned()
+                }
             })
         })?;
         let query = format!("SELECT {columns} FROM {table} WHERE {predicate}");
@@ -12225,7 +12336,7 @@ where
         };
         reg.member_tables = std::sync::Arc::from(Vec::new());
         reg.term_tables = std::sync::Arc::from(Vec::new());
-        reg.reads_subjects |= member.subjects;
+        reg.reads_subjects |= member.links;
         announce_membership(transport, state, label, member).await?;
         self.subscribe_row(transport, hidden, state, reg, tier, Some(permit))
             .await
@@ -12246,7 +12357,7 @@ where
     async fn attach_row_route(
         &self,
         sub: &Subscribe,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         reg: &RowRegistration,
         fence: Option<Arc<ReadFence>>,
     ) {
@@ -12307,7 +12418,7 @@ where
     async fn resnapshot_row<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         sub_label: &str,
         reason: &FullResyncReason,
         permit: Option<ReaderPermit>,
@@ -12398,7 +12509,7 @@ where
     async fn snapshot_row<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         start: ReadStart,
         resync: Option<FullResyncReason>,
     ) -> Result<(), SessionError> {
@@ -12516,7 +12627,7 @@ where
     async fn replay_missed<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         for replay in std::mem::take(&mut state.missed) {
             let unseen = replay.fence.unseen();
@@ -12611,7 +12722,7 @@ where
     /// Whether rows of a transaction `fence` could not see may have left a log whose oldest entry is `min`, asked after the reads that would have returned them.
     async fn fence_dropped(
         &self,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         fence: &ReadFence,
         min: Option<PgCommitPosition>,
     ) -> Result<bool, SessionError> {
@@ -12665,11 +12776,11 @@ where
     async fn send_page<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         label: &str,
         patchset: Vec<u8>,
     ) -> Result<u64, SessionError> {
-        let payload = compress(&patchset)?;
+        let payload = compress(&self.shapes.wire_bytes(patchset)?)?;
         let bytes = payload.len() as u64;
         self.queue_batch_frontier(state).await?;
         enqueue_and_flush(
@@ -12697,7 +12808,7 @@ where
     async fn complete_snapshot<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         label: String,
         cursor: Cursor,
         delivered: u64,
@@ -12744,7 +12855,7 @@ where
     async fn pump_page<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
     ) -> Result<(), SessionError> {
         if state.credits == 0 || !state.pending.is_empty() {
             return Ok(());
@@ -12857,7 +12968,7 @@ where
     async fn restart_or_refuse<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         start: ReadStart,
         detail: &str,
     ) -> Result<(), SessionError> {
@@ -12902,7 +13013,7 @@ where
     async fn refuse_subscription<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         label: &str,
         refusal: impl Into<Refusal>,
     ) -> Result<(), SessionError> {
@@ -12919,7 +13030,7 @@ where
         self: &Arc<Self>,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         reg: &RowRegistration,
         from: PgCommitPosition,
         fence: Option<Arc<ReadFence>>,
@@ -13026,10 +13137,10 @@ where
     async fn drain_catchup<T: Transport>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         reg: &RowRegistration,
         label: &str,
-        received: &mut CatchupReceiver<Key>,
+        received: &mut CatchupReceiver,
     ) -> Result<CatchupWait<Drained>, SessionError> {
         let session_key = state.session_id.as_u64_key();
         loop {
@@ -13109,9 +13220,9 @@ where
     async fn wait_catchup<T: Transport, R>(
         &self,
         transport: &mut T,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         work: impl Future<Output = R>,
-        until: impl Fn(&SessionState<Key>) -> Option<R>,
+        until: impl Fn(&SessionState) -> Option<R>,
     ) -> Result<CatchupWait<R>, SessionError> {
         tokio::pin!(work);
         loop {
@@ -13148,13 +13259,9 @@ where
     }
 
     /// Own every wave until no live enrollment remains.
-    async fn run_catchup(
-        self: Arc<Self>,
-        mut wave: Vec<Enrollment<Key>>,
-        mut guard: CatchupGuard<Key>,
-    ) {
+    async fn run_catchup(self: Arc<Self>, mut wave: Vec<Enrollment>, mut guard: CatchupGuard) {
         loop {
-            let mut members: Vec<Member<Key>> = wave
+            let mut members: Vec<Member> = wave
                 .into_iter()
                 .filter(|enrollment| !enrollment.deliveries.is_closed())
                 .map(Member::new)
@@ -13200,7 +13307,7 @@ where
     /// each fenced member's snapshot missed, then the gap from the lowest
     /// cursor to the highest watermark a page at a time.
     ///
-    async fn walk_log(&self, members: &mut [Member<Key>]) -> Result<(), WaveFailed> {
+    async fn walk_log(&self, members: &mut [Member]) -> Result<(), WaveFailed> {
         let mut budget = self.config.resume_read_budget;
         let index: HashMap<u64, usize> = members
             .iter()
@@ -13296,7 +13403,7 @@ where
     /// End each open fenced member a transaction its fence missed may have left the log for, asked after the missed read and the window that would have returned it.
     async fn end_fence_dropped(
         &self,
-        members: &mut [Member<Key>],
+        members: &mut [Member],
         budget: &mut Duration,
         min: PgCommitPosition,
     ) -> Result<(), WaveFailed> {
@@ -13334,7 +13441,7 @@ where
     /// Read and deduplicate the transactions each live member's snapshot missed.
     async fn catchup_missed(
         &self,
-        members: &mut [Member<Key>],
+        members: &mut [Member],
         budget: &mut Duration,
     ) -> Result<BTreeMap<PgCommitPosition, ChangeRecord>, WaveFailed> {
         let mut missed = BTreeMap::new();
@@ -13375,7 +13482,7 @@ where
     /// `before` says what precedes the first of `records`, and with it whether they are the records a fenced snapshot missed below each member's cursor rather than the gap after it.
     async fn walk_records(
         &self,
-        members: &mut [Member<Key>],
+        members: &mut [Member],
         index: &HashMap<u64, usize>,
         consumers: &HashSet<u64>,
         records: &[ChangeRecord],
@@ -13450,7 +13557,7 @@ where
     /// `before`.
     async fn deliver_record(
         &self,
-        members: &mut [Member<Key>],
+        members: &mut [Member],
         record: &ChangeRecord,
         mut reached: Vec<(usize, bool)>,
         narrowed: &Narrowed,
@@ -13563,10 +13670,10 @@ where
     /// Retry visibility only for recipients whose sessions still receive this record.
     async fn walk_verdicts(
         &self,
-        members: &mut [Member<Key>],
+        members: &mut [Member],
         event: &PgChangeEvent,
         reached: &mut Vec<(usize, bool)>,
-        watchers: &mut Vec<Watcher<Key>>,
+        watchers: &mut Vec<Watcher>,
     ) -> Option<Transitions> {
         let mut verdicts = Transitions::new();
         let mut attempt: u32 = 0;
@@ -13679,7 +13786,7 @@ where
         transport: &mut T,
         record: &ChangeRecord,
         departing: bool,
-        watchers: &[Watcher<Key>],
+        watchers: &[Watcher],
         verdicts: &mut Transitions,
     ) -> Result<Replayed, SessionError> {
         let event = record.event();
@@ -13787,7 +13894,7 @@ where
         &self,
         transport: &mut T,
         sub: Subscribe,
-        state: &mut SessionState<Key>,
+        state: &mut SessionState,
         capture: ComputedCapture,
         reads_subjects: bool,
         resync: Option<FullResyncReason>,
@@ -13883,7 +13990,7 @@ where
     async fn first_answer(
         &self,
         capture: &ComputedCapture,
-        state: &SessionState<Key>,
+        state: &SessionState,
     ) -> Result<Vec<ComputedChange>, String> {
         let subscription_id = capture.subscription_id;
         let caller_setup = || {
@@ -14068,12 +14175,12 @@ mod rebootstrap_tests;
 
 #[cfg(test)]
 mod tests {
-    use connetto_core::auth::{AuthContext, CapabilitySubject};
+    use connetto_core::auth::AuthContext;
     use subql::backend::{Pg18, ScalarFamily, Value as PgValue};
 
     use super::{
         Admission, MemberTable, MirrorGap, Resume, SendQueue, SubscribeRefusal,
-        attempt_limit_reached, caller_subjects, mirror_predicate, page_rows,
+        attempt_limit_reached, mirror_predicate, page_rows, term_subscriber,
     };
     use crate::timeline::{Position, TimelineHistory};
     use connetto_core::Cursor;
@@ -14095,7 +14202,7 @@ mod tests {
             }
         }
 
-        fn verdict(&self, watcher: &crate::Watcher<String>) -> subql::visibility::Verdict {
+        fn verdict(&self, watcher: &crate::Watcher) -> subql::visibility::Verdict {
             if self.caller.is_some_and(|caller| {
                 watcher.principal.identity().is_some_and(|identity| {
                     identity.user_id == connetto_test_harness::ids::user(caller)
@@ -14109,7 +14216,7 @@ mod tests {
     }
 
     impl subql::visibility::VisibilityPolicy for SessionPolicy {
-        type Watcher = crate::Watcher<String>;
+        type Watcher = crate::Watcher;
         type Error = std::convert::Infallible;
         type Version = Pg18;
 
@@ -14182,6 +14289,17 @@ mod tests {
     }
 
     #[test]
+    fn a_row_deadline_cannot_extend_the_original_token() {
+        use std::time::{Duration, SystemTime};
+        let deadline = |seconds| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        assert_eq!(super::link_deadline(Some(100), deadline(60)), Some(60));
+        assert_eq!(super::link_deadline(Some(100), deadline(140)), Some(100));
+        assert_eq!(super::link_deadline(Some(100), None), Some(100));
+        assert_eq!(super::link_deadline(None, deadline(60)), Some(60));
+        assert_eq!(super::link_deadline(None, None), None);
+    }
+
+    #[test]
     fn rules_records_resync_authorization() {
         let record =
             crate::oplog::ChangeRecord::rules("docs", PgCommitPosition::new(PgLsn(1), PgXid(1), 1));
@@ -14217,7 +14335,7 @@ mod tests {
         Result<std::sync::Arc<[super::MemberTable]>, SubscribeRefusal>,
     ) {
         const READER: &str = "app_reader";
-        let deployment = connetto_translate::deployment::<String>(
+        let deployment = connetto_translate::deployment(
             READER,
             connetto_core::KindRoles::defaults(),
             connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -14227,7 +14345,7 @@ mod tests {
             crate::materializer::Materializer::builder(connetto_test_harness::catalog(ddl))
                 .with_deployment(deployment)
                 .with_caller(
-                    crate::materializer::CallerMappings::of::<String>(
+                    crate::materializer::CallerMappings::of(
                         READER,
                         connetto_core::KindRoles::defaults(),
                         connetto_core::auth::UnsetSettings::ALWAYS_BOUND,
@@ -14262,9 +14380,9 @@ mod tests {
         (terms, member_tables)
     }
 
-    /// A subject spanning two columns has no single column to watch.
+    /// An identity compared with two columns names no single value to watch.
     #[test]
-    fn a_membership_subject_of_two_columns_is_refused() {
+    fn an_identity_subject_of_two_columns_is_refused() {
         let subject = |column: &str| subql::term::TermSubjectColumn {
             column: column.to_owned(),
             kind: ScalarFamily::Uuid,
@@ -14287,7 +14405,7 @@ mod tests {
         );
         assert!(matches!(
             super::member_tables_of(&[term], &catalog),
-            Err(SubscribeRefusal::RowSubjects)
+            Err(SubscribeRefusal::WideIdentity)
         ));
     }
 
@@ -14491,45 +14609,40 @@ mod tests {
         assert_eq!(judged(&[1, 2, 3], &history), Resume::BeyondHistory);
     }
 
-    /// A membership table watched under the given caller kinds.
-    fn watched(identity: bool, subjects: bool) -> MemberTable {
+    /// A membership table whose `subjects` columns a term compares with the
+    /// identity, or with the held links.
+    fn watched(subjects: &[&str], identity: bool, links: bool) -> MemberTable {
         MemberTable {
-            table: "team_members".to_owned(),
-            subject: "member".to_owned(),
+            table: "grants".to_owned(),
+            subjects: subjects.iter().map(|column| (*column).to_owned()).collect(),
             identity,
-            subjects,
+            links,
         }
     }
 
-    /// One mirror serves a table two terms watch under different caller
-    /// kinds, because the mirror is keyed by table and opened once. Dropping
-    /// either reach would leave that kind's membership moves undelivered
-    /// with nothing reported.
     #[test]
-    fn a_table_watched_under_both_caller_kinds_mirrors_under_both() {
-        let predicate =
-            mirror_predicate(&watched(true, true), Some("caller"), Some("subjects"), ',')
-                .expect("both mappings are bound");
-        let (identity, set) = predicate.split_once(" OR ").expect("both reaches, joined");
-        assert_eq!(identity, "\"member\" = caller()");
-        assert!(
-            set.contains("subjects()") && set.contains("instr("),
-            "the set reach is the guarded search, got {set}"
+    fn a_link_mirror_compares_both_subject_columns_with_the_held_links() {
+        let links = watched(&["grantee_namespace_id", "grantee_id"], false, true);
+        assert_eq!(
+            mirror_predicate(&links, Some("caller"), None),
+            Err(MirrorGap::Links)
+        );
+        assert_eq!(
+            mirror_predicate(&links, None, Some("links")).expect("link mirror"),
+            super::subject_set_reach("links", "\"grantee_namespace_id\"", "\"grantee_id\"")
         );
     }
 
-    /// A term reading a set the deployment binds no function for is a
-    /// server-side defect, and it is named rather than mirrored as an
-    /// identity comparison that would admit the wrong rows.
     #[test]
-    fn a_set_term_without_its_mapping_names_the_gap() {
+    fn an_identity_mirror_requires_its_mapping() {
+        let member = watched(&["member"], true, false);
         assert_eq!(
-            mirror_predicate(&watched(false, true), Some("caller"), None, ','),
-            Err(MirrorGap::Subjects)
+            mirror_predicate(&member, None, Some("links")),
+            Err(MirrorGap::Identity)
         );
         assert_eq!(
-            mirror_predicate(&watched(true, false), None, Some("subjects"), ','),
-            Err(MirrorGap::Identity)
+            mirror_predicate(&member, Some("caller"), None).expect("identity mirror"),
+            "\"member\" = caller()"
         );
     }
 
@@ -14538,40 +14651,45 @@ mod tests {
         AuthContext::new(connetto_test_harness::ids::user(user))
     }
 
-    /// A caller is a set, so every key it holds is seeded beside the
-    /// identity. A membership row naming a key admits rows in the database,
-    /// and a seed that named the identity alone would admit fewer.
     #[test]
-    fn a_caller_is_its_identity_and_every_key_it_holds() {
-        let keys = [
-            CapabilitySubject::<String>::new("key:a"),
-            CapabilitySubject::<String>::new("key:b"),
-        ];
-        let subjects = caller_subjects(Some(&identity("alice")), &keys, ScalarFamily::String)
-            .expect("a text subject column takes any of them");
+    fn an_identity_term_keeps_its_scalar_seed() {
+        let terms = [caller_term(
+            subql::term::TermCaller::Identity,
+            &["owner"],
+            ScalarFamily::String,
+        )];
+        let subscriber = term_subscriber(Some(&identity("alice")), &terms).expect("identity seed");
         assert_eq!(
-            subjects,
-            vec![
-                PgValue::String(connetto_test_harness::ids::user("alice").to_string()),
-                PgValue::String("key:a".to_owned()),
-                PgValue::String("key:b".to_owned()),
-            ]
+            subscriber,
+            Some(PgValue::String(
+                connetto_test_harness::ids::user("alice").to_string()
+            ))
         );
     }
 
-    /// A key the subject column cannot hold refuses the registration. Dropping
-    /// it would register a subscription admitting fewer rows than the query
-    /// the caller sent returns, and no later membership change repairs that.
     #[test]
-    fn a_key_the_subject_column_cannot_hold_refuses_rather_than_being_dropped() {
-        let keys = [CapabilitySubject::<String>::new("key:a")];
-        let refusal = caller_subjects(
-            Some(&identity("0193c8e5-1111-7abc-8def-000000000000")),
-            &keys,
+    fn a_subject_set_term_is_refused_even_with_an_identity() {
+        for kind in [ScalarFamily::String, ScalarFamily::Uuid] {
+            let terms = [caller_term(
+                subql::term::TermCaller::Subjects,
+                &["link_id"],
+                kind,
+            )];
+            assert!(matches!(
+                term_subscriber(Some(&identity("alice")), &terms),
+                Err(SubscribeRefusal::SubjectSet)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_link_term_alone_states_no_subscriber_even_without_an_identity() {
+        let terms = [caller_term(
+            subql::term::TermCaller::Rows,
+            &["namespace_id", "id"],
             ScalarFamily::Uuid,
-        )
-        .expect_err("the identity reads as a uuid and the key cannot");
-        assert!(matches!(refusal, SubscribeRefusal::Mistyped), "{refusal}");
+        )];
+        assert_eq!(term_subscriber(None, &terms).expect("link seed"), None);
     }
 
     /// A term comparing `columns` of `kind` with `caller`.
@@ -14593,58 +14711,61 @@ mod tests {
         })
     }
 
-    /// One registration seeds its subjects at one kind, so a term comparing
-    /// them at another would admit nobody.
+    /// One registration seeds one subscriber, so identity terms comparing it
+    /// at two kinds would admit nobody under one of them.
     #[test]
-    fn terms_reading_one_side_at_two_kinds_are_refused() {
-        use super::{TermCaller, one_kind};
+    fn identity_terms_at_two_kinds_are_refused() {
+        use super::TermCaller;
 
         let terms = [
-            caller_term(TermCaller::Subjects, &["owner"], ScalarFamily::Uuid),
             caller_term(TermCaller::Identity, &["author"], ScalarFamily::Uuid),
-            caller_term(TermCaller::Subjects, &["key"], ScalarFamily::String),
+            caller_term(
+                TermCaller::Rows,
+                &["namespace_id", "id"],
+                ScalarFamily::Uuid,
+            ),
+            caller_term(TermCaller::Identity, &["owner"], ScalarFamily::String),
         ];
         assert!(matches!(
-            one_kind(&terms, TermCaller::Subjects),
+            term_subscriber(Some(&identity("alice")), &terms),
             Err(SubscribeRefusal::Mistyped)
         ));
-        assert_eq!(
-            one_kind(&terms, TermCaller::Identity).expect("one term reads the identity"),
-            ScalarFamily::Uuid
-        );
     }
 
-    /// A subject of several values, or one the request states as a row, has
-    /// no single value to seed, and a seed without it would admit nobody.
+    /// A link term is served by two UUID columns, the held links' fields, and
+    /// refused under any other shape rather than admitting nobody.
     #[test]
-    fn a_term_naming_its_caller_by_a_row_is_refused() {
-        use super::{TermCaller, one_kind, subject_column};
+    fn a_link_term_is_served_by_two_uuid_columns_only() {
+        use super::{SubjectColumns, TermCaller, subject_columns};
 
-        let term = |caller, columns: &[&str]| caller_term(caller, columns, ScalarFamily::Uuid);
-        for (caller, columns) in [
-            (TermCaller::Rows, &["namespace_id", "id"][..]),
-            (TermCaller::Rows, &["id"]),
-            (TermCaller::Subjects, &["namespace_id", "id"]),
-            (TermCaller::Identity, &[]),
+        let served = caller_term(
+            TermCaller::Rows,
+            &["namespace_id", "id"],
+            ScalarFamily::Uuid,
+        );
+        assert!(matches!(
+            subject_columns(&served),
+            Ok(SubjectColumns::Link([namespace, id]))
+                if namespace.column == "namespace_id" && id.column == "id"
+        ));
+        for (columns, kind) in [
+            (&["id"][..], ScalarFamily::Uuid),
+            (&["a", "b", "c"], ScalarFamily::Uuid),
+            (&["namespace_id", "id"], ScalarFamily::String),
         ] {
-            let term = term(caller, columns);
+            let term = caller_term(TermCaller::Rows, columns, kind);
             assert!(
-                matches!(subject_column(&term), Err(SubscribeRefusal::RowSubjects)),
-                "{term:?}"
-            );
-            assert!(
-                matches!(
-                    one_kind(core::slice::from_ref(&term), caller),
-                    Err(SubscribeRefusal::RowSubjects)
-                ),
+                matches!(subject_columns(&term), Err(SubscribeRefusal::Mistyped)),
                 "{term:?}"
             );
         }
-        let served = term(TermCaller::Subjects, &["owner"]);
-        assert_eq!(
-            subject_column(&served).expect("one column serves").column,
-            "owner"
-        );
+        for columns in [&[][..], &["namespace_id", "id"]] {
+            let term = caller_term(TermCaller::Identity, columns, ScalarFamily::Uuid);
+            assert!(
+                matches!(subject_columns(&term), Err(SubscribeRefusal::WideIdentity)),
+                "{term:?}"
+            );
+        }
     }
 
     /// A page's rows come from a byte budget divided by the width Postgres

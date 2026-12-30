@@ -1884,6 +1884,7 @@ dependencies = [
  "chrono",
  "connetto-core",
  "connetto-file-core",
+ "connetto-test-harness",
  "diesel",
  "diesel-async",
  "futures-util",

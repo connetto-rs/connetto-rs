@@ -135,8 +135,7 @@ async fn drive<A, O>(
     changes: impl IntoIterator<Item = Change>,
 ) -> Vec<PgChangeEvent>
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
-        + 'static,
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
     O: Oplog + 'static,
 {
@@ -169,7 +168,7 @@ async fn open_session<A>(
     resume: Option<Cursor>,
 ) -> (LoopbackTransport, tokio::task::JoinHandle<()>)
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,
@@ -189,7 +188,7 @@ where
     if let Some(cursor) = resume {
         handshake = handshake
             .with_cursor(cursor)
-            .with_cursor_subjects(core::iter::empty::<&str>());
+            .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
     }
     client
         .send_control(ControlMessage::Handshake(handshake))
@@ -726,7 +725,7 @@ async fn open_scripted_with(
             connetto_test_harness::ids::user(name)
         )))
         .with_cursor(resume)
-        .with_cursor_subjects(core::iter::empty::<&str>())
+        .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>())
         .with_resume_cursors(own.iter().map(|(label, cursor)| SubscriptionCursor {
             sub_id: (*label).to_owned(),
             cursor: cursor.clone(),
@@ -788,7 +787,7 @@ async fn scripted_with_auth<A>(
     (ChangeFeed, FeedTable),
 )
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,
@@ -1009,7 +1008,7 @@ async fn open_restarted_session(
             format!("user:{}", connetto_test_harness::ids::user("client-a")).to_owned(),
         ))
         .with_cursor(resume)
-        .with_cursor_subjects(core::iter::empty::<&str>());
+        .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
     client
         .send_control(ControlMessage::Handshake(handshake))
         .await
@@ -1333,7 +1332,7 @@ fn fenced_manager_with<A>(
     config: SessionConfig,
 ) -> Arc<FencedManager<A>>
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,
@@ -1362,7 +1361,7 @@ async fn open_fenced_session<A>(
     resume: Option<Cursor>,
 ) -> LoopbackTransport
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,
@@ -1381,7 +1380,7 @@ where
     if let Some(cursor) = resume {
         handshake = handshake
             .with_cursor(cursor)
-            .with_cursor_subjects(core::iter::empty::<&str>());
+            .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
     }
     client
         .send_control(ControlMessage::Handshake(handshake))

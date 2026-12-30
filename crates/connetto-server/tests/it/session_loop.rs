@@ -105,7 +105,7 @@ async fn expect_idle<T: Transport>(transport: &mut T) {
 async fn drive_cdc<S, A>(manager: &SessionManager<S, A, ConnettoDefaults>, event: PgChangeEvent)
 where
     S: SnapshotSource + 'static,
-    A: PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18> + 'static,
+    A: PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18> + 'static,
     A::Error: core::fmt::Display + connetto_server::FailedAuthorization,
 {
     manager

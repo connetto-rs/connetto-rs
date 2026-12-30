@@ -88,7 +88,7 @@ pub struct Handshake {
     pub resume_cursors: Vec<SubscriptionCursor>,
     /// Completed subject coverage for `last_cursor`, or `None` while unknown or unfinished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor_subjects: Option<Vec<String>>,
+    pub cursor_subjects: Option<Vec<crate::auth::ShareLinkKey>>,
     /// Membership tables whose snapshots completed on the replica, by catalog name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub completed_memberships: Vec<String>,
@@ -178,11 +178,11 @@ impl Handshake {
     #[must_use]
     pub fn with_cursor_subjects(
         mut self,
-        subjects: impl IntoIterator<Item = impl Into<String>>,
+        subjects: impl IntoIterator<Item = crate::auth::ShareLinkKey>,
     ) -> Self {
         self.cursor_subjects
             .get_or_insert_with(Vec::new)
-            .extend(subjects.into_iter().map(Into::into));
+            .extend(subjects);
         self
     }
 

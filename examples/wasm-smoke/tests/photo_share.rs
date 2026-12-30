@@ -1,10 +1,4 @@
-//! A tab whose rights come from a share key, through the real DB worker.
-//!
-//! The row the stack seeded is owned by the key's own rendering, so nothing
-//! about the signed-in user reaches it. Seeing it exercises the membership arm
-//! of `photos_p` at both ends at once: the server admits the row by splitting
-//! the setting it binds, and the replica admits it by searching the string its
-//! translated policy reads from the registered function.
+//! A tab reads a photo through a core share-link grant at both server and replica.
 
 #![cfg(target_arch = "wasm32")]
 
@@ -40,12 +34,15 @@ impl connetto_client::LiveSpec for PhotosById {
         T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
         T::Error: core::fmt::Display,
     {
-        photos::table.order(photos::id).select(Photo::as_select())
+        photos::table
+            .order((photos::namespace_id, photos::id))
+            .select(Photo::as_select())
     }
 }
 
 diesel::table! {
-    photos (id) {
+    photos (namespace_id, id) {
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
         owner_id -> rosetta_uuid::sql_types::Uuid,
@@ -58,6 +55,7 @@ diesel::table! {
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
+    namespace_id: rosetta_uuid::Uuid,
     id: rosetta_uuid::Uuid,
     order_id: rosetta_uuid::Uuid,
     owner_id: rosetta_uuid::Uuid,
@@ -85,19 +83,67 @@ async fn connect_tab(client_id: &str) -> ConnettoConnection<MessageTransport<Bro
         .expect("tab connect through the wire channel")
 }
 
+#[wasm_bindgen_test]
+async fn a_bearer_without_a_session_sees_the_same_shared_photo() {
+    let (grant, subject, shared) = connetto_wasm_smoke::fetch_share()
+        .await
+        .expect("the browser stack serves its shared photo");
+    let subject = connetto_core::CapabilitySubject::new(subject);
+    for key in [None, Some((connetto_client::Grant::new(grant), subject))] {
+        let holds_key = key.is_some();
+        let builder = ClientBuilder::new(demo_schema(), build::server()).with_share_keys(key);
+        let mut connection = builder
+            .connect_driven()
+            .await
+            .expect("an anonymous caller connects");
+        for (subscription, query) in [
+            ("anonymous-share-resources", "SELECT * FROM resources"),
+            ("anonymous-share-links", "SELECT * FROM share_links"),
+            ("anonymous-share-grants", "SELECT * FROM grants"),
+            ("anonymous-share-photos", "SELECT * FROM photos"),
+        ] {
+            connection
+                .subscribe(subscription, query)
+                .await
+                .expect("anonymous photo dependency subscribes");
+            harness::pump_until(&mut connection, |event| {
+                matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == subscription)
+            })
+            .await;
+        }
+        let (client, pump) = ConnettoClient::with_pump(connection);
+        let (finished, pumped) = oneshot::channel::<()>();
+        spawn_local(async move {
+            pump.await;
+            let _ = finished.send(());
+        });
+        let live: LiveQuery<Photo> = client
+            .live(PhotosById, connetto_client::Lifetime::Element)
+            .await
+            .expect("anonymous photo live query");
+        assert_eq!(
+            live.rows()
+                .iter()
+                .any(|photo| (photo.namespace_id, photo.id) == shared),
+            holds_key,
+            "only the anonymous bearer sees the shared photo"
+        );
+        drop(live);
+        drop(client);
+        let _ = pumped.await;
+    }
+}
+
 /// A caller holding only a share key sees the row that key owns, and the same
 /// caller without the key does not.
 ///
-/// The row is owned by the key's own rendering, so the signed-in identity
-/// reaches it by no route at all. Presence rather than exclusivity is what is
-/// asserted, because the demo identity owns photos other suites wrote against
-/// the same deployment, and those are its own rows by the identity arm.
+/// A held link admits the seeded photo while the signed-in identity alone cannot.
 #[wasm_bindgen_test]
-async fn a_key_holder_sees_the_row_its_key_owns() {
+async fn a_link_holder_sees_the_photo_granted_to_its_link() {
     harness::relay_worker_breadcrumbs();
     common::play_the_tab();
 
-    let (_grant, subject, shared) = connetto_wasm_smoke::fetch_share()
+    let (_grant, _subject, shared) = connetto_wasm_smoke::fetch_share()
         .await
         .expect("the browser stack serves the share key it minted");
 
@@ -110,14 +156,21 @@ async fn a_key_holder_sees_the_row_its_key_owns() {
     let client_id = rosetta_uuid::Uuid::new_v4().to_string();
     let _tab_lock = locks::hold_lock(&locks::tab_lock_name(&client_id)).await;
     let mut conn = connect_tab(&client_id).await;
-    conn.subscribe("photo-share-photos", "SELECT * FROM photos")
-        .await
-        .expect("photo subscribe");
-    harness::pump_until(&mut conn, |event| {
-        matches!(event, ClientEvent::SnapshotEnd { .. })
-    })
-    .await;
-
+    for (subscription, query) in [
+        ("photo-share-resources", "SELECT * FROM resources"),
+        ("photo-share-links", "SELECT * FROM share_links"),
+        ("photo-share-grants", "SELECT * FROM grants"),
+        ("photo-share-photos", "SELECT * FROM photos"),
+    ] {
+        conn.subscribe(subscription, query)
+            .await
+            .expect("photo subscribe");
+        harness::pump_until(
+            &mut conn,
+            |event| matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == subscription),
+        )
+        .await;
+    }
     let (client, pump) = ConnettoClient::with_pump(conn);
     let (pump_done_tx, pump_done) = oneshot::channel::<()>();
     spawn_local(async move {
@@ -132,14 +185,9 @@ async fn a_key_holder_sees_the_row_its_key_owns() {
     let held = live
         .rows()
         .iter()
-        .find(|row| row.id.to_string() == shared)
+        .find(|row| (row.namespace_id, row.id) == shared)
         .cloned()
-        .expect("the key's holder sees the row its key owns");
-    assert_eq!(
-        held.owner_id.to_string(),
-        subject,
-        "the row is owned by the key itself, not by the signed-in user"
-    );
+        .expect("the link holder sees its granted photo");
     assert_ne!(
         held.owner_id, identity,
         "nothing about the identity reaches this row"
@@ -179,8 +227,8 @@ async fn a_key_holder_sees_the_row_its_key_owns() {
         !bare_live
             .rows()
             .iter()
-            .any(|row| row.id.to_string() == shared),
-        "a caller holding no key does not see the row the key owns"
+            .any(|row| (row.namespace_id, row.id) == shared),
+        "a caller holding no link does not see the shared photo"
     );
 
     drop(bare_live);

@@ -38,12 +38,15 @@ impl connetto_client::LiveSpec for PhotosById {
         T: connetto_core::Transport + connetto_core::traits::MaybeSend + 'static,
         T::Error: core::fmt::Display,
     {
-        photos::table.order(photos::id).select(Photo::as_select())
+        photos::table
+            .order((photos::namespace_id, photos::id))
+            .select(Photo::as_select())
     }
 }
 
 diesel::table! {
-    photos (id) {
+    photos (namespace_id, id) {
+        namespace_id -> rosetta_uuid::sql_types::Uuid,
         id -> rosetta_uuid::sql_types::Uuid,
         order_id -> rosetta_uuid::sql_types::Uuid,
         owner_id -> rosetta_uuid::sql_types::Uuid,
@@ -56,6 +59,7 @@ diesel::table! {
 #[diesel(table_name = photos)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct Photo {
+    namespace_id: rosetta_uuid::Uuid,
     id: rosetta_uuid::Uuid,
     order_id: rosetta_uuid::Uuid,
     owner_id: rosetta_uuid::Uuid,
@@ -133,7 +137,7 @@ async fn connect_tab(
     harness::stage("tab announced");
     let mut transport = MessageTransport::<BroadcastChannel>::new(&wire).expect("wire channel");
     let content = TabContent::new(&mut transport);
-    let conn = ClientBuilder::new(
+    let mut conn = ClientBuilder::new(
         demo_schema().acting_as(kind).relay_mirror(),
         Once::new(transport),
     )
@@ -142,6 +146,20 @@ async fn connect_tab(
     .await
     .expect("tab connect through the wire channel");
     harness::stage("tab connected");
+    for (subscription, query) in [
+        ("photo-users", "SELECT * FROM users"),
+        ("photo-resources", "SELECT * FROM resources"),
+        ("photo-user-grants", "SELECT * FROM user_grants"),
+    ] {
+        conn.subscribe(subscription, query)
+            .await
+            .expect("photo inputs");
+        harness::pump_until(
+            &mut conn,
+            |event| matches!(event, ClientEvent::SnapshotEnd { sub_id } if sub_id == subscription),
+        )
+        .await;
+    }
     (content, conn)
 }
 fn load_photos<T>(conn: &mut ConnettoConnection<T>) -> Vec<Photo>
@@ -149,7 +167,7 @@ where
     T: connetto_core::Transport,
 {
     photos::table
-        .order(photos::id)
+        .order((photos::namespace_id, photos::id))
         .select(Photo::as_select())
         .load(conn.conn())
         .expect("local read")
@@ -159,6 +177,61 @@ where
 async fn an_offline_photo_replays_on_connect_and_flips_available() {
     harness::relay_worker_breadcrumbs();
     common::play_the_tab();
+    let (warm_worker, warm_boot) = connetto_web::workers::spawn_db_worker(
+        &harness::glue_url(),
+        &connetto_web::workers::WorkerBootstrap::GeneratedCalling(
+            "db_worker_photo_boot()".to_owned(),
+        ),
+    )
+    .expect("spawn the photo cache worker");
+    await_db_worker_ready(&[warm_boot])
+        .await
+        .expect("photo cache worker ready");
+    let (_, account) = common::mint_session().await;
+    let warm_identity = format!("photo-cache-{}", rosetta_uuid::Uuid::new_v4());
+    let warm_lock = locks::hold_lock(&locks::tab_lock_name(&warm_identity)).await;
+    let (_, warm_connection) = connect_tab(&warm_identity).await;
+    let (warm_client, warm_pump) = ConnettoClient::with_pump(warm_connection);
+    let (warm_done, warm_finished) = oneshot::channel();
+    spawn_local(async move {
+        warm_pump.await;
+        let _ = warm_done.send(());
+    });
+    let mut projects = warm_client
+        .live(
+            connetto_demo_support::PhotoProjects,
+            connetto_client::Lifetime::App,
+        )
+        .await
+        .expect("photo project subscription");
+    let mut accounts = warm_client
+        .live(
+            connetto_demo_support::PhotoAccounts,
+            connetto_client::Lifetime::App,
+        )
+        .await
+        .expect("photo account subscription");
+    let cached = async {
+        while !projects.rows().iter().any(|project| project.1 == account) {
+            projects.changed().await.expect("photo project snapshot");
+        }
+        while !accounts.rows().iter().any(|person| person.0 == account) {
+            accounts.changed().await.expect("photo account snapshot");
+        }
+    };
+    let deadline = connetto_wasm_smoke::workers::sleep(core::time::Duration::from_secs(30));
+    match futures_util::future::select(Box::pin(cached), Box::pin(deadline)).await {
+        futures_util::future::Either::Left(_) => {}
+        futures_util::future::Either::Right(_) => {
+            panic!("photo inputs were not cached before disconnect")
+        }
+    }
+    drop(projects);
+    drop(accounts);
+    drop(warm_client);
+    warm_finished.await.expect("photo cache pump exited");
+    drop(warm_lock);
+    warm_worker.terminate();
     let (worker, boot) = spawn_offline_photo_worker(&harness::glue_url());
     await_db_worker_ready(&[boot])
         .await
@@ -210,7 +283,9 @@ async fn an_offline_photo_replays_on_connect_and_flips_available() {
         if let Some(photo) = live
             .rows()
             .iter()
-            .find(|photo| photo.id == photo_id && photo.content_state.is_none())
+            .find(|photo| {
+                (photo.namespace_id, photo.id) == photo_id && photo.content_state.is_none()
+            })
             .cloned()
         {
             break photo;
@@ -237,7 +312,7 @@ async fn an_offline_photo_replays_on_connect_and_flips_available() {
     assert!(
         !load_photos(&mut server)
             .iter()
-            .any(|photo| photo.id == photo_id),
+            .any(|photo| (photo.namespace_id, photo.id) == photo_id),
         "the server must not see the offline photo before connect"
     );
     harness::stage("server still empty");
@@ -250,7 +325,8 @@ async fn an_offline_photo_replays_on_connect_and_flips_available() {
             .rows()
             .iter()
             .find(|photo| {
-                photo.id == photo_id && photo.content_state.as_deref() == Some("available")
+                (photo.namespace_id, photo.id) == photo_id
+                    && photo.content_state.as_deref() == Some("available")
             })
             .cloned()
         {

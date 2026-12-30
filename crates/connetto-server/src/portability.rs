@@ -913,7 +913,7 @@ impl PortabilityState {
         rows: mpsc::Sender<Batch>,
     ) -> Result<Read, DataRequestError> {
         let session_id = session.unwrap_or_else(|| SessionId::from_uuid(uuid::Uuid::nil()));
-        let mut caller = Principal::<String>::unidentified(session_id);
+        let mut caller = Principal::unidentified(session_id);
         let accepted = caller.accept(Subject::Identity(VerifiedSession {
             context: AuthContext::new(*person),
             session_id,

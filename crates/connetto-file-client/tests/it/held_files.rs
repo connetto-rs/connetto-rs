@@ -215,7 +215,6 @@ type Manager = SessionManager<
     ConnettoDefaults,
     PgReadConnector,
     InMemoryOplog,
-    String,
     Signer,
 >;
 

@@ -58,7 +58,7 @@ async fn connect<T: Transport + Send + 'static>(
     if let Some(cursor) = resume {
         handshake = handshake
             .with_cursor(cursor)
-            .with_cursor_subjects(core::iter::empty::<&str>());
+            .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>());
     }
     client
         .send_control(ControlMessage::Handshake(handshake))

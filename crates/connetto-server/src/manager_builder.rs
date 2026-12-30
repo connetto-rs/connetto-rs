@@ -37,7 +37,7 @@ use crate::write_target::PgWriteTarget;
 pub struct ManagerBuilder<Snap, Auth, D, C, O, S>
 where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
+    Auth: PolicyReach<Watcher = Watcher, Version = Pg18>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -64,7 +64,7 @@ where
 impl<Snap, Auth, D, C> ManagerBuilder<Snap, Auth, D, C, InMemoryOplog, NoSigner>
 where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
+    Auth: PolicyReach<Watcher = Watcher, Version = Pg18>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -103,7 +103,7 @@ where
 impl<Snap, Auth, D, C, O, S> ManagerBuilder<Snap, Auth, D, C, O, S>
 where
     Snap: SnapshotSource,
-    Auth: PolicyReach<Watcher = Watcher<String>, Version = Pg18>,
+    Auth: PolicyReach<Watcher = Watcher, Version = Pg18>,
     D: ConnettoSchema,
     C: ReadConnector,
     C::Error: FailedRead,
@@ -254,7 +254,7 @@ where
     /// manager's weak handle and so needs the manager shareable across
     /// threads, and the session close path's, which the watch reaches.
     #[must_use]
-    pub fn build(self) -> Arc<crate::session::ConnettoManager<Snap, Auth, D, C, O, S>>
+    pub fn build(self) -> Arc<crate::session::SessionManager<Snap, Auth, D, C, O, S>>
     where
         Snap: 'static,
         Auth: 'static,
@@ -262,7 +262,7 @@ where
         C: 'static,
         O: 'static,
         S: 'static,
-        crate::session::ConnettoManager<Snap, Auth, D, C, O, S>: Send + Sync,
+        crate::session::SessionManager<Snap, Auth, D, C, O, S>: Send + Sync,
     {
         let guard = self
             .guard

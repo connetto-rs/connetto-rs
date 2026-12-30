@@ -104,7 +104,7 @@ struct DenyAuth;
 wide_policy_reach!(DenyAuth, [0]);
 
 impl VisibilityPolicy for DenyAuth {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = Infallible;
     type Version = Pg18;
 

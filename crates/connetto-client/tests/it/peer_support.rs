@@ -147,8 +147,10 @@ async fn receiver_built(
     ));
     let mut builder = ClientBuilder::new(schema, support::Once::new(script.clone()));
     if let Some((grant, subject)) = key {
-        builder = builder
-            .with_share_keys([(Grant::new(grant), CapabilitySubject::<String>::new(subject))]);
+        builder = builder.with_share_keys([(
+            Grant::new(grant),
+            CapabilitySubject::new(connetto_core::test_support::share_link(subject)),
+        )]);
     }
     let conn = builder
         .signed_in(support::held("r77"))

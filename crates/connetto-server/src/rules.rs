@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use connetto_core::auth::{CapabilityKey, KindRoles, UnsetSettings};
+use connetto_core::auth::{KindRoles, UnsetSettings};
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use sha2::{Digest, Sha256};
@@ -58,14 +58,14 @@ impl Rules {
     ///
     /// # Errors
     /// Returns a catalog refusal.
-    pub fn of<Key: CapabilityKey>(
+    pub fn of(
         catalog: Arc<PgDieselDatabase>,
         declared: Arc<PgDieselDatabase>,
         reader_role: &str,
         kind_roles: &KindRoles,
         unset: UnsetSettings,
     ) -> Result<Self, SetupError> {
-        let deployment = connetto_translate::deployment::<Key>(reader_role, kind_roles, unset)
+        let deployment = connetto_translate::deployment(reader_role, kind_roles, unset)
             .map_err(|error| SetupError::Catalog(error.to_string()))?;
         warn_outside_policies(&declared, kind_roles);
         Ok(Self {
@@ -424,7 +424,7 @@ mod tests {
             CallerKind::Bot,
             KindRoles::defaults().role(CallerKind::Authenticated),
         );
-        let refused = super::Rules::of::<String>(
+        let refused = super::Rules::of(
             std::sync::Arc::clone(&catalog),
             catalog,
             "reader",

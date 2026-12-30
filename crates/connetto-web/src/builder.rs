@@ -18,7 +18,7 @@ use connetto_client::{
     ClientBuilder, ClientError, ConnettoClient, ConnettoConnection, FirstThen, Grant,
     ReconnectPolicy, Snapshot,
 };
-use connetto_core::auth::{CapabilityKey, CapabilitySubject};
+use connetto_core::auth::CapabilitySubject;
 use connetto_file_client::BrowserHttp;
 
 use crate::content::TabContent;
@@ -176,9 +176,9 @@ impl WebClientBuilder {
 
     /// Present the share keys the build holds, each beside the subject it
     /// renders as, whether or not anyone is signed in.
-    pub fn with_share_keys<K: CapabilityKey>(
+    pub fn with_share_keys(
         mut self,
-        keys: impl IntoIterator<Item = (Grant, CapabilitySubject<K>)>,
+        keys: impl IntoIterator<Item = (Grant, CapabilitySubject)>,
     ) -> Self {
         self.build.core = self.build.core.with_share_keys(keys);
         self

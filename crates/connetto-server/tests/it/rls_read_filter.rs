@@ -91,7 +91,7 @@ diesel::table! {
 /// The shipped policy over the catalog, with the context that states each caller to it.
 struct Judge {
     rules: Rules,
-    auth: Authorization<String>,
+    auth: Authorization,
     watchers: WatcherContext,
 }
 

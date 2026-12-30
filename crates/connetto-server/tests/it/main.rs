@@ -311,6 +311,7 @@ mod share_key_clock;
 mod share_key_reach;
 mod share_key_terms;
 mod share_keys;
+mod share_link_fixture;
 
 mod slot_watch;
 

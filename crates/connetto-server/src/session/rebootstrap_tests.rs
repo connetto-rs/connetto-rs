@@ -11,7 +11,11 @@ use connetto_core::messages::{
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
+use connetto_test_harness::fanout::{SHARE_KEY, SHARE_KEY_A, SHARE_KEY_B, paper_resource};
+use connetto_test_harness::share_links::ShareFixture;
 use connetto_test_harness::{Fixture, pool_for, with_user};
+use diesel::ExpressionMethods;
+use diesel_async::RunQueryDsl;
 use tokio::sync::mpsc;
 
 use super::tests::SessionPolicy;
@@ -30,7 +34,15 @@ const LABEL: &str = "statistic";
 const CALLER: &str = "rebootstrap-caller";
 type Manager =
     Arc<SessionManager<PgSnapshotSource, SessionPolicy, ConnettoDefaults, PgReadConnector>>;
-type State = SessionState<String>;
+type State = SessionState;
+
+diesel::table! {
+    notes (id) {
+        id -> Integer,
+        owner -> Nullable<Text>,
+        amount -> Nullable<BigInt>,
+    }
+}
 
 pub(super) async fn manager(fixture: &Fixture) -> Manager {
     manager_for(fixture, TierLimits::anonymous(), None).await
@@ -48,13 +60,59 @@ async fn manager_for(
             DDL,
             "CREATE ROLE rebootstrap_reader LOGIN PASSWORD 'rebootstrap_reader'",
             "GRANT USAGE ON SCHEMA public TO rebootstrap_reader",
-            "GRANT SELECT ON notes TO rebootstrap_reader",
+            "GRANT SELECT ON notes TO rebootstrap_reader, anon, authenticated",
+            "GRANT anon, authenticated TO rebootstrap_reader",
             "CREATE POLICY notes_p ON notes USING \
-             (owner = ANY(string_to_array(current_setting('app.subjects', true), ',')))",
-            "INSERT INTO notes VALUES (1, 'key:a', 4), (2, 'key:a', 6), \
-             (3, 'key:b', 30), (4, 'key:c', 40)",
+             (owner IN (SELECT id::text FROM authz.residual_read_resources('reader', true) \
+             WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid))",
         ])
         .await;
+    let shares = ShareFixture::new(connetto_test_harness::ids::user("share-owner"));
+    shares.seed(fixture.admin()).await;
+    for (number, token) in [(1, SHARE_KEY_A), (2, SHARE_KEY_B), (3, SHARE_KEY)] {
+        let link = serde_json::from_str(token).expect("share link");
+        shares.link(fixture.admin(), link).await;
+        shares
+            .resource(fixture.admin(), paper_resource(number))
+            .await;
+        shares
+            .grant(
+                fixture.admin(),
+                paper_resource(number),
+                link,
+                connetto_schema::authz_role::Role::Reader,
+            )
+            .await;
+    }
+    {
+        let mut connection = fixture.admin().get().await.expect("admin connection");
+        diesel::insert_into(notes::table)
+            .values(&[
+                (
+                    notes::id.eq(1),
+                    notes::owner.eq(paper_resource(1).to_string()),
+                    notes::amount.eq(4_i64),
+                ),
+                (
+                    notes::id.eq(2),
+                    notes::owner.eq(paper_resource(1).to_string()),
+                    notes::amount.eq(6_i64),
+                ),
+                (
+                    notes::id.eq(3),
+                    notes::owner.eq(paper_resource(2).to_string()),
+                    notes::amount.eq(30_i64),
+                ),
+                (
+                    notes::id.eq(4),
+                    notes::owner.eq(paper_resource(3).to_string()),
+                    notes::amount.eq(40_i64),
+                ),
+            ])
+            .execute(&mut connection)
+            .await
+            .expect("seed shared notes");
+    }
     let reader = pool_for(&with_user(
         fixture.admin_url(),
         "rebootstrap_reader",
@@ -70,14 +128,16 @@ async fn manager_for(
     ManagerBuilder::new(
         materializer,
         PgSnapshotSource::new(reader.clone(), connetto_test_harness::catalog(DDL))
-            .expect("snapshot source"),
+            .expect("snapshot source")
+            .with_kind_roles(connetto_core::KindRoles::defaults().clone()),
         policy,
         Arc::new(TestGrantChecker),
         PgReadConnector::with_session_setup(reader),
         pg_write_target::<ConnettoDefaults>(
             fixture.admin().clone(),
             connetto_test_harness::catalog(DDL),
-        ),
+        )
+        .with_kind_roles(connetto_core::KindRoles::defaults().clone()),
     )
     .with_guard(Arc::new(RequestGuard::new(
         ThrottleConfig::default().with_anonymous(reads),
@@ -90,7 +150,9 @@ fn state() -> State {
     let (outbound, receiver) = super::outbound_channel(u64::MAX);
     let session_id = SessionId::from_token_hash("rebootstrap-owner");
     let principal =
-        Principal::unidentified(session_id).with_capabilities([CapabilitySubject::new("key:a")]);
+        Principal::unidentified(session_id).with_capabilities([CapabilitySubject::new(
+            serde_json::from_str(SHARE_KEY_A).expect("share link"),
+        )]);
     SessionState {
         credits: 64,
         pending: VecDeque::new(),
@@ -122,6 +184,7 @@ fn state() -> State {
         completed_memberships: BTreeSet::new(),
         schema_major: None,
         key_expiry: BTreeMap::new(),
+        token_expiry: BTreeMap::new(),
         closing: false,
         enrol_challenge: None,
         courier: None,
@@ -226,9 +289,9 @@ async fn answer(client: &mut LoopbackTransport, expected: SqliteValue) {
 }
 
 async fn swap(manager: &Manager, state: &mut State, key: &str) {
-    let next = state
-        .principal
-        .with_capabilities([CapabilitySubject::new(key)]);
+    let next = state.principal.with_capabilities([CapabilitySubject::new(
+        serde_json::from_str(key).expect("share link"),
+    )]);
     let reached = manager.reached_by_keys(state);
     manager.swap_keys(state, next, reached, None).await;
 }
@@ -293,7 +356,7 @@ async fn a_queued_rebootstrap_cannot_resurrect_an_unsubscribed_label() {
     .await;
     columns(&mut client).await;
     answer(&mut client, SqliteValue::Integer(2)).await;
-    swap(&manager, &mut state, "key:b").await;
+    swap(&manager, &mut state, SHARE_KEY_B).await;
     let job = queued(&mut state.outbound_rx).await;
     unsubscribe(&manager, &mut server, &mut state).await;
     assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
@@ -314,7 +377,7 @@ async fn a_queued_rebootstrap_cannot_replace_a_new_subscription_using_the_label(
     .await;
     columns(&mut client).await;
     answer(&mut client, SqliteValue::Integer(2)).await;
-    swap(&manager, &mut state, "key:b").await;
+    swap(&manager, &mut state, SHARE_KEY_B).await;
     let job = queued(&mut state.outbound_rx).await;
     unsubscribe(&manager, &mut server, &mut state).await;
     subscribe_scalar(
@@ -327,7 +390,7 @@ async fn a_queued_rebootstrap_cannot_replace_a_new_subscription_using_the_label(
     columns(&mut client).await;
     answer(&mut client, SqliteValue::Text("30".to_owned())).await;
     assert_no_job_output(&manager, &mut server, &mut client, &mut state, job).await;
-    swap(&manager, &mut state, "key:c").await;
+    swap(&manager, &mut state, SHARE_KEY).await;
     let job = queued(&mut state.outbound_rx).await;
     assert!(
         manager
@@ -358,9 +421,9 @@ async fn repeated_key_changes_replace_a_pending_statistic_once_under_the_current
     .await;
     columns(&mut client).await;
     answer(&mut client, SqliteValue::Text("10".to_owned())).await;
-    swap(&manager, &mut state, "key:b").await;
+    swap(&manager, &mut state, SHARE_KEY_B).await;
     let first = queued(&mut state.outbound_rx).await;
-    swap(&manager, &mut state, "key:c").await;
+    swap(&manager, &mut state, SHARE_KEY).await;
     assert!(
         manager
             .handle_outbound(&mut server, first, &mut state)
@@ -394,10 +457,10 @@ async fn a_failed_rebootstrap_releases_its_label_for_a_new_subscription() {
     .await;
     columns(&mut client).await;
     answer(&mut client, SqliteValue::Integer(2)).await;
-    swap(&manager, &mut state, "key:b").await;
+    swap(&manager, &mut state, SHARE_KEY_B).await;
     let job = queued(&mut state.outbound_rx).await;
     fixture
-        .exec("REVOKE SELECT ON notes FROM rebootstrap_reader")
+        .exec("REVOKE SELECT ON notes FROM rebootstrap_reader, anon, authenticated")
         .await;
     assert!(
         manager
@@ -411,7 +474,7 @@ async fn a_failed_rebootstrap_releases_its_label_for_a_new_subscription() {
     assert_eq!(refusal.related_to.as_deref(), Some(LABEL));
     assert_eq!(refusal.detail, SUBSCRIPTION_REFUSED);
     fixture
-        .exec("GRANT SELECT ON notes TO rebootstrap_reader")
+        .exec("GRANT SELECT ON notes TO rebootstrap_reader, anon, authenticated")
         .await;
     subscribe_scalar(
         &manager,
@@ -479,7 +542,7 @@ async fn a_queued_row_resend_cannot_replace_a_new_subscription_using_the_label()
     let (mut server, mut client) = loopback();
     subscribe(&manager, &mut server, &mut state, "SELECT * FROM notes").await;
     row_snapshot(&mut client).await;
-    swap(&manager, &mut state, "key:b").await;
+    swap(&manager, &mut state, SHARE_KEY_B).await;
     let job = tokio::time::timeout(Duration::from_secs(10), state.outbound_rx.recv())
         .await
         .expect("a queued resend")
@@ -655,15 +718,25 @@ async fn a_queued_answer_cannot_reach_a_new_statistic_using_the_label() {
     .await;
     columns(&mut client).await;
     answer(&mut client, SqliteValue::Integer(2)).await;
-    fixture
-        .exec("INSERT INTO notes VALUES (5, 'key:a', 50)")
-        .await;
+    {
+        let mut connection = fixture.admin().get().await.expect("admin connection");
+        diesel::insert_into(notes::table)
+            .values((
+                notes::id.eq(5),
+                notes::owner.eq(paper_resource(1).to_string()),
+                notes::amount.eq(50_i64),
+            ))
+            .execute(&mut connection)
+            .await
+            .expect("insert note");
+    }
+    let owner = paper_resource(1).to_string();
     let mut feed = connetto_test_harness::change_feed::ChangeFeed::default();
     let notes = feed.table("notes", &["id"]);
     manager
         .dispatch_event(&feed.one(notes.insert(&[
             ("id", "5"),
-            ("owner", "key:a"),
+            ("owner", owner.as_str()),
             ("amount", "50"),
         ])))
         .await

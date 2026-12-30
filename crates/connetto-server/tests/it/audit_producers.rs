@@ -77,7 +77,7 @@ async fn service_with(
 /// The session a minted access token names.
 fn session_of(authority: &TokenAuthority, access_token: &str) -> connetto_core::SessionId {
     let Subject::Identity(verified) = authority
-        .check_grant::<String>(&Grant::new(access_token))
+        .check_grant(&Grant::new(access_token))
         .expect("verify")
         .subject
     else {

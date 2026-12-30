@@ -383,9 +383,9 @@ impl std::error::Error for GrantRefused {}
 /// A grant that checked out, with the `exp` claim in unix seconds, or
 /// `None` when the authority knows none.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckedGrant<Key = String> {
+pub struct CheckedGrant {
     /// The subject the grant names.
-    pub subject: Subject<Key>,
+    pub subject: Subject,
     /// When the grant dies, in unix seconds.
     pub expires_at: Option<u64>,
 }
@@ -395,8 +395,8 @@ pub struct CheckedGrant<Key = String> {
 /// A trait object cannot carry an `async fn` directly, so checking returns an
 /// explicitly boxed `Send` future. Checking fires once per grant per connection
 /// off any hot path, so the box allocation is irrelevant.
-pub type GrantCheckFuture<'a, Key = String> =
-    core::pin::Pin<Box<dyn Future<Output = Result<CheckedGrant<Key>, GrantRefused>> + Send + 'a>>;
+pub type GrantCheckFuture<'a> =
+    core::pin::Pin<Box<dyn Future<Output = Result<CheckedGrant, GrantRefused>> + Send + 'a>>;
 
 /// A resume blob could not be minted or was not one this server signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,14 +460,14 @@ pub struct ResumeCredential {
 /// which run this is, and `Handshake` carries them in separate fields.
 ///
 /// It is held as a runtime trait object on the server
-/// (`Arc<dyn HandshakeAuthority<Key>>`) rather than a generic type parameter,
+/// (`Arc<dyn HandshakeAuthority>`) rather than a generic type parameter,
 /// because none of this is on a hot path so static dispatch buys nothing, and a
 /// trait object keeps the server's public type signature stable no matter how a
 /// deployment configures identity.
 ///
 /// The authority that checks a login grant's liveness answers the same
 /// question for the rest of the run, through [`SessionLiveness`].
-pub trait HandshakeAuthority<Key = String>: SessionLiveness {
+pub trait HandshakeAuthority: SessionLiveness {
     /// Check one grant and resolve the [`Subject`] it names, or refuse it.
     ///
     /// This half is the generalization of the old single-credential verifier,
@@ -494,7 +494,7 @@ pub trait HandshakeAuthority<Key = String>: SessionLiveness {
     ///
     /// [`GrantRefused`] when the grant does not check out. A refusal never
     /// reaches the client.
-    fn check_grant<'a>(&'a self, grant: &'a Grant) -> GrantCheckFuture<'a, Key>;
+    fn check_grant<'a>(&'a self, grant: &'a Grant) -> GrantCheckFuture<'a>;
 
     /// Mint the resume blob naming `session_id`, for a caller with no identity
     /// to present on its next connection.

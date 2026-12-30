@@ -2,5 +2,6 @@
 
 mod boot_refusals;
 mod e2e;
+mod photo_share;
 mod restore;
 mod users;

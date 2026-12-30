@@ -11,7 +11,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use connetto_core::auth::CapabilityKey;
 use connetto_core::auth::CapabilitySubject;
 use connetto_core::messages::Grant;
 #[cfg(feature = "native-auth")]

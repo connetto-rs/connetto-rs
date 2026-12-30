@@ -63,7 +63,7 @@ pub(super) async fn wave_client<A>(
     resume: Cursor,
 ) -> WaveClient
 where
-    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher<String>, Version = Pg18>
+    A: subql::visibility::PolicyReach<Watcher = connetto_server::Watcher, Version = Pg18>
         + Send
         + Sync
         + 'static,
@@ -104,7 +104,7 @@ where
                     connetto_test_harness::ids::user(name)
                 )))
                 .with_cursor(resume)
-                .with_cursor_subjects(core::iter::empty::<&str>()),
+                .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>()),
         ))
         .await
         .expect("send handshake");
@@ -206,7 +206,7 @@ wide_policy_reach!(SelectiveOutage, crate::served_tables(PG_DDL));
 wide_policy_reach!(PermanentRefusal, crate::served_tables(PG_DDL));
 
 impl VisibilityPolicy for OutageAuth {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = io::Error;
     type Version = Pg18;
 
@@ -265,7 +265,7 @@ struct SelectiveOutage {
 }
 
 impl VisibilityPolicy for SelectiveOutage {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = io::Error;
     type Version = Pg18;
 
@@ -332,7 +332,7 @@ struct PermanentRefusal {
 }
 
 impl VisibilityPolicy for PermanentRefusal {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = crate::auth_retry::PolicyRefusal;
     type Version = Pg18;
 

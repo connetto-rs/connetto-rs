@@ -155,9 +155,9 @@ async fn a_read_ticket_ends_with_its_login_session() {
 
 #[tokio::test]
 async fn a_ticket_minted_with_no_login_is_never_asked_about() {
-    const SUBJECT: &str = "key:k1";
+    let subject = crate::fixture::share_link(1);
 
-    let pg = Pg::start_with_subjects().await;
+    let pg = Pg::start_with_links().await;
     let dir = tempfile::TempDir::new().expect("a temp dir");
     let mem = MemStore::new();
     let manifest = process_file(DATA, MimeClass::Generic, &mem)
@@ -173,14 +173,14 @@ async fn a_ticket_minted_with_no_login_is_never_asked_about() {
     }
     let file_id = manifest.file_id();
     let mut conn = connect_admin(&pg.url_admin).await;
-    insert_committed_manifest(&mut conn, &file_id, &keyed([SUBJECT]), manifest.chunks()).await;
-    register_file_ownership(&mut conn, &file_id, SUBJECT).await;
+    insert_committed_manifest(&mut conn, &file_id, &keyed([subject]), manifest.chunks()).await;
+    crate::fixture::register_link_ownership(&mut conn, &file_id, subject).await;
     drop(conn);
     let sessions = Arc::new(Sessions::default());
     sessions.fail();
     let (app, signer) =
         build_router_with_sessions(&pg, fs_store(&dir), Arc::clone(&sessions)).await;
-    let token = ticket(&signer, &file_id, Verb::Read, keyed([SUBJECT]));
+    let token = ticket(&signer, &file_id, Verb::Read, keyed([subject]));
 
     assert_eq!(
         send(&app, read(&file_id, &token)).await.status(),

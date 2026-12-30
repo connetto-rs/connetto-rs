@@ -319,7 +319,7 @@ mod tests {
     /// from the physical table a policy view stands over.
     #[test]
     fn an_archive_table_keeps_the_queried_columns_their_types_and_the_key() {
-        let bundle = connetto_translate::translate::<String>(connetto_translate::Documents::new(
+        let bundle = connetto_translate::translate(connetto_translate::Documents::new(
             "-- connetto:major 1\nCREATE TABLE t (a BIGINT NOT NULL, b TEXT NOT NULL, c BYTEA, \
                  d DOUBLE PRECISION, PRIMARY KEY (b, a));",
             "",

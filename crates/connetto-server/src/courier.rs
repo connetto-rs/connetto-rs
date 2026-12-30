@@ -133,18 +133,18 @@ pub(crate) fn well_formed(offer: &[u8], rows: &[ManifestRow], bodies: u32) -> Op
 
 /// The identity a range's entries apply under and the writer they settle
 /// on, made when the first body applies.
-pub(crate) struct Applier<Key> {
+pub(crate) struct Applier {
     /// The author's writer row.
     pub writer: i64,
     /// The author's identity, its bot list and no subjects.
-    pub principal: Arc<Principal<Key>>,
+    pub principal: Arc<Principal>,
     /// The session the identity carries.
     pub session: uuid::Uuid,
 }
 
 /// A range whose checks passed, settling its rows above the frontier as
 /// their bodies land.
-pub(crate) struct Settling<Key> {
+pub(crate) struct Settling {
     /// What the checks established about the author.
     pub author: CourierAuthor,
     /// The account and session the range settles under.
@@ -157,12 +157,12 @@ pub(crate) struct Settling<Key> {
     /// The chain's hash before the next row.
     pub previous: [u8; 32],
     /// The identity and writer, once a body applied.
-    pub applier: Option<Applier<Key>>,
+    pub applier: Option<Applier>,
     /// Whether the range stopped at a row, its remaining bodies draining.
     stopped: bool,
 }
 
-impl<Key> Settling<Key> {
+impl Settling {
     /// The settling state of a range whose next row to settle is `next`,
     /// chained from `previous`, settling under `courier`.
     pub(crate) fn new(
@@ -185,35 +185,35 @@ impl<Key> Settling<Key> {
 }
 
 /// Where a range stands.
-enum Stage<Key> {
+enum Stage {
     /// Refused before anything settled, its bodies draining.
     Refused(CourierRefusal),
     /// Settling its rows above the frontier, or stopped at one.
-    Settling(Box<Settling<Key>>),
+    Settling(Box<Settling>),
 }
 
 /// What a body that passed the range and order checks asks of the caller.
-pub(crate) enum Admitted<'a, Key> {
+pub(crate) enum Admitted<'a> {
     /// The range is refused or stopped, so the body is dropped unread.
     Dropped,
     /// The body belongs to a row of a settling range and must decompress
     /// and match the row's digest before it settles.
-    Row(Slot<'a, Key>),
+    Row(Slot<'a>),
 }
 
 /// A settling range's state beside the row an admitted body belongs to.
-pub(crate) struct Slot<'a, Key> {
+pub(crate) struct Slot<'a> {
     /// The index of the body's row.
     pub index: usize,
     /// The range's rows.
     pub rows: &'a [ManifestRow],
     /// The range's settling state.
-    pub settling: &'a mut Settling<Key>,
+    pub settling: &'a mut Settling,
     /// The rows answered so far.
     answers: &'a mut Vec<(u64, CourierEntryOutcome)>,
 }
 
-impl<Key> Slot<'_, Key> {
+impl Slot<'_> {
     /// Check the body's changeset against its row's digest.
     pub(crate) fn check_digest(&self, changeset: &[u8]) -> Result<(), CourierViolation> {
         let row = &self.rows[self.index];
@@ -241,7 +241,7 @@ impl<Key> Slot<'_, Key> {
 }
 
 /// One courier range open on a connection (R78 decisions 28 to 32).
-pub(crate) struct CourierRun<Key> {
+pub(crate) struct CourierRun {
     /// The id the bodies and the answer quote.
     request_id: String,
     /// The range's rows, in sequence order.
@@ -253,10 +253,10 @@ pub(crate) struct CourierRun<Key> {
     /// The rows answered so far, in sequence order.
     answers: Vec<(u64, CourierEntryOutcome)>,
     /// Where the range stands.
-    stage: Stage<Key>,
+    stage: Stage,
 }
 
-impl<Key> CourierRun<Key> {
+impl CourierRun {
     /// A range refused before anything settled, draining its `bodies`.
     pub(crate) fn refused(
         request_id: String,
@@ -281,7 +281,7 @@ impl<Key> CourierRun<Key> {
         rows: Vec<ManifestRow>,
         bodies: u32,
         answers: Vec<(u64, CourierEntryOutcome)>,
-        settling: Settling<Key>,
+        settling: Settling,
     ) -> Self {
         Self {
             request_id,
@@ -312,7 +312,7 @@ impl<Key> CourierRun<Key> {
         &mut self,
         request_id: &str,
         seq: u64,
-    ) -> Result<Admitted<'_, Key>, CourierViolation> {
+    ) -> Result<Admitted<'_>, CourierViolation> {
         if request_id != self.request_id {
             return Err(CourierViolation::OtherRange);
         }
@@ -478,7 +478,7 @@ mod tests {
         assert!(well_formed(&offer(None, newest), &rows[1..], 0).is_some());
     }
 
-    fn refused(bodies: u32) -> CourierRun<String> {
+    fn refused(bodies: u32) -> CourierRun {
         CourierRun::refused(
             "c1".to_owned(),
             vec![row(4, b"four"), row(5, b"five"), row(6, b"six")],
@@ -528,13 +528,13 @@ mod tests {
         assert!(refused(0).done());
     }
 
-    fn settling(bodies: u32) -> CourierRun<String> {
+    fn settling(bodies: u32) -> CourierRun {
         settling_from(bodies, 0)
     }
 
     /// A settling range over rows 4 to 6 whose next row to settle is the one
     /// at `next`.
-    fn settling_from(bodies: u32, next: usize) -> CourierRun<String> {
+    fn settling_from(bodies: u32, next: usize) -> CourierRun {
         CourierRun::settling(
             "c1".to_owned(),
             vec![row(4, b"four"), row(5, b"five"), row(6, b"six")],

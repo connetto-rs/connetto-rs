@@ -47,7 +47,7 @@ impl subql::visibility::PolicyReach for OwnerPolicy {
 }
 
 impl VisibilityPolicy for OwnerPolicy {
-    type Watcher = connetto_server::Watcher<String>;
+    type Watcher = connetto_server::Watcher;
     type Error = std::convert::Infallible;
     type Version = Pg18;
 

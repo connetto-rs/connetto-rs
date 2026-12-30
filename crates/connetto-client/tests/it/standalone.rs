@@ -382,7 +382,7 @@ async fn a_server_attach_a_share_key_change_and_an_import_are_refused() {
         connection
             .add_share_key(
                 &connetto_client::Grant::new("grant".to_owned()),
-                &CapabilitySubject::<String>::new("key:a"),
+                &CapabilitySubject::new(connetto_core::test_support::share_link("key:a")),
             )
             .await,
         Err(ClientError::Standalone(StandaloneRefusal::ShareKeys))

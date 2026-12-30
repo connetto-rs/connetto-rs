@@ -9,7 +9,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use connetto_core::Major;
-use connetto_core::auth::CapabilityKey;
 use connetto_core::sql::quote_ident;
 use diesel::connection::SimpleConnection;
 use diesel::{ConnectionResult, PgConnection, RunQueryDsl};
@@ -133,12 +132,12 @@ impl<'a> ServerStep<'a> {
     /// document does not parse or translate, [`SchemaError::Unacknowledged`]
     /// when a refusing warning is not acknowledged or an acknowledgement names
     /// a place holding none, and otherwise as [`crate::emit`].
-    pub fn run<K: CapabilityKey>(
+    pub fn run(
         self,
         connect: impl FnMut(&str) -> ConnectionResult<PgConnection>,
     ) -> Result<StepReport, SchemaError> {
         let documents = self.documents;
-        let options = copy_options::<K>(
+        let options = copy_options(
             documents.reader_role,
             documents.kind_roles,
             documents.unset_settings,

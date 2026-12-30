@@ -38,51 +38,82 @@ pub fn share_url() -> String {
     format!("{AUTH_BASE}/dev/share")
 }
 
-/// The share key this run minted, as the signed grant and the subject it
+/// Why the stack's share answer could not be read.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, thiserror::Error)]
+pub enum ShareFetchError {
+    /// The fetch ran outside a worker scope.
+    #[error("the share key is fetched from a worker")]
+    NotWorker,
+    /// The browser refused the fetch or the body read.
+    #[error("the share route failed: {0}")]
+    Fetch(String),
+    /// The route answered something other than a share.
+    #[error("the share route answered no share")]
+    Shape(#[from] serde_json::Error),
+}
+
+/// The stack's share answer.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, serde::Deserialize)]
+struct ShareAnswer {
+    grant: String,
+    subject: connetto_core::auth::ShareLinkKey,
+    photo_namespace: rosetta_uuid::Uuid,
+    photo: rosetta_uuid::Uuid,
+}
+
+/// The share key this run minted, as the signed grant and the link it
 /// names, with the photo only that key reaches.
 ///
 /// # Errors
 ///
-/// The fetch or the answer's shape, as text, when the stack is not serving.
+/// [`ShareFetchError`] when the stack is not serving a share.
 #[cfg(target_arch = "wasm32")]
-pub async fn fetch_share() -> Result<(String, String, String), String> {
+pub async fn fetch_share() -> Result<
+    (
+        String,
+        connetto_core::auth::ShareLinkKey,
+        (rosetta_uuid::Uuid, rosetta_uuid::Uuid),
+    ),
+    ShareFetchError,
+> {
     use wasm_bindgen::JsCast as _;
-
-    fn field(body: &str, name: &str) -> Option<String> {
-        let opening = body.find(&format!("\"{name}\":\""))? + name.len() + 4;
-        let rest = body.get(opening..)?;
-        let closing = rest.find('"')?;
-        Some(rest.get(..closing)?.to_owned())
-    }
 
     let scope: web_sys::WorkerGlobalScope = js_sys::global()
         .dyn_into()
-        .map_err(|_| "the share key is fetched from a worker".to_owned())?;
+        .map_err(|_| ShareFetchError::NotWorker)?;
     let response: web_sys::Response =
         wasm_bindgen_futures::JsFuture::from(scope.fetch_with_str(&share_url()))
             .await
-            .map_err(|err| format!("{err:?}"))?
+            .map_err(|error| ShareFetchError::Fetch(format!("{error:?}")))?
             .dyn_into()
-            .map_err(|_| "the share route answered no response".to_owned())?;
-    let body =
-        wasm_bindgen_futures::JsFuture::from(response.text().map_err(|err| format!("{err:?}"))?)
-            .await
-            .map_err(|err| format!("{err:?}"))?
-            .as_string()
-            .ok_or_else(|| "the share route answered no text".to_owned())?;
-    let grant = field(&body, "grant").ok_or_else(|| format!("no grant in {body}"))?;
-    let subject = field(&body, "subject").ok_or_else(|| format!("no subject in {body}"))?;
-    let photo = field(&body, "photo").ok_or_else(|| format!("no photo in {body}"))?;
-    Ok((grant, subject, photo))
+            .map_err(|value| ShareFetchError::Fetch(format!("{value:?}")))?;
+    let body = wasm_bindgen_futures::JsFuture::from(
+        response
+            .text()
+            .map_err(|error| ShareFetchError::Fetch(format!("{error:?}")))?,
+    )
+    .await
+    .map_err(|error| ShareFetchError::Fetch(format!("{error:?}")))?
+    .as_string()
+    .ok_or_else(|| ShareFetchError::Fetch("the body is not text".to_owned()))?;
+    let answer: ShareAnswer = serde_json::from_str(&body)?;
+    Ok((
+        answer.grant,
+        answer.subject,
+        (answer.photo_namespace, answer.photo),
+    ))
 }
 
-/// The grant and subject halves of [`fetch_share`].
+/// The grant and link halves of [`fetch_share`].
 ///
 /// # Errors
 ///
 /// As [`fetch_share`].
 #[cfg(target_arch = "wasm32")]
-pub async fn fetch_share_key() -> Result<(String, String), String> {
+pub async fn fetch_share_key()
+-> Result<(String, connetto_core::auth::ShareLinkKey), ShareFetchError> {
     let (grant, subject, _) = fetch_share().await?;
     Ok((grant, subject))
 }
@@ -360,6 +391,11 @@ pub mod workers {
         connetto_web::logging::init_console();
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-upstream", DEMO_QUERY)
+            .with_upstream("db-photo-users", "SELECT * FROM users")
+            .with_upstream("db-photo-resources", "SELECT * FROM resources")
+            .with_upstream("db-photo-user-grants", "SELECT * FROM user_grants")
+            .with_upstream("db-photo-share-links", "SELECT * FROM share_links")
+            .with_upstream("db-photo-grants", "SELECT * FROM grants")
             .with_upstream("db-photos-upstream", PHOTO_QUERY)
             .with_content_namespace("connetto-photo-content")
             .with_content_heal_lost(
@@ -395,10 +431,15 @@ pub mod workers {
             .map_err(|err| JsValue::from_str(&format!("fetching the demo share key: {err}")))?;
         let share_keys = [(
             connetto_client::Grant::new(grant),
-            connetto_core::CapabilitySubject::<String>::new(subject),
+            connetto_core::CapabilitySubject::new(subject),
         )];
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-upstream", DEMO_QUERY)
+            .with_upstream("db-photo-users", "SELECT * FROM users")
+            .with_upstream("db-photo-resources", "SELECT * FROM resources")
+            .with_upstream("db-photo-user-grants", "SELECT * FROM user_grants")
+            .with_upstream("db-photo-share-links", "SELECT * FROM share_links")
+            .with_upstream("db-photo-grants", "SELECT * FROM grants")
             .with_upstream("db-photos-upstream", PHOTO_QUERY)
             .with_content_namespace("connetto-photo-content")
             .with_content_heal_lost(
@@ -552,6 +593,11 @@ pub mod workers {
         connetto_web::logging::init_console();
         connetto_web::builder::WebClientBuilder::new(DEMO_WS_URL, demo_schema())
             .with_upstream("db-upstream", DEMO_QUERY)
+            .with_upstream("db-photo-users", "SELECT * FROM users")
+            .with_upstream("db-photo-resources", "SELECT * FROM resources")
+            .with_upstream("db-photo-user-grants", "SELECT * FROM user_grants")
+            .with_upstream("db-photo-share-links", "SELECT * FROM share_links")
+            .with_upstream("db-photo-grants", "SELECT * FROM grants")
             .with_upstream("db-photos-upstream", PHOTO_QUERY)
             .with_content_namespace("connetto-photo-content")
             .with_content_heal_lost(

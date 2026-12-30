@@ -49,7 +49,7 @@ async fn native_client(
                     connetto_test_harness::ids::user(name)
                 )))
                 .with_cursor(resume)
-                .with_cursor_subjects(core::iter::empty::<&str>()),
+                .with_cursor_subjects(core::iter::empty::<connetto_core::auth::ShareLinkKey>()),
         ))
         .await
         .expect("send the native handshake");

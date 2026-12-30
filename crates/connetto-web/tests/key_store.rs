@@ -58,14 +58,16 @@ const SHARE_GRANT_TWO: &str = "connetto-share-grant-9a8b7c6d5e4f3021";
 /// the 32-byte replica-key length fails loudly. The subjects differ in length
 /// and content, so a swapped or truncated pair is not silently correct.
 fn share_set() -> ShareKeySet {
-    ShareKeySet::new::<String>(vec![
+    ShareKeySet::new(vec![
         (
             Grant::new(SHARE_GRANT_ONE),
-            CapabilitySubject::new("doc:7f3a9c1d"),
+            CapabilitySubject::new(connetto_core::test_support::share_link("doc:7f3a9c1d")),
         ),
         (
             Grant::new(SHARE_GRANT_TWO),
-            CapabilitySubject::new("doc:2b4d6e8f0a1c3d5e7f90:long-subject"),
+            CapabilitySubject::new(connetto_core::test_support::share_link(
+                "doc:2b4d6e8f0a1c3d5e7f90:long-subject",
+            )),
         ),
     ])
 }
@@ -978,7 +980,7 @@ async fn a_malformed_share_record_error_does_not_echo_its_bytes() {
     }
     // A record whose separator field is the marker. An unsanitized read
     // would print the marker back from serde's refused value.
-    let malformed = format!(r#"{{"separator":"{MALFORMED_MARKER}","keys":[]}}"#);
+    let malformed = format!(r#"{{"keys":"{MALFORMED_MARKER}"}}"#);
     write_malformed_wrapped(&format!("{record}#"), malformed.as_bytes()).await;
     let reopened = IdbKeyStore::open().await.expect("reopen the key store");
     let adapter = BuilderKeyStore::new(Rc::new(reopened));

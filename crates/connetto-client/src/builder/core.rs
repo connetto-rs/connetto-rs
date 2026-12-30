@@ -18,7 +18,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use connetto_core::CallerKind;
-use connetto_core::auth::{CapabilityKey, CapabilitySubject};
+use connetto_core::auth::CapabilitySubject;
 use connetto_core::custody::Custody;
 use connetto_core::messages::Grant;
 use connetto_core::schema::CALLER_FUNCTION;
@@ -277,17 +277,11 @@ macro_rules! base_setters {
             }
         }
 
-        /// Present the share keys the build holds, each beside the subject it
-        /// renders as. The subject function is the core constant, never
-        /// settable, and its separator is the key's.
-        ///
-        /// The build applies them to the replica's subjects function and the
-        /// handshake on every platform, so the replica's local answer and the
-        /// server's binding agree about which keys are held.
+        /// Present held share links to the server and replica.
         #[must_use]
-        pub fn with_share_keys<K: CapabilityKey>(
+        pub fn with_share_keys(
             mut self,
-            keys: impl IntoIterator<Item = (Grant, CapabilitySubject<K>)>,
+            keys: impl IntoIterator<Item = (Grant, CapabilitySubject)>,
         ) -> Self {
             self.base.share_keys = Some($crate::ShareKeySet::new(keys));
             self
@@ -396,11 +390,8 @@ pub(crate) fn fold_config_aspects(
 ) -> ClientConfig {
     // The subjects function is registered even for a build holding no key,
     // because a translated view calls it whatever the caller holds.
-    let keys = share_keys.unwrap_or_else(|| ShareKeySet {
-        separator: <String as CapabilityKey>::SEPARATOR,
-        keys: Vec::new(),
-    });
-    config.with_share_keys_rendered(keys.separator, keys.keys)
+    let keys = share_keys.unwrap_or_else(|| ShareKeySet { keys: Vec::new() });
+    config.with_share_keys_rendered(keys.keys)
 }
 
 /// A running connetto client a build's terminal returns.

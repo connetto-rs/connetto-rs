@@ -13,7 +13,7 @@ The server relies on three SQL artifacts the deployment provisions before startu
 
 `connetto_visible_files(file_ids BYTEA[]) RETURNS BYTEA[]` runs with caller rights (SECURITY INVOKER) and requires `SET search_path` so the deployment's own row-level security applies. It answers which of the supplied file ids the current caller may see and drives the upload dedup oracle prevention.
 
-`connetto_set_content_state(file_id BYTEA, new_state TEXT, caller TEXT)` is a SECURITY DEFINER setter that writes `content_state` on the deployment's metadata table after a successful commit, requires `SET search_path`, and triggers the CDC availability signal without requiring a direct UPDATE grant for the file server role.
+`connetto_set_content_state(file_id BYTEA, new_state TEXT, caller TEXT)` is a `SECURITY DEFINER` setter that writes `content_state` on the deployment's metadata table after a successful commit, requires `SET search_path`, and triggers the CDC availability signal without requiring a direct `UPDATE` grant for the file server role. The caller is identity text or a `JSON` object containing a share link's `namespace_id` and `id`, with one call per link.
 
 `connetto_file_owner(target BYTEA) RETURNS UUID` runs with caller rights (SECURITY INVOKER) and requires `SET search_path`. It names the one account owning the file as the caller can see it, or `NULL`, so a device can upload a file for its owner, recorded and metered under the owner and naming its carrier.
 

@@ -25,6 +25,8 @@ Losing the cached key loses the replica. Synced tables recover by re-syncing fro
 
 The key survives logout deliberately. It is scoped per device rather than per session, so a returning user resumes the replica instead of re-syncing, and it is destroyed only by an explicit data wipe or by the revocation of the device's own key, which wipes the device. [11-authentication.md](11-authentication.md) owns the revocation itself.
 
+Signed share grants are stored with their concrete `ShareLinkKey` under the secret-store gate, separately from the replica.
+
 An anonymous boot touches no key record. Its replica, tier and content store are in memory, so the browser worker provisions or loads a key only when the boot is identified. The anonymous content store still runs behind the encrypting decorator, because the archive is built over it on every platform. Its root key is minted for that worker and never stored.
 
 ## Key custody

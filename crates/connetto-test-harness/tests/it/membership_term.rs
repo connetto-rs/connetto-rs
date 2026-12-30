@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use connetto_core::Cursor;
 use connetto_core::messages::{BulkMessage, ControlMessage, LivePatch, SUBSCRIPTION_REFUSED};
-use connetto_core::traits::{IncomingFrame, Transport};
+use connetto_core::traits::Transport;
 use connetto_core::transport::{LoopbackTransport, loopback};
 use connetto_server::{
     AbuseConfig, Position, ReaderReserve, RequestGuard, SessionConfig, ThrottleConfig, TierLimits,
@@ -41,6 +41,10 @@ use subql::{PgCommitPosition, PgLsn, PgXid};
 const TERM_QUERY: &str = "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM team_members m \
     WHERE m.team_namespace_id = items.team_namespace_id AND m.team_id = items.team_id \
     AND m.user_id = current_app_user())";
+
+const GRANT_QUERY: &str = "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM grants \
+    WHERE grants.resource_namespace_id = items.resource_namespace_id \
+    AND grants.resource_id = items.resource_id)";
 
 const ALICE: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
 const TEAM_TWO: &str = "a18f0000-0000-4000-8000-000000000002";
@@ -1115,23 +1119,12 @@ async fn a_direct_caller_comparison_registers_and_self_seeds() {
     no_live_past(&mut alice, "mine", &mut replica, &accounted, QUIET).await;
 }
 
-/// The set half of the same feature: the team is granted to a share key, the
-/// filter names the subjects the caller holds rather than its identity, and
-/// the rows reach a caller who owns none of them.
-///
-/// The client spells the set test the one way that survives the round trip,
-/// since that is the shape pg2sqlite restores to `= ANY(string_to_array(...))`
-/// and the only one subql compiles as a caller-set term.
+/// A link holder's computed answer follows resource grant additions and removals.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_share_key_admits_the_rows_its_membership_grants() {
-    // The guarded shape pg2sqlite emits for `= ANY(string_to_array(...))`,
-    // which is the one its reverse direction reads back as that membership.
-    // A bare `instr` search is read as a position query and refused.
-    const SET_QUERY: &str = "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM team_subjects m \
-        WHERE m.team_namespace_id = items.team_namespace_id AND m.team_id = items.team_id \
-        AND CASE WHEN current_app_subjects() IS NOT NULL \
-          THEN current_app_subjects() <> '' AND instr(m.subject, ',') = 0 \
-          AND instr(',' || current_app_subjects() || ',', ',' || m.subject || ',') > 0 END)";
+    use connetto_test_harness::share_links::ShareFixture;
+
+    const SUBSCRIPTION: &str = "docs";
 
     let fixture = Fixture::acquire().await;
     let server = subject_set_term_fixture(&fixture).await;
@@ -1141,33 +1134,116 @@ async fn a_share_key_admits_the_rows_its_membership_grants() {
             connetto_test_harness::ids::user("nobody")
         ))
         .await;
-
-    // Owns nothing, is a member of nothing, holds the key the team is
-    // granted to.
-    let mut holder = server.connect();
+    let user = "d474a88b-8c15-50a3-8ac7-87d5d487ce0e"
+        .parse::<rosetta_uuid::Uuid>()
+        .expect("holder UUID");
+    let mut holder = grant_holder(&server, Some(user)).await;
     holder
-        .handshake_presenting(
-            "r27-holder",
-            &["user:d474a88b-8c15-50a3-8ac7-87d5d487ce0e", SHARE_KEY],
-            None,
+        .subscribe(SUBSCRIPTION, GRANT_QUERY)
+        .await
+        .expect("subscribe");
+    expect_computed_ids(&mut holder, SUBSCRIPTION, GRANT_QUERY, &[0, 11]).await;
+    let link = serde_json::from_str(SHARE_KEY).expect("share link");
+
+    connetto_test_harness::share_links::revoke_grants(fixture.admin(), link).await;
+    expect_computed_ids(&mut holder, SUBSCRIPTION, GRANT_QUERY, &[]).await;
+
+    let shares = ShareFixture::new(connetto_test_harness::ids::user("fanout-owner"));
+    shares
+        .grant(
+            fixture.admin(),
+            shares.project_id,
+            link,
+            connetto_schema::authz_role::Role::Reader,
         )
         .await;
-    holder.subscribe("docs", SET_QUERY).await;
-    let mut replica = Replica::new();
-    for patch in holder.expect_snapshot("docs").await {
-        replica.apply(&patch.patchset_zstd);
+    expect_computed_ids(&mut holder, SUBSCRIPTION, GRANT_QUERY, &[0, 11]).await;
+}
+
+/// Opens a link holder over the translated core fixture.
+async fn grant_holder(
+    server: &connetto_test_harness::Server,
+    user: Option<rosetta_uuid::Uuid>,
+) -> connetto_client::ConnettoConnection<LoopbackTransport> {
+    use connetto_client::{ClientBuilder, Grant, HeldCredential, SyncSchema};
+    use connetto_core::auth::CapabilitySubject;
+    use connetto_test_harness::fanout::{PolicyShape, SUBJECT_SET_PG_DDL, SUBJECT_SET_PG_POLICIES};
+
+    let schema = format!("-- connetto:major 1\n{SUBJECT_SET_PG_DDL}");
+    let roles = PolicyShape::SubjectSet.roles();
+    let bundle = connetto_translate::translate(
+        connetto_translate::Documents::new(
+            &schema,
+            SUBJECT_SET_PG_POLICIES,
+            &roles,
+            connetto_test_harness::FIXTURE_READER,
+        )
+        .with_core(connetto_schema::SQL),
+    )
+    .expect("core grant fixture translates");
+    let builder = ClientBuilder::new(SyncSchema::new(bundle), || {
+        std::future::ready(Err::<LoopbackTransport, _>(
+            "the test attaches its transport",
+        ))
+    })
+    .with_share_keys([(
+        Grant::new(SHARE_KEY),
+        CapabilitySubject::new(serde_json::from_str(SHARE_KEY).expect("share link")),
+    )]);
+    let mut holder = match user {
+        Some(user) => builder
+            .signed_in(
+                HeldCredential::new(Grant::new(format!("user:{user}")), &user)
+                    .expect("holder credential"),
+            )
+            .open_driven(),
+        None => builder.open_driven(),
     }
-    expect_membership_opened(&mut holder, "team_subjects").await;
-    while let Some(patch) = holder.try_live(QUIET).await {
-        if patch.sub_id == "docs" {
-            replica.apply(&patch.patchset_zstd);
+    .expect("open holder");
+    holder.attach(server.attach()).await.expect("attach holder");
+    holder
+}
+
+/// Waits for the subscription's rested result to contain exactly the expected identifiers.
+async fn expect_computed_ids(
+    client: &mut connetto_client::ConnettoConnection<LoopbackTransport>,
+    subscription: &str,
+    query: &str,
+    expected: &[i64],
+) {
+    tokio::time::timeout(DELIVERY, async {
+        loop {
+            let event = client.pump_one().await.expect("pump computed answer");
+            assert!(
+                !matches!(event, connetto_client::ClientEvent::Closed),
+                "the result connection closed"
+            );
+            if !matches!(
+                event,
+                connetto_client::ClientEvent::Aggregate { sub_id, .. } if sub_id == subscription
+            ) {
+                continue;
+            }
+            let answer = client
+                .rested_answer(query, &[])
+                .expect("read computed answer")
+                .expect("the answer columns arrived");
+            let mut identifiers: Vec<i64> = answer
+                .rows
+                .iter()
+                .map(|(_, row)| match row.first() {
+                    Some(connetto_core::messages::SqliteValue::Integer(identifier)) => *identifier,
+                    other => panic!("expected an item identifier, got {other:?}"),
+                })
+                .collect();
+            identifiers.sort_unstable();
+            if identifiers == expected {
+                return;
+            }
         }
-    }
-    assert_eq!(
-        replica.ids(),
-        vec![0, 11],
-        "the key's membership admits the team's rows, which its holder owns none of"
-    );
+    })
+    .await
+    .expect("the computed answer reaches the expected rows");
 }
 
 /// A membership read that fails refuses the term as a unit, and the session stays up.
@@ -1239,19 +1315,9 @@ async fn a_failed_membership_read_refuses_the_term_and_keeps_the_session() {
         .await;
 }
 
-/// A term's membership read runs under the term's own reader-share slot, so a caller the unreserved share
-/// admits once is served both halves even while the term's paged read still holds that slot.
-///
-/// The share is one slot wide and the anonymous tier's page is one row, so the term's read is still paging
-/// when the membership subscription opens.
+/// A paged grant query returns every row within the anonymous reader limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paged_term_serves_its_membership_under_its_own_reader_slot() {
-    const SET_QUERY: &str = "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM team_subjects m \
-        WHERE m.team_namespace_id = items.team_namespace_id AND m.team_id = items.team_id \
-        AND CASE WHEN current_app_subjects() IS NOT NULL \
-          THEN current_app_subjects() <> '' AND instr(m.subject, ',') = 0 \
-          AND instr(',' || current_app_subjects() || ',', ',' || m.subject || ',') > 0 END)";
-
+async fn a_paged_grant_query_completes_under_the_anonymous_reader_limit() {
     let fixture = Fixture::acquire().await;
     let guard = RequestGuard::new(
         ThrottleConfig::default().with_anonymous(TierLimits::anonymous().with_page_bytes(1)),
@@ -1266,35 +1332,10 @@ async fn a_paged_term_serves_its_membership_under_its_own_reader_slot() {
         ))
         .await;
 
-    // A key and no identity, so every read takes from the unreserved share.
-    let mut holder = server.connect();
+    let mut holder = grant_holder(&server, None).await;
     holder
-        .handshake_presenting("r27-anonymous-holder", &[SHARE_KEY], None)
-        .await;
-    holder.subscribe("docs", SET_QUERY).await;
-
-    let mut ended = Vec::new();
-    while ended.len() < 2 {
-        match tokio::time::timeout(DELIVERY, holder.recv())
-            .await
-            .expect("the term and its membership finish delivering")
-        {
-            Some(IncomingFrame::Bulk(BulkMessage::SnapshotPatch(_))) => holder.ack_credits(1).await,
-            Some(IncomingFrame::Control(ControlMessage::SnapshotEnd(end))) => {
-                ended.push(end.sub_id);
-            }
-            Some(IncomingFrame::Control(
-                ControlMessage::SnapshotBegin(_) | ControlMessage::MembershipOpened(_),
-            )) => {}
-            other => panic!("both reads are served in full, got {other:?}"),
-        }
-    }
-    ended.sort();
-    assert_eq!(
-        ended,
-        vec![
-            "connetto-membership:team_subjects".to_owned(),
-            "docs".to_owned()
-        ]
-    );
+        .subscribe("docs", GRANT_QUERY)
+        .await
+        .expect("subscribe");
+    expect_computed_ids(&mut holder, "docs", GRANT_QUERY, &[0, 11]).await;
 }

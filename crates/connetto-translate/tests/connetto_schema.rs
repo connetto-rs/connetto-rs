@@ -20,7 +20,7 @@ fn the_core_and_the_layer_translate_without_their_seed_rows() {
         + READER;
     let documents = Documents::new(&schema, "", &roles, "connetto_reader")
         .with_unset_settings(UnsetSettings::ALWAYS_BOUND);
-    let bundle = translate::<String>(documents).expect("connetto-schema translates");
+    let bundle = translate(documents).expect("connetto-schema translates");
     let seeds: Vec<&str> = bundle
         .replica()
         .replica_ddl()
@@ -57,7 +57,7 @@ fn a_deployment_over_core_holds_the_core_tables_its_policies_read() {
     let documents = Documents::new(schema, policies, &roles, "connetto_reader")
         .with_unset_settings(UnsetSettings::ALWAYS_BOUND)
         .with_core(&core);
-    let bundle = translate::<String>(documents).expect("the deployment translates over core");
+    let bundle = translate(documents).expect("the deployment translates over core");
     let ddl = bundle.replica().replica_ddl();
     for table in ["notes", "team_members"] {
         assert!(ddl.contains(table), "the replica holds {table}");

@@ -54,10 +54,9 @@ use support::{install_blocked_content_transport, install_content_transport, time
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
 const SKD_SUBJECT: &str = "doc:7f3a9c1d";
-const SKD_DDL: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL); \
+const SKD_DDL: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner BLOB, link_namespace_id BLOB, link_id BLOB); \
                         CREATE VIEW visible AS SELECT * FROM notes WHERE owner = \
-                        current_app_user() OR instr(',' || current_app_subjects() || ',', \
-                        ',' || owner || ',') > 0;";
+                        unhex(replace(current_app_user(), '-', '')) OR (link_namespace_id, link_id) IN (SELECT unhex(replace(json_extract(held_link.value, '$.namespace_id'), '-', '')), unhex(replace(json_extract(held_link.value, '$.id'), '-', '')) FROM json_each(current_link_ids()) AS held_link);";
 const PHOTOS_DDL: &str = "CREATE TABLE photos (id INTEGER PRIMARY KEY, content_id BLOB NOT NULL)";
 
 fn skd_schema() -> SyncSchema {
@@ -484,14 +483,38 @@ fn snapshot_rows(frames: &[IncomingFrame], sub_id: &str) -> usize {
         .count()
 }
 
+diesel::table! {
+    /// Notes visible through a presented link.
+    notes (id) {
+        /// The note identity.
+        id -> BigInt,
+        /// The note owner.
+        owner -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        /// The share link namespace.
+        link_namespace_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
+        /// The share link identifier.
+        link_id -> Nullable<rosetta_uuid::sql_types::Uuid>,
+    }
+}
+
 fn notes_insert(id: i64) -> Vec<u8> {
     use diesel_sqlite_session::SqliteSessionExt;
     let mut conn = diesel::SqliteConnection::establish(":memory:").expect("open");
     conn.batch_execute(SKD_DDL).expect("schema");
     let mut session = conn.create_session().expect("session");
     session.attach_all().expect("attach");
-    conn.batch_execute(&format!("INSERT INTO notes VALUES ({id}, '{SKD_SUBJECT}')"))
-        .expect("insert");
+    {
+        use diesel::{ExpressionMethods, RunQueryDsl};
+        let link = connetto_core::test_support::share_link(SKD_SUBJECT);
+        diesel::insert_into(notes::table)
+            .values((
+                notes::id.eq(id),
+                notes::link_namespace_id.eq(Some(link.namespace_id)),
+                notes::link_id.eq(Some(link.id)),
+            ))
+            .execute(&mut conn)
+            .expect("insert");
+    }
     session.changeset().expect("changeset")
 }
 
@@ -528,7 +551,7 @@ async fn an_expired_grant_is_swapped_without_any_request() {
     let mut worker = ClientBuilder::new(skd_schema(), once(upstream))
         .with_share_keys(vec![(
             mint(now + 2),
-            CapabilitySubject::<String>::new(SKD_SUBJECT),
+            CapabilitySubject::new(connetto_core::test_support::share_link(SKD_SUBJECT)),
         )])
         .signed_in(
             HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
@@ -750,7 +773,7 @@ async fn an_expired_grant_is_swapped_during_reconnect_backoff() {
     let worker = ClientBuilder::new(skd_schema(), || ready(Err::<Upstream, &str>("offline")))
         .with_share_keys(vec![(
             mint(grant_deadline),
-            CapabilitySubject::<String>::new(SKD_SUBJECT),
+            CapabilitySubject::new(connetto_core::test_support::share_link(SKD_SUBJECT)),
         )])
         .signed_in(
             HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
@@ -867,7 +890,7 @@ async fn the_expiry_saves_while_a_recovery_dial_is_pending() {
     let worker = ClientBuilder::new(skd_schema(), once(fake0))
         .with_share_keys(vec![(
             mint(grant_deadline),
-            CapabilitySubject::<String>::new(SKD_SUBJECT),
+            CapabilitySubject::new(connetto_core::test_support::share_link(SKD_SUBJECT)),
         )])
         .signed_in(
             HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
@@ -1037,7 +1060,7 @@ async fn the_key_win_resumes_a_fresh_attach_without_a_redial() {
     let worker = ClientBuilder::new(skd_schema(), once(fake0))
         .with_share_keys(vec![(
             mint(grant_deadline),
-            CapabilitySubject::<String>::new(SKD_SUBJECT),
+            CapabilitySubject::new(connetto_core::test_support::share_link(SKD_SUBJECT)),
         )])
         .signed_in(
             HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
@@ -1247,7 +1270,7 @@ async fn a_held_ticket_keeps_its_request_through_the_swap() {
     )
     .with_share_keys(vec![(
         mint(now + 5),
-        CapabilitySubject::<String>::new(SKD_SUBJECT),
+        CapabilitySubject::new(connetto_core::test_support::share_link(SKD_SUBJECT)),
     )])
     .signed_in(
         HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
@@ -1441,7 +1464,7 @@ async fn a_held_upload_still_reads_the_swap_answer() {
     )
     .with_share_keys(vec![(
         mint(now + 2),
-        CapabilitySubject::<String>::new(SKD_SUBJECT),
+        CapabilitySubject::new(connetto_core::test_support::share_link(SKD_SUBJECT)),
     )])
     .signed_in(
         HeldCredential::new(Grant::new(format!("user:{}", user("skd"))), &user("skd"))
@@ -1753,7 +1776,7 @@ async fn held_major_file_after_expiry(hold_attach: bool) {
         .with_content_hooks(connetto_file_client::content_hooks())
         .with_share_keys(vec![(
             mint(expires),
-            CapabilitySubject::<String>::new(SKD_SUBJECT),
+            CapabilitySubject::new(connetto_core::test_support::share_link(SKD_SUBJECT)),
         )])
         .signed_in(credential)
         .durable(
