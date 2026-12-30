@@ -1395,18 +1395,8 @@ impl<L: Link> Run<L> {
         };
         match self.peer.serve(self.peer_listen, identity) {
             Ok(bound) => {
-                #[cfg(all(feature = "peer", target_os = "android"))]
-                if let Some(java) = self.java.clone() {
-                    match MulticastLock::acquire(java) {
-                        Ok(lock) => self.multicast = Some(lock),
-                        Err(err) => tracing::warn!(
-                            error = %err,
-                            "the multicast lock will not hold, so the browse holds none"
-                        ),
-                    }
-                }
                 self.enroller.peer_serving.send_replace(Some(fingerprint));
-                self.discovery.serve(bound.port(), fingerprint);
+                self.discover(Some(bound.port()), fingerprint);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "the peer listener could not bind");
@@ -1415,8 +1405,26 @@ impl<L: Link> Run<L> {
                     address: self.peer_listen,
                     error: err.to_string(),
                 });
+                self.discover(None, fingerprint);
             }
         }
+    }
+
+    /// Browse for the other devices, advertising this one at `port` when its
+    /// listener has one.
+    #[cfg(feature = "peer")]
+    fn discover(&mut self, port: Option<u16>, fingerprint: connetto_peer::Fingerprint) {
+        #[cfg(target_os = "android")]
+        if let Some(java) = self.java.clone() {
+            match MulticastLock::acquire(java) {
+                Ok(lock) => self.multicast = Some(lock),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "the multicast lock will not hold, so the browse holds none"
+                ),
+            }
+        }
+        self.discovery.serve(port, fingerprint);
     }
 
     /// Close every peer link with `reason` and take the listener, which is a

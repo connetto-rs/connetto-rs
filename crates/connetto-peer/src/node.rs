@@ -117,7 +117,8 @@ pub(crate) struct NodeState {
     /// the link's bounded queue without the links lock.
     pub(crate) senders: RwLock<HashMap<KeyId, LinkSenders>>,
     listener: RwLock<Option<ListenerSlot>>,
-    /// Whether the node still serves, checked under the links lock.
+    /// Whether the node holds an identity to link with, a listener or not,
+    /// checked under the links lock.
     pub(crate) serving: AtomicBool,
     /// Whether the node's peer links stand, checked before a dial's socket
     /// and under the links lock before a registration (R77 slice 8).
@@ -339,7 +340,8 @@ impl Node {
     }
 
     /// Present `identity` on `listen`, keeping the port and the live links
-    /// when the node already serves.
+    /// when the node already serves. A node whose port will not bind still
+    /// dials with `identity`.
     ///
     /// # Errors
     ///
@@ -355,12 +357,14 @@ impl Node {
             *identity_slot = Some(identity);
             renewed
         };
+        // Set before the bind, since a dialled link needs no listener.
+        self.state.serving.store(true, Ordering::Release);
+        // A changed presented chain reaches the live links, which a node
+        // without a listener has too.
+        if renewed {
+            self.renew_links();
+        }
         if let Some(slot) = self.state.listener.read().as_ref() {
-            // The port and the live links stay, and a changed presented
-            // chain reaches them.
-            if renewed {
-                self.renew_links();
-            }
             return Ok(slot.addr);
         }
         let std_listener = std::net::TcpListener::bind(listen)?;
@@ -376,7 +380,6 @@ impl Node {
             addr,
             stop: stop_tx,
         });
-        self.state.serving.store(true, Ordering::Release);
         Ok(addr)
     }
 

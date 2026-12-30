@@ -4650,8 +4650,45 @@ async fn a_device_without_a_usable_key_serves_no_peer_listener() {
     run.await.expect("the run ends");
 }
 
+/// A DNS-SD service that finds one device at `address`.
+#[cfg(feature = "peer")]
+struct OneDevice {
+    address: std::net::SocketAddr,
+}
+
+/// A session of [`OneDevice`], open while it holds the sink.
+#[cfg(feature = "peer")]
+struct OneDeviceSession {
+    _events: connetto_peer::DnsSdSink,
+}
+
+#[cfg(feature = "peer")]
+impl connetto_peer::DnsSd for OneDevice {
+    fn open(
+        &self,
+        mut events: connetto_peer::DnsSdSink,
+    ) -> std::io::Result<Box<dyn connetto_peer::DnsSdSession>> {
+        let fingerprint = connetto_peer::Fingerprint::of(b"the far device");
+        events(connetto_peer::DnsSdEvent::Resolved {
+            name: "far".to_owned(),
+            txt: vec![("fp".to_owned(), Some(fingerprint.to_string().into_bytes()))],
+            addresses: vec![self.address],
+        });
+        Ok(Box::new(OneDeviceSession { _events: events }))
+    }
+}
+
+#[cfg(feature = "peer")]
+impl connetto_peer::DnsSdSession for OneDeviceSession {
+    fn register(&mut self, _: &str, _: u16, _: &[(&str, &str)]) -> std::io::Result<()> {
+        panic!("a device without a listener advertises nothing");
+    }
+
+    fn unregister(&mut self, _: &str) {}
+}
+
 /// A peer listener that will not bind reports the failure to the
-/// application, so the device dials but does not serve (R76).
+/// application, and the device still dials the devices it finds (R76).
 #[cfg(feature = "peer")]
 #[tokio::test]
 async fn a_peer_listener_that_will_not_bind_reports_the_failure() {
@@ -4662,6 +4699,7 @@ async fn a_peer_listener_that_will_not_bind_reports_the_failure() {
     let state = Arc::new(Mutex::new(FakeState::default()));
     let (events, _events) = broadcast::channel(64);
     let (end_tx, end_rx) = watch::channel(());
+    let (far, mut far_events) = far_peer(&authority, positive_serial(9));
     // A listener on an address no interface holds, so the bind refuses.
     let listen: std::net::SocketAddr = "192.0.2.1:443".parse().expect("a test-net address");
     let (tx, rx) = mpsc::unbounded_channel();
@@ -4677,9 +4715,11 @@ async fn a_peer_listener_that_will_not_bind_reports_the_failure() {
     let (discovery_events, discovery_events_rx) = mpsc::unbounded_channel();
     let peer = Peer {
         node: node.clone(),
-        discovery: connetto_peer::Discovery::new(node, true, discovery_events)
-            .with_mdns_port(fresh_mdns_port())
-            .loopback_only(),
+        discovery: connetto_peer::Discovery::new(node, true, discovery_events).with_dns_sd(
+            Arc::new(OneDevice {
+                address: far.local_addr().expect("the far node serves"),
+            }),
+        ),
         listen,
         events: rx,
         discovery_events: discovery_events_rx,
@@ -4734,6 +4774,13 @@ async fn a_peer_listener_that_will_not_bind_reports_the_failure() {
         handle.peer_address().is_none(),
         "nothing serves a refused bind"
     );
+    let reached = tokio::time::timeout(Duration::from_secs(10), far_events.recv())
+        .await
+        .expect("the device dials what it finds");
+    assert!(matches!(
+        reached,
+        Some(connetto_peer::PeerEvent::Linked { .. })
+    ));
 
     end_tx.send(()).expect("the run ends");
     run.await.expect("the run ends");
