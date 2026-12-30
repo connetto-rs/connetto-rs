@@ -2120,7 +2120,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#9c36a3c4c3c3d41f71bdec8c2b2c193b241011fc"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d6494575ec08af53ffe8caea2c1b56c38615f477"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2137,11 +2137,10 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#9c36a3c4c3c3d41f71bdec8c2b2c193b241011fc"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d6494575ec08af53ffe8caea2c1b56c38615f477"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
- "sql-values",
 ]
 
 [[package]]
@@ -3038,7 +3037,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#a1ef4f2ac0b9dee5eff2ab357d813bb2e03cba48"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#5d26da9238d6aed0ca057b9443caafe11bc24428"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3114,7 +3113,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2a7cdba023a440f6b27c49167e842fae1037044a"
 dependencies = [
  "log",
  "recursive",
@@ -3184,7 +3183,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2a7cdba023a440f6b27c49167e842fae1037044a"
 dependencies = [
  "proc-macro2",
  "quote",

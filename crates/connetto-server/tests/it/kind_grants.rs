@@ -15,16 +15,19 @@ use connetto_core::messages::{
     SUBSCRIPTION_REFUSED, Subscribe, SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport as _};
-use connetto_test_harness::server_fixture::PG_SERIAL;
-use connetto_test_harness::{FIXTURE_ROLES, Fixture, RowValue, insert_changeset};
+use connetto_test_harness::server_fixture::{PG_DDL, PG_SERIAL, exec, reset_fixture};
+use connetto_test_harness::{
+    FIXTURE_READER, FIXTURE_ROLES, Fixture, RowValue, insert_changeset, provision_cap_policies,
+};
 use diesel_async::RunQueryDsl as _;
-use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value};
+use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, SimpleTable, Value};
 
+use super::catalog_reads::patchset_insert;
 use super::failure_arms::patch_ops;
 use super::lifecycle::{admin_pool, next_control};
 use super::live_rules::{
-    Client, Running, next_live_bytes, next_live_patch, next_live_payload, replacement, setup,
-    snapshot, snapshot_patches, subscribe,
+    Client, KEEP_DDL, Running, next_live_bytes, next_live_patch, next_live_payload, policies,
+    replacement, setup, snapshot, snapshot_patches, subscribe,
 };
 
 /// Leave `anon` reading `orders` and nothing on `keep`, while `authenticated`
@@ -74,6 +77,12 @@ async fn insert_order(client: &mut Client, id: i64, status: Option<&str>) -> Con
             status.map_or(RowValue::Null, |status| RowValue::Text(status.to_owned())),
         ],
     );
+    write_first(client, &changeset).await
+}
+
+/// Send `diffset` as the connection's first write and answer the frame the
+/// server settled it with.
+async fn write_first(client: &mut Client, diffset: &[u8]) -> ControlMessage {
     client
         .send_control(ControlMessage::MutationHeader(MutationHeader::new(1, 1)))
         .await
@@ -81,7 +90,7 @@ async fn insert_order(client: &mut Client, id: i64, status: Option<&str>) -> Con
     client
         .send_bulk(BulkMessage::MutationPatch(MutationPatch::new(
             1,
-            zstd::encode_all(changeset.as_slice(), 3).expect("compress"),
+            zstd::encode_all(diffset, 3).expect("compress"),
         )))
         .await
         .expect("send the mutation patch");
@@ -327,8 +336,16 @@ async fn an_ungranted_not_null_insert_column_must_match_its_default() {
     ] {
         fixture.exec(statement).await;
     }
-    let server = Running::start(&fixture, None, false).await;
+    let schema = format!("{PG_DDL}\n{KEEP_DDL}")
+        .replace("status TEXT", "status TEXT NOT NULL DEFAULT 'default'");
+    let policies = policies(false);
+    let documents =
+        connetto_translate::Documents::new(&schema, &policies, FIXTURE_ROLES, FIXTURE_READER);
+    let server = Running::start_serving(&fixture, None, documents, &["orders", "keep"]).await;
 
+    let mut watching = server.connect_anonymous("watching-default").await;
+    subscribe(&mut watching, "orders", "orders").await;
+    snapshot(&mut watching, "orders").await;
     let mut matching = server.connect_signed_in("matching-default").await;
     let settled = insert_order(&mut matching, 104, Some("default")).await;
     assert!(
@@ -340,21 +357,97 @@ async fn an_ungranted_not_null_insert_column_must_match_its_default() {
         Some(Some("default".to_owned())),
     );
 
-    let mut differing = server.connect_signed_in("differing-default").await;
-    let ControlMessage::MutationReject(reject) =
-        insert_order(&mut differing, 105, Some("written")).await
-    else {
-        panic!("the differing value was not refused");
-    };
+    // The stream delivers the row once the drift guard judged its table.
     assert_eq!(
-        reject.reason,
-        MutationRejectReason::NotGranted {
-            table: "orders".to_owned(),
-            kind: CallerKind::Authenticated,
-        },
+        next_live_patch(&mut watching, "orders").await,
+        BTreeSet::from([104]),
     );
-    assert_eq!(order_status(&fixture, 105).await, None);
-    drop((matching, differing));
+
+    let mut differing = server.connect_signed_in("differing-default").await;
+    let changeset = insert_order(&mut differing, 105, Some("written")).await;
+    let mut patching = server.connect_signed_in("patching-default").await;
+    let columns = ["id", "price", "quantity", "status"].map(|name| (name, ""));
+    let patchset = patchset_insert(
+        SimpleTable::new("orders", &columns, &[0]),
+        vec![
+            Value::Integer(108),
+            Value::Real(1.0),
+            Value::Integer(1),
+            Value::Text("written".to_owned()),
+        ],
+    );
+    let patchset = write_first(&mut patching, &patchset).await;
+    for (id, settled) in [(105, changeset), (108, patchset)] {
+        let ControlMessage::MutationReject(reject) = settled else {
+            panic!("the differing value of {id} was not refused");
+        };
+        assert_eq!(
+            reject.reason,
+            MutationRejectReason::NotGranted {
+                table: "orders".to_owned(),
+                kind: CallerKind::Authenticated,
+            },
+        );
+        assert_eq!(order_status(&fixture, id).await, None);
+    }
+    drop((watching, matching, differing, patching));
+    server.stop().await;
+}
+
+/// An insert carrying no value of its declared type in a column the kind may
+/// not `INSERT` is refused naming that column, and stores no row.
+#[tokio::test]
+async fn a_malformed_value_in_an_ungranted_insert_column_is_refused() {
+    const TAGGED_DDL: &str = "CREATE TABLE tagged (id INT PRIMARY KEY, tag UUID);";
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let schema = format!("{PG_DDL}\n{TAGGED_DDL}");
+    let roles = format!(
+        "{FIXTURE_ROLES}\nREVOKE INSERT ON tagged FROM authenticated;\n\
+         GRANT INSERT (id) ON tagged TO authenticated;"
+    );
+    let pool = admin_pool(&fixture).await;
+    reset_fixture(&pool, &fixture).await;
+    for statement in [
+        "DROP TABLE IF EXISTS tagged CASCADE",
+        TAGGED_DDL,
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON tagged TO app_reader",
+    ] {
+        exec(&pool, statement).await;
+    }
+    fixture.setup_roles(&roles).await;
+    provision_cap_policies(&pool, &schema, "").await;
+    fixture.start_replication(&["orders", "tagged"]).await;
+    fixture.provision_auth_tables().await;
+    let documents = connetto_translate::Documents::new(&schema, "", &roles, FIXTURE_READER);
+    let server = Running::start_serving(&fixture, None, documents, &["tagged"]).await;
+
+    let mut client = server.connect_signed_in("malformed-tag").await;
+    let changeset = insert_changeset(
+        "tagged",
+        &["id", "tag"],
+        &[0],
+        vec![RowValue::Integer(1), RowValue::Blob(vec![1, 2])],
+    );
+    let ControlMessage::MutationReject(reject) = write_first(&mut client, &changeset).await else {
+        panic!("the malformed value was not refused");
+    };
+    let (MutationRejectReason::Constraint { detail } | MutationRejectReason::Other { detail }) =
+        reject.reason
+    else {
+        panic!("the refusal carries no detail");
+    };
+    assert!(
+        detail.contains("column `tag` expects 16-byte BLOB"),
+        "{detail}"
+    );
+    let stored = diesel::sql_query("SELECT id::BIGINT AS id FROM tagged")
+        .load::<OrderId>(&mut *pool.get().await.expect("admin connection"))
+        .await
+        .expect("read the rows");
+    assert!(stored.is_empty(), "no row is stored");
+    drop(client);
     server.stop().await;
 }
 

@@ -75,7 +75,7 @@ test-support = ["peer"]
 [dependencies]
 # Wire types and framing. The native transports ride the feature above. The
 # tier shape is what the R31 tier migration checks a migrated tier against,
-# and every replica connection registers the `jsonb` set.
+# and every replica connection registers its acting role.
 connetto-core = { workspace = true, features = ["sqlite-shape", "sqlite-functions"] }
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite", "serde"] }
 # The `uuidv4()` installer the builder registers: the translated DDL may call

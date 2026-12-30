@@ -27,9 +27,9 @@ CEILING_MEMORY_GIB=440
 CEILING_VMS=28
 # Above emi's 64 threads, since its runners leave most of their vCPUs idle and ci.slice yields to emi's people.
 CEILING_CPUS=88
-# The two runner flavors. A cold build of the dioxus demo for Android peaked at 13.7 GiB
-# and was killed at 15.9 GiB on a 16 GiB light VM, and a heavy VM's largest measured peak is 21.8 GiB.
-LIGHT_GIB=24
+# The two runner flavors. A fully cold Check root native, the largest light job, peaked at 8.4 GiB,
+# and a heavy VM's largest measured peak is 22.6 GiB, from Rust tests server.
+LIGHT_GIB=12
 LIGHT_CPUS=4
 HEAVY_GIB=32
 HEAVY_CPUS=8

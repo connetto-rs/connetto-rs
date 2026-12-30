@@ -32,10 +32,8 @@ use connetto_core::messages::{
     AggregateChange, ColumnType, MutationPatch, SqliteValue, SubscriptionShape,
 };
 use connetto_core::write::{VersionColumn, WritableCatalog};
-use connetto_core::{CallerKind, KindRoles, quote_ident};
-use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
-use diesel::sql_types::{BigInt, Binary, Double, Nullable, Text};
-use diesel::{QueryableByName, SqliteConnection, sql_query};
+use connetto_core::{CallerKind, KindRoles};
+use diesel::{OptionalExtension, SqliteConnection};
 use pg2sqlite::manifest::ColumnStorage;
 use pg2sqlite::options::{Pg2SqliteOptions, TranslationContext};
 use pg2sqlite::prelude::ReverseTranslator;
@@ -79,6 +77,7 @@ use crate::catalog_shapes::CatalogShapes;
 use crate::drift::{RefusedSet, weakens_identity};
 use crate::kind_grants::NotGranted;
 use crate::reexec::ReadBudget;
+use crate::upload_binds::{MatchingRows, UploadBinds};
 
 use crate::oplog::ChangeRecord;
 
@@ -3700,13 +3699,6 @@ fn narrow(folded: &WirePatchSet, shown: &[ColumnId]) -> Result<WirePatchSet, Mat
     Ok(narrowed)
 }
 
-/// `SELECT EXISTS(...)` row from Postgres, which yields a boolean.
-#[derive(QueryableByName)]
-struct PresentBool {
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    present: bool,
-}
-
 /// Probe one op for a stale-version conflict against a Postgres target. The
 /// read runs under whatever RLS context the caller has set on `conn`.
 ///
@@ -3716,45 +3708,34 @@ struct PresentBool {
 /// when the read-back row is not valid JSON.
 pub(crate) async fn probe_conflict_pg(
     conflict: &PlannedConflict,
+    binds: &UploadBinds<'_>,
     conn: &mut AsyncPgConnection,
 ) -> Result<ConflictProbe, MaterializerError> {
-    let mut predicate: Vec<String> = conflict
+    let columns = conflict
         .pk_columns
         .iter()
-        .enumerate()
-        .map(|(index, col)| format!("{} = ${}", quote_ident(col), index + 1))
-        .collect();
-    predicate.push(format!(
-        "{} = ${}",
-        quote_ident(&conflict.version_column),
-        conflict.pk_columns.len() + 1
-    ));
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM {} WHERE {}) AS present",
-        quote_ident(&conflict.table),
-        predicate.join(" AND "),
-    );
-    let mut query = sql_query(sql).into_boxed::<diesel::pg::Pg>();
-    for value in &conflict.pk_values {
-        query = bind_value_pg(query, value);
-    }
-    query = bind_value_pg(query, &conflict.basis);
-    let present: PresentBool = diesel_async::RunQueryDsl::get_result(query, conn).await?;
-    if present.present {
+        .zip(&conflict.pk_values)
+        .chain([(&conflict.version_column, &conflict.basis)])
+        .map(|(column, value)| binds.column_named(&conflict.table, column, value))
+        .collect::<Result<_, _>>()?;
+    let query = MatchingRows::exists(&conflict.table, columns);
+    if diesel_async::RunQueryDsl::get_result::<bool>(query, conn).await? {
         return Ok(ConflictProbe::Clear);
     }
     Ok(ConflictProbe::Stale(
-        read_current_row_pg(conflict, conn).await?,
+        read_current_row_pg(conflict, binds, conn).await?,
     ))
 }
 
 /// Read the current row for a conflict reply from Postgres, as a JSON object.
 async fn read_current_row_pg(
     conflict: &PlannedConflict,
+    binds: &UploadBinds<'_>,
     conn: &mut AsyncPgConnection,
 ) -> Result<Option<ServerRow>, MaterializerError> {
     read_row_by_pk(
         conn,
+        binds,
         &conflict.select_list,
         &conflict.table,
         &conflict.version_column,
@@ -3776,40 +3757,32 @@ async fn read_current_row_pg(
 /// [`MaterializerError::Parse`] when the read-back row is not valid JSON.
 async fn read_row_by_pk(
     conn: &mut AsyncPgConnection,
+    binds: &UploadBinds<'_>,
     select_list: &str,
     table: &str,
     version_column: &str,
     pk_columns: &[String],
     pk_values: &[WireValue],
 ) -> Result<Option<ServerRow>, MaterializerError> {
-    let predicate: Vec<String> = pk_columns
+    let columns = pk_columns
         .iter()
-        .enumerate()
-        .map(|(index, col)| format!("{} = ${}", quote_ident(col), index + 1))
-        .collect();
-    let sql = format!(
-        "SELECT row_to_json(r)::text AS row_json FROM (SELECT {select_list} FROM {} t WHERE {}) r LIMIT 1",
-        quote_ident(table),
-        predicate.join(" AND "),
-    );
-    let mut query = sql_query(sql).into_boxed::<diesel::pg::Pg>();
-    for value in pk_values {
-        query = bind_value_pg(query, value);
-    }
-    let rows: Vec<RowJson> = diesel_async::RunQueryDsl::load(query, conn).await?;
-    let Some(row) = rows.into_iter().next() else {
+        .zip(pk_values)
+        .map(|(column, value)| binds.column_named(table, column, value))
+        .collect::<Result<_, _>>()?;
+    let query = MatchingRows::json(table, select_list, columns);
+    let Some(row_json) = diesel_async::RunQueryDsl::get_result::<String>(query, conn)
+        .await
+        .optional()?
+    else {
         return Ok(None);
     };
-    let json: serde_json::Value = serde_json::from_str(&row.row_json)
+    let json: serde_json::Value = serde_json::from_str(&row_json)
         .map_err(|err| MaterializerError::Parse(format!("{err}")))?;
     let version = json
         .get(version_column)
         .map(json_scalar_to_string)
         .unwrap_or_default();
-    Ok(Some(ServerRow {
-        version,
-        row_json: row.row_json,
-    }))
+    Ok(Some(ServerRow { version, row_json }))
 }
 
 /// The stored form of one wire value for a settled conflict outcome.
@@ -3841,6 +3814,7 @@ pub(crate) fn wire_value(value: &crate::writer_schema::StoredValue) -> WireValue
 /// `select_list`, the table's catalog columns.
 pub(crate) async fn read_settled_conflict_row(
     conn: &mut AsyncPgConnection,
+    binds: &UploadBinds<'_>,
     select_list: &str,
     table: &str,
     version_column: &str,
@@ -3850,6 +3824,7 @@ pub(crate) async fn read_settled_conflict_row(
     let values: Vec<WireValue> = pk_values.iter().map(wire_value).collect();
     read_row_by_pk(
         conn,
+        binds,
         select_list,
         table,
         version_column,
@@ -3857,27 +3832,6 @@ pub(crate) async fn read_settled_conflict_row(
         &values,
     )
     .await
-}
-
-/// Bind one wire value with the Postgres SQL type matching its variant.
-fn bind_value_pg<'a>(
-    query: BoxedSqlQuery<'a, diesel::pg::Pg, SqlQuery>,
-    value: &WireValue,
-) -> BoxedSqlQuery<'a, diesel::pg::Pg, SqlQuery> {
-    match value {
-        Value::Integer(int) => query.bind::<BigInt, _>(*int),
-        Value::Real(real) => query.bind::<Double, _>(*real),
-        Value::Text(text) => query.bind::<Text, _>(text.clone()),
-        Value::Blob(blob) => query.bind::<Binary, _>(blob.clone()),
-        Value::Null => query.bind::<Nullable<Text>, _>(None::<String>),
-    }
-}
-
-/// `SELECT json_object(...)` row.
-#[derive(QueryableByName)]
-struct RowJson {
-    #[diesel(sql_type = Text)]
-    row_json: String,
 }
 
 /// Render a JSON scalar as the text the wire form expects.

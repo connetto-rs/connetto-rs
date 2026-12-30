@@ -81,6 +81,7 @@ pub mod snapshot;
 mod subscription_shape;
 pub mod throttle;
 pub mod timeline;
+mod upload_binds;
 pub mod write_target;
 pub mod writer_schema;
 

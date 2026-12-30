@@ -2376,6 +2376,127 @@ async fn a_grant_past_its_window_refuses_the_dial_as_a_window() {
     run.await.expect("the run ends");
 }
 
+/// A dial by a certified device whose task has yet to serve completes once
+/// the listener serves.
+#[cfg(feature = "peer")]
+#[tokio::test]
+async fn a_dial_before_the_listener_serves_links_once_it_does() {
+    let (key, der) = attesting_key();
+    let now = whole_second();
+    let authority = authority(now).await;
+    let held = issue_for(&authority, &key, now, 12 * HOUR, positive_serial(5));
+    let (events, _events) = broadcast::channel(64);
+    let (end_tx, end_rx) = watch::channel(());
+    let peer = peer(&authority);
+    let (far, _far_events) = far_peer(&authority, positive_serial(9));
+    let far_address = far.local_addr().expect("the far node serves");
+    let link = FakeLink {
+        state: Arc::new(Mutex::new(FakeState::default())),
+        events,
+        end: end_rx,
+        issuer: Arc::new(authority.issuer),
+        certificate: authority.certificate,
+        ask: Ask::Lost,
+        gate: None,
+        grant_from: None,
+    };
+    let (hotspot_tx, _hotspot_rx) = mpsc::unbounded_channel();
+    let (bluetooth_tx, _bluetooth_rx) = mpsc::unbounded_channel();
+    let (enroller, handle) = Enroller::new(
+        Arc::new(RunKeys { der }),
+        Some(HOUR),
+        vec![authority.root.clone()],
+        Some(held),
+        Vec::new(),
+        inbox(),
+        SystemTime::now,
+        peer,
+        hotspot_tx,
+        bluetooth_tx,
+    );
+    assert!(
+        handle.certificate().is_some(),
+        "the stored certificate is published before the task runs"
+    );
+
+    // The test runs on one thread, so the dial is polled before the task.
+    let run = tokio::spawn(run(link, enroller));
+    handle
+        .link_peer(far_address)
+        .await
+        .expect("a certified device links");
+
+    end_tx.send(()).expect("the run ends");
+    run.await.expect("the run ends");
+}
+
+/// A certified device that never serves refuses the dial once the wait ends,
+/// and at once with its links off.
+#[cfg(feature = "peer")]
+#[tokio::test(start_paused = true)]
+async fn a_dial_by_a_device_that_never_serves_ends_with_the_wait() {
+    let (key, _der) = attesting_key();
+    let now = whole_second();
+    let authority = authority(now).await;
+    let held = issue_for(&authority, &key, now, 12 * HOUR, positive_serial(5));
+    let (events, _events) = broadcast::channel(64);
+    let (end_tx, end_rx) = watch::channel(());
+    let peer = peer(&authority);
+    let link = FakeLink {
+        state: Arc::new(Mutex::new(FakeState::default())),
+        events,
+        end: end_rx,
+        issuer: Arc::new(authority.issuer),
+        certificate: authority.certificate,
+        ask: Ask::Lost,
+        gate: None,
+        grant_from: None,
+    };
+    let (hotspot_tx, _hotspot_rx) = mpsc::unbounded_channel();
+    let (bluetooth_tx, _bluetooth_rx) = mpsc::unbounded_channel();
+    let (enroller, handle) = Enroller::new(
+        Arc::new(RefusingKeys),
+        Some(HOUR),
+        vec![authority.root.clone()],
+        Some(held),
+        Vec::new(),
+        inbox(),
+        SystemTime::now,
+        peer,
+        hotspot_tx,
+        bluetooth_tx,
+    );
+    let run = tokio::spawn(run(link, enroller));
+    let address = "127.0.0.1:9".parse().expect("loopback");
+
+    let asked = tokio::time::Instant::now();
+    let refused = handle.link_peer(address).await;
+    assert!(
+        matches!(
+            refused,
+            Err(PeerError::Link(connetto_peer::LinkError::NotServing))
+        ),
+        "the refusal names the node that does not serve, got {refused:?}"
+    );
+    assert_eq!(
+        asked.elapsed().as_secs(),
+        30,
+        "the dial waits for the whole bound"
+    );
+
+    handle.set_peer_links(false);
+    let asked = tokio::time::Instant::now();
+    let refused = handle.link_peer(address).await;
+    assert!(
+        matches!(refused, Err(PeerError::LinksOff)),
+        "links off refuse the dial, got {refused:?}"
+    );
+    assert_eq!(asked.elapsed(), Duration::ZERO, "links off never wait");
+
+    end_tx.send(()).expect("the run ends");
+    run.await.expect("the run ends");
+}
+
 /// The refusal of a device that holds no certificate (R76 proof 4).
 #[cfg(feature = "peer")]
 #[tokio::test]
