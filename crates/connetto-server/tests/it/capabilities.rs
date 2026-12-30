@@ -1,6 +1,5 @@
 //! Share-link issuance under the caller's policies.
 
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -9,10 +8,52 @@ use connetto_core::auth::{
     AuthContext, CapabilitySubject, Principal, ShareLinkKey, Subject, VerifiedSession,
 };
 use connetto_core::messages::Grant;
-use connetto_server::audit::{AuthEvent, AuthOp};
+use connetto_schema::account_events;
+use connetto_schema::authz_account_operation::AccountOperation;
 use connetto_server::{AuthConfig, CapabilityIssuer, ShareError, TokenAuthority};
 use connetto_test_harness::Fixture;
 use connetto_test_harness::share_links::{self, ShareFixture};
+use diesel::{ExpressionMethods as _, QueryDsl as _};
+use diesel_async::RunQueryDsl as _;
+use rosetta_uuid::Uuid;
+
+/// The columns a `capability_minted` row fills or leaves empty.
+#[derive(diesel::Queryable, Debug, PartialEq, Eq)]
+struct MintRow {
+    user: Option<Uuid>,
+    table: Option<String>,
+    row_namespace: Option<Uuid>,
+    row: Option<Uuid>,
+    subject_namespace: Option<Uuid>,
+    subject: Option<Uuid>,
+}
+
+/// Every `capability_minted` row of `sessions`, in the order they were
+/// written.
+async fn mint_rows(fixture: &Fixture, sessions: &[SessionId]) -> Vec<MintRow> {
+    account_events::table
+        .filter(
+            account_events::session_id.eq_any(
+                sessions
+                    .iter()
+                    .map(|session| Uuid::from(*session.as_uuid()))
+                    .collect::<Vec<_>>(),
+            ),
+        )
+        .filter(account_events::operation.eq(AccountOperation::CapabilityMinted))
+        .order(account_events::id)
+        .select((
+            account_events::user_id,
+            account_events::table_name,
+            account_events::row_namespace_id,
+            account_events::row_id,
+            account_events::subject_namespace_id,
+            account_events::subject_id,
+        ))
+        .load(&mut fixture.admin().get().await.expect("a connection"))
+        .await
+        .expect("read the mint rows")
+}
 
 fn caller(identity: Option<&str>, links: &[ShareLinkKey]) -> Principal {
     let session_id = SessionId::from_token_hash(identity.unwrap_or("anonymous"));
@@ -52,7 +93,7 @@ fn issuer(fixture: &Fixture, config: &AuthConfig) -> CapabilityIssuer {
         Arc::new(TokenAuthority::generate(config).expect("authority")),
         fixture.admin().clone(),
         config,
-        Arc::new(|_| {}),
+        fixture.admin().clone(),
     )
 }
 
@@ -62,13 +103,11 @@ async fn only_caller_visible_links_are_minted_and_audited() {
     let link = setup(&fixture).await;
     let config = AuthConfig::default();
     let authority = Arc::new(TokenAuthority::generate(&config).expect("authority"));
-    let recorded: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
-    let sink = Arc::clone(&recorded);
     let issuer = CapabilityIssuer::new(
         Arc::clone(&authority),
         fixture.admin().clone(),
         &config,
-        Arc::new(move |event| sink.lock().push(event)),
+        fixture.admin().clone(),
     );
     let creator = issuer
         .issue(&caller(Some("alice"), &[]), link, None)
@@ -94,19 +133,68 @@ async fn only_caller_visible_links_are_minted_and_audited() {
             .expect_err("link hidden");
         assert!(matches!(error, ShareError::Unauthorized { link: denied } if denied == link));
     }
-    let events = recorded.lock();
-    assert_eq!(events.len(), 2);
-    for event in events.iter() {
-        assert_eq!(event.op, AuthOp::CapabilityMinted);
-        assert_eq!(event.subject.as_deref(), Some(link.to_string().as_str()));
-        assert!(event.table_name.is_none());
-        assert!(event.pk.is_none());
-    }
+    let names_the_link = |user| MintRow {
+        user,
+        table: Some("share_links".to_owned()),
+        row_namespace: Some(link.namespace_id),
+        row: Some(link.id),
+        subject_namespace: None,
+        subject: None,
+    };
     assert_eq!(
-        events[0].user_id,
-        Some(connetto_test_harness::ids::user("alice"))
+        mint_rows(
+            &fixture,
+            &["alice", "anonymous", "bob"].map(SessionId::from_token_hash),
+        )
+        .await,
+        [
+            names_the_link(Some(connetto_test_harness::ids::user("alice"))),
+            names_the_link(None),
+        ],
+        "one row per certified mint naming the link as its row, none per refusal"
     );
-    assert_eq!(events[1].user_id, None);
+}
+
+/// A mint whose `capability_minted` row cannot be written answers no token.
+#[tokio::test]
+async fn a_mint_whose_row_cannot_be_written_issues_no_token() {
+    let fixture = Fixture::acquire().await;
+    let link = setup(&fixture).await;
+    fixture
+        .exec(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'unaudited') \
+             THEN CREATE ROLE unaudited LOGIN PASSWORD 'unaudited'; END IF; END $$",
+        )
+        .await;
+    fixture.exec("REVOKE account_auditor FROM unaudited").await;
+    let unaudited =
+        connetto_test_harness::pool_for(&connetto_test_harness::server_fixture::with_user_url(
+            fixture.admin_url(),
+            "unaudited",
+            "unaudited",
+        ))
+        .await;
+    let config = AuthConfig::default();
+    let issuer = CapabilityIssuer::new(
+        Arc::new(TokenAuthority::generate(&config).expect("authority")),
+        fixture.admin().clone(),
+        &config,
+        unaudited,
+    );
+    let refused = issuer
+        .issue(&caller(Some("alice"), &[]), link, None)
+        .await
+        .expect_err("an unrecorded mint answers no token");
+    assert!(
+        matches!(refused, ShareError::Unrecorded { link: named, .. } if named == link),
+        "{refused:?}"
+    );
+    assert!(
+        mint_rows(&fixture, &[SessionId::from_token_hash("alice")])
+            .await
+            .is_empty(),
+        "the refused mint left no row"
+    );
 }
 
 #[tokio::test]
@@ -233,7 +321,7 @@ async fn token_lifetime_is_capped_by_the_link_deadline() {
         Arc::clone(&authority),
         fixture.admin().clone(),
         &config,
-        Arc::new(|_| {}),
+        fixture.admin().clone(),
     );
     let principal = caller(Some("alice"), &[]);
     let capped = issuer

@@ -26,7 +26,7 @@ use connetto_demo_deployment::{ARTIFACT_KEY, CLIENT_BUILDS, ClientBuild, READER_
 use connetto_demo_tools::artifacts;
 use connetto_server::served::DEFAULT_SCHEMAS;
 use connetto_test_harness::stack::{DEMO_DEPLOYMENT, repo_path};
-use connetto_test_harness::{ConnettoDefaults, OWNER, run_step};
+use connetto_test_harness::{OWNER, run_step};
 use connetto_translate::{Acknowledgements, Documents, ServerStep, TierSource};
 
 const USAGE: &str = "demo-schema artifacts\ndemo-schema fetch\ndemo-schema export-tier --schema <schema.sql> --tier <tier.sql> --dir <tier_history> [--check]";
@@ -46,7 +46,7 @@ fn write_artifacts() -> Result<()> {
         DEMO_DEPLOYMENT.reader_role,
     )
     .with_core(connetto_schema::SQL);
-    let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents)?;
+    let catalog = connetto_server::schema::catalog(documents)?;
     let acknowledged = Acknowledgements::new().with_core();
     let directory = artifact_directory()?;
     std::fs::create_dir_all(&directory)
@@ -60,7 +60,7 @@ fn write_artifacts() -> Result<()> {
         let translated = if let Some(fixture) = fixture {
             let documents =
                 Documents::new(fixture.schema, fixture.policies, fixture.roles, READER_ROLE);
-            let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents)?;
+            let catalog = connetto_server::schema::catalog(documents)?;
             run_step(
                 ServerStep::new(documents, &catalog, OWNER, &DEFAULT_SCHEMAS).with_shared(shared),
             )

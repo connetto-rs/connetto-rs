@@ -19,14 +19,12 @@ use connetto_core::messages::{
     SubscriptionShape, SubscriptionSpec,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
-use connetto_schema::{account_events, authz_account_operation::AccountOperation};
 use connetto_schema_sync::connetto_sync_events;
-use connetto_server::audit::{AuthOp, SyncOp};
+use connetto_server::audit::SyncOp;
 use connetto_server::builder::{
     BuildError, ContentBuildError, ContentSettings, Database, OidcProvider, ServeError,
     ServerBuilder, ServerParts, StoreSpec, TokenKeys,
 };
-use connetto_server::defaults::auth_events;
 use connetto_server::device_cert::DeviceCertConfig;
 use connetto_server::portability::DataRequester;
 use connetto_server::{
@@ -151,7 +149,6 @@ async fn seed_owned_rls(pool: &Pool<AsyncPgConnection>, fixture: &Fixture, user_
         OWNED_PG_DDL,
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON owned TO app_reader",
-        "GRANT SELECT ON auth_events TO app_reader",
         "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader",
     ] {
         exec(pool, stmt).await;
@@ -1211,7 +1208,6 @@ async fn seed_no_rls_orders(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
         PG_DDL,
         "GRANT USAGE ON SCHEMA public TO app_reader",
         "GRANT SELECT ON orders TO app_reader",
-        "GRANT SELECT ON auth_events TO app_reader",
         "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader",
     ] {
         exec(pool, stmt).await;
@@ -1223,8 +1219,8 @@ async fn seed_no_rls_orders(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
 }
 
 /// Logging out revokes the session the live connection belongs to, the
-/// connection hears the revocation as its last frame, and the audit switch
-/// left exactly one row saying it was a logout.
+/// connection hears the revocation as its last frame, and `account_events`
+/// holds the sign-in and then the logout for the user.
 #[tokio::test]
 async fn a_logout_revokes_the_live_session_and_the_audit_records_it() {
     let _keyring = isolated_session_keyring();
@@ -1273,37 +1269,11 @@ async fn a_logout_revokes_the_live_session_and_the_audit_records_it() {
         other => panic!("the session's last frame says {other:?}"),
     }
 
-    // The logout's write is queued, so it lands shortly after the response.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut ops = audit_ops(&pool).await;
-    while !ops.iter().any(|op| op == "logged_out") && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        ops = audit_ops(&pool).await;
-    }
-    // Core records the sign-in in its session's transaction.
-    let mut connection = pool.get().await.expect("admin connection");
-    let logins: Vec<rosetta_utc::TimestampUTC> = account_events::table
-        .filter(account_events::user_id.eq(user_id))
-        .filter(account_events::operation.eq(AccountOperation::LoggedIn))
-        .select(account_events::at)
-        .load(&mut connection)
-        .await
-        .expect("read the login events");
-    let logouts: Vec<chrono::DateTime<chrono::Utc>> = auth_events::table
-        .filter(auth_events::op.eq(AuthOp::LoggedOut))
-        .select(auth_events::at)
-        .load(&mut connection)
-        .await
-        .expect("read the logout events");
+    // Core records both in the transactions that sign in and revoke.
     assert_eq!(
-        (logins.len(), ops),
-        (1, vec!["logged_out".to_owned()]),
-        "a sign-in and its logout leave one row each"
-    );
-    assert!(
-        std::time::SystemTime::try_from(*logins[0].as_ref()).expect("the login time")
-            <= std::time::SystemTime::from(logouts[0]),
-        "the login comes first"
+        audit_ops(&pool, user_id).await,
+        ["logged_in", "logged_out"],
+        "a sign-in and its logout leave one row each, in order"
     );
     stream.abort();
     http.abort();
@@ -1620,14 +1590,12 @@ fn a_replica_refusal_stops_the_translation_step() {
         "{OWNED_POLICIES}\nCREATE POLICY owned_self ON owned FOR SELECT \
          USING (EXISTS (SELECT 1 FROM owned o WHERE o.id = owned.id));"
     );
-    let refused = connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            OWNED_PG_DDL,
-            &policies,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+    let refused = connetto_test_harness::artifact(connetto_translate::Documents::new(
+        OWNED_PG_DDL,
+        &policies,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect_err("a self-referential policy refuses");
     assert!(
         matches!(refused, connetto_translate::SchemaError::Translate(_)),
@@ -1931,7 +1899,7 @@ async fn missing(
 }
 
 /// A table one of the schema's members names and the deployment never
-/// created refuses the build naming it, the audit table always and the ban
+/// created refuses the build naming it, `account_events` always and the ban
 /// and enrolment tables only when those are turned on.
 #[tokio::test]
 async fn a_missing_schema_table_refuses_naming_it() {
@@ -1941,14 +1909,22 @@ async fn a_missing_schema_table_refuses_naming_it() {
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    exec(&pool, "DROP TABLE auth_events").await;
+    exec(
+        &pool,
+        "ALTER TABLE account_events RENAME TO account_events_away",
+    )
+    .await;
 
     let audit = missing(&fixture, |builder| builder).await;
     assert!(
-        audit.starts_with("table auth_events does not exist"),
+        audit.starts_with("table account_events does not exist"),
         "{audit}"
     );
-    connetto_test_harness::provision_audit(&pool).await;
+    exec(
+        &pool,
+        "ALTER TABLE account_events_away RENAME TO account_events",
+    )
+    .await;
     exec(
         &pool,
         "ALTER TABLE platform_user_blocks RENAME TO platform_user_blocks_away",
@@ -2010,26 +1986,78 @@ async fn a_missing_schema_table_refuses_naming_it() {
     );
 }
 
+/// A login that may not switch to `account_auditor` refuses boot naming the
+/// role, and one that may passes.
 #[tokio::test]
-async fn an_audit_table_outside_the_publication_refuses_startup() {
+async fn a_login_that_cannot_act_as_the_account_auditor_refuses_startup() {
+    let fixture = Fixture::acquire().await;
+    let pool = admin_pool(&fixture).await;
+    exec(
+        &pool,
+        "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'auditless') \
+         THEN CREATE ROLE auditless LOGIN PASSWORD 'auditless'; END IF; END $$",
+    )
+    .await;
+    exec(&pool, "REVOKE account_auditor FROM auditless").await;
+    let login = connetto_test_harness::pool_for(&with_user_url(
+        fixture.admin_url(),
+        "auditless",
+        "auditless",
+    ))
+    .await;
+    match connetto_server::preflight::require(&login, &[connetto_server::audit::AUDITOR_ACCESS])
+        .await
+    {
+        Err(PreflightError::ServiceRole { role }) => assert_eq!(role, "account_auditor"),
+        other => panic!("unexpected probe result {other:?}"),
+    }
+    exec(
+        &pool,
+        "GRANT account_auditor TO auditless WITH INHERIT FALSE, SET TRUE",
+    )
+    .await;
+    connetto_server::preflight::require(&login, &[connetto_server::audit::AUDITOR_ACCESS])
+        .await
+        .expect("a login holding the auditor passes");
+}
+
+/// An `account_auditor` that may not call either account function refuses
+/// boot naming the function.
+#[tokio::test]
+async fn an_auditor_without_execute_on_the_account_functions_refuses_startup() {
     let _keyring = isolated_session_keyring();
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
     fixture.provision_auth_tables().await;
-    exec(
-        &pool,
-        &format!("ALTER PUBLICATION {PUBLICATION} DROP TABLE auth_events"),
-    )
-    .await;
-    let (builder, _idp, _keys) = builder_over(&fixture, 0).await;
-    match refused(builder.build().await, "audit changes must be published") {
-        BuildError::Preflight(PreflightError::Missing { noun, name }) => {
-            assert_eq!(noun, "replicated table");
-            assert_eq!(name, "auth_events");
+    for function in [
+        "authz.record_account_event(authz.account_operation,uuid,uuid,uuid,uuid,uuid,uuid,uuid,\
+         text,uuid,uuid,uuid,uuid,text,text,text)",
+        "authz.account_events_for_session(uuid)",
+    ] {
+        exec(
+            &pool,
+            &format!("REVOKE EXECUTE ON FUNCTION {function} FROM account_auditor"),
+        )
+        .await;
+        let (builder, _idp, _keys) = builder_over(&fixture, 0).await;
+        let refusal = refused(builder.build().await, "the auditor must call the function");
+        exec(
+            &pool,
+            &format!("GRANT EXECUTE ON FUNCTION {function} TO account_auditor"),
+        )
+        .await;
+        match refusal {
+            BuildError::Preflight(PreflightError::ServiceFunction {
+                role,
+                function: named,
+            }) => {
+                assert_eq!(role, "account_auditor");
+                assert_eq!(named, function);
+            }
+            other => panic!("unexpected startup result {other:?}"),
         }
-        other => panic!("unexpected startup result {other:?}"),
     }
 }
 
@@ -2068,7 +2096,7 @@ async fn a_table_a_policy_reads_outside_the_publication_refuses_startup() {
     }
     for stmt in [
         "GRANT USAGE ON SCHEMA public TO app_reader",
-        "GRANT SELECT ON owned, members, auth_events TO app_reader",
+        "GRANT SELECT ON owned, members TO app_reader",
         "GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer TO app_reader",
     ] {
         exec(&pool, stmt).await;
@@ -2144,47 +2172,6 @@ async fn a_major_without_its_partitions_refuses_startup() {
         "the refusal names the script: {refusal}"
     );
     connetto_test_harness::standard_schema::add_major(&pool, OPLOG_MAJOR).await;
-}
-
-#[tokio::test]
-async fn an_audit_reader_without_select_refuses_startup() {
-    let _keyring = isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    let pool = admin_pool(&fixture).await;
-    reset_fixture(&pool, &fixture).await;
-    fixture.provision_auth_tables().await;
-    exec(&pool, "REVOKE SELECT ON auth_events FROM app_reader").await;
-    let (builder, _idp, _keys) = builder_over(&fixture, 0).await;
-    match refused(builder.build().await, "the audit reader requires SELECT") {
-        BuildError::Preflight(PreflightError::ReadDenied { table, role }) => {
-            assert_eq!(table, "auth_events");
-            assert_eq!(role, "app_reader");
-        }
-        other => panic!("unexpected startup result {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn an_audit_reader_filtered_by_row_security_refuses_startup() {
-    let _keyring = isolated_session_keyring();
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    let pool = admin_pool(&fixture).await;
-    reset_fixture(&pool, &fixture).await;
-    fixture.provision_auth_tables().await;
-    exec(&pool, "ALTER TABLE auth_events ENABLE ROW LEVEL SECURITY").await;
-    let (builder, _idp, _keys) = builder_over(&fixture, 0).await;
-    match refused(
-        builder.build().await,
-        "the audit reader must see every receipt",
-    ) {
-        BuildError::Preflight(PreflightError::ReadFiltered { table, role }) => {
-            assert_eq!(table, "auth_events");
-            assert_eq!(role, "app_reader");
-        }
-        other => panic!("unexpected startup result {other:?}"),
-    }
 }
 
 #[tokio::test]

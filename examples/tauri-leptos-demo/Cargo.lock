@@ -1163,7 +1163,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#89cb585acad4a7ebbe2f6030daf08414696a8426"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8dadf6f856838de17070c2985d964af4708898fa"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -1686,9 +1686,9 @@ dependencies = [
 
 [[package]]
 name = "diesel-builders"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8541277fc620438780844c5d2787c8a2b00518e46761a489675e1f1ecc400725"
+checksum = "2b0868f958b7db6b402dc5da795c633a97b9de5e1873fa1dd3ecc649c50f75ac"
 dependencies = [
  "diesel",
  "diesel-builders-derive",
@@ -1700,9 +1700,9 @@ dependencies = [
 
 [[package]]
 name = "diesel-builders-derive"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50a8b4038f7e3b15146b4db7ec5aabf4523cdf6d405e2e366220924d936e4a2c"
+checksum = "05a723713cc25019206a65d0e3bc50faf0cd20ca3bb0c0354990cba9c523229d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7076,9 +7076,9 @@ dependencies = [
 
 [[package]]
 name = "validation-errors"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38cb71208f92e719bc7afce4a9eb058b9601e2e31cca79d9e91236c668759738"
+checksum = "9312efd473081f4d1d7d0cbdba3318cbff925974512f1b216f2d0ae058ad9606"
 dependencies = [
  "diesel",
  "diesel-builders",

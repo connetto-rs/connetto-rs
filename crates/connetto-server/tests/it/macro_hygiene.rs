@@ -12,9 +12,6 @@ mod colliding {
 
     connetto_server::connetto_schema! {
         pub struct HygieneSchema;
-
-        audit_row_key: uuid::Uuid => diesel::sql_types::Uuid,
-        audit_ddl: connetto_server::connetto_audit_ddl!("UUID"),
     }
 
     /// A query the caller builds through its own named imports.

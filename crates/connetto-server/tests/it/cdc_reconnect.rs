@@ -45,7 +45,7 @@ const QUERY: &str = "SELECT * FROM orders WHERE quantity > 0";
 /// tables the publication carries (R77 decision 11). A publication row for a
 /// table outside the catalog wedges the change stream.
 fn catalog_ddl() -> String {
-    connetto_server::schema::engine_ddl::<ConnettoDefaults>(PG_DDL)
+    connetto_server::schema::engine_ddl(PG_DDL)
 }
 
 async fn exec(pool: &Pool<AsyncPgConnection>, sql: &str) {

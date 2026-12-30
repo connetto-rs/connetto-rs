@@ -6,7 +6,7 @@ use connetto_core::SessionId;
 use connetto_core::auth::{AuthContext, Principal, Subject, UnsetSettings, VerifiedSession};
 use connetto_server::rules::Rules;
 use connetto_server::{Authorization, WatcherContext};
-use connetto_test_harness::{ConnettoDefaults, FIXTURE_READER, FIXTURE_ROLES, Fixture};
+use connetto_test_harness::{FIXTURE_READER, FIXTURE_ROLES, Fixture};
 use diesel::ExpressionMethods as _;
 use diesel_async::RunQueryDsl;
 use subql::backend::{Pg18, Postgres, Value};
@@ -79,7 +79,7 @@ async fn setup(fixture: &Fixture) -> Rules {
         .execute(&mut *connection)
         .await
         .expect("seed ledger");
-    connetto_test_harness::document_rules::<ConnettoDefaults>(connetto_translate::Documents::new(
+    connetto_test_harness::document_rules(connetto_translate::Documents::new(
         CATALOG_DDL,
         POLICIES,
         FIXTURE_ROLES,

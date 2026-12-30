@@ -143,13 +143,14 @@ async fn an_absent_audit_reader_table_refuses_the_boot() {
 }
 
 #[tokio::test]
-async fn an_audit_reader_catalog_failure_is_reported_as_a_probe_error() {
+async fn a_reader_catalog_failure_is_reported_as_a_probe_error() {
     let fixture = Fixture::acquire().await;
     tokio::time::timeout(Duration::from_secs(15), async {
         fixture
             .setup(&[
+                "CREATE TABLE read_in_full (id INTEGER PRIMARY KEY)",
                 "CREATE ROLE audit_reader LOGIN PASSWORD 'audit_reader'",
-                "GRANT SELECT ON auth_events TO audit_reader",
+                "GRANT SELECT ON read_in_full TO audit_reader",
             ])
             .await;
         let reader = pool_for(&with_user_url(
@@ -158,10 +159,10 @@ async fn an_audit_reader_catalog_failure_is_reported_as_a_probe_error() {
             "audit_reader",
         ))
         .await;
-        let required = [Artifact::ReadInFull("auth_events")];
+        let required = [Artifact::ReadInFull("read_in_full")];
         preflight::require(&reader, &required)
             .await
-            .expect("the reader can read the audit table");
+            .expect("the reader can read the table");
 
         fixture
             .exec("REVOKE SELECT ON pg_catalog.pg_class FROM PUBLIC")
@@ -173,7 +174,7 @@ async fn an_audit_reader_catalog_failure_is_reported_as_a_probe_error() {
             panic!("the catalog query must fail as a probe");
         };
         assert_eq!(noun, "table");
-        assert_eq!(name, "auth_events");
+        assert_eq!(name, "read_in_full");
         let diesel::result::Error::DatabaseError(_, detail) = source else {
             panic!("the probe must preserve the database error");
         };
@@ -184,7 +185,7 @@ async fn an_audit_reader_catalog_failure_is_reported_as_a_probe_error() {
             .await;
         preflight::require(&reader, &required)
             .await
-            .expect("catalog access restores the audit readiness check");
+            .expect("catalog access restores the readiness check");
     })
     .await
     .expect("the catalog-access scenario completes");

@@ -104,7 +104,7 @@ pub fn artifact_file(schema: &str, policies: &str) -> PathBuf {
         crate::FIXTURE_ROLES,
         crate::FIXTURE_READER,
     );
-    let (_, path) = crate::cluster::shared_artifact::<crate::ConnettoDefaults>(
+    let (_, path) = crate::cluster::shared_artifact(
         documents,
         &connetto_server::served::DEFAULT_SCHEMAS,
         &[],
@@ -127,14 +127,6 @@ pub async fn exec(pool: &Pool<AsyncPgConnection>, sql: &str) {
         .unwrap_or_else(|err| panic!("statement failed ({sql}): {err}"));
 }
 
-/// Drop and recreate the audit table every server appends access changes to,
-/// so each run reads its own rows.
-pub async fn reset_audit_table(pool: &Pool<AsyncPgConnection>) {
-    exec(pool, "DROP TABLE IF EXISTS auth_events").await;
-    exec(pool, "DROP TYPE IF EXISTS connetto_auth_op").await;
-    crate::provision_audit(pool).await;
-}
-
 /// Reset the orders fixture, auth tables and reader role for one server run.
 pub async fn reset_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
     exec(pool, "DROP TABLE IF EXISTS orders CASCADE").await;
@@ -143,7 +135,6 @@ pub async fn reset_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
         "TRUNCATE connetto_writers, connetto_settlements, connetto_session_writers, connetto_courier_notices",
     )
     .await;
-    reset_audit_table(pool).await;
     exec(pool, PG_DDL).await;
     provision_cap_policies(pool, PG_DDL, NO_POLICIES).await;
     exec(
@@ -153,7 +144,6 @@ pub async fn reset_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fixture) {
     )
     .await;
     exec(pool, "GRANT USAGE ON SCHEMA public TO app_reader").await;
-    exec(pool, "GRANT SELECT ON auth_events TO app_reader").await;
     exec(
         pool,
         "GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO app_reader",
@@ -300,22 +290,25 @@ pub async fn mint_refresh_token(auth_base: &str) -> String {
     refresh
 }
 
-/// Every `op` the audit table recorded so far, in order.
+/// Every operation `account_events` recorded for `user` so far, in order.
 ///
 /// # Panics
 ///
-/// When the audit table cannot be read.
-pub async fn audit_ops(pool: &Pool<AsyncPgConnection>) -> Vec<String> {
+/// When `account_events` cannot be read.
+pub async fn audit_ops(pool: &Pool<AsyncPgConnection>, user: rosetta_uuid::Uuid) -> Vec<String> {
     #[derive(QueryableByName)]
     struct Row {
         #[diesel(sql_type = diesel::sql_types::Text)]
-        op: String,
+        operation: String,
     }
     let mut conn = pool.get().await.expect("connection");
-    let rows: Vec<Row> =
-        sql_query("SELECT CAST(op AS TEXT) AS op FROM auth_events ORDER BY at, op")
-            .get_results(&mut conn)
-            .await
-            .expect("read auth_events");
-    rows.into_iter().map(|row| row.op).collect()
+    let rows: Vec<Row> = sql_query(
+        "SELECT CAST(operation AS TEXT) AS operation FROM account_events \
+         WHERE user_id = $1 ORDER BY id",
+    )
+    .bind::<rosetta_uuid::sql_types::Uuid, _>(user)
+    .get_results(&mut conn)
+    .await
+    .expect("read account_events");
+    rows.into_iter().map(|row| row.operation).collect()
 }

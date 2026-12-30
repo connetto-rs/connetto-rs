@@ -109,8 +109,7 @@ impl Running {
                 fixture.admin_url().to_owned(),
                 with_user_url(fixture.admin_url(), "app_reader", "app_reader"),
             ),
-            connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(documents)
-                .expect("the documents translate"),
+            connetto_test_harness::artifact(documents).expect("the documents translate"),
             TokenKeys::from_pem(
                 std::fs::read(private).expect("private key"),
                 std::fs::read(public).expect("public key"),

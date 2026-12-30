@@ -2,9 +2,8 @@
 
 /// The files the step reads, from the repository root. The crates among them
 /// live in this repository, so the lock file holds no revision for them.
-const INPUTS: [&str; 20] = [
+const INPUTS: [&str; 19] = [
     "crates/connetto-core/src",
-    "crates/connetto-server/src/audit.rs",
     "crates/connetto-server/src/defaults.rs",
     "crates/connetto-server/src/schema.rs",
     "crates/connetto-server/src/served.rs",

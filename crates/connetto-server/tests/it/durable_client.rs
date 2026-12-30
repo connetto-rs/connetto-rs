@@ -71,14 +71,12 @@ const SPEC: OwnedAbove = OwnedAbove { floor: 0 };
 
 /// The client's schema, from the artifact the server serves.
 fn schema() -> SyncSchema {
-    let artifact = connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            OWNED_PG_DDL,
-            OWNED_POLICIES,
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+    let artifact = connetto_test_harness::artifact(connetto_translate::Documents::new(
+        OWNED_PG_DDL,
+        OWNED_POLICIES,
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("translate the sources");
     SyncSchema::new(artifact.bundle().clone())
 }

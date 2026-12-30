@@ -3,95 +3,44 @@
 use std::time::Duration;
 
 use connetto_core::SessionId;
+use connetto_core::test_support::share_link;
+use connetto_schema::account_events;
+use connetto_schema::authz_account_operation::AccountOperation;
 use connetto_schema_sync::{connetto_sync_event_downloads, connetto_sync_events};
 use connetto_server::audit::{
-    AUTH_OP_TYPE, AuthEvent, AuthOp, ConnettoAuditSchema, SyncEvent, SyncOp, SyncStore,
-    pg_audit_hook,
+    AccountEventStore, AuthEvent, SyncEvent, SyncOp, SyncStore, pg_audit_hook,
 };
-use connetto_server::defaults::ConnettoDefaults;
 use connetto_server::writer_schema::SettlePath;
+use connetto_test_harness::server_fixture::with_user_url;
 use connetto_test_harness::{Fixture, PUBLICATION, SLOT, engine_ddl, start_replication_on};
 use diesel::prelude::*;
 use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use pg_walstream::{ColumnValue, EventType};
+use rosetta_uuid::Uuid;
 use subql::{CdcSource, PgStreamingCdcSource, PgStreamingConfig, SourceItem};
 
+use super::audit_producers::{login, service, session_of};
 use super::logging::{LogCapture, with_capture};
 
-/// Serializes these tests. Each drops and recreates the one `auth_events`
-/// table and its enum type, so concurrent runs race on the DDL. Same treatment
-/// `e2e.rs` gives the fixtures it shares.
+/// Serializes the tests that change what every writer of `account_events`
+/// meets, a refusing trigger or the replication slot.
 static PG_SERIAL: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-// The default schema over `Id = String`, matching `authn_db.rs`.
-use connetto_server::defaults::{ConnettoAudit, auth_events};
-
-/// Recreates the reference audit enum and table.
-async fn reset_audit_table(pool: &Pool<AsyncPgConnection>) {
-    let mut conn = pool.get().await.expect("connection");
-    for stmt in [
-        "DROP TABLE IF EXISTS auth_events".to_owned(),
-        format!("DROP TYPE IF EXISTS {AUTH_OP_TYPE}"),
-    ] {
-        sql_query(stmt).execute(&mut conn).await.expect("ddl");
-    }
-    connetto_test_harness::provision_audit(pool).await;
-}
-
-/// Every value the contract declares must survive Postgres.
+/// Every value the sync contract declares must survive Postgres.
 ///
-/// The `op` column is a Postgres enum rather than text precisely so a value
-/// outside the set is rejected by the database, which only holds if both ends
-/// agree on every label. A Rust variant whose label the type does not declare
-/// fails on write, and one Postgres accepts but Rust cannot decode fails on
-/// read, so the round trip is the assertion that keeps the two in step.
+/// The `operation` column is a Postgres enum rather than text precisely so a
+/// value outside the set is rejected by the database, which only holds if both
+/// ends agree on every label. A Rust variant whose label the type does not
+/// declare fails on write, and one Postgres accepts but Rust cannot decode
+/// fails on read, so the round trip is the assertion that keeps the two in
+/// step.
 #[tokio::test]
 async fn every_audit_op_round_trips_through_postgres() {
-    let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
     let mut conn = fixture.admin().get().await.expect("connection");
-
-    let all = [
-        AuthOp::LoggedIn,
-        AuthOp::LoggedOut,
-        AuthOp::SessionRevoked,
-        AuthOp::EndedByOwner,
-        AuthOp::EndedAll,
-        AuthOp::EndedOthers,
-        AuthOp::EndedByBan,
-        AuthOp::TokenReplayed,
-        AuthOp::CapabilityMinted,
-        AuthOp::PermissionChange,
-        AuthOp::Banned,
-        AuthOp::BanLifted,
-    ];
-    for op in all {
-        let session = SessionId::from_uuid(uuid::Uuid::new_v4());
-        diesel_async::RunQueryDsl::execute(
-            ConnettoAudit::audit_insert(AuthEvent::new(
-                session,
-                Some(connetto_test_harness::ids::user("alice")),
-                op,
-            )),
-            &mut conn,
-        )
-        .await
-        .unwrap_or_else(|err| panic!("insert {}: {err}", op.label()));
-
-        let read: AuthOp = diesel_async::RunQueryDsl::get_result(
-            auth_events::table
-                .filter(auth_events::session.eq(session))
-                .select(auth_events::op),
-            &mut conn,
-        )
-        .await
-        .unwrap_or_else(|err| panic!("read back {}: {err}", op.label()));
-        assert_eq!(read, op, "{} did not round trip", op.label());
-    }
     for operation in [
         SyncOp::WriteForked,
         SyncOp::WriteRedelivered,
@@ -123,9 +72,7 @@ async fn every_audit_op_round_trips_through_postgres() {
             .await
             .expect("insert sync event");
         let read: SyncOp = connetto_sync_events::table
-            .filter(
-                connetto_sync_events::session_id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())),
-            )
+            .filter(connetto_sync_events::session_id.eq(Uuid::from(*session.as_uuid())))
             .select(connetto_sync_events::operation)
             .get_result(&mut conn)
             .await
@@ -154,7 +101,7 @@ async fn a_detail_on_an_event_without_details_is_refused_without_writing() {
         ))
     ));
     let count = connetto_sync_events::table
-        .filter(connetto_sync_events::session_id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())))
+        .filter(connetto_sync_events::session_id.eq(Uuid::from(*session.as_uuid())))
         .count()
         .get_result::<i64>(&mut connection)
         .await
@@ -164,9 +111,7 @@ async fn a_detail_on_an_event_without_details_is_refused_without_writing() {
 
 #[tokio::test]
 async fn courier_receipts_are_visible_only_to_the_author_and_actual_courier() {
-    let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
     let mut conn = fixture.admin().get().await.expect("connection");
     let author = connetto_test_harness::ids::user("alice");
     let courier = connetto_test_harness::ids::user("bob");
@@ -213,12 +158,161 @@ async fn courier_receipts_are_visible_only_to_the_author_and_actual_courier() {
     );
 }
 
+/// A `permission_change` of `session` as `user` sees a change to `grants`.
+fn permission_change(session: SessionId, user: &str) -> AuthEvent {
+    AuthEvent::permission_change(
+        session,
+        Some(connetto_test_harness::ids::user(user)),
+        "grants",
+    )
+}
+
+/// A pool on the login `name`, created when missing, which holds
+/// `account_auditor` exactly when `auditor` says so.
+async fn login_pool(fixture: &Fixture, name: &str, auditor: bool) -> Pool<AsyncPgConnection> {
+    fixture
+        .exec(&format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{name}') \
+             THEN CREATE ROLE {name} LOGIN PASSWORD '{name}'; END IF; END $$"
+        ))
+        .await;
+    fixture
+        .exec(&if auditor {
+            format!("GRANT account_auditor TO {name} WITH INHERIT FALSE, SET TRUE")
+        } else {
+            format!("REVOKE account_auditor FROM {name}")
+        })
+        .await;
+    connetto_test_harness::pool_for(&with_user_url(fixture.admin_url(), name, name)).await
+}
+
+/// The operation, session, user and affected row of an `account_events` row.
+type Named = (
+    AccountOperation,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<String>,
+    Option<Uuid>,
+    Option<Uuid>,
+);
+
+/// The app, installation, operator, subject, provider, issuer and reason
+/// columns, which none of connetto's own operations fill.
+type Unnamed = (
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The operation, affected row and subject of an `account_events` row.
+type Affected = (
+    AccountOperation,
+    Option<String>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+);
+
+/// [`Unnamed`] with every column empty.
+const NOTHING_ELSE: Unnamed = (None, None, None, None, None, None, None, None, None, None);
+
+/// Every column of the row `id` names but its identifier and time.
+async fn columns(fixture: &Fixture, id: i64) -> (Named, Unnamed) {
+    account_events::table
+        .filter(account_events::id.eq(id))
+        .select((
+            (
+                account_events::operation,
+                account_events::session_id,
+                account_events::user_id,
+                account_events::table_name,
+                account_events::row_namespace_id,
+                account_events::row_id,
+            ),
+            (
+                account_events::app_namespace_id,
+                account_events::app_id,
+                account_events::installation_namespace_id,
+                account_events::installation_id,
+                account_events::operator_id,
+                account_events::subject_namespace_id,
+                account_events::subject_id,
+                account_events::provider,
+                account_events::issuer,
+                account_events::reason,
+            ),
+        ))
+        .get_result(&mut fixture.admin().get().await.expect("connection"))
+        .await
+        .expect("read the recorded row")
+}
+
+/// The store writes through `authz.record_account_event` as
+/// `account_auditor`, so a login holding only that role records both of
+/// connetto's operations, each value in its own column.
+#[tokio::test]
+async fn a_recorded_event_lands_in_account_events_as_the_auditor() {
+    let fixture = Fixture::acquire().await;
+    let auditing = login_pool(&fixture, "auditing", true).await;
+    let session = SessionId::from_uuid(uuid::Uuid::new_v4());
+    let user = connetto_test_harness::ids::user("anna");
+    let link = share_link("berlin");
+
+    let changed = AccountEventStore::record(&auditing, &permission_change(session, "anna"))
+        .await
+        .expect("the auditor records a permission change");
+    let minted = AccountEventStore::record(
+        &auditing,
+        &AuthEvent::capability_minted(session, Some(user), link),
+    )
+    .await
+    .expect("the auditor records a mint");
+
+    let session = Some(Uuid::from(*session.as_uuid()));
+    assert_eq!(
+        columns(&fixture, changed).await,
+        (
+            (
+                AccountOperation::PermissionChange,
+                session,
+                Some(user),
+                Some("grants".to_owned()),
+                None,
+                None,
+            ),
+            NOTHING_ELSE,
+        )
+    );
+    assert_eq!(
+        columns(&fixture, minted).await,
+        (
+            (
+                AccountOperation::CapabilityMinted,
+                session,
+                Some(user),
+                Some("share_links".to_owned()),
+                Some(link.namespace_id),
+                Some(link.id),
+            ),
+            NOTHING_ELSE,
+        )
+    );
+}
+
 #[tokio::test]
 async fn an_explicit_audit_publication_member_streams_committed_rows() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
     tokio::time::timeout(Duration::from_secs(30), async {
-        start_replication_on(fixture.admin(), &["auth_events"]).await;
+        start_replication_on(fixture.admin(), &["account_events"]).await;
         let catalog = connetto_test_harness::catalog(&engine_ddl(""));
         let config = PgStreamingConfig::new(fixture.admin_url(), SLOT, PUBLICATION);
         let mut source =
@@ -226,13 +320,12 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
                 .await
                 .expect("connect to the audit publication");
         let session = SessionId::from_uuid(uuid::Uuid::new_v4());
-        let mut conn = fixture.admin().get().await.expect("connection");
-        diesel_async::RunQueryDsl::execute(
-            ConnettoAudit::audit_insert(login(session, "audit-publication-reader")),
-            &mut conn,
+        AccountEventStore::record(
+            fixture.admin(),
+            &permission_change(session, "audit-publication-reader"),
         )
         .await
-        .expect("commit an audit event");
+        .expect("commit an account event");
 
         let relation = source
             .next_item()
@@ -240,7 +333,7 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
             .expect("read the audit relation")
             .and_then(SourceItem::into_relation)
             .expect("the publication describes its audit table");
-        assert_eq!(relation.table(), "auth_events");
+        assert_eq!(relation.table(), "account_events");
         let event = source
             .next_item()
             .await
@@ -250,7 +343,7 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
         let EventType::Insert { table, data, .. } = &event.change().event_type else {
             panic!("the audit publication must deliver an insert");
         };
-        assert_eq!(table.as_ref(), "auth_events");
+        assert_eq!(table.as_ref(), "account_events");
         assert_eq!(
             data.get("user_id").and_then(ColumnValue::as_str),
             Some(
@@ -260,12 +353,16 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
             )
         );
         assert_eq!(
-            data.get("op").and_then(ColumnValue::as_str),
-            Some("logged_in")
+            data.get("operation").and_then(ColumnValue::as_str),
+            Some("permission_change")
+        );
+        assert_eq!(
+            data.get("table_name").and_then(ColumnValue::as_str),
+            Some("grants")
         );
         let session_text = session.to_string();
         assert_eq!(
-            data.get("session").and_then(ColumnValue::as_str),
+            data.get("session_id").and_then(ColumnValue::as_str),
             Some(session_text.as_str())
         );
         let commit = source
@@ -280,280 +377,137 @@ async fn an_explicit_audit_publication_member_streams_committed_rows() {
     .expect("the explicit audit publication delivers its committed row");
 }
 
-/// A label Postgres does not declare must be refused rather than stored.
-///
-/// This is what the enum column buys over text, so it is asserted rather than
-/// assumed.
-#[tokio::test]
-async fn an_undeclared_op_label_is_refused() {
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
-    let mut conn = fixture.admin().get().await.expect("connection");
-
-    let refused = sql_query(format!(
-        "INSERT INTO auth_events (session, op) VALUES ('{}', 'grant_rejected')",
-        SessionId::from_uuid(uuid::Uuid::new_v4())
-    ))
-    .execute(&mut conn)
-    .await;
-    assert!(
-        refused.is_err(),
-        "a label outside the declared set must be refused by Postgres"
-    );
-}
-
-/// A share mint records its link without naming a shared resource.
+/// A share mint names its link as the row and no subject, and core's logout
+/// row names no row.
 #[tokio::test]
 async fn a_mint_names_its_link_and_a_logout_does_not() {
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
-    let mut conn = fixture.admin().get().await.expect("connection");
-
-    let mint_session = SessionId::from_uuid(uuid::Uuid::new_v4());
-    diesel_async::RunQueryDsl::execute(
-        ConnettoAudit::audit_insert(
-            AuthEvent::new(
-                mint_session,
-                Some(connetto_test_harness::ids::user("alice")),
-                AuthOp::CapabilityMinted,
-            )
-            .about_key(super::share_link_fixture::FIRST),
-        ),
-        &mut conn,
+    let (authority, svc, fixture) = service().await;
+    let pair = login(&svc, "alice").await;
+    let session = session_of(&authority, &pair.access_token);
+    let link = share_link("berlin");
+    AccountEventStore::record(
+        fixture.admin(),
+        &AuthEvent::capability_minted(session, Some(pair.user_id), link),
     )
     .await
-    .expect("insert mint");
+    .expect("record the mint");
+    assert!(svc.logout(&pair.refresh_token).await.expect("logout"));
 
-    let logout_session = SessionId::from_uuid(uuid::Uuid::new_v4());
-    diesel_async::RunQueryDsl::execute(
-        ConnettoAudit::audit_insert(AuthEvent::new(
-            logout_session,
-            Some(connetto_test_harness::ids::user("alice")),
-            AuthOp::LoggedOut,
-        )),
-        &mut conn,
-    )
-    .await
-    .expect("insert logout");
-
-    let (table_name, pk): (Option<String>, Option<uuid::Uuid>) =
-        diesel_async::RunQueryDsl::get_result(
-            auth_events::table
-                .filter(auth_events::session.eq(mint_session))
-                .select((auth_events::table_name, auth_events::pk)),
-            &mut conn,
-        )
+    let rows: Vec<Affected> = account_events::table
+        .filter(account_events::session_id.eq(Uuid::from(*session.as_uuid())))
+        .filter(account_events::operation.ne(AccountOperation::LoggedIn))
+        .order(account_events::id)
+        .select((
+            account_events::operation,
+            account_events::table_name,
+            account_events::row_namespace_id,
+            account_events::row_id,
+            account_events::subject_namespace_id,
+            account_events::subject_id,
+        ))
+        .load(&mut fixture.admin().get().await.expect("connection"))
         .await
-        .expect("read mint");
-    assert_eq!(table_name, None);
-    let subject: Option<String> = diesel_async::RunQueryDsl::get_result(
-        auth_events::table
-            .filter(auth_events::session.eq(mint_session))
-            .select(auth_events::subject),
-        &mut conn,
-    )
-    .await
-    .expect("read the minted key");
+        .expect("read the session's rows");
     assert_eq!(
-        subject.as_deref(),
-        Some(super::share_link_fixture::FIRST),
-        "the mint names the key it minted"
+        rows,
+        [
+            (
+                AccountOperation::CapabilityMinted,
+                Some("share_links".to_owned()),
+                Some(link.namespace_id),
+                Some(link.id),
+                None,
+                None,
+            ),
+            (AccountOperation::LoggedOut, None, None, None, None, None),
+        ]
     );
-    assert_eq!(pk, None);
-    let minted = ConnettoAudit::minted_by(&mut conn, vec![mint_session])
-        .await
-        .expect("read minted links");
     assert_eq!(
-        minted,
-        [connetto_server::MintedKey {
-            session: mint_session,
-            subject: super::share_link_fixture::FIRST.to_owned(),
-        }],
-    );
-
-    let (table_name, pk): (Option<String>, Option<uuid::Uuid>) =
-        diesel_async::RunQueryDsl::get_result(
-            auth_events::table
-                .filter(auth_events::session.eq(logout_session))
-                .select((auth_events::table_name, auth_events::pk)),
-            &mut conn,
-        )
-        .await
-        .expect("read logout");
-    assert_eq!(table_name, None, "a logout names no row");
-    assert_eq!(pk, None, "a logout names no row");
-}
-
-/// A login names its provider and issuer on its own row, and a logout names
-/// neither.
-#[tokio::test]
-async fn a_login_names_its_provider_and_a_logout_does_not() {
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
-    let mut conn = fixture.admin().get().await.expect("connection");
-
-    let session = SessionId::from_uuid(uuid::Uuid::new_v4());
-    for event in [
-        AuthEvent::new(
-            session,
-            Some(connetto_test_harness::ids::user("alice")),
-            AuthOp::LoggedIn,
-        )
-        .about_login("google", "https://accounts.google.com"),
-        AuthEvent::new(
-            session,
-            Some(connetto_test_harness::ids::user("alice")),
-            AuthOp::LoggedOut,
-        ),
-    ] {
-        diesel_async::RunQueryDsl::execute(ConnettoAudit::audit_insert(event), &mut conn)
+        AccountEventStore::minted_by(fixture.admin(), &[session])
             .await
-            .expect("insert");
-    }
-
-    let rows: Vec<(AuthOp, Option<String>, Option<String>)> = diesel_async::RunQueryDsl::load(
-        auth_events::table
-            .filter(auth_events::session.eq(session))
-            .order(auth_events::at)
-            .select((auth_events::op, auth_events::provider, auth_events::issuer)),
-        &mut conn,
-    )
-    .await
-    .expect("read back");
-    let login = rows
-        .iter()
-        .find(|(op, _, _)| *op == AuthOp::LoggedIn)
-        .expect("the login row");
-    assert_eq!(login.1.as_deref(), Some("google"));
-    assert_eq!(login.2.as_deref(), Some("https://accounts.google.com"));
-    let logout = rows
-        .iter()
-        .find(|(op, _, _)| *op == AuthOp::LoggedOut)
-        .expect("the logout row");
-    assert_eq!((logout.1.as_deref(), logout.2.as_deref()), (None, None));
-}
-
-/// The database clock stamps the row, not the emitting process.
-#[tokio::test]
-async fn the_database_clock_stamps_the_row() {
-    #[derive(QueryableByName)]
-    struct Skew {
-        #[diesel(sql_type = diesel::sql_types::BigInt)]
-        secs: i64,
-    }
-    let _serial = PG_SERIAL.lock().await;
-    let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
-    let mut conn = fixture.admin().get().await.expect("connection");
-
-    let session = SessionId::from_uuid(uuid::Uuid::new_v4());
-    diesel_async::RunQueryDsl::execute(
-        ConnettoAudit::audit_insert(AuthEvent::new(session, None, AuthOp::LoggedOut)),
-        &mut conn,
-    )
-    .await
-    .expect("insert");
-
-    let skew: Skew = sql_query(format!(
-        "SELECT CAST(EXTRACT(EPOCH FROM (now() - at)) AS BIGINT) AS secs \
-         FROM auth_events WHERE session = '{session}'"
-    ))
-    .get_result(&mut conn)
-    .await
-    .expect("read stamp");
-    assert!(
-        skew.secs.abs() < 5,
-        "the row is stamped by the database clock, skew {}s",
-        skew.secs
+            .expect("read minted links"),
+        [connetto_server::MintedKey { session, link }],
     );
 }
 
-/// One login event for `session`, as `user` signs in.
-fn login(session: SessionId, user: &str) -> AuthEvent {
-    AuthEvent::new(
-        session,
-        Some(connetto_test_harness::ids::user(user)),
-        AuthOp::LoggedIn,
-    )
-}
-
-/// The sessions of the rows landed so far, read by time, once `count` of
-/// them have landed. The hook writes in the background, so this waits for
-/// them, at most thirty seconds.
-async fn landed_sessions(pool: &Pool<AsyncPgConnection>, count: usize) -> Vec<Option<SessionId>> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+/// The `permission_change` rows of `sessions` that landed so far, read in the
+/// order they were written, once `count` of them have landed. The hook writes
+/// in the background, so this waits for them, at most thirty seconds.
+async fn landed_sessions(
+    pool: &Pool<AsyncPgConnection>,
+    sessions: &[SessionId],
+    count: usize,
+) -> Vec<Uuid> {
+    let wanted: Vec<Uuid> = sessions
+        .iter()
+        .map(|session| Uuid::from(*session.as_uuid()))
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let landed: Vec<Option<SessionId>> = {
-            let mut conn = pool.get().await.expect("connection");
-            diesel_async::RunQueryDsl::load(
-                auth_events::table
-                    .order(auth_events::at)
-                    .select(auth_events::session),
-                &mut conn,
-            )
+        let landed: Vec<Option<Uuid>> = account_events::table
+            .filter(account_events::session_id.eq_any(&wanted))
+            .filter(account_events::operation.eq(AccountOperation::PermissionChange))
+            .order(account_events::id)
+            .select(account_events::session_id)
+            .load(&mut pool.get().await.expect("connection"))
             .await
-            .expect("read rows")
-        };
+            .expect("read rows");
         if landed.len() >= count {
-            return landed;
+            return landed.into_iter().flatten().collect();
         }
         assert!(
             std::time::Instant::now() < deadline,
             "{} of {count} rows landed in time",
             landed.len()
         );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 /// The ready-made hook lands its rows in the order the server emitted them,
-/// so a trail read by time never shows a logout ahead of its login, however
-/// many writes are in flight at once.
+/// however many writes are in flight at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_hook_lands_rows_in_the_order_they_were_emitted() {
-    let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
-    let hook = pg_audit_hook::<ConnettoDefaults>(fixture.admin().clone());
+    let hook = pg_audit_hook(fixture.admin().clone());
 
     let emitted: Vec<SessionId> = (0..64)
         .map(|_| SessionId::from_uuid(uuid::Uuid::new_v4()))
         .collect();
     for session in &emitted {
-        hook(login(*session, "anna"));
+        hook(permission_change(*session, "anna"));
     }
     assert_eq!(
-        landed_sessions(fixture.admin(), emitted.len()).await,
-        emitted.into_iter().map(Some).collect::<Vec<_>>(),
+        landed_sessions(fixture.admin(), &emitted, emitted.len()).await,
+        emitted
+            .iter()
+            .map(|session| Uuid::from(*session.as_uuid()))
+            .collect::<Vec<_>>(),
         "the rows land in emission order"
     );
 }
 
-/// Whether the capture holds a warning carrying `message` about a login row.
-fn told_about_a_login(capture: &LogCapture, message: &str) -> bool {
+/// Whether the capture holds a warning carrying `message` about a
+/// `permission_change` row.
+fn told_about_a_change(capture: &LogCapture, message: &str) -> bool {
     capture
         .lines()
         .iter()
-        .any(|line| line["message"] == message && line["op"] == "logged_in")
+        .any(|line| line["message"] == message && line["op"] == "permission_change")
 }
 
 /// A row the pool cannot hand a connection for waits until it can, rather
 /// than being dropped while the rows behind it land, and the wait is logged.
 #[tokio::test]
 async fn a_row_waits_for_a_connection_rather_than_being_dropped() {
-    let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
     let manager =
         diesel_async::pooled_connection::AsyncDieselConnectionManager::<AsyncPgConnection>::new(
             fixture.admin_url(),
         );
     let pool = Pool::builder()
         .max_size(1)
-        .connection_timeout(std::time::Duration::from_millis(200))
+        .connection_timeout(Duration::from_millis(200))
         .build(manager)
         .await
         .expect("build the one-connection pool");
@@ -562,20 +516,20 @@ async fn a_row_waits_for_a_connection_rather_than_being_dropped() {
         "a_row_waits_for_a_connection_rather_than_being_dropped",
         |capture| async move {
             let held = pool.get().await.expect("hold the only connection");
-            let hook = pg_audit_hook::<ConnettoDefaults>(pool.clone());
-            hook(login(session, "anna"));
+            let hook = pg_audit_hook(pool.clone());
+            hook(permission_change(session, "anna"));
             // Long enough for the writer's ask to time out and be asked again.
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             drop(held);
             capture
         },
     )
     .await;
     assert_eq!(
-        landed_sessions(fixture.admin(), 1).await,
-        vec![Some(session)]
+        landed_sessions(fixture.admin(), &[session], 1).await,
+        vec![Uuid::from(*session.as_uuid())]
     );
-    assert!(told_about_a_login(
+    assert!(told_about_a_change(
         &capture,
         "audit row waiting for a connection"
     ));
@@ -587,40 +541,76 @@ async fn a_row_waits_for_a_connection_rather_than_being_dropped() {
 async fn a_row_that_cannot_be_inserted_is_dropped_and_the_next_lands() {
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
-    {
-        let mut conn = fixture.admin().get().await.expect("connection");
-        for statement in [
+    let mallory = connetto_test_harness::ids::user("mallory");
+    fixture
+        .exec(&format!(
             "CREATE OR REPLACE FUNCTION refuse_mallory() RETURNS trigger LANGUAGE plpgsql AS \
-             $$ BEGIN IF NEW.user_id = '05b825f1-37bb-5b69-8b75-60f36a9b4b66' THEN RAISE EXCEPTION 'refused'; END IF; \
-             RETURN NEW; END $$",
-            "CREATE TRIGGER refuse_mallory BEFORE INSERT ON auth_events \
+             $$ BEGIN IF NEW.user_id = '{mallory}' THEN RAISE EXCEPTION 'refused'; END IF; \
+             RETURN NEW; END $$"
+        ))
+        .await;
+    fixture
+        .exec(
+            "CREATE TRIGGER refuse_mallory BEFORE INSERT ON account_events \
              FOR EACH ROW EXECUTE FUNCTION refuse_mallory()",
-        ] {
-            sql_query(statement)
-                .execute(&mut conn)
-                .await
-                .expect("arm the refusal");
-        }
-    }
+        )
+        .await;
     let refused = SessionId::from_uuid(uuid::Uuid::new_v4());
     let kept = SessionId::from_uuid(uuid::Uuid::new_v4());
     let admin = fixture.admin().clone();
     let (landed, capture) = with_capture(
         "a_row_that_cannot_be_inserted_is_dropped_and_the_next_lands",
         |capture| async move {
-            let hook = pg_audit_hook::<ConnettoDefaults>(admin.clone());
-            hook(login(refused, "mallory"));
-            hook(login(kept, "anna"));
-            (landed_sessions(&admin, 1).await, capture)
+            let hook = pg_audit_hook(admin.clone());
+            hook(permission_change(refused, "mallory"));
+            hook(permission_change(kept, "anna"));
+            (landed_sessions(&admin, &[refused, kept], 1).await, capture)
         },
     )
     .await;
-    assert_eq!(landed, vec![Some(kept)]);
-    assert!(told_about_a_login(
+    fixture
+        .exec("DROP TRIGGER refuse_mallory ON account_events")
+        .await;
+    assert_eq!(landed, vec![Uuid::from(*kept.as_uuid())]);
+    assert!(told_about_a_change(
         &capture,
         "audit row dropped, insert failed"
     ));
+}
+
+/// A writer whose login lost `account_auditor` after boot logs each row it
+/// drops, rather than losing the rows unseen.
+#[tokio::test]
+async fn a_writer_without_the_auditor_role_logs_and_drops_the_row() {
+    let fixture = Fixture::acquire().await;
+    let unaudited = login_pool(&fixture, "unaudited", false).await;
+    let session = SessionId::from_uuid(uuid::Uuid::new_v4());
+    let told = with_capture(
+        "a_writer_without_the_auditor_role_logs_and_drops_the_row",
+        |capture| async move {
+            let hook = pg_audit_hook(unaudited);
+            hook(permission_change(session, "anna"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if told_about_a_change(&capture, "audit row dropped, insert failed") {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await;
+    assert!(told, "the dropped row is logged");
+    let landed: i64 = account_events::table
+        .filter(account_events::session_id.eq(Uuid::from(*session.as_uuid())))
+        .count()
+        .get_result(&mut fixture.admin().get().await.expect("connection"))
+        .await
+        .expect("count the session's rows");
+    assert_eq!(landed, 0, "the row was dropped");
 }
 
 /// A row handed to a hook whose writer has stopped, as when the runtime it
@@ -639,17 +629,19 @@ fn a_row_for_a_stopped_writer_is_logged_as_dropped() {
         );
     // The writer's runtime shuts down once the hook is made, taking the
     // writer with it.
-    let hook = runtime().block_on(async {
-        pg_audit_hook::<ConnettoDefaults>(Pool::builder().build_unchecked(manager))
-    });
+    let hook =
+        runtime().block_on(async { pg_audit_hook(Pool::builder().build_unchecked(manager)) });
     let capture = runtime().block_on(with_capture(
         "a_row_for_a_stopped_writer_is_logged_as_dropped",
         |capture| async move {
-            hook(login(SessionId::from_uuid(uuid::Uuid::new_v4()), "anna"));
+            hook(permission_change(
+                SessionId::from_uuid(uuid::Uuid::new_v4()),
+                "anna",
+            ));
             capture
         },
     ));
-    assert!(told_about_a_login(
+    assert!(told_about_a_change(
         &capture,
         "audit row dropped, the writer has stopped"
     ));
@@ -661,16 +653,14 @@ fn a_row_for_a_stopped_writer_is_logged_as_dropped() {
 #[tokio::test]
 async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
     type Row = (
-        Option<rosetta_uuid::Uuid>,
-        Option<rosetta_uuid::Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
         SyncOp,
         Option<Vec<u8>>,
         Option<i64>,
-        Option<rosetta_uuid::Uuid>,
+        Option<Uuid>,
     );
-    let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
     let mut conn = fixture.admin().get().await.expect("connection");
 
     let session = SessionId::from_uuid(uuid::Uuid::new_v4());
@@ -715,7 +705,7 @@ async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
         rows,
         vec![
             (
-                Some(rosetta_uuid::Uuid::from(*session.as_uuid())),
+                Some(Uuid::from(*session.as_uuid())),
                 Some(connetto_test_harness::ids::user("anna")),
                 SyncOp::DataDownloaded,
                 Some(vec![12; 32]),
@@ -738,9 +728,7 @@ async fn a_download_names_its_scope_and_a_staff_row_names_who_acted() {
 /// would only log it.
 #[tokio::test]
 async fn an_awaited_row_that_cannot_be_written_fails_the_caller() {
-    let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
-    reset_audit_table(fixture.admin()).await;
     let event = || {
         SyncEvent::by_operator(
             connetto_test_harness::ids::user("anna"),

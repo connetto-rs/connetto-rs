@@ -515,16 +515,15 @@ mod tests {
 
     #[test]
     fn settled_table_is_known_to_the_guard() {
-        let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
-            "CREATE TABLE public.documents (id INTEGER PRIMARY KEY);",
-        );
+        let documents =
+            crate::schema::engine_ddl("CREATE TABLE public.documents (id INTEGER PRIMARY KEY);");
         let guarded = connetto_test_harness::catalog(&documents);
         assert!(table_id::<Postgres>(&guarded, "connetto_settlements").is_some());
     }
 
     #[test]
     fn configured_settled_table_is_known_to_the_guard() {
-        let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
+        let documents = crate::schema::engine_ddl(
             "CREATE SCHEMA writer_drift; CREATE TABLE writer_drift.app_settled (writer BIGINT, seq BIGINT, PRIMARY KEY (writer, seq));",
         );
         let guarded = connetto_test_harness::catalog(&documents);
@@ -533,9 +532,8 @@ mod tests {
 
     #[test]
     fn the_guard_judges_published_and_deployment_tables_only() {
-        let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
-            "CREATE TABLE public.documents (id INTEGER PRIMARY KEY);",
-        );
+        let documents =
+            crate::schema::engine_ddl("CREATE TABLE public.documents (id INTEGER PRIMARY KEY);");
         let catalog = connetto_test_harness::catalog(&documents);
         let judged = judged_tables(&catalog);
         let id = |name: &str| table_id::<Postgres>(&catalog, name).expect(name);
@@ -553,7 +551,7 @@ mod tests {
 
     #[test]
     fn marker_uses_shared_engine_table_numbers() {
-        let documents = crate::schema::engine_ddl::<crate::defaults::ConnettoDefaults>(
+        let documents = crate::schema::engine_ddl(
             "CREATE TABLE public.zebra (id INTEGER PRIMARY KEY); CREATE TABLE public.apple (id INTEGER PRIMARY KEY);",
         );
         let original = connetto_test_harness::catalog(&documents);

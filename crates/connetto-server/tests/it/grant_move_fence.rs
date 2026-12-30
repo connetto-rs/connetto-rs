@@ -10,13 +10,18 @@ use connetto_core::messages::{
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{Cursor, PROTOCOL_VERSION};
+use connetto_schema::account_events;
+use connetto_schema::authz_account_operation::AccountOperation;
+use connetto_server::audit::pg_audit_hook;
 use connetto_server::{
     LoopbackTransport, ManagerBuilder, Materializer, NoConnector, PageSpec, ReadFence,
-    SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, TermSeedRead, loopback,
-    pg_write_target,
+    RequestGuard, SessionManager, SnapshotEstimate, SnapshotPage, SnapshotSource, TermSeedRead,
+    loopback, pg_write_target,
 };
 use connetto_test_harness::fanout::caller_mapping;
 use connetto_test_harness::{ConnettoDefaults, Fixture, PUBLICATION, SLOT};
+use diesel::{ExpressionMethods as _, QueryDsl as _};
+use diesel_async::RunQueryDsl as _;
 use pg_walstream::EventType;
 use subql::{
     CdcSource, PgChangeEvent, PgCommitPosition, PgLsn, PgStreamingCdcSource, PgStreamingConfig,
@@ -107,9 +112,8 @@ fn manager(fixture: &Fixture, snapshot: FencedPage) -> Manager {
         connetto_test_harness::FIXTURE_ROLES,
         connetto_test_harness::FIXTURE_READER,
     );
-    let rules =
-        connetto_test_harness::document_rules::<ConnettoDefaults>(documents).expect("policy rules");
-    let catalog = connetto_server::schema::catalog::<ConnettoDefaults>(documents).expect("catalog");
+    let rules = connetto_test_harness::document_rules(documents).expect("policy rules");
+    let catalog = connetto_server::schema::catalog(documents).expect("catalog");
     let watchers = connetto_server::WatcherContext::new(
         rules.catalog_arc().as_ref(),
         connetto_core::KindRoles::default(),
@@ -117,6 +121,8 @@ fn manager(fixture: &Fixture, snapshot: FencedPage) -> Manager {
     );
     let authorization = connetto_server::Authorization::new(&rules, fixture.admin().clone())
         .expect("authorization");
+    let guard = Arc::new(RequestGuard::default());
+    guard.set_audit_hook(pg_audit_hook(fixture.admin().clone()));
     ManagerBuilder::new(
         Materializer::builder(connetto_test_harness::catalog(&catalog))
             .with_deployment(rules.deployment().clone())
@@ -134,6 +140,7 @@ fn manager(fixture: &Fixture, snapshot: FencedPage) -> Manager {
         ),
     )
     .with_watchers(watchers)
+    .with_guard(guard)
     .build()
 }
 
@@ -221,8 +228,8 @@ async fn next_insert(source: &mut PgStreamingCdcSource, table_name: &str) -> PgC
     .expect("receive the requested table insert")
 }
 
-/// The subscriptions told of a permission change, with its reason, when `grant` is dispatched after their snapshots, read up to the live patch of a later change to the plain table.
-async fn resends_after_grant(held: bool) -> Vec<(String, FullResyncReason)> {
+/// The subscriptions told of a permission change, with its reason, when `grant` is dispatched after their snapshots, read up to the live patch of a later change to the plain table, and the fixture they ran on.
+async fn resends_after_grant(held: bool) -> (Vec<(String, FullResyncReason)>, Fixture) {
     let fixture = Fixture::acquire().await;
     fixture.exec(DDL).await;
     fixture
@@ -277,7 +284,7 @@ async fn resends_after_grant(held: bool) -> Vec<(String, FullResyncReason)> {
     loop {
         match next_frame(&mut client).await {
             IncomingFrame::Bulk(BulkMessage::LivePatch(patch)) if patch.sub_id == PLAIN => {
-                return resends;
+                return (resends, fixture);
             }
             IncomingFrame::Control(ControlMessage::FullResyncRequired(notice)) => {
                 resends.push((notice.sub_id, notice.reason));
@@ -289,14 +296,41 @@ async fn resends_after_grant(held: bool) -> Vec<(String, FullResyncReason)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_the_snapshot_held_replaces_nothing() {
-    assert_eq!(resends_after_grant(true).await, []);
+    assert_eq!(resends_after_grant(true).await.0, []);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_past_the_snapshot_replaces_its_rows() {
-    let resends = resends_after_grant(false).await;
+    let (resends, _fixture) = resends_after_grant(false).await;
     assert!(
         resends.contains(&(GATED.to_owned(), FullResyncReason::AuthorizationChange)),
         "{resends:?}"
     );
+}
+
+/// Each subscription a grant change resends leaves one `permission_change`
+/// row naming the grant table, for the anonymous key holder no user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_change_is_recorded_for_each_told_subscription() {
+    let (resends, fixture) = resends_after_grant(false).await;
+    let told = resends
+        .iter()
+        .filter(|(_, reason)| *reason == FullResyncReason::AuthorizationChange)
+        .count();
+    assert_eq!(told, 1, "{resends:?}");
+    // The hook writes on its own task, so the row lands shortly after.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let rows = loop {
+        let rows: Vec<(Option<rosetta_uuid::Uuid>, Option<String>)> = account_events::table
+            .filter(account_events::operation.eq(AccountOperation::PermissionChange))
+            .select((account_events::user_id, account_events::table_name))
+            .load(&mut fixture.admin().get().await.expect("connection"))
+            .await
+            .expect("read the permission changes");
+        if rows.len() >= told || std::time::Instant::now() >= deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(rows, [(None, Some("grants".to_owned()))]);
 }

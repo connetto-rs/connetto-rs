@@ -48,7 +48,7 @@ use super::device_identity::{challenge_nonce, enrol_request};
 use super::enrolment::{device_key, rooted_issuer};
 use super::lifecycle::{admin_pool, next_control, wait_ready};
 use connetto_test_harness::server_fixture::{
-    PG_SERIAL, exec, mint_tokens, reset_audit_table, signing_keys, with_user_url,
+    PG_SERIAL, exec, mint_tokens, signing_keys, with_user_url,
 };
 
 /// The schema document declares no RLS, the policies document carries it.
@@ -205,7 +205,6 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
     exec(pool, "DROP TABLE IF EXISTS stamps CASCADE").await;
     exec(pool, "DROP TABLE IF EXISTS amounts CASCADE").await;
     exec(pool, "DROP TABLE IF EXISTS media CASCADE").await;
-    reset_audit_table(pool).await;
     let mut conn = pool.get().await.expect("a connection");
     conn.batch_execute(PG_DDL).await.expect("the tables create");
     conn.batch_execute(POLICIES)
@@ -220,7 +219,6 @@ async fn reset_portability_fixture(pool: &Pool<AsyncPgConnection>, fixture: &Fix
     )
     .await;
     exec(pool, "GRANT USAGE ON SCHEMA public TO app_reader").await;
-    exec(pool, "GRANT SELECT ON auth_events TO app_reader").await;
     exec(
         pool,
         "GRANT SELECT ON records, mod_notes, stamps, amounts, media TO app_reader",
@@ -322,7 +320,7 @@ async fn portability_builder_base(
     );
     let mut builder = ServerBuilder::new(
         Database::new(url, reader),
-        connetto_test_harness::artifact_acknowledging::<connetto_test_harness::ConnettoDefaults>(
+        connetto_test_harness::artifact_acknowledging(
             connetto_translate::Documents::new(
                 PG_DDL,
                 POLICIES,

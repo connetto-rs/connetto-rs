@@ -369,7 +369,6 @@ async fn builder_observes_only_committed_courier_receipts_visible_to_its_identit
         fixture
             .setup(&["DROP TABLE IF EXISTS orders CASCADE", PG_DDL])
             .await;
-        connetto_test_harness::provision_audit(fixture.admin()).await;
         insert_courier_receipt(&fixture, &AUTHOR).await;
         let schema = SyncSchema::new(connetto_test_harness::bundle(
             connetto_translate::Documents::new(

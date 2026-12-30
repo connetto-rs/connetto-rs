@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use connetto_core::SchemaBundle;
 use connetto_demo_deployment::ARTIFACT_KEY;
-use connetto_server::schema::ConnettoSchema;
 use connetto_server::served::DEFAULT_SCHEMAS;
 use connetto_translate::{
     Acknowledgements, Artifact, Documents, SchemaError, ServerStep, StepReport,
@@ -27,7 +26,6 @@ use pg_diesel::test_support::{ClusterSource, Lease, Pool};
 use subql::PgDieselDatabase;
 use tokio::process::Command;
 
-use crate::ConnettoDefaults;
 use crate::stack::TempDir;
 
 static POOL: LazyLock<Pool> =
@@ -77,8 +75,8 @@ pub fn catalog(ddl: &str) -> Arc<PgDieselDatabase> {
 /// # Panics
 ///
 /// As [`artifact_over`].
-pub fn artifact<D: ConnettoSchema>(documents: Documents<'_>) -> Result<Artifact, SchemaError> {
-    artifact_over::<D>(documents, &DEFAULT_SCHEMAS)
+pub fn artifact(documents: Documents<'_>) -> Result<Artifact, SchemaError> {
+    artifact_over(documents, &DEFAULT_SCHEMAS)
 }
 
 /// The artifact the translation step makes of `documents` for the deployment
@@ -95,12 +93,8 @@ pub fn artifact<D: ConnettoSchema>(documents: Documents<'_>) -> Result<Artifact,
 ///
 /// When no cluster comes free or the shared file cannot be written, both setup
 /// failures.
-pub fn artifact_over<D: ConnettoSchema>(
-    documents: Documents<'_>,
-    schemas: &[&str],
-) -> Result<Artifact, SchemaError> {
-    shared_artifact::<D>(documents, schemas, &[], &Acknowledgements::new())
-        .map(|(artifact, _)| artifact)
+pub fn artifact_over(documents: Documents<'_>, schemas: &[&str]) -> Result<Artifact, SchemaError> {
+    shared_artifact(documents, schemas, &[], &Acknowledgements::new()).map(|(artifact, _)| artifact)
 }
 
 /// As [`artifact`], accepting the warnings `acknowledged` names.
@@ -112,12 +106,11 @@ pub fn artifact_over<D: ConnettoSchema>(
 /// # Panics
 ///
 /// As [`artifact_over`].
-pub fn artifact_acknowledging<D: ConnettoSchema>(
+pub fn artifact_acknowledging(
     documents: Documents<'_>,
     acknowledged: &Acknowledgements,
 ) -> Result<Artifact, SchemaError> {
-    shared_artifact::<D>(documents, &DEFAULT_SCHEMAS, &[], acknowledged)
-        .map(|(artifact, _)| artifact)
+    shared_artifact(documents, &DEFAULT_SCHEMAS, &[], acknowledged).map(|(artifact, _)| artifact)
 }
 
 /// The bundle the translation step makes of `documents` for a client.
@@ -143,9 +136,8 @@ pub fn bundle_sharing(documents: Documents<'_>, shared: &[&str]) -> SchemaBundle
 
 fn client_bundle(documents: Documents<'_>, shared: &[&str]) -> SchemaBundle {
     let none = Acknowledgements::new();
-    let (artifact, _) =
-        shared_artifact::<ConnettoDefaults>(documents, &DEFAULT_SCHEMAS, shared, &none)
-            .unwrap_or_else(|refusal| panic!("the documents translate: {refusal}"));
+    let (artifact, _) = shared_artifact(documents, &DEFAULT_SCHEMAS, shared, &none)
+        .unwrap_or_else(|refusal| panic!("the documents translate: {refusal}"));
     artifact.bundle().clone()
 }
 
@@ -155,13 +147,13 @@ const TRANSLATION_WAIT: Duration = Duration::from_secs(300);
 /// The artifact of `documents` and the file it is shared in, written by the
 /// first process to need it. A file made from other sources of the step is
 /// written again.
-pub(crate) fn shared_artifact<D: ConnettoSchema>(
+pub(crate) fn shared_artifact(
     documents: Documents<'_>,
     schemas: &[&str],
     shared: &[&str],
     acknowledged: &Acknowledgements,
 ) -> Result<(Artifact, PathBuf), SchemaError> {
-    let catalog_sql = connetto_server::schema::catalog::<D>(documents)?;
+    let catalog_sql = connetto_server::schema::catalog(documents)?;
     let inputs = format!("{documents:?}{schemas:?}{shared:?}{acknowledged:?}{catalog_sql}");
     let name = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, inputs.as_bytes()).simple();
     let directory = crate::stack::target_dir()

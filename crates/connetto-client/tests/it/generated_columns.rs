@@ -43,7 +43,7 @@ diesel::table! {
 
 /// The client's schema, translated from the server's as a build bakes it.
 fn schema() -> connetto_core::schema::SchemaBundle {
-    connetto_test_harness::artifact_acknowledging::<connetto_test_harness::ConnettoDefaults>(
+    connetto_test_harness::artifact_acknowledging(
         connetto_translate::Documents::new(
             PG_DDL,
             POLICIES,

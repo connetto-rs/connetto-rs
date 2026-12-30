@@ -296,13 +296,17 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
             .collect::<std::collections::HashSet<_>>();
         act_as(connection, ServiceRole::Account).await?;
         // Core also revokes lapsed sessions, which were never live to end.
-        let sessions = diesel::select(schema::revoke_login_sessions(*user, keep.map(identifier)))
-            .load_stream::<rosetta_uuid::Uuid>(connection)
-            .await?
-            .map_ok(session_id)
-            .try_filter(|session| std::future::ready(live.contains(session)))
-            .try_collect::<Vec<_>>()
-            .await?;
+        let sessions = diesel::select(schema::revoke_login_sessions(
+            *user,
+            schema::session_end(cause),
+            keep.map(identifier),
+        ))
+        .load_stream::<rosetta_uuid::Uuid>(connection)
+        .await?
+        .map_ok(session_id)
+        .try_filter(|session| std::future::ready(live.contains(session)))
+        .try_collect::<Vec<_>>()
+        .await?;
         reset_role(connection).await?;
         self.ended_in(connection, user, &sessions, cause).await?;
         Ok(sessions)
@@ -339,9 +343,12 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
         let result = connection
             .transaction::<_, AuthStoreError, _>(async |connection| {
                 act_as(connection, ServiceRole::Account).await?;
-                let changed = diesel::select(schema::revoke_login_session(identifier(session)))
-                    .get_result::<bool>(connection)
-                    .await?;
+                let changed = diesel::select(schema::revoke_login_session(
+                    identifier(session),
+                    schema::session_end(cause),
+                ))
+                .get_result::<bool>(connection)
+                .await?;
                 let user = if changed {
                     let row = schema::session(connection, session)
                         .await?
@@ -503,6 +510,7 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
                     ),
                     &origin.provider,
                     &identity.issuer,
+                    None::<&str>,
                 ))
                 .execute(connection)
                 .await?;

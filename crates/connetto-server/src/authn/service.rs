@@ -148,9 +148,6 @@ pub struct AuthService<D: ConnettoSchema> {
     /// deployment points it at the session manager so revocation closes the
     /// session's live connection rather than only refusing its next handshake.
     revocation_hook: std::sync::OnceLock<SessionRevocationHook>,
-    /// Sink for the durable record of access changes, set once at startup.
-    /// `None` records nothing.
-    audit_hook: std::sync::OnceLock<crate::audit::AuditHook>,
     /// Every counter connetto keeps about a caller, shared with the session
     /// manager because the failed-renewal signal fires here and the other three
     /// fire there.
@@ -198,7 +195,6 @@ impl<D: ConnettoSchema> AuthService<D> {
             registry: None,
             refresh_locks: SessionLocks::default(),
             revocation_hook: std::sync::OnceLock::new(),
-            audit_hook: std::sync::OnceLock::new(),
             guard,
         }
     }
@@ -220,23 +216,6 @@ impl<D: ConnettoSchema> AuthService<D> {
     /// is ignored, which suits the one startup wiring point this exists for.
     pub fn set_revocation_hook(&self, hook: SessionRevocationHook) {
         let _ = self.revocation_hook.set(hook);
-    }
-
-    /// Attach the audit sink, once, after construction. A second call is
-    /// ignored, matching the revocation observer beside it.
-    ///
-    /// Unset, connetto records nothing, which is the right default: the table
-    /// is the deployment's and connetto emits no DDL, so a deployment that has
-    /// not created it must not have writes attempted against it.
-    pub fn set_audit_hook(&self, hook: crate::audit::AuditHook) {
-        let _ = self.audit_hook.set(hook);
-    }
-
-    /// Record one access change, if a sink is attached.
-    fn record(&self, event: crate::audit::AuthEvent) {
-        if let Some(hook) = self.audit_hook.get() {
-            hook(event);
-        }
     }
 
     /// Create a session for a verified identity and mint its first token pair.
@@ -420,14 +399,6 @@ impl<D: ConnettoSchema> AuthService<D> {
                         "refresh token reuse detected, session revoked as theft"
                     );
                     self.notify_revoked(*session_id);
-                    // Not `revoke_as`: the store already revoked inside the
-                    // rotation, so going back through it would write the row a
-                    // second time.
-                    self.record(crate::audit::AuthEvent::new(
-                        *session_id,
-                        None,
-                        crate::audit::AuthOp::TokenReplayed,
-                    ));
                 }
                 return Err(err.into());
             }
@@ -486,8 +457,8 @@ impl<D: ConnettoSchema> AuthService<D> {
     }
 
     /// End `user`'s session `session` as the person's own choice, closing its
-    /// live connection and recording `ended_by_owner`. Answers whether the
-    /// session was `user`'s and still live.
+    /// live connection, the store recording `ended_by_owner`. Answers whether
+    /// the session was `user`'s and still live.
     pub(crate) async fn end_session(
         &self,
         user: &rosetta_uuid::Uuid,
@@ -500,47 +471,41 @@ impl<D: ConnettoSchema> AuthService<D> {
         {
             return Ok(false);
         }
-        self.ended(user, session, crate::audit::AuthOp::EndedByOwner);
+        self.ended(session, EndCause::EndedByOwner);
         Ok(true)
     }
 
     /// End every live session of `user` but `keep`, closing each live
-    /// connection and recording `ended_others`, or `ended_all` when nothing
-    /// is kept. Answers the sessions it ended.
+    /// connection, the store recording `ended_others`, or `ended_all` when
+    /// nothing is kept. Answers the sessions it ended.
     pub(crate) async fn end_sessions(
         &self,
         user: &rosetta_uuid::Uuid,
         keep: Option<SessionId>,
     ) -> Result<Vec<SessionId>, AuthError> {
-        let (op, cause) = if keep.is_some() {
-            (crate::audit::AuthOp::EndedOthers, EndCause::EndedOthers)
+        let cause = if keep.is_some() {
+            EndCause::EndedOthers
         } else {
-            (crate::audit::AuthOp::EndedAll, EndCause::EndedAll)
+            EndCause::EndedAll
         };
         let ended = self.store.end_all_of(user, keep, cause).await?;
         for session in &ended {
-            self.ended(user, *session, op);
+            self.ended(*session, cause);
         }
         Ok(ended)
     }
 
     /// Close each live connection of `sessions` of `user`, ended with `cause`
     /// in a transaction another owner committed (a ban, an erasure, an owner
-    /// ending a session that enrolled a device), record `op` for each and
-    /// tell the hooks.
+    /// ending a session that enrolled a device), and tell the hooks.
     pub(crate) fn ended_elsewhere(
         &self,
         user: &rosetta_uuid::Uuid,
         sessions: &[SessionId],
-        op: Option<crate::audit::AuthOp>,
         cause: EndCause,
     ) {
         for session in sessions {
-            if let Some(op) = op {
-                self.ended(user, *session, op);
-            } else {
-                self.notify_revoked(*session);
-            }
+            self.ended(*session, cause);
         }
         self.store.tell_ended(user, sessions, cause);
     }
@@ -568,11 +533,10 @@ impl<D: ConnettoSchema> AuthService<D> {
         &self.store
     }
 
-    /// Close an ended session's live connection and record why it ended.
-    fn ended(&self, user: &rosetta_uuid::Uuid, session: SessionId, op: crate::audit::AuthOp) {
-        tracing::info!(session = %session, cause = op.label(), "session ended");
+    /// Close an ended session's live connection.
+    fn ended(&self, session: SessionId, cause: EndCause) {
+        tracing::info!(session = %session, ?cause, "session ended");
         self.notify_revoked(session);
-        self.record(crate::audit::AuthEvent::new(session, Some(*user), op));
     }
 
     /// The person and session a login access token names, once its signature
@@ -617,22 +581,12 @@ impl<D: ConnettoSchema> AuthService<D> {
         Ok(self.store.session_is_live(session_id).await?)
     }
 
-    /// Revoke, and record the cause. Three causes reach here and they are not
-    /// interchangeable: an audit row saying only that a login ended cannot tell
-    /// an ordinary logout from a stolen credential, which is the most valuable
-    /// thing this table reports.
-    ///
-    /// Records a session-scoped operation without loading its owner.
-    async fn revoke_as(
-        &self,
-        session_id: SessionId,
-        op: crate::audit::AuthOp,
-        cause: EndCause,
-    ) -> Result<(), AuthError> {
+    /// Revoke with `cause`, which the store records on the session's
+    /// account event.
+    async fn revoke_as(&self, session_id: SessionId, cause: EndCause) -> Result<(), AuthError> {
         self.store.revoke_session(session_id, cause).await?;
-        tracing::info!(session = %session_id, cause = op.label(), "session revoked");
+        tracing::info!(session = %session_id, ?cause, "session revoked");
         self.notify_revoked(session_id);
-        self.record(crate::audit::AuthEvent::new(session_id, None, op));
         Ok(())
     }
 
@@ -671,12 +625,7 @@ impl<D: ConnettoSchema> AuthService<D> {
         let Some(session_id) = self.store.session_for_refresh(refresh_token).await? else {
             return Ok(false);
         };
-        self.revoke_as(
-            session_id,
-            crate::audit::AuthOp::LoggedOut,
-            EndCause::LoggedOut,
-        )
-        .await?;
+        self.revoke_as(session_id, EndCause::LoggedOut).await?;
         Ok(true)
     }
 

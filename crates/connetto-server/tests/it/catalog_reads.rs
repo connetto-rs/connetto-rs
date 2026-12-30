@@ -56,14 +56,12 @@ async fn stack(fixture: &Fixture) -> Server {
     let snapshot = PgSnapshotSource::new(admin.clone(), connetto_test_harness::catalog(PG_DDL))
         .expect("snapshot source")
         .with_publication(PUBLICATION);
-    let rules = connetto_test_harness::document_rules::<connetto_test_harness::ConnettoDefaults>(
-        connetto_translate::Documents::new(
-            PG_DDL,
-            "",
-            connetto_test_harness::FIXTURE_ROLES,
-            connetto_test_harness::FIXTURE_READER,
-        ),
-    )
+    let rules = connetto_test_harness::document_rules(connetto_translate::Documents::new(
+        PG_DDL,
+        "",
+        connetto_test_harness::FIXTURE_ROLES,
+        connetto_test_harness::FIXTURE_READER,
+    ))
     .expect("fixture rules");
     let auth = HarnessAuth::shipped(
         connetto_server::Authorization::new(&rules, admin.clone()).expect("authorization"),

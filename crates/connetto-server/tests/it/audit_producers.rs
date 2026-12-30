@@ -1,13 +1,13 @@
-//! Every producer emits its own event kind, and a denial emits nothing.
+//! Every producer records its own operation, and a denial records nothing.
 //!
-//! A capturing sink checks the events emitted by authentication against Postgres.
+//! Core writes each row in the transaction that changed the session, so the
+//! tests read `account_events` right after the call.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use connetto_core::Subject;
 use connetto_core::messages::Grant;
 use connetto_schema::{account_events, authz_account_operation::AccountOperation};
-use connetto_server::audit::{AuditHook, AuthEvent, AuthOp};
 use connetto_server::{
     AuthConfig, AuthHooks, AuthService, CommittedNotice, DefaultAuthHooks, RequestGuard,
     ResolvedIdentity, SessionOrigin, TokenAuthority, TokenPair,
@@ -18,32 +18,9 @@ use diesel_async::RunQueryDsl as _;
 
 use crate::auth_hooks::Told;
 
-/// Collects what connetto emitted, in order.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<AuthEvent>>>);
-
-impl Captured {
-    fn hook(&self) -> AuditHook {
-        let sink = Arc::clone(&self.0);
-        Arc::new(move |event| sink.lock().expect("sink").push(event))
-    }
-
-    fn ops(&self) -> Vec<AuthOp> {
-        self.0.lock().expect("sink").iter().map(|e| e.op).collect()
-    }
-
-    /// The sole event emitted by connetto.
-    fn only(&self) -> AuthEvent {
-        let events = self.0.lock().expect("sink");
-        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
-        events[0].clone()
-    }
-}
-
-async fn service() -> (
+pub(super) async fn service() -> (
     Arc<TokenAuthority>,
     Arc<AuthService<ConnettoDefaults>>,
-    Captured,
     Fixture,
 ) {
     service_with(Arc::new(DefaultAuthHooks)).await
@@ -55,7 +32,6 @@ async fn service_with(
 ) -> (
     Arc<TokenAuthority>,
     Arc<AuthService<ConnettoDefaults>>,
-    Captured,
     Fixture,
 ) {
     let config = AuthConfig::default();
@@ -69,13 +45,14 @@ async fn service_with(
         store,
         Arc::new(RequestGuard::default()),
     ));
-    let captured = Captured::default();
-    svc.set_audit_hook(captured.hook());
-    (authority, svc, captured, fixture)
+    (authority, svc, fixture)
 }
 
 /// The session a minted access token names.
-fn session_of(authority: &TokenAuthority, access_token: &str) -> connetto_core::SessionId {
+pub(super) fn session_of(
+    authority: &TokenAuthority,
+    access_token: &str,
+) -> connetto_core::SessionId {
     let Subject::Identity(verified) = authority
         .check_grant(&Grant::new(access_token))
         .expect("verify")
@@ -84,6 +61,31 @@ fn session_of(authority: &TokenAuthority, access_token: &str) -> connetto_core::
         panic!("expected identity subject");
     };
     verified.session_id
+}
+
+/// Every operation `account_events` holds for `session`, in order.
+async fn session_operations(
+    fixture: &Fixture,
+    session: connetto_core::SessionId,
+) -> Vec<AccountOperation> {
+    account_events::table
+        .filter(account_events::session_id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())))
+        .order(account_events::id)
+        .select(account_events::operation)
+        .load(&mut fixture.admin().get().await.expect("connection"))
+        .await
+        .expect("the session's events")
+}
+
+/// Every operation `account_events` holds for `user`, in order.
+async fn user_operations(fixture: &Fixture, user: rosetta_uuid::Uuid) -> Vec<AccountOperation> {
+    account_events::table
+        .filter(account_events::user_id.eq(user))
+        .order(account_events::id)
+        .select(account_events::operation)
+        .load(&mut fixture.admin().get().await.expect("connection"))
+        .await
+        .expect("the user's events")
 }
 
 fn identity(subject: &str) -> ResolvedIdentity {
@@ -98,7 +100,7 @@ fn identity(subject: &str) -> ResolvedIdentity {
 }
 
 /// Sign `subject` in through the provider configured as `google`.
-async fn login(service: &AuthService<ConnettoDefaults>, subject: &str) -> TokenPair {
+pub(super) async fn login(service: &AuthService<ConnettoDefaults>, subject: &str) -> TokenPair {
     service
         .login(
             &identity(subject),
@@ -115,7 +117,7 @@ async fn login(service: &AuthService<ConnettoDefaults>, subject: &str) -> TokenP
 /// gone.
 #[tokio::test]
 async fn a_login_records_its_provider_and_issuer() {
-    let (authority, svc, captured, fixture) = service().await;
+    let (authority, svc, fixture) = service().await;
     let pair = login(&svc, "erin").await;
     let session = rosetta_uuid::Uuid::from(*session_of(&authority, &pair.access_token).as_uuid());
     let events: Vec<(Option<rosetta_uuid::Uuid>, Option<String>, Option<String>)> =
@@ -138,7 +140,6 @@ async fn a_login_records_its_provider_and_issuer() {
             Some("https://issuer.example".to_owned())
         )]
     );
-    assert_eq!(captured.ops(), [] as [connetto_server::audit::AuthOp; 0]);
 }
 
 /// The application's hooks hear of each committed sign-in with the session it
@@ -146,7 +147,7 @@ async fn a_login_records_its_provider_and_issuer() {
 #[tokio::test]
 async fn a_sign_in_tells_the_application() {
     let (told, mut notices) = Told::<ConnettoDefaults>::channel();
-    let (authority, svc, _captured, _fixture) = service_with(told).await;
+    let (authority, svc, _fixture) = service_with(told).await;
     let before = std::time::SystemTime::now();
     let pair = login(&svc, "frank").await;
 
@@ -180,42 +181,37 @@ async fn a_sign_in_tells_the_application() {
 /// A caller ending their own login is `logged_out`, not the generic revocation.
 #[tokio::test]
 async fn logout_records_logged_out() {
-    let (_authority, svc, captured, _fixture) = service().await;
+    let (authority, svc, fixture) = service().await;
     let pair = login(&svc, "alice").await;
 
     assert!(svc.logout(&pair.refresh_token).await.expect("logout"));
 
-    let event = captured.only();
-    assert_eq!(event.op, AuthOp::LoggedOut);
-    assert_eq!(event.table_name, None, "a logout names no row");
-    assert_eq!(event.pk, None, "a logout names no row");
+    assert_eq!(
+        session_operations(&fixture, session_of(&authority, &pair.access_token)).await,
+        [AccountOperation::LoggedIn, AccountOperation::LoggedOut]
+    );
 }
 
 /// The application revoking a login itself is `session_revoked`.
 #[tokio::test]
 async fn an_application_revoke_records_session_revoked() {
-    let (authority, svc, captured, fixture) = service().await;
+    let (authority, svc, fixture) = service().await;
     let pair = login(&svc, "bob").await;
     let session = session_of(&authority, &pair.access_token);
 
     svc.revoke(session).await.expect("revoke");
 
-    let count: i64 = account_events::table
-        .filter(account_events::session_id.eq(rosetta_uuid::Uuid::from(*session.as_uuid())))
-        .filter(account_events::operation.eq(AccountOperation::SessionRevoked))
-        .count()
-        .get_result(&mut fixture.admin().get().await.expect("connection"))
-        .await
-        .expect("revocation events");
-    assert_eq!(count, 1);
-    assert_eq!(captured.ops(), [] as [connetto_server::audit::AuthOp; 0]);
+    assert_eq!(
+        session_operations(&fixture, session).await,
+        [AccountOperation::LoggedIn, AccountOperation::SessionRevoked]
+    );
 }
 
 /// The theft defence is `token_replayed`, and that is the whole point of the
 /// split: it must not look like an ordinary logout.
 #[tokio::test]
 async fn token_reuse_records_token_replayed() {
-    let (_authority, svc, captured, _fixture) = service().await;
+    let (authority, svc, fixture) = service().await;
     let pair = login(&svc, "mallory").await;
     svc.refresh(&pair.refresh_token).await.expect("rotate");
 
@@ -224,11 +220,9 @@ async fn token_reuse_records_token_replayed() {
         "a replayed refresh token is refused"
     );
 
-    let event = captured.only();
-    assert_eq!(event.op, AuthOp::TokenReplayed);
-    assert_ne!(
-        event.op,
-        AuthOp::LoggedOut,
+    assert_eq!(
+        session_operations(&fixture, session_of(&authority, &pair.access_token)).await,
+        [AccountOperation::LoggedIn, AccountOperation::TokenReplayed],
         "a stolen credential must be distinguishable from a logout"
     );
 }
@@ -240,8 +234,9 @@ async fn token_reuse_records_token_replayed() {
 /// audit row into the oracle the endpoint refuses to be.
 #[tokio::test]
 async fn a_logout_that_revoked_nothing_records_nothing() {
-    let (_authority, svc, captured, _fixture) = service().await;
-    let _ = login(&svc, "carol").await;
+    let (_authority, svc, fixture) = service().await;
+    let pair = login(&svc, "carol").await;
+    let before = user_operations(&fixture, pair.user_id).await;
 
     assert!(
         !svc.logout("connetto-not-a-real-token")
@@ -251,8 +246,8 @@ async fn a_logout_that_revoked_nothing_records_nothing() {
     );
 
     assert_eq!(
-        captured.ops(),
-        [],
+        user_operations(&fixture, pair.user_id).await,
+        before,
         "nothing changed after the login, so nothing more is recorded"
     );
 }
@@ -264,11 +259,14 @@ async fn a_logout_that_revoked_nothing_records_nothing() {
 /// split a future change is most likely to break.
 #[tokio::test]
 async fn denials_never_reach_the_audit_table() {
-    let (_authority, svc, captured, _fixture) = service().await;
+    let (_authority, svc, fixture) = service().await;
     let pair = login(&svc, "dave").await;
     svc.logout(&pair.refresh_token).await.expect("logout");
-    let before = captured.ops();
-    assert_eq!(before, vec![AuthOp::LoggedOut]);
+    let before = user_operations(&fixture, pair.user_id).await;
+    assert_eq!(
+        before,
+        [AccountOperation::LoggedIn, AccountOperation::LoggedOut]
+    );
 
     // Every refusal available on this surface: a rotated token for a dead
     // session, a refresh of a token that never existed, and a second logout.
@@ -277,7 +275,7 @@ async fn denials_never_reach_the_audit_table() {
     assert!(!svc.logout(&pair.refresh_token).await.expect("logout"));
 
     assert_eq!(
-        captured.ops(),
+        user_operations(&fixture, pair.user_id).await,
         before,
         "a refusal is a denial and belongs in the log, not this table"
     );

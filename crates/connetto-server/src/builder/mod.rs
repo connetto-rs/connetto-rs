@@ -28,9 +28,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
-use crate::audit::{
-    AuthOp, ConnettoAuditSchema, MintedKey, SyncOp, SyncStore, pg_audit_hook, pg_sync_hook,
-};
+use crate::audit::{AccountEventStore, MintedKey, SyncOp, SyncStore, pg_audit_hook, pg_sync_hook};
 use crate::auth::{Authorization, WatcherContext};
 
 use crate::bots::{ConnettoBotSchema, InstalledApp, pg_bot_registry};
@@ -981,12 +979,8 @@ where
             return Ok(Ended::nothing());
         }
         let announced = self.announce_keys(enrolment, user, &keys).await;
-        self.service.ended_elsewhere(
-            user,
-            &[session],
-            Some(AuthOp::EndedByOwner),
-            EndCause::EndedByOwner,
-        );
+        self.service
+            .ended_elsewhere(user, &[session], EndCause::EndedByOwner);
         announced?;
         self.left_behind(user, vec![session]).await
     }
@@ -1090,7 +1084,7 @@ where
         }
         let failed = |err: &dyn fmt::Display| SessionsError::LeftBehind(err.to_string());
         let mut conn = self.pool.get().await.map_err(|err| failed(&err))?;
-        let share_keys = <D::Audit as ConnettoAuditSchema>::minted_by(&mut conn, sessions.clone())
+        let share_keys = AccountEventStore::minted_by(&self.pool, &sessions)
             .await
             .map_err(|err| failed(&err))?;
         let installations = <D::Bots as ConnettoBotSchema>::installations_of(&mut conn, *user)
@@ -1254,7 +1248,7 @@ where
             .await
             .map_err(SessionsError::of_transaction)?;
         self.service
-            .ended_elsewhere(person, &sessions, None, EndCause::Erased);
+            .ended_elsewhere(person, &sessions, EndCause::Erased);
         let announced = match enrolment {
             Some(enrolment) => self.announce_keys(enrolment, person, &keys).await,
             None => Ok(()),
@@ -1454,9 +1448,6 @@ impl Providers {
 struct SignInWiring<D: ConnettoSchema> {
     hooks: Arc<dyn AuthHooks<D>>,
     push: bool,
-    /// The server's one audit sink, so every recorder's rows land in the
-    /// order the server emitted them.
-    audit: crate::audit::AuditHook,
 }
 
 impl ServerBuilder {
@@ -1991,16 +1982,11 @@ where
         // re-execution hold out of the gated reader pool the reader reserve
         // splits (R39).
         let reexec_pool = build_pool(&database.reader_url, owner_pool_size).await?;
-        let audit_reads: Vec<_> = D::Audit::TABLES
-            .iter()
-            .map(|table| Artifact::ReadInFull(table))
-            .collect();
-        preflight::require(&reexec_pool, &audit_reads).await?;
         let connector = PgReadConnector::with_session_setup(reexec_pool.clone());
         let engine_connector = PgReadConnector::with_session_setup(reexec_pool.clone());
         let guard = build_guard(&pool, reader_reserve.gate(), &throttle, abuse, bans);
         let download_reader = reader_pool.clone();
-        let audit = pg_audit_hook::<D>(pool.clone());
+        guard.set_audit_hook(pg_audit_hook(pool.clone()));
         let sync = pg_sync_hook(pool.clone());
         guard.set_sync_hook(Arc::clone(&sync));
         let (service, registry) = build_auth::<D>(
@@ -2012,7 +1998,6 @@ where
             SignInWiring {
                 hooks: hooks.0,
                 push: push.is_some(),
-                audit: Arc::clone(&audit),
             },
         )
         .await?;
@@ -2265,7 +2250,7 @@ async fn require_schema_tables<D: ConnettoSchema>(
         (&["login_sessions", "login_provider_tokens"], true),
         (writer_schema::TABLES, true),
         (&["platform_user_blocks"], bans),
-        (<D::Audit as ConnettoAuditSchema>::TABLES, true),
+        (&["account_events"], true),
         (
             &[
                 "connetto_sync_events",
@@ -2553,6 +2538,7 @@ async fn prepare_change_log(
         },
     ];
     artifacts.extend(LOG_ACCESS);
+    artifacts.push(crate::audit::AUDITOR_ACCESS);
     // The enrolment table stands only with device identity, so its publication
     // is required only then (R77 decision 11).
     if device_identity {
@@ -2615,10 +2601,6 @@ async fn build_auth<D: ConnettoSchema>(
     let service = AuthService::new(Arc::new(authority), Arc::new(store), guard)
         .with_registry(Arc::clone(&registry));
     let service = Arc::new(service);
-    // The same sink on both, because a ban is detected in the guard and
-    // every other access change is produced here.
-    service.guard().set_audit_hook(Arc::clone(&wiring.audit));
-    service.set_audit_hook(wiring.audit);
     // Weak because the service holds the guard that holds this.
     service
         .guard()
@@ -2662,12 +2644,7 @@ impl<D: ConnettoSchema> BannedSessions for ServiceBans<D> {
 
     fn ended(&self, user_id: &rosetta_uuid::Uuid, sessions: &[SessionId]) {
         if let Some(service) = self.0.upgrade() {
-            service.ended_elsewhere(
-                user_id,
-                sessions,
-                Some(crate::audit::AuthOp::EndedByBan),
-                EndCause::Banned,
-            );
+            service.ended_elsewhere(user_id, sessions, EndCause::Banned);
         }
         tracing::warn!(user = %user_id, ended = sessions.len(), "the ban ended every session");
     }
@@ -2756,7 +2733,7 @@ fn guard_catalog(
 }
 
 /// Require publication coverage for every table a policy reads.
-async fn require_policy_tables<D: ConnettoSchema>(
+async fn require_policy_tables(
     owner_pool: &PgPool,
     publication: &str,
     authorization: &Authorization,
@@ -2780,11 +2757,6 @@ async fn require_policy_tables<D: ConnettoSchema>(
         .iter()
         .map(|table| Artifact::PublishedTable { publication, table })
         .collect();
-    required.extend(
-        D::Audit::TABLES
-            .iter()
-            .map(|table| Artifact::PublishedTable { publication, table }),
-    );
     required.push(Artifact::PublishedTable {
         publication,
         table: crate::epoch::POLICY_CHANGES_TABLE,
@@ -2821,11 +2793,10 @@ async fn build_write_side<D: ConnettoSchema>(
         crate::rules::LiveRead::reading(catalog, Arc::clone(read.database())),
         pools.reader.clone(),
     )?;
-    require_policy_tables::<D>(&pools.owner, &feed.publication, &auth, &feed.guard).await?;
+    require_policy_tables(&pools.owner, &feed.publication, &auth, &feed.guard).await?;
     let watchers = WatcherContext::declared(catalog, declared, kind_roles.clone(), unset);
     let materializer = Materializer::builder(Arc::clone(catalog))
         .with_declared(Arc::clone(declared))
-        .with_audit_schema::<D::Audit>()
         .with_write_catalog(writable)
         .with_deployment(rules.deployment().clone())
         .with_policy_reach(Arc::new(auth.clone()))
@@ -3224,7 +3195,7 @@ mod tests {
     #[test]
     fn the_server_catalog_accepts_a_private_courier_audit_observation() {
         let mut materializer = crate::Materializer::builder(connetto_test_harness::catalog(
-            &crate::schema::engine_ddl::<ConnettoDefaults>(NUMBERED),
+            &crate::schema::engine_ddl(NUMBERED),
         ))
         .build()
         .expect("the server catalog builds");
@@ -3243,7 +3214,7 @@ mod tests {
     /// live table of its name.
     #[test]
     fn a_table_the_artifact_does_not_declare_shifts_no_other() {
-        let ddl = crate::schema::engine_ddl::<ConnettoDefaults>(NUMBERED);
+        let ddl = crate::schema::engine_ddl(NUMBERED);
         let declared = connetto_test_harness::catalog(&ddl);
         let served = connetto_test_harness::catalog(&format!(
             "{ddl}\nCREATE TABLE aaa_extra (id INT PRIMARY KEY);"
@@ -3275,9 +3246,7 @@ mod tests {
     /// artifact, so startup refuses and names a missing one.
     #[test]
     fn a_catalog_without_the_registry_refuses_startup() {
-        let declared = connetto_test_harness::catalog(
-            &crate::schema::engine_ddl::<ConnettoDefaults>(NUMBERED),
-        );
+        let declared = connetto_test_harness::catalog(&crate::schema::engine_ddl(NUMBERED));
         let served = connetto_test_harness::catalog(NUMBERED);
         let refused = guard_catalog(declared, served)
             .err()
@@ -3292,14 +3261,12 @@ mod tests {
     /// its extensions, and startup names what differs otherwise.
     #[test]
     fn another_major_or_a_missing_extension_refuses_startup() {
-        let artifact = connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
-            connetto_translate::Documents::new(
-                NUMBERED,
-                "",
-                connetto_test_harness::FIXTURE_ROLES,
-                connetto_test_harness::FIXTURE_READER,
-            ),
-        )
+        let artifact = connetto_test_harness::artifact(connetto_translate::Documents::new(
+            NUMBERED,
+            "",
+            connetto_test_harness::FIXTURE_ROLES,
+            connetto_test_harness::FIXTURE_READER,
+        ))
         .expect("the documents translate");
         let served = |ddl: &str, server_major| crate::served::ServedDatabase {
             catalog: PgDieselDatabase::clone(&connetto_test_harness::catalog(ddl)),
@@ -3463,14 +3430,12 @@ mod tests {
         };
         let builder = ServerBuilder::new(
             database,
-            connetto_test_harness::artifact::<connetto_test_harness::ConnettoDefaults>(
-                connetto_translate::Documents::new(
-                    "-- connetto:major 1\nCREATE TABLE t (id INT PRIMARY KEY);",
-                    "",
-                    connetto_test_harness::FIXTURE_ROLES,
-                    connetto_test_harness::FIXTURE_READER,
-                ),
-            )
+            connetto_test_harness::artifact(connetto_translate::Documents::new(
+                "-- connetto:major 1\nCREATE TABLE t (id INT PRIMARY KEY);",
+                "",
+                connetto_test_harness::FIXTURE_ROLES,
+                connetto_test_harness::FIXTURE_READER,
+            ))
             .expect("the documents translate"),
             keys,
         )

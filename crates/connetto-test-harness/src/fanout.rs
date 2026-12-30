@@ -831,7 +831,7 @@ async fn provision_with(
         .expect("snapshot source")
         .with_publication(PUBLICATION)
         .with_kind_roles(connetto_core::KindRoles::defaults().clone());
-    let rules = crate::document_rules::<crate::ConnettoDefaults>(
+    let rules = crate::document_rules(
         connetto_translate::Documents::new(
             shape.ddl(),
             shape.policies(),
