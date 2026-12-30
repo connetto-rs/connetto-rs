@@ -53,6 +53,10 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// The longest sleep between two looks at the certificate, so a renewal that
 /// failed is tried again and a wall clock that jumped is noticed.
 const RECHECK: Duration = Duration::from_hours(1);
+/// How long a dial waits for the device's own node to serve, which takes
+/// opening the device key and binding the listener.
+#[cfg(feature = "peer")]
+const SERVE_WAIT: Duration = Duration::from_secs(30);
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -604,9 +608,20 @@ impl EnrolHandle {
         self.peer.linked()
     }
 
+    /// Whether the device's node serves, waiting up to [`SERVE_WAIT`] for it.
+    #[cfg(feature = "peer")]
+    async fn peer_serves(&self) -> bool {
+        let mut serving = self.peer_serving.clone();
+        matches!(
+            tokio::time::timeout(SERVE_WAIT, serving.wait_for(Option::is_some)).await,
+            Ok(Ok(_))
+        )
+    }
+
     /// Dial `addr`, refusing by the device's standing before any socket
     /// opens and handing back the peer's identity once the link is live
-    /// (R76).
+    /// (R76). The certificate is published before the node serves it, so a
+    /// dial in between waits for the node.
     #[cfg(feature = "peer")]
     pub(crate) async fn link_peer(&self, addr: SocketAddr) -> Result<DeviceIdentity, PeerError> {
         // A copy, so no watch guard is held across the dial.
@@ -621,12 +636,16 @@ impl EnrolHandle {
                 Err(PeerError::CertificateExpired)
             }
             Standing::ClockOff => Err(PeerError::ClockOutsideWindow),
-            Standing::Fresh | Standing::Aging => match self.peer.link(addr).await {
-                Ok(peer) => Ok(peer),
-                Err(LinkError::NotServing) => Err(PeerError::NoIdentity),
-                Err(LinkError::LinksOff) => Err(PeerError::LinksOff),
-                Err(err) => Err(PeerError::Link(err)),
-            },
+            Standing::Fresh | Standing::Aging => {
+                let mut dialled = self.peer.link(addr).await;
+                if matches!(dialled, Err(LinkError::NotServing)) && self.peer_serves().await {
+                    dialled = self.peer.link(addr).await;
+                }
+                dialled.map_err(|err| match err {
+                    LinkError::LinksOff => PeerError::LinksOff,
+                    err => PeerError::Link(err),
+                })
+            }
         }
     }
 

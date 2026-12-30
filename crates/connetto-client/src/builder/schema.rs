@@ -36,11 +36,9 @@ pub enum TierStepRefused {
 /// since each replica file holds one kind's rows only.
 ///
 /// Every build registers `uuidv4()`, because a synced column `DEFAULT` may
-/// call it and a device without a server still has to mint the id, and the
-/// `jsonb` functions and collation the translation names, so any deployment
-/// may declare `jsonb`. It also registers each helper the DDL calls as a
-/// table-valued function. The application adds its own functions with
-/// [`with_sql_functions`](Self::with_sql_functions).
+/// call it and a device without a server still has to mint the id, and each
+/// helper the DDL calls as a table-valued function. The application adds its
+/// own functions with [`with_sql_functions`](Self::with_sql_functions).
 #[derive(Clone)]
 pub struct SyncSchema {
     bundle: SchemaBundle,
@@ -309,22 +307,17 @@ impl SyncSchema {
     }
 }
 
-/// The installers that register `uuidv4()`, the `jsonb` set and the case folds.
+/// The installer that registers `uuidv4()`.
 fn connetto_installers() -> SqlFunctions {
-    SqlFunctions::new()
-        .with(Arc::new(|conn| {
-            // diesel's own registrar seam, hidden API by design, since the
-            // function is client-side only and must exist before any DDL runs.
-            conn.register_noarg_sql_function::<diesel::sql_types::Binary, _, _>(
-                UUID_FUNCTION,
-                diesel::sqlite::SqliteFunctionBehavior::INNOCUOUS,
-                || uuid::Uuid::new_v4().into_bytes(),
-            )
-        }))
-        .with(Arc::new(|conn| {
-            // The open registers the role, which only it knows.
-            connetto_core::schema::register_replica_functions(conn, None)
-        }))
+    SqlFunctions::new().with(Arc::new(|conn| {
+        // diesel's own registrar seam, hidden API by design, since the
+        // function is client-side only and must exist before any DDL runs.
+        conn.register_noarg_sql_function::<diesel::sql_types::Binary, _, _>(
+            UUID_FUNCTION,
+            diesel::sqlite::SqliteFunctionBehavior::INNOCUOUS,
+            || uuid::Uuid::new_v4().into_bytes(),
+        )
+    }))
 }
 
 /// The RLS split `copy` renames its tables through, with the columns `role`

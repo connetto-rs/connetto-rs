@@ -24,7 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::lifecycle::{BOUND, admin_pool, next_control, wait_ready};
 
-const KEEP_DDL: &str = "CREATE TABLE keep (id INT PRIMARY KEY, body TEXT, order_id INT);";
+pub(super) const KEEP_DDL: &str =
+    "CREATE TABLE keep (id INT PRIMARY KEY, body TEXT, order_id INT);";
 const POLICY: &str = "ALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n\
     CREATE POLICY orders_live ON orders USING (quantity > 0);";
 const HELPER: &str = "CREATE OR REPLACE FUNCTION public.live_rule(quantity integer) \
@@ -36,7 +37,7 @@ const TIGHTEN_HELPER: &str = "CREATE OR REPLACE FUNCTION public.live_rule(quanti
     RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT quantity > 1';";
 
 /// The policies document the server is given, with the rule written inline or through the helper.
-fn policies(helper: bool) -> String {
+pub(super) fn policies(helper: bool) -> String {
     if helper {
         format!(
             "{HELPER}\n{HELPER_GRANT}\nALTER TABLE orders ENABLE ROW LEVEL SECURITY;\n\

@@ -38,6 +38,9 @@ pub enum WarningPlace {
         /// The trigger.
         trigger: String,
     },
+    /// A function a client may call, holding what its body and the functions
+    /// it calls cast.
+    Function(String),
 }
 
 impl WarningPlace {
@@ -82,6 +85,11 @@ impl WarningPlace {
             trigger: trigger.into(),
         }
     }
+
+    /// The function `name`.
+    pub fn function(name: impl Into<String>) -> Self {
+        Self::Function(name.into())
+    }
 }
 
 impl From<&DeclaredObject> for WarningPlace {
@@ -92,6 +100,7 @@ impl From<&DeclaredObject> for WarningPlace {
             DeclaredObject::Index { table, name } => Self::index(table, name),
             DeclaredObject::Policy { table, name } => Self::policy(table, name),
             DeclaredObject::Trigger { table, name } => Self::trigger(table, name),
+            DeclaredObject::Function { name } => Self::function(name),
         }
     }
 }
@@ -105,6 +114,7 @@ impl std::fmt::Display for WarningPlace {
             Self::View(name) => write!(f, "view {name}"),
             Self::Policy { table, policy } => write!(f, "policy {policy} on {table}"),
             Self::Trigger { table, trigger } => write!(f, "trigger {trigger} on {table}"),
+            Self::Function(name) => write!(f, "function {name}"),
         }
     }
 }
@@ -187,11 +197,15 @@ impl Acknowledgements {
     /// The same acknowledgements plus those of connetto-schema's core, for a
     /// deployment translated over it with [`crate::Documents::with_core`].
     /// A replica writes no audit or account event, the server numbers each
-    /// one and the replica reads the row images as JSON text.
+    /// one and the replica reads the row images as JSON text. The replica
+    /// folds the ASCII letters of an invitation's address only.
     #[must_use]
     pub fn with_core(self) -> Self {
         const NUMBERED: &str = "the server numbers every event and the replica inserts none";
         const IMAGE: &str = "the replica reads the row image as JSON text and compares none";
+        const ROW: &str = "both sides are built from the row by the same functions, so an unchanged row gives equal text";
+        const ADDRESS: &str =
+            "an address holding another letter unfolded matches no invitation on the replica";
         ["audit_events", "platform_audit_events", "account_events"]
             .into_iter()
             .fold(self, |acknowledged, table| {
@@ -206,6 +220,27 @@ impl Acknowledgements {
             .with(
                 WarningPlace::column("platform_audit_events", "new_row"),
                 IMAGE,
+            )
+            .with(WarningPlace::trigger("grants", "grants_update_audit"), ROW)
+            .with(
+                WarningPlace::trigger("user_grants", "user_grants_update_audit"),
+                ROW,
+            )
+            .with(
+                WarningPlace::table("invitations"),
+                "the server refuses an address holding another letter unfolded",
+            )
+            .with(
+                WarningPlace::policy("invitations", "invitations_select"),
+                ADDRESS,
+            )
+            .with(
+                WarningPlace::policy("organizations", "organizations_select"),
+                ADDRESS,
+            )
+            .with(
+                WarningPlace::policy("memberships", "memberships_insert"),
+                ADDRESS,
             )
     }
 
@@ -522,6 +557,13 @@ mod tests {
                 },
                 WarningPlace::trigger("notes", "notes_audit"),
                 "trigger notes_audit on notes",
+            ),
+            (
+                DeclaredObject::Function {
+                    name: "recent_notes".to_owned(),
+                },
+                WarningPlace::function("recent_notes"),
+                "function recent_notes",
             ),
         ] {
             let expression = cast_in(Some(object.clone()));

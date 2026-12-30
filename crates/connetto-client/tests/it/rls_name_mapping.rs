@@ -74,7 +74,6 @@ fn options() -> Pg2SqliteOptions {
             "app.user_id",
             "current_app_user",
         ))
-        .with_rls_audit_table_name("rls_audit".to_string())
         // The apply below holds these functions true, as connetto's own apply does.
         .with_rls_exemption_function(connetto_core::WRITE_EXEMPTION_FUNCTION)
         .with_delivery_function(connetto_core::DELIVERY_FUNCTION)

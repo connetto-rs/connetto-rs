@@ -983,7 +983,9 @@ impl RelayHub {
         };
         Ok((
             hub,
-            async move {
+            // The pump holds the whole connection, too large for a caller to
+            // keep in its own future.
+            Box::pin(async move {
                 let mut worker = worker;
                 worker.track_relay_notices();
                 let state = initial_hub_state(
@@ -1008,7 +1010,7 @@ impl RelayHub {
                 }
                 .run(reconnect, content_sleeper)
                 .await
-            },
+            }),
             notices_rx,
         ))
     }

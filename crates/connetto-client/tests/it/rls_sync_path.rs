@@ -170,19 +170,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The audit trail the translation emits beside a split table. Its monitor
-    /// triggers record a row that reached the backing table without becoming
-    /// visible through the view, which every server patch for another owner
-    /// does.
-    rls_audit (id) {
-        /// Audit row identifier, the primary key.
-        id -> BigInt,
-        /// The logical table the entry is about.
-        table_name -> Text,
-    }
-}
-
-diesel::table! {
     /// The rows the `orders_log` trigger appends.
     order_log (order_id) {
         /// The order the trigger saw inserted.
@@ -205,7 +192,6 @@ fn options() -> Pg2SqliteOptions {
             "app.user_id",
             connetto_core::CALLER_FUNCTION,
         ))
-        .with_rls_audit_table_name("rls_audit".to_string())
         // connetto holds these functions true while it applies server-authoritative data.
         .with_rls_exemption_function(connetto_core::WRITE_EXEMPTION_FUNCTION)
         .with_delivery_function(connetto_core::DELIVERY_FUNCTION)
@@ -455,17 +441,6 @@ async fn a_server_row_lands_and_the_view_still_filters() {
         "both server-sent rows landed physically, the policy triggers bypassed",
     );
 
-    // The translation also emits an audit table with monitor triggers that
-    // record a row landing in the backing table without being visible through
-    // the view. The apply holds the exemption, under which the view shows
-    // every row as it does to the table owner, so bob's row leaves no audit
-    // entry. Nor is it captured, since uploading it would name a table
-    // Postgres does not have.
-    let audited: i64 = rls_audit::table
-        .count()
-        .get_result(conn.conn())
-        .expect("read the audit trail");
-    assert_eq!(audited, 0, "the exempt apply records no hidden row");
     assert!(
         conn.push().await.expect("push").is_none(),
         "and nothing was captured for upload, because the apply suspends capture",
@@ -840,12 +815,8 @@ fn an_unaccounted_policy_view_refuses_to_open() {
     };
     assert_eq!(
         unmapped,
-        vec![
-            "orders is a view the build's translation does not account for".to_owned(),
-            "orders_rls_violations is a view the build's translation does not account for"
-                .to_owned(),
-        ],
-        "both the policy view and the translation's own view are named",
+        vec!["orders is a view the build's translation does not account for".to_owned()],
+        "the policy view is named",
     );
 }
 

@@ -73,7 +73,7 @@ Policy construction fails as a whole when `rlsish` cannot walk a policy. Failure
 
 ## The replica's policy
 
-The client's local SQLite replica carries the policy translated by `pg2sqlite` into backing tables, views, triggers, an audit table and a violations view.
+The client's local SQLite replica carries the policy translated by `pg2sqlite` into backing tables, views and triggers.
 
 One replica schema serves every kind of caller. Its statements ask [`connetto_core::schema::ACTING_ROLE_FUNCTION`] which role the connection acts as, and answer policies, table and column grants and `current_user` for that role. The client registers the function on every replica connection with the role its bundle names for the caller's kind. An SQLite authorizer refuses a statement naming a table or column the role holds no privilege on, from the refusals the replica records for each role. Under a role outside the deployment a gate raises an error, and where SQLite evaluates no gate, over an empty table or when an index probe finds no candidate row, the statement returns nothing and writes nothing.
 
@@ -85,7 +85,7 @@ The replica's policy is fail-closed on writes. The translation emits check trigg
 
 A row the server delivers was already judged and computed there, so connetto also holds [`connetto_core::schema::DELIVERY_FUNCTION`] true while it applies one. The translation reads it in every trigger it translates from a `CREATE TRIGGER` and in the checks the replica holds as triggers, which then stay silent, as no trigger fires where a PostgreSQL subscriber applies replicated rows. The two are separate because a standalone replica's colleague call lifts row-level security alone, as PostgreSQL's table owner writes, and the deployment's triggers still stamp and refuse its rows ([13-client-connection.md](13-client-connection.md#a-replica-with-no-server)).
 
-One build-time coupling follows. A policy naming the caller cannot translate until the deployment says what the caller means locally, so the translation refuses with `SessionVariableMappingNotFound`, naming the pattern and pointing at the option that supplies it, rather than emitting a trigger that silently evaluates the caller as nothing and admits every row. The translation always emits an audit table per policy-bearing table and its name must be supplied through `RlsAuditTableNameRequired`. No policy is rejected for being too complex, because the row-level-security translator raises exactly those two errors, and the deployment's schema build [`connetto_translate::translate`] in [lib.rs](../../crates/connetto-translate/src/lib.rs) supplies both options.
+One build-time coupling follows. A policy naming the caller cannot translate until the deployment says what the caller means locally, so the translation refuses with `SessionVariableMappingNotFound`, naming the pattern and pointing at the option that supplies it, rather than emitting a trigger that silently evaluates the caller as nothing and admits every row. The deployment's schema build [`connetto_translate::translate`] in [lib.rs](../../crates/connetto-translate/src/lib.rs) supplies that option.
 
 ## Read authorization
 
