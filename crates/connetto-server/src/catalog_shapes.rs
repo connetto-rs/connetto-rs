@@ -591,17 +591,277 @@ pub(crate) fn shown_columns(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use pg_walstream::{ChangeEvent, ColumnValue, Lsn, ReplicaIdentity, RowData};
+    use sqlite_diff_rs::{
+        ChangeDelete, ChangeSet, ChangesetFormat, ChangesetOp, DiffOps as _, ParsedDiffSet,
+        PatchsetOp, TableSchema, Update, Value,
+    };
+    use subql::emit::pgoutput_patchset_builder;
+
+    use super::CatalogShapes;
+    use crate::materializer::MaterializerError;
+
+    /// A table generating its last column, and one generating none.
+    const SCHEMA: &str = "CREATE TABLE totals (id INT PRIMARY KEY, amount INT, doubled INT GENERATED ALWAYS AS (amount * 2) STORED); \
+                          CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);";
+
+    /// One cell of an op, [`None`] where the op leaves the column undefined.
+    type Cell = Option<Value<String, Vec<u8>>>;
+
+    fn shapes() -> CatalogShapes {
+        CatalogShapes::of(&connetto_test_harness::catalog(SCHEMA)).expect("shapes")
+    }
+
+    fn row(cells: &[(&str, &str)]) -> RowData {
+        let mut data = RowData::with_capacity(cells.len());
+        for (column, value) in cells {
+            data.push(Arc::from(*column), ColumnValue::text(value));
+        }
+        data
+    }
+
+    /// The defined cell holding `value`.
+    const fn integer(value: i64) -> Value<String, Vec<u8>> {
+        Value::Integer(value)
+    }
+
+    /// A changeset op as its table, its kind and its old and new cells.
+    type ChangesetCells = (String, &'static str, Vec<(Cell, Cell)>);
+
+    /// Each op of the patchset `bytes` as its table, its kind and its cells,
+    /// the new side of an update and the key of a delete.
+    fn patchset_ops(bytes: &[u8]) -> Vec<(String, &'static str, Vec<Cell>)> {
+        let ParsedDiffSet::Patchset(set) = ParsedDiffSet::parse(bytes).expect("parses") else {
+            panic!("expected a patchset");
+        };
+        set.iter()
+            .map(|op| {
+                let table = op.table().name().to_owned();
+                match op {
+                    PatchsetOp::Insert { values, .. } => {
+                        (table, "insert", values.iter().cloned().map(Some).collect())
+                    }
+                    PatchsetOp::Update { entries, .. } => (
+                        table,
+                        "update",
+                        entries.iter().map(|((), new)| new.clone()).collect(),
+                    ),
+                    PatchsetOp::Delete { pk, .. } => {
+                        (table, "delete", pk.iter().cloned().map(Some).collect())
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Each op of the changeset `bytes` as its table, its kind and its old
+    /// and new cells.
+    fn changeset_ops(bytes: &[u8]) -> Vec<ChangesetCells> {
+        let ParsedDiffSet::Changeset(set) = ParsedDiffSet::parse(bytes).expect("parses") else {
+            panic!("expected a changeset");
+        };
+        set.iter()
+            .map(|op| {
+                let table = op.table().name().to_owned();
+                match op {
+                    ChangesetOp::Insert { values, .. } => (
+                        table,
+                        "insert",
+                        values.iter().map(|new| (None, Some(new.clone()))).collect(),
+                    ),
+                    ChangesetOp::Update { values, .. } => (table, "update", values.to_vec()),
+                    ChangesetOp::Delete { old_values, .. } => (
+                        table,
+                        "delete",
+                        old_values
+                            .iter()
+                            .map(|old| (Some(old.clone()), None))
+                            .collect(),
+                    ),
+                }
+            })
+            .collect()
+    }
+
     /// A page holding no rows reaches the wire as it is, even where a table
     /// generates a column.
     #[test]
     fn an_empty_page_crosses_a_catalog_generating_a_column() {
-        let catalog = connetto_test_harness::catalog(
-            "CREATE TABLE totals (id INT PRIMARY KEY, amount INT, doubled INT GENERATED ALWAYS AS (amount * 2) STORED);",
-        );
-        let shapes = super::CatalogShapes::of(&catalog).expect("shapes");
         assert_eq!(
-            shapes.wire_bytes(Vec::new()).expect("an empty page"),
+            shapes().wire_bytes(Vec::new()).expect("an empty page"),
             Vec::<u8>::new()
         );
+    }
+
+    /// A patch leaves the generated column off the wire, and the same ops
+    /// uploaded back as a patchset regain it undefined, `NULL` in an insert,
+    /// with every stored value and the table generating nothing unchanged.
+    #[test]
+    fn a_patchset_round_trip_drops_and_restores_only_the_generated_column() {
+        let key = || vec![Arc::from("id")];
+        let events = [
+            ChangeEvent::insert(
+                "public",
+                "totals",
+                0,
+                row(&[("id", "1"), ("amount", "5"), ("doubled", "10")]),
+                Lsn::new(1),
+            ),
+            ChangeEvent::update(
+                "public",
+                "totals",
+                0,
+                Some(row(&[("id", "3"), ("amount", "5"), ("doubled", "10")])),
+                row(&[("id", "3"), ("amount", "6"), ("doubled", "12")]),
+                ReplicaIdentity::Full,
+                key(),
+                Lsn::new(2),
+            ),
+            ChangeEvent::delete(
+                "public",
+                "totals",
+                0,
+                row(&[("id", "2"), ("amount", "7"), ("doubled", "14")]),
+                ReplicaIdentity::Full,
+                key(),
+                Lsn::new(3),
+            ),
+            ChangeEvent::insert(
+                "public",
+                "notes",
+                1,
+                row(&[("id", "1"), ("body", "kept")]),
+                Lsn::new(4),
+            ),
+        ];
+        let catalog = connetto_test_harness::catalog(SCHEMA);
+        let shapes = CatalogShapes::of(&catalog).expect("shapes");
+        let folded = pgoutput_patchset_builder(&catalog, &events).expect("events fold");
+        let wire = shapes
+            .wire_patch(&folded)
+            .expect("the patch reaches the wire");
+        let note = (
+            "notes".to_owned(),
+            "insert",
+            vec![Some(integer(1)), Some(Value::Text("kept".to_owned()))],
+        );
+        let mut on_wire = patchset_ops(&wire);
+        on_wire.sort_by_key(|(table, kind, _)| (table.clone(), *kind));
+        assert_eq!(
+            on_wire,
+            [
+                note.clone(),
+                ("totals".to_owned(), "delete", vec![Some(integer(2))]),
+                (
+                    "totals".to_owned(),
+                    "insert",
+                    vec![Some(integer(1)), Some(integer(5))],
+                ),
+                (
+                    "totals".to_owned(),
+                    "update",
+                    vec![Some(integer(3)), Some(integer(6))],
+                ),
+            ]
+        );
+
+        let uploaded = ParsedDiffSet::parse(&wire).expect("the wire bytes parse");
+        let widened = shapes
+            .catalog_upload(&uploaded)
+            .expect("the upload widens")
+            .expect("totals generates a column");
+        let mut on_server = patchset_ops(&widened);
+        on_server.sort_by_key(|(table, kind, _)| (table.clone(), *kind));
+        assert_eq!(
+            on_server,
+            [
+                note,
+                ("totals".to_owned(), "delete", vec![Some(integer(2))]),
+                (
+                    "totals".to_owned(),
+                    "insert",
+                    vec![Some(integer(1)), Some(integer(5)), Some(Value::Null)],
+                ),
+                (
+                    "totals".to_owned(),
+                    "update",
+                    vec![Some(integer(3)), Some(integer(6)), None],
+                ),
+            ]
+        );
+    }
+
+    /// A changeset uploaded in the wire's shape regains the generated
+    /// column, untouched in an update and `NULL` in a delete, every uploaded
+    /// value at its catalog position.
+    #[test]
+    fn a_changeset_upload_regains_the_generated_column() {
+        let wire_totals = TableSchema::new("totals".to_owned(), 2, vec![1, 0]);
+        let update = Update::<_, ChangesetFormat, String, Vec<u8>>::from(wire_totals.clone())
+            .set_old(0, Value::Integer(3))
+            .and_then(|update| update.set(1, Value::Integer(5), Value::Integer(6)))
+            .expect("the update fits the wire");
+        let delete = ChangeDelete::from(wire_totals)
+            .set(0, Value::Integer(2))
+            .and_then(|delete| delete.set(1, Value::Integer(7)))
+            .expect("the delete fits the wire");
+        let bytes = ChangeSet::<TableSchema<String>, String, Vec<u8>>::new()
+            .update(update)
+            .delete(delete)
+            .build();
+        let uploaded = ParsedDiffSet::parse(&bytes).expect("the upload parses");
+        let widened = shapes()
+            .catalog_upload(&uploaded)
+            .expect("the upload widens")
+            .expect("totals generates a column");
+        let mut on_server = changeset_ops(&widened);
+        on_server.sort_by_key(|(table, kind, _)| (table.clone(), *kind));
+        assert_eq!(
+            on_server,
+            [
+                (
+                    "totals".to_owned(),
+                    "delete",
+                    vec![
+                        (Some(integer(2)), None),
+                        (Some(integer(7)), None),
+                        (Some(Value::Null), None)
+                    ],
+                ),
+                (
+                    "totals".to_owned(),
+                    "update",
+                    vec![
+                        (Some(integer(3)), None),
+                        (Some(integer(5)), Some(integer(6))),
+                        (None, None),
+                    ],
+                ),
+            ]
+        );
+    }
+
+    /// The wire takes a page as a patchset only, refusing a changeset and
+    /// bytes that are no diff at all.
+    #[test]
+    fn a_page_for_the_wire_must_be_a_patchset() {
+        let shapes = shapes();
+        let changeset = ChangeSet::<TableSchema<String>, String, Vec<u8>>::new()
+            .delete(
+                ChangeDelete::from(TableSchema::new("totals".to_owned(), 2, vec![1, 0]))
+                    .set(0, Value::Integer(2))
+                    .expect("the delete fits"),
+            )
+            .build();
+        assert!(matches!(
+            shapes.wire_bytes(changeset),
+            Err(MaterializerError::Parse(_))
+        ));
+        assert!(matches!(
+            shapes.wire_bytes(vec![0xff, 0x01, 0x02]),
+            Err(MaterializerError::Parse(_))
+        ));
     }
 }
