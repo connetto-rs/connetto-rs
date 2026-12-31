@@ -893,6 +893,9 @@ where
         for fetch in self.fetches.values_mut() {
             if fetch.retry_at.is_some() {
                 fetch.retry_at = Some(now);
+            } else if fetch.purpose == Purpose::OnDemand && !fetch.candidates.contains(&peer) {
+                // The round under way asks the new holder after the others.
+                fetch.candidates.push_back(peer.clone());
             }
         }
         actions.extend(self.retry_due(now).await);
