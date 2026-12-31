@@ -150,7 +150,16 @@ The builder's `connetto_file_client::Content::with_peer_content` takes the same 
 
 **The provisional spare.** [`connetto_file_client::ContentClient`] `tidy_content` keeps a manifest while the file is unsent or a pin names it, and with the `peer` feature also while a row whose peer apply still awaits a verdict names it in a declared column, so a photo pulled in camp survives the next crossing while the server is away. A row whose author's stored certificate end lies [`connetto_core::clock::DEVICE_SKEW`] or more in the past spares nothing, since no courier can carry it to the server any more. Adjudication or a server write on the row makes the file ordinary cache, which the next pass removes and the server serves once its author has uploaded it, so a receiver online before that upload reads `Unavailable` until it lands, and a file fetched for a row that was never provisional, from a teammate's synced copy, is ordinary cache from the moment it lands.
 
-**The retention triggers.** The outbox driver runs the retention pass once at its start and on every `ProvisionalRetracted`, so the bytes of a write the server or its author refused leave the receiver at once, and a retraction the event broadcast dropped is caught at the next start. The pass is the whole retention pass, so it also removes ordinary cache, which a linked holder can serve again.
+**The retention triggers.** The outbox driver runs the retention pass once at its start, on every `ProvisionalRetracted` and whenever the event broadcast dropped events, so the bytes of a write the server or its author refused leave the receiver at once. The pass is the whole retention pass, so it also removes ordinary cache, which a linked holder can serve again. The driver reads events in both of its waits. Events raised during a walk stay buffered until the wait that follows it.
+
+| Event | Idle, nothing queued | Pausing before the next upload try |
+|---|---|---|
+| `ProvisionalRetracted` | runs the pass | runs the pass |
+| Dropped events | runs the pass, then walks | runs the pass, the pause goes on |
+| Reconnect, connected, applied or held write | walks | the walk after the pause covers it |
+| Row change, with a heal query declared | walks | the walk after the pause covers it |
+| Import committed or refusal cleared | walks | walks again after the outbox empties |
+| Client closed | ends | ends |
 
 **The thumbnail prefetch.** `prefetch` on a `with_peer_content` declaration marks a thumbnail column. A receiver fetches each file a prefetch column of the author's provisional rows names that it lacks from that author, when the author's entry applies and when the author's link comes up, the second reading the records since the event broadcast can drop events. It asks its author alone, queues behind every on-demand fetch on the same link, and is dropped when its manifest totals more than 1 MiB, so a misdeclared column never pulls a video unasked, and the file stays fetchable on demand, a `resolve` of it turning the running fetch on demand, asking every linked holder once its author is done.
 

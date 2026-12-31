@@ -1,15 +1,19 @@
 //! The retention pass on a device holding a file a peer's provisional row
 //! names: spared until the row is settled, removed at once when the row is
-//! retracted, caught at the driver's start when the retraction's event went
-//! unheard, and no longer spared once the author's certificate lapsed (R79
-//! decisions 6, 7 and 15).
+//! retracted, also while the driver waits to retry an upload or lost events,
+//! caught at the driver's start when the retraction's event went unheard, and
+//! no longer spared once the author's certificate lapsed (R79 decisions 6, 7
+//! and 15).
 
+use std::pin::pin;
 use std::time::Duration;
 
 use connetto_client::live::ConnettoClient;
 use connetto_client::peer::PeerAuthor;
 use connetto_core::exchange::{RetractCause, Retraction};
 use connetto_file_client::{FileId, Resolved};
+use tokio::sync::Notify;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::peer_support::{
     Device, Devices, apply_entry, beside_both, captured_photo, declared, lapse_in, port, stage,
@@ -46,6 +50,30 @@ async fn retract(client: &ConnettoClient<Scripted>) {
         .await
         .expect("the replica is open")
         .expect("retract anna's photo");
+}
+
+/// The events a client keeps for a receiver that has yet to read them.
+const EVENTS_KEPT: u64 = 256;
+
+/// Applies anna's later entries, none naming a file, until more events
+/// followed than a receiver that reads nothing keeps.
+async fn crowd_out(camp: &Camp) {
+    let mut events = camp.client.events();
+    let body = captured_photo(camp.dirs[2].path(), 8, b"short".to_vec(), None).await;
+    let mut raised = 0;
+    let mut seq = 2;
+    while raised <= EVENTS_KEPT {
+        apply(&camp.client, seq, body.clone()).await;
+        seq += 1;
+        raised += match tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an applied entry raises an event")
+        {
+            Ok(_) => 1,
+            Err(RecvError::Lagged(missed)) => missed,
+            Err(RecvError::Closed) => panic!("the client closed"),
+        };
+    }
 }
 
 /// Whether `device` answers `file_id` from its own store, with no driver
@@ -189,6 +217,72 @@ async fn a_retraction_removes_the_file_at_once() {
             retract(&camp.client).await;
             until_gone(&camp.receiver, camp.file_id).await;
         } => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retraction_lost_among_dropped_events_removes_the_file() {
+    let camp = Camp::new().await;
+    // The start's pass deletes this chunk after it decided what to spare.
+    let orphan = camp.dirs[1]
+        .path()
+        .join("chunks")
+        .join("aa")
+        .join("aa".repeat(32));
+    std::fs::create_dir_all(orphan.parent().expect("a fan-out directory"))
+        .expect("the fan-out directory");
+    std::fs::write(&orphan, b"orphan").expect("an orphan chunk");
+    let mut driver = pin!(camp.receiver.drive_outbox(never));
+    tokio::select! {
+        () = &mut driver => panic!("the outbox driver ended"),
+        () = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while orphan.exists() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the start's pass left the orphan"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+
+    // Nothing polls the driver here, so it reads none of these events.
+    retract(&camp.client).await;
+    crowd_out(&camp).await;
+    tokio::select! {
+        () = &mut driver => panic!("the outbox driver ended"),
+        () = until_gone(&camp.receiver, camp.file_id) => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retraction_removes_the_file_while_an_upload_waits_to_retry() {
+    for crowded in [false, true] {
+        let camp = Camp::new().await;
+        let unsent = stage(&camp.receiver, 9, "anna", &pseudorandom(61, 1_000)).await;
+        let waiting = Notify::new();
+        let mut driver = pin!(camp.receiver.drive_outbox(|_: Duration| {
+            waiting.notify_one();
+            std::future::pending()
+        }));
+        tokio::select! {
+            () = &mut driver => panic!("the outbox driver ended"),
+            () = waiting.notified() => {}
+        }
+
+        retract(&camp.client).await;
+        if crowded {
+            crowd_out(&camp).await;
+        }
+        tokio::select! {
+            () = &mut driver => panic!("the outbox driver ended"),
+            () = until_gone(&camp.receiver, camp.file_id) => {}
+        }
+        assert!(
+            held(&camp.receiver, unsent).await,
+            "the file waiting to upload is spared"
+        );
     }
 }
 

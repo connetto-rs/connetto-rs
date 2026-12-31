@@ -1125,10 +1125,11 @@ where
     /// The outbox driver: the boot integrity pass, then a walk whenever one
     /// could get further than the last, then [`tidy_content`](Self::tidy_content)
     /// after each walk that sent a file. With the `peer` feature it also
-    /// tidies once at its start and on every
-    /// [`ClientEvent::ProvisionalRetracted`], so the bytes of a write the
-    /// server or its author refused leave the device at once, and a
-    /// retraction the event stream dropped is caught at the next start.
+    /// tidies once at its start, on every
+    /// [`ClientEvent::ProvisionalRetracted`] and whenever the event stream
+    /// dropped events, since one of them may have been a retraction. The
+    /// bytes of a write the server or its author refused so leave the device
+    /// at once, also while files wait to upload.
     ///
     /// Returned as a future rather than spawned, the same shape
     /// [`ConnettoClient::with_pump`] uses, so the caller decides which
@@ -1179,7 +1180,24 @@ where
                 .is_some_and(|waiting| !waiting.is_empty());
             if queued || held_left {
                 attempt = attempt.saturating_add(1);
-                sleeper.sleep(policy.backoff(attempt)).await;
+                let mut pause = core::pin::pin!(sleeper.sleep(policy.backoff(attempt)));
+                loop {
+                    tokio::select! {
+                        () = &mut pause => break,
+                        result = events.recv() => match result {
+                            #[cfg(feature = "peer")]
+                            Ok(ClientEvent::ProvisionalRetracted { .. })
+                            | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let _ = self.tidy_content().await;
+                            }
+                            Ok(ClientEvent::Closed) | Err(broadcast::error::RecvError::Closed) => {
+                                return;
+                            }
+                            // The walk after the pause covers every other event.
+                            _ => {}
+                        }
+                    }
+                }
                 continue;
             }
             attempt = 0;
@@ -1206,7 +1224,13 @@ where
                         Ok(ClientEvent::Closed) | Err(broadcast::error::RecvError::Closed) => {
                             return;
                         }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        // Any of the events above may be among the dropped ones.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            #[cfg(feature = "peer")]
+                            let _ = self.tidy_content().await;
+                            break;
+                        }
+                        Ok(_) => {}
                     }
                 }
             }
