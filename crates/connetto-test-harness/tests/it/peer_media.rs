@@ -19,9 +19,10 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use connetto_client::{ClientEvent, NativeClient, NativeTransport};
-use connetto_demo_support::native::{photo_content, stage_photo};
+use connetto_demo_support::native::stage_photo;
 use connetto_file_client::{
-    ContentClient, ContentEvent, ContentHandle, FileId, FsStore, MimeClass, ReqwestHttp, Resolved,
+    Content as ContentPiece, ContentClient, ContentEvent, ContentHandle, FileId, FsStore,
+    MimeClass, PeerDeclaration, ReqwestHttp, Resolved,
 };
 use connetto_server::authn::identity::deterministic_uuid;
 use connetto_test_harness::stack::{
@@ -115,6 +116,26 @@ async fn a_photo_crosses_the_camp_phase() {
         return;
     }
     run_camp().await;
+}
+
+/// The demos' photo declaration without replicating the full image, which a
+/// device could otherwise fetch before it is opened.
+fn camp_content() -> ContentPiece {
+    ContentPiece::new()
+        .with_heal_lost(
+            "SELECT content_id FROM photos WHERE content_state = 'lost'",
+            "content_id",
+        )
+        .with_heal_lost(
+            "SELECT thumb_id FROM photos WHERE thumb_state = 'lost'",
+            "thumb_id",
+        )
+        .with_peer_content(PeerDeclaration::new("photos", "content_id"))
+        .with_peer_content(
+            PeerDeclaration::new("photos", "thumb_id")
+                .prefetch()
+                .replicate(3, "thumb_state"),
+        )
 }
 
 /// The durable content client attached by the builder.
@@ -302,7 +323,7 @@ async fn run_camp() {
         dir_a.path(),
         &root,
         peer_listener,
-        photo_content(),
+        camp_content(),
     )
     .await;
     let bob = connect_client_with_content(
@@ -311,7 +332,7 @@ async fn run_camp() {
         dir_b.path(),
         &root,
         peer_listener,
-        photo_content(),
+        camp_content(),
     )
     .await;
     let carl = connect_client_with_content(
@@ -320,7 +341,7 @@ async fn run_camp() {
         dir_c.path(),
         &root,
         peer_listener,
-        photo_content(),
+        camp_content(),
     )
     .await;
     assert_eq!(
@@ -467,7 +488,7 @@ async fn run_camp() {
         dir_b.path(),
         &root,
         peer_listener,
-        photo_content(),
+        camp_content(),
     )
     .await;
     let mut bob_events = bob2.client().events();
@@ -488,7 +509,7 @@ async fn run_camp() {
         dir_a.path(),
         &root,
         peer_listener,
-        photo_content(),
+        camp_content(),
     )
     .await;
     wait_for_certificate(&alice2, BOUND)
