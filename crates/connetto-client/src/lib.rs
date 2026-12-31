@@ -2986,12 +2986,45 @@ fn register_write_flags(
     )
     .map_err(|error| ClientError::Session(format!("registering the derived function: {error}")))?;
     let traced = Arc::clone(flags);
-    db.on_trace(diesel::sqlite::SqliteTraceFlags::PROFILE, move |event| {
-        if matches!(event, diesel::sqlite::SqliteTraceEvent::Profile { .. }) {
-            traced.derived.store(0, Ordering::Relaxed);
-        }
-    });
+    // Each running statement with the counter it started under. A statement a
+    // helper function runs inside a trigger finishes before the trigger does,
+    // so a finished statement restores its own starting count, which is zero
+    // for a top-level one even when a failed trigger left the count raised.
+    let mut running: Vec<(u64, i32)> = Vec::new();
+    db.on_trace(
+        diesel::sqlite::SqliteTraceFlags::STMT | diesel::sqlite::SqliteTraceFlags::PROFILE,
+        move |event| match event {
+            diesel::sqlite::SqliteTraceEvent::Statement { sql, .. } => {
+                // SQLite reports a nested statement's start as its text
+                // behind `-- `, and its finish as the text alone.
+                let text = sql.strip_prefix("-- ").unwrap_or(sql);
+                running.push((statement_key(text), traced.derived.load(Ordering::Relaxed)));
+            }
+            diesel::sqlite::SqliteTraceEvent::Profile { sql, .. } => {
+                let key = statement_key(sql);
+                let at = running
+                    .iter()
+                    .rposition(|(started, _)| *started == key)
+                    .unwrap_or(0);
+                let restored = running
+                    .drain(at..)
+                    .next()
+                    .filter(|(started, _)| *started == key)
+                    .map_or(0, |(_, count)| count);
+                traced.derived.store(restored, Ordering::Relaxed);
+            }
+            _ => {}
+        },
+    );
     Ok(())
+}
+
+/// The key pairing a statement's start with its finish in the SQLite trace.
+fn statement_key(sql: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    sql.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Whether `name` is SQLite's or connetto's own, rather than the application's.
@@ -15881,6 +15914,63 @@ mod tests {
             affected_rows(&captured.changeset, &connection.config.policy_tables).expect("rows");
         assert_eq!(uploaded.len(), 2);
         assert!(uploaded.iter().all(|row| row.table == "t"));
+    }
+
+    #[test]
+    fn a_nested_statement_keeps_the_derived_mark() {
+        let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY);
+            CREATE TABLE audit (id INTEGER PRIMARY KEY);
+            CREATE TRIGGER derive AFTER INSERT ON t
+            WHEN NOT connetto_write_exempt() BEGIN
+                SELECT connetto_derived_write(1);
+                SELECT value FROM nested_probe();
+                INSERT INTO audit VALUES (NEW.id);
+                SELECT connetto_derived_write(-1);
+            END;";
+        let mut connection = ConnettoConnection::<FakeTransport>::open(
+            &Replica::in_memory(),
+            schema,
+            &ClientConfig::new("nested"),
+            None,
+        )
+        .expect("open");
+        let probe = diesel::sqlite::SqliteTableFunction::builder("nested_probe")
+            .column("value")
+            .behavior(SqliteFunctionBehavior::INNOCUOUS)
+            .implementation(|nested, _, rows| {
+                diesel::sql_query("SELECT 1").execute(nested)?;
+                rows.push([diesel::sqlite::SqliteBindValue::from(1_i32)])
+            })
+            .build()
+            .expect("probe");
+        connection
+            .db
+            .register_table_function(&probe)
+            .expect("register probe");
+        connection
+            .batch_execute("INSERT INTO t VALUES (1)")
+            .expect("write");
+        let captured = outbox::build(&mut connection.db, &HashSet::new())
+            .expect("capture")
+            .expect("writes");
+        let uploaded =
+            affected_rows(&captured.changeset, &connection.config.policy_tables).expect("rows");
+        assert_eq!(
+            uploaded
+                .iter()
+                .map(|row| row.table.as_str())
+                .collect::<Vec<_>>(),
+            ["t"]
+        );
+        let marked =
+            affected_rows(&captured.marked, &connection.config.policy_tables).expect("marked");
+        assert_eq!(
+            marked
+                .iter()
+                .map(|row| row.table.as_str())
+                .collect::<Vec<_>>(),
+            ["audit"]
+        );
     }
 
     fn acknowledged_derived_writer() -> ConnettoConnection<FakeTransport> {
