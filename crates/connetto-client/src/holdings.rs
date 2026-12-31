@@ -971,6 +971,36 @@ fn unheld(holdings: &str, key: &str, keep: Option<&[String]>) -> String {
     condition
 }
 
+/// Delete the rows of `table` that the `rows` clauses name, each spelled as a
+/// holding spells its key, when no holding names them and no clause of
+/// `keep` matches them while a holding names another row of `table`. Returns
+/// the rows removed.
+///
+/// # Errors
+///
+/// [`ClientError`] when a catalog cannot be read or a row deleted.
+pub(crate) fn delete_unheld_rows(
+    db: &mut SqliteConnection,
+    config: &ClientConfig,
+    table: &str,
+    rows: &[String],
+    keep: &HashMap<String, Vec<String>>,
+) -> Result<usize, ClientError> {
+    let Some((schema, holdings, key)) = holdable(db, config, table)? else {
+        return Ok(0);
+    };
+    Ok(diesel::sql_query(format!(
+        "DELETE FROM {schema}.{} AS r WHERE ({}) AND {} \
+         AND EXISTS (SELECT 1 FROM {holdings} WHERE tbl = ?)",
+        quote_ident(table),
+        rows.join(" OR "),
+        unheld(holdings, &key, keep.get(table).map(Vec::as_slice))
+    ))
+    .bind::<Text, _>(table)
+    .bind::<Text, _>(table)
+    .execute(db)?)
+}
+
 /// Delete every row of `tables` no holding names and no clause of `keep`
 /// matches, `keep` holding this identity's own unsent writes by lowercased
 /// physical table. A shared table reads every identity's holdings. Returns

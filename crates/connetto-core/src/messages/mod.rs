@@ -56,7 +56,7 @@ pub use flow::{AckCredits, Ping, Pong};
 pub use handshake::{Grant, Handshake, HandshakeAck, SubscriptionCursor};
 pub use mutation::{
     ConflictRow, HeldWork, HeldWrite, MutationApplied, MutationConflict, MutationHeader,
-    MutationReject, MutationRejectReason, PriorRefusal, WritesSettled,
+    MutationReject, MutationRejectReason, PriorRefusal, SettlementKind, WritesSettled,
 };
 pub use provisional::{PROVISIONAL_ASK_REFUSED, ProvisionalStatus, ProvisionalVerdicts};
 pub use push::{PUSH_NOTE_PADDED_LEN, Presence, PushBinding, PushNote};

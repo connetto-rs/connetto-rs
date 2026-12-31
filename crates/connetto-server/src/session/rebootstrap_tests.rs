@@ -6,8 +6,8 @@ use connetto_core::SessionId;
 use connetto_core::auth::{AuthContext, CapabilitySubject, Principal, Subject, VerifiedSession};
 use connetto_core::messages::{
     AckCredits, AggregateChange, BulkMessage, ColumnType, ControlMessage, FullResyncReason, Ping,
-    SUBSCRIPTION_REFUSED, SqliteValue, Subscribe, SubscriptionShape, SubscriptionSpec, Unsubscribe,
-    WriterRef, WritesSettled,
+    SUBSCRIPTION_REFUSED, SettlementKind, SqliteValue, Subscribe, SubscriptionShape,
+    SubscriptionSpec, Unsubscribe, WriterRef, WritesSettled,
 };
 use connetto_core::test_support::TestGrantChecker;
 use connetto_core::traits::{IncomingFrame, Transport};
@@ -910,7 +910,7 @@ async fn a_stale_live_patch_still_settles_its_writes() {
     let marker = WritesSettled {
         writer: WriterRef::Number(17),
         through_seq: 9,
-        before_patch: true,
+        kind: SettlementKind::Ahead,
     };
     let job = Outbound::Live {
         patch: LivePatch::new(LABEL.to_owned(), Cursor::new(Vec::new()), vec![1]),

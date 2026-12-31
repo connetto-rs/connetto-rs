@@ -100,15 +100,28 @@ pub struct MutationApplied {
     pub client_seq: u64,
 }
 
-/// Orders a writer's settled high-water mark before its server-derived rows.
+/// A writer's settled high-water mark, placed among the patches carrying its
+/// server-derived rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WritesSettled {
-    /// Writer whose provisional changes are dropped.
+    /// Writer whose provisional changes settle.
     pub writer: WriterRef,
-    /// Inclusive settled sequence, with marks at or below the dropped mark ignored.
+    /// Inclusive settled sequence, with ends at or below the dropped mark ignored.
     pub through_seq: u64,
-    /// Whether to drop inside the next patch's transaction before applying its rows.
-    pub before_patch: bool,
+    /// Where the mark stands among the rows it settles.
+    pub kind: SettlementKind,
+}
+
+/// Where a [`WritesSettled`] mark stands among the server's rows for the
+/// writes it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SettlementKind {
+    /// Ahead of the rows. A later patch replaces the provisional change on
+    /// each row it carries, inverting that change first.
+    Ahead,
+    /// After every row this connection receives for the writes. What no
+    /// patch replaced is dropped.
+    End,
 }
 
 /// Reason the server rejected a mutation before applying it.

@@ -27,11 +27,11 @@ use connetto_core::messages::{
     AckCredits, BulkMessage, ConflictRow, ContentTicketRequest, ContentVerb, ControlMessage,
     CourierNotice, CourierNoticeAck, CourierNoticeRow, FatalErrorReason, GateState, Handshake,
     HeldWork, MutationHeader, MutationPatch, MutationReject, MutationRejectReason, Ping,
-    PriorRefusal, Provenance, ReplaceShareKeys, RetireWriter, ShareKeyChange, SqliteValue,
-    Subscribe, SubscriptionCursor, SubscriptionSpec, TabDismissAnswer, TabDismissOutcome,
-    TabDismissRefusal, TabIdentity, TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer,
-    TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome, TabStorageUse,
-    Unsubscribe, WriterAnswer, refuses_subscription,
+    PriorRefusal, Provenance, ReplaceShareKeys, RetireWriter, SettlementKind, ShareKeyChange,
+    SqliteValue, Subscribe, SubscriptionCursor, SubscriptionSpec, TabDismissAnswer,
+    TabDismissOutcome, TabDismissRefusal, TabIdentity, TabReset, TabResetAnswer, TabResetOutcome,
+    TabShareKeyAnswer, TabShareKeyChange, TabShareKeyOutcome, TabStorageAnswer, TabStorageOutcome,
+    TabStorageUse, Unsubscribe, WriterAnswer, refuses_subscription,
 };
 #[cfg(feature = "device-identity")]
 use connetto_core::messages::{BindDevice, WriterOutcome, writer_bind_message};
@@ -1550,14 +1550,15 @@ pub struct MutationRekey {
 pub enum RelayNotice {
     /// A pending mutation changed its writer identity.
     MutationRekey(MutationRekey),
-    /// Provisional effects settle before the next patch or immediately.
+    /// Provisional effects settle row by row under later patches, or what
+    /// is left of them at once.
     WritesSettled {
         /// The writer whose provisional effects settled.
         writer: WriterRef,
         /// The highest settled sequence of that writer.
         through_seq: u64,
-        /// Whether settlement runs inside the next row batch.
-        before_patch: bool,
+        /// Where the mark stands among the rows it settles.
+        kind: SettlementKind,
     },
     /// Provisional rows were dropped, and a replica that copied them is left
     /// with rows this one no longer holds, whatever patch came with the drop.
@@ -2586,24 +2587,51 @@ fn affected_rows(changeset: &[u8], tables: &PolicyTables) -> Result<Vec<Affected
         .collect())
 }
 
-/// Drop the provisional rows `settlements` cover, each a writer and its
-/// frontier, returning them as read before the drop when `tracked`.
-fn drop_settled(
+/// Undo the provisional changes of the `settling` writes on the rows `patch`
+/// writes, and absorb the held private ops a live `patch` overwrites,
+/// returning the undone rows as read before the undo when `tracked`.
+fn settle_patched_rows(
     db: &mut SqliteConnection,
     config: &ClientConfig,
-    settlements: &[(WriterRef, u64)],
+    settling: &HashMap<WriterRef, u64>,
+    patch: &holdings::ParsedPatch,
+    cursor: Option<&Cursor>,
     tracked: bool,
 ) -> Result<Option<ProvisionalRows>, ClientError> {
-    let settled = settlements
+    let live = cursor.is_some();
+    if settling.is_empty() && !live {
+        return Ok(None);
+    }
+    let settling = settling
         .iter()
         .map(|(writer, through)| Ok((writer_id(writer), seq_storage(*through)?)))
         .collect::<Result<Vec<_>, ClientError>>()?;
-    let entries = settled
-        .iter()
-        .map(|(writer, through)| (writer.clone(), i64::MIN..=*through));
-    let provisional = ProvisionalRows::read(db, config, tracked, entries, &[])?;
-    for (writer, through) in &settled {
-        derived::drop_through(db, &config.shared_tables, writer, *through)?;
+    let mut provisional = (tracked && !settling.is_empty()).then(ProvisionalRows::default);
+    let keys = derived_composition::PatchKeys::of(config, patch);
+    derived_composition::settle_rows(db, config, &settling, &keys, live, |db, undone| {
+        match &mut provisional {
+            Some(rows) => rows.note_changeset(db, config, undone),
+            None => Ok(()),
+        }
+    })?;
+    if settling.is_empty() {
+        return Ok(provisional);
+    }
+    let overlaid = overlay::patched_keys(db, config, patch)?;
+    if overlaid.is_empty() {
+        return Ok(provisional);
+    }
+    for (writer, through) in &settling {
+        overlay::drop_keys(
+            db,
+            writer,
+            *through,
+            &overlaid,
+            |db, table, key| match &mut provisional {
+                Some(rows) => rows.note_row(db, config, table, key),
+                None => Ok(()),
+            },
+        )?;
     }
     Ok(provisional)
 }
@@ -4198,6 +4226,24 @@ fn spare_clauses<'c>(
             }
         }
     }
+    Ok(spare)
+}
+
+/// The match clauses of the rows `writers`' pending entries, the held
+/// derived captures and the outbox keep, as
+/// [`ConnettoConnection::pending_spare`] reads them.
+fn spare_rows(
+    db: &mut SqliteConnection,
+    shared: &HashSet<String>,
+    writers: &BTreeMap<WriterRef, WriterQueue>,
+) -> Result<HashMap<String, Vec<String>>, ClientError> {
+    let derived = derived::all_changesets(db)?;
+    let pending = writers
+        .values()
+        .flat_map(|queue| queue.pending.values())
+        .map(|entry| entry.changeset.as_slice());
+    let mut spare = spare_clauses(db, pending.chain(derived.iter().map(Vec::as_slice)))?;
+    merge_clauses(&mut spare, outbox::spare_clauses(db, shared)?);
     Ok(spare)
 }
 
@@ -5978,7 +6024,13 @@ pub struct ConnettoConnection<T: Transport> {
     /// connetto writes and the translated schema's fail-closed write guards
     /// admit connetto's own writes and nobody else's.
     write_flags: Arc<WriteFlags>,
-    derived_settlements: Vec<(WriterRef, u64)>,
+    /// The highest sequence of each writer the server reported settled
+    /// whose provisional rows wait for their end. A patch replaces each row
+    /// it carries.
+    settling: HashMap<WriterRef, u64>,
+    /// The frontiers an attach or a bind reported, ended once the catch-up
+    /// has delivered every row it owes.
+    catch_up_ends: HashMap<WriterRef, u64>,
     relay_notices: Option<Vec<RelayNotice>>,
     /// Raised while [`change_schema`](Self::change_schema) runs, the only time
     /// the authorizer admits DDL on an application table in `main`.
@@ -6083,6 +6135,10 @@ pub struct ConnettoConnection<T: Transport> {
     /// answer follows every membership the server opens for them. Absent when
     /// no answer can say which memberships ended.
     membership_fence: Option<u64>,
+    /// The nonce of the ping sent behind the replayed subscriptions, whose
+    /// answer follows every catch-up row they owe. Absent when no catch-up
+    /// end waits on it.
+    catch_up_fence: Option<u64>,
     /// The tables whose holdings were released since the last pass read
     /// them, so the next pass reads only those (R11).
     released: holdings::Released,
@@ -6666,7 +6722,8 @@ where
             #[cfg(feature = "device-identity")]
             retired_keys,
             dirty,
-            derived_settlements: Vec::new(),
+            settling: HashMap::new(),
+            catch_up_ends: HashMap::new(),
             relay_notices: None,
             write_flags,
             schema_open,
@@ -6704,6 +6761,7 @@ where
             missed: HashMap::new(),
             memberships: HashMap::new(),
             membership_fence: None,
+            catch_up_fence: None,
             released: holdings::Released::default(),
             unfenced_computed: HashSet::new(),
             unfenced_count: 0,
@@ -6954,7 +7012,6 @@ where
     /// server.
     pub async fn attach(&mut self, mut transport: T) -> Result<(), ClientError> {
         self.refuse_standalone(StandaloneRefusal::Server)?;
-        self.derived_settlements.clear();
         let now = clock::now_secs(&mut self.db)?;
         // Durable authorization is loaded before the first handshake.
         self.prepare_share_keys().await?;
@@ -6977,7 +7034,7 @@ where
             return Err(ClientError::WriterRewound { writer: rewound });
         }
         if let (Some(writer), Some(frontier)) = (bound, frontier) {
-            self.drop_derived_through(writer, frontier)?;
+            self.settle_after_catch_up(writer, frontier)?;
         }
         self.run = Some(Run {
             session_handle: ack.session_handle,
@@ -7143,6 +7200,74 @@ where
         Box::pin(self.reconcile_pending(frontier)).await?;
         self.replay_subscriptions().await?;
         self.attach_replay = AttachReplay::Idle;
+        self.end_caught_up()
+    }
+
+    /// Make `writer`'s provisional rows through `frontier` replaceable by the
+    /// catch-up's patches, and drop what is left once it has delivered.
+    fn settle_after_catch_up(
+        &mut self,
+        writer: WriterRef,
+        frontier: u64,
+    ) -> Result<(), ClientError> {
+        if frontier == 0 {
+            return Ok(());
+        }
+        self.note_settling(writer, frontier)?;
+        self.note_relay_settlement(writer, frontier, SettlementKind::Ahead);
+        let end = self.catch_up_ends.entry(writer).or_default();
+        *end = (*end).max(frontier);
+        Ok(())
+    }
+
+    /// Record that `writer`'s writes through `through` are settled, so a
+    /// later patch replaces their provisional rows row by row. Records
+    /// nothing when the replica holds no provisional row of them.
+    fn note_settling(&mut self, writer: WriterRef, through: u64) -> Result<(), ClientError> {
+        if through == 0 {
+            return Ok(());
+        }
+        let id = writer_id(&writer);
+        let stored = seq_storage(through)?;
+        if stored <= derived::dropped_mark(&mut self.db, &id)?
+            || !derived::has_held_through(&mut self.db, &id, stored)?
+        {
+            return Ok(());
+        }
+        let settling = self.settling.entry(writer).or_default();
+        *settling = (*settling).max(through);
+        Ok(())
+    }
+
+    /// Tell a relaying hub that `writer`'s writes through `through` settled.
+    fn note_relay_settlement(&mut self, writer: WriterRef, through: u64, kind: SettlementKind) {
+        if let Some(notices) = &mut self.relay_notices {
+            notices.push(RelayNotice::WritesSettled {
+                writer,
+                through_seq: through,
+                kind,
+            });
+        }
+    }
+
+    /// Drop what the catch-up frontiers left, once the catch-up has delivered
+    /// every row it owes on a live wire.
+    fn end_caught_up(&mut self) -> Result<(), ClientError> {
+        if self.catch_up_ends.is_empty()
+            || self.wire.is_none()
+            || !matches!(self.attach_replay, AttachReplay::Idle)
+            || !self.open_snapshots.is_empty()
+            || !self.resyncing.is_empty()
+            || self.membership_fence.is_some()
+            || self.catch_up_fence.is_some()
+            || self.declaration_fence.is_some()
+        {
+            return Ok(());
+        }
+        for (writer, through) in core::mem::take(&mut self.catch_up_ends) {
+            self.drop_derived_through(writer, through)?;
+            self.note_relay_settlement(writer, through, SettlementKind::End);
+        }
         Ok(())
     }
 
@@ -9581,7 +9706,8 @@ where
                 if self.rewound(&writer, frontier) && !self.arm_restore(writer, frontier)? {
                     return self.retire_device(Carry::Abandoned);
                 }
-                self.drop_derived_through(writer, frontier)?;
+                self.settle_after_catch_up(writer, frontier)?;
+                self.end_caught_up()?;
                 let queue = self
                     .writers
                     .entry(writer)
@@ -9651,7 +9777,7 @@ where
             notices.push(RelayNotice::WritesSettled {
                 writer: number,
                 through_seq: queue.next_seq.saturating_sub(1),
-                before_patch: false,
+                kind: SettlementKind::End,
             });
         }
         Ok(())
@@ -9868,7 +9994,7 @@ where
                 notices.push(RelayNotice::WritesSettled {
                     writer: *writer,
                     through_seq: queue.next_seq.saturating_sub(1),
-                    before_patch: false,
+                    kind: SettlementKind::End,
                 });
             }
             if matches!(writer, WriterRef::Device(_)) {
@@ -10421,6 +10547,7 @@ where
         self.missed.clear();
         self.memberships.clear();
         self.membership_fence = None;
+        self.catch_up_fence = None;
         self.unfenced_computed.clear();
         self.unfenced_count = 0;
         self.recompute_share_key_deadline();
@@ -11161,7 +11288,7 @@ where
             self.expire_share_keys(false).await?;
         }
         self.publish_coverage()?;
-        Ok(())
+        self.end_caught_up()
     }
 
     /// Send ready replacements or declaration fences without expiring the held set.
@@ -13035,9 +13162,11 @@ where
     async fn replay_subscriptions(&mut self) -> Result<(), ClientError> {
         self.reanchor_subscriptions()?;
         let mut ended = false;
+        let mut replayed = false;
         for record in subscriptions::declared(&mut self.db)? {
             if record.live {
                 self.send_subscribe(&record.sub_id, record.spec).await?;
+                replayed = true;
             } else {
                 self.change_subscriptions(|db| subscriptions::forget(db, &record.sub_id))?;
                 self.resyncing.remove(&record.sub_id);
@@ -13056,6 +13185,15 @@ where
                 .await
                 .map_err(|e| ClientError::Transport(e.to_string()))?;
             self.membership_fence = Some(nonce);
+        }
+        if replayed && !self.catch_up_ends.is_empty() {
+            let nonce = declaration_fence_nonce();
+            self.wire()?
+                .transport
+                .send_control(ControlMessage::Ping(Ping { nonce }))
+                .await
+                .map_err(|e| ClientError::Transport(e.to_string()))?;
+            self.catch_up_fence = Some(nonce);
         }
         Ok(())
     }
@@ -14357,6 +14495,7 @@ where
                 self.refused.remove(&end.sub_id);
                 self.read_outdated(&end.sub_id).await?;
                 self.publish_coverage()?;
+                self.end_caught_up()?;
                 Ok(Some(ClientEvent::SnapshotEnd { sub_id: end.sub_id }))
             }
             ControlMessage::AggregateColumns(columns) => {
@@ -14402,19 +14541,15 @@ where
                 self.mutation_applied(ack.client_seq).await.map(Some)
             }
             ControlMessage::WritesSettled(settled) => {
-                if settled.before_patch {
-                    self.derived_settlements
-                        .push((settled.writer, settled.through_seq));
-                } else {
-                    self.drop_derived_through(settled.writer, settled.through_seq)?;
+                match settled.kind {
+                    SettlementKind::Ahead => {
+                        self.note_settling(settled.writer, settled.through_seq)?;
+                    }
+                    SettlementKind::End => {
+                        self.drop_derived_through(settled.writer, settled.through_seq)?;
+                    }
                 }
-                if let Some(notices) = &mut self.relay_notices {
-                    notices.push(RelayNotice::WritesSettled {
-                        writer: settled.writer,
-                        through_seq: settled.through_seq,
-                        before_patch: settled.before_patch,
-                    });
-                }
+                self.note_relay_settlement(settled.writer, settled.through_seq, settled.kind);
                 Ok(None)
             }
             ControlMessage::MutationReject(reject) => {
@@ -14451,6 +14586,9 @@ where
             #[cfg(feature = "peer")]
             ControlMessage::CourierAnswer(answer) => self.settle_courier_answer(&answer).await,
             ControlMessage::Pong(pong) => {
+                if self.catch_up_fence == Some(pong.nonce) {
+                    self.catch_up_fence = None;
+                }
                 if self.membership_fence == Some(pong.nonce) {
                     self.membership_fence = None;
                     let mut ended = holdings::membership_holders(&mut self.db, &self.config)?;
@@ -14474,6 +14612,7 @@ where
                     self.recompute_share_key_deadline();
                     self.publish_coverage()?;
                 }
+                self.end_caught_up()?;
                 Ok(Some(ClientEvent::Pong { nonce: pong.nonce }))
             }
             ControlMessage::ContentTicketGrant(grant) => Ok(Some(ClientEvent::ContentTicket {
@@ -14716,6 +14855,13 @@ where
     }
 
     fn drop_derived_through(&mut self, writer: WriterRef, through: u64) -> Result<(), ClientError> {
+        if self
+            .settling
+            .get(&writer)
+            .is_some_and(|settling| *settling <= through)
+        {
+            self.settling.remove(&writer);
+        }
         let writer = writer_id(&writer);
         let through = seq_storage(through)?;
         if through <= derived::dropped_mark(&mut self.db, &writer)?
@@ -14724,12 +14870,26 @@ where
             return Ok(());
         }
         let tracked = self.relay_notices.is_some();
+        // A row undoing a delete puts back goes when no subscription serves it,
+        // which only a connected replica knows.
+        let restored = if self.is_connected() {
+            derived::deleted_rows(&mut self.db, &self.config.shared_tables, &writer, through)?
+        } else {
+            BTreeMap::new()
+        };
         let config = &self.config;
+        let writers = &self.writers;
         let exemption = ExemptWrites::raise(&self.write_flags);
         let stale = store_transaction::<_, ClientError>(&mut self.db, config, |database| {
             let entries = [(writer.clone(), i64::MIN..=through)];
             let held = ProvisionalRows::read(database, config, tracked, entries, &[])?;
             derived::drop_through(database, &config.shared_tables, &writer, through)?;
+            if !restored.is_empty() {
+                let keep = spare_rows(database, &config.shared_tables, writers)?;
+                for (table, rows) in &restored {
+                    holdings::delete_unheld_rows(database, config, table, rows, &keep)?;
+                }
+            }
             stale_tables(database, held, None)
         })?;
         drop(exemption);
@@ -15181,19 +15341,7 @@ where
     /// changeset, whose op carries the backing table's own schema, so the
     /// primary-key columns and ordinals come straight from it.
     fn pending_spare(&mut self) -> Result<HashMap<String, Vec<String>>, ClientError> {
-        let mut changesets: Vec<Vec<u8>> = self
-            .writers
-            .values()
-            .flat_map(|queue| queue.pending.values())
-            .map(|entry| entry.changeset.clone())
-            .collect();
-        changesets.extend(derived::all_changesets(&mut self.db)?);
-        let mut spare = spare_clauses(&mut self.db, changesets.iter().map(Vec::as_slice))?;
-        merge_clauses(
-            &mut spare,
-            outbox::spare_clauses(&mut self.db, &self.config.shared_tables)?,
-        );
-        Ok(spare)
+        spare_rows(&mut self.db, &self.config.shared_tables, &self.writers)
     }
 
     /// Rewrite the holdings this identity's unacknowledged shared writes keep
@@ -15618,7 +15766,9 @@ where
         cursor: Option<&Cursor>,
         addressed_to: &str,
     ) -> Result<(), ClientError> {
-        if !self.derived_settlements.is_empty() {
+        // An unsent derived op enters the held captures, where a live patch
+        // absorbs it.
+        if !self.settling.is_empty() || (cursor.is_some() && outbox::holds_derived(&mut self.db)?) {
             self.queue_outbox()?;
         }
         let bytes = zstd::decode_all(payload_zstd)?;
@@ -15657,9 +15807,12 @@ where
         let mut confirmed: Option<Vec<provisional::ProvisionalRow>> = None;
         #[cfg(feature = "peer")]
         let replacing = cursor.is_none() && self.resyncing.contains(addressed_to);
-        let tracked = self.relay_notices.is_some() && !self.derived_settlements.is_empty();
+        let tracked = self.relay_notices.is_some();
         let applied = store_transaction::<_, ClientError>(&mut self.db, config, |conn| {
-            let provisional = drop_settled(conn, config, &self.derived_settlements, tracked)?;
+            let provisional = set
+                .map(|set| settle_patched_rows(conn, config, &self.settling, set, cursor, tracked))
+                .transpose()?
+                .flatten();
             let held = match set {
                 Some(set) => Some(holdings::PatchHoldings::read(conn, config, set)?),
                 None => None,
@@ -15716,7 +15869,6 @@ where
         }
         self.note_outdated(addressed_to, outdated);
         self.note_dropped(stale);
-        self.derived_settlements.clear();
         #[cfg(feature = "peer")]
         if let Some(rows) = confirmed.filter(|rows| !rows.is_empty()) {
             let rows = rows
@@ -16112,7 +16264,7 @@ mod tests {
                 RelayNotice::WritesSettled {
                     writer: WriterRef::Number(7),
                     through_seq: sequence,
-                    before_patch: false,
+                    kind: SettlementKind::End,
                 },
             ]
         );
@@ -16251,7 +16403,7 @@ mod tests {
                 RelayNotice::WritesSettled {
                     writer: WriterRef::Number(7),
                     through_seq: 2,
-                    before_patch: false,
+                    kind: SettlementKind::End,
                 },
             ]
         );
@@ -16276,6 +16428,25 @@ mod tests {
     /// Tags the newest derived entry of each writer with a key no query can read.
     const BAD_TAG: &str = "INSERT INTO _connetto_overlay_tags (tbl, key, writer, seq) \
          SELECT 'effect', 'bad(', writer, max(seq) FROM _connetto_derived GROUP BY writer";
+
+    /// A server patch writing the `effect` row the derived writes change.
+    fn effect_patch() -> Vec<u8> {
+        use diesel_sqlite_session::SqliteSessionExt as _;
+
+        let mut source = SqliteConnection::establish(":memory:").expect("source");
+        source
+            .batch_execute(
+                "CREATE TABLE effect (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
+                 INSERT INTO effect VALUES (1, 0);",
+            )
+            .expect("schema");
+        let mut session = source.create_session().expect("session");
+        session.attach_all().expect("capture");
+        source
+            .batch_execute("UPDATE effect SET value = 9 WHERE id = 1")
+            .expect("server write");
+        session.patchset().expect("patchset")
+    }
 
     fn effect_value(connection: &mut ConnettoConnection<FakeTransport>) -> i64 {
         diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
@@ -16307,10 +16478,14 @@ mod tests {
             }),
             ("patch", |connection| {
                 let tracked = connection.relay_notices.is_some();
-                let settlements = [(WriterRef::Number(7), 2)];
+                let settling = HashMap::from([(WriterRef::Number(7), 2)]);
+                let bytes = effect_patch();
+                let Ok(ParsedDiffSet::Patchset(patch)) = ParsedDiffSet::parse(&bytes) else {
+                    panic!("a patchset");
+                };
                 let config = &connection.config;
                 store_transaction(&mut connection.db, config, |db| {
-                    drop_settled(db, config, &settlements, tracked).map(drop)
+                    settle_patched_rows(db, config, &settling, &patch, None, tracked).map(drop)
                 })
             }),
         ];
@@ -16322,6 +16497,12 @@ mod tests {
             ("DROP TABLE _connetto_derived", true),
         ] {
             for (name, run) in drops {
+                // The patch writes no shared table, so it reads no overlay tag.
+                if name == "patch"
+                    && ![BAD_CAPTURE, "DROP TABLE _connetto_derived"].contains(&damage)
+                {
+                    continue;
+                }
                 let mut connection = acknowledged_derived_writer();
                 if tracked {
                     connection.track_relay_notices();

@@ -4,8 +4,8 @@ use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection};
 use connetto_core::Cursor;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, LivePatch, MutationApplied,
-    MutationConflict, MutationReject, MutationRejectReason, SnapshotBegin, SnapshotEnd,
-    SnapshotPatch, WritesSettled,
+    MutationConflict, MutationReject, MutationRejectReason, SettlementKind, SnapshotBegin,
+    SnapshotEnd, SnapshotPatch, WritesSettled,
 };
 use connetto_core::traits::IncomingFrame;
 use diesel::connection::SimpleConnection;
@@ -178,15 +178,16 @@ async fn settle(
     connection: &mut ConnettoConnection<Script>,
     server: &Script,
     sequence: u64,
-    before_patch: bool,
-) {
+    kind: SettlementKind,
+) -> Vec<String> {
     connection.track_relay_notices();
+    let mut dropped = Vec::new();
     let writer = connection.bound_writer().expect("bound writer");
     server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
         WritesSettled {
             writer,
             through_seq: sequence,
-            before_patch,
+            kind,
         },
     )));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -195,13 +196,23 @@ async fn settle(
                 .pump_one_or(core::future::pending())
                 .await
                 .expect("pump settlement");
-            if connection.take_relay_notices().contains(
-                &connetto_client::RelayNotice::WritesSettled {
-                    writer,
-                    through_seq: sequence,
-                    before_patch,
-                },
-            ) {
+            let mut settled = false;
+            for notice in connection.take_relay_notices() {
+                match notice {
+                    connetto_client::RelayNotice::ProvisionalDropped { tables } => {
+                        dropped.extend(tables);
+                    }
+                    notice => {
+                        settled |= notice
+                            == connetto_client::RelayNotice::WritesSettled {
+                                writer,
+                                through_seq: sequence,
+                                kind,
+                            };
+                    }
+                }
+            }
+            if settled {
                 assert!(event.is_none(), "settlement has no application event");
                 break;
             }
@@ -209,6 +220,8 @@ async fn settle(
     })
     .await
     .expect("DERIVED-SETTLEMENT-1 marker deadline");
+    dropped.sort();
+    dropped
 }
 
 fn effects_table() -> SimpleTable {
@@ -290,13 +303,13 @@ async fn a_settling_patch_names_a_table_only_when_it_leaves_a_provisional_row() 
                 .expect("set label"),
         );
     let same = zstd::encode_all(same.build().as_slice(), 3).expect("compress patch");
-    for (payload, dropped) in [(same, vec![]), (deterministic_payload(), vec!["effects"])] {
+    for (payload, ended) in [(same, vec![]), (deterministic_payload(), vec!["effects"])] {
         let (mut connection, server) = connected().await;
         subscribe_effects(&mut connection, &server).await;
         connection.track_relay_notices();
         let sequence = queued(&mut connection).await;
         acknowledge(&mut connection, &server, sequence).await;
-        settle(&mut connection, &server, sequence, true).await;
+        settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
         server.say(IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
             "effects".to_owned(),
             Cursor::new(vec![2]),
@@ -306,7 +319,11 @@ async fn a_settling_patch_names_a_table_only_when_it_leaves_a_provisional_row() 
             matches!(event, ClientEvent::LivePatch { .. })
         })
         .await;
-        assert_eq!(support::dropped_tables(&mut connection), dropped);
+        assert_eq!(support::dropped_tables(&mut connection), [] as [&str; 0]);
+        assert_eq!(
+            settle(&mut connection, &server, sequence, SettlementKind::End).await,
+            ended
+        );
     }
 }
 
@@ -388,7 +405,7 @@ async fn marker_before_refusal_or_conflict_keeps_the_primary_write_pending() {
     for conflict in [false, true] {
         let (mut connection, server) = connected().await;
         let sequence = queued(&mut connection).await;
-        settle(&mut connection, &server, sequence, false).await;
+        settle(&mut connection, &server, sequence, SettlementKind::End).await;
         assert_eq!(effect_rows(&mut connection), baseline());
         assert_eq!(action_ids(&mut connection), vec![1]);
         let answer = if conflict {
@@ -469,7 +486,7 @@ async fn rolled_back_transaction_discards_derived_capture() {
     assert_eq!(action_ids(&mut connection), Vec::<i64>::new());
     assert_eq!(connection.push().await.expect("push rollback"), None);
     let sequence = queued(&mut connection).await;
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(effect_rows(&mut connection), baseline());
 }
 
@@ -477,10 +494,10 @@ async fn rolled_back_transaction_discards_derived_capture() {
 async fn standalone_marker_drops_derived_rows_and_is_idempotent_before_ack() {
     let (mut connection, server) = connected().await;
     let sequence = queued(&mut connection).await;
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(effect_rows(&mut connection), baseline());
     assert_eq!(action_ids(&mut connection), vec![1]);
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     acknowledge(&mut connection, &server, sequence).await;
     assert_eq!(effect_rows(&mut connection), baseline());
 }
@@ -527,8 +544,8 @@ async fn derived_continuation_preserves_application_values_with_distinct_or_equa
             .await
             .expect("push second derivation")
             .expect("entry");
-        settle(&mut connection, &server, first, false).await;
-        settle(&mut connection, &server, last, false).await;
+        settle(&mut connection, &server, first, SettlementKind::End).await;
+        settle(&mut connection, &server, last, SettlementKind::End).await;
         assert_eq!(
             effect_rows(&mut connection),
             vec![(10, "application".to_owned()), (20, "retained".to_owned()),]
@@ -554,7 +571,7 @@ async fn refused_unmarked_continuations_restore_the_base_without_changing_upload
             .expect("push continuation")
             .expect("entry");
         let uploaded = queued_bytes(&mut connection, second);
-        settle(&mut connection, &server, first, false).await;
+        settle(&mut connection, &server, first, SettlementKind::End).await;
         assert_eq!(queued_bytes(&mut connection, second), uploaded);
         if replay == 1 {
             let archive = connection
@@ -595,7 +612,7 @@ async fn refused_unmarked_continuations_restore_the_base_without_changing_upload
                     reason: FullResyncReason::CursorBeyondHistory,
                 },
             )));
-            settle(&mut connection, &server, first, true).await;
+            settle(&mut connection, &server, first, SettlementKind::Ahead).await;
             send_snapshot(&server, &[(10, "waiting"), (20, "retained")], 2);
             pump_until(&mut connection, |event| {
                 matches!(event, ClientEvent::SnapshotEnd { .. })
@@ -653,7 +670,7 @@ async fn refused_row_replacements_restore_the_base_after_derived_settlement() {
             None
         };
         let uploaded_before = queued_before.map(|sequence| queued_bytes(&mut connection, sequence));
-        settle(&mut connection, &server, derived, false).await;
+        settle(&mut connection, &server, derived, SettlementKind::End).await;
         assert_eq!(
             effect_rows(&mut connection),
             vec![(20, "application".to_owned())]
@@ -705,7 +722,7 @@ async fn unqueued_continuation_override_is_captured_and_removed_on_applied_or_co
             .set(effects::label.eq("application"))
             .execute(connection.conn())
             .expect("unqueued write");
-        settle(&mut connection, &server, first, false).await;
+        settle(&mut connection, &server, first, SettlementKind::End).await;
         let pending: i64 = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
             "(SELECT COUNT(*) FROM _connetto_pending)",
         ))
@@ -799,7 +816,7 @@ END;";
                 None
             };
             for sequence in sequences {
-                settle(&mut connection, &server, sequence, false).await;
+                settle(&mut connection, &server, sequence, SettlementKind::End).await;
             }
             assert_eq!(
                 effect_rows(&mut connection),
@@ -864,7 +881,7 @@ async fn a_marker_inverts_multiple_entries_in_reverse_write_order() {
         &mut connection,
         &server,
         *sequences.last().expect("last write"),
-        false,
+        SettlementKind::End,
     )
     .await;
     assert_eq!(effect_rows(&mut connection), baseline());
@@ -872,13 +889,13 @@ async fn a_marker_inverts_multiple_entries_in_reverse_write_order() {
 }
 
 #[tokio::test]
-async fn before_patch_inverse_precedes_deterministic_server_update_and_delete() {
+async fn an_ahead_mark_replaces_only_the_keys_a_deterministic_server_patch_writes() {
     let (mut connection, server) = connected().await;
     subscribe_effects(&mut connection, &server).await;
     let sequence = queued(&mut connection).await;
     acknowledge(&mut connection, &server, sequence).await;
     assert_eq!(effect_rows(&mut connection), provisional());
-    settle(&mut connection, &server, sequence, true).await;
+    settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
     assert_eq!(effect_rows(&mut connection), provisional());
     server.say(IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
         "effects".to_owned(),
@@ -892,9 +909,13 @@ async fn before_patch_inverse_precedes_deterministic_server_update_and_delete() 
     .await;
     assert_eq!(
         effect_rows(&mut connection),
-        vec![(10, "accepted".to_owned()), (100, "server".to_owned())]
+        vec![
+            (10, "accepted".to_owned()),
+            (31, "provisional".to_owned()),
+            (100, "server".to_owned())
+        ]
     );
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     acknowledge(&mut connection, &server, sequence).await;
     assert_eq!(
         effect_rows(&mut connection),
@@ -903,12 +924,256 @@ async fn before_patch_inverse_precedes_deterministic_server_update_and_delete() 
     assert_eq!(connection.push().await.expect("push server patch"), None);
 }
 
+fn label_update(identifier: i64, label: &str) -> Vec<u8> {
+    let patch = PatchSet::<SimpleTable, String, Vec<u8>>::new().update(
+        Update::<_, PatchsetFormat, String, Vec<u8>>::from(effects_table())
+            .set(0, Value::Integer(identifier))
+            .expect("set key")
+            .set(1, Value::Text(label.to_owned()))
+            .expect("set label"),
+    );
+    zstd::encode_all(patch.build().as_slice(), 3).expect("compress patch")
+}
+
+async fn live_patch(
+    connection: &mut ConnettoConnection<Script>,
+    server: &Script,
+    payload: Vec<u8>,
+    position: u8,
+) {
+    server.say(IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+        "effects".to_owned(),
+        Cursor::new(vec![position]),
+        payload,
+    ))));
+    pump_until(
+        connection,
+        |event| matches!(event, ClientEvent::LivePatch { sub_id, .. } if sub_id == "effects"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_derived_row_stays_until_its_own_server_patch_lands() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    let sequence = queued(&mut connection).await;
+    acknowledge(&mut connection, &server, sequence).await;
+    settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
+    live_patch(&mut connection, &server, label_update(10, "accepted"), 2).await;
+    assert_eq!(effect_rows(&mut connection), provisional());
+    live_patch(
+        &mut connection,
+        &server,
+        snapshot_payload(&[(31, "server")]),
+        3,
+    )
+    .await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(10, "accepted".to_owned()), (31, "server".to_owned())]
+    );
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![
+            (10, "accepted".to_owned()),
+            (20, "retained".to_owned()),
+            (31, "server".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_server_row_under_another_key_sits_beside_the_derived_row_until_the_end() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    let sequence = queued(&mut connection).await;
+    acknowledge(&mut connection, &server, sequence).await;
+    settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
+    live_patch(
+        &mut connection,
+        &server,
+        snapshot_payload(&[(100, "server")]),
+        2,
+    )
+    .await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![
+            (10, "accepted".to_owned()),
+            (31, "provisional".to_owned()),
+            (100, "server".to_owned())
+        ]
+    );
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![
+            (10, "waiting".to_owned()),
+            (20, "retained".to_owned()),
+            (100, "server".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_reconnect_keeps_derived_rows_until_the_catch_up_is_answered() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    let sequence = queued(&mut connection).await;
+    acknowledge(&mut connection, &server, sequence).await;
+    server.hang_up();
+    pump_until(&mut connection, |event| {
+        matches!(event, ClientEvent::Closed)
+    })
+    .await;
+    let replacement = Script::default();
+    replacement.say(handshake_at(sequence));
+    connection
+        .attach(replacement.clone())
+        .await
+        .expect("reattach");
+    assert_eq!(effect_rows(&mut connection), provisional());
+    live_patch(
+        &mut connection,
+        &replacement,
+        snapshot_payload(&[(31, "server")]),
+        2,
+    )
+    .await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(10, "accepted".to_owned()), (31, "server".to_owned())]
+    );
+    replacement.say(IncomingFrame::Control(ControlMessage::SnapshotEnd(
+        SnapshotEnd {
+            sub_id: "effects".to_owned(),
+            cursor: Cursor::new(vec![3]),
+        },
+    )));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::SnapshotEnd { sub_id, .. } if sub_id == "effects"),
+    )
+    .await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(10, "accepted".to_owned()), (31, "server".to_owned())]
+    );
+    let nonce = *replacement
+        .sent(|message| match message {
+            ControlMessage::Ping(ping) => Some(ping.nonce),
+            _ => None,
+        })
+        .last()
+        .expect("catch-up ping");
+    replacement.say(IncomingFrame::Control(ControlMessage::Pong(
+        connetto_core::messages::Pong { nonce },
+    )));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::Pong { nonce: answered } if *answered == nonce),
+    )
+    .await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![
+            (10, "waiting".to_owned()),
+            (20, "retained".to_owned()),
+            (31, "server".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_equal_server_row_that_lands_before_the_ahead_mark_survives_the_end_and_a_refusal() {
+    for refused in [false, true] {
+        let (mut connection, server) = connected().await;
+        subscribe_effects(&mut connection, &server).await;
+        let sequence = queued(&mut connection).await;
+        live_patch(&mut connection, &server, label_update(10, "accepted"), 2).await;
+        assert_eq!(effect_rows(&mut connection), provisional());
+        if refused {
+            server.say(IncomingFrame::Control(ControlMessage::MutationReject(
+                MutationReject {
+                    client_seq: sequence,
+                    reason: MutationRejectReason::Unauthorized,
+                },
+            )));
+            pump_until(&mut connection, |event| {
+                matches!(event, ClientEvent::MutationRejected { .. })
+            })
+            .await;
+        } else {
+            settle(&mut connection, &server, sequence, SettlementKind::End).await;
+        }
+        assert_eq!(
+            effect_rows(&mut connection),
+            vec![(10, "accepted".to_owned()), (20, "retained".to_owned())],
+            "refused {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_equal_server_row_survives_the_refusal_of_a_write_still_unsent_when_it_landed() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    insert_action(&mut connection, 1);
+    assert_eq!(effect_rows(&mut connection), provisional());
+    live_patch(&mut connection, &server, label_update(10, "accepted"), 2).await;
+    connection.push().await.expect("push the write");
+    let sequence = connection.unsynced()[0].seq;
+    server.say(IncomingFrame::Control(ControlMessage::MutationReject(
+        MutationReject {
+            client_seq: sequence,
+            reason: MutationRejectReason::Unauthorized,
+        },
+    )));
+    pump_until(&mut connection, |event| {
+        matches!(event, ClientEvent::MutationRejected { .. })
+    })
+    .await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(10, "accepted".to_owned()), (20, "retained".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_row_a_derived_delete_removed_goes_again_at_the_end_when_nothing_holds_it() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    let sequence = queued(&mut connection).await;
+    acknowledge(&mut connection, &server, sequence).await;
+    server.say(IncomingFrame::Control(ControlMessage::FullResyncRequired(
+        FullResyncRequired {
+            sub_id: "effects".to_owned(),
+            reason: FullResyncReason::CursorBeyondHistory,
+        },
+    )));
+    settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
+    send_snapshot(&server, &[(10, "accepted")], 2);
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::SnapshotEnd { sub_id, .. } if sub_id == "effects"),
+    )
+    .await;
+    assert_eq!(effect_rows(&mut connection), provisional());
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(10, "accepted".to_owned())]
+    );
+}
+
 #[tokio::test]
 async fn failed_server_patch_rolls_back_its_derived_inverse() {
     let (mut connection, server) = connected().await;
     subscribe_effects(&mut connection, &server).await;
     let sequence = queued(&mut connection).await;
-    settle(&mut connection, &server, sequence, true).await;
+    settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
     connection
         .conn()
         .batch_execute(
@@ -945,12 +1210,14 @@ async fn failed_server_patch_rolls_back_its_derived_inverse() {
         matches!(event, ClientEvent::LivePatch { .. })
     })
     .await;
-    let through: i64 = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-        "(SELECT through_seq FROM _connetto_derived_marks WHERE writer = 'number:1')",
-    ))
-    .get_result(connection.conn())
-    .expect("committed mark");
-    assert_eq!(through, i64::try_from(sequence).expect("sequence"));
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![
+            (10, "accepted".to_owned()),
+            (31, "provisional".to_owned()),
+            (100, "server".to_owned())
+        ]
+    );
 }
 
 #[tokio::test]
@@ -971,7 +1238,7 @@ async fn raw_connection_resets_derived_capture_after_trigger_failure() {
         .await
         .expect("push")
         .expect("unmarked action");
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(action_ids(&mut connection), vec![1]);
     assert_eq!(effect_rows(&mut connection), baseline());
 }
@@ -1000,7 +1267,7 @@ async fn dropped_raw_cursor_resets_an_open_derived_run() {
         .await
         .expect("push")
         .expect("unmarked action");
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(action_ids(&mut connection), vec![1]);
     assert_eq!(effect_rows(&mut connection), baseline());
 }
@@ -1038,7 +1305,7 @@ async fn archived_pending_writes_restore_and_reexport_derived_changesets() {
 async fn archive_roundtrip_preserves_original_writer_high_water() {
     let (mut source, server) = connected().await;
     let sequence = queued(&mut source).await;
-    settle(&mut source, &server, sequence, false).await;
+    settle(&mut source, &server, sequence, SettlementKind::End).await;
     acknowledge(&mut source, &server, sequence).await;
     let archive = source
         .export_local_data(connetto_client::ExportScope::Unsynced, Vec::new())
@@ -1073,7 +1340,7 @@ async fn acknowledgement_keeps_derived_rows_until_the_marker() {
     acknowledge(&mut connection, &server, sequence).await;
     assert_eq!(effect_rows(&mut connection), provisional());
     assert_eq!(action_ids(&mut connection), vec![1]);
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(effect_rows(&mut connection), baseline());
 }
 
@@ -1113,7 +1380,7 @@ async fn resync_reapplies_pending_derived_insert_update_delete() {
     .await;
     assert_eq!(effect_rows(&mut connection), provisional());
     assert_eq!(action_ids(&mut connection), vec![1]);
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(effect_rows(&mut connection), baseline());
 }
 
@@ -1149,7 +1416,7 @@ async fn resync_reapplies_unsent_private_derived_effects() {
         .await
         .expect("push")
         .expect("unsent write");
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(effect_rows(&mut connection), baseline());
 }
 
@@ -1165,13 +1432,14 @@ async fn resync_drops_acknowledged_derived_rows_without_reapplying_them() {
             reason: FullResyncReason::CursorBeyondHistory,
         },
     )));
-    settle(&mut connection, &server, sequence, true).await;
+    settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
     send_snapshot(&server, &[(10, "accepted"), (100, "server")], 2);
     pump_until(
         &mut connection,
         |event| matches!(event, ClientEvent::SnapshotEnd { sub_id, .. } if sub_id == "effects"),
     )
     .await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(
         effect_rows(&mut connection),
         vec![(10, "accepted".to_owned()), (100, "server".to_owned())]
@@ -1279,7 +1547,7 @@ async fn old_replica_migrates_and_preserves_queued_writes() {
         .expect("migrated push")
         .expect("new entry");
     assert!(sequence > old_sequence);
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(
         effect_rows(&mut connection),
         vec![
@@ -1304,7 +1572,7 @@ async fn settling_inverse_preserves_a_newer_server_value() {
             |_| Ok::<_, diesel::result::Error>(()),
         )
         .expect("apply newer server value");
-    settle(&mut connection, &server, sequence, false).await;
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
     assert_eq!(
         effect_rows(&mut connection),
         vec![
@@ -1372,7 +1640,7 @@ async fn an_oversized_before_patch_mark_refuses_the_snapshot_without_applying_ro
         connetto_core::messages::WritesSettled {
             writer: connection.bound_writer().expect("writer"),
             through_seq: u64::MAX,
-            before_patch: true,
+            kind: SettlementKind::Ahead,
         },
     )));
     send_snapshot(&server, &[(10, "server replacement")], 2);

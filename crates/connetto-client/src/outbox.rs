@@ -723,6 +723,20 @@ pub(crate) fn holds_writes(db: &mut SqliteConnection) -> Result<bool, ClientErro
     .get_result(db)?)
 }
 
+/// Whether the outbox holds a write a server-derived run captured.
+///
+/// # Errors
+///
+/// [`ClientError`] when the outbox cannot be read.
+pub(crate) fn holds_derived(db: &mut SqliteConnection) -> Result<bool, ClientError> {
+    Ok(diesel::select(diesel::dsl::exists(
+        _connetto_outbox::table
+            .filter(_connetto_outbox::marked)
+            .select(_connetto_outbox::seq),
+    ))
+    .get_result(db)?)
+}
+
 /// The tables the outbox holds writes to that no longer exist in their
 /// schema, sorted, so a schema change that drops or renames one is refused.
 ///

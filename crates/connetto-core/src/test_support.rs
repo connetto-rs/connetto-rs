@@ -290,6 +290,16 @@ impl FakeTransport {
         }
     }
 
+    /// This transport with its writer grant reporting every sequence at or
+    /// below `frontier` settled.
+    #[must_use]
+    pub fn with_frontier(self, frontier: u64) -> Self {
+        Self {
+            issued_frontier: frontier,
+            ..self
+        }
+    }
+
     /// A transport whose handshake succeeds, which then stays open without saying
     /// anything, and which fails every bulk send, as a reset under an upload does.
     #[must_use]

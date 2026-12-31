@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, SqliteConnection};
 use diesel_sqlite_session::{ApplyFlags, ConflictAction, SqliteSessionExt};
 use sqlite_diff_rs::{
@@ -5,8 +8,10 @@ use sqlite_diff_rs::{
     TableSchema, Update, Value,
 };
 
+use crate::holdings::{ParsedPatch, key_literal};
 use crate::{
-    ClientError, HashSet, derived::_connetto_derived, invert_changeset, replay, shared_route,
+    ClientConfig, ClientError, HashSet, derived::_connetto_derived, invert_changeset, is_shared,
+    replay, shared_route,
 };
 
 type Capture = ChangeSet<TableSchema<String>, String, Vec<u8>>;
@@ -46,6 +51,176 @@ pub(crate) fn invert(
         )?;
     }
     Ok(())
+}
+
+/// What a patch writes on one row.
+enum Patched {
+    /// The whole row, by an insert or a delete.
+    Whole,
+    /// The columns an update sets.
+    Columns(Vec<bool>),
+}
+
+/// The private rows one patch writes, by stored table and key.
+pub(crate) struct PatchKeys {
+    rows: HashMap<(String, String), Patched>,
+}
+
+impl PatchKeys {
+    /// The rows `patch` writes, each named by its stored table.
+    pub(crate) fn of(config: &ClientConfig, patch: &ParsedPatch) -> Self {
+        let mut rows = HashMap::new();
+        for row in patch.iter() {
+            let name = row.table().name();
+            let table = config
+                .policy_tables
+                .physical(name)
+                .unwrap_or(name)
+                .to_lowercase();
+            let effect = match &row {
+                sqlite_diff_rs::PatchsetOp::Update { entries, .. } => {
+                    Patched::Columns(entries.iter().map(|((), new)| new.is_some()).collect())
+                }
+                _ => Patched::Whole,
+            };
+            match rows.entry((table, key_text(&row.primary_key()))) {
+                Entry::Vacant(vacant) => {
+                    vacant.insert(effect);
+                }
+                Entry::Occupied(mut occupied) => match (occupied.get_mut(), effect) {
+                    (Patched::Columns(known), Patched::Columns(set)) => {
+                        for (known, set) in known.iter_mut().zip(set) {
+                            *known |= set;
+                        }
+                    }
+                    (known, _) => *known = Patched::Whole,
+                },
+            }
+        }
+        Self { rows }
+    }
+
+    fn get(&self, operation: &Operation<'_>) -> Option<&Patched> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let table = operation.table().name().to_lowercase();
+        self.rows.get(&(table, key_text(&operation.primary_key())))
+    }
+}
+
+/// A key as one comparable text, each cell its SQL literal.
+fn key_text(key: &[Value<String, Vec<u8>>]) -> String {
+    let mut text = String::new();
+    for (index, value) in key.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        text.push_str(&key_literal(value));
+    }
+    text
+}
+
+/// Whether `patched` leaves nothing of what `operation` changed.
+fn overwrites(patched: &Patched, operation: &Operation<'_>) -> bool {
+    match (patched, operation) {
+        (Patched::Whole, _) => true,
+        (Patched::Columns(set), ChangesetOp::Update { values, .. }) => values
+            .iter()
+            .zip(set)
+            .all(|((_, changed), set)| changed.is_none() || *set),
+        (Patched::Columns(_), _) => false,
+    }
+}
+
+/// Settle the held captures on the private rows `keys` names, newest first.
+/// The ops of a `settling` writer's write at or below its sequence are
+/// undone, `undone` seeing each undone part first. When `absorb`, the ops of
+/// any other write the patch fully overwrites leave their capture as they
+/// stand. The rest of each capture waits for its write's end.
+pub(crate) fn settle_rows(
+    database: &mut SqliteConnection,
+    config: &ClientConfig,
+    settling: &[(String, i64)],
+    keys: &PatchKeys,
+    absorb: bool,
+    mut undone: impl FnMut(&mut SqliteConnection, &[u8]) -> Result<(), ClientError>,
+) -> Result<(), ClientError> {
+    if keys.rows.is_empty() || (settling.is_empty() && !absorb) {
+        return Ok(());
+    }
+    let shared = &config.shared_tables;
+    let held: Vec<(String, i64, i64, Vec<u8>)> = _connetto_derived::table
+        .select((
+            _connetto_derived::writer,
+            _connetto_derived::seq,
+            _connetto_derived::position,
+            _connetto_derived::changeset,
+        ))
+        .order(_connetto_derived::seq.desc())
+        .load(database)?;
+    for (writer, sequence, position, changeset) in held {
+        let settled = settling
+            .iter()
+            .any(|(settling, through)| *settling == writer && sequence <= *through);
+        if changeset.is_empty() || !(settled || absorb) {
+            continue;
+        }
+        let parsed = parse_capture(&changeset)?;
+        let fates: Vec<Fate> = parsed
+            .iter()
+            .map(|operation| {
+                if is_shared(shared, operation.table().name()) {
+                    return Fate::Kept;
+                }
+                match keys.get(&operation) {
+                    Some(_) if settled => Fate::Undone,
+                    Some(patched) if overwrites(patched, &operation) => Fate::Absorbed,
+                    _ => Fate::Kept,
+                }
+            })
+            .collect();
+        if fates.iter().all(|fate| matches!(fate, Fate::Kept)) {
+            continue;
+        }
+        let mut selected = Capture::new();
+        let mut kept = Capture::new();
+        for (operation, fate) in parsed.iter().zip(&fates) {
+            match fate {
+                Fate::Undone => selected = append_selected(selected, &operation, |_| true)?,
+                Fate::Kept => kept = append_selected(kept, &operation, |_| true)?,
+                Fate::Absorbed => {}
+            }
+        }
+        let selected = selected.build();
+        if !selected.is_empty() {
+            undone(database, &selected)?;
+        }
+        let entry = _connetto_derived::table
+            .filter(_connetto_derived::writer.eq(&writer))
+            .filter(_connetto_derived::seq.eq(sequence));
+        if kept.is_empty() {
+            diesel::delete(entry).execute(database)?;
+        } else {
+            diesel::update(entry)
+                .set(_connetto_derived::changeset.eq(kept.build()))
+                .execute(database)?;
+        }
+        if !selected.is_empty() {
+            invert(database, shared, position, &selected)?;
+        }
+    }
+    Ok(())
+}
+
+/// What a patch does to one held op.
+enum Fate {
+    /// Undone before the patch's rows, its write settled.
+    Undone,
+    /// Dropped from its capture, the patch writing all of it.
+    Absorbed,
+    /// Held for its write's end.
+    Kept,
 }
 
 fn protect_later(

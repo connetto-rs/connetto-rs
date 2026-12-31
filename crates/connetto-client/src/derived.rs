@@ -1,9 +1,12 @@
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, SqliteConnection};
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::{
     _connetto_pending, ClientError, HashSet, invert_changeset, replay, rollback_omit, shared_route,
 };
 use diesel_sqlite_session::SqliteSessionExt;
+use sqlite_diff_rs::ChangesetOp;
 
 diesel::table! {
     _connetto_derived (writer, seq) {
@@ -228,6 +231,52 @@ pub(crate) fn drop_through(
     }
     crate::overlay::drop_through(database, writer, through)?;
     record_mark(database, writer, through)
+}
+
+/// The private rows the deletes among `writer`'s captures through `through`
+/// removed, which undoing them puts back, by lowercased table, each spelled
+/// as a holding spells its key.
+pub(crate) fn deleted_rows(
+    database: &mut SqliteConnection,
+    shared: &HashSet<String>,
+    writer: &str,
+    through: i64,
+) -> Result<BTreeMap<String, Vec<String>>, ClientError> {
+    let changesets: Vec<Vec<u8>> = _connetto_derived::table
+        .filter(_connetto_derived::writer.eq(writer))
+        .filter(_connetto_derived::seq.le(through))
+        .select(_connetto_derived::changeset)
+        .load(database)?;
+    let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut keys: HashMap<String, Vec<String>> = HashMap::new();
+    for changeset in changesets.iter().filter(|changeset| !changeset.is_empty()) {
+        for operation in crate::derived_composition::parse_capture(changeset)?.iter() {
+            let ChangesetOp::Delete { .. } = operation else {
+                continue;
+            };
+            let table = operation.table().name();
+            if crate::is_shared(shared, table) {
+                continue;
+            }
+            let table = table.to_lowercase();
+            if !keys.contains_key(&table) {
+                let columns = crate::outbox::columns(database, "main", &table)?;
+                let names = crate::outbox::key_columns(&columns)
+                    .into_iter()
+                    .map(|column| crate::quote_ident(&column.name))
+                    .collect();
+                keys.insert(table.clone(), names);
+            }
+            let clause = keys[&table]
+                .iter()
+                .zip(operation.primary_key())
+                .map(|(name, value)| format!("{name} IS {}", crate::holdings::key_literal(&value)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            rows.entry(table).or_default().push(format!("({clause})"));
+        }
+    }
+    Ok(rows)
 }
 
 pub(crate) fn invert(

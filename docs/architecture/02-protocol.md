@@ -141,15 +141,17 @@ Idempotency is per (writer, sequence). A replay reuses the original number, and 
 
 ### Server-derived rows
 
-The replica runs server-derived trigger writes between calls of [`connetto_core::DERIVED_WRITE_FUNCTION`] and keeps them out of the upload. Private-table changes remain provisional until their conflict-aware inverse runs before the server's rows. Shared-table changes live in the writing identity's overlay, apart from the server's backing rows.
+The replica runs server-derived trigger writes between calls of [`connetto_core::DERIVED_WRITE_FUNCTION`] and keeps them out of the upload. Private-table changes stay provisional until the server's rows for the same keys land or the write ends. Shared-table changes live in the writing identity's overlay, apart from the server's backing rows. A provisional row never leaves the replica before the server's row that replaces it or the end of its write.
 
-- [`connetto_core::messages::WritesSettled`] carries `writer`, `through_seq`, and `before_patch`. The client inverts that writer's held private changesets through `through_seq` newest first, deletes its overlay rows through the same sequence, and records the dropped mark in one transaction. A mark at or below the recorded one is a no-op
-- The server registers every fresh apply's writer, sequence, and transaction before commit. Each live session bound to that writer receives the mark in the ordered queue directly ahead of the transaction's first `LivePatch` with `before_patch`, or at commit without `before_patch` when no row reaches it
+- [`connetto_core::messages::WritesSettled`] carries `writer`, `through_seq` and `kind`, a [`connetto_core::messages::SettlementKind`]. `Ahead` makes that writer's writes through `through_seq` replaceable by key when the replica holds a provisional row of them. `End` says they committed
+- Each patch, inside its own transaction and before its rows, inverts the replaceable private changes and deletes the replaceable overlay rows on the keys it writes, then applies its rows. Provisional rows on other keys stay
+- Every live or replayed patch first queues an unsent write that holds a derived change, then takes out of the held captures the private changes it fully overwrites, an insert or delete on the key or an update setting every column the change wrote, so no later inverse reverts a server row
+- `End` inverts the writer's remaining private changes through `through_seq` newest first, deletes its remaining overlay rows and records the dropped mark, in one transaction. On a connected replica a row the inverse of a derived delete put back goes again when no holding and no unsent write keeps it in a table some holding covers. A mark at or below the recorded one is a no-op
+- The server registers every fresh apply's writer, sequence and transaction before commit. Each live session bound to that writer receives `Ahead` in the ordered queue directly ahead of the transaction's first `LivePatch`, and `End` at commit behind every patch of the transaction, whether or not a row reached it
 - The publication includes `connetto_settlements`, consumed without fan-out, so a settled write produces a commit item even when it changes no published application table
-- With `before_patch`, the client drops inside the next patch's transaction before its rows. Without it, the client drops on the frame
-- Each catch-up or resnapshot batch is preceded by its writer's mark with `before_patch`. The frontier is read after the batch's rows, or in the same repeatable-read transaction, never before them
-- At attach, the frontier from `WriterGrant` or the `BindDevice` answer drops provisional changes before subscriptions are re-declared
-- On `FullResyncRequired`, resnapshot batches carry these marks and unacknowledged entries reapply their private provisional changes with their primary changes at `SnapshotEnd`, leaving overlays intact
+- Each catch-up, snapshot page or resnapshot batch is preceded by its writer's `Ahead`. The frontier is read after the batch's rows, or in the same repeatable-read transaction, never before them
+- At attach, the frontier from `WriterGrant` or the `BindDevice` answer makes the writes through it replaceable. Their end runs once the subscriptions are re-declared, the ping sent behind them is answered, no snapshot is open and no replacement is outstanding. A relaying hub hears the frontier as an `Ahead` and its end as an `End` and forwards both to its tabs
+- On `FullResyncRequired`, unacknowledged entries reapply their private provisional changes still held with their primary changes at `SnapshotEnd`, leaving overlays intact
 - A refused or conflicted mutation drops its provisional rows with its own inverse
 - A peer entry (R77) lands with the exemption down, so its triggers run, and the landing inverts the rows they derived before it commits. The receiver gets the server's copies by sync
 
@@ -197,7 +199,7 @@ A read the server will not serve is refused, never truncated, and every cause re
 
 ## The wire version
 
-In wire version 14, `Subscribe.snapshot_complete` is required, `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query, the server states the whole life of a hidden membership subscription, `MembershipOpened` naming the subscriptions it serves and `MembershipClosed` its end, and a share key is named by its share link, the namespace and id of the link it presents, in `Handshake.cursor_subjects`, in the grant and revocation messages and in `ShareKeysDropped`.
+In wire version 15, `WritesSettled.kind` marks a settlement `Ahead` of the rows it covers or at the `End` of its writes, `Subscribe.snapshot_complete` is required, `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query, the server states the whole life of a hidden membership subscription, `MembershipOpened` naming the subscriptions it serves and `MembershipClosed` its end, and a share key is named by its share link, the namespace and id of the link it presents, in `Handshake.cursor_subjects`, in the grant and revocation messages and in `ShareKeysDropped`.
 
 `Handshake.completed_memberships` lists the membership tables whose snapshot completed on the replica, by catalog name. It is empty when absent, and the server then sends every membership whole.
 

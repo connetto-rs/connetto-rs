@@ -2,7 +2,9 @@
 //! person signed in through the mock provider and bound to the email the login
 //! verified.
 
-use connetto_client::Lifetime;
+use std::collections::HashSet;
+
+use connetto_client::{ClientEvent, Lifetime};
 use connetto_core::PROTOCOL_VERSION;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, Grant, Handshake, MutationHeader, MutationPatch,
@@ -11,11 +13,12 @@ use connetto_core::messages::{
 use connetto_core::traits::Transport as _;
 use connetto_server::WebSocketTransport;
 use connetto_test_harness::invitations::{
-    InvitationServer, Invitations, Login, Memberships, reads,
+    BOUND, Device, InvitationServer, Invitations, Login, Memberships, reads,
 };
 use connetto_test_harness::server_fixture::{PG_SERIAL, served_major};
 use connetto_test_harness::{Fixture, isolated_session_keyring};
 use tokio::net::TcpStream;
+use tokio::sync::broadcast;
 
 use super::lifecycle::next_control;
 
@@ -233,6 +236,72 @@ async fn the_invitee_receives_the_invitation_live() {
     .await;
     drop(invitations);
     device.close().await;
+    admin.close().await;
+    server.stop().await;
+}
+
+/// How many grants the replica of `device` shows.
+async fn held_grants(device: &Device) -> i64 {
+    device
+        .client()
+        .with_conn(|connection| {
+            diesel::RunQueryDsl::get_result(
+                diesel::QueryDsl::count(connetto_schema::user_grants::table),
+                connection.conn(),
+            )
+        })
+        .await
+        .expect("the replica is open")
+        .expect("the replica counts its grants")
+}
+
+/// The founder's admin grant stays on the replica while the snapshots of a
+/// query followed right after the founding apply, so the replica's policies
+/// keep admitting the founder's writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_founders_grant_stays_while_a_new_query_snapshots() {
+    let _keyring = isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let server = InvitationServer::start(&fixture).await;
+    let admin = server.sign_in("a").await;
+    let admin_id = admin.user_id;
+    let mut admin = server.organizer(admin).await;
+    admin.found().await;
+    assert_eq!(held_grants(admin.device()).await, 1);
+
+    let mut events = admin.device().client().events();
+    let members = admin.device().follow(Memberships, Lifetime::Element).await;
+    let expected = [(admin_id, None)];
+    let mut snapshotting = HashSet::new();
+    let mut began = false;
+    let deadline = tokio::time::Instant::now() + BOUND;
+    while !began || !snapshotting.is_empty() || members.rows() != expected {
+        let event = match tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the follow's snapshots end, {snapshotting:?} open"))
+        {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => panic!("the client ended"),
+        };
+        match &event {
+            ClientEvent::SnapshotBegin { sub_id } => {
+                began = true;
+                snapshotting.insert(sub_id.clone());
+            }
+            ClientEvent::SnapshotEnd { sub_id } => {
+                snapshotting.remove(sub_id);
+            }
+            _ => {}
+        }
+        assert_eq!(
+            held_grants(admin.device()).await,
+            1,
+            "the grant is gone after {event:?}"
+        );
+    }
+    drop(members);
     admin.close().await;
     server.stop().await;
 }

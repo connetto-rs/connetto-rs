@@ -2742,7 +2742,7 @@ async fn a_settlement_beyond_storage_range_reports_a_protocol_input_failure() {
             connetto_core::messages::WritesSettled {
                 writer: WriterRef::Number(1),
                 through_seq: u64::MAX,
-                before_patch: false,
+                kind: connetto_core::messages::SettlementKind::End,
             },
         )));
     assert!(matches!(

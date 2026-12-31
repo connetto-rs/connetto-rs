@@ -4,6 +4,7 @@ use crate::defaults::ConnettoDefaults;
 use crate::write_target::PendingWrite;
 use crate::{ManagerBuilder, PgSnapshotSource, pg_write_target};
 use connetto_core::loopback;
+use connetto_core::messages::SettlementKind;
 use connetto_core::test_support::TestGrantChecker;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 
@@ -48,7 +49,7 @@ async fn receive(client: &mut connetto_core::transport::LoopbackTransport) -> In
 }
 
 #[tokio::test]
-async fn settling_precedes_the_first_patch_once_for_each_bound_session() {
+async fn settling_precedes_the_first_patch_and_ends_after_the_last_for_each_bound_session() {
     let manager = manager().await;
     let mut receivers = Vec::new();
     let mut senders = Vec::new();
@@ -106,11 +107,16 @@ async fn settling_precedes_the_first_patch_once_for_each_bound_session() {
             connetto_core::messages::WriterRef::Number(17)
         );
         assert_eq!(marker.through_seq, 9);
-        assert!(marker.before_patch);
+        assert_eq!(marker.kind, SettlementKind::Ahead);
         assert!(matches!(
             receiver.try_recv(),
             Ok(Outbound::Live { marker: None, .. })
         ));
+        let Ok(Outbound::WritesSettled(end)) = receiver.try_recv() else {
+            panic!("expected the end after the last patch");
+        };
+        assert_eq!(end.kind, SettlementKind::End);
+        assert_eq!(end.through_seq, 9);
         assert!(receiver.try_recv().is_err());
     }
     assert!(manager.pending_writes.lock().is_empty());
@@ -162,7 +168,7 @@ async fn a_patchless_commit_settles_after_earlier_credit_blocked_patches() {
     let Outbound::WritesSettled(marker) = receiver.try_recv().expect("marker") else {
         panic!("expected settling marker");
     };
-    assert!(!marker.before_patch);
+    assert_eq!(marker.kind, SettlementKind::End);
     assert_eq!(
         marker.writer,
         connetto_core::messages::WriterRef::Device([3; 32])

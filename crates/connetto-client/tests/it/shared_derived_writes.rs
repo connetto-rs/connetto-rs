@@ -4,7 +4,8 @@ use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, DataDir, S
 use connetto_core::Cursor;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, LivePatch, MutationApplied,
-    MutationReject, MutationRejectReason, SnapshotBegin, SnapshotEnd, SnapshotPatch, WritesSettled,
+    MutationReject, MutationRejectReason, SettlementKind, SnapshotBegin, SnapshotEnd,
+    SnapshotPatch, WritesSettled,
 };
 use connetto_core::traits::IncomingFrame;
 use diesel::prelude::*;
@@ -183,14 +184,19 @@ async fn derive(connection: &mut ConnettoConnection<Script>) -> u64 {
     sequence
 }
 
-async fn settle(connection: &mut ConnettoConnection<Script>, server: &Script, sequence: u64) {
+async fn settle(
+    connection: &mut ConnettoConnection<Script>,
+    server: &Script,
+    sequence: u64,
+) -> Vec<String> {
+    let mut dropped = Vec::new();
     let writer = connection.bound_writer().unwrap();
     connection.track_relay_notices();
     server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
         WritesSettled {
             writer,
             through_seq: sequence,
-            before_patch: false,
+            kind: SettlementKind::End,
         },
     )));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -199,13 +205,20 @@ async fn settle(connection: &mut ConnettoConnection<Script>, server: &Script, se
                 .pump_one_or(core::future::pending())
                 .await
                 .expect("pump settlement frame");
-            let settled = connection.take_relay_notices().into_iter().any(|notice| {
-                matches!(notice, connetto_client::RelayNotice::WritesSettled {
-                    writer: settled_writer,
-                    through_seq,
-                    before_patch: false,
-                } if settled_writer == writer && through_seq == sequence)
-            });
+            let mut settled = false;
+            for notice in connection.take_relay_notices() {
+                match notice {
+                    connetto_client::RelayNotice::WritesSettled {
+                        writer: settled_writer,
+                        through_seq,
+                        kind: SettlementKind::End,
+                    } if settled_writer == writer && through_seq == sequence => settled = true,
+                    connetto_client::RelayNotice::ProvisionalDropped { tables } => {
+                        dropped.extend(tables);
+                    }
+                    _ => {}
+                }
+            }
             if settled {
                 assert!(event.is_none(), "settlement has no public event");
                 return;
@@ -215,6 +228,8 @@ async fn settle(connection: &mut ConnettoConnection<Script>, server: &Script, se
     })
     .await
     .expect("OVERLAY-TEST-4 settlement deadline");
+    dropped.sort();
+    dropped
 }
 
 async fn server_update(
@@ -552,10 +567,10 @@ async fn a_refusal_names_the_shared_table_its_overlay_rows_left() {
 #[tokio::test]
 async fn a_settling_patch_names_the_shared_table_only_when_an_overlay_row_differs() {
     // The key the server derived, whether it wrote the stamp, what is named.
-    for (key, stamped, dropped) in [
-        (31, true, vec![]),
-        (77, true, vec!["effects"]),
-        (31, false, vec!["effects"]),
+    for (key, stamped, dropped, ended) in [
+        (31, true, vec![], vec![]),
+        (77, true, vec![], vec!["effects"]),
+        (31, false, vec!["effects"], vec![]),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let (mut connection, server) =
@@ -590,7 +605,7 @@ async fn a_settling_patch_names_the_shared_table_only_when_an_overlay_row_differ
             WritesSettled {
                 writer: connection.bound_writer().unwrap(),
                 through_seq: sequence,
-                before_patch: true,
+                kind: SettlementKind::Ahead,
             },
         )));
         server.say(IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
@@ -606,6 +621,11 @@ async fn a_settling_patch_names_the_shared_table_only_when_an_overlay_row_differ
             support::dropped_tables(&mut connection),
             dropped,
             "key {key}"
+        );
+        assert_eq!(
+            settle(&mut connection, &server, sequence).await,
+            ended,
+            "key {key} at the end"
         );
     }
 }

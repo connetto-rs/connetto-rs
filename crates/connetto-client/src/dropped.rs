@@ -153,7 +153,12 @@ impl ProvisionalRows {
         Ok(Some(read))
     }
 
-    fn note_changeset(
+    /// Read every row `changeset` touches.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the changeset or a row cannot be read.
+    pub(crate) fn note_changeset(
         &mut self,
         db: &mut SqliteConnection,
         config: &ClientConfig,
@@ -174,6 +179,23 @@ impl ProvisionalRows {
             self.note(db, table, clause)?;
         }
         Ok(())
+    }
+
+    /// Read the row `clause` names in `name`, a logical, stored or overlay
+    /// table.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the row cannot be read.
+    pub(crate) fn note_row(
+        &mut self,
+        db: &mut SqliteConnection,
+        config: &ClientConfig,
+        name: &str,
+        clause: &str,
+    ) -> Result<(), ClientError> {
+        let table = self.table(db, config, name)?;
+        self.note(db, table, clause.to_owned())
     }
 
     fn table(
