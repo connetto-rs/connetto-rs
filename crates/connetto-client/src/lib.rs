@@ -1209,9 +1209,10 @@ pub(crate) struct ClientConfig {
     /// does. Fixed for the life of the connection, because a replica belongs
     /// to the identity it was named from.
     caller: Option<(String, Option<rosetta_uuid::Uuid>)>,
-    /// The verified email a login just named, which the open keeps in
-    /// `_connetto_meta` before answering the kept one for
-    /// `app.verified_email`. `None` keeps whatever the replica holds.
+    /// The verified email the replica answers for `app.verified_email`. A
+    /// build names the one its login named, which the open keeps in
+    /// `_connetto_meta`, and the open connection holds the kept one, or the
+    /// worker's on a relay tab.
     verified_email: Option<String>,
     /// Held links and the grants proving possession.
     links: Option<LinkSource>,
@@ -3497,6 +3498,7 @@ fn land_peer_entry(
         cx.author.bot_list.as_deref(),
         cx.config.caller.as_ref(),
         subjects,
+        cx.config.verified_email.as_deref(),
     )?;
     let mut refusal = None;
     let tx = store_transaction::<_, ClientError>(bound.db, cx.config, |db| {
@@ -6507,7 +6509,7 @@ where
             persist_verified_email(&mut db, email)?;
         }
         let verified_email = load_verified_email(&mut db)?;
-        register_verified_email(&mut db, verified_email)?;
+        register_verified_email(&mut db, verified_email.clone())?;
         let resume = if reset_resume { None } else { resume };
         // An explicit resume cursor wins. Otherwise the replica remembers
         // its own resume point, so reopening a persisted replica (a file, an
@@ -6655,7 +6657,7 @@ where
             },
             keepalive_armed: 0,
             next_probe_nonce: 1,
-            config: config.clone(),
+            config: config.clone().with_verified_email(verified_email),
             token_source: None,
             local_tables: HashSet::new(),
             hidden_tables: HashSet::new(),
@@ -11351,6 +11353,7 @@ where
         Ok(TabIdentity {
             caller,
             link_ids: subjects,
+            verified_email: self.config.verified_email.clone(),
         })
     }
 
@@ -11719,6 +11722,7 @@ where
             requester.bot_list.as_deref(),
             Some(caller),
             subjects.as_ref(),
+            self.config.verified_email.as_deref(),
         )?;
         replay::view_shows(bound.db, table, backing.schema, column, value)
     }
@@ -13797,9 +13801,9 @@ where
         named
     }
 
-    /// Answer the caller and subjects functions with a relay's worker's
-    /// values, and mark every table changed so each live query re-reads
-    /// through the views they filter.
+    /// Answer the caller, subjects and verified email functions with a
+    /// relay's worker's values, and mark every table changed so each live
+    /// query re-reads through the views they filter.
     fn adopt_relay_identity(&mut self, identity: TabIdentity) -> Result<(), ClientError> {
         register_caller(
             &mut self.db,
@@ -13807,6 +13811,8 @@ where
             identity.caller,
         )?;
         register_link_ids(&mut self.db, LINK_IDS_FUNCTION, identity.link_ids)?;
+        register_verified_email(&mut self.db, identity.verified_email.clone())?;
+        self.config.verified_email = identity.verified_email;
         let tables: Vec<String> = sqlite_catalog::table
             .select(sqlite_catalog::name)
             .filter(sqlite_catalog::kind.eq_any(["table", "view"]))

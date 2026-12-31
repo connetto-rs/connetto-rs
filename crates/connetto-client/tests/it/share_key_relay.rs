@@ -102,6 +102,7 @@ async fn a_tab_change_travels_to_the_worker_and_returns_after_its_identity() {
         link_ids: Some(
             serde_json::to_string(&[connetto_core::test_support::share_link("b")]).unwrap(),
         ),
+        verified_email: None,
     }));
     script.answer(&change.request_id, TabShareKeyOutcome::Changed);
     tokio::time::timeout(Duration::from_secs(5), call)
@@ -148,6 +149,7 @@ async fn a_tab_change_travels_to_the_worker_and_returns_after_its_identity() {
     script.tell(ControlMessage::TabIdentity(TabIdentity {
         caller: None,
         link_ids: None,
+        verified_email: None,
     }));
     script.answer(&removal.request_id, TabShareKeyOutcome::Changed);
     tokio::time::timeout(Duration::from_secs(5), call)

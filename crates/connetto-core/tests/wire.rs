@@ -302,6 +302,17 @@ fn writer_frames_round_trip() {
 }
 
 #[test]
+fn tab_identity_carries_the_email() {
+    round_trip_control(&ControlMessage::TabIdentity(
+        connetto_core::messages::TabIdentity {
+            caller: Some(uuid::Uuid::from_u128(3).into()),
+            link_ids: None,
+            verified_email: Some("b@example.com".to_owned()),
+        },
+    ));
+}
+
+#[test]
 fn share_key_frames_round_trip() {
     let link = connetto_core::auth::ShareLinkKey {
         namespace_id: uuid::Uuid::from_u128(1).into(),
@@ -313,6 +324,7 @@ fn share_key_frames_round_trip() {
         connetto_core::messages::TabIdentity {
             caller: None,
             link_ids: Some(serde_json::to_string(&[link]).unwrap()),
+            verified_email: None,
         },
     ));
     for change in [
