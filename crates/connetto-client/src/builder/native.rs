@@ -3066,7 +3066,8 @@ async fn resolve_provider_sign_in<K: StorageMarker>(
         Opening::Background => authenticator.refresh_access().await?,
     };
     let credential = HeldCredential::new(Grant::new(session.access_token), &session.user_id)?
-        .with_token_source(authenticator.token_source());
+        .with_token_source(authenticator.token_source())
+        .with_verified_email(session.verified_email);
     let native = NativeSession {
         account: encode_identity(&session.user_id)?,
         user_id: session.user_id,

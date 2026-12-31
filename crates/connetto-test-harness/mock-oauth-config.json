@@ -9,7 +9,8 @@
           "match": ".*",
           "claims": {
             "sub": "${subject}",
-            "email": "${subject}@example.test"
+            "email": "${subject}@example.test",
+            "email_verified": true
           }
         }
       ]

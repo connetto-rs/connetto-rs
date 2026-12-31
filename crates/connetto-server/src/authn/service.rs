@@ -55,6 +55,9 @@ pub struct TokenPair {
     /// Unix-seconds instant the local session lapses if never refreshed again.
     /// The client warns before it passes with unsynced data queued.
     pub session_expires_at_secs: u64,
+    /// The verified email the session's login kept, which the replica answers
+    /// for `app.verified_email`.
+    pub verified_email: Option<String>,
 }
 
 /// Unix seconds for a [`SystemTime`], clamped at the epoch.
@@ -272,6 +275,7 @@ impl<D: ConnettoSchema> AuthService<D> {
         );
         self.guard
             .learn_owner(issued.session_id, &issued.context.user_id);
+        let verified_email = record.verified_email.clone();
         self.store.hooks().committed(CommittedNotice::SignedIn {
             user_id: record.user_id,
             claims: identity.verified_claims(),
@@ -283,6 +287,7 @@ impl<D: ConnettoSchema> AuthService<D> {
             expires_in_secs: self.authority.access_ttl().as_secs(),
             user_id: issued.context.user_id,
             session_expires_at_secs: unix_secs(issued.session_expires_at),
+            verified_email,
         })
     }
 
@@ -420,6 +425,7 @@ impl<D: ConnettoSchema> AuthService<D> {
             expires_in_secs: self.authority.access_ttl().as_secs(),
             user_id: outcome.context.user_id,
             session_expires_at_secs: unix_secs(outcome.session_expires_at),
+            verified_email: outcome.verified_email,
         })
     }
 

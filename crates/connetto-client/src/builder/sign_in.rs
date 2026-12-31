@@ -46,6 +46,7 @@ pub struct HeldCredential {
     /// id's own serde encoding.
     replica_name: String,
     token_source: Option<AccessTokenSource>,
+    verified_email: Option<String>,
 }
 
 impl HeldCredential {
@@ -60,6 +61,7 @@ impl HeldCredential {
             caller: *user_id,
             replica_name: replica_db_name(REPLICA_PREFIX, user_id)?,
             token_source: None,
+            verified_email: None,
         })
     }
 
@@ -78,16 +80,31 @@ impl HeldCredential {
         self
     }
 
+    /// The verified email the login kept, which the replica keeps and answers
+    /// for `app.verified_email` until a later login names another.
+    #[must_use]
+    pub fn with_verified_email(mut self, email: Option<String>) -> Self {
+        self.verified_email = email;
+        self
+    }
+
     /// The parts the core builder consumes, in order the replica name, the
-    /// caller value, the login grant and the token source.
+    /// caller value, the login grant, the token source and the verified email.
     pub(crate) fn into_parts(
         self,
-    ) -> (String, rosetta_uuid::Uuid, Grant, Option<AccessTokenSource>) {
+    ) -> (
+        String,
+        rosetta_uuid::Uuid,
+        Grant,
+        Option<AccessTokenSource>,
+        Option<String>,
+    ) {
         (
             self.replica_name,
             self.caller,
             self.grant,
             self.token_source,
+            self.verified_email,
         )
     }
 }

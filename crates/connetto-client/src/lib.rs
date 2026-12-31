@@ -1209,6 +1209,10 @@ pub(crate) struct ClientConfig {
     /// does. Fixed for the life of the connection, because a replica belongs
     /// to the identity it was named from.
     caller: Option<(String, Option<rosetta_uuid::Uuid>)>,
+    /// The verified email a login just named, which the open keeps in
+    /// `_connetto_meta` before answering the kept one for
+    /// `app.verified_email`. `None` keeps whatever the replica holds.
+    verified_email: Option<String>,
     /// Held links and the grants proving possession.
     links: Option<LinkSource>,
     /// The local tuning levers, the trim pass, the resting cap, the residual
@@ -1292,6 +1296,7 @@ impl ClientConfig {
             policy_tables: PolicyTables::default(),
             unrecorded_tables: HashSet::new(),
             caller: None,
+            verified_email: None,
             links: None,
             tuning: SyncTuning::default(),
             custody: Custody::Unverified(NoGate::Unsupported),
@@ -1371,6 +1376,14 @@ impl ClientConfig {
         identity: Option<rosetta_uuid::Uuid>,
     ) -> Self {
         self.caller = Some((function.into(), identity));
+        self
+    }
+
+    /// Keep `email`, the verified email a login named, as the one the replica
+    /// answers for `app.verified_email`. `None` keeps the one already kept.
+    #[must_use]
+    pub(crate) fn with_verified_email(mut self, email: Option<String>) -> Self {
+        self.verified_email = email;
         self
     }
 
@@ -2673,7 +2686,8 @@ fn count_ops(changeset: &[u8]) -> u32 {
 
 /// DDL for the replica-local metadata, written only under capture suspension.
 const META_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_meta \
-    (id INTEGER PRIMARY KEY CHECK (id = 1), cursor BLOB NOT NULL, cursor_subjects BLOB); \
+    (id INTEGER PRIMARY KEY CHECK (id = 1), cursor BLOB NOT NULL, cursor_subjects BLOB, \
+     verified_email TEXT); \
     CREATE TABLE IF NOT EXISTS _connetto_writers \
     (id TEXT NOT NULL PRIMARY KEY, next_seq INTEGER NOT NULL, head BLOB NOT NULL, secret BLOB); \
     CREATE TABLE IF NOT EXISTS _connetto_pending \
@@ -4229,6 +4243,7 @@ mod cursor_metadata {
             id -> Integer,
             cursor -> Binary,
             cursor_subjects -> Nullable<Binary>,
+            verified_email -> Nullable<Text>,
         }
     }
 }
@@ -4259,6 +4274,35 @@ fn persist_cursor_and_subjects(
         .execute(db)
         .map_err(|_| ClientError::Protocol("durable cursor write".into()))?;
     Ok(())
+}
+
+/// Keep `email` as the verified email the replica answers, leaving the cursor
+/// a row already holds and an empty cursor, which reads as none, otherwise.
+fn persist_verified_email(db: &mut SqliteConnection, email: &str) -> Result<(), ClientError> {
+    diesel::insert_into(_connetto_meta::table)
+        .values((
+            _connetto_meta::id.eq(1),
+            _connetto_meta::cursor.eq(&[][..]),
+            _connetto_meta::verified_email.eq(email),
+        ))
+        .on_conflict(_connetto_meta::id)
+        .do_update()
+        .set(_connetto_meta::verified_email.eq(email))
+        .execute(db)
+        .map_err(|_| ClientError::Protocol("durable verified email write".into()))?;
+    Ok(())
+}
+
+/// The verified email the replica keeps, `None` when no login named one.
+fn load_verified_email(db: &mut SqliteConnection) -> Result<Option<String>, ClientError> {
+    use diesel::OptionalExtension as _;
+    _connetto_meta::table
+        .find(1)
+        .select(_connetto_meta::verified_email)
+        .first::<Option<String>>(db)
+        .optional()
+        .map(Option::flatten)
+        .map_err(|_| ClientError::Protocol("durable verified email read".into()))
 }
 
 /// The cursor the server had when the last applied patch arrived, with the
@@ -6184,6 +6228,7 @@ fn install_replica_metadata(
     subscriptions::install(db)?;
     let added = [
         "ALTER TABLE _connetto_meta ADD COLUMN cursor_subjects BLOB",
+        "ALTER TABLE _connetto_meta ADD COLUMN verified_email TEXT",
         "ALTER TABLE _connetto_pending ADD COLUMN major INTEGER",
         "ALTER TABLE _connetto_outbox ADD COLUMN marked INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE _connetto_outbox ADD COLUMN overlay INTEGER NOT NULL DEFAULT 0",
@@ -6458,6 +6503,11 @@ where
         let role = config.role_of(config.kind);
         connetto_core::schema::register_acting_role(&mut db, role.as_deref())?;
         let (prior, reset_resume) = install_replica_schema(&mut db, replica, boot, config)?;
+        if let Some(email) = &config.verified_email {
+            persist_verified_email(&mut db, email)?;
+        }
+        let verified_email = load_verified_email(&mut db)?;
+        register_verified_email(&mut db, verified_email)?;
         let resume = if reset_resume { None } else { resume };
         // An explicit resume cursor wins. Otherwise the replica remembers
         // its own resume point, so reopening a persisted replica (a file, an

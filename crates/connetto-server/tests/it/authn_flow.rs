@@ -930,6 +930,40 @@ async fn http_oauth_flow_then_refresh_roundtrip() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "bad refresh token is 401");
 }
 
+/// The token and refresh answers hand the client the email the login kept, so
+/// its replica answers the same email the server binds.
+#[tokio::test]
+async fn the_token_and_refresh_answers_carry_the_email() {
+    let fixture = Fixture::acquire().await;
+    let (_authority, svc) = service(&fixture).await;
+    let (identity_provider, registry) = oidc_registry().await;
+    let router = auth_router(
+        svc,
+        registry,
+        RedirectPolicy::default(),
+        CookieSameSite::default(),
+    );
+
+    let code = loopback_code(&identity_provider, &router, "frank").await;
+    let (status, token) = post_json(
+        router.clone(),
+        "/auth/token",
+        json!({ "code": code, "code_verifier": PKCE_VERIFIER }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(token["verified_email"], "frank@example.test");
+
+    let (status, refreshed) = post_json(
+        router,
+        "/auth/refresh",
+        json!({ "refresh_token": token["refresh_token"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refreshed["verified_email"], "frank@example.test");
+}
+
 /// The PKCE verifier and its S256 challenge (`base64url(sha256(verifier))`,
 /// computed offline), for the loopback token-exchange test.
 const PKCE_VERIFIER: &str = "connetto-native-pkce-verifier-fixed-value-abc123";

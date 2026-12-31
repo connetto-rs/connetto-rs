@@ -98,6 +98,8 @@ pub struct RefreshOutcome {
     pub refresh_token: String,
     /// The earlier of the idle and absolute deadlines.
     pub session_expires_at: SystemTime,
+    /// The verified email the session's login kept.
+    pub verified_email: Option<String>,
 }
 
 /// A refused authentication operation or storage failure.
@@ -746,6 +748,7 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
                                 },
                                 refresh_token: format_refresh(session, &next_secret),
                                 session_expires_at: expiry(&row)?,
+                                verified_email: row.verified_email().clone(),
                             }),
                             None,
                         ))

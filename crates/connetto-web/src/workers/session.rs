@@ -104,7 +104,8 @@ pub(crate) async fn resolve_sign_in(
         &session.user_id,
     )
     .map_err(|err| AuthError::Context(err.to_string()))?
-    .with_token_source(refresh_source(&origin, body));
+    .with_token_source(refresh_source(&origin, body))
+    .with_verified_email(session.verified_email);
     Ok(ResolvedSignIn {
         credential,
         identity: Some(session.user_id),
