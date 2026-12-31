@@ -417,6 +417,8 @@ pub struct IssuedAuthCode {
     pub user_id: rosetta_uuid::Uuid,
     /// Unix-seconds instant the local session lapses without a further refresh.
     pub session_expires_at_secs: u64,
+    /// The verified email the session's login kept.
+    pub verified_email: Option<String>,
     /// The client's PKCE S256 challenge that the redeeming verifier must match.
     pub code_challenge: String,
 }
@@ -530,6 +532,7 @@ mod tests {
             expires_in_secs: 900,
             user_id: connetto_test_harness::ids::user("user"),
             session_expires_at_secs: 0,
+            verified_email: None,
             code_challenge: "challenge".to_owned(),
         }
     }

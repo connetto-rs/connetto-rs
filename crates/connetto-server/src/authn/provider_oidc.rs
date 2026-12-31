@@ -94,6 +94,7 @@ pub struct OidcProviderConfig {
     redirect_url: String,
     scopes: Vec<String>,
     assurance: AssuranceRequirement,
+    every_email_verified: bool,
 }
 
 impl fmt::Debug for OidcProviderConfig {
@@ -106,6 +107,7 @@ impl fmt::Debug for OidcProviderConfig {
             .field("redirect_url", &self.redirect_url)
             .field("scopes", &self.scopes)
             .field("assurance", &self.assurance)
+            .field("every_email_verified", &self.every_email_verified)
             .finish()
     }
 }
@@ -129,6 +131,7 @@ impl OidcProviderConfig {
             redirect_url: redirect_url.into(),
             scopes: Vec::new(),
             assurance: AssuranceRequirement::none(),
+            every_email_verified: false,
         }
     }
 
@@ -152,6 +155,16 @@ impl OidcProviderConfig {
     #[must_use]
     pub fn with_assurance(mut self, assurance: AssuranceRequirement) -> Self {
         self.assurance = assurance;
+        self
+    }
+
+    /// Count an ID token's email that carries no `email_verified` claim.
+    /// Without it an email counts only when the token marks it verified, and
+    /// an email the token marks unverified never counts. A deployment names
+    /// it only for a provider that verifies every address it asserts.
+    #[must_use]
+    pub const fn with_every_email_verified(mut self) -> Self {
+        self.every_email_verified = true;
         self
     }
 
@@ -185,6 +198,7 @@ pub struct GenericOidcProvider {
     scopes: Vec<Scope>,
     assurance: AssuranceRequirement,
     issuer_match: IssuerMatch,
+    every_email_verified: bool,
 }
 
 impl GenericOidcProvider {
@@ -275,6 +289,7 @@ impl GenericOidcProvider {
             scopes: config.scopes.into_iter().map(Scope::new).collect(),
             assurance: config.assurance,
             issuer_match,
+            every_email_verified: config.every_email_verified,
         })
     }
 
@@ -327,11 +342,14 @@ impl GenericOidcProvider {
             scopes: config.scopes.into_iter().map(Scope::new).collect(),
             assurance: config.assurance,
             issuer_match: IssuerMatch::Exact(config.issuer),
+            every_email_verified: config.every_email_verified,
         })
     }
 
     /// Verify an ID token's signature, issuer, audience, expiry, and nonce,
-    /// enforce the assurance bar, and map its claims to a [`ResolvedIdentity`].
+    /// enforce the assurance bar, and map its claims to a [`ResolvedIdentity`],
+    /// whose email is the token's only when it counts as verified (see
+    /// [`OidcProviderConfig::with_every_email_verified`]).
     /// No network. This is the security-critical core, exercised directly by
     /// tests with a locally minted token.
     ///
@@ -378,7 +396,11 @@ impl GenericOidcProvider {
             )));
         }
 
-        let email = claims.email().map(|email| email.as_str().to_owned());
+        let email_counts = claims.email_verified().unwrap_or(self.every_email_verified);
+        let email = claims
+            .email()
+            .filter(|_| email_counts)
+            .map(|email| email.as_str().to_owned());
         let name = claims
             .name()
             .and_then(|localized| localized.get(None))

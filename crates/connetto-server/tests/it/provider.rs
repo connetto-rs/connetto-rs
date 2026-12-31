@@ -82,15 +82,21 @@ fn http() -> openidconnect::reqwest::Client {
         .expect("build http client")
 }
 
-fn provider(assurance: AssuranceRequirement) -> GenericOidcProvider {
-    let jwks = CoreJsonWebKeySet::new(vec![signing_key().as_verification_key()]);
-    let config = OidcProviderConfig::new(
+fn config() -> OidcProviderConfig {
+    OidcProviderConfig::new(
         "test",
         TEST_CLIENT,
         TEST_ISSUER,
         "https://app.example/callback",
     )
-    .with_assurance(assurance);
+}
+
+fn provider(assurance: AssuranceRequirement) -> GenericOidcProvider {
+    provider_from(config().with_assurance(assurance))
+}
+
+fn provider_from(config: OidcProviderConfig) -> GenericOidcProvider {
+    let jwks = CoreJsonWebKeySet::new(vec![signing_key().as_verification_key()]);
     GenericOidcProvider::from_parts(
         config,
         "https://issuer.example/auth",
@@ -102,8 +108,20 @@ fn provider(assurance: AssuranceRequirement) -> GenericOidcProvider {
 }
 
 fn mint(nonce: &str, audience: &str, amr: &[&str], acr: Option<&str>) -> CoreIdToken {
+    mint_email(nonce, audience, amr, acr, Some(true))
+}
+
+/// [`mint`] whose `u@example.com` carries `email_verified`, absent for `None`.
+fn mint_email(
+    nonce: &str,
+    audience: &str,
+    amr: &[&str],
+    acr: Option<&str>,
+    email_verified: Option<bool>,
+) -> CoreIdToken {
     let standard = StandardClaims::new(SubjectIdentifier::new("user-42".to_owned()))
-        .set_email(Some(EndUserEmail::new("u@example.com".to_owned())));
+        .set_email(Some(EndUserEmail::new("u@example.com".to_owned())))
+        .set_email_verified(email_verified);
     let mut claims = CoreIdTokenClaims::new(
         IssuerUrl::new(TEST_ISSUER.to_owned()).unwrap(),
         vec![Audience::new(audience.to_owned())],
@@ -141,6 +159,39 @@ fn verified_id_token_maps_to_identity() {
     assert_eq!(identity.subject, "user-42");
     assert_eq!(identity.issuer, TEST_ISSUER);
     assert_eq!(identity.email.as_deref(), Some("u@example.com"));
+}
+
+/// An ID token whose email the provider does not mark verified signs in
+/// without one, since anyone may type an unverified address at the provider.
+#[test]
+fn an_unverified_id_token_email_is_no_email() {
+    let provider = provider(AssuranceRequirement::none());
+    for email_verified in [None, Some(false)] {
+        let token = mint_email("nonce-1", TEST_CLIENT, &[], None, email_verified);
+        let identity = provider.verify_claims(&token, "nonce-1").expect("verify");
+        assert_eq!(identity.subject, "user-42", "{email_verified:?}");
+        assert_eq!(identity.email, None, "{email_verified:?}");
+    }
+}
+
+/// A provider configured as verifying every address it asserts keeps an email
+/// the token leaves unmarked, never one the token marks unverified, and the
+/// option binds only the provider configured with it.
+#[test]
+fn a_trusted_issuer_email_counts_without_email_verified() {
+    let trusted = provider_from(config().with_every_email_verified());
+    let unmarked = mint_email("nonce-1", TEST_CLIENT, &[], None, None);
+    let identity = trusted.verify_claims(&unmarked, "nonce-1").expect("verify");
+    assert_eq!(identity.email.as_deref(), Some("u@example.com"));
+    let refused = mint_email("nonce-1", TEST_CLIENT, &[], None, Some(false));
+    let identity = trusted.verify_claims(&refused, "nonce-1").expect("verify");
+    assert_eq!(identity.email, None);
+
+    let untrusted = provider(AssuranceRequirement::none());
+    let identity = untrusted
+        .verify_claims(&unmarked, "nonce-1")
+        .expect("verify");
+    assert_eq!(identity.email, None);
 }
 
 #[test]

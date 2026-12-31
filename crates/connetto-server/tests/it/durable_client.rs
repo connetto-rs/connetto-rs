@@ -6,14 +6,15 @@ use core::time::Duration;
 use std::path::Path;
 
 use connetto_client::{
-    ClientBuilder, ConnettoClient, DataDir, DurableAlert, DurableCause, Grant, HeldCredential,
-    Lifetime, LiveHandle as _, LiveQuery, LiveSpec, MemoryKeyStore, MemoryRefreshStore, Retirement,
-    SyncSchema, SyncTuning, Watchable,
+    ConnettoClient, DataDir, DurableAlert, DurableCause, Grant, HeldCredential, Lifetime,
+    LiveHandle as _, LiveQuery, LiveSpec, MemoryKeyStore, MemoryRefreshStore, Retirement,
+    SyncSchema, Watchable,
 };
 use connetto_core::traits::{MaybeSend, ReplicaKeyStore as _, Transport};
 use connetto_server::WebSocketTransport;
 use connetto_server::durable::{self, PgDurableStore, StoredInstance};
 use connetto_test_harness::Fixture;
+use connetto_test_harness::native_client::socket_client;
 use connetto_test_harness::server_fixture::{
     OWNED_PG_DDL, OWNED_POLICIES, PG_SERIAL, exec, mint_tokens, served_major,
 };
@@ -104,19 +105,7 @@ impl Running {
             .strip_prefix("http://")
             .expect("the base is plain HTTP")
             .to_owned();
-        let dial = move || {
-            let address = address.clone();
-            async move {
-                let socket = TcpStream::connect(&address)
-                    .await
-                    .map_err(|failure| failure.to_string())?;
-                WebSocketTransport::connect(&format!("ws://{address}/sync"), socket)
-                    .await
-                    .map_err(|failure| failure.to_string())
-            }
-        };
-        let (core, pump) = ClientBuilder::new(schema(), dial)
-            .with_tuning(SyncTuning::default().with_watch_grace(Duration::ZERO))
+        let (core, pump) = socket_client(schema(), address)
             .signed_in(credential)
             .durable(
                 DataDir::new(dir.to_path_buf()),

@@ -83,6 +83,9 @@ mod local_import;
 
 mod local_tier;
 
+#[cfg(feature = "native-auth")]
+mod invitations;
+
 mod mismatch_recovery;
 
 mod mutation_replay;

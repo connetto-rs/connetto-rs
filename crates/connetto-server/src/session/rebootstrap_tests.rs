@@ -201,6 +201,7 @@ fn identified(mut state: State) -> State {
             context: AuthContext::new(connetto_test_harness::ids::user(CALLER)),
             session_id: state.session_id,
             bot_list: None,
+            verified_email: None,
         }))
         .expect("one identity");
     state.principal = Arc::new(principal);

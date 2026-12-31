@@ -127,6 +127,7 @@ impl Judge {
             context: AuthContext::new(connetto_test_harness::ids::user(user)),
             session_id: SessionId::from_token_hash(user),
             bot_list: None,
+            verified_email: None,
         }));
         let catalog: Arc<subql::PgDieselDatabase> = self.rules.catalog_arc();
         let table_id = catalog_helpers::table_id::<Postgres>(catalog.as_ref(), table)

@@ -309,6 +309,8 @@ pub(crate) struct RunInputs {
     pub(crate) caller: Option<rosetta_uuid::Uuid>,
     /// A source of fresh access tokens, consulted on every reconnect.
     pub(crate) token_source: Option<AccessTokenSource>,
+    /// The verified email the login kept, absent when it names none.
+    pub(crate) verified_email: Option<String>,
     /// The root key the content store encrypts under.
     pub(crate) root_key: [u8; 32],
     /// Where the content store sits.
@@ -357,11 +359,13 @@ pub(crate) fn build_config(
     client_id: &str,
     login: Option<Grant>,
     caller: Option<&rosetta_uuid::Uuid>,
+    verified_email: Option<String>,
     custody: Custody,
 ) -> ClientConfig {
     storage_config(schema, client_id)
         .with_login(login)
         .with_caller(CALLER_FUNCTION, caller.copied())
+        .with_verified_email(verified_email)
         .with_tuning(*tuning)
         .with_custody(custody)
 }
@@ -610,6 +614,7 @@ where
                 login: None,
                 caller: None,
                 token_source: None,
+                verified_email: None,
                 root_key: [0u8; 32],
                 place: ContentPlace::InMemory,
                 custody: Custody::Ephemeral,
@@ -667,6 +672,7 @@ where
             client_id,
             login: None,
             caller: None,
+            verified_email: None,
             custody: Custody::Ephemeral,
             token_source: None,
             replica: DrivenReplica::InMemory,
@@ -766,7 +772,7 @@ where
     pub(crate) async fn connect_unregistered(
         self,
     ) -> Result<(CoreClient<T, C::Handle>, CorePump), ClientError> {
-        let (name, caller, login, token_source) = self.credential.into_parts();
+        let (name, caller, login, token_source, verified_email) = self.credential.into_parts();
         let tier = self.base.schema.local_tier_ddl().map(str::to_owned);
         let replica = in_memory_replica(tier.as_deref());
         run_core(
@@ -777,6 +783,7 @@ where
                 login: Some(login),
                 caller: Some(caller),
                 token_source,
+                verified_email,
                 root_key: [0u8; 32],
                 place: ContentPlace::InMemory,
                 custody: Custody::Ephemeral,
@@ -860,12 +867,13 @@ where
 
     /// The signed-in build's driven inputs.
     fn driven(self) -> Driven<T> {
-        let (name, caller, login, token_source) = self.credential.into_parts();
+        let (name, caller, login, token_source, verified_email) = self.credential.into_parts();
         Driven {
             base: self.base,
             client_id: name,
             login: Some(login),
             caller: Some(caller),
+            verified_email,
             custody: Custody::Ephemeral,
             token_source,
             replica: DrivenReplica::InMemory,
@@ -966,6 +974,7 @@ where
             &replica_name,
             None,
             Some(&caller),
+            None,
             custody,
         );
         let config = fold_config_aspects(config, base.share_keys)
@@ -1232,6 +1241,8 @@ struct DurableResolved<T: Transport, C> {
     login: Grant,
     /// A source of fresh access tokens, consulted on every reconnect.
     token_source: Option<AccessTokenSource>,
+    /// The verified email the login kept.
+    verified_email: Option<String>,
     /// The replica key the store hands over.
     key: ReplicaKey,
     /// The located replica.
@@ -1321,6 +1332,7 @@ where
             caller,
             login,
             token_source,
+            verified_email,
             key,
             located,
             ddl,
@@ -1341,6 +1353,7 @@ where
                 login: Some(login),
                 caller: Some(caller),
                 token_source,
+                verified_email,
                 root_key: *key.as_bytes(),
                 place: located.content,
                 custody,
@@ -1354,7 +1367,7 @@ where
     }
 
     async fn resolve(self) -> Result<DurableResolved<T, C>, ClientError> {
-        let (name, caller, login, token_source) = self.credential.into_parts();
+        let (name, caller, login, token_source, verified_email) = self.credential.into_parts();
         let mut located = self.place.locate(&name)?;
         let stored = match self.key_store.load(&located.record).await {
             Err(ClientError::ReplicaKeyLost) => {
@@ -1403,6 +1416,7 @@ where
             caller,
             login,
             token_source,
+            verified_email,
             key,
             located,
             ddl,
@@ -1538,6 +1552,7 @@ where
             caller,
             login,
             token_source,
+            verified_email,
             key,
             located,
             shared,
@@ -1550,6 +1565,7 @@ where
             client_id: name,
             login: Some(login),
             caller: Some(caller),
+            verified_email,
             custody,
             token_source,
             replica: DrivenReplica::Encrypted {
@@ -1581,6 +1597,7 @@ struct Driven<T: Transport> {
     client_id: String,
     login: Option<Grant>,
     caller: Option<rosetta_uuid::Uuid>,
+    verified_email: Option<String>,
     custody: Custody,
     token_source: Option<AccessTokenSource>,
     replica: DrivenReplica,
@@ -1601,6 +1618,7 @@ where
             &self.client_id,
             self.login.clone(),
             self.caller.as_ref(),
+            self.verified_email.clone(),
             self.custody,
         );
         fold_config_aspects(config, self.base.share_keys.clone())
@@ -1866,6 +1884,7 @@ where
         &inputs.client_id,
         inputs.login,
         inputs.caller.as_ref(),
+        inputs.verified_email,
         inputs.custody,
     );
     // A browser worker names the hooks before its hub installs content.

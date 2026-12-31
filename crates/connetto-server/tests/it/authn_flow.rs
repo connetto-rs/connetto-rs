@@ -93,6 +93,32 @@ fn identity(subject: &str) -> ResolvedIdentity {
     }
 }
 
+/// [`identity`] whose provider verified `email`.
+fn identity_with_email(subject: &str, email: &str) -> ResolvedIdentity {
+    ResolvedIdentity {
+        email: Some(email.to_owned()),
+        ..identity(subject)
+    }
+}
+
+/// The email the handshake authority binds for a still live `access_token`.
+async fn handshake_email(
+    svc: &AuthService<ConnettoDefaults>,
+    access_token: &str,
+) -> Option<String> {
+    let authority = svc.handshake_authority();
+    let authority: &dyn HandshakeAuthority = &authority;
+    let Subject::Identity(session) = authority
+        .check_grant(&Grant::new(access_token))
+        .await
+        .expect("a live session")
+        .subject
+    else {
+        panic!("expected identity subject");
+    };
+    session.verified_email
+}
+
 /// A sign-in through the provider configured as `test`.
 fn origin() -> connetto_server::SessionOrigin {
     connetto_server::SessionOrigin {
@@ -442,6 +468,97 @@ async fn refresh_rotates_and_reusing_the_old_token_revokes_the_session() {
         .check_grant(&Grant::new(&rotated.access_token))
         .await;
     assert_eq!(refused, Err(GrantRefused::Revoked));
+}
+
+/// The email the login's provider verified reaches the handshake through the
+/// session row, and a login without one binds none.
+#[tokio::test]
+async fn the_handshake_binds_the_login_email() {
+    let fixture = Fixture::acquire().await;
+    let (_authority, svc) = service(&fixture).await;
+    let with = svc
+        .login(&identity_with_email("ada", "Ada@Example.com"), origin())
+        .await
+        .expect("login with an email");
+    let without = svc
+        .login(&identity("grace"), origin())
+        .await
+        .expect("login without an email");
+
+    assert_eq!(
+        handshake_email(&svc, &with.access_token).await.as_deref(),
+        Some("Ada@Example.com"),
+        "the provider's case is kept",
+    );
+    assert_eq!(handshake_email(&svc, &without.access_token).await, None);
+}
+
+/// An email no invitation can name, empty or longer than 320 characters,
+/// signs in as a login without one instead of failing the sign-in.
+#[tokio::test]
+async fn an_email_no_invitation_can_name_signs_in_without_one() {
+    let fixture = Fixture::acquire().await;
+    let (_authority, svc) = service(&fixture).await;
+    let longest = format!("{}@example.com", "a".repeat(308));
+    let overlong = format!("{}@example.com", "a".repeat(309));
+    for (subject, email, bound) in [
+        ("empty", String::new(), None),
+        ("overlong", overlong, None),
+        ("longest", longest.clone(), Some(longest)),
+    ] {
+        let pair = svc
+            .login(&identity_with_email(subject, &email), origin())
+            .await
+            .expect(subject);
+        assert_eq!(
+            handshake_email(&svc, &pair.access_token).await,
+            bound,
+            "{subject}"
+        );
+    }
+}
+
+/// A refresh keeps the session's email, since the refresh never asks the
+/// provider again.
+#[tokio::test]
+async fn a_refreshed_session_binds_the_same_email() {
+    let fixture = Fixture::acquire().await;
+    let (_authority, svc) = service(&fixture).await;
+    let pair = svc
+        .login(&identity_with_email("ada", "ada@example.com"), origin())
+        .await
+        .expect("login");
+    let rotated = svc.refresh(&pair.refresh_token).await.expect("refresh");
+    assert_eq!(
+        handshake_email(&svc, &rotated.access_token)
+            .await
+            .as_deref(),
+        Some("ada@example.com"),
+    );
+}
+
+/// A new sign-in of the same person with a changed email binds the new email
+/// on its own session and leaves the older live session its own.
+#[tokio::test]
+async fn an_older_session_keeps_its_email_after_a_new_sign_in() {
+    let fixture = Fixture::acquire().await;
+    let (_authority, svc) = service(&fixture).await;
+    let older = svc
+        .login(&identity_with_email("ada", "ada@old.example"), origin())
+        .await
+        .expect("older login");
+    let newer = svc
+        .login(&identity_with_email("ada", "ada@new.example"), origin())
+        .await
+        .expect("newer login");
+    assert_eq!(
+        handshake_email(&svc, &older.access_token).await.as_deref(),
+        Some("ada@old.example"),
+    );
+    assert_eq!(
+        handshake_email(&svc, &newer.access_token).await.as_deref(),
+        Some("ada@new.example"),
+    );
 }
 
 /// A session past its idle window is refused at the handshake while its
@@ -811,6 +928,40 @@ async fn http_oauth_flow_then_refresh_roundtrip() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "bad refresh token is 401");
+}
+
+/// The token and refresh answers hand the client the email the login kept, so
+/// its replica answers the same email the server binds.
+#[tokio::test]
+async fn the_token_and_refresh_answers_carry_the_email() {
+    let fixture = Fixture::acquire().await;
+    let (_authority, svc) = service(&fixture).await;
+    let (identity_provider, registry) = oidc_registry().await;
+    let router = auth_router(
+        svc,
+        registry,
+        RedirectPolicy::default(),
+        CookieSameSite::default(),
+    );
+
+    let code = loopback_code(&identity_provider, &router, "frank").await;
+    let (status, token) = post_json(
+        router.clone(),
+        "/auth/token",
+        json!({ "code": code, "code_verifier": PKCE_VERIFIER }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(token["verified_email"], "frank@example.test");
+
+    let (status, refreshed) = post_json(
+        router,
+        "/auth/refresh",
+        json!({ "refresh_token": token["refresh_token"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refreshed["verified_email"], "frank@example.test");
 }
 
 /// The PKCE verifier and its S256 challenge (`base64url(sha256(verifier))`,

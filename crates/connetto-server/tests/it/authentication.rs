@@ -99,6 +99,7 @@ impl HandshakeAuthority for FixedVerifier {
                     // watermark key, which is what the exactly-once assertions rely on.
                     session_id: SessionId::from_token_hash("fixed-session"),
                     bot_list: None,
+                    verified_email: None,
                 }),
                 expires_at: None,
             })

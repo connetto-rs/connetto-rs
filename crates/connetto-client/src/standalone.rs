@@ -398,6 +398,7 @@ where
             bot_list,
             self.config.caller.as_ref(),
             subjects.as_ref(),
+            self.config.verified_email.as_deref(),
         )?;
         let _lifted = ExemptWrites::lift_row_security(&self.write_flags);
         let commit_checks = &self.config.commit_checks;

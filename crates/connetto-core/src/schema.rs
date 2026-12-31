@@ -76,14 +76,19 @@ pub use crate::auth::DEFAULT_LINK_IDS_SETTING as LINK_IDS_SETTING;
 /// The replica function returning the caller's presented share links.
 pub const LINK_IDS_FUNCTION: &str = "current_link_ids";
 
-/// The setting holding the caller's verified email, text.
+/// The setting holding the caller's verified email, text, `''` for a caller
+/// whose login kept none.
 pub const VERIFIED_EMAIL_SETTING: &str = "app.verified_email";
+
+/// The replica function returning the verified email of the replica's login,
+/// `NULL` when it kept none.
+pub const VERIFIED_EMAIL_FUNCTION: &str = "current_verified_email";
 
 /// The session settings connetto-schema's policies read that connetto
 /// declares and binds on no request, each beside the replica function that
 /// answers it with `NULL`, so a deployment on connetto-schema translates and
 /// reads each as unset on the server and on every replica.
-pub const UNBOUND_SETTINGS: [(&str, &str); 5] = [
+pub const UNBOUND_SETTINGS: [(&str, &str); 4] = [
     (
         INSTALLATION_NAMESPACE_SETTING,
         "current_installation_namespace_id",
@@ -91,7 +96,6 @@ pub const UNBOUND_SETTINGS: [(&str, &str); 5] = [
     (INSTALLATION_SETTING, "current_installation_id"),
     (APP_NAMESPACE_SETTING, "current_app_namespace_id"),
     (APP_SETTING, "current_app_id"),
-    (VERIFIED_EMAIL_SETTING, "current_verified_email"),
 ];
 
 /// The comment a schema source declares its major with, alone on its line

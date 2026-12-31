@@ -115,7 +115,30 @@ pub async fn receiver_holding(
     policies: &str,
     key: Option<(&str, &str)>,
 ) -> (ConnettoConnection<Script>, Script) {
-    receiver_built(schema, policies, connetto_test_harness::FIXTURE_ROLES, key).await
+    receiver_built(
+        schema,
+        policies,
+        connetto_test_harness::FIXTURE_ROLES,
+        key,
+        None,
+    )
+    .await
+}
+
+/// A receiver replica over the policy schema whose login kept `email`.
+pub async fn receiver_with_email(
+    schema: &str,
+    policies: &str,
+    email: &str,
+) -> (ConnettoConnection<Script>, Script) {
+    receiver_built(
+        schema,
+        policies,
+        connetto_test_harness::FIXTURE_ROLES,
+        None,
+        Some(email),
+    )
+    .await
 }
 
 /// A receiver replica over the policy schema, its roles document `roles`.
@@ -124,16 +147,17 @@ pub async fn receiver_with_roles(
     policies: &str,
     roles: &str,
 ) -> (ConnettoConnection<Script>, Script) {
-    receiver_built(schema, policies, roles, None).await
+    receiver_built(schema, policies, roles, None, None).await
 }
 
 /// A receiver replica over the policy schema and `roles`, holding the share
-/// key `(grant, subject)` when one is given.
+/// key `(grant, subject)` when one is given, its login keeping `email`.
 async fn receiver_built(
     schema: &str,
     policies: &str,
     roles: &str,
     key: Option<(&str, &str)>,
+    email: Option<&str>,
 ) -> (ConnettoConnection<Script>, Script) {
     let script = Script::default();
     script.say(support::handshake_ack());
@@ -153,7 +177,7 @@ async fn receiver_built(
         )]);
     }
     let conn = builder
-        .signed_in(support::held("r77"))
+        .signed_in(support::held("r77").with_verified_email(email.map(str::to_owned)))
         .connect_driven()
         .await
         .expect("connect");

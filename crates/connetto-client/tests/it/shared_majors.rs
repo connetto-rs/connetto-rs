@@ -138,6 +138,14 @@ fn count(db: &mut SqliteConnection, table: &str) -> i64 {
     number(db, format!("SELECT COUNT(*) AS value FROM {table}"))
 }
 
+/// Whether the replica holds a cursor to resume from, as 1 or 0.
+fn resume(db: &mut SqliteConnection) -> i64 {
+    number(
+        db,
+        "SELECT COUNT(*) AS value FROM _connetto_meta WHERE cursor <> X''",
+    )
+}
+
 #[derive(QueryableByName, Debug, PartialEq, Eq)]
 struct Pending {
     #[diesel(sql_type = diesel::sql_types::Text)]
@@ -429,11 +437,7 @@ async fn every_account_and_shared_record_combination_preserves_work_or_refuses_w
                     shared,
                     Some(State::Fresh | State::Unrecorded | State::Behind)
                 );
-            assert_eq!(
-                count(client.conn(), "_connetto_meta"),
-                i64::from(resume_kept),
-                "{label}"
-            );
+            assert_eq!(resume(client.conn()), i64::from(resume_kept), "{label}");
         }
     }
 }
@@ -523,7 +527,10 @@ async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_wo
     client.push().await.unwrap().unwrap();
     client
         .conn()
-        .batch_execute("INSERT INTO _connetto_meta (id, cursor) VALUES (1, X'0102')")
+        .batch_execute(
+            "INSERT INTO _connetto_meta (id, cursor, verified_email) \
+             VALUES (1, X'0102', 'alice@example.com')",
+        )
         .unwrap();
     let queued = pending(client.conn());
     let original_generation = texts(
@@ -541,7 +548,7 @@ async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_wo
     let mut client = open(directory.path(), &keys, "alice", schema(2))
         .await
         .unwrap();
-    assert_eq!(count(client.conn(), "_connetto_meta"), 1);
+    assert_eq!(resume(client.conn()), 1);
     assert_eq!(
         texts(
             client.conn(),
@@ -556,7 +563,15 @@ async fn replacing_a_current_major_cache_invalidates_resume_but_keeps_private_wo
     let mut client = open(directory.path(), &keys, "alice", schema(2))
         .await
         .unwrap();
-    assert_eq!(count(client.conn(), "_connetto_meta"), 0);
+    assert_eq!(resume(client.conn()), 0);
+    assert_eq!(
+        texts(
+            client.conn(),
+            "SELECT verified_email AS text FROM _connetto_meta"
+        ),
+        ["alice@example.com"],
+        "the login's email outlives the resume state"
+    );
     assert_eq!(count(client.conn(), "notes"), 1);
     assert_eq!(pending(client.conn()), queued);
     assert_eq!(
@@ -1236,7 +1251,7 @@ async fn a_replica_that_cannot_clear_its_resume_state_is_refused() {
     let keys = SharedKeys::default();
     let mut db = seed(directory.path(), &keys, "account", schema(2), true).await;
     db.batch_execute(
-        "CREATE TRIGGER block_resume_clear BEFORE DELETE ON _connetto_meta BEGIN SELECT RAISE(ABORT, 'the resume state cannot be cleared'); END; DELETE FROM _connetto_shared_generation WHERE id = 1",
+        "CREATE TRIGGER block_resume_clear BEFORE UPDATE ON _connetto_meta BEGIN SELECT RAISE(ABORT, 'the resume state cannot be cleared'); END; DELETE FROM _connetto_shared_generation WHERE id = 1",
     ).unwrap();
     let before_main = snapshot(&mut db, "main");
     let before_shared = snapshot(&mut db, "connetto_shared");

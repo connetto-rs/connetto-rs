@@ -137,6 +137,7 @@ impl crate::traits::HandshakeAuthority for TestGrantChecker {
                         context: crate::auth::AuthContext::new(user_id),
                         session_id: crate::SessionId::from_token_hash(token),
                         bot_list: Some(crate::bots::BotList::new(list)),
+                        verified_email: None,
                     }),
                     expires_at: None,
                 });
@@ -155,6 +156,7 @@ impl crate::traits::HandshakeAuthority for TestGrantChecker {
                     context: crate::auth::AuthContext::new(user_id),
                     session_id: crate::SessionId::from_token_hash(token),
                     bot_list: None,
+                    verified_email: None,
                 }),
                 expires_at: None,
             })

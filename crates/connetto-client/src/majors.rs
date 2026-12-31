@@ -567,7 +567,7 @@ pub(crate) fn remember_shared_generation(
     if saved.is_some_and(|saved| saved.generation == attached.generation) {
         return Ok(false);
     }
-    db.batch_execute("DELETE FROM _connetto_meta")?;
+    db.batch_execute("UPDATE _connetto_meta SET cursor = x'', cursor_subjects = NULL")?;
     crate::aggregates::drop_all(db)?;
     crate::holdings::release_account(db)?;
     diesel::sql_query(

@@ -25,11 +25,12 @@ An authorization change does not require a new session, because permissions reso
 
 ### Binding the caller
 
-Every path that runs SQL as a caller goes through one shared binding, `CallerBinding` in [capability.rs](../../crates/connetto-server/src/capability.rs), because the snapshot and the change path are different executors and a caller bound in one but not the other would see a shared row once and never see it update. The binding includes the identity, held links and bot list.
+Every path that runs SQL as a caller goes through one shared binding, `CallerBinding` in [capability.rs](../../crates/connetto-server/src/capability.rs), because the snapshot and the change path are different executors and a caller bound in one but not the other would see a shared row once and never see it update. The binding includes the identity, held links, bot list and verified email.
 
 - The identity, under `app.user_id` by default. A policy that names its own identity setting sees nothing when the binding is left at the default, because connetto would set a name the policy never reads.
 - The held share links, under `app.link_ids` as a `JSON` array of objects containing `namespace_id` and `id`, read by `authz.link_ids()`.
 - The caller's bot list, under `app.bot_list`, with a wildcard value for a caller holding no login, so the ticket and the connection hold the caller to one list.
+- The verified email of the session's login, under `app.verified_email`, read by `authz.verified_email()`. A session whose login kept no email binds `''`, as does every caller other than a signed-in person. A courier range and a data export bind the author's newest live session email, and a content ticket carries the email of the caller it was issued to. The replica answers the same value from `current_verified_email`, kept with the replica so an offline write is judged as the server judges it, and `NULL` while it judges a peer author or a standalone colleague.
 
 Every caller binds every setting, and an empty held-link set leaves `app.link_ids` unset for `authz.link_ids()`.
 

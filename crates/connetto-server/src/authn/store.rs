@@ -15,7 +15,7 @@ use connetto_schema::login_provider_tokens_model::{
 use connetto_schema::login_sessions_model::{
     GetLoginSessionAbsoluteDeadline as _, GetLoginSessionCurrentRefreshHash as _,
     GetLoginSessionIdleDeadline as _, GetLoginSessionRevokedAt as _, GetLoginSessionUserId as _,
-    LoginSession,
+    GetLoginSessionVerifiedEmail as _, LoginSession,
 };
 use diesel::OptionalExtension as _;
 use diesel_async::pooled_connection::bb8::Pool;
@@ -98,6 +98,8 @@ pub struct RefreshOutcome {
     pub refresh_token: String,
     /// The earlier of the idle and absolute deadlines.
     pub session_expires_at: SystemTime,
+    /// The verified email the session's login kept.
+    pub verified_email: Option<String>,
 }
 
 /// A refused authentication operation or storage failure.
@@ -169,6 +171,55 @@ fn format_refresh(session: SessionId, secret: &str) -> String {
 pub(crate) fn split_refresh(token: &str) -> Option<(SessionId, &str)> {
     let (identifier, secret) = token.split_once('.')?;
     Some((identifier.parse().ok()?, secret))
+}
+
+/// The most characters `login_sessions.verified_email` holds, the bound of
+/// `invitations.email`.
+const LONGEST_EMAIL: usize = 320;
+
+/// The email a new session keeps, none for one no invitation can name.
+fn session_email(email: Option<&str>) -> Option<&str> {
+    email.filter(|email| !email.is_empty() && email.chars().count() <= LONGEST_EMAIL)
+}
+
+/// Whether a session is live, and the email its login's provider verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    /// Unknown, revoked or past a deadline.
+    Ended,
+    /// Live, binding the email its login kept.
+    Live {
+        /// The session's email, `None` when its login gave none.
+        verified_email: Option<String>,
+    },
+}
+
+impl Liveness {
+    /// Whether the session is live.
+    pub(crate) const fn is_live(&self) -> bool {
+        matches!(self, Self::Live { .. })
+    }
+}
+
+/// The email of `user`'s newest live session, `None` when the user holds no
+/// live session or that session's login kept none, read as `account_service`
+/// in the caller's transaction.
+pub(crate) async fn newest_session_email_in(
+    connection: &mut AsyncPgConnection,
+    user: &rosetta_uuid::Uuid,
+) -> diesel::QueryResult<Option<String>> {
+    act_as(connection, ServiceRole::Account).await?;
+    // Oldest first, so the newest is the last row.
+    let newest = diesel::select(schema::login_sessions_of(*user))
+        .load_stream::<schema::SessionRow>(connection)
+        .await?
+        .try_fold(None, |_, row| std::future::ready(Ok(Some(row))))
+        .await?;
+    reset_role(connection).await?;
+    newest
+        .map(schema::model::<connetto_schema::login_sessions::SqlType, LoginSession>)
+        .transpose()
+        .map(|session| session.and_then(|session| session.verified_email().clone()))
 }
 
 /// Judge a stored session against the transaction's database clock.
@@ -416,11 +467,11 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
             .await
     }
 
-    /// Read session liveness without extending its lifetime.
-    pub(crate) async fn session_live_in(
+    /// Read session liveness and email without extending its lifetime.
+    pub(crate) async fn session_liveness_in(
         connection: &mut AsyncPgConnection,
         session: SessionId,
-    ) -> Result<bool, AuthStoreError> {
+    ) -> Result<Liveness, AuthStoreError> {
         connection
             .transaction::<_, AuthStoreError, _>(async |connection| {
                 act_as(connection, ServiceRole::Account).await?;
@@ -431,17 +482,24 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
                 .get_result::<(schema::SessionRow, schema::Instant)>(connection)
                 .await
                 .optional()?;
-                let alive = match row {
-                    Some((row, now)) => live(
-                        &schema::model::<connetto_schema::login_sessions::SqlType, LoginSession>(
-                            row,
-                        )?,
-                        now,
-                    )?,
-                    None => false,
+                let liveness = match row {
+                    Some((row, now)) => {
+                        let session = schema::model::<
+                            connetto_schema::login_sessions::SqlType,
+                            LoginSession,
+                        >(row)?;
+                        if live(&session, now)? {
+                            Liveness::Live {
+                                verified_email: session.verified_email().clone(),
+                            }
+                        } else {
+                            Liveness::Ended
+                        }
+                    }
+                    None => Liveness::Ended,
                 };
                 reset_role(connection).await?;
-                Ok(alive)
+                Ok(liveness)
             })
             .await
     }
@@ -510,7 +568,7 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
                     ),
                     &origin.provider,
                     &identity.issuer,
-                    None::<&str>,
+                    session_email(identity.email.as_deref()),
                 ))
                 .execute(connection)
                 .await?;
@@ -636,8 +694,17 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
     /// # Errors
     /// Returns an error when the core reader fails.
     pub async fn session_is_live(&self, session: SessionId) -> Result<bool, AuthStoreError> {
+        Ok(self.session_liveness(session).await?.is_live())
+    }
+
+    /// Check a session as [`session_is_live`](Self::session_is_live) does,
+    /// answering the email a live one binds.
+    pub(crate) async fn session_liveness(
+        &self,
+        session: SessionId,
+    ) -> Result<Liveness, AuthStoreError> {
         let mut connection = self.pool.get().await.map_err(backend)?;
-        Self::session_live_in(&mut connection, session).await
+        Self::session_liveness_in(&mut connection, session).await
     }
 
     /// Rotate a refresh credential, committing replay revocation before reporting reuse.
@@ -681,6 +748,7 @@ impl<D: ConnettoSchema> DbAuthStore<D> {
                                 },
                                 refresh_token: format_refresh(session, &next_secret),
                                 session_expires_at: expiry(&row)?,
+                                verified_email: row.verified_email().clone(),
                             }),
                             None,
                         ))

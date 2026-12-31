@@ -667,6 +667,21 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         .map_err(WriteError::from)
     }
 
+    /// The email of `user`'s newest live session, which a courier range
+    /// binds for its author, `None` when the author holds no live session or
+    /// its login kept none.
+    pub(crate) async fn newest_session_email(
+        &self,
+        user: &rosetta_uuid::Uuid,
+    ) -> Result<Option<String>, WriteError> {
+        let mut conn = self.pool.get().await.map_err(pool_failure)?;
+        conn.transaction(async move |connection| {
+            crate::authn::store::newest_session_email_in(connection, user).await
+        })
+        .await
+        .map_err(WriteError::from)
+    }
+
     /// Read committed courier receipts visible to the authenticated viewer.
     pub(crate) async fn courier_audit_receipts(
         &self,

@@ -9,7 +9,8 @@ use connetto_schema::authz_account_operation::sql_types::AccountOperation as Ses
 use connetto_schema::authz_login_refresh::sql_types::LoginRefresh as RefreshSql;
 use connetto_schema::login_sessions_model::{
     GetLoginSessionCreatedAt as _, GetLoginSessionIssuer as _, GetLoginSessionProvider as _,
-    GetLoginSessionRefreshedAt as _, GetLoginSessionUserId as _, LoginSession,
+    GetLoginSessionRefreshedAt as _, GetLoginSessionUserId as _, GetLoginSessionVerifiedEmail as _,
+    LoginSession,
 };
 use connetto_schema::{login_provider_tokens, login_sessions};
 use diesel::pg::{Pg, data_types::PgInterval};
@@ -56,6 +57,8 @@ pub struct SessionRecord {
     pub created_at: SystemTime,
     /// When the session last refreshed.
     pub refreshed_at: Option<SystemTime>,
+    /// The email the login's provider verified, `None` when it gave none.
+    pub verified_email: Option<String>,
 }
 
 pub(super) type SessionRow = <LoginSession as Queryable<login_sessions::SqlType, Pg>>::Row;
@@ -188,5 +191,6 @@ pub(super) fn record(session: &LoginSession) -> QueryResult<SessionRecord> {
         issuer: session.issuer().clone(),
         created_at: instant(*session.created_at())?,
         refreshed_at: session.refreshed_at().map(instant).transpose()?,
+        verified_email: session.verified_email().clone(),
     })
 }

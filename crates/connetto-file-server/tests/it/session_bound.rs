@@ -153,6 +153,47 @@ async fn a_read_ticket_ends_with_its_login_session() {
     );
 }
 
+/// A ticket binds the verified email its caller's login kept, so a file policy
+/// reading `app.verified_email` serves the caller it names and no other, and
+/// a ticket carrying no email binds `''`.
+#[tokio::test]
+async fn a_ticket_binds_its_callers_email() {
+    use diesel_async::RunQueryDsl as _;
+
+    let pg = Pg::start_rls_only().await;
+    let dir = tempfile::TempDir::new().expect("a temp dir");
+    let file_id = committed_for_alice(&pg, &dir).await;
+    let mut admin = connect_admin(&pg.url_admin).await;
+    // DDL, which the typed DSL cannot express.
+    diesel::sql_query(
+        "CREATE POLICY test_metadata_email ON test_file_metadata AS RESTRICTIVE FOR SELECT \
+         USING (current_setting('app.verified_email', true) = 'Alice@Example.com')",
+    )
+    .execute(&mut admin)
+    .await
+    .expect("the email policy");
+    let (app, signer) =
+        build_router_with_sessions(&pg, fs_store(&dir), Arc::new(Sessions::default())).await;
+    let status = |email: Option<&str>| {
+        let caller = identified("alice").with_verified_email(email.map(str::to_owned));
+        let request = read(&file_id, &ticket(&signer, &file_id, Verb::Read, caller));
+        let app = app.clone();
+        async move { send(&app, request).await.status() }
+    };
+
+    assert_eq!(status(Some("Alice@Example.com")).await, StatusCode::OK);
+    assert_eq!(
+        status(Some("mallory@example.com")).await,
+        StatusCode::NOT_FOUND,
+        "another email reads like an invisible file"
+    );
+    assert_eq!(
+        status(None).await,
+        StatusCode::NOT_FOUND,
+        "a ticket without an email binds none"
+    );
+}
+
 #[tokio::test]
 async fn a_ticket_minted_with_no_login_is_never_asked_about() {
     let subject = crate::fixture::share_link(1);

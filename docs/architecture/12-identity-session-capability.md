@@ -28,7 +28,7 @@ A connection that lost its in-memory write counter repairs it from the frontier 
 
 ### Identity
 
-An identity is optional. `Principal` carries it or does not, alongside whatever capabilities resolved. An identity carries a user id and nothing else. It is the only thing that binds the Postgres setting the read and write paths use, and the only thing that names a durable local replica. Tenant isolation and roles live in the authorization model, not in the identity, and [08-authorization.md](08-authorization.md) owns how the model carries them. An attribute rule that needs a claim takes it as a per-question argument naming the attribute, rather than as a bag carried for the life of every session.
+An identity is optional. `Principal` carries it or does not, alongside whatever capabilities resolved. An identity carries a user id and the verified email its session's login kept, if any. They are the only things that bind the identity settings the read and write paths use, `app.user_id` and `app.verified_email`, and the user id alone names a durable local replica. Tenant isolation and roles live in the authorization model, not in the identity, and [08-authorization.md](08-authorization.md) owns how the model carries them. An attribute rule that needs a claim takes it as a per-question argument naming the attribute, rather than as a bag carried for the life of every session.
 
 ### Capability
 

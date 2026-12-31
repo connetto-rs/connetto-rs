@@ -450,6 +450,8 @@ struct TokenResponse {
     access_token: String,
     user_id: rosetta_uuid::Uuid,
     session_expires_at: u64,
+    #[serde(default)]
+    verified_email: Option<String>,
 }
 
 /// A completed acquisition: the access token the worker sets on its handshake,
@@ -471,6 +473,9 @@ pub struct BrowserSession {
     pub user_id: rosetta_uuid::Uuid,
     /// Unix seconds when the local session lapses if never refreshed again.
     pub session_expires_at: u64,
+    /// The verified email the login kept, which the replica answers for
+    /// `app.verified_email`.
+    pub verified_email: Option<String>,
 }
 
 impl From<TokenResponse> for BrowserSession {
@@ -479,6 +484,7 @@ impl From<TokenResponse> for BrowserSession {
             access_token: response.access_token,
             user_id: response.user_id,
             session_expires_at: response.session_expires_at,
+            verified_email: response.verified_email,
         }
     }
 }

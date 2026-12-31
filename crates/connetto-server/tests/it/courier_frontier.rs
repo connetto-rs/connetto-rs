@@ -1533,6 +1533,113 @@ async fn a_couriered_entry_binds_the_authors_certificate_bot_list() {
     );
 }
 
+/// Make each `notes` insert record the verified email its write ran under.
+async fn stamp_verified_email(fixture: &Fixture) {
+    fixture
+        .setup(&[
+            "CREATE OR REPLACE FUNCTION stamp_verified_email() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN NEW.body := current_setting('app.verified_email', true); RETURN NEW; END $$",
+            "CREATE TRIGGER stamp_verified_email BEFORE INSERT ON notes \
+             FOR EACH ROW EXECUTE FUNCTION stamp_verified_email()",
+        ])
+        .await;
+}
+
+/// A couriered entry runs under the email of its author's newest live
+/// session, never the courier's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_couriered_entry_binds_the_authors_newest_session_email() {
+    let fixture = Fixture::acquire().await;
+    seed_notes(&fixture).await;
+    stamp_verified_email(&fixture).await;
+    let store = Enrolments::new(&fixture).await;
+    let (key, key_id) = store.enrol("alice", tomorrow()).await;
+    let alice = connetto_test_harness::ids::user("alice");
+    let bob = connetto_test_harness::ids::user("bob");
+    for (user, email) in [
+        (&alice, "alice@old.example"),
+        (&alice, "Alice@New.example"),
+        (&bob, "bob@example.com"),
+    ] {
+        connetto_test_harness::live_session_with_email_on(
+            fixture.admin(),
+            user,
+            SessionId::from_uuid(uuid::Uuid::new_v4()),
+            Some(email),
+        )
+        .await;
+    }
+    let (_captured, manager) = courier_manager(&fixture, &store);
+
+    let range = chain(vec![plain(insert_changeset(2, "unstamped", "t1"))]);
+    assert_eq!(
+        entries(deliver(&manager, &key, key_id, &range, 1).await),
+        vec![applied(1)]
+    );
+    assert_eq!(
+        notes(fixture.admin()).await,
+        vec![note(1, "hello", "t0"), note(2, "Alice@New.example", "t1")]
+    );
+}
+
+/// A couriered entry binds no email from a session that ended, revoked or
+/// past its idle deadline, when the author's newest live session kept none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_couriered_entry_binds_no_email_of_an_ended_session() {
+    use connetto_schema::login_sessions;
+
+    let fixture = Fixture::acquire().await;
+    seed_notes(&fixture).await;
+    stamp_verified_email(&fixture).await;
+    let store = Enrolments::new(&fixture).await;
+    let (key, key_id) = store.enrol("alice", tomorrow()).await;
+    let alice = connetto_test_harness::ids::user("alice");
+    let revoked = SessionId::from_uuid(uuid::Uuid::new_v4());
+    let lapsed = SessionId::from_uuid(uuid::Uuid::new_v4());
+    for (session, email) in [
+        (revoked, "alice@revoked.example"),
+        (lapsed, "alice@lapsed.example"),
+    ] {
+        connetto_test_harness::live_session_with_email_on(
+            fixture.admin(),
+            &alice,
+            session,
+            Some(email),
+        )
+        .await;
+    }
+    let now = rosetta_utc::TimestampUTC::now();
+    let mut conn = fixture.admin().get().await.expect("admin connection");
+    diesel::update(
+        login_sessions::table
+            .filter(login_sessions::id.eq(rosetta_uuid::Uuid::from(*revoked.as_uuid()))),
+    )
+    .set(login_sessions::revoked_at.eq(Some(now)))
+    .execute(&mut *conn)
+    .await
+    .expect("revoke the session");
+    diesel::update(
+        login_sessions::table
+            .filter(login_sessions::id.eq(rosetta_uuid::Uuid::from(*lapsed.as_uuid()))),
+    )
+    .set(login_sessions::idle_deadline.eq(now))
+    .execute(&mut *conn)
+    .await
+    .expect("lapse the session");
+    drop(conn);
+    let (_captured, manager) = courier_manager(&fixture, &store);
+
+    let range = chain(vec![plain(insert_changeset(2, "unstamped", "t1"))]);
+    assert_eq!(
+        entries(deliver(&manager, &key, key_id, &range, 1).await),
+        vec![applied(1)]
+    );
+    assert_eq!(
+        notes(fixture.admin()).await,
+        vec![note(1, "hello", "t0"), note(2, "", "t1")]
+    );
+}
+
 /// The range stops at the first row the courier holds no body for, and at a
 /// row whose original is a number writer, whose secret only that writer
 /// holds, answering it `NotCouriered` and settling nothing past it.

@@ -203,6 +203,8 @@ pub struct TokenResponse {
     /// Unix-seconds instant the local session lapses without a further
     /// refresh, for the client's proactive unsynced-data warning.
     pub session_expires_at: u64,
+    /// The verified email the session's login kept, `null` when it kept none.
+    pub verified_email: Option<String>,
 }
 
 impl From<TokenPair> for TokenResponse {
@@ -213,6 +215,7 @@ impl From<TokenPair> for TokenResponse {
             expires_in: pair.expires_in_secs,
             user_id: pair.user_id,
             session_expires_at: pair.session_expires_at_secs,
+            verified_email: pair.verified_email,
         }
     }
 }
@@ -551,6 +554,7 @@ async fn callback<D: ConnettoSchema>(
                 expires_in_secs: pair.expires_in_secs,
                 user_id: pair.user_id,
                 session_expires_at_secs: pair.session_expires_at_secs,
+                verified_email: pair.verified_email,
                 code_challenge,
             });
             let state_param = pending.client_state.unwrap_or_default();
@@ -603,6 +607,7 @@ async fn token<D: ConnettoSchema>(
             expires_in: issued.expires_in_secs,
             user_id: issued.user_id,
             session_expires_at: issued.session_expires_at_secs,
+            verified_email: issued.verified_email,
         }),
     ))
 }
@@ -682,6 +687,7 @@ async fn refresh<D: ConnettoSchema>(
                 expires_in: pair.expires_in_secs,
                 user_id: pair.user_id,
                 session_expires_at: pair.session_expires_at_secs,
+                verified_email: pair.verified_email,
             }),
         ));
     }

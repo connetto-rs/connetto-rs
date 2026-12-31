@@ -82,6 +82,9 @@ pub struct TabIdentity {
     pub caller: Option<rosetta_uuid::Uuid>,
     /// The held links encoded for the replica's caller binding.
     pub link_ids: Option<String>,
+    /// The verified email the worker's replica answers, `None` when its
+    /// login kept none.
+    pub verified_email: Option<String>,
 }
 
 use super::{

@@ -1209,6 +1209,11 @@ pub(crate) struct ClientConfig {
     /// does. Fixed for the life of the connection, because a replica belongs
     /// to the identity it was named from.
     caller: Option<(String, Option<rosetta_uuid::Uuid>)>,
+    /// The verified email the replica answers for `app.verified_email`. A
+    /// build names the one its login named, which the open keeps in
+    /// `_connetto_meta`, and the open connection holds the kept one, or the
+    /// worker's on a relay tab.
+    verified_email: Option<String>,
     /// Held links and the grants proving possession.
     links: Option<LinkSource>,
     /// The local tuning levers, the trim pass, the resting cap, the residual
@@ -1292,6 +1297,7 @@ impl ClientConfig {
             policy_tables: PolicyTables::default(),
             unrecorded_tables: HashSet::new(),
             caller: None,
+            verified_email: None,
             links: None,
             tuning: SyncTuning::default(),
             custody: Custody::Unverified(NoGate::Unsupported),
@@ -1371,6 +1377,14 @@ impl ClientConfig {
         identity: Option<rosetta_uuid::Uuid>,
     ) -> Self {
         self.caller = Some((function.into(), identity));
+        self
+    }
+
+    /// Keep `email`, the verified email a login named, as the one the replica
+    /// answers for `app.verified_email`. `None` keeps the one already kept.
+    #[must_use]
+    pub(crate) fn with_verified_email(mut self, email: Option<String>) -> Self {
+        self.verified_email = email;
         self
     }
 
@@ -2673,7 +2687,8 @@ fn count_ops(changeset: &[u8]) -> u32 {
 
 /// DDL for the replica-local metadata, written only under capture suspension.
 const META_DDL: &str = "CREATE TABLE IF NOT EXISTS _connetto_meta \
-    (id INTEGER PRIMARY KEY CHECK (id = 1), cursor BLOB NOT NULL, cursor_subjects BLOB); \
+    (id INTEGER PRIMARY KEY CHECK (id = 1), cursor BLOB NOT NULL, cursor_subjects BLOB, \
+     verified_email TEXT); \
     CREATE TABLE IF NOT EXISTS _connetto_writers \
     (id TEXT NOT NULL PRIMARY KEY, next_seq INTEGER NOT NULL, head BLOB NOT NULL, secret BLOB); \
     CREATE TABLE IF NOT EXISTS _connetto_pending \
@@ -2910,6 +2925,20 @@ pub(crate) fn register_bot_list(
         move || list.clone(),
     )
     .map_err(|e| ClientError::Session(format!("registering the bot list function: {e}")))
+}
+
+/// Register the function a translated policy calls for the verified email of
+/// the replica's login, answering `NULL` for a login that kept none.
+pub(crate) fn register_verified_email(
+    db: &mut SqliteConnection,
+    email: Option<String>,
+) -> Result<(), ClientError> {
+    db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _, _>(
+        connetto_core::VERIFIED_EMAIL_FUNCTION,
+        SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
+        move || email.clone(),
+    )
+    .map_err(|e| ClientError::Session(format!("registering the verified email function: {e}")))
 }
 
 /// Register the replica function of each of [`connetto_core::UNBOUND_SETTINGS`],
@@ -3502,6 +3531,7 @@ fn land_peer_entry(
         cx.author.bot_list.as_deref(),
         cx.config.caller.as_ref(),
         subjects,
+        cx.config.verified_email.as_deref(),
     )?;
     let mut refusal = None;
     let tx = store_transaction::<_, ClientError>(bound.db, cx.config, |db| {
@@ -4248,6 +4278,7 @@ mod cursor_metadata {
             id -> Integer,
             cursor -> Binary,
             cursor_subjects -> Nullable<Binary>,
+            verified_email -> Nullable<Text>,
         }
     }
 }
@@ -4278,6 +4309,35 @@ fn persist_cursor_and_subjects(
         .execute(db)
         .map_err(|_| ClientError::Protocol("durable cursor write".into()))?;
     Ok(())
+}
+
+/// Keep `email` as the verified email the replica answers, leaving the cursor
+/// a row already holds and an empty cursor, which reads as none, otherwise.
+fn persist_verified_email(db: &mut SqliteConnection, email: &str) -> Result<(), ClientError> {
+    diesel::insert_into(_connetto_meta::table)
+        .values((
+            _connetto_meta::id.eq(1),
+            _connetto_meta::cursor.eq(&[][..]),
+            _connetto_meta::verified_email.eq(email),
+        ))
+        .on_conflict(_connetto_meta::id)
+        .do_update()
+        .set(_connetto_meta::verified_email.eq(email))
+        .execute(db)
+        .map_err(|_| ClientError::Protocol("durable verified email write".into()))?;
+    Ok(())
+}
+
+/// The verified email the replica keeps, `None` when no login named one.
+fn load_verified_email(db: &mut SqliteConnection) -> Result<Option<String>, ClientError> {
+    use diesel::OptionalExtension as _;
+    _connetto_meta::table
+        .find(1)
+        .select(_connetto_meta::verified_email)
+        .first::<Option<String>>(db)
+        .optional()
+        .map(Option::flatten)
+        .map_err(|_| ClientError::Protocol("durable verified email read".into()))
 }
 
 /// The cursor the server had when the last applied patch arrived, with the
@@ -6203,6 +6263,7 @@ fn install_replica_metadata(
     subscriptions::install(db)?;
     let added = [
         "ALTER TABLE _connetto_meta ADD COLUMN cursor_subjects BLOB",
+        "ALTER TABLE _connetto_meta ADD COLUMN verified_email TEXT",
         "ALTER TABLE _connetto_pending ADD COLUMN major INTEGER",
         "ALTER TABLE _connetto_outbox ADD COLUMN marked INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE _connetto_outbox ADD COLUMN overlay INTEGER NOT NULL DEFAULT 0",
@@ -6473,9 +6534,15 @@ where
         // A person carries the wildcard, and a bot login reads its list here (R99).
         register_bot_list(&mut db, Some(connetto_core::BOT_LIST_WILDCARD.to_owned()))?;
         register_unbound_settings(&mut db)?;
+        register_verified_email(&mut db, None)?;
         let role = config.role_of(config.kind);
         connetto_core::schema::register_acting_role(&mut db, role.as_deref())?;
         let (prior, reset_resume) = install_replica_schema(&mut db, replica, boot, config)?;
+        if let Some(email) = &config.verified_email {
+            persist_verified_email(&mut db, email)?;
+        }
+        let verified_email = load_verified_email(&mut db)?;
+        register_verified_email(&mut db, verified_email.clone())?;
         let resume = if reset_resume { None } else { resume };
         // An explicit resume cursor wins. Otherwise the replica remembers
         // its own resume point, so reopening a persisted replica (a file, an
@@ -6623,7 +6690,7 @@ where
             },
             keepalive_armed: 0,
             next_probe_nonce: 1,
-            config: config.clone(),
+            config: config.clone().with_verified_email(verified_email),
             token_source: None,
             local_tables: HashSet::new(),
             hidden_tables: HashSet::new(),
@@ -11319,6 +11386,7 @@ where
         Ok(TabIdentity {
             caller,
             link_ids: subjects,
+            verified_email: self.config.verified_email.clone(),
         })
     }
 
@@ -11687,6 +11755,7 @@ where
             requester.bot_list.as_deref(),
             Some(caller),
             subjects.as_ref(),
+            self.config.verified_email.as_deref(),
         )?;
         replay::view_shows(bound.db, table, backing.schema, column, value)
     }
@@ -13765,9 +13834,9 @@ where
         named
     }
 
-    /// Answer the caller and subjects functions with a relay's worker's
-    /// values, and mark every table changed so each live query re-reads
-    /// through the views they filter.
+    /// Answer the caller, subjects and verified email functions with a
+    /// relay's worker's values, and mark every table changed so each live
+    /// query re-reads through the views they filter.
     fn adopt_relay_identity(&mut self, identity: TabIdentity) -> Result<(), ClientError> {
         register_caller(
             &mut self.db,
@@ -13775,6 +13844,8 @@ where
             identity.caller,
         )?;
         register_link_ids(&mut self.db, LINK_IDS_FUNCTION, identity.link_ids)?;
+        register_verified_email(&mut self.db, identity.verified_email.clone())?;
+        self.config.verified_email = identity.verified_email;
         let tables: Vec<String> = sqlite_catalog::table
             .select(sqlite_catalog::name)
             .filter(sqlite_catalog::kind.eq_any(["table", "view"]))
