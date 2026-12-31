@@ -8,10 +8,35 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use connetto_client::{
-    AccountChoice, Auth, BrowserOpener, ClientEvent, Keyring, KeyringAuth, KeyringKeyStore,
-    NativeClient, NativeClientBuilder, NativeDurable, NativeTransport, SyncSchema,
+    AccountChoice, Auth, BrowserOpener, ClientBuilder, ClientEvent, Keyring, KeyringAuth,
+    KeyringKeyStore, NativeClient, NativeClientBuilder, NativeDurable, NativeTransport, SyncSchema,
+    SyncTuning,
 };
 use connetto_core::device_cert::DeviceCertificate;
+use connetto_server::WebSocketTransport;
+use tokio::net::TcpStream;
+
+/// A client of the server at `address` over a plain websocket, not connected
+/// yet, whose subscriptions drop their rows as soon as they close.
+#[must_use]
+pub fn socket_client(
+    schema: SyncSchema,
+    address: String,
+) -> ClientBuilder<WebSocketTransport<TcpStream>> {
+    let dial = move || {
+        let address = address.clone();
+        async move {
+            let socket = TcpStream::connect(&address)
+                .await
+                .map_err(|failure| failure.to_string())?;
+            WebSocketTransport::connect(&format!("ws://{address}/sync"), socket)
+                .await
+                .map_err(|failure| failure.to_string())
+        }
+    };
+    ClientBuilder::new(schema, dial)
+        .with_tuning(SyncTuning::default().with_watch_grace(Duration::ZERO))
+}
 
 /// A fresh-login keyring sign-in as `subject` under the provider named by
 /// `provider`, the services named by `app_id`.

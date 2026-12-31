@@ -8,8 +8,7 @@ use std::path::Path;
 
 use connetto_client::{
     ClientBuilder, ClientError, ClientEvent, ConnettoClient, DataDir, Grant, HeldCredential,
-    Lifetime, LiveQuery, LiveSpec, MemoryKeyStore, MemoryRefreshStore, SyncSchema, SyncTuning,
-    Watchable,
+    Lifetime, LiveQuery, LiveSpec, MemoryKeyStore, MemoryRefreshStore, SyncSchema, Watchable,
 };
 use connetto_core::messages::MutationRejectReason;
 use connetto_core::traits::{MaybeSend, ReplicaKeyStore as _, Transport};
@@ -581,20 +580,7 @@ impl InvitationServer {
     /// A client of the server, not connected yet.
     #[must_use]
     pub fn builder(&self) -> ClientBuilder<Socket> {
-        let address = self.address.clone();
-        let dial = move || {
-            let address = address.clone();
-            async move {
-                let socket = TcpStream::connect(&address)
-                    .await
-                    .map_err(|failure| failure.to_string())?;
-                WebSocketTransport::connect(&format!("ws://{address}/sync"), socket)
-                    .await
-                    .map_err(|failure| failure.to_string())
-            }
-        };
-        ClientBuilder::new(self.schema.clone(), dial)
-            .with_tuning(SyncTuning::default().with_watch_grace(Duration::ZERO))
+        crate::native_client::socket_client(self.schema.clone(), self.address.clone())
     }
 
     /// A connected client holding `login`'s credential over an in-memory

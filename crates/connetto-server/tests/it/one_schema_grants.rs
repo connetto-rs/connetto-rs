@@ -4,16 +4,15 @@
 //! Each test starts a server and clients of two kinds on one artifact, so
 //! what the server sends lands in the schema both kinds share.
 
-use core::time::Duration;
-
 use connetto_client::{
     ClientBuilder, ClientError, ClientEvent, ConnettoClient, Grant, HeldCredential, Lifetime,
-    LiveQuery, LiveSpec, SyncSchema, SyncTuning, Watchable,
+    LiveQuery, LiveSpec, SyncSchema, Watchable,
 };
 use connetto_core::messages::MutationRejectReason;
 use connetto_core::traits::{MaybeSend, Transport};
 use connetto_core::{CallerKind, KindRoles};
 use connetto_server::WebSocketTransport;
+use connetto_test_harness::native_client::socket_client;
 use connetto_test_harness::server_fixture::{PG_DDL, PG_SERIAL, exec, orders, reset_fixture};
 use connetto_test_harness::{FIXTURE_READER, FIXTURE_ROLES, Fixture, provision_cap_policies};
 use diesel::{ExpressionMethods as _, QueryDsl as _, RunQueryDsl as _};
@@ -177,20 +176,7 @@ impl Deployment {
 
     /// An anonymous client of the server, not connected yet.
     fn builder(&self) -> ClientBuilder<Socket> {
-        let address = self.server.address().to_owned();
-        let dial = move || {
-            let address = address.clone();
-            async move {
-                let socket = TcpStream::connect(&address)
-                    .await
-                    .map_err(|failure| failure.to_string())?;
-                WebSocketTransport::connect(&format!("ws://{address}/sync"), socket)
-                    .await
-                    .map_err(|failure| failure.to_string())
-            }
-        };
-        ClientBuilder::new(self.schema.clone(), dial)
-            .with_tuning(SyncTuning::default().with_watch_grace(Duration::ZERO))
+        socket_client(self.schema.clone(), self.server.address().to_owned())
     }
 
     fn credential(&self) -> HeldCredential {
