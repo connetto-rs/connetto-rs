@@ -10281,6 +10281,11 @@ where
             // A live enrolment that never bound takes its row at frontier 0.
             None => self.courier_writer(author).await?,
         };
+        let verified_email = self
+            .target
+            .newest_session_email(&author.user)
+            .await
+            .map_err(|err| SessionError::WriteTarget(err.detail()))?;
         let session = SessionId::from_uuid(Uuid::new_v4());
         let mut principal = Principal::unidentified(session);
         principal
@@ -10288,6 +10293,7 @@ where
                 context: AuthContext::new(author.user),
                 session_id: session,
                 bot_list: crate::courier::author_bot_list(author.bot_list.as_deref()),
+                verified_email,
             }))
             .expect("one identity settles one run");
         Ok(Applier {

@@ -437,6 +437,7 @@ impl TokenAuthority {
                     },
                     session_id: claims.sid,
                     bot_list: None,
+                    verified_email: None,
                 }),
                 expires_at: Some(claims.exp),
             },

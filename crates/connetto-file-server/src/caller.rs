@@ -36,14 +36,15 @@ impl Default for CallerSettings {
     }
 }
 
-/// Bind all three values of `caller` for the rest of the transaction.
+/// Bind all four values of `caller` for the rest of the transaction.
 ///
 /// A value the caller does not hold takes `''` when the deployment declared it
 /// may be unset, and the absent marker otherwise, which no row can carry, so
 /// a comparison against it is false. Leaving it unbound instead would read as
 /// `''` to the next caller on a pooled connection, because Postgres keeps the
 /// placeholder for the life of the session once anything has bound it. The
-/// bot list is always held, the wildcard for a caller holding no login.
+/// bot list is always held, the wildcard for a caller holding no login, and
+/// the verified email binds `''` for a caller whose ticket carries none.
 pub(crate) async fn bind_caller(
     conn: &mut AsyncPgConnection,
     settings: &CallerSettings,
@@ -59,8 +60,13 @@ pub(crate) async fn bind_caller(
         functions::set_config(&settings.user, user, true),
         functions::set_config(DEFAULT_LINK_IDS_SETTING, link_ids.as_str(), true),
         functions::set_config(connetto_core::BOT_LIST_SETTING, caller.bot_list(), true),
+        functions::set_config(
+            connetto_core::VERIFIED_EMAIL_SETTING,
+            caller.verified_email_binding(),
+            true,
+        ),
     ))
-    .get_result::<(String, String, String)>(conn)
+    .get_result::<(String, String, String, String)>(conn)
     .await
     .map(drop)
 }

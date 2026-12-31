@@ -47,7 +47,8 @@ pub use schema::{
     HelperFunction, INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING, LINK_IDS_FUNCTION,
     LINK_IDS_SETTING, MAJOR_DIRECTIVE, Major, MajorError, ReplicaCopy, SchemaBundle, SchemaVersion,
     SharedLayout, SharedOverlay, TierBoundary, TierHistory, TierHistoryError, UNBOUND_SETTINGS,
-    UUID_FUNCTION, VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION, schema_hash,
+    UUID_FUNCTION, VERIFIED_EMAIL_FUNCTION, VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
+    schema_hash,
 };
 pub use session_id::{SessionId, SessionIdParseError};
 pub use sql::quote_ident;

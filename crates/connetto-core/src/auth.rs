@@ -132,6 +132,20 @@ impl CallerKind {
     }
 }
 
+/// The value [`crate::schema::VERIFIED_EMAIL_SETTING`] binds for a caller of
+/// `kind` whose login kept `email`, `''` for any kind other than a signed-in
+/// user and for a login that kept none.
+#[must_use]
+pub fn verified_email_binding(kind: CallerKind, email: Option<&str>) -> &str {
+    match kind {
+        CallerKind::Authenticated => email.unwrap_or_default(),
+        CallerKind::Anon
+        | CallerKind::BotInstallation
+        | CallerKind::Bot
+        | CallerKind::Delegated => "",
+    }
+}
+
 /// The kind by the name its default role carries.
 impl core::fmt::Display for CallerKind {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -231,6 +245,8 @@ pub struct VerifiedSession {
     pub session_id: crate::SessionId,
     /// The bot list the login bound, when it resolved one.
     pub bot_list: Option<crate::bots::BotList>,
+    /// The email the login's provider verified, `None` when it gave none.
+    pub verified_email: Option<String>,
 }
 
 /// The share link a capability grant names.
@@ -289,6 +305,7 @@ pub struct Principal {
     identity: Option<AuthContext>,
     capabilities: Vec<CapabilitySubject>,
     bot_list: Option<crate::bots::BotList>,
+    verified_email: Option<String>,
 }
 
 impl Principal {
@@ -304,6 +321,7 @@ impl Principal {
             identity: None,
             capabilities: Vec::new(),
             bot_list: None,
+            verified_email: None,
         }
     }
 
@@ -328,11 +346,13 @@ impl Principal {
                 self.identity = Some(session.context);
                 self.session_id = session.session_id;
                 self.bot_list = session.bot_list;
+                self.verified_email = session.verified_email;
                 Ok(())
             }
             Subject::Identity(_) => {
                 self.identity = None;
                 self.bot_list = None;
+                self.verified_email = None;
                 Err(AmbiguousIdentity)
             }
         }
@@ -357,6 +377,7 @@ impl Principal {
             identity: self.identity.clone(),
             capabilities: held,
             bot_list: self.bot_list.clone(),
+            verified_email: self.verified_email.clone(),
         }
     }
 
@@ -392,6 +413,12 @@ impl Principal {
     #[must_use]
     pub fn bot_list(&self) -> Option<&crate::bots::BotList> {
         self.bot_list.as_ref()
+    }
+
+    /// The email the login's provider verified, when a login resolved one.
+    #[must_use]
+    pub fn verified_email(&self) -> Option<&str> {
+        self.verified_email.as_deref()
     }
 
     /// The subjects whose capability grants resolved, in no meaningful order.
@@ -433,6 +460,7 @@ pub struct ContentCaller {
     session: Option<SessionId>,
     links: Vec<ShareLinkKey>,
     bot_list: String,
+    verified_email: Option<String>,
 }
 
 impl ContentCaller {
@@ -460,7 +488,23 @@ impl ContentCaller {
                 links
             },
             bot_list,
+            verified_email: None,
         }
+    }
+
+    /// The same caller, its login having kept `verified_email`.
+    #[must_use]
+    pub fn with_verified_email(mut self, verified_email: Option<String>) -> Self {
+        self.verified_email = verified_email;
+        self
+    }
+
+    /// The value the caller's connection binds into
+    /// [`crate::schema::VERIFIED_EMAIL_SETTING`], as
+    /// [`verified_email_binding`] answers it for the caller's kind.
+    #[must_use]
+    pub fn verified_email_binding(&self) -> &str {
+        verified_email_binding(self.kind(), self.verified_email.as_deref())
     }
 
     /// The identity, when a login grant resolved.
@@ -531,6 +575,7 @@ impl Default for ContentCaller {
             session: None,
             links: Vec::new(),
             bot_list: crate::BOT_LIST_WILDCARD.to_owned(),
+            verified_email: None,
         }
     }
 }
@@ -604,6 +649,7 @@ mod tests {
             context: AuthContext::new(user(name)),
             session_id: handle(byte),
             bot_list: None,
+            verified_email: None,
         })
     }
 
@@ -686,6 +732,7 @@ mod tests {
                 context: AuthContext::new(user("bot-a")),
                 session_id: handle(2),
                 bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)])),
+                verified_email: None,
             }))
             .unwrap();
         principal
@@ -743,6 +790,7 @@ mod tests {
                     ("t".to_owned(), Verb::Read),
                     ("t".to_owned(), Verb::Insert),
                 ])),
+                verified_email: None,
             }))
             .unwrap();
         assert_eq!(
@@ -762,6 +810,7 @@ mod tests {
                 context: AuthContext::new(user("bot-a")),
                 session_id: handle(6),
                 bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)])),
+                verified_email: None,
             }))
             .unwrap();
         assert!(ambiguous.accept(login(7, "bob")).is_err());

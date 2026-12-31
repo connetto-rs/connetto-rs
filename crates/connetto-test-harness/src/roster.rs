@@ -300,6 +300,7 @@ mod tests {
                 context: AuthContext::new(crate::ids::user(user)),
                 session_id: SessionId::from_token_hash(user),
                 bot_list: None,
+                verified_email: None,
             }))
             .expect("one identity");
         WatcherContext::default().watcher(Arc::new(principal))

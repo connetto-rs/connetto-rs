@@ -8,7 +8,7 @@ use connetto_core::auth::{
     ContentCaller, DEFAULT_LINK_IDS_SETTING, DEFAULT_USER_SETTING, Principal, ShareLinkKey,
     UnsetSettings,
 };
-use connetto_core::{KindRoles, SessionId};
+use connetto_core::{KindRoles, SessionId, VERIFIED_EMAIL_SETTING};
 use diesel::prelude::*;
 use diesel::sql_types::{Bool, Text};
 use diesel_async::pooled_connection::bb8::Pool;
@@ -44,7 +44,7 @@ pub(crate) async fn bind_writer(
     .map(drop)
 }
 
-/// Render the caller's identity, session, links and bot list.
+/// Render the caller's identity, session, links, bot list and verified email.
 pub(crate) fn rendered_caller(caller: &Principal) -> ContentCaller {
     ContentCaller::new(
         caller.identity().map(|identity| identity.user_id),
@@ -52,6 +52,7 @@ pub(crate) fn rendered_caller(caller: &Principal) -> ContentCaller {
         caller.capabilities().iter().map(|subject| *subject.key()),
         bot_list_for(caller),
     )
+    .with_verified_email(caller.verified_email().map(str::to_owned))
 }
 
 /// The session of the login the caller's identity came from, the one the auth
@@ -200,19 +201,25 @@ impl CallerBinding {
             settings: [
                 (self.settings.user.to_string(), user),
                 (DEFAULT_LINK_IDS_SETTING.to_owned(), subjects),
+                (
+                    VERIFIED_EMAIL_SETTING.to_owned(),
+                    self.caller.verified_email_binding().to_owned(),
+                ),
                 (connetto_core::BOT_LIST_SETTING.to_owned(), self.bot_list),
             ]
             .into(),
         }
     }
 
-    /// Bind all three values and switch to the caller's kind role for the
+    /// Bind all four values and switch to the caller's kind role for the
     /// rest of the transaction, in one statement.
     ///
     /// All the settings are always bound. A half the caller does not hold
     /// takes `''` when the deployment declared it may be unset, and the
     /// absent marker otherwise. The bot list is the one value
-    /// [`bot_list_for`] reads for the caller. Leaving one unbound would read
+    /// [`bot_list_for`] reads for the caller, and the verified email the one
+    /// [`ContentCaller::verified_email_binding`] answers, `''` for a caller
+    /// without one. Leaving one unbound would read
     /// as `''` to the next caller on a pooled connection, which a policy not
     /// declared to expect it must never see. The role is set as `SET LOCAL
     /// ROLE` sets it, so PostgreSQL holds every later statement to the kind's
@@ -221,9 +228,11 @@ impl CallerBinding {
     pub(crate) async fn apply(self, conn: &mut AsyncPgConnection) -> diesel::QueryResult<()> {
         let (user, subjects) = self.values();
         let role = self.role().to_owned();
+        let email = self.caller.verified_email_binding().to_owned();
         diesel::select((
             set_config(self.settings.user.to_string(), user, true),
             set_config(DEFAULT_LINK_IDS_SETTING, subjects, true),
+            set_config(VERIFIED_EMAIL_SETTING, email, true),
             set_config(connetto_core::BOT_LIST_SETTING, self.bot_list, true),
             set_config("role", role, true),
         ))
@@ -246,6 +255,7 @@ impl CallerBinding {
         [
             (&*self.settings.user, user.as_str()),
             (DEFAULT_LINK_IDS_SETTING, subjects.as_str()),
+            (VERIFIED_EMAIL_SETTING, self.caller.verified_email_binding()),
             (connetto_core::BOT_LIST_SETTING, self.bot_list.as_str()),
             ("role", self.role()),
         ]
@@ -670,6 +680,7 @@ mod tests {
                 context: AuthContext::new(connetto_test_harness::ids::user("key:k1")),
                 session_id: handle(5),
                 bot_list: None,
+                verified_email: None,
             }))
             .expect("one identity is accepted");
         assert_ne!(
@@ -705,6 +716,7 @@ mod tests {
                 ("t".to_owned(), Verb::Read),
                 ("t".to_owned(), Verb::Insert),
             ])),
+            verified_email: None,
         }))
         .expect("one identity is accepted");
         assert_eq!(
@@ -736,6 +748,7 @@ mod tests {
                 [
                     statement(DEFAULT_USER_SETTING, ""),
                     statement(DEFAULT_LINK_IDS_SETTING, subjects),
+                    statement(VERIFIED_EMAIL_SETTING, ""),
                     statement(
                         connetto_core::BOT_LIST_SETTING,
                         connetto_core::BOT_LIST_WILDCARD
@@ -744,6 +757,72 @@ mod tests {
                 ],
                 "{unset:?}"
             );
+        }
+    }
+
+    /// A signed-in caller's verified email is bound alike by the watcher's
+    /// request and by the statements the re-execution path runs, the
+    /// provider's text unchanged, and a login without one binds `''`.
+    #[test]
+    fn the_binding_carries_the_verified_email() {
+        use connetto_core::auth::{AuthContext, Subject, VerifiedSession};
+
+        let session = SessionId::from_uuid(uuid::Uuid::from_bytes([8; 16]));
+        let signed_in = |verified_email: Option<&str>| {
+            let mut caller = Principal::unidentified(session);
+            caller
+                .accept(Subject::Identity(VerifiedSession {
+                    context: AuthContext::new(connetto_test_harness::ids::user("ada")),
+                    session_id: session,
+                    bot_list: None,
+                    verified_email: verified_email.map(str::to_owned),
+                }))
+                .expect("one identity is accepted");
+            caller
+        };
+        for (email, bound) in [(Some("Ada@Example.com"), "Ada@Example.com"), (None, "")] {
+            let caller = signed_in(email);
+            let binding = CallerBinding::of(&caller, &BindingSettings::default());
+            let statement =
+                format!("SELECT set_config('{VERIFIED_EMAIL_SETTING}', '{bound}', true)");
+            assert!(binding.setup_statements().contains(&statement), "{email:?}");
+            assert_eq!(
+                binding
+                    .request()
+                    .settings
+                    .get(VERIFIED_EMAIL_SETTING)
+                    .map(String::as_str),
+                Some(bound),
+                "{email:?}"
+            );
+            assert_eq!(
+                rendered_caller(&caller).verified_email_binding(),
+                bound,
+                "a content ticket carries the same email, {email:?}"
+            );
+        }
+    }
+
+    /// Only a signed-in user binds an email. Every other kind binds `''`
+    /// even when handed one, so no bot, app or delegated agent reads as the
+    /// user it acts near.
+    #[test]
+    fn a_kind_other_than_authenticated_binds_no_email() {
+        use connetto_core::CallerKind;
+        use connetto_core::auth::verified_email_binding;
+
+        for kind in CallerKind::ALL {
+            let expected = if kind == CallerKind::Authenticated {
+                "ada@example.com"
+            } else {
+                ""
+            };
+            assert_eq!(
+                verified_email_binding(kind, Some("ada@example.com")),
+                expected,
+                "{kind}"
+            );
+            assert_eq!(verified_email_binding(kind, None), "", "{kind}");
         }
     }
 
@@ -763,6 +842,7 @@ mod tests {
                 context: AuthContext::new(connetto_test_harness::ids::user("alice")),
                 session_id: session,
                 bot_list: None,
+                verified_email: None,
             }))
             .expect("one identity is accepted");
         let renamed = KindRoles::defaults()

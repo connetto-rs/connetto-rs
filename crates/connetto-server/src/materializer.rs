@@ -4600,6 +4600,7 @@ fn test_request(identity: &str, bot_list: &str) -> Request {
             context: AuthContext::new(connetto_test_harness::ids::user(identity)),
             session_id: session,
             bot_list: None,
+            verified_email: None,
         }))
         .expect("the identity is accepted");
     let mut request = CallerBinding::of(

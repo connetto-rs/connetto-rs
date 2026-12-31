@@ -381,9 +381,12 @@ impl<D: ConnettoSchema> WakeStore for PgPushStore<D> {
                 return Ok(None);
             };
             let live = match state.run {
-                BindingRun::SignedIn => DbAuthStore::<D>::session_live_in(&mut connection, session)
-                    .await
-                    .map_err(|error| PushError(error.to_string()))?,
+                BindingRun::SignedIn => {
+                    DbAuthStore::<D>::session_liveness_in(&mut connection, session)
+                        .await
+                        .map_err(|error| PushError(error.to_string()))?
+                        .is_live()
+                }
                 BindingRun::Anonymous => true,
                 BindingRun::AnonymousLapsed => false,
             };

@@ -64,6 +64,7 @@ fn caller(identity: Option<&str>, links: &[ShareLinkKey]) -> Principal {
                 context: AuthContext::new(connetto_test_harness::ids::user(identity)),
                 session_id,
                 bot_list: None,
+                verified_email: None,
             }))
             .expect("one identity");
     }

@@ -27,7 +27,7 @@ use crate::authn::provider::{
 use crate::authn::schema::SessionRecord;
 
 use crate::authn::store::{
-    AuthStoreError, DbAuthStore, ResolvedIdentity, SessionOrigin, split_refresh,
+    AuthStoreError, DbAuthStore, Liveness, ResolvedIdentity, SessionOrigin, split_refresh,
 };
 use crate::authn::token::{TokenAuthority, TokenError};
 use crate::guard::RequestGuard;
@@ -688,15 +688,18 @@ where
                 // here would invent a liveness concept the design deliberately
                 // has not.
                 Subject::Identity(session) => {
-                    let live = self
+                    let liveness = self
                         .store
-                        .session_is_live(session.session_id)
+                        .session_liveness(session.session_id)
                         .await
                         .map_err(|err| GrantRefused::Invalid(err.to_string()))?;
-                    if !live {
+                    let Liveness::Live { verified_email } = liveness else {
                         return Err(GrantRefused::Revoked);
-                    }
-                    Subject::Identity(session)
+                    };
+                    Subject::Identity(VerifiedSession {
+                        verified_email,
+                        ..session
+                    })
                 }
                 subject @ Subject::Capability(_) => subject,
             };

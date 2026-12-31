@@ -83,12 +83,14 @@ const ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
      GRANT SELECT, INSERT, UPDATE, DELETE ON records, mod_notes, stamps, amounts, media \
        TO anon, authenticated;";
-/// A record is visible to its owner or a named share key, a note only when it
-/// is kind `visible`, which the owner-declared query overrides, and a stamp,
-/// an amount or a media row to its owner.
+/// A record is visible to its owner, to the verified email it names or to a
+/// named share key, a note only when it is kind `visible`, which the
+/// owner-declared query overrides, and a stamp, an amount or a media row to
+/// its owner.
 const POLICIES: &str = "ALTER TABLE records ENABLE ROW LEVEL SECURITY;\n\
      CREATE POLICY records_p ON records USING (\
          owner = current_setting('app.user_id', true) \
+         OR owner = NULLIF(current_setting('app.verified_email', true), '') \
          OR owner IN (SELECT id::text FROM authz.residual_read_resources('reader', true) \
              WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid));\n\
      ALTER TABLE mod_notes ENABLE ROW LEVEL SECURITY;\n\
@@ -724,6 +726,60 @@ async fn a_download_carries_only_the_rows_the_queries_reach() {
         }],
         "one download leaves one audit row"
     );
+}
+
+/// A download reads as the person's newest live session email, whichever
+/// session requested it, so a row a policy opens to that email is in it.
+#[tokio::test]
+async fn a_download_reads_as_the_persons_newest_session_email() {
+    #[derive(Debug, PartialEq, QueryableByName)]
+    struct IdRow {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        id: i32,
+    }
+
+    let _keyring = isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let pool = admin_pool(&fixture).await;
+    reset_portability_fixture(&pool, &fixture).await;
+    fixture.provision_auth_tables().await;
+    exec(
+        &pool,
+        "INSERT INTO records (id, owner, body) VALUES \
+         (20, 'Alice@New.example', 'opened to the newest email'), \
+         (21, 'alice@old.example', 'opened to an older email')",
+    )
+    .await;
+    let alice = connetto_test_harness::ids::user("alice");
+    let requesting = live_session(&pool, "alice").await;
+    for email in ["alice@old.example", "Alice@New.example"] {
+        connetto_test_harness::live_session_with_email_on(
+            &pool,
+            &alice,
+            SessionId::from_uuid(Uuid::new_v4()),
+            Some(email),
+        )
+        .await;
+    }
+
+    let (builder, _idp, _keys) = portability_builder(&fixture, record_list()).await;
+    let parts = builder.build().await.expect("the deployment assembles");
+    let mut sink = BytesSink::default();
+    parts
+        .handle
+        .download_data(alice, &DataRequester::Session(requesting), &mut sink)
+        .await
+        .expect("the download finishes");
+
+    let (data, _manifest) = unzip_rows(&sink.bytes);
+    let (mut db, _file) = archive_db(&data);
+    let rows: Vec<IdRow> = diesel::RunQueryDsl::load(
+        diesel::sql_query("SELECT id FROM records ORDER BY id"),
+        &mut db,
+    )
+    .expect("read the records");
+    assert_eq!(rows, vec![IdRow { id: 1 }, IdRow { id: 20 }]);
 }
 
 #[tokio::test]

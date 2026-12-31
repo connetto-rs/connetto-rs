@@ -1311,6 +1311,20 @@ pub async fn live_session_on(
     user: &rosetta_uuid::Uuid,
     session: connetto_core::SessionId,
 ) {
+    live_session_with_email_on(pool, user, session, None).await;
+}
+
+/// [`live_session_on`] whose login kept `verified_email`.
+///
+/// # Panics
+///
+/// Panics if the user or session cannot be created.
+pub async fn live_session_with_email_on(
+    pool: &Pool<AsyncPgConnection>,
+    user: &rosetta_uuid::Uuid,
+    session: connetto_core::SessionId,
+    verified_email: Option<&str>,
+) {
     {
         use connetto_schema::login_sessions;
         use diesel::ExpressionMethods as _;
@@ -1332,6 +1346,7 @@ pub async fn live_session_on(
                 login_sessions::absolute_deadline.eq(absolute_deadline),
                 login_sessions::provider.eq("test"),
                 login_sessions::issuer.eq("https://issuer.example"),
+                login_sessions::verified_email.eq(verified_email),
             ))
             .execute(&mut *connection)
             .await

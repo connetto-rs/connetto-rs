@@ -364,6 +364,7 @@ pub async fn seed_photo_share(fixture: &Fixture, keys: &KeyDir) -> Result<PhotoS
         context: AuthContext::new(owner),
         session_id,
         bot_list: None,
+        verified_email: None,
     }))?;
     let capability = issuer.issue(&principal, link, None).await?;
     Ok(PhotoShare {

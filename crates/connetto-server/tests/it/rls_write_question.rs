@@ -52,6 +52,7 @@ fn caller(identity: &str) -> Principal {
             context: AuthContext::new(connetto_test_harness::ids::user(identity)),
             session_id: SessionId::from_token_hash(identity),
             bot_list: None,
+            verified_email: None,
         }))
         .expect("one identity");
     principal

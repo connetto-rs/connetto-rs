@@ -2912,6 +2912,20 @@ pub(crate) fn register_bot_list(
     .map_err(|e| ClientError::Session(format!("registering the bot list function: {e}")))
 }
 
+/// Register the function a translated policy calls for the verified email of
+/// the replica's login, answering `NULL` for a login that kept none.
+pub(crate) fn register_verified_email(
+    db: &mut SqliteConnection,
+    email: Option<String>,
+) -> Result<(), ClientError> {
+    db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _, _>(
+        connetto_core::VERIFIED_EMAIL_FUNCTION,
+        SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
+        move || email.clone(),
+    )
+    .map_err(|e| ClientError::Session(format!("registering the verified email function: {e}")))
+}
+
 /// Register the replica function of each of [`connetto_core::UNBOUND_SETTINGS`],
 /// answering `NULL` as the server reads the setting no request binds, so a
 /// translated policy reading one reads it as unset on the replica too.
@@ -6440,6 +6454,7 @@ where
         // A person carries the wildcard, and a bot login reads its list here (R99).
         register_bot_list(&mut db, Some(connetto_core::BOT_LIST_WILDCARD.to_owned()))?;
         register_unbound_settings(&mut db)?;
+        register_verified_email(&mut db, None)?;
         let role = config.role_of(config.kind);
         connetto_core::schema::register_acting_role(&mut db, role.as_deref())?;
         let (prior, reset_resume) = install_replica_schema(&mut db, replica, boot, config)?;

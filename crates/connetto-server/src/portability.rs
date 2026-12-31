@@ -912,12 +912,22 @@ impl PortabilityState {
         session: Option<SessionId>,
         rows: mpsc::Sender<Batch>,
     ) -> Result<Read, DataRequestError> {
+        let verified_email = self
+            .owner
+            .get()
+            .await
+            .map_err(DataRequestError::Connection)?
+            .transaction::<_, diesel::result::Error, _>(async |connection| {
+                crate::authn::store::newest_session_email_in(connection, person).await
+            })
+            .await?;
         let session_id = session.unwrap_or_else(|| SessionId::from_uuid(uuid::Uuid::nil()));
         let mut caller = Principal::unidentified(session_id);
         let accepted = caller.accept(Subject::Identity(VerifiedSession {
             context: AuthContext::new(*person),
             session_id,
             bot_list: None,
+            verified_email,
         }));
         debug_assert!(
             accepted.is_ok(),

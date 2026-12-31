@@ -1116,6 +1116,7 @@ mod tests {
                 context: AuthContext::new(connetto_test_harness::ids::user("alice")),
                 session_id: session,
                 bot_list: None,
+                verified_email: None,
             }))
             .expect("one identity is accepted");
         assert_eq!(
