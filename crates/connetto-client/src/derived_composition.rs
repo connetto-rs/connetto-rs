@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, SqliteConnection};
 use diesel_sqlite_session::{ApplyFlags, ConflictAction, SqliteSessionExt};
@@ -67,36 +66,27 @@ pub(crate) struct PatchKeys {
 }
 
 impl PatchKeys {
-    /// The rows `patch` writes, each named by its stored table.
+    /// The rows `patch` writes, each named by its stored table. A parsed
+    /// patch holds one op per table and key.
     pub(crate) fn of(config: &ClientConfig, patch: &ParsedPatch) -> Self {
-        let mut rows = HashMap::new();
-        for row in patch.iter() {
-            let name = row.table().name();
-            let table = config
-                .policy_tables
-                .physical(name)
-                .unwrap_or(name)
-                .to_lowercase();
-            let effect = match &row {
-                sqlite_diff_rs::PatchsetOp::Update { entries, .. } => {
-                    Patched::Columns(entries.iter().map(|((), new)| new.is_some()).collect())
-                }
-                _ => Patched::Whole,
-            };
-            match rows.entry((table, key_text(&row.primary_key()))) {
-                Entry::Vacant(vacant) => {
-                    vacant.insert(effect);
-                }
-                Entry::Occupied(mut occupied) => match (occupied.get_mut(), effect) {
-                    (Patched::Columns(known), Patched::Columns(set)) => {
-                        for (known, set) in known.iter_mut().zip(set) {
-                            *known |= set;
-                        }
+        let rows = patch
+            .iter()
+            .map(|row| {
+                let name = row.table().name();
+                let table = config
+                    .policy_tables
+                    .physical(name)
+                    .unwrap_or(name)
+                    .to_lowercase();
+                let effect = match &row {
+                    sqlite_diff_rs::PatchsetOp::Update { entries, .. } => {
+                        Patched::Columns(entries.iter().map(|((), new)| new.is_some()).collect())
                     }
-                    (known, _) => *known = Patched::Whole,
-                },
-            }
-        }
+                    _ => Patched::Whole,
+                };
+                ((table, key_text(&row.primary_key())), effect)
+            })
+            .collect();
         Self { rows }
     }
 

@@ -543,6 +543,67 @@ async fn application_update_of_overlay_uploads_sparse_logical_change_until_its_o
 }
 
 #[tokio::test]
+async fn an_unsent_edit_of_a_derived_overlay_row_survives_a_settling_patch_and_the_earlier_end() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    let derived_sequence = derive(&mut connection).await;
+    diesel::update(effects::table.filter(effects::id.eq(10)))
+        .set(effects::label.eq("application"))
+        .execute(connection.conn())
+        .unwrap();
+    let edited = vec![
+        (10, "application".to_owned(), Some("stamped".to_owned())),
+        (31, "provisional".to_owned(), Some("stamped".to_owned())),
+    ];
+    assert_eq!(rows(&mut connection), edited);
+    server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
+        WritesSettled {
+            writer: connection.bound_writer().unwrap(),
+            through_seq: derived_sequence,
+            kind: SettlementKind::Ahead,
+        },
+    )));
+    server_update(&mut connection, &server, "derived", 2).await;
+    assert_eq!(rows(&mut connection), edited);
+    let edit_sequence = derived_sequence + 1;
+    let physical = connection
+        .policy_tables()
+        .physical("effects")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        support::queued_ops(connection.conn(), edit_sequence),
+        [format!(
+            "update {physical} [(Some(Integer(10)), None), (Some(Text(\"derived\")), Some(Text(\"application\"))), (None, None)]"
+        )]
+    );
+    settle(&mut connection, &server, derived_sequence).await;
+    assert_eq!(
+        rows(&mut connection),
+        vec![
+            (10, "application".to_owned(), Some("stamped".to_owned())),
+            (20, "retained".to_owned(), Some("server-stamp".to_owned())),
+        ]
+    );
+    server_update(&mut connection, &server, "application", 3).await;
+    settle(&mut connection, &server, edit_sequence).await;
+    assert_eq!(
+        rows(&mut connection),
+        vec![
+            (
+                10,
+                "application".to_owned(),
+                Some("server-stamp".to_owned())
+            ),
+            (20, "retained".to_owned(), Some("server-stamp".to_owned())),
+        ]
+    );
+    assert_eq!(connection.push().await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn a_refusal_names_the_shared_table_its_overlay_rows_left() {
     let directory = tempfile::tempdir().unwrap();
     let (mut connection, server) =

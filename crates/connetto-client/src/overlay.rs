@@ -156,8 +156,7 @@ pub(crate) fn patched_keys(
 }
 
 /// Drop the overlay rows `writer`'s entries through `sequence` tagged under
-/// `keys`, detaching the tags a later unsent write keeps. `noted` sees each
-/// tagged row before it goes.
+/// `keys`. `noted` sees each row before it goes.
 pub(crate) fn drop_keys(
     database: &mut SqliteConnection,
     writer: &str,
@@ -165,36 +164,19 @@ pub(crate) fn drop_keys(
     keys: &[(String, String)],
     mut noted: impl FnMut(&mut SqliteConnection, &str, &str) -> Result<(), ClientError>,
 ) -> Result<(), ClientError> {
-    let tagged: Vec<(String, String, bool)> = _connetto_overlay_tags::table
+    let tagged: Vec<(String, String)> = _connetto_overlay_tags::table
         .filter(_connetto_overlay_tags::writer.eq(writer))
         .filter(_connetto_overlay_tags::seq.le(sequence))
-        .select((
-            _connetto_overlay_tags::tbl,
-            _connetto_overlay_tags::key,
-            _connetto_overlay_tags::dirty,
-        ))
+        .filter(_connetto_overlay_tags::dirty.eq(false))
+        .select((_connetto_overlay_tags::tbl, _connetto_overlay_tags::key))
         .load(database)?;
     let mut rows = Vec::new();
-    for (table, key, dirty) in tagged {
-        if !keys
+    for (table, key) in tagged {
+        if keys
             .iter()
             .any(|(overlay, clause)| *overlay == table && *clause == key)
         {
-            continue;
-        }
-        noted(database, &table, &key)?;
-        if dirty {
-            diesel::update(
-                _connetto_overlay_tags::table
-                    .filter(_connetto_overlay_tags::tbl.eq(&table))
-                    .filter(_connetto_overlay_tags::key.eq(&key)),
-            )
-            .set((
-                _connetto_overlay_tags::writer.eq(None::<&str>),
-                _connetto_overlay_tags::seq.eq(None::<i64>),
-            ))
-            .execute(database)?;
-        } else {
+            noted(database, &table, &key)?;
             rows.push((table, key));
         }
     }
