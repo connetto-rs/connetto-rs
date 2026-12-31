@@ -49,7 +49,8 @@ fn caller(identity: &str) -> Principal {
     let mut principal = Principal::unidentified(SessionId::from_token_hash(identity));
     principal
         .accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(connetto_test_harness::ids::user(identity)),
+            context: Some(AuthContext::new(connetto_test_harness::ids::user(identity))),
+            acting_app: None,
             session_id: SessionId::from_token_hash(identity),
             bot_list: None,
             verified_email: None,

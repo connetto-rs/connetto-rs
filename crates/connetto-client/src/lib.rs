@@ -2969,15 +2969,23 @@ pub(crate) fn register_verified_email(
     .map_err(|e| ClientError::Session(format!("registering the verified email function: {e}")))
 }
 
-/// Register the replica function of each of [`connetto_core::UNBOUND_SETTINGS`],
-/// answering `NULL` as the server reads the setting no request binds, so a
-/// translated policy reading one reads it as unset on the replica too.
-fn register_unbound_settings(db: &mut SqliteConnection) -> Result<(), ClientError> {
-    for (setting, function) in connetto_core::UNBOUND_SETTINGS {
-        db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _, _>(
+/// Register the replica function of each of
+/// [`connetto_core::ACTING_APP_SETTINGS`], answering the half of `acting_app`
+/// its setting names, `NULL` for a half it does not hold as the server's `''`
+/// reads through the policies' `NULLIF`.
+pub(crate) fn register_acting_app(
+    db: &mut SqliteConnection,
+    acting_app: Option<&connetto_core::auth::ActingApp>,
+) -> Result<(), ClientError> {
+    for ((setting, function), value) in connetto_core::ACTING_APP_SETTINGS
+        .into_iter()
+        .zip(connetto_core::auth::ActingApp::values(acting_app))
+    {
+        let value = value.map(|id| <[u8; 16]>::from(id).to_vec());
+        db.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Binary>, _, _>(
             function,
             SqliteFunctionBehavior::DETERMINISTIC | SqliteFunctionBehavior::INNOCUOUS,
-            || None::<String>,
+            move || value.clone(),
         )
         .map_err(|e| ClientError::Session(format!("registering the {setting} function: {e}")))?;
     }
@@ -3556,6 +3564,7 @@ fn land_peer_entry(
     let bound = caller_binding::AuthorBinding::new(
         db,
         Some(&cx.author.account),
+        None,
         cx.author.bot_list.as_deref(),
         cx.config.caller.as_ref(),
         subjects,
@@ -6589,7 +6598,7 @@ where
         register_write_flags(&mut db, &write_flags)?;
         // A person carries the wildcard, and a bot login reads its list here (R99).
         register_bot_list(&mut db, Some(connetto_core::BOT_LIST_WILDCARD.to_owned()))?;
-        register_unbound_settings(&mut db)?;
+        register_acting_app(&mut db, None)?;
         register_verified_email(&mut db, None)?;
         let role = config.role_of(config.kind);
         connetto_core::schema::register_acting_role(&mut db, role.as_deref())?;
@@ -11876,6 +11885,7 @@ where
         let bound = caller_binding::AuthorBinding::new(
             &mut self.db,
             Some(&requester.account),
+            None,
             requester.bot_list.as_deref(),
             Some(caller),
             subjects.as_ref(),

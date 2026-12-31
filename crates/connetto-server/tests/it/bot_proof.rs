@@ -12,9 +12,11 @@
 
 use std::time::Duration;
 
+use connetto_core::auth::NamespacedId;
 use connetto_core::messages::{
     CONTENT_TICKET_REFUSED, ContentVerb, ControlMessage, MutationRejectReason,
 };
+use connetto_core::test_support::bot_grant;
 use connetto_server::{PgSnapshotSource, RuntimeWritableCatalog};
 use connetto_test_harness::ids;
 use connetto_test_harness::{
@@ -35,6 +37,20 @@ const PG_DDL: &str = "-- connetto:major 1\nCREATE TABLE t (id INT PRIMARY KEY, f
 /// The deployment carries no policy at all, so the cap is the only rule a
 /// person's wildcard is held to, and nothing at all.
 const NO_POLICIES: &str = "";
+/// The grant of the app `name` acting for its installation, holding
+/// `entries`.
+fn installation_grant(name: &str, entries: &str) -> String {
+    let pair = |id: &str| NamespacedId {
+        namespace_id: ids::user("namespace"),
+        id: ids::user(id),
+    };
+    bot_grant(
+        pair(name),
+        Some(pair(&format!("{name}-installation"))),
+        entries,
+    )
+}
+
 /// The non-superuser role the snapshot, the write, and the visibility check
 /// run as, under the cap.
 const READER: &str = "bp_reader";
@@ -172,11 +188,11 @@ async fn the_bot_is_held_to_its_list_and_the_person_passes() {
 
     let mut bot_unlisted = server.connect();
     bot_unlisted
-        .handshake_with("bot-a", &format!("bot:{}#u:read", ids::user("bot-a")))
+        .handshake_with("bot-a", &installation_grant("bot-a", "u:read"))
         .await;
     let mut bot_write_only = server.connect();
     bot_write_only
-        .handshake_with("bot-b", &format!("bot:{}#t:insert", ids::user("bot-b")))
+        .handshake_with("bot-b", &installation_grant("bot-b", "t:insert"))
         .await;
     let mut person = server.connect();
     person
@@ -264,7 +280,7 @@ async fn the_bot_is_held_to_its_list_and_the_person_passes() {
     do_handshake_with(
         &mut bot_conn,
         "bot-a",
-        &[&format!("bot:{}#u:read", ids::user("bot-a"))],
+        &[&installation_grant("bot-a", "u:read")],
     )
     .await;
     let msg = request_ticket(&mut bot_conn, "hidden", FILE_ID, ContentVerb::Read).await;

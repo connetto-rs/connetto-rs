@@ -94,7 +94,8 @@ impl HandshakeAuthority for FixedVerifier {
         Box::pin(async move {
             Ok(CheckedGrant {
                 subject: Subject::Identity(VerifiedSession {
-                    context,
+                    context: Some(context),
+                    acting_app: None,
                     // A fixed id so every connection this stub verifies shares one
                     // watermark key, which is what the exactly-once assertions rely on.
                     session_id: SessionId::from_token_hash("fixed-session"),

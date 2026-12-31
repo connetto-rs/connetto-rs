@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use connetto_core::auth::{
-    ContentCaller, DEFAULT_LINK_IDS_SETTING, DEFAULT_USER_SETTING, Principal, ShareLinkKey,
-    UnsetSettings,
+    ActingApp, ContentCaller, DEFAULT_LINK_IDS_SETTING, DEFAULT_USER_SETTING, Principal,
+    ShareLinkKey, UnsetSettings,
 };
-use connetto_core::{KindRoles, SessionId, VERIFIED_EMAIL_SETTING};
+use connetto_core::{ACTING_APP_SETTINGS, KindRoles, SessionId, VERIFIED_EMAIL_SETTING};
 use diesel::prelude::*;
 use diesel::sql_types::{Bool, Text};
 use diesel_async::pooled_connection::bb8::Pool;
@@ -44,7 +44,8 @@ pub(crate) async fn bind_writer(
     .map(drop)
 }
 
-/// Render the caller's identity, session, links, bot list and verified email.
+/// Render the caller's identity, acting app, session, links, bot list and
+/// verified email.
 pub(crate) fn rendered_caller(caller: &Principal) -> ContentCaller {
     ContentCaller::new(
         caller.identity().map(|identity| identity.user_id),
@@ -52,28 +53,35 @@ pub(crate) fn rendered_caller(caller: &Principal) -> ContentCaller {
         caller.capabilities().iter().map(|subject| *subject.key()),
         bot_list_for(caller),
     )
+    .with_acting_app(caller.acting_app().copied())
     .with_verified_email(caller.verified_email().map(str::to_owned))
 }
 
-/// The session of the login the caller's identity came from, the one the auth
-/// store keeps live, or `None` for a caller holding no login.
+/// The session of the login the caller came from, a person's or an app's,
+/// the one the auth store keeps live, or `None` for a caller holding no login.
 ///
-/// An identity resolves only from a login, whose handle the auth store minted
-/// and keeps. A share key's run has a handle minted for it and never stored,
-/// so it names none.
+/// A login's handle is minted and kept by the auth store. A share key's run
+/// has a handle minted for it and never stored, so it names none.
 pub(crate) fn login_session(caller: &Principal) -> Option<SessionId> {
-    caller.identity().map(|_| caller.session_id())
+    caller.logged_in().then(|| caller.session_id())
 }
 
 /// The bot list one caller's connections carry in `app.bot_list`, the value
 /// every path that runs SQL as a caller and the watcher's request answer
 /// both bind, so Postgres and the local gate hold the caller to one list.
 ///
-/// The wildcard for a caller holding nothing, and the list's own text for the
-/// login that resolved one, read from the caller the one place it lives.
+/// The list's own text for the login that resolved one, the empty list for
+/// an app whose login resolved none, and the wildcard for every other
+/// caller, read from the caller the one place it lives.
 pub(crate) fn bot_list_for(caller: &Principal) -> String {
     caller.bot_list().map_or_else(
-        || connetto_core::BOT_LIST_WILDCARD.to_owned(),
+        || {
+            if caller.acting_app().is_some() {
+                String::new()
+            } else {
+                connetto_core::BOT_LIST_WILDCARD.to_owned()
+            }
+        },
         connetto_core::bots::BotList::text,
     )
 }
@@ -194,8 +202,17 @@ impl CallerBinding {
         (user, subjects)
     }
 
+    /// Each acting app setting with the value it binds for this caller.
+    fn acting_app_values(&self) -> impl Iterator<Item = (&'static str, String)> + use<> {
+        ACTING_APP_SETTINGS
+            .map(|(setting, _)| setting)
+            .into_iter()
+            .zip(ActingApp::bindings(self.caller.acting_app()))
+    }
+
     pub(crate) fn request(self) -> subql::rlsish::Request {
         let (user, subjects) = self.values();
+        let acting_app = self.acting_app_values();
         subql::rlsish::Request {
             role: self.role().into(),
             settings: [
@@ -207,19 +224,22 @@ impl CallerBinding {
                 ),
                 (connetto_core::BOT_LIST_SETTING.to_owned(), self.bot_list),
             ]
-            .into(),
+            .into_iter()
+            .chain(acting_app.map(|(setting, value)| (setting.to_owned(), value)))
+            .collect(),
         }
     }
 
-    /// Bind all four values and switch to the caller's kind role for the
-    /// rest of the transaction, in one statement.
+    /// Bind every caller setting and switch to the caller's kind role for
+    /// the rest of the transaction, in one statement.
     ///
     /// All the settings are always bound. A half the caller does not hold
     /// takes `''` when the deployment declared it may be unset, and the
     /// absent marker otherwise. The bot list is the one value
-    /// [`bot_list_for`] reads for the caller, and the verified email the one
+    /// [`bot_list_for`] reads for the caller, the verified email the one
     /// [`ContentCaller::verified_email_binding`] answers, `''` for a caller
-    /// without one. Leaving one unbound would read
+    /// without one, and the installation and app pairs the ones
+    /// [`ActingApp::bindings`] renders. Leaving one unbound would read
     /// as `''` to the next caller on a pooled connection, which a policy not
     /// declared to expect it must never see. The role is set as `SET LOCAL
     /// ROLE` sets it, so PostgreSQL holds every later statement to the kind's
@@ -229,11 +249,23 @@ impl CallerBinding {
         let (user, subjects) = self.values();
         let role = self.role().to_owned();
         let email = self.caller.verified_email_binding().to_owned();
+        let [
+            (installation_namespace_setting, _),
+            (installation_setting, _),
+            (app_namespace_setting, _),
+            (app_setting, _),
+        ] = ACTING_APP_SETTINGS;
+        let [installation_namespace, installation, app_namespace, app] =
+            ActingApp::bindings(self.caller.acting_app());
         diesel::select((
             set_config(self.settings.user.to_string(), user, true),
             set_config(DEFAULT_LINK_IDS_SETTING, subjects, true),
             set_config(VERIFIED_EMAIL_SETTING, email, true),
             set_config(connetto_core::BOT_LIST_SETTING, self.bot_list, true),
+            set_config(installation_namespace_setting, installation_namespace, true),
+            set_config(installation_setting, installation, true),
+            set_config(app_namespace_setting, app_namespace, true),
+            set_config(app_setting, app, true),
             set_config("role", role, true),
         ))
         .execute(conn)
@@ -252,14 +284,20 @@ impl CallerBinding {
             value.replace('\'', "''")
         }
         let (user, subjects) = self.values();
+        let acting_app: Vec<(&str, String)> = self.acting_app_values().collect();
         [
             (&*self.settings.user, user.as_str()),
             (DEFAULT_LINK_IDS_SETTING, subjects.as_str()),
             (VERIFIED_EMAIL_SETTING, self.caller.verified_email_binding()),
             (connetto_core::BOT_LIST_SETTING, self.bot_list.as_str()),
-            ("role", self.role()),
         ]
         .into_iter()
+        .chain(
+            acting_app
+                .iter()
+                .map(|(setting, value)| (*setting, value.as_str())),
+        )
+        .chain([("role", self.role())])
         .map(|(setting, value)| {
             format!(
                 "SELECT set_config('{}', '{}', true)",
@@ -272,7 +310,9 @@ impl CallerBinding {
 
     /// Whether this caller holds anything to be read as.
     pub(crate) fn binds_a_caller(&self) -> bool {
-        self.caller.identity().is_some() || !self.caller.links().is_empty()
+        self.caller.identity().is_some()
+            || self.caller.acting_app().is_some()
+            || !self.caller.links().is_empty()
     }
 }
 
@@ -677,7 +717,8 @@ mod tests {
         let mut identified: Principal = Principal::unidentified(handle(5));
         identified
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(connetto_test_harness::ids::user("key:k1")),
+                context: Some(AuthContext::new(connetto_test_harness::ids::user("key:k1"))),
+                acting_app: None,
                 session_id: handle(5),
                 bot_list: None,
                 verified_email: None,
@@ -690,11 +731,13 @@ mod tests {
         );
     }
 
-    /// The binding reads the wildcard for a person and the list's own text for a login that resolved one.
+    /// The binding reads the wildcard for a person, the list's own text for
+    /// an app whose login resolved one, and the empty list for an app whose
+    /// login resolved none, and binds the app's pairs.
     #[test]
-    fn the_binding_reads_the_list_from_the_caller() {
+    fn the_binding_reads_the_list_and_the_pairs_from_the_caller() {
         use connetto_core::SessionId;
-        use connetto_core::auth::{AuthContext, Subject, VerifiedSession};
+        use connetto_core::auth::{NamespacedId, Subject, VerifiedSession};
         use connetto_core::bots::{BotList, Verb};
 
         fn handle(byte: u8) -> SessionId {
@@ -708,21 +751,59 @@ mod tests {
             "a caller holding no list carries the wildcard"
         );
 
-        let mut bot: Principal = Principal::unidentified(handle(2));
-        bot.accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(connetto_test_harness::ids::user("bot-a")),
-            session_id: handle(2),
-            bot_list: Some(BotList::new([
-                ("t".to_owned(), Verb::Read),
-                ("t".to_owned(), Verb::Insert),
-            ])),
-            verified_email: None,
-        }))
-        .expect("one identity is accepted");
+        let pair = |name: &str| NamespacedId {
+            namespace_id: connetto_test_harness::ids::user("namespace"),
+            id: connetto_test_harness::ids::user(name),
+        };
+        let app = |byte: u8, acting_app: ActingApp, bot_list: Option<BotList>| {
+            let mut app: Principal = Principal::unidentified(handle(byte));
+            app.accept(Subject::Identity(VerifiedSession {
+                context: None,
+                acting_app: Some(acting_app),
+                session_id: handle(byte),
+                bot_list,
+                verified_email: None,
+            }))
+            .expect("one login is accepted");
+            app
+        };
+
+        let installation = app(
+            2,
+            ActingApp::new(pair("app"), Some(pair("installation"))),
+            Some(
+                BotList::new([("t".to_owned(), Verb::Read), ("t".to_owned(), Verb::Insert)])
+                    .expect("a list reading what it writes"),
+            ),
+        );
         assert_eq!(
-            bot_list_for(&bot),
+            bot_list_for(&installation),
             "t:read,t:insert",
             "a caller holding a list carries its own text"
+        );
+        let statements =
+            CallerBinding::of(&installation, &BindingSettings::default()).setup_statements();
+        for (setting, value) in [
+            (
+                connetto_core::INSTALLATION_NAMESPACE_SETTING,
+                pair("installation").namespace_id,
+            ),
+            (connetto_core::INSTALLATION_SETTING, pair("installation").id),
+            (
+                connetto_core::APP_NAMESPACE_SETTING,
+                pair("app").namespace_id,
+            ),
+            (connetto_core::APP_SETTING, pair("app").id),
+        ] {
+            let bound = format!("SELECT set_config('{setting}', '{value}', true)");
+            assert!(statements.contains(&bound), "{bound} in {statements:?}");
+        }
+
+        let unlisted = app(3, ActingApp::new(pair("app"), None), None);
+        assert_eq!(
+            bot_list_for(&unlisted),
+            "",
+            "an app whose login resolved no list carries the empty list"
         );
     }
 
@@ -753,6 +834,10 @@ mod tests {
                         connetto_core::BOT_LIST_SETTING,
                         connetto_core::BOT_LIST_WILDCARD
                     ),
+                    statement(connetto_core::INSTALLATION_NAMESPACE_SETTING, ""),
+                    statement(connetto_core::INSTALLATION_SETTING, ""),
+                    statement(connetto_core::APP_NAMESPACE_SETTING, ""),
+                    statement(connetto_core::APP_SETTING, ""),
                     statement("role", NO_ROLE),
                 ],
                 "{unset:?}"
@@ -772,7 +857,8 @@ mod tests {
             let mut caller = Principal::unidentified(session);
             caller
                 .accept(Subject::Identity(VerifiedSession {
-                    context: AuthContext::new(connetto_test_harness::ids::user("ada")),
+                    context: Some(AuthContext::new(connetto_test_harness::ids::user("ada"))),
+                    acting_app: None,
                     session_id: session,
                     bot_list: None,
                     verified_email: verified_email.map(str::to_owned),
@@ -839,7 +925,8 @@ mod tests {
         let mut signed_in: Principal = Principal::unidentified(session);
         signed_in
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(connetto_test_harness::ids::user("alice")),
+                context: Some(AuthContext::new(connetto_test_harness::ids::user("alice"))),
+                acting_app: None,
                 session_id: session,
                 bot_list: None,
                 verified_email: None,

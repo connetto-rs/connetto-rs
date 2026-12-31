@@ -356,7 +356,7 @@ async fn the_liveness_check_refuses_what_is_not_a_live_login() {
 
     let (token, user, _) = mint_tokens(&served.base, "milan").await;
     let verified = served.handle.verify_live(&token).await.expect("live");
-    assert_eq!(verified.context.user_id, user);
+    assert_eq!(verified.context.expect("a person's login").user_id, user);
     assert!(matches!(
         served.handle.verify_live("not-a-token").await,
         Err(LivenessError::Refused)

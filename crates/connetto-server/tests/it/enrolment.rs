@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use super::auth_hooks::{Notice, Told};
 use connetto_core::SessionId;
+use connetto_core::auth::NamespacedId;
 use connetto_core::device_cert::{
     ANDROID_ATTESTATION_CHALLENGE, AttestationLevel, CertificateRequest, CertificateSerial,
     DeploymentId, DeviceCertificate, DeviceIssuer, KeyId, RootCa,
@@ -14,6 +15,7 @@ use connetto_core::messages::{
     ControlMessage, DeviceAttestation, EnrolChallenge, EnrolChallengeRequest, EnrolGrant,
     EnrolRefusal, EnrolRefused, EnrolRequest,
 };
+use connetto_core::test_support::bot_grant;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_schema::{device_certificates, device_enrolments};
 use connetto_server::device_cert::{
@@ -469,32 +471,37 @@ async fn a_signed_in_device_enrols_and_is_recorded() {
     assert_eq!(devices[0].key, key_id);
 }
 
-/// A session of the fixture user `bot` presenting a bot login grant binding
-/// `list`, on `manager`, a distinct connection from the ones `connect` opens.
+/// A session of an app presenting a bot grant acting for `installation`
+/// when it names one, on `manager`, a distinct connection from the ones
+/// `connect` opens.
 async fn connect_granted(
-    fixture: &Fixture,
     manager: &Arc<TicketManager<OkSigner>>,
-    bot: &str,
-    list: &str,
+    installation: Option<&str>,
 ) -> LoopbackTransport {
     static NEXT: AtomicU32 = AtomicU32::new(10_000);
     let (server_end, mut client) = loopback();
     tokio::spawn(Arc::clone(manager).serve(server_end));
     let handle = format!("conn-granted-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let user = connetto_test_harness::ids::user(bot);
-    let grant = format!("bot:{user}#{list}");
-    fixture
-        .live_session(&user, SessionId::from_token_hash(&grant))
-        .await;
+    let pair = |name: &str| NamespacedId {
+        namespace_id: connetto_test_harness::ids::user("namespace"),
+        id: connetto_test_harness::ids::user(name),
+    };
+    let entries = if installation.is_some() {
+        "orders:read"
+    } else {
+        ""
+    };
+    let grant = bot_grant(pair("app"), installation.map(pair), entries);
     do_handshake_with(&mut client, &handle, &[&grant]).await;
     client
 }
 
 /// A person session's enrolled certificate carries the wildcard its
-/// connection binds, and a bot session's carries exactly the list its login
-/// resolved (R77 decision 12).
+/// connection binds, and a session acting through an app, for an
+/// installation or as itself, is refused enrolment, since a device belongs
+/// to a person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_enrolled_certificate_carries_the_sessions_bot_list() {
+async fn only_a_person_enrols_and_its_certificate_carries_the_wildcard() {
     let fixture = Fixture::acquire().await;
     let auth = fixture.enrolment_auth(Arc::new(DefaultAuthHooks)).await;
     let (_, issuer) = issuer();
@@ -521,69 +528,21 @@ async fn an_enrolled_certificate_carries_the_sessions_bot_list() {
         "the person's certificate carries the wildcard"
     );
 
-    let key = device_key();
-    let mut bot = connect_granted(&fixture, &manager, "alice", "orders:read").await;
-    let handed = nonce(&mut bot).await;
-    let reply = enrol(&mut bot, &key, handed, None).await;
-    let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
-        panic!("expected a grant, got {reply:?}");
-    };
-    let leaf = DeviceCertificate::parse(&chain[0]).expect("the leaf meets the profile");
-    assert_eq!(
-        leaf.bot_list(),
-        Some("orders:read"),
-        "the bot's certificate carries its list"
-    );
-}
-
-/// A renewal after the list changed carries the current list, keeping the
-/// attestation level the first enrolment recorded (R77 decision 12).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_renewal_carries_the_changed_bot_list_and_keeps_the_level() {
-    let fixture = Fixture::acquire().await;
-    let auth = fixture.enrolment_auth(Arc::new(DefaultAuthHooks)).await;
-    let (_, issuer) = issuer();
-    let manager = enrolling_manager(
-        &fixture,
-        Some(DeviceEnrolment::new(
-            DeviceCertConfig::new(issuer),
-            Arc::clone(&auth),
-        )),
-    )
-    .await;
-    let key = device_key();
-
-    let mut first = connect_granted(&fixture, &manager, "alice", "orders:read").await;
-    let handed = nonce(&mut first).await;
-    let reply = enrol(&mut first, &key, handed, None).await;
-    let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
-        panic!("expected a grant, got {reply:?}");
-    };
-    let first = DeviceCertificate::parse(&chain[0]).expect("the leaf meets the profile");
-    assert_eq!(
-        first.bot_list(),
-        Some("orders:read"),
-        "the first enrolment carries the list"
-    );
-
-    let mut second =
-        connect_granted(&fixture, &manager, "alice", "orders:read,orders:insert").await;
-    let handed = nonce(&mut second).await;
-    let reply = enrol(&mut second, &key, handed, None).await;
-    let ControlMessage::EnrolGrant(EnrolGrant { chain, .. }) = reply else {
-        panic!("the renewal is a grant, got {reply:?}");
-    };
-    let renewed = DeviceCertificate::parse(&chain[0]).expect("the leaf meets the profile");
-    assert_eq!(
-        renewed.bot_list(),
-        Some("orders:read,orders:insert"),
-        "the renewal carries the changed list"
-    );
-    assert_eq!(
-        renewed.attestation(),
-        first.attestation(),
-        "the renewal keeps the recorded level"
-    );
+    for installation in [Some("installation"), None] {
+        let mut app = connect_granted(&manager, installation).await;
+        assert_eq!(
+            challenge(&mut app).await,
+            refused(EnrolRefusal::Unidentified, "c"),
+            "an app acting for {installation:?} asks no nonce"
+        );
+        let reply = enrol(&mut app, &device_key(), [0; 32], None).await;
+        assert_eq!(
+            reply,
+            refused(EnrolRefusal::Unidentified, "e"),
+            "an app acting for {installation:?} enrols no device"
+        );
+    }
+    assert_eq!(records(&fixture).await.len(), 1, "only the person enrolled");
 }
 
 /// A key's first enrolment tells the application, and its renewal tells

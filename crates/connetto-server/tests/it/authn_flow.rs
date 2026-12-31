@@ -223,7 +223,7 @@ async fn login_token_opens_a_handshake_then_revocation_refuses_it() {
     };
     assert_eq!(
         captured.expect("the snapshot read saw an identity").user_id,
-        minted.context.user_id,
+        minted.context.expect("a person's login").user_id,
         "the session must carry the token's identity, not the client's claim"
     );
     client.close().await.expect("close");
@@ -637,7 +637,11 @@ async fn expired_access_token_is_refused() {
     // Mint a token issued far enough in the past that it is already expired.
     let stale_issued = SystemTime::now() - (config.access_ttl() + Duration::from_secs(120));
     let stale = authority
-        .mint_access(&verified.context, verified.session_id, stale_issued)
+        .mint_access(
+            verified.context.as_ref().expect("a person's login"),
+            verified.session_id,
+            stale_issued,
+        )
         .expect("mint stale");
     let authority: &dyn connetto_core::traits::HandshakeAuthority = &svc.handshake_authority();
     let refused = authority.check_grant(&Grant::new(&stale)).await;
@@ -673,7 +677,11 @@ async fn an_access_token_within_server_skew_of_expiry_verifies() {
     // The expiry sits 30s in the past, inside the 60s `SERVER_SKEW`.
     let late_issued = SystemTime::now() - (config.access_ttl() + Duration::from_secs(30));
     let late = authority
-        .mint_access(&verified.context, verified.session_id, late_issued)
+        .mint_access(
+            verified.context.as_ref().expect("a person's login"),
+            verified.session_id,
+            late_issued,
+        )
         .expect("mint late");
     let authority: &dyn connetto_core::traits::HandshakeAuthority = &svc.handshake_authority();
     assert!(
@@ -706,7 +714,11 @@ async fn an_access_token_beyond_server_skew_of_expiry_is_refused() {
     // The expiry sits 90s in the past, outside the 60s `SERVER_SKEW`.
     let late_issued = SystemTime::now() - (config.access_ttl() + Duration::from_secs(90));
     let late = authority
-        .mint_access(&verified.context, verified.session_id, late_issued)
+        .mint_access(
+            verified.context.as_ref().expect("a person's login"),
+            verified.session_id,
+            late_issued,
+        )
         .expect("mint late");
     let authority: &dyn connetto_core::traits::HandshakeAuthority = &svc.handshake_authority();
     let refused = authority.check_grant(&Grant::new(&late)).await;
@@ -739,7 +751,11 @@ async fn a_token_from_another_key_is_refused() {
         panic!("expected identity subject");
     };
     let forged = other
-        .mint_access(&verified.context, verified.session_id, SystemTime::now())
+        .mint_access(
+            verified.context.as_ref().expect("a person's login"),
+            verified.session_id,
+            SystemTime::now(),
+        )
         .expect("mint forged");
 
     let authority: &dyn connetto_core::traits::HandshakeAuthority = &svc.handshake_authority();

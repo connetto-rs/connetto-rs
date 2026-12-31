@@ -297,7 +297,8 @@ mod tests {
         let mut principal = Principal::unidentified(SessionId::from_token_hash(user));
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(crate::ids::user(user)),
+                context: Some(AuthContext::new(crate::ids::user(user))),
+                acting_app: None,
                 session_id: SessionId::from_token_hash(user),
                 bot_list: None,
                 verified_email: None,

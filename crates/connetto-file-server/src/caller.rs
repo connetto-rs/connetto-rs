@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use connetto_core::auth::{
-    ContentCaller, DEFAULT_LINK_IDS_SETTING, DEFAULT_USER_SETTING, KindRoles, UnsetSettings,
+    ActingApp, ContentCaller, DEFAULT_LINK_IDS_SETTING, DEFAULT_USER_SETTING, KindRoles,
+    NamespacedId, UnsetSettings,
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
@@ -36,15 +37,16 @@ impl Default for CallerSettings {
     }
 }
 
-/// Bind all four values of `caller` for the rest of the transaction.
+/// Bind every caller value of `caller` for the rest of the transaction.
 ///
 /// A value the caller does not hold takes `''` when the deployment declared it
 /// may be unset, and the absent marker otherwise, which no row can carry, so
 /// a comparison against it is false. Leaving it unbound instead would read as
 /// `''` to the next caller on a pooled connection, because Postgres keeps the
 /// placeholder for the life of the session once anything has bound it. The
-/// bot list is always held, the wildcard for a caller holding no login, and
-/// the verified email binds `''` for a caller whose ticket carries none.
+/// bot list is always held, the wildcard for a caller holding no login, the
+/// verified email binds `''` for a caller whose ticket carries none, and the
+/// installation and app pairs bind as [`ActingApp::bindings`] renders them.
 pub(crate) async fn bind_caller(
     conn: &mut AsyncPgConnection,
     settings: &CallerSettings,
@@ -56,6 +58,14 @@ pub(crate) async fn bind_caller(
     let user = caller
         .identity()
         .map_or_else(String::new, ToString::to_string);
+    let [
+        (installation_namespace_setting, _),
+        (installation_setting, _),
+        (app_namespace_setting, _),
+        (app_setting, _),
+    ] = connetto_core::ACTING_APP_SETTINGS;
+    let [installation_namespace, installation, app_namespace, app] =
+        ActingApp::bindings(caller.acting_app());
     diesel::select((
         functions::set_config(&settings.user, user, true),
         functions::set_config(DEFAULT_LINK_IDS_SETTING, link_ids.as_str(), true),
@@ -65,10 +75,33 @@ pub(crate) async fn bind_caller(
             caller.verified_email_binding(),
             true,
         ),
+        functions::set_config(
+            installation_namespace_setting,
+            installation_namespace.as_str(),
+            true,
+        ),
+        functions::set_config(installation_setting, installation.as_str(), true),
+        functions::set_config(app_namespace_setting, app_namespace.as_str(), true),
+        functions::set_config(app_setting, app.as_str(), true),
     ))
-    .get_result::<(String, String, String, String)>(conn)
+    .get_result::<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>(conn)
     .await
     .map(drop)
+}
+
+/// The attribution of an app caller, the pair it owns rows under as
+/// [`ActingApp::storage_key`] names it, spelled as a share link is.
+fn app_attribution(pair: NamespacedId) -> String {
+    serde_json::to_string(&pair).expect("a pair serializes")
 }
 
 /// The files among `file_ids` the deployment's `connetto_visible_files` lets
@@ -150,22 +183,26 @@ pub(crate) fn upload_attributions(
 ///
 /// # Errors
 ///
-/// [`ServerError::NotFound`] when the ticket's caller holds neither half.
+/// [`ServerError::NotFound`] when the ticket's caller holds no identity, no
+/// acting app and no link.
 ///
 /// # Panics
 ///
 /// Panics if serialization of a share link fails.
 pub(crate) fn attributions(caller: &ContentCaller) -> Result<Vec<Cow<'_, str>>, ServerError> {
-    let attributions = caller.identity().map_or_else(
-        || {
-            caller
-                .links()
-                .iter()
-                .map(|link| Cow::Owned(serde_json::to_string(link).expect("share links serialize")))
-                .collect::<Vec<_>>()
-        },
-        |identity| vec![Cow::Owned(identity.to_string())],
-    );
+    let attributions = match (caller.identity(), caller.acting_app()) {
+        (Some(identity), _) => vec![Cow::Owned(identity.to_string())],
+        (None, Some(acting_app)) => vec![Cow::Owned(app_attribution(
+            acting_app
+                .installation()
+                .unwrap_or_else(|| acting_app.app()),
+        ))],
+        (None, None) => caller
+            .links()
+            .iter()
+            .map(|link| Cow::Owned(serde_json::to_string(link).expect("share links serialize")))
+            .collect::<Vec<_>>(),
+    };
     if attributions.is_empty() {
         return Err(ServerError::NotFound);
     }
@@ -183,6 +220,18 @@ pub(crate) fn attributions_of_key<'k>(
 ) -> Vec<Cow<'k, str>> {
     if let Some(identity) = key.strip_prefix("user:") {
         return vec![Cow::Borrowed(identity)];
+    }
+    if let Some(pair) = key
+        .strip_prefix("installation:")
+        .or_else(|| key.strip_prefix("app:"))
+    {
+        let (namespace_id, id) = pair
+            .split_once('/')
+            .expect("a stored pair names its namespace");
+        return vec![Cow::Owned(app_attribution(NamespacedId {
+            namespace_id: namespace_id.parse().expect("a stored namespace is a uuid"),
+            id: id.parse().expect("a stored id is a uuid"),
+        }))];
     }
     key.strip_prefix("keys:")
         .map(|keys| {
@@ -255,6 +304,27 @@ mod tests {
                 ],
                 connetto_core::BOT_LIST_WILDCARD.to_owned(),
             ),
+            ContentCaller::new(None, None, None, String::new()).with_acting_app(Some(
+                ActingApp::new(
+                    NamespacedId {
+                        namespace_id: user("namespace"),
+                        id: user("app"),
+                    },
+                    None,
+                ),
+            )),
+            ContentCaller::new(None, None, None, "t:read".to_owned()).with_acting_app(Some(
+                ActingApp::new(
+                    NamespacedId {
+                        namespace_id: user("namespace"),
+                        id: user("app"),
+                    },
+                    Some(NamespacedId {
+                        namespace_id: user("namespace"),
+                        id: user("installation"),
+                    }),
+                ),
+            )),
         ] {
             assert_eq!(round_trip(&caller), owned(&caller), "{caller:?}");
         }

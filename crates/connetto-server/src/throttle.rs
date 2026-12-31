@@ -88,7 +88,7 @@ impl Tier {
     /// deployment can actually remove.
     #[must_use]
     pub fn of(principal: &connetto_core::auth::Principal) -> Self {
-        if principal.identity().is_some() {
+        if principal.logged_in() {
             Self::Identified
         } else {
             Self::Anonymous
@@ -1113,7 +1113,8 @@ mod tests {
         let session = handle();
         signed_in
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(connetto_test_harness::ids::user("alice")),
+                context: Some(AuthContext::new(connetto_test_harness::ids::user("alice"))),
+                acting_app: None,
                 session_id: session,
                 bot_list: None,
                 verified_email: None,

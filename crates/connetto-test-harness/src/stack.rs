@@ -361,7 +361,8 @@ pub async fn seed_photo_share(fixture: &Fixture, keys: &KeyDir) -> Result<PhotoS
     let session_id = connetto_core::SessionId::from_token_hash("demo-share-issuer");
     let mut principal = Principal::unidentified(session_id);
     principal.accept(Subject::Identity(VerifiedSession {
-        context: AuthContext::new(owner),
+        context: Some(AuthContext::new(owner)),
+        acting_app: None,
         session_id,
         bot_list: None,
         verified_email: None,

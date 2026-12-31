@@ -317,7 +317,10 @@ async fn the_oauth_spine_completes_against_a_real_identity_provider() {
     let connetto_core::Subject::Identity(session) = verified else {
         panic!("expected identity subject from spine token");
     };
-    assert_eq!(session.context.user_id, expected_user_id);
+    assert_eq!(
+        session.context.expect("a person's login").user_id,
+        expected_user_id
+    );
 }
 
 /// A provider code minted under one login cannot be redeemed against another

@@ -84,11 +84,11 @@ pub const VERIFIED_EMAIL_SETTING: &str = "app.verified_email";
 /// `NULL` when it kept none.
 pub const VERIFIED_EMAIL_FUNCTION: &str = "current_verified_email";
 
-/// The session settings connetto-schema's policies read that connetto
-/// declares and binds on no request, each beside the replica function that
-/// answers it with `NULL`, so a deployment on connetto-schema translates and
-/// reads each as unset on the server and on every replica.
-pub const UNBOUND_SETTINGS: [(&str, &str); 4] = [
+/// The settings naming the installation and the app a caller acts through,
+/// each beside the replica function answering it, in the order
+/// [`crate::auth::ActingApp::bindings`] renders their values. Every request
+/// binds all four, `''` for a half the caller does not hold.
+pub const ACTING_APP_SETTINGS: [(&str, &str); 4] = [
     (
         INSTALLATION_NAMESPACE_SETTING,
         "current_installation_namespace_id",

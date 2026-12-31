@@ -100,17 +100,86 @@ impl Verb {
 ///
 /// Held as entries rather than as the joined text, so a list a login
 /// resolved travels typed and is rendered only where a setting binds it.
+///
+/// A list holds only what connetto-schema's core admits, a table name
+/// matching `^[a-z_][a-z0-9_]*$` of at most 63 characters and an `update` or
+/// `delete` only beside a `read` of the same table, since PostgreSQL reads
+/// the row a keyed `UPDATE` or `DELETE` acts on through the table's `SELECT`
+/// policies. An `insert` alone is admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotList {
     entries: Vec<(String, Verb)>,
 }
 
+/// Why a list was refused at declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotListRefusal {
+    /// The table name is no lowercase identifier of at most 63 characters.
+    TableName(String),
+    /// An `update` or `delete` entry names a table the list does not read.
+    WriteWithoutRead {
+        /// The table written.
+        table: String,
+        /// The verb that writes it.
+        verb: Verb,
+    },
+}
+
+impl core::fmt::Display for BotListRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TableName(table) => {
+                write!(f, "the table name {table:?} is no lowercase identifier")
+            }
+            Self::WriteWithoutRead { table, verb } => {
+                write!(f, "{table}:{} needs {table}:read", verb.as_str())
+            }
+        }
+    }
+}
+
+impl std::error::Error for BotListRefusal {}
+
+/// Whether `table` is a name connetto-schema's core stores in a list.
+fn is_list_table_name(table: &str) -> bool {
+    let mut characters = table.bytes();
+    table.len() <= 63
+        && characters
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first == b'_')
+        && characters.all(|rest| rest.is_ascii_lowercase() || rest.is_ascii_digit() || rest == b'_')
+}
+
 impl BotList {
     /// A list from its entries, each a table and the verb it declares.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BotListRefusal`] for a table name outside core's pattern or
+    /// an `update` or `delete` entry without a `read` entry on its table.
+    pub fn new(entries: impl IntoIterator<Item = (String, Verb)>) -> Result<Self, BotListRefusal> {
+        let entries: Vec<(String, Verb)> = entries.into_iter().collect();
+        for (table, verb) in &entries {
+            if !is_list_table_name(table) {
+                return Err(BotListRefusal::TableName(table.clone()));
+            }
+            if matches!(verb, Verb::Update | Verb::Delete)
+                && !entries.contains(&(table.clone(), Verb::Read))
+            {
+                return Err(BotListRefusal::WriteWithoutRead {
+                    table: table.clone(),
+                    verb: *verb,
+                });
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    /// The list declaring nothing, which sees and writes nothing.
     #[must_use]
-    pub fn new(entries: impl IntoIterator<Item = (String, Verb)>) -> Self {
+    pub const fn empty() -> Self {
         Self {
-            entries: entries.into_iter().collect(),
+            entries: Vec::new(),
         }
     }
 
@@ -144,20 +213,20 @@ impl BotList {
     }
 
     /// The list [`Self::text`] rendered as `text`, `None` when an entry is
-    /// no `table:verb` pair naming a table and one of the four verbs.
+    /// no `table:verb` pair naming a table and one of the four verbs, or when
+    /// [`Self::new`] refuses the entries.
     #[must_use]
     pub fn from_text(text: &str) -> Option<Self> {
         if text.is_empty() {
-            return Some(Self::new([]));
+            return Some(Self::empty());
         }
         text.split(crate::schema::BOT_LIST_SEPARATOR)
             .map(|entry| {
                 let (table, verb) = entry.rsplit_once(':')?;
-                (!table.is_empty()).then_some(())?;
                 Some((table.to_owned(), Verb::parse(verb)?))
             })
             .collect::<Option<Vec<_>>>()
-            .map(Self::new)
+            .and_then(|entries| Self::new(entries).ok())
     }
 }
 
@@ -323,7 +392,8 @@ mod tests {
             ("orders".to_owned(), Verb::Read),
             ("orders".to_owned(), Verb::Insert),
             ("invoices".to_owned(), Verb::Read),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(list.text(), "orders:read,orders:insert,invoices:read");
         assert_eq!(
             list.entries(),
@@ -334,7 +404,7 @@ mod tests {
             ]
         );
         assert!(!list.is_empty());
-        let empty = BotList::new([]);
+        let empty = BotList::empty();
         assert!(empty.is_empty());
         assert_eq!(empty.text(), "");
     }
@@ -346,18 +416,68 @@ mod tests {
     fn the_text_parses_back_to_its_list() {
         let list = BotList::new([
             ("orders".to_owned(), Verb::Read),
+            ("invoices".to_owned(), Verb::Read),
             ("invoices".to_owned(), Verb::Delete),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(BotList::from_text(&list.text()), Some(list));
-        assert_eq!(BotList::from_text(""), Some(BotList::new([])));
+        assert_eq!(BotList::from_text(""), Some(BotList::empty()));
         for foreign in [
             crate::BOT_LIST_WILDCARD,
             "orders",
             "orders:drop",
             "orders:read,",
             ":read",
+            "orders:delete",
         ] {
             assert_eq!(BotList::from_text(foreign), None, "{foreign:?}");
         }
+    }
+
+    /// An `update` or a `delete` without a `read` of its table is refused,
+    /// whichever order the entries come in, and with the read it is admitted.
+    #[test]
+    fn a_list_with_an_update_or_delete_without_read_is_refused() {
+        for verb in [Verb::Update, Verb::Delete] {
+            assert_eq!(
+                BotList::new([
+                    ("invoices".to_owned(), Verb::Read),
+                    ("orders".to_owned(), verb)
+                ]),
+                Err(BotListRefusal::WriteWithoutRead {
+                    table: "orders".to_owned(),
+                    verb,
+                }),
+            );
+            assert!(
+                BotList::new([
+                    ("orders".to_owned(), verb),
+                    ("orders".to_owned(), Verb::Read)
+                ])
+                .is_ok()
+            );
+        }
+    }
+
+    /// A table name with an uppercase letter, a leading digit, a character
+    /// outside the identifier, no character at all, or 64 characters is
+    /// refused, and 63 characters are admitted.
+    #[test]
+    fn a_list_naming_a_table_outside_the_pattern_is_refused() {
+        for table in ["Orders", "1orders", "order-lines", "", &"a".repeat(64)] {
+            assert_eq!(
+                BotList::new([(table.to_owned(), Verb::Read)]),
+                Err(BotListRefusal::TableName(table.to_owned())),
+                "{table:?}"
+            );
+        }
+        assert!(BotList::new([("_a9".repeat(21), Verb::Read)]).is_ok());
+    }
+
+    /// An `insert` with no `read` is the append-only shape core admits.
+    #[test]
+    fn an_insert_only_list_is_admitted() {
+        let list = BotList::new([("drop_box".to_owned(), Verb::Insert)]).unwrap();
+        assert_eq!(list.text(), "drop_box:insert");
     }
 }

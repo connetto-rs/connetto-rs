@@ -8960,7 +8960,7 @@ where
         transport: &mut T,
         state: &mut SessionState,
     ) {
-        let Some(identity) = state.principal.identity() else {
+        let Some(identity) = state.principal.own_identity() else {
             return;
         };
         let rows = match self.target.courier_notices(&identity.user_id).await {
@@ -9089,7 +9089,7 @@ where
     > {
         let user = state
             .principal
-            .identity()
+            .own_identity()
             .ok_or(EnrolRefusal::Unidentified)?
             .user_id;
         let enrolment = self
@@ -9429,7 +9429,7 @@ where
         bind: BindDevice,
         state: &mut SessionState,
     ) -> Result<(), SessionError> {
-        let outcome = match state.principal.identity() {
+        let outcome = match state.principal.own_identity() {
             Some(identity) => match self.bind_device(identity.user_id, &bind, state).await? {
                 BindVerdict::Writer(outcome) => outcome,
                 // The device must learn of its revocation.
@@ -9549,7 +9549,7 @@ where
         retire: RetireWriter,
         state: &mut SessionState,
     ) -> Result<(), SessionError> {
-        let outcome = match state.principal.identity() {
+        let outcome = match state.principal.own_identity() {
             Some(identity) => {
                 self.retire_writer(
                     Some(identity.user_id),
@@ -9559,8 +9559,8 @@ where
                 )
                 .await?
             }
-            // An anonymous run retires only the number writer its own handle
-            // holds, looked up by that handle.
+            // A run holding no person of its own retires only the number
+            // writer its own handle holds, looked up by that handle.
             None => {
                 self.retire_writer(
                     None,
@@ -10328,7 +10328,8 @@ where
         let mut principal = Principal::unidentified(session);
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(author.user),
+                context: Some(AuthContext::new(author.user)),
+                acting_app: None,
                 session_id: session,
                 bot_list: crate::courier::author_bot_list(author.bot_list.as_deref()),
                 verified_email,

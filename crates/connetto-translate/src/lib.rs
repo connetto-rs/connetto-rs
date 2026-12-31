@@ -44,11 +44,12 @@ pub use connetto_core::auth::UnsetSettings;
 use connetto_core::schema::ACTING_ROLE_FUNCTION;
 use connetto_core::sql::quote_ident;
 use connetto_core::{
-    APP_NAMESPACE_SETTING, APP_SETTING, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR, BOT_LIST_SETTING,
-    BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION, DERIVED_WRITE_FUNCTION, DeferredChecks,
-    HelperFunction, INSTALLATION_NAMESPACE_SETTING, INSTALLATION_SETTING, LINK_IDS_FUNCTION,
-    LINK_IDS_SETTING, ReplicaCopy, SchemaBundle, SharedLayout, SharedOverlay, UNBOUND_SETTINGS,
-    UUID_FUNCTION, VERIFIED_EMAIL_FUNCTION, VERIFIED_EMAIL_SETTING, WRITE_EXEMPTION_FUNCTION,
+    ACTING_APP_SETTINGS, APP_NAMESPACE_SETTING, APP_SETTING, BOT_LIST_FUNCTION, BOT_LIST_SEPARATOR,
+    BOT_LIST_SETTING, BOT_LIST_WILDCARD, CALLER_FUNCTION, DELIVERY_FUNCTION,
+    DERIVED_WRITE_FUNCTION, DeferredChecks, HelperFunction, INSTALLATION_NAMESPACE_SETTING,
+    INSTALLATION_SETTING, LINK_IDS_FUNCTION, LINK_IDS_SETTING, ReplicaCopy, SchemaBundle,
+    SharedLayout, SharedOverlay, UUID_FUNCTION, VERIFIED_EMAIL_FUNCTION, VERIFIED_EMAIL_SETTING,
+    WRITE_EXEMPTION_FUNCTION,
 };
 /// The caller kinds and the roles they act as, which build scripts pass to
 /// `emit` through [`Documents`], re-exported beside it.
@@ -442,7 +443,7 @@ pub fn shared_tables(schema_sql: &str, tables: &[&str]) -> Result<Vec<String>, S
 /// The deployment description both translators read, built once here: the
 /// reader role the server logs in as, the role each kind of caller acts as,
 /// the four session settings connetto binds on every request, and the
-/// [`UNBOUND_SETTINGS`] connetto-schema's policies read.
+/// [`ACTING_APP_SETTINGS`] naming the app a caller acts through.
 ///
 /// The server binds every one of the four on every request. A half the
 /// caller does not hold takes [`connetto_core::auth::absent_marker`], and the
@@ -456,10 +457,10 @@ pub fn shared_tables(schema_sql: &str, tables: &[&str]) -> Result<Vec<String>, S
 /// may be unset. The verified email is declared text a request may leave
 /// unset, since a caller without one binds `''`.
 ///
-/// The unbound settings are declared as connetto-schema declares them, each
-/// one a request may leave unset, the installation pair and the app pair
-/// each set together. No request binds them, so every policy reads them as
-/// unset.
+/// The acting app settings are declared as connetto-schema declares them,
+/// each one a request may leave unset, the installation pair and the app
+/// pair each set together. Every request binds them, `''` for a half the
+/// caller does not hold.
 ///
 /// # Errors
 ///
@@ -1419,7 +1420,7 @@ fn with_caller(
             BOT_LIST_SETTING,
             BOT_LIST_FUNCTION,
         ));
-    Ok(UNBOUND_SETTINGS
+    Ok(ACTING_APP_SETTINGS
         .into_iter()
         .chain([(VERIFIED_EMAIL_SETTING, VERIFIED_EMAIL_FUNCTION)])
         .fold(options, |options, (setting, function)| {
@@ -4085,18 +4086,20 @@ mod tests {
             move || bot_list.clone(),
         )
         .expect("register the bot list");
-        for function in UNBOUND_SETTINGS
-            .map(|(_, function)| function)
-            .into_iter()
-            .chain([VERIFIED_EMAIL_FUNCTION])
-        {
+        for function in ACTING_APP_SETTINGS.map(|(_, function)| function) {
             conn.register_noarg_sql_function::<
-                diesel::sql_types::Nullable<diesel::sql_types::Text>,
+                diesel::sql_types::Nullable<diesel::sql_types::Binary>,
                 _,
                 _,
-            >(function, behavior, || None::<String>)
-            .expect("register an unbound setting or the missing email");
+            >(function, behavior, || None::<Vec<u8>>)
+            .expect("register an acting app function");
         }
+        conn.register_noarg_sql_function::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _, _>(
+            VERIFIED_EMAIL_FUNCTION,
+            behavior,
+            || None::<String>,
+        )
+        .expect("register the missing email");
         let exemption = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let held = std::sync::Arc::clone(&exemption);
         conn.register_noarg_sql_function::<diesel::sql_types::Bool, _, _>(

@@ -567,10 +567,13 @@ impl<D: ConnettoSchema> AuthService<D> {
         let Subject::Identity(session) = checked.subject else {
             return Err(LivenessError::Refused);
         };
+        let Some(user_id) = session.context.as_ref().map(|context| context.user_id) else {
+            return Err(LivenessError::Refused);
+        };
         if !self.store.session_is_live(session.session_id).await? {
             return Err(LivenessError::Revoked);
         }
-        match self.guard.banned(&session.context.user_id).await {
+        match self.guard.banned(&user_id).await {
             Ok(None) => Ok(session),
             Ok(Some(_)) => Err(LivenessError::Banned),
             Err(err) => Err(LivenessError::BanList(err.detail().to_owned())),

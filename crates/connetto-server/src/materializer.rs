@@ -4597,7 +4597,8 @@ fn test_request(identity: &str, bot_list: &str) -> Request {
     let mut principal: Principal = Principal::unidentified(session);
     principal
         .accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(connetto_test_harness::ids::user(identity)),
+            context: Some(AuthContext::new(connetto_test_harness::ids::user(identity))),
+            acting_app: None,
             session_id: session,
             bot_list: None,
             verified_email: None,

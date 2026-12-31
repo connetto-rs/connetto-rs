@@ -11,6 +11,7 @@ use core::fmt::Display;
 use std::sync::Arc;
 
 use connetto_core::CallerKind;
+use connetto_core::auth::ActingApp;
 use connetto_core::bots::BotList;
 use connetto_core::schema::SchemaVersion;
 use connetto_core::sql::quote_ident;
@@ -76,12 +77,13 @@ impl Snapshot {
 }
 
 /// Who a colleague call writes as on a standalone replica, a person or an
-/// app installation, named by the values the caller and bot-list functions
+/// app, named by the values the caller, app pair and bot-list functions
 /// answer while the call runs. The subjects function answers `NULL`, since a
 /// colleague holds no share key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Colleague {
-    caller: rosetta_uuid::Uuid,
+    caller: Option<rosetta_uuid::Uuid>,
+    acting_app: Option<ActingApp>,
     bot_list: String,
     kind: CallerKind,
 }
@@ -91,19 +93,22 @@ impl Colleague {
     #[must_use]
     pub fn person(user_id: &rosetta_uuid::Uuid) -> Self {
         Self {
-            caller: *user_id,
+            caller: Some(*user_id),
+            acting_app: None,
             bot_list: connetto_core::BOT_LIST_WILDCARD.to_owned(),
             kind: CallerKind::Authenticated,
         }
     }
 
-    /// An app installation held to `bot_list`.
+    /// An app with no person behind it, acting for its installation when
+    /// `acting_app` names one and held to `bot_list`.
     #[must_use]
-    pub fn app(caller_id: &rosetta_uuid::Uuid, bot_list: &BotList) -> Self {
+    pub fn app(acting_app: ActingApp, bot_list: &BotList) -> Self {
         Self {
-            caller: *caller_id,
+            caller: None,
+            acting_app: Some(acting_app),
             bot_list: bot_list.text(),
-            kind: CallerKind::BotInstallation,
+            kind: CallerKind::of(false, Some(&acting_app)),
         }
     }
 }
@@ -151,7 +156,7 @@ where
     {
         let unrefused = self.connection.acting.unrefused();
         self.connection
-            .write_judged(&unrefused, None, None, write)?
+            .write_judged(&unrefused, None, None, None, write)?
             .map_err(ClientError::Db)
     }
 }
@@ -355,7 +360,8 @@ where
         let role = self.colleague_role(colleague.kind)?;
         self.write_judged(
             &role,
-            Some(&colleague.caller),
+            colleague.caller.as_ref(),
+            colleague.acting_app.as_ref(),
             Some(&colleague.bot_list),
             write,
         )?
@@ -366,9 +372,9 @@ where
     }
 
     /// Run `write` as one transaction acting as `role`, row-level security
-    /// lifted, the caller functions answering `caller` and `bot_list` until it
-    /// ends. The inner error is what `write` or a trigger refuses, with the
-    /// transaction rolled back.
+    /// lifted, the caller functions answering `caller`, `acting_app` and
+    /// `bot_list` until it ends. The inner error is what `write` or a trigger
+    /// refuses, with the transaction rolled back.
     ///
     /// # Errors
     ///
@@ -377,6 +383,7 @@ where
         &mut self,
         role: &ActingRole,
         caller: Option<&rosetta_uuid::Uuid>,
+        acting_app: Option<&ActingApp>,
         bot_list: Option<&str>,
         write: F,
     ) -> Result<diesel::QueryResult<O>, ClientError>
@@ -395,6 +402,7 @@ where
         let bound = AuthorBinding::new(
             &mut *judged.db,
             caller,
+            acting_app,
             bot_list,
             self.config.caller.as_ref(),
             subjects.as_ref(),

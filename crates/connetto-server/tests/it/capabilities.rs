@@ -61,7 +61,8 @@ fn caller(identity: Option<&str>, links: &[ShareLinkKey]) -> Principal {
     if let Some(identity) = identity {
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(connetto_test_harness::ids::user(identity)),
+                context: Some(AuthContext::new(connetto_test_harness::ids::user(identity))),
+                acting_app: None,
                 session_id,
                 bot_list: None,
                 verified_email: None,
