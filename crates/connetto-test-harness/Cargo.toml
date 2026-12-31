@@ -30,7 +30,8 @@ connetto-translate = { workspace = true, features = ["postgres"] }
 connetto-demo-deployment = { path = "../../examples/deployment" }
 # The tables the layer's publication carries already.
 connetto-schema-sync.workspace = true
-connetto-schema.workspace = true
+# Its tables read and write the replica's copies of core's tables too.
+connetto-schema = { workspace = true, features = ["sqlite"] }
 rosetta-utc = { version = "0.3.0", features = ["diesel", "postgres", "sqlite"] }
 # The demo stack mints the demo's device certificate authority with the operator tool.
 connetto-ca = { path = "../connetto-ca" }

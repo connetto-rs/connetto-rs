@@ -69,6 +69,8 @@ Each deadline is judged on the database's clock ([21-clocks.md](21-clocks.md)). 
 
 Mapping runs once, at the login callback, when connetto mints the session, not on the handshake hot path. Account linking, attaching a second provider identity to an existing user, uses the standard safe procedure. The user must be authenticated on both accounts at link time, and identities are never linked on a shared email address alone.
 
+The session row keeps the email its login's provider verified as `login_sessions.verified_email`, `NULL` when the provider gave none or gave one no invitation can name (empty or over 320 characters). The session binds that email for as long as it lives, through every refresh, and a newer sign-in of the same user with another email leaves the older session's email alone. The token, code and refresh answers hand it to the client as `verified_email`, so the replica answers the same email offline. The email is an attribute the policies read and never an identity.
+
 ### The deployment's tables
 
 The deployment provisions connetto-schema's core and layer before starting the server. Sessions and bans use core's service functions, while `ConnettoSchema` names the deployment-owned audit, push, bot and file stores. [20-deployment.md](20-deployment.md) lists the required tables.

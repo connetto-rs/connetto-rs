@@ -246,6 +246,7 @@ mod grouped_wire;
 mod failover;
 
 mod idle_limit;
+mod invitations;
 mod kind_grants;
 mod lifecycle;
 mod live_rules;

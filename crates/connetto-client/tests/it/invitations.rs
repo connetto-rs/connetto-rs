@@ -4,12 +4,16 @@
 use core::time::Duration;
 
 use connetto_client::{
-    ClientBuilder, ConnettoConnection, DataDir, HeldCredential, MemoryRefreshStore, SyncSchema,
+    ClientBuilder, ConnettoConnection, DataDir, Grant, HeldCredential, Lifetime,
+    MemoryRefreshStore, SyncSchema,
 };
 use connetto_core::messages::ControlMessage;
 use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::{IncomingFrame, Transport};
 use connetto_core::{LoopbackTransport, MAJOR_DIRECTIVE};
+use connetto_test_harness::Fixture;
+use connetto_test_harness::invitations::{InvitationServer, Invitations, Invited, reads};
+use connetto_test_harness::server_fixture::PG_SERIAL;
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{Nullable, Text};
@@ -40,9 +44,18 @@ fn invitee(email: Option<&str>) -> HeldCredential {
 
 /// Open the replica in `dir` with no server.
 async fn open(dir: &TempDir, credential: HeldCredential) -> ConnettoConnection<LoopbackTransport> {
+    open_over(schema(), dir, credential).await
+}
+
+/// Open the replica of `schema` in `dir` with no server.
+async fn open_over(
+    schema: SyncSchema,
+    dir: &TempDir,
+    credential: HeldCredential,
+) -> ConnettoConnection<LoopbackTransport> {
     let store = super::support::key_store(&credential).await;
     ClientBuilder::new(
-        schema(),
+        schema,
         super::support::NeverDial::<LoopbackTransport>::default(),
     )
     .signed_in(credential)
@@ -158,6 +171,122 @@ async fn a_peer_author_binds_no_email() {
         "the receiver's email opened the row to a peer author"
     );
     assert_eq!(visible(&mut conn), 1, "the receiver reads as itself again");
+}
+
+/// The invitee `b` of an organization that `a` founded and invited `b` to
+/// from `a`'s own client, `b`'s replica in `dir` holding the invitation
+/// its live subscription delivered, closed again.
+async fn invited_replica(
+    server: &InvitationServer,
+    dir: &TempDir,
+) -> (Invited, rosetta_uuid::Uuid) {
+    let mut admin = server.organizer(server.sign_in("a").await).await;
+    let invitee = server.sign_in("b").await;
+    let organization = admin.found().await;
+    let pending = admin.invite(organization, "b@example.test").await;
+    admin.close().await;
+    let invitee_id = invitee.user_id;
+    let device = server.connect_durable(invitee, dir.path()).await;
+    let mut invitations = device.follow(Invitations, Lifetime::Kept).await;
+    reads(
+        &mut invitations,
+        &[(pending.id, "b@example.test".to_owned(), None)],
+    )
+    .await;
+    drop(invitations);
+    device.close().await;
+    (pending, invitee_id)
+}
+
+/// The credential of a launch that refreshed nothing, naming `email` only
+/// when a new login verified one.
+fn offline(user: &rosetta_uuid::Uuid, email: Option<&str>) -> HeldCredential {
+    HeldCredential::new(Grant::new("offline"), user)
+        .expect("a held credential serializes its id")
+        .with_verified_email(email.map(str::to_owned))
+}
+
+/// The invitee's replica, offline after receiving the invitation, admits the
+/// membership naming it through the translated `memberships_insert` reading
+/// the email its login kept, and records it for upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_replica_admits_the_acceptance_offline() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let server = InvitationServer::start(&fixture).await;
+    let dir = tempdir().expect("temp dir");
+    let (pending, invitee) = invited_replica(&server, &dir).await;
+    let schema = server.schema().clone();
+    server.stop().await;
+
+    let mut conn = open_over(schema, &dir, offline(&invitee, None)).await;
+    assert_eq!(answered_email(&mut conn).as_deref(), Some("b@example.test"));
+    conn.write(|connection| pending.accept(connection, &invitee))
+        .expect("the replica admits the acceptance");
+    let held: i64 = connetto_schema::memberships::table
+        .filter(connetto_schema::memberships::invitation_id.eq(pending.id))
+        .count()
+        .get_result(conn.conn())
+        .expect("read the memberships");
+    assert_eq!(held, 1, "the replica holds the acceptance");
+}
+
+/// The same replica under a login verifying another email refuses the
+/// membership offline, since no pending invitation names that email.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_replica_refuses_another_email_offline() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let server = InvitationServer::start(&fixture).await;
+    let dir = tempdir().expect("temp dir");
+    let (pending, invitee) = invited_replica(&server, &dir).await;
+    let schema = server.schema().clone();
+    server.stop().await;
+
+    let mut conn = open_over(schema, &dir, offline(&invitee, Some("c@example.test"))).await;
+    let refused = conn
+        .write(|connection| pending.accept(connection, &invitee))
+        .expect_err("another email accepts no invitation");
+    assert!(
+        refused.to_string().contains("row-level security policy"),
+        "{refused}"
+    );
+    assert!(conn.unsynced().is_empty(), "nothing waits for upload");
+}
+
+/// The acceptance written offline uploads once the invitee is back, the
+/// server's trigger marks the invitation accepted, and the mark reaches the
+/// invitee's replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_marks_the_invitation_accepted_on_the_replica() {
+    let _keyring = connetto_test_harness::isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let server = InvitationServer::start(&fixture).await;
+    let dir = tempdir().expect("temp dir");
+    let (pending, invitee) = invited_replica(&server, &dir).await;
+    {
+        let mut conn = open_over(server.schema().clone(), &dir, offline(&invitee, None)).await;
+        conn.write(|connection| pending.accept(connection, &invitee))
+            .expect("the replica admits the acceptance");
+    }
+
+    let mut device = server
+        .connect_durable(server.sign_in("b").await, dir.path())
+        .await;
+    let settled = device.settled().await;
+    assert!(settled.is_none(), "{settled:?}");
+    let mut invitations = device.follow(Invitations, Lifetime::Kept).await;
+    reads(
+        &mut invitations,
+        &[(pending.id, "b@example.test".to_owned(), Some(invitee))],
+    )
+    .await;
+    drop(invitations);
+    device.close().await;
+    server.stop().await;
 }
 
 /// A replica file whose `_connetto_meta` predates the email column gains it

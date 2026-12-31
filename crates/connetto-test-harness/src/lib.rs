@@ -56,6 +56,7 @@ pub mod events;
 pub mod fanout;
 pub mod ids;
 pub mod inspector;
+pub mod invitations;
 pub mod ios_signing;
 pub mod leg;
 pub mod leg_wire;
