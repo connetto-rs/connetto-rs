@@ -251,18 +251,23 @@ pub(crate) async fn settle(
         .await;
     settled.unwrap_or_else(|error| {
         let refusal = refusal(&error, forks.then_some(open_fork_cap));
-        match refusal {
-            SuggestionRefusal::Failed => {
-                tracing::error!(request_id, %error, "a suggestion request failed");
-            }
-            // The client hears no reason for these, so the log holds it.
-            SuggestionRefusal::NotAllowed | SuggestionRefusal::Unavailable => {
-                tracing::warn!(request_id, %error, "a suggestion request was refused");
-            }
-            _ => tracing::debug!(request_id, %error, "a suggestion request was refused"),
-        }
+        log_refusal(&request_id, &error, &refusal);
         SuggestionOutcome::Refused(refusal)
     })
+}
+
+/// Log why `request_id` was answered with `refusal`, loudly where the client
+/// hears no reason.
+fn log_refusal(request_id: &str, error: &Error, refusal: &SuggestionRefusal) {
+    match refusal {
+        SuggestionRefusal::Failed => {
+            tracing::error!(request_id, %error, "a suggestion request failed");
+        }
+        SuggestionRefusal::NotAllowed | SuggestionRefusal::Unavailable => {
+            tracing::warn!(request_id, %error, "a suggestion request was refused");
+        }
+        _ => tracing::debug!(request_id, %error, "a suggestion request was refused"),
+    }
 }
 
 /// The refusal `error` answers, `open_fork_cap` being the cap a fork was
@@ -300,15 +305,69 @@ fn refusal(error: &Error, open_fork_cap: Option<u32>) -> SuggestionRefusal {
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
 
     use connetto_core::SessionId;
     use connetto_core::auth::Principal;
     use diesel::result::DatabaseErrorKind;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use tracing::instrument::WithSubscriber as _;
 
     use super::*;
     use crate::capability::BindingSettings;
     use crate::reexec::coded_error;
+
+    /// What a test logged, every level included.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+            let log = self.clone();
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || log.clone())
+                .finish()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("the log").clone()).expect("the log is text")
+        }
+    }
+
+    /// An operator finds the database's reason under the request's id, at a
+    /// level that stands out where the client was told none.
+    #[test]
+    fn a_refusal_without_a_reason_is_logged_with_one() {
+        for (code, level) in [
+            ("42883", "ERROR"),
+            ("42501", "WARN"),
+            ("40P01", "WARN"),
+            ("P0002", "DEBUG"),
+        ] {
+            let log = Log::default();
+            let error = coded_error(DatabaseErrorKind::Unknown, code, "the reason");
+            tracing::subscriber::with_default(log.subscriber(), || {
+                log_refusal("logged-request", &error, &refusal(&error, None));
+            });
+            let text = log.text();
+            for part in [level, "the reason", "logged-request"] {
+                assert!(text.contains(part), "{code} logged {text}");
+            }
+        }
+    }
 
     /// The states no request test raises. A caller told `Failed` has no
     /// reason to try again, so an outage must never read as one.
@@ -355,15 +414,23 @@ mod tests {
             root_table: "recipes".to_owned(),
             fork: key,
         });
+        let log = Log::default();
+        let outcome = settle(
+            &pool,
+            CallerBinding::of(&caller, &BindingSettings::default()),
+            request,
+            1,
+        )
+        .with_subscriber(log.subscriber())
+        .await;
         assert_eq!(
-            settle(
-                &pool,
-                CallerBinding::of(&caller, &BindingSettings::default()),
-                request,
-                1,
-            )
-            .await,
+            outcome,
             SuggestionOutcome::Refused(SuggestionRefusal::Unavailable)
+        );
+        let text = log.text();
+        assert!(
+            text.contains("WARN") && text.contains("unreachable"),
+            "{text}"
         );
     }
 }

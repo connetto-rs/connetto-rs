@@ -21,6 +21,7 @@ use diesel_async::RunQueryDsl as _;
 use tokio::net::TcpStream;
 
 use super::lifecycle::{BOUND, next_control};
+use super::logging::{open_log, record_logged};
 
 diesel::table! {
     recipes (namespace_id, id) {
@@ -513,6 +514,7 @@ async fn refusals_name_their_reason() {
 /// bound is deferred by its id while another is being settled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_over_the_reader_share_is_deferred() {
+    open_log();
     let _keyring = isolated_session_keyring();
     let _serial = PG_SERIAL.lock().await;
     let fixture = Fixture::acquire().await;
@@ -542,7 +544,10 @@ async fn a_request_over_the_reader_share_is_deferred() {
     for requester in [&mut first, &mut second] {
         requester
             .transport
-            .send_control(fork(soup)("held".to_owned(), ROOT_TABLE.to_owned()))
+            .send_control(fork(soup)(
+                "over-the-share".to_owned(),
+                ROOT_TABLE.to_owned(),
+            ))
             .await
             .expect("send the request");
     }
@@ -554,7 +559,12 @@ async fn a_request_over_the_reader_share_is_deferred() {
     let ControlMessage::RateLimited(deferred) = deferred else {
         panic!("the request was answered {deferred:?}");
     };
-    assert_eq!(deferred.related_to.as_deref(), Some("held"));
+    assert_eq!(deferred.related_to.as_deref(), Some("over-the-share"));
+    assert!(record_logged(
+        "request deferred, the unreserved reader share is full",
+        "request_id",
+        "over-the-share",
+    ));
     diesel::sql_query("SELECT pg_advisory_unlock(2)")
         .execute(&mut *holder)
         .await

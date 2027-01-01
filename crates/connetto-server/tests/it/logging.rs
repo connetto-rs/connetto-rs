@@ -104,6 +104,12 @@ where
         .await
 }
 
+/// Open the shared log, for a test that reads it through [`record_logged`]
+/// alone.
+pub(crate) fn open_log() {
+    LazyLock::force(&BUFFER);
+}
+
 /// Whether any record the target has logged carries `message` with the
 /// `field` value containing `needle`, out of the whole shared buffer.
 ///
