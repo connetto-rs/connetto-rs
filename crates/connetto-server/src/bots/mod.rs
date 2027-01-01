@@ -1,18 +1,15 @@
-//! The bot registry (R91): the one-time codes that register a bot, the bots
-//! themselves, their list versions and the installations that serve owners.
+//! The bot registry (R91) on connetto-schema's core tables, the codes that
+//! register an app's key and list, the list versions and the installations
+//! that serve organizations.
 //!
-//! The deployment declares the tables and names them through the
-//! [`ConnettoBotSchema`] member of its
-//! [`ConnettoSchema`](crate::schema::ConnettoSchema), by hand or through
-//! [`connetto_schema!`](crate::connetto_schema). [`pg_bot_registry`]
-//! runs the registration decisions over them on the owner pool.
+//! The deployment names the calls through the [`ConnettoBotSchema`] member
+//! of its [`ConnettoSchema`](crate::schema::ConnettoSchema), [`CoreBots`] by
+//! default. [`pg_bot_registry`] runs the registration over it on the owner
+//! pool.
 
 pub mod schema;
 
-#[doc(hidden)]
-pub use schema::Uuid;
-pub use schema::{__public_key, __verb};
 pub use schema::{
-    BotFacts, CodeFacts, ConnettoBotSchema, Installation, InstalledApp, ListEntry, ListRow, NewBot,
+    ConnettoBotSchema, CoreBots, Installation, InstalledApp, KeyRegistration, ListEntry, ListRow,
     PgBotRegistry, Registered, RegistryError, Statement, Verb, pg_bot_registry,
 };

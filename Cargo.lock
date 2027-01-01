@@ -1603,7 +1603,7 @@ dependencies = [
  "ring",
  "rmp",
  "rmp-serde",
- "rosetta-utc 0.2.0",
+ "rosetta-utc",
  "rosetta-uuid",
  "rustix",
  "rustls",
@@ -1992,7 +1992,7 @@ dependencies = [
  "diesel",
  "diesel-builders",
  "regex",
- "rosetta-utc 0.3.0",
+ "rosetta-utc",
  "rosetta-uuid",
  "serde",
  "serde_json",
@@ -2014,7 +2014,7 @@ dependencies = [
  "diesel-builders",
  "regex",
  "rosetta-time",
- "rosetta-utc 0.3.0",
+ "rosetta-utc",
  "rosetta-uuid",
  "serde",
  "serde_json",
@@ -2060,7 +2060,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rmp-serde",
- "rosetta-utc 0.3.0",
+ "rosetta-utc",
  "rosetta-uuid",
  "serde",
  "serde_bytes",
@@ -2151,7 +2151,7 @@ dependencies = [
  "pg_walstream",
  "reqwest 0.13.5",
  "ring",
- "rosetta-utc 0.3.0",
+ "rosetta-utc",
  "rosetta-uuid",
  "rustls",
  "serde",
@@ -5192,7 +5192,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -9448,17 +9448,6 @@ name = "rosetta-time"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cdef0e3a93aa3f7f3a41220fa7ccba8f88483bd6eb620ee1bdcfe4c425ca9e"
-dependencies = [
- "diesel",
- "jiff 1.1.1",
- "serde",
-]
-
-[[package]]
-name = "rosetta-utc"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21d3a3bfb186b64a244feab9ec4852932a0d90fbec28822f822879d394164c5c"
 dependencies = [
  "diesel",
  "jiff 1.1.1",

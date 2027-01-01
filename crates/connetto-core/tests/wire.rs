@@ -5,6 +5,7 @@
 //! framed path. Any change to a serde annotation or a field type that would
 //! silently break the wire will fail one of these tests.
 
+use connetto_core::auth::NamespacedId;
 use connetto_core::{
     Cursor, Major, SchemaVersion,
     codec::{
@@ -108,7 +109,6 @@ fn registration_frames_round_trip() {
     round_trip_control(&ControlMessage::Challenge(Challenge { nonce: [0x11; 32] }));
     round_trip_control(&ControlMessage::RegisterBot(RegisterBot {
         code: "K7QX-2M9P-WF4D-8H3T-6CRN-A5".into(),
-        name: "bot-a".into(),
         public_key: [0x02; 32],
         list: vec![
             BotListEntry {
@@ -125,7 +125,10 @@ fn registration_frames_round_trip() {
         signature: vec![0x03; 64],
     }));
     round_trip_control(&ControlMessage::BotRegistered(BotRegistered {
-        bot_id: "6ba7b810-9dad-11d1-80b4-00c04fd430c8".into(),
+        app: NamespacedId {
+            namespace_id: uuid::Uuid::from_u128(0x6ba7_b810_9dad_11d1_80b4_00c0_4fd4_30c8).into(),
+            id: uuid::Uuid::from_u128(0x6ba7_b811_9dad_11d1_80b4_00c0_4fd4_30c8).into(),
+        },
     }));
     round_trip_control(&ControlMessage::RegistrationRefused);
 }

@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::NamespacedId;
+
 /// The domain separator of the message a bot signs to register (R91).
 ///
 /// The bytes precede the connection's nonce in the signed message. R99's
@@ -56,8 +58,6 @@ pub struct Challenge {
 pub struct RegisterBot {
     /// The registration code the person's app showed once.
     pub code: String,
-    /// The name the bot goes by.
-    pub name: String,
     /// The Ed25519 public key the bot registers and later signs with.
     pub public_key: [u8; 32],
     /// The tables and verbs the bot asks for.
@@ -71,7 +71,6 @@ pub struct RegisterBot {
 /// The settled registration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotRegistered {
-    /// The bot id, minted at the first registration and kept by later ones,
-    /// in the dashed form the database shows it.
-    pub bot_id: String,
+    /// The app the code registered, the pair its later logins bind.
+    pub app: NamespacedId,
 }

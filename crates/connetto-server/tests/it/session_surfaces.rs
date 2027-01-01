@@ -18,6 +18,7 @@ use connetto_server::{
     AuthConfig, CapabilityIssuer, InstalledApp, LivenessError, MintedKey, ServerHandle,
     ServerParts, TokenAuthority,
 };
+use connetto_test_harness::registry::RegistryApp;
 use connetto_test_harness::share_links::ShareFixture;
 use connetto_test_harness::{Fixture, isolated_session_keyring};
 use diesel::QueryableByName;
@@ -379,23 +380,28 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
     let also_shared = share_link("milan");
     minted(&served.pool, phone_session, &user, shared).await;
     minted(&served.pool, laptop_session, &user, also_shared).await;
-    let bot = uuid::Uuid::new_v4();
-    for statement in [
-        format!(
-            "INSERT INTO connetto_bots (id, owner, name, public_key, list_version) \
-             VALUES ('{bot}', '{someone}', 'Reminders', decode(repeat('00', 32), 'hex'), 1)",
-            someone = connetto_test_harness::ids::user("someone"),
-        ),
-        format!(
-            "INSERT INTO connetto_installations (id, bot, owner, accepted_version) \
-             VALUES ('{mine}', '{bot}', '{user}', 1), ('{theirs}', '{bot}', '{someone}', 1)",
-            mine = connetto_test_harness::ids::user("mine"),
-            theirs = connetto_test_harness::ids::user("theirs"),
-            someone = connetto_test_harness::ids::user("someone"),
-        ),
-    ] {
-        connetto_test_harness::server_fixture::exec(&served.pool, &statement).await;
-    }
+    let administered = RegistryApp::for_user(&served.pool, user, "administered").await;
+    administered.found(&served.pool, "Reminders").await;
+    administered.publish(&served.pool, 1, &[]).await;
+    let mine = administered
+        .install(
+            &served.pool,
+            connetto_test_harness::ids::user("mine"),
+            1,
+            &[],
+        )
+        .await;
+    let theirs = RegistryApp::named("someone");
+    theirs.seed(&served.pool, "Reminders").await;
+    theirs.publish(&served.pool, 1, &[]).await;
+    theirs
+        .install(
+            &served.pool,
+            connetto_test_harness::ids::user("theirs"),
+            1,
+            &[],
+        )
+        .await;
     assert_eq!(provider_tokens(&served.pool, phone_session).await, 1);
 
     let ended = handle.end_session(&user, phone_session).await.expect("end");
@@ -411,11 +417,11 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
     assert_eq!(
         ended.installations,
         vec![InstalledApp {
-            installation: connetto_test_harness::ids::user("mine"),
-            app: bot,
+            installation: mine,
+            app: administered.app,
             app_name: "Reminders".to_owned(),
         }],
-        "every installation of the person, and nobody else's"
+        "every installation in an organization the person administers, and nobody else's"
     );
     assert_eq!(
         provider_tokens(&served.pool, phone_session).await,
@@ -435,6 +441,48 @@ async fn ending_sessions_answers_what_they_left_behind_and_forgets_their_provide
         vec![also_shared]
     );
     assert_eq!(provider_tokens(&served.pool, laptop_session).await, 0);
+}
+
+/// An installation in an organization the person is only a member of is not
+/// among what an ended session left behind, since only an admin removes it.
+#[tokio::test]
+async fn ending_sessions_lists_no_installation_of_an_organization_the_person_only_belongs_to() {
+    let _keyring = isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served(&fixture).await;
+
+    let (token, user, _) = mint_tokens(&served.base, "milan").await;
+    let session = served
+        .handle
+        .verify_live(&token)
+        .await
+        .expect("live")
+        .session_id;
+    let joined = RegistryApp::named("joined");
+    joined.seed(&served.pool, "Reminders").await;
+    joined.admit(&served.pool, user).await;
+    joined.publish(&served.pool, 1, &[]).await;
+    joined
+        .install(
+            &served.pool,
+            connetto_test_harness::ids::user("joined"),
+            1,
+            &[],
+        )
+        .await;
+
+    let ended = served
+        .handle
+        .end_session(&user, session)
+        .await
+        .expect("end");
+    assert_eq!(ended.sessions, vec![session]);
+    assert!(
+        ended.installations.is_empty(),
+        "a member's ended session lists no installation, got {:?}",
+        ended.installations
+    );
 }
 
 /// A link the issuer certified for a session is among what that session left

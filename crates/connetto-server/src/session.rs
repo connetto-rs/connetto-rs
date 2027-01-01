@@ -39,7 +39,10 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use connetto_core::auth::{AuthContext, ContentCarry, Principal, Subject, VerifiedSession};
+use connetto_core::auth::{
+    AuthContext, ContentCarry, NamespacedId, Principal, Subject, VerifiedSession,
+};
+use connetto_core::bots::{BotList, BotListRefusal};
 use connetto_core::chain::{self, GENESIS};
 use connetto_core::device_cert::{KeyId, spki_point};
 use connetto_core::exchange::{
@@ -76,7 +79,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::bb8::Pool;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
-use sha2::{Digest, Sha256};
 use sqlite_diff_rs::{
     DiffOps, Indirect, ParsedDiffSet, PatchDelete, PatchSet, PatchsetOp, TableSchema,
 };
@@ -1349,8 +1351,8 @@ impl FailedAuthorization for core::convert::Infallible {
 /// What the registry settled a registration into (R91).
 #[derive(Debug)]
 enum RegistrationOutcome {
-    /// The bot's id, answered with the registered frame.
-    Registered(Uuid),
+    /// The app the code registered, answered with the registered frame.
+    Registered(NamespacedId),
     /// The registration was refused, answered with the refusal frame.
     Refused(RegistrationRefusal),
 }
@@ -1374,7 +1376,9 @@ enum RegistrationRefusal {
     /// The signature does not verify against the presented key for this
     /// connection's nonce.
     Signature,
-    /// The code is unknown, expired or already used, or no registry is wired.
+    /// The list is one connetto-schema's core does not store.
+    List(#[expect(dead_code, reason = "the refusal is reported through its Debug")] BotListRefusal),
+    /// Core refused the code, or no registry is wired.
     Code,
 }
 
@@ -6956,95 +6960,94 @@ where
         // connection alone, so the gate mints the id the tally names.
         let session = SessionId::from_uuid(Uuid::new_v4());
         let mut nonce = Self::mint_nonce();
-        let result: Result<Option<(Handshake, [u8; 32])>, SessionError> =
-            loop {
-                if self.shutting_down.load(Ordering::Acquire) {
-                    let _ = transport
-                        .send_control(ControlMessage::FatalError(FatalError::new(
-                            FatalErrorReason::ServerShuttingDown,
-                        )))
-                        .await;
-                    break Ok(None);
-                }
-                if let Err(err) = transport
-                    .send_control(ControlMessage::Challenge(Challenge { nonce }))
-                    .await
-                    .map_err(transport_err)
-                {
-                    break Err(err);
-                }
-                let frame =
-                    match tokio::time::timeout(self.config.first_frame_budget(), transport.recv())
-                        .await
-                    {
-                        Ok(frame) => frame.map_err(transport_err),
-                        Err(_) => Err(SessionError::Protocol(
-                            "no first frame before the deadline".into(),
-                        )),
-                    };
-                match frame {
-                    Err(err) => break Err(err),
-                    Ok(None) => break Ok(None),
-                    Ok(Some(IncomingFrame::Control(ControlMessage::Handshake(handshake)))) => {
-                        break Ok(Some((handshake, nonce)));
-                    }
-                    Ok(Some(IncomingFrame::Control(ControlMessage::RegisterBot(registration)))) => {
-                        match self.settle_registration(&registration, &nonce).await {
-                            Ok(RegistrationOutcome::Registered(bot)) => {
-                                if let Err(err) = transport
-                                    .send_control(ControlMessage::BotRegistered(BotRegistered {
-                                        bot_id: bot.to_string(),
-                                    }))
-                                    .await
-                                    .map_err(transport_err)
-                                {
-                                    break Err(err);
-                                }
-                            }
-                            Ok(RegistrationOutcome::Refused(refusal)) => {
-                                tracing::warn!(?refusal, "a registration was refused");
-                                if let Err(err) = transport
-                                    .send_control(ControlMessage::RegistrationRefused)
-                                    .await
-                                    .map_err(transport_err)
-                                {
-                                    break Err(err);
-                                }
-                                // The refusal is metered at the tier that has not
-                                // proved an identity, the way a handshake's
-                                // refused grants are.
-                                if self.guard.refused_grants(
-                                    Caller {
-                                        session,
-                                        user: None,
-                                    },
-                                    1,
-                                ) == Reaction::Close
-                                {
-                                    break Ok(None);
-                                }
-                            }
-                            Err(err) => break Err(err),
-                        }
-                    }
-                    Ok(Some(_)) => {
-                        break Err(SessionError::Protocol(
-                            "expected a handshake or a registration first".into(),
-                        ));
-                    }
-                }
-                // A settlement that landed on the shutdown flag is told
-                // the shutdown instead of opening another round.
-                if self.shutting_down.load(Ordering::Acquire) {
-                    let _ = transport
-                        .send_control(ControlMessage::FatalError(FatalError::new(
-                            FatalErrorReason::ServerShuttingDown,
-                        )))
-                        .await;
-                    break Ok(None);
-                }
-                nonce = Self::mint_nonce();
+        let result: Result<Option<(Handshake, [u8; 32])>, SessionError> = loop {
+            if self.shutting_down.load(Ordering::Acquire) {
+                let _ = transport
+                    .send_control(ControlMessage::FatalError(FatalError::new(
+                        FatalErrorReason::ServerShuttingDown,
+                    )))
+                    .await;
+                break Ok(None);
+            }
+            if let Err(err) = transport
+                .send_control(ControlMessage::Challenge(Challenge { nonce }))
+                .await
+                .map_err(transport_err)
+            {
+                break Err(err);
+            }
+            let frame = match tokio::time::timeout(
+                self.config.first_frame_budget(),
+                transport.recv(),
+            )
+            .await
+            {
+                Ok(frame) => frame.map_err(transport_err),
+                Err(_) => Err(SessionError::Protocol(
+                    "no first frame before the deadline".into(),
+                )),
             };
+            match frame {
+                Err(err) => break Err(err),
+                Ok(None) => break Ok(None),
+                Ok(Some(IncomingFrame::Control(ControlMessage::Handshake(handshake)))) => {
+                    break Ok(Some((handshake, nonce)));
+                }
+                Ok(Some(IncomingFrame::Control(ControlMessage::RegisterBot(registration)))) => {
+                    match self.settle_registration(&registration, &nonce).await {
+                        Ok(RegistrationOutcome::Registered(app)) => {
+                            if let Err(err) = transport
+                                .send_control(ControlMessage::BotRegistered(BotRegistered { app }))
+                                .await
+                                .map_err(transport_err)
+                            {
+                                break Err(err);
+                            }
+                        }
+                        Ok(RegistrationOutcome::Refused(refusal)) => {
+                            tracing::warn!(?refusal, "a registration was refused");
+                            if let Err(err) = transport
+                                .send_control(ControlMessage::RegistrationRefused)
+                                .await
+                                .map_err(transport_err)
+                            {
+                                break Err(err);
+                            }
+                            // The refusal is metered at the tier that has not
+                            // proved an identity, the way a handshake's
+                            // refused grants are.
+                            if self.guard.refused_grants(
+                                Caller {
+                                    session,
+                                    user: None,
+                                },
+                                1,
+                            ) == Reaction::Close
+                            {
+                                break Ok(None);
+                            }
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
+                Ok(Some(_)) => {
+                    break Err(SessionError::Protocol(
+                        "expected a handshake or a registration first".into(),
+                    ));
+                }
+            }
+            // A settlement that landed on the shutdown flag is told
+            // the shutdown instead of opening another round.
+            if self.shutting_down.load(Ordering::Acquire) {
+                let _ = transport
+                    .send_control(ControlMessage::FatalError(FatalError::new(
+                        FatalErrorReason::ServerShuttingDown,
+                    )))
+                    .await;
+                break Ok(None);
+            }
+            nonce = Self::mint_nonce();
+        };
         // The tally id is minted here and is not the session id run_session retires.
         self.guard.forget_connection(session);
         result
@@ -7097,24 +7100,24 @@ where
                 optional: entry.optional,
             });
         }
+        if let Err(refusal) =
+            BotList::new(list.iter().map(|entry| (entry.table.clone(), entry.verb)))
+        {
+            return Ok(RegistrationOutcome::Refused(RegistrationRefusal::List(
+                refusal,
+            )));
+        }
         let message = bot_registration_message(nonce);
         let key = UnparsedPublicKey::new(&ED25519, &registration.public_key);
         if key.verify(&message, &registration.signature).is_err() {
             return Ok(RegistrationOutcome::Refused(RegistrationRefusal::Signature));
         }
-        let code_hash: [u8; 32] =
-            Sha256::digest(connetto_core::bots::canonical_code(&registration.code).as_bytes())
-                .into();
+        let secret = connetto_core::bots::canonical_code(&registration.code);
         match registry
-            .register(
-                code_hash,
-                registration.public_key,
-                registration.name.clone(),
-                &list,
-            )
+            .register(secret.as_bytes(), registration.public_key, &list)
             .await
         {
-            Ok(registered) => Ok(RegistrationOutcome::Registered(registered.bot)),
+            Ok(registered) => Ok(RegistrationOutcome::Registered(registered.app)),
             Err(RegistryError::Refused) => {
                 Ok(RegistrationOutcome::Refused(RegistrationRefusal::Code))
             }
@@ -14948,7 +14951,6 @@ mod tests {
         client
             .send_control(ControlMessage::RegisterBot(RegisterBot {
                 code: "no-such-code".to_owned(),
-                name: "bot-a".to_owned(),
                 public_key: [0; 32],
                 list: vec![],
                 signature: vec![],

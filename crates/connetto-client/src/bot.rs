@@ -3,25 +3,24 @@
 //! A bot opens a connection to the server, waits for the challenge the server
 //! opens every connection with, signs the connection's nonce under the
 //! registration's domain separator, and sends the registration. The answer is
-//! the bot id, or the one undisclosing refusal, after which the connection
-//! carries on with a fresh challenge.
+//! the app the code registered, or the one undisclosing refusal, after which
+//! the connection carries on with a fresh challenge.
 
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
+use connetto_core::auth::NamespacedId;
 use connetto_core::messages::{
     BotListEntry, ControlMessage, RegisterBot, bot_registration_message,
 };
 use connetto_core::traits::{IncomingFrame, Transport};
 
 use crate::ClientError;
-use uuid::Uuid;
+
 /// What a bot presents to register.
 #[derive(Debug)]
 pub struct Registration {
     /// The registration code the person's app showed once.
     pub code: String,
-    /// The name the bot goes by.
-    pub name: String,
     /// The bot's Ed25519 key.
     pub key_pair: Ed25519KeyPair,
     /// The tables and verbs the bot asks for.
@@ -32,9 +31,9 @@ pub struct Registration {
 ///
 /// Waits for the challenge the server opens the connection with, signs the
 /// connection's nonce with the bot's key, sends the registration, and ends
-/// with the bot id or the refusal. A refused registration spends the nonce,
-/// so the challenge that follows belongs to the next frame of this
-/// connection.
+/// with the app the code registered or the refusal. A refused registration
+/// spends the nonce, so the challenge that follows belongs to the next frame
+/// of this connection.
 ///
 /// # Errors
 ///
@@ -43,7 +42,7 @@ pub struct Registration {
 pub async fn register<T: Transport>(
     transport: &mut T,
     registration: &Registration,
-) -> Result<Uuid, ClientError>
+) -> Result<NamespacedId, ClientError>
 where
     T::Error: core::fmt::Display,
 {
@@ -77,7 +76,6 @@ where
     transport
         .send_control(ControlMessage::RegisterBot(RegisterBot {
             code: registration.code.clone(),
-            name: registration.name.clone(),
             public_key,
             list: registration.list.clone(),
             signature: signature.as_ref().to_vec(),
@@ -89,11 +87,7 @@ where
         .await
         .map_err(|e| ClientError::Transport(e.to_string()))?
     {
-        Some(IncomingFrame::Control(ControlMessage::BotRegistered(answer))) => {
-            Uuid::parse_str(&answer.bot_id).map_err(|e| {
-                ClientError::Protocol(format!("the registered bot id is not a uuid: {e}"))
-            })
-        }
+        Some(IncomingFrame::Control(ControlMessage::BotRegistered(answer))) => Ok(answer.app),
         Some(IncomingFrame::Control(ControlMessage::RegistrationRefused)) => {
             Err(ClientError::RegistrationRefused)
         }

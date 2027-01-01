@@ -356,6 +356,8 @@ pub(crate) enum ServiceRole {
     Abuse,
     /// `identity_writer`, provisioning the signed-in account's `users` row.
     IdentityWriter,
+    /// `app_registrar`, redeeming a bot's registration code.
+    AppRegistrar,
 }
 
 impl ServiceRole {
@@ -369,6 +371,7 @@ impl ServiceRole {
             Self::AccountAuditor => "account_auditor",
             Self::Abuse => "abuse_service",
             Self::IdentityWriter => "identity_writer",
+            Self::AppRegistrar => "app_registrar",
         }
     }
 }

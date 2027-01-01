@@ -30,6 +30,7 @@ use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin
 
 use crate::audit::{AccountEventStore, MintedKey, SyncOp, SyncStore, pg_audit_hook, pg_sync_hook};
 use crate::auth::{Authorization, WatcherContext};
+use crate::capability::{BindingSettings, CallerBinding};
 
 use crate::bots::{ConnettoBotSchema, InstalledApp, pg_bot_registry};
 use crate::defaults::ConnettoDefaults;
@@ -50,6 +51,7 @@ use crate::session::{
 };
 use crate::throttle::{ThrottleConfig, Tier};
 use crate::writer_schema;
+use connetto_core::auth::{AuthContext, KindRoles, Principal, Subject};
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ContentVerb, FatalErrorReason};
 use connetto_core::traits::{ContentTicketSigner, HandshakeAuthority};
@@ -777,9 +779,9 @@ pub struct Ended {
     pub sessions: Vec<SessionId>,
     /// The share links those sessions minted.
     pub share_keys: Vec<MintedKey>,
-    /// Every installation the person owns, since an installation records no
-    /// session. The person removes one they did not make by deleting its
-    /// row.
+    /// Every installation of an organization the person administers, since
+    /// an installation records no session. The person removes one they did
+    /// not make by deleting its row.
     pub installations: Vec<InstalledApp>,
 }
 
@@ -1087,9 +1089,29 @@ where
         let share_keys = AccountEventStore::minted_by(&self.pool, &sessions)
             .await
             .map_err(|err| failed(&err))?;
-        let installations = <D::Bots as ConnettoBotSchema>::installations_of(&mut conn, *user)
+        let mut person = Principal::unidentified(sessions[0]);
+        person
+            .accept(Subject::Identity(VerifiedSession {
+                context: Some(AuthContext::new(*user)),
+                acting_app: None,
+                session_id: sessions[0],
+                bot_list: None,
+                verified_email: None,
+            }))
+            .expect("an unidentified principal takes one identity");
+        // Core's policies read core's settings and roles, whatever the
+        // deployment renames.
+        let binding = CallerBinding::of(
+            &person,
+            &BindingSettings::default().with_kind_roles(KindRoles::defaults().clone()),
+        );
+        let installations = conn
+            .transaction(async move |conn| {
+                binding.apply(conn).await?;
+                <D::Bots as ConnettoBotSchema>::installations_of(conn).await
+            })
             .await
-            .map_err(|err| failed(&err))?;
+            .map_err(|err: diesel::result::Error| failed(&err))?;
         Ok(Ended {
             sessions,
             share_keys,

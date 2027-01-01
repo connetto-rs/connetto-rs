@@ -64,6 +64,7 @@ pub mod native_client;
 pub mod peer_devices;
 pub mod peer_proof;
 pub mod recipes;
+pub mod registry;
 pub mod relay;
 pub mod roster;
 pub mod router;
@@ -107,9 +108,10 @@ pub const FIXTURE_ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
      CREATE ROLE account_auditor NOLOGIN;\n\
      CREATE ROLE abuse_service NOLOGIN;\n\
      CREATE ROLE identity_writer NOLOGIN;\n\
+     CREATE ROLE app_registrar NOLOGIN;\n\
      GRANT anon, authenticated, bot_installation, bot, delegated TO app_reader \
        WITH INHERIT FALSE, SET TRUE;\n\
-     GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer \
+     GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer, app_registrar \
        TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \

@@ -15,7 +15,9 @@ use connetto_core::traits::{MaybeSend, ReplicaKeyStore as _, Transport};
 use connetto_schema::authz_membership_state::MembershipState;
 use connetto_schema::authz_resource_kind::ResourceKind;
 use connetto_schema::authz_role::Role;
-use connetto_schema::{invitations, memberships, organizations, resources, user_grants, users};
+use connetto_schema::{
+    app_list_versions, apps, invitations, memberships, organizations, resources, user_grants, users,
+};
 use connetto_server::builder::{Database, OidcProvider, ServeError, ServerBuilder, TokenKeys};
 use connetto_server::{OidcProviderConfig, RuntimeWritableCatalog, WebSocketTransport};
 use diesel::{ExpressionMethods as _, QueryDsl as _};
@@ -55,8 +57,12 @@ pub const EMAILLESS_PROVIDER: &str = "mock_emailless";
 const SCHEMA: &str = "-- connetto:major 1\n-- connetto-schema's core alone\n";
 
 /// The fixture's kind roles without a grant on every table, since one would
-/// widen the column grants core gives `authenticated` on its own tables.
-const ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
+/// widen the column grants core gives `authenticated` on its own tables, the
+/// reader granting `SELECT` on the served tables `$tables` names.
+macro_rules! roles {
+    ($tables:literal) => {
+        concat!(
+            "CREATE ROLE app_reader LOGIN;\n\
      GRANT USAGE ON SCHEMA public TO app_reader;\n\
      CREATE ROLE anon NOLOGIN;\n\
      CREATE ROLE authenticated NOLOGIN;\n\
@@ -74,8 +80,59 @@ const ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
      GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer \
        TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
-     GRANT SELECT ON organizations, invitations, memberships, users, user_grants, resources \
-       TO app_reader;";
+     GRANT SELECT ON ",
+            $tables,
+            " TO app_reader;"
+        )
+    };
+}
+
+/// The served tables and the roles document granting the reader them.
+struct Served {
+    tables: &'static [&'static str],
+    writable: &'static [&'static str],
+    roles: &'static str,
+}
+
+/// The organizations, invitations and memberships alone.
+const INVITATIONS: Served = Served {
+    tables: &TABLES,
+    writable: &["organizations", "resources", "invitations", "memberships"],
+    roles: roles!("organizations, invitations, memberships, users, user_grants, resources"),
+};
+
+/// [`INVITATIONS`] and the bot registry, its codes and installations
+/// writable.
+const WITH_REGISTRY: Served = Served {
+    tables: &[
+        "organizations",
+        "invitations",
+        "memberships",
+        "users",
+        "user_grants",
+        "resources",
+        "apps",
+        "app_registration_codes",
+        "app_list_versions",
+        "app_list_entries",
+        "app_installations",
+        "installation_optional_tables",
+    ],
+    writable: &[
+        "organizations",
+        "resources",
+        "invitations",
+        "memberships",
+        "app_registration_codes",
+        "app_installations",
+        "installation_optional_tables",
+    ],
+    roles: roles!(
+        "organizations, invitations, memberships, users, user_grants, resources, apps, \
+         app_registration_codes, app_list_versions, app_list_entries, app_installations, \
+         installation_optional_tables"
+    ),
+};
 
 /// `base64url(sha256(PKCE_VERIFIER))`.
 const PKCE_CHALLENGE: &str = "Ast5dH2Rp4Ww-2yUBBcswbR_8wo5ha90LmXZhMEWx14";
@@ -85,8 +142,8 @@ const LOOPBACK: &str = "http://127.0.0.1:9999/cb";
 type Socket = WebSocketTransport<TcpStream>;
 
 /// The documents the server and its clients are translated from.
-fn documents() -> connetto_translate::Documents<'static> {
-    connetto_translate::Documents::new(SCHEMA, "", ROLES, FIXTURE_READER)
+fn documents(roles: &'static str) -> connetto_translate::Documents<'static> {
+    connetto_translate::Documents::new(SCHEMA, "", roles, FIXTURE_READER)
         .with_core(connetto_schema::SQL)
 }
 
@@ -339,7 +396,7 @@ impl LiveSpec for AdminGrants {
 /// # Panics
 ///
 /// When the subscription ends or `found` answers nothing at the bound.
-async fn until<R, A>(handle: &mut LiveQuery<R>, found: impl Fn(&[R]) -> Option<A>) -> A
+pub async fn until<R, A>(handle: &mut LiveQuery<R>, found: impl Fn(&[R]) -> Option<A>) -> A
 where
     R: Clone + core::fmt::Debug,
 {
@@ -406,6 +463,26 @@ impl InvitationServer {
         fixture: &Fixture,
         configure: impl FnOnce(ServerBuilder) -> ServerBuilder,
     ) -> Self {
+        Self::serving(fixture, &INVITATIONS, configure).await
+    }
+
+    /// [`Self::start`], serving the bot registry's tables too, with the codes
+    /// and installations writable.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::start`].
+    pub async fn with_registry(fixture: &Fixture) -> Self {
+        Self::serving(fixture, &WITH_REGISTRY, |builder| builder).await
+    }
+
+    /// Provision `fixture` and serve the tables `served` names over the
+    /// builder `configure` returns.
+    async fn serving(
+        fixture: &Fixture,
+        served: &Served,
+        configure: impl FnOnce(ServerBuilder) -> ServerBuilder,
+    ) -> Self {
         let pool = fixture.admin();
         exec(
             pool,
@@ -413,12 +490,12 @@ impl InvitationServer {
              THEN CREATE ROLE app_reader LOGIN PASSWORD 'app_reader'; END IF; END $$",
         )
         .await;
-        fixture.setup_roles(ROLES).await;
+        fixture.setup_roles(served.roles).await;
         crate::provision_cap_policies(pool, SCHEMA, "").await;
-        fixture.start_replication(&TABLES).await;
+        fixture.start_replication(served.tables).await;
 
         let artifact = crate::artifact_acknowledging(
-            documents(),
+            documents(served.roles),
             &connetto_translate::Acknowledgements::new().with_core(),
         )
         .expect("the core translates");
@@ -458,11 +535,12 @@ impl InvitationServer {
         .slot(SLOT)
         .publication(PUBLICATION)
         .writable(
-            RuntimeWritableCatalog::builder()
-                .writable("organizations")
-                .writable("resources")
-                .writable("invitations")
-                .writable("memberships")
+            served
+                .writable
+                .iter()
+                .fold(RuntimeWritableCatalog::builder(), |catalog, table| {
+                    catalog.writable(*table)
+                })
                 .build(),
         )
         .oidc_providers(vec![
@@ -803,6 +881,23 @@ impl Organizer {
         &self.device
     }
 
+    /// The client, for awaiting how the server settles a write.
+    pub const fn device_mut(&mut self) -> &mut Device {
+        &mut self.device
+    }
+
+    /// The signed-in person.
+    #[must_use]
+    pub const fn user(&self) -> rosetta_uuid::Uuid {
+        self.user
+    }
+
+    /// The namespace the person owns.
+    #[must_use]
+    pub const fn namespace(&self) -> rosetta_uuid::Uuid {
+        self.namespace
+    }
+
     /// Found an organization in the person's namespace, the organization,
     /// its resource and the founder's membership in one transaction, and
     /// wait until the admin grant the server completes it with reaches the
@@ -873,6 +968,208 @@ impl Organizer {
         } = self;
         drop((own, grants));
         device.close().await;
+    }
+}
+
+/// An app as a replica holds it, its namespace and id.
+type HeldApp = (rosetta_uuid::Uuid, rosetta_uuid::Uuid);
+
+/// A list version as a replica holds it, its app's namespace and id and the
+/// version.
+type HeldVersion = (rosetta_uuid::Uuid, rosetta_uuid::Uuid, i64);
+
+/// The apps the replica shows its caller.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Apps;
+
+impl LiveSpec for Apps {
+    const NAME: &'static str = "apps";
+    type Row = HeldApp;
+    type Handle = LiveQuery<HeldApp>;
+
+    fn query<T>(&self) -> impl Watchable<T, HeldApp, Handle = LiveQuery<HeldApp>> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        apps::table
+            .select((apps::namespace_id, apps::id))
+            .order(apps::id)
+    }
+}
+
+/// The list versions the replica shows its caller.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct ListVersions;
+
+impl LiveSpec for ListVersions {
+    const NAME: &'static str = "app_list_versions";
+    type Row = HeldVersion;
+    type Handle = LiveQuery<HeldVersion>;
+
+    fn query<T>(&self) -> impl Watchable<T, HeldVersion, Handle = LiveQuery<HeldVersion>> + use<T>
+    where
+        T: Transport + MaybeSend + 'static,
+        T::Error: core::fmt::Display,
+    {
+        app_list_versions::table
+            .select((
+                app_list_versions::app_namespace_id,
+                app_list_versions::app_id,
+                app_list_versions::version,
+            ))
+            .order((app_list_versions::app_id, app_list_versions::version))
+    }
+}
+
+/// A server serving core with its registry, alice signed in to it as the
+/// admin of the organization she founded, and the app `bot-a` seeded in it,
+/// which her replica holds.
+pub struct RegistryServer {
+    server: InvitationServer,
+    admin: Organizer,
+    app: crate::registry::RegistryApp,
+    apps: LiveQuery<HeldApp>,
+    versions: LiveQuery<HeldVersion>,
+}
+
+impl RegistryServer {
+    /// Serve core with its registry on `fixture`, sign alice in, found her
+    /// organization and seed the app in it, waiting until her replica holds
+    /// the app.
+    ///
+    /// # Panics
+    ///
+    /// When a setup step fails or the app does not arrive.
+    pub async fn start(fixture: &Fixture) -> Self {
+        let server = InvitationServer::with_registry(fixture).await;
+        let mut admin = server.organizer(server.sign_in("alice").await).await;
+        let organization = admin.found().await;
+        let app = crate::registry::RegistryApp {
+            admin: admin.user(),
+            namespace: admin.namespace(),
+            organization: connetto_core::auth::NamespacedId {
+                namespace_id: organization.namespace,
+                id: organization.id,
+            },
+            app: connetto_core::auth::NamespacedId {
+                namespace_id: admin.namespace(),
+                id: rosetta_uuid::Uuid::new_v4(),
+            },
+        };
+        app.seed_app(fixture.admin(), "bot-a").await;
+        let mut apps = admin.device().follow(Apps, Lifetime::Element).await;
+        let versions = admin.device().follow(ListVersions, Lifetime::Element).await;
+        let pair = (app.app.namespace_id, app.app.id);
+        until(&mut apps, |rows| rows.contains(&pair).then_some(())).await;
+        Self {
+            server,
+            admin,
+            app,
+            apps,
+            versions,
+        }
+    }
+
+    /// The server.
+    #[must_use]
+    pub const fn server(&self) -> &InvitationServer {
+        &self.server
+    }
+
+    /// The admin.
+    #[must_use]
+    pub const fn admin(&self) -> &Organizer {
+        &self.admin
+    }
+
+    /// The admin, for awaiting how the server settles a write.
+    pub const fn admin_mut(&mut self) -> &mut Organizer {
+        &mut self.admin
+    }
+
+    /// The app, its organization and its admin.
+    #[must_use]
+    pub const fn app(&self) -> &crate::registry::RegistryApp {
+        &self.app
+    }
+
+    /// Publish list version one, reading `organizations` and optionally
+    /// `resources`, and wait until the admin's replica holds it.
+    ///
+    /// # Panics
+    ///
+    /// When the statements fail or the version does not arrive.
+    pub async fn publish(&mut self, fixture: &Fixture) {
+        self.app
+            .publish(
+                fixture.admin(),
+                1,
+                &[
+                    ("organizations", "read", false),
+                    ("resources", "read", true),
+                ],
+            )
+            .await;
+        let version = (self.app.app.namespace_id, self.app.app.id, 1);
+        until(&mut self.versions, |rows| {
+            rows.contains(&version).then_some(())
+        })
+        .await;
+    }
+
+    /// Mint a code valid for `valid_for` on the admin's replica, and how the
+    /// server settled it, `None` when it applied it.
+    ///
+    /// # Panics
+    ///
+    /// When the replica refuses the code or nothing settles within the
+    /// bound.
+    pub async fn mint(&mut self, valid_for: Duration) -> (String, Option<MutationRejectReason>) {
+        self.try_mint(valid_for)
+            .await
+            .expect("the replica admits the code")
+    }
+
+    /// Mint a code as [`Self::mint`] does, answering the replica's refusal.
+    ///
+    /// # Errors
+    ///
+    /// The replica's refusal of the code, which then never reaches the
+    /// server.
+    ///
+    /// # Panics
+    ///
+    /// When `valid_for` overflows the clock or nothing settles within the
+    /// bound.
+    pub async fn try_mint(
+        &mut self,
+        valid_for: Duration,
+    ) -> Result<(String, Option<MutationRejectReason>), ClientError> {
+        let (creator, app) = (self.admin.user(), self.app.app);
+        let code =
+            connetto_client::bots::RegistrationCode::mint(valid_for).expect("the code mints");
+        let display = code.as_str().to_owned();
+        self.admin
+            .device()
+            .client()
+            .write(move |connection| {
+                connetto_client::bots::store_registration_code(connection, creator, app, &code)
+            })
+            .await?;
+        let settled = self.admin.device_mut().settled().await;
+        Ok((display, settled))
+    }
+
+    /// Close the admin's client and stop the server.
+    ///
+    /// # Panics
+    ///
+    /// When the server does not stop cleanly.
+    pub async fn stop(self) {
+        drop((self.apps, self.versions));
+        self.admin.close().await;
+        self.server.stop().await;
     }
 }
 

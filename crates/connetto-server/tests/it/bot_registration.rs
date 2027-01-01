@@ -25,17 +25,13 @@ use connetto_server::{
     PgSnapshotSource, RequestGuard, RuntimeWritableCatalog, SessionConfig, SessionError,
     SessionManager, ThrottleConfig, TierLimits, pg_write_target,
 };
+use connetto_test_harness::registry::RegistryApp;
 use connetto_test_harness::{Fixture, RosterAuth};
-use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::AsyncPgConnection;
-use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::bb8::Pool;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use sha2::{Digest, Sha256};
-
-use connetto_test_harness::server_fixture::exec;
 
 /// The one synced table a list entry may name.
 const PG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT);";
@@ -53,56 +49,15 @@ type RefusalCase = (
     Box<dyn Fn(&[u8; 32], &Ed25519KeyPair) -> RegisterBot + Send>,
 );
 
-/// The registry tables re-created from the shipped DDL.
-async fn registry(pool: &Pool<AsyncPgConnection>) {
-    for statement in [
-        "DROP TABLE IF EXISTS connetto_installation_optional_tables",
-        "DROP TABLE IF EXISTS connetto_installations",
-        "DROP TABLE IF EXISTS connetto_bot_lists",
-        "DROP TABLE IF EXISTS connetto_registration_codes",
-        "DROP TABLE IF EXISTS connetto_bots",
-    ] {
-        exec(pool, statement).await;
-    }
-    for statement in connetto_server::defaults::BOTS_DDL.split(';') {
-        if !statement.trim().is_empty() {
-            exec(pool, statement).await;
-        }
-    }
-}
-
-/// Seed one registration code for `code`, expiring an hour after or before the
-/// database clock as `future` says.
-async fn code(pool: &Pool<AsyncPgConnection>, code: &str, future: bool) {
-    let sign = if future { "+" } else { "-" };
-    exec(
-        pool,
-        &format!(
-            "INSERT INTO connetto_registration_codes \
-             (code_hash, creator, bot, expires_at) \
-             VALUES (decode('{hex}', 'hex'), 'f7d8be13-2a72-5104-bd02-7a5964737a91', NULL, now() {sign} interval '1 hour')",
-            hex = hex_of(&sha256_of(code)),
-        ),
-    )
-    .await;
-}
-
-fn sha256_of(code: &str) -> [u8; 32] {
-    let mut out = [0_u8; 32];
-    out.copy_from_slice(
-        Sha256::digest(connetto_core::bots::canonical_code(code).as_bytes()).as_slice(),
-    );
-    out
-}
-
-fn hex_of(bytes: &[u8; 32]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(64);
-    for byte in bytes {
-        hex.push(DIGITS[usize::from(byte >> 4)] as char);
-        hex.push(DIGITS[usize::from(*byte & 0xf)] as char);
-    }
-    hex
+/// Seed an app of its own for `code` on core and issue `code` for it,
+/// expiring half an hour after or an hour before the database clock as
+/// `future` says, since core holds an app to one live code.
+async fn code(pool: &Pool<AsyncPgConnection>, code: &str, future: bool) -> RegistryApp {
+    let app = RegistryApp::named(code);
+    app.seed(pool, code).await;
+    app.code(pool, code, if future { 1800 } else { -3600 })
+        .await;
+    app
 }
 
 /// A fresh Ed25519 key pair, through the PKCS#8 round trip an app would use.
@@ -195,7 +150,6 @@ fn registration(code: &str, key: &Ed25519KeyPair, nonce: &[u8; 32]) -> RegisterB
     public_key.copy_from_slice(key.public_key().as_ref());
     RegisterBot {
         code: code.to_owned(),
-        name: "bot-a".to_owned(),
         public_key,
         list: vec![BotListEntry {
             table: "orders".to_owned(),
@@ -229,20 +183,9 @@ async fn fresh_challenge(client: &mut LoopbackTransport, spent: &[u8; 32], what:
     challenge.nonce
 }
 
-/// Whether a registration spent its code, read back from the registry.
+/// Whether a registration spent its code, which core deletes.
 async fn code_used(pool: &Pool<AsyncPgConnection>, code: &str) -> bool {
-    let mut conn = pool.get().await.expect("a connection");
-    let used_at: Option<connetto_server::ban::Instant> =
-        connetto_server::defaults::connetto_registration_codes::table
-            .filter(
-                connetto_server::defaults::connetto_registration_codes::code_hash
-                    .eq(sha256_of(code).to_vec()),
-            )
-            .select(connetto_server::defaults::connetto_registration_codes::used_at)
-            .first(&mut *conn)
-            .await
-            .expect("read the code");
-    used_at.is_some()
+    RegistryApp::named(code).codes(pool).await == 0
 }
 
 /// The server's opening frame of a fresh connection is a challenge, and the
@@ -251,7 +194,6 @@ async fn code_used(pool: &Pool<AsyncPgConnection>, code: &str) -> bool {
 async fn a_fresh_connection_opens_with_a_challenge() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     let manager = manager(
         pool.clone(),
         guard_with_connection_refusals(100),
@@ -272,15 +214,14 @@ async fn a_fresh_connection_opens_with_a_challenge() {
     };
 }
 
-/// A valid registration settles with the minted bot id, spends the code in the
-/// database, and the connection carries on with a fresh challenge behind which
-/// a person's handshake still completes.
+/// A valid registration settles with the app the code names, sets its key and
+/// spends the code in the database, and the connection carries on with a
+/// fresh challenge behind which a person's handshake still completes.
 #[tokio::test]
 async fn a_valid_registration_sets_and_the_connection_carries_on() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
-    code(&pool, "valid-code", true).await;
+    let app = code(&pool, "valid-code", true).await;
     let key = mint_key();
     let manager = manager(
         pool.clone(),
@@ -300,20 +241,17 @@ async fn a_valid_registration_sets_and_the_connection_carries_on() {
     let ControlMessage::BotRegistered(answer) = next_control(&mut client).await else {
         panic!("the registration did not settle");
     };
-    let bot_id = uuid::Uuid::parse_str(&answer.bot_id).expect("the bot id is a uuid");
-    // The settlement is in the database, in the bot row and the spent code.
+    assert_eq!(answer.app, app.app, "the answer names the code's app");
+    // The settlement is in the database, in the app's key and the spent code.
     assert!(
         code_used(&pool, "valid-code").await,
         "the code is spent in the database"
     );
-    let mut conn = pool.get().await.expect("a connection");
-    let bot_name: String = connetto_server::defaults::connetto_bots::table
-        .filter(connetto_server::defaults::connetto_bots::id.eq(bot_id))
-        .select(connetto_server::defaults::connetto_bots::name)
-        .first(&mut *conn)
-        .await
-        .expect("read the bot");
-    assert_eq!(bot_name, "bot-a", "the bot row carries the registered name");
+    assert_eq!(
+        app.public_key(&pool).await.as_deref(),
+        Some(key.public_key().as_ref()),
+        "the app holds the registered key"
+    );
     // The connection carries on with a fresh challenge, and a person's
     // handshake still completes behind it.
     let nonce = fresh_challenge(&mut client, &challenge.nonce, "a settled registration").await;
@@ -332,14 +270,13 @@ async fn a_valid_registration_sets_and_the_connection_carries_on() {
 
 /// Every refusal is the identical `RegistrationRefused` and a fresh challenge:
 /// a code that is unknown or expired, a list that names a table the
-/// deployment does not sync, a verb outside the four, a `*` table, and a
-/// signature that does not verify. The code a refusal never reaches stays
-/// spendable, and a spent code is refused too.
+/// deployment does not sync, a verb outside the four, a `*` table, a delete
+/// without a read, and a signature that does not verify. The code a refusal
+/// never reaches stays spendable, and a spent code is refused too.
 #[tokio::test]
 async fn every_refusal_is_the_same_frame_and_a_fresh_challenge() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     code(&pool, "known-code", true).await;
     code(&pool, "expired-code", false).await;
     let key = mint_key();
@@ -377,6 +314,14 @@ async fn every_refusal_is_the_same_frame_and_a_fresh_challenge() {
             Box::new(|nonce, key| {
                 let mut reg = registration("known-code", key, nonce);
                 reg.list[0].table = "*".to_owned();
+                reg
+            }),
+        ),
+        (
+            "a delete without a read",
+            Box::new(|nonce, key| {
+                let mut reg = registration("known-code", key, nonce);
+                reg.list[0].verb = "delete".to_owned();
                 reg
             }),
         ),
@@ -442,7 +387,6 @@ async fn every_refusal_is_the_same_frame_and_a_fresh_challenge() {
 async fn a_refused_registration_counts_in_the_abuse_tally() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     let key = mint_key();
     // Two refusals on one connection. The ceiling is two, so the first is
     // answered with a fresh challenge and the crossing second is answered too
@@ -487,7 +431,6 @@ async fn a_refused_registration_counts_in_the_abuse_tally() {
 async fn a_registration_replayed_on_a_second_connection_is_refused() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     code(&pool, "replay-code", true).await;
     let key = mint_key();
     let manager = manager(
@@ -519,7 +462,6 @@ async fn a_registration_replayed_on_a_second_connection_is_refused() {
 async fn a_registration_after_identity_is_a_protocol_violation() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     code(&pool, "late-code", true).await;
     let key = mint_key();
     let manager = manager(
@@ -562,7 +504,6 @@ async fn a_registration_after_identity_is_a_protocol_violation() {
 async fn a_silent_connection_is_closed_at_the_first_frame_deadline() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     let session = SessionConfig::new().with_first_frame_budget(Duration::from_millis(300));
     let manager = manager(
         pool.clone(),
@@ -585,7 +526,6 @@ async fn a_silent_connection_is_closed_at_the_first_frame_deadline() {
 async fn a_registry_failure_drops_the_connection_without_a_refusal() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     code(&pool, "dead-pool-code", true).await;
     let key = mint_key();
     // The manager's own pools are live, and only the registry's pool is dead.
@@ -682,7 +622,6 @@ async fn a_peer_that_hangs_up_before_the_first_frame_ends_the_run() {
 async fn a_lost_peer_ends_a_settled_registration_with_a_transport_error() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
     code(&pool, "hangup-code", true).await;
     let key = mint_key();
     let manager = manager(
@@ -797,14 +736,14 @@ async fn a_shutdown_landing_on_a_refused_round_is_told_with_the_fatal() {
     };
 }
 
-/// A registration that lists the write verbs settles with the list it asked
-/// for, so a bot that earns insert, update and delete holds exactly those.
+/// A registration that lists the write verbs beside a read settles with the
+/// list it asked for, so a bot that earns insert, update and delete holds
+/// exactly those.
 #[tokio::test]
 async fn a_registration_that_earns_the_write_verbs_settles_with_them() {
     let fixture = Fixture::acquire().await;
     let pool = fixture.admin().clone();
-    registry(&pool).await;
-    code(&pool, "write-code", true).await;
+    let app = code(&pool, "write-code", true).await;
     let key = mint_key();
     let manager = manager(
         pool.clone(),
@@ -817,9 +756,13 @@ async fn a_registration_that_earns_the_write_verbs_settles_with_them() {
     public_key.copy_from_slice(key.public_key().as_ref());
     let reg = RegisterBot {
         code: "write-code".to_owned(),
-        name: "bot-a".to_owned(),
         public_key,
         list: vec![
+            BotListEntry {
+                table: "orders".to_owned(),
+                verb: "read".to_owned(),
+                optional: false,
+            },
             BotListEntry {
                 table: "orders".to_owned(),
                 verb: "insert".to_owned(),
@@ -848,22 +791,47 @@ async fn a_registration_that_earns_the_write_verbs_settles_with_them() {
     let ControlMessage::BotRegistered(answer) = next_control(&mut client).await else {
         panic!("the registration settles");
     };
-    let bot_id = uuid::Uuid::parse_str(&answer.bot_id).expect("the bot id is a uuid");
-    let mut conn = pool.get().await.expect("a connection");
-    let verbs: Vec<String> = connetto_server::defaults::connetto_bot_lists::table
-        .filter(connetto_server::defaults::connetto_bot_lists::bot.eq(bot_id))
-        .order_by(connetto_server::defaults::connetto_bot_lists::verb.asc())
-        .select(connetto_server::defaults::connetto_bot_lists::verb)
-        .load(&mut *conn)
-        .await
-        .expect("read the list");
+    assert_eq!(answer.app, app.app);
+    let stored = |verb: &str, optional: bool| ("orders".to_owned(), verb.to_owned(), optional);
     assert_eq!(
-        verbs,
+        app.list(&pool, 1).await,
         vec![
-            "delete".to_owned(),
-            "insert".to_owned(),
-            "update".to_owned()
+            stored("delete", false),
+            stored("insert", false),
+            stored("read", false),
+            stored("update", true),
         ],
-        "the deployment holds exactly the list the bot registered"
+        "core holds exactly the list the bot registered"
     );
+}
+
+/// A list core would refuse is refused at declaration, before the owner
+/// pool, so the code stays spendable.
+#[tokio::test]
+async fn a_list_refused_at_declaration_leaves_the_code_unspent() {
+    let fixture = Fixture::acquire().await;
+    let pool = fixture.admin().clone();
+    let app = code(&pool, "declared-code", true).await;
+    let key = mint_key();
+    let manager = manager(
+        pool.clone(),
+        guard_with_connection_refusals(100),
+        pool.clone(),
+        SessionConfig::new(),
+    );
+    let (mut client, challenge) = open(&manager).await;
+    let mut reg = registration("declared-code", &key, &challenge.nonce);
+    reg.list[0].verb = "update".to_owned();
+    client
+        .send_control(ControlMessage::RegisterBot(reg))
+        .await
+        .expect("send the registration");
+    let ControlMessage::RegistrationRefused = next_control(&mut client).await else {
+        panic!("an update without a read is refused");
+    };
+    assert!(
+        !code_used(&pool, "declared-code").await,
+        "the code stays spendable"
+    );
+    assert_eq!(app.public_key(&pool).await, None, "no key was set");
 }
