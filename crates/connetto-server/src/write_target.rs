@@ -105,7 +105,7 @@ mod visibility {
 use std::sync::Arc;
 
 use connetto_core::auth::Principal;
-use connetto_core::messages::{ConflictRow, WriterSecret};
+use connetto_core::messages::{ConflictRow, SuggestionOutcome, WriterSecret};
 use diesel::OptionalExtension;
 use diesel::pg::Pg;
 use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
@@ -120,6 +120,7 @@ use subql::{NoRefusals, PgDieselDatabase, catalog_helpers};
 
 use crate::capability::{BindingSettings, CallerBinding, ServiceRole, act_as};
 use crate::schema::ConnettoSchema;
+use crate::suggestions::{self, SuggestionRequest};
 use crate::upload_binds::{UploadBind, UploadBinds};
 use crate::writer_schema::{
     self, SettlePath, SettledOutcome, SettledRow, WriterRow, writer_secret_hash,
@@ -1150,6 +1151,23 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
         .await
         .map(|_| ())
         .map_err(WriteError::from)
+    }
+
+    /// Settle `request` as `caller` through the fixed function of its
+    /// operation, admitting `open_fork_cap` undecided forks per creator.
+    pub(crate) async fn settle_suggestion(
+        &self,
+        caller: &Principal,
+        request: SuggestionRequest,
+        open_fork_cap: u32,
+    ) -> SuggestionOutcome {
+        suggestions::settle(
+            &self.pool,
+            CallerBinding::of(caller, &self.binding),
+            request,
+            open_fork_cap,
+        )
+        .await
     }
 
     /// Whether `caller` may see `file_id` per the deployment's

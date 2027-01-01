@@ -17,21 +17,23 @@ use connetto_core::{
         RetractCause, Retraction, SignedOffer,
     },
     messages::{
-        AckCredits, AggregateChange, AggregateColumns, AggregateUpdate, BindDevice, BotListEntry,
-        BotRegistered, BulkMessage, Challenge, ColumnType, ConflictRow, ControlMessage,
-        CourierAnswer, CourierBody, CourierNotice, CourierNoticeAck, CourierNoticeRow,
-        CourierRange, DeviceAttestation, DeviceRevokedAck, DeviceSummary, DevicesList,
-        DevicesRequest, EnrolChallenge, EnrolChallengeRequest, EnrolGrant, EnrolRefusal,
-        EnrolRefused, EnrolRequest, FatalError, FatalErrorReason, FullResyncReason,
-        FullResyncRequired, Grant, Handshake, HandshakeAck, LivePatch, MembershipClosed,
-        MembershipOpened, MutationApplied, MutationConflict, MutationHeader, MutationPatch,
-        MutationReject, MutationRejectReason, NonFatalError, PauseCause, Ping, Pong, Presence,
-        Provenance, ProvisionalStatus, ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot,
-        ReplaceShareKeys, RetireWriter, RevocationUpdate, RevokeDeviceRequest, SettlementKind,
-        ShareKeysReplaced, SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue,
-        Subscribe, SubscriptionCursor, SubscriptionShape, SubscriptionSpec, TabReset,
-        TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant,
-        WriterOutcome, WriterRef, WriterRequest, WriterSecret, WritesSettled,
+        AcceptProposal, AckCredits, AggregateChange, AggregateColumns, AggregateUpdate, BindDevice,
+        BotListEntry, BotRegistered, BulkMessage, Challenge, ColumnType, ConflictRow,
+        ConflictingCell, ControlMessage, CourierAnswer, CourierBody, CourierNotice,
+        CourierNoticeAck, CourierNoticeRow, CourierRange, DeviceAttestation, DeviceRevokedAck,
+        DeviceSummary, DevicesList, DevicesRequest, DismissProposal, EnrolChallenge,
+        EnrolChallengeRequest, EnrolGrant, EnrolRefusal, EnrolRefused, EnrolRequest, FatalError,
+        FatalErrorReason, ForkRoot, FullResyncReason, FullResyncRequired, Grant, Handshake,
+        HandshakeAck, LivePatch, MembershipClosed, MembershipOpened, MutationApplied,
+        MutationConflict, MutationHeader, MutationPatch, MutationReject, MutationRejectReason,
+        NonFatalError, PauseCause, Ping, Pong, Presence, Provenance, ProvisionalStatus,
+        ProvisionalVerdicts, PublishRoot, PushBinding, RateLimited, RefreshFork, RegisterBot,
+        ReplaceShareKeys, ResourceKey, RetireWriter, RevocationUpdate, RevokeDeviceRequest,
+        SettlementKind, ShareKeysReplaced, SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch,
+        SqliteValue, SubmitFork, Subscribe, SubscriptionCursor, SubscriptionShape,
+        SubscriptionSpec, SuggestionAnswer, SuggestionOutcome, SuggestionRefusal, TabReset,
+        TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WithdrawFork, WriterAnswer,
+        WriterGrant, WriterOutcome, WriterRef, WriterRequest, WriterSecret, WritesSettled,
     },
     version::PROTOCOL_VERSION,
 };
@@ -353,6 +355,114 @@ fn share_key_frames_round_trip() {
     round_trip_control(&ControlMessage::ShareKeysReplaced(ShareKeysReplaced {
         request_id: "keys-1".into(),
     }));
+}
+
+fn resource_key(name: &str) -> ResourceKey {
+    let id = |part: &str| {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("{part} {name}").as_bytes(),
+        )
+        .into()
+    };
+    ResourceKey {
+        namespace_id: id("namespace"),
+        id: id("id"),
+    }
+}
+
+#[test]
+fn suggestion_requests_round_trip() {
+    let request_id = || "suggestion-1".to_owned();
+    let root_table = || "recipes".to_owned();
+    for message in [
+        ControlMessage::ForkRoot(ForkRoot {
+            request_id: request_id(),
+            root_table: root_table(),
+            live: resource_key("live"),
+        }),
+        ControlMessage::RefreshFork(RefreshFork {
+            request_id: request_id(),
+            root_table: root_table(),
+            fork: resource_key("fork"),
+        }),
+        ControlMessage::SubmitFork(SubmitFork {
+            request_id: request_id(),
+            root_table: root_table(),
+            fork: resource_key("fork"),
+            users: vec![resource_key("user").id],
+            grantees: vec![resource_key("team"), resource_key("installation")],
+        }),
+        // A later submission of a fork names no recipient.
+        ControlMessage::SubmitFork(SubmitFork {
+            request_id: request_id(),
+            root_table: root_table(),
+            fork: resource_key("fork"),
+            users: Vec::new(),
+            grantees: Vec::new(),
+        }),
+        ControlMessage::AcceptProposal(AcceptProposal {
+            request_id: request_id(),
+            root_table: root_table(),
+            proposal: resource_key("proposal"),
+        }),
+        ControlMessage::DismissProposal(DismissProposal {
+            request_id: request_id(),
+            root_table: root_table(),
+            proposal: resource_key("proposal"),
+        }),
+        ControlMessage::WithdrawFork(WithdrawFork {
+            request_id: request_id(),
+            root_table: root_table(),
+            fork: resource_key("fork"),
+        }),
+        ControlMessage::PublishRoot(PublishRoot {
+            request_id: request_id(),
+            root_table: root_table(),
+            live: resource_key("live"),
+        }),
+    ] {
+        round_trip_control(&message);
+    }
+}
+
+#[test]
+fn suggestion_answers_round_trip() {
+    let detail = || "fork holds conflicts".to_owned();
+    for outcome in [
+        SuggestionOutcome::Forked(resource_key("fork")),
+        SuggestionOutcome::Refreshed(resource_key("savepoint")),
+        SuggestionOutcome::Submitted(resource_key("proposal")),
+        SuggestionOutcome::Accepted,
+        SuggestionOutcome::Conflicts(vec![
+            ConflictingCell {
+                table: "recipes".to_owned(),
+                row_key: Vec::new(),
+                column: Some("name".to_owned()),
+            },
+            ConflictingCell {
+                table: "recipe_steps".to_owned(),
+                row_key: vec!["namespace".to_owned(), "id".to_owned()],
+                column: None,
+            },
+        ]),
+        SuggestionOutcome::Dismissed,
+        SuggestionOutcome::Withdrawn,
+        SuggestionOutcome::Published(resource_key("revision")),
+        SuggestionOutcome::Refused(SuggestionRefusal::NotFound),
+        SuggestionOutcome::Refused(SuggestionRefusal::NotAllowed),
+        SuggestionOutcome::Refused(SuggestionRefusal::NotReady { detail: detail() }),
+        SuggestionOutcome::Refused(SuggestionRefusal::Invalid { detail: detail() }),
+        SuggestionOutcome::Refused(SuggestionRefusal::OpenForkCap { cap: 100 }),
+        SuggestionOutcome::Refused(SuggestionRefusal::Constraint { detail: detail() }),
+        SuggestionOutcome::Refused(SuggestionRefusal::Unavailable),
+        SuggestionOutcome::Refused(SuggestionRefusal::Failed),
+    ] {
+        round_trip_control(&ControlMessage::SuggestionAnswer(SuggestionAnswer {
+            request_id: "suggestion-1".to_owned(),
+            outcome,
+        }));
+    }
 }
 
 #[test]

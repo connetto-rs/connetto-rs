@@ -511,7 +511,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#8dadf6f856838de17070c2985d964af4708898fa"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#c8fbed2f9912e737c6014dd336eb1d6ee4b69d5a"
 dependencies = [
  "diesel",
  "diesel-builders",
