@@ -63,6 +63,7 @@ pub mod leg_wire;
 pub mod native_client;
 pub mod peer_devices;
 pub mod peer_proof;
+pub mod recipes;
 pub mod relay;
 pub mod roster;
 pub mod router;

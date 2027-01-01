@@ -24,6 +24,7 @@ pub mod share_keys;
 pub mod standalone;
 pub mod storage;
 pub mod subscription;
+pub mod suggestions;
 pub mod unsynced;
 pub mod writer;
 
@@ -76,6 +77,10 @@ pub use storage::{
 pub use subscription::{
     MembershipClosed, MembershipOpened, SnapshotBegin, SnapshotEnd, SqliteValue, Subscribe,
     SubscriptionNotGranted, SubscriptionShape, SubscriptionSpec, Unsubscribe,
+};
+pub use suggestions::{
+    AcceptProposal, ConflictingCell, DismissProposal, ForkRoot, PublishRoot, RefreshFork,
+    ResourceKey, SubmitFork, SuggestionAnswer, SuggestionOutcome, SuggestionRefusal, WithdrawFork,
 };
 pub use unsynced::{
     FileState, KeyValue, RowOp, TabDismissAnswer, TabDismissOutcome, TabDismissRefusal,

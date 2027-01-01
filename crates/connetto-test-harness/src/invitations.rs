@@ -393,6 +393,19 @@ impl InvitationServer {
     /// When provisioning, the translation or the build fails, all setup
     /// failures.
     pub async fn start(fixture: &Fixture) -> Self {
+        Self::start_with(fixture, |builder| builder).await
+    }
+
+    /// [`Self::start`] over the builder `configure` returns.
+    ///
+    /// # Panics
+    ///
+    /// When provisioning, the translation or the build fails, all setup
+    /// failures.
+    pub async fn start_with(
+        fixture: &Fixture,
+        configure: impl FnOnce(ServerBuilder) -> ServerBuilder,
+    ) -> Self {
         let pool = fixture.admin();
         exec(
             pool,
@@ -459,7 +472,9 @@ impl InvitationServer {
         if let Some(certificate) = identity_provider.root_certificate() {
             builder = builder.identity_provider_root_certificate(certificate.to_vec());
         }
-        let parts = Box::pin(builder.build()).await.expect("the server builds");
+        let parts = Box::pin(configure(builder).build())
+            .await
+            .expect("the server builds");
         let (shutdown, signal) = oneshot::channel();
         let task = tokio::spawn(parts.serve(listener, async move {
             let _ = signal.await;

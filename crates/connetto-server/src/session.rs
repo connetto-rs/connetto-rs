@@ -26,6 +26,7 @@ mod settle_marker_tests;
 
 mod courier_audit;
 mod input;
+mod suggestions;
 mod waking;
 
 use courier_audit::AuditState;
@@ -97,6 +98,7 @@ use uuid::Uuid;
 
 use crate::abuse::{Caller, Reaction};
 use crate::bots::schema::{ListEntry, PgBotRegistry, RegistryError, Verb};
+use crate::suggestions::SuggestionRequest;
 
 use crate::audit::{AuthEvent, SyncEvent, SyncOp};
 use crate::auth::{Watcher, WatcherContext};
@@ -766,6 +768,8 @@ pub struct SessionConfig {
     /// policies read the clock, the longest a term set lags time. Zero turns
     /// the rereads off.
     clock_term_period: Duration,
+    /// How many undecided forks one creator may hold.
+    open_fork_cap: u32,
     #[cfg(feature = "test-seams")]
     key_expiry_clock: Option<tokio::sync::watch::Receiver<SystemTime>>,
 }
@@ -786,6 +790,7 @@ impl Default for SessionConfig {
             courier: false,
             presence_lease: None,
             clock_term_period: Duration::from_secs(60),
+            open_fork_cap: 100,
             #[cfg(feature = "test-seams")]
             key_expiry_clock: None,
         }
@@ -843,6 +848,14 @@ impl SessionConfig {
     #[must_use]
     pub const fn with_clock_term_period(mut self, every: Duration) -> Self {
         self.clock_term_period = every;
+        self
+    }
+
+    /// Sets how many undecided forks one creator may hold across every root,
+    /// 100 by default. Zero admits no fork.
+    #[must_use]
+    pub const fn with_open_fork_cap(mut self, cap: u32) -> Self {
+        self.open_fork_cap = cap;
         self
     }
 
@@ -7681,13 +7694,12 @@ where
         Ok(true)
     }
 
-    /// Take the content ticket's reader-share permit (R39), or defer the
-    /// request in R19's nonfatal shape and report [`None`].
+    /// Take the reader-share permit (R39) of a request answered by its id, or
+    /// defer the request in R19's nonfatal shape and report [`None`].
     ///
-    /// Visibility runs on the reader pool, so the same gate that protects
-    /// subscription and mutation reads protects the ticket path. The refusal
-    /// is correlated by the request id.
-    async fn ticket_reader_permit<T: Transport>(
+    /// The request runs on the reader pool, so the gate that protects
+    /// subscription and mutation reads protects it.
+    async fn request_reader_permit<T: Transport>(
         &self,
         transport: &mut T,
         request_id: &str,
@@ -7700,7 +7712,7 @@ where
                 tracing::warn!(
                     request_id,
                     retry_after_ms,
-                    "content ticket deferred, the unreserved reader share is full"
+                    "request deferred, the unreserved reader share is full"
                 );
                 transport
                     .send_control(ControlMessage::RateLimited(RateLimited {
@@ -8744,7 +8756,7 @@ where
         // Reader permit: visibility checks out a reader-pool connection, so
         // the same gate that protects subscriptions and mutations applies here.
         let Some(_reader_permit) = self
-            .ticket_reader_permit(transport, &request_id, state)
+            .request_reader_permit(transport, &request_id, state)
             .await?
         else {
             return Ok(());
@@ -9296,6 +9308,34 @@ where
             }
             ControlMessage::RevokeDeviceRequest(req) => {
                 self.handle_revoke_request(transport, req, state).await
+            }
+            ControlMessage::ForkRoot(request) => {
+                self.handle_suggestion(transport, SuggestionRequest::Fork(request), state)
+                    .await
+            }
+            ControlMessage::RefreshFork(request) => {
+                self.handle_suggestion(transport, SuggestionRequest::Refresh(request), state)
+                    .await
+            }
+            ControlMessage::SubmitFork(request) => {
+                self.handle_suggestion(transport, SuggestionRequest::Submit(request), state)
+                    .await
+            }
+            ControlMessage::AcceptProposal(request) => {
+                self.handle_suggestion(transport, SuggestionRequest::Accept(request), state)
+                    .await
+            }
+            ControlMessage::DismissProposal(request) => {
+                self.handle_suggestion(transport, SuggestionRequest::Dismiss(request), state)
+                    .await
+            }
+            ControlMessage::WithdrawFork(request) => {
+                self.handle_suggestion(transport, SuggestionRequest::Withdraw(request), state)
+                    .await
+            }
+            ControlMessage::PublishRoot(request) => {
+                self.handle_suggestion(transport, SuggestionRequest::Publish(request), state)
+                    .await
             }
             ControlMessage::ReplaceShareKeys(req) => self.replace_share_keys(req, state).await,
             ControlMessage::BindDevice(bind) => {

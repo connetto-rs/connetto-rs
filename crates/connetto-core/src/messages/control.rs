@@ -120,6 +120,10 @@ use super::{
         MembershipClosed, MembershipOpened, SnapshotBegin, SnapshotEnd, Subscribe,
         SubscriptionNotGranted, Unsubscribe,
     },
+    suggestions::{
+        AcceptProposal, DismissProposal, ForkRoot, PublishRoot, RefreshFork, SubmitFork,
+        SuggestionAnswer, WithdrawFork,
+    },
     unsynced::{TabDismissAnswer, TabDismissRefusal, UnsyncedWork},
     writer::{BindDevice, RetireWriter, WriterAnswer},
 };
@@ -220,6 +224,24 @@ pub enum ControlMessage {
         /// Links the client must stop presenting.
         links: Vec<crate::auth::ShareLinkKey>,
     },
+
+    /// Client forks a live root.
+    ForkRoot(ForkRoot),
+    /// Client merges the live root into its fork.
+    RefreshFork(RefreshFork),
+    /// Client submits its fork for review.
+    SubmitFork(SubmitFork),
+    /// Client accepts the proposal it reviewed.
+    AcceptProposal(AcceptProposal),
+    /// Client dismisses the proposal it reviewed.
+    DismissProposal(DismissProposal),
+    /// Client withdraws the open submission of its fork.
+    WithdrawFork(WithdrawFork),
+    /// Client publishes a live root.
+    PublishRoot(PublishRoot),
+    /// Server answers a fork, refresh, submission, acceptance, dismissal,
+    /// withdrawal or publication.
+    SuggestionAnswer(SuggestionAnswer),
 
     /// Client proves its device key to write as it (R75).
     BindDevice(BindDevice),

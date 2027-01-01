@@ -24,5 +24,14 @@ fn main() {
         std::fs::copy(privileged.join(script), embedded.join(script))
             .unwrap_or_else(|err| panic!("copying privileged/{script}: {err}"));
     }
+    let roots = connetto_schema_source::root();
+    for (name, document) in [
+        ("recipes.sql", "roots/fixture/up.sql"),
+        ("recipes_generated.sql", "roots/fixture/generated.sql"),
+        ("schema_test_functions.sql", "tests/fixture.sql"),
+    ] {
+        std::fs::copy(roots.join(document), out.join(name))
+            .unwrap_or_else(|err| panic!("copying {document}: {err}"));
+    }
     println!("cargo:rerun-if-changed=build.rs");
 }

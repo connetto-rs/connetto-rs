@@ -79,6 +79,7 @@ pub mod session;
 pub mod slot;
 pub mod snapshot;
 mod subscription_shape;
+mod suggestions;
 pub mod throttle;
 pub mod timeline;
 mod upload_binds;

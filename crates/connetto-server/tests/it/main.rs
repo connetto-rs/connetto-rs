@@ -328,6 +328,8 @@ mod subscribe_window;
 
 mod subscription_translate;
 
+mod suggestions;
+
 mod typed_binds;
 mod typed_uploads;
 

@@ -38,6 +38,7 @@ Planned in [the shared frame design](../../plans/master-implementation-plan.md#s
 - Courier audit observation. [`connetto_core::messages::CourierAuditRequest`], [`connetto_core::messages::CourierAuditAnswer`], [`connetto_core::messages::CourierAuditCancel`]
 - Device enrolment. [`connetto_core::messages::EnrolChallengeRequest`], [`connetto_core::messages::EnrolChallenge`], [`connetto_core::messages::EnrolRequest`], [`connetto_core::messages::EnrolGrant`], [`connetto_core::messages::EnrolRefused`], [`connetto_core::messages::RevocationUpdate`], [`connetto_core::messages::DevicesRequest`], [`connetto_core::messages::DevicesList`], [`connetto_core::messages::RevokeDeviceRequest`], [`connetto_core::messages::DeviceRevokedAck`]
 - Content tickets. [`connetto_core::messages::ContentTicketRequest`], [`connetto_core::messages::ContentTicketGrant`]
+- Suggestions. [`connetto_core::messages::ForkRoot`], [`connetto_core::messages::RefreshFork`], [`connetto_core::messages::SubmitFork`], [`connetto_core::messages::AcceptProposal`], [`connetto_core::messages::DismissProposal`], [`connetto_core::messages::WithdrawFork`], [`connetto_core::messages::PublishRoot`], [`connetto_core::messages::SuggestionAnswer`]
 - Share keys. `ReplaceShareKeys`, `ShareKeysReplaced`, `ShareKeysDropped { links: Vec<ShareLinkKey> }`, `TabShareKeyChange`, `TabShareKeyAnswer`
 - Relay to tabs. [`connetto_core::messages::SyncStatus`], [`connetto_core::messages::GateState`], [`connetto_core::messages::TabIdentity`], [`connetto_core::messages::TabStorageUse`], [`connetto_core::messages::TabStorageAnswer`], [`connetto_core::messages::TabReset`], [`connetto_core::messages::TabResetAnswer`], [`connetto_core::messages::HeldWork`], [`connetto_core::messages::ControlMessage::TabSunset`]
 - A tab's stored declarations. [`connetto_core::messages::TabDeclare`], [`connetto_core::messages::TabRelease`], [`connetto_core::messages::TabDeclareAnswer`], [`connetto_core::messages::TabDeclaration`], [`connetto_core::messages::TabDeclarationConflict`]
@@ -62,6 +63,16 @@ The server reads authorized evidence and registers missing observations under th
 `ConnettoClient::observe_courier_audit(author, seqs, within)` and `NativeClient::observe_courier_audit` sort and deduplicate sequences and bound both registration and the answer. Dropping the wait releases its request and schedules cancellation even while the application gate is locked. Answers resolve the owning wait without entering `ClientEvent`.
 
 `CourierAuditError` distinguishes invalid input, capacity exhaustion, expiry, server refusal, observation failure, terminal session loss and client errors. A new observation is refused while the application gate is locked or the client is closing.
+
+## Suggestions
+
+A root is a live row owning other rows, such as a template with its steps. Seven requests copy, merge, decide and publish one, each naming the root's table, one key and a `request_id`. The server answers each with [`connetto_core::messages::SuggestionAnswer`], or with `RateLimited` naming the `request_id` when the reader share is full.
+
+The server calls one fixed SQL function per operation, `connetto_fork`, `connetto_refresh`, `connetto_submit`, `connetto_accept`, `connetto_dismiss`, `connetto_withdraw` and `connetto_publish`, which the application's generated migrations define over its own tables. Each runs as the caller in one `READ COMMITTED` transaction, so an acceptance writes the live rows as its acceptor. The functions wait for each other's locks and then read what the other transaction committed, which a `REPEATABLE READ` transaction would miss.
+
+An acceptance whose proposal and live root changed the same cells answers them as `Conflicts` and writes nothing. [`connetto_core::messages::SuggestionRefusal`] names every other reason nothing was written. A root the caller cannot read and a missing one are refused alike. `Unavailable` leaves the outcome open, since a connection lost at commit can hide a commit, so a client reads the current state before it repeats the request.
+
+[`connetto_server::SessionConfig::with_open_fork_cap`] bounds the undecided forks one creator holds across every root, 100 by default. The rows a request writes reach clients through the change feed like any other write, in no order relative to the answer.
 
 ## The opening challenge
 
@@ -199,7 +210,7 @@ A read the server will not serve is refused, never truncated, and every cause re
 
 ## The wire version
 
-In wire version 15, `WritesSettled.kind` marks a settlement `Ahead` of the rows it covers or at the `End` of its writes, `Subscribe.snapshot_complete` is required, `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query, the server states the whole life of a hidden membership subscription, `MembershipOpened` naming the subscriptions it serves and `MembershipClosed` its end, and a share key is named by its share link, the namespace and id of the link it presents, in `Handshake.cursor_subjects`, in the grant and revocation messages and in `ShareKeysDropped`.
+In wire version 16, `WritesSettled.kind` marks a settlement `Ahead` of the rows it covers or at the `End` of its writes, `Subscribe.snapshot_complete` is required, `SubscriptionSpec.shape` declares the answer layout the caller reads, which the server checks against its own classification of the query, the server states the whole life of a hidden membership subscription, `MembershipOpened` naming the subscriptions it serves and `MembershipClosed` its end, and a share key is named by its share link, the namespace and id of the link it presents, in `Handshake.cursor_subjects`, in the grant and revocation messages and in `ShareKeysDropped`. It carries the requests and the answer of [suggestions](#suggestions).
 
 `Handshake.completed_memberships` lists the membership tables whose snapshot completed on the replica, by catalog name. It is empty when absent, and the server then sends every membership whole.
 
