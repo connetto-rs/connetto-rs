@@ -302,16 +302,16 @@
       <text x="150" y="72" text-anchor="middle" font-size="9" fill="#555">each grant resolves into a Principal</text>
     </g>
 
-    <!-- App registry and bot login (R91 built, R99 and R104 to come) -->
+    <!-- App registry and bot login (R91 and R118 built, R99 and R104 to come) -->
     <g transform="translate(550, 1264)">
       <rect width="300" height="108" rx="6" fill="#fff" stroke="#4CAF50" stroke-width="1.5" />
       <rect width="4" height="108" rx="1" fill="#4CAF50" />
       <text x="150" y="20" text-anchor="middle" font-size="12" font-weight="700" fill="#2E7D32">App registry and bot login</text>
-      <text x="150" y="36" text-anchor="middle" font-size="9" fill="#555">R91 built, R99 and R104 to come (chapters 12 and 11)</text>
-      <text x="150" y="53" text-anchor="middle" font-size="8.5" fill="#4CAF50">built: the bot registry, the installs, the challenge</text>
+      <text x="150" y="36" text-anchor="middle" font-size="9" fill="#555">R91 and R118 built, R99 and R104 to come (chapters 12 and 11)</text>
+      <text x="150" y="53" text-anchor="middle" font-size="8.5" fill="#4CAF50">built: the registry in connetto-schema's core, the challenge</text>
       <text x="150" y="68" text-anchor="middle" font-size="8.5" fill="#4CAF50">apps add bots, mint codes, the registry synced to replicas</text>
       <text x="150" y="83" text-anchor="middle" font-size="8.5" fill="#C62828">R99: key login on every connection, one per installation</text>
-      <text x="150" y="98" text-anchor="middle" font-size="8.5" fill="#C62828">R104: the demo apps, on R100's ownership schema</text>
+      <text x="150" y="98" text-anchor="middle" font-size="8.5" fill="#C62828">R104: the demo apps, on the demo's connetto-schema deployment</text>
     </g>
 
     <!-- Arrows and labels between the panels, painted after the column fills so they stay visible -->
