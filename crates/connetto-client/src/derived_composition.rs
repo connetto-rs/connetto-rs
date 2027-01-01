@@ -9,8 +9,8 @@ use sqlite_diff_rs::{
 
 use crate::holdings::{ParsedPatch, key_literal};
 use crate::{
-    ClientConfig, ClientError, HashSet, derived::_connetto_derived, invert_changeset, is_shared,
-    replay, shared_route,
+    ClientConfig, ClientError, HashSet, derived::_connetto_derived, invert_changeset, replay,
+    shared_route,
 };
 
 type Capture = ChangeSet<TableSchema<String>, String, Vec<u8>>;
@@ -60,7 +60,7 @@ enum Patched {
     Columns(Vec<bool>),
 }
 
-/// The private rows one patch writes, by stored table and key.
+/// The rows one patch writes, by stored table and key.
 pub(crate) struct PatchKeys {
     rows: HashMap<(String, String), Patched>,
 }
@@ -91,9 +91,6 @@ impl PatchKeys {
     }
 
     fn get(&self, operation: &Operation<'_>) -> Option<&Patched> {
-        if self.rows.is_empty() {
-            return None;
-        }
         let table = operation.table().name().to_lowercase();
         self.rows.get(&(table, key_text(&operation.primary_key())))
     }
@@ -123,7 +120,7 @@ fn overwrites(patched: &Patched, operation: &Operation<'_>) -> bool {
     }
 }
 
-/// Settle the held captures on the private rows `keys` names, newest first.
+/// Settle the held captures on the rows `keys` names, newest first.
 /// The ops of a `settling` writer's write at or below its sequence are
 /// undone, `undone` seeing each undone part first. When `absorb`, the ops of
 /// any other write the patch fully overwrites leave their capture as they
@@ -136,9 +133,6 @@ pub(crate) fn settle_rows(
     absorb: bool,
     mut undone: impl FnMut(&mut SqliteConnection, &[u8]) -> Result<(), ClientError>,
 ) -> Result<(), ClientError> {
-    if keys.rows.is_empty() || (settling.is_empty() && !absorb) {
-        return Ok(());
-    }
     let shared = &config.shared_tables;
     let held: Vec<(String, i64, i64, Vec<u8>)> = _connetto_derived::table
         .select((
@@ -159,15 +153,10 @@ pub(crate) fn settle_rows(
         let parsed = parse_capture(&changeset)?;
         let fates: Vec<Fate> = parsed
             .iter()
-            .map(|operation| {
-                if is_shared(shared, operation.table().name()) {
-                    return Fate::Kept;
-                }
-                match keys.get(&operation) {
-                    Some(_) if settled => Fate::Undone,
-                    Some(patched) if overwrites(patched, &operation) => Fate::Absorbed,
-                    _ => Fate::Kept,
-                }
+            .map(|operation| match keys.get(&operation) {
+                Some(_) if settled => Fate::Undone,
+                Some(patched) if overwrites(patched, &operation) => Fate::Absorbed,
+                _ => Fate::Kept,
             })
             .collect();
         if fates.iter().all(|fate| matches!(fate, Fate::Kept)) {
@@ -176,11 +165,16 @@ pub(crate) fn settle_rows(
         let mut selected = Capture::new();
         let mut kept = Capture::new();
         for (operation, fate) in parsed.iter().zip(&fates) {
-            match fate {
-                Fate::Undone => selected = append_selected(selected, &operation, |_| true)?,
-                Fate::Kept => kept = append_selected(kept, &operation, |_| true)?,
-                Fate::Absorbed => {}
-            }
+            let capture = match fate {
+                Fate::Undone => &mut selected,
+                Fate::Kept => &mut kept,
+                Fate::Absorbed => continue,
+            };
+            *capture = append_selected(
+                core::mem::replace(capture, Capture::new()),
+                &operation,
+                |_| true,
+            )?;
         }
         let selected = selected.build();
         if !selected.is_empty() {
@@ -190,12 +184,12 @@ pub(crate) fn settle_rows(
             .filter(_connetto_derived::writer.eq(&writer))
             .filter(_connetto_derived::seq.eq(sequence));
         if kept.is_empty() {
-            diesel::delete(entry).execute(database)?;
+            diesel::delete(entry).execute(database)
         } else {
             diesel::update(entry)
                 .set(_connetto_derived::changeset.eq(kept.build()))
-                .execute(database)?;
-        }
+                .execute(database)
+        }?;
         if !selected.is_empty() {
             invert(database, shared, position, &selected)?;
         }

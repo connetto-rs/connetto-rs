@@ -942,6 +942,15 @@ pub(crate) fn tables_of(
     }
 }
 
+/// The schema storing `table` and the holdings naming its rows.
+fn holding_store(config: &ClientConfig, table: &str) -> (&'static str, &'static str) {
+    if is_shared(&config.shared_tables, table) {
+        (SHARED_SCHEMA, SHARED_HOLDINGS)
+    } else {
+        ("main", "main._connetto_holding")
+    }
+}
+
 /// The schema, the qualified holdings table and the key SQL of `table`'s
 /// stored row aliased `r`, or `None` when the table has no key or is gone.
 fn holdable(
@@ -949,11 +958,7 @@ fn holdable(
     config: &ClientConfig,
     table: &str,
 ) -> Result<Option<(&'static str, &'static str, String)>, ClientError> {
-    let (schema, holdings) = if is_shared(&config.shared_tables, table) {
-        (SHARED_SCHEMA, SHARED_HOLDINGS)
-    } else {
-        ("main", "main._connetto_holding")
-    };
+    let (schema, holdings) = holding_store(config, table);
     let columns = outbox::columns(db, schema, table)?;
     if !columns.iter().any(|column| column.pk > 0) {
         return Ok(None);
@@ -971,34 +976,32 @@ fn unheld(holdings: &str, key: &str, keep: Option<&[String]>) -> String {
     condition
 }
 
-/// Delete the rows of `table` that the `rows` clauses name, each spelled as a
-/// holding spells its key, when no holding names them and no clause of
-/// `keep` matches them while a holding names another row of `table`. Returns
-/// the rows removed.
+/// Delete the `restored` rows of `table` when no holding names them and no
+/// clause of `keep` matches them while a holding names another row of
+/// `table`.
 ///
 /// # Errors
 ///
-/// [`ClientError`] when a catalog cannot be read or a row deleted.
+/// [`ClientError`] when a row cannot be deleted.
 pub(crate) fn delete_unheld_rows(
     db: &mut SqliteConnection,
     config: &ClientConfig,
     table: &str,
-    rows: &[String],
+    restored: &crate::derived::Restored,
     keep: &HashMap<String, Vec<String>>,
-) -> Result<usize, ClientError> {
-    let Some((schema, holdings, key)) = holdable(db, config, table)? else {
-        return Ok(0);
-    };
-    Ok(diesel::sql_query(format!(
+) -> Result<(), ClientError> {
+    let (schema, holdings) = holding_store(config, table);
+    diesel::sql_query(format!(
         "DELETE FROM {schema}.{} AS r WHERE ({}) AND {} \
          AND EXISTS (SELECT 1 FROM {holdings} WHERE tbl = ?)",
         quote_ident(table),
-        rows.join(" OR "),
-        unheld(holdings, &key, keep.get(table).map(Vec::as_slice))
+        restored.rows.join(" OR "),
+        unheld(holdings, &restored.key, keep.get(table).map(Vec::as_slice))
     ))
     .bind::<Text, _>(table)
     .bind::<Text, _>(table)
-    .execute(db)?)
+    .execute(db)?;
+    Ok(())
 }
 
 /// Delete every row of `tables` no holding names and no clause of `keep`

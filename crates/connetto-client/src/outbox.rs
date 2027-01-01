@@ -146,7 +146,7 @@ fn uploaded_columns(
 
 /// The schema holding `table`, an outbox record's table: the shared store
 /// for a table the build shares, `main` otherwise.
-fn schema_of(shared: &HashSet<String>, table: &str) -> &'static str {
+pub(crate) fn schema_of(shared: &HashSet<String>, table: &str) -> &'static str {
     if is_shared(shared, table) {
         SHARED_SCHEMA
     } else {

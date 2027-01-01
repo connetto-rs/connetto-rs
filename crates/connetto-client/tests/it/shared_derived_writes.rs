@@ -603,6 +603,109 @@ async fn an_unsent_edit_of_a_derived_overlay_row_survives_a_settling_patch_and_t
     assert_eq!(connection.push().await.unwrap(), None);
 }
 
+fn live(
+    sub_id: &str,
+    patch: &PatchSet<SimpleTable, String, Vec<u8>>,
+    position: u8,
+) -> IncomingFrame {
+    IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+        sub_id.to_owned(),
+        Cursor::new(vec![position]),
+        zstd::encode_all(patch.build().as_slice(), 3).unwrap(),
+    )))
+}
+
+#[tokio::test]
+async fn a_settling_patch_replaces_only_the_overlay_rows_on_its_own_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    let actions = SimpleTable::new("actions", &[("id", "")], &[0]);
+    let action = |identifier| {
+        PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
+            Insert::from(actions.clone())
+                .set(0, Value::Integer(identifier))
+                .unwrap(),
+        )
+    };
+    connection
+        .subscribe("actions", "SELECT * FROM actions")
+        .await
+        .unwrap();
+    server.say(IncomingFrame::Control(ControlMessage::SnapshotBegin(
+        SnapshotBegin {
+            sub_id: "actions".to_owned(),
+        },
+    )));
+    server.say(IncomingFrame::Bulk(BulkMessage::SnapshotPatch(
+        SnapshotPatch::new(
+            "actions".to_owned(),
+            zstd::encode_all(action(5).build().as_slice(), 3).unwrap(),
+        ),
+    )));
+    server.say(IncomingFrame::Control(ControlMessage::SnapshotEnd(
+        SnapshotEnd {
+            sub_id: "actions".to_owned(),
+            cursor: Cursor::new(vec![1]),
+        },
+    )));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::SnapshotEnd { sub_id, .. } if sub_id == "actions"),
+    )
+    .await;
+    let sequence = derive(&mut connection).await;
+    server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
+        WritesSettled {
+            writer: connection.bound_writer().unwrap(),
+            through_seq: sequence,
+            kind: SettlementKind::Ahead,
+        },
+    )));
+    server.say(live("actions", &action(1), 2));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::LivePatch { sub_id, .. } if sub_id == "actions"),
+    )
+    .await;
+    let action_ids: Vec<i64> = actions::table
+        .select(actions::id)
+        .order(actions::id)
+        .load(connection.conn())
+        .unwrap();
+    assert_eq!(action_ids, [1, 5]);
+    assert_eq!(rows(&mut connection), provisional());
+    let effect = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
+        Insert::from(table())
+            .set(0, Value::Integer(31))
+            .unwrap()
+            .set(1, Value::Text("provisional".to_owned()))
+            .unwrap()
+            .set(2, Value::Text("server".to_owned()))
+            .unwrap(),
+    );
+    server.say(live("effects", &effect, 2));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::LivePatch { sub_id, .. } if sub_id == "effects"),
+    )
+    .await;
+    let server_row = (31, "provisional".to_owned(), Some("server".to_owned()));
+    assert_eq!(
+        rows(&mut connection),
+        vec![
+            (10, "derived".to_owned(), Some("stamped".to_owned())),
+            server_row.clone(),
+        ]
+    );
+    settle(&mut connection, &server, sequence).await;
+    assert_eq!(
+        rows(&mut connection),
+        [baseline(), vec![server_row]].concat()
+    );
+}
+
 #[tokio::test]
 async fn a_refusal_names_the_shared_table_its_overlay_rows_left() {
     let directory = tempfile::tempdir().unwrap();

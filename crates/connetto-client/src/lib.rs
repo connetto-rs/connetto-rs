@@ -7224,9 +7224,6 @@ where
     /// later patch replaces their provisional rows row by row. Records
     /// nothing when the replica holds no provisional row of them.
     fn note_settling(&mut self, writer: WriterRef, through: u64) -> Result<(), ClientError> {
-        if through == 0 {
-            return Ok(());
-        }
         let id = writer_id(&writer);
         let stored = seq_storage(through)?;
         if stored <= derived::dropped_mark(&mut self.db, &id)?
@@ -16430,22 +16427,17 @@ mod tests {
          SELECT 'effect', 'bad(', writer, max(seq) FROM _connetto_derived GROUP BY writer";
 
     /// A server patch writing the `effect` row the derived writes change.
-    fn effect_patch() -> Vec<u8> {
-        use diesel_sqlite_session::SqliteSessionExt as _;
-
-        let mut source = SqliteConnection::establish(":memory:").expect("source");
-        source
-            .batch_execute(
-                "CREATE TABLE effect (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
-                 INSERT INTO effect VALUES (1, 0);",
+    fn effect_patch() -> holdings::ParsedPatch {
+        let table = TableSchema::new("effect".to_owned(), 2, vec![1, 0]);
+        let update =
+            sqlite_diff_rs::Update::<_, sqlite_diff_rs::PatchsetFormat, String, Vec<u8>>::from(
+                table,
             )
-            .expect("schema");
-        let mut session = source.create_session().expect("session");
-        session.attach_all().expect("capture");
-        source
-            .batch_execute("UPDATE effect SET value = 9 WHERE id = 1")
-            .expect("server write");
-        session.patchset().expect("patchset")
+            .set(0, Value::Integer(1))
+            .expect("the key")
+            .set(1, Value::Integer(9))
+            .expect("the value");
+        sqlite_diff_rs::DiffOps::update(sqlite_diff_rs::PatchSet::new(), update).into()
     }
 
     fn effect_value(connection: &mut ConnettoConnection<FakeTransport>) -> i64 {
@@ -16479,10 +16471,7 @@ mod tests {
             ("patch", |connection| {
                 let tracked = connection.relay_notices.is_some();
                 let settling = HashMap::from([(WriterRef::Number(7), 2)]);
-                let bytes = effect_patch();
-                let Ok(ParsedDiffSet::Patchset(patch)) = ParsedDiffSet::parse(&bytes) else {
-                    panic!("a patchset");
-                };
+                let patch = effect_patch();
                 let config = &connection.config;
                 store_transaction(&mut connection.db, config, |db| {
                     settle_patched_rows(db, config, &settling, &patch, None, tracked).map(drop)

@@ -7,7 +7,8 @@ use connetto_core::messages::{
     MutationConflict, MutationReject, MutationRejectReason, SettlementKind, SnapshotBegin,
     SnapshotEnd, SnapshotPatch, WritesSettled,
 };
-use connetto_core::traits::IncomingFrame;
+use connetto_core::test_support::FakeTransport;
+use connetto_core::traits::{IncomingFrame, Transport};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use sqlite_diff_rs::{
@@ -83,7 +84,11 @@ fn handshake_at(frontier: u64) -> IncomingFrame {
     IncomingFrame::Control(ControlMessage::HandshakeAck(acknowledgement))
 }
 
-fn seed(connection: &mut ConnettoConnection<Script>) {
+fn seed<T>(connection: &mut ConnettoConnection<T>)
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
     connection
         .transact_with_bookkeeping(
             |replica| {
@@ -99,7 +104,11 @@ fn seed(connection: &mut ConnettoConnection<Script>) {
         .expect("seed effects");
 }
 
-fn effect_rows(connection: &mut ConnettoConnection<Script>) -> Vec<(i64, String)> {
+fn effect_rows<T>(connection: &mut ConnettoConnection<T>) -> Vec<(i64, String)>
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
     effects::table
         .order(effects::id)
         .load(connection.conn())
@@ -122,10 +131,14 @@ fn provisional() -> Vec<(i64, String)> {
     vec![(10, "accepted".to_owned()), (31, "provisional".to_owned())]
 }
 
-fn insert_action(connection: &mut ConnettoConnection<Script>, identifier: i64) {
+fn insert_action<T>(connection: &mut ConnettoConnection<T>, identifier: i64)
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
     diesel::insert_into(actions::table)
         .values((actions::id.eq(identifier), actions::label.eq("local")))
-        .execute(connection)
+        .execute(connection.conn())
         .expect("insert action");
 }
 
@@ -140,10 +153,14 @@ async fn queued(connection: &mut ConnettoConnection<Script>) -> u64 {
     sequence
 }
 
-async fn pump_until(
-    connection: &mut ConnettoConnection<Script>,
+async fn pump_until<T>(
+    connection: &mut ConnettoConnection<T>,
     matches: impl Fn(&ClientEvent) -> bool,
-) -> ClientEvent {
+) -> ClientEvent
+where
+    T: Transport,
+    T::Error: core::fmt::Display,
+{
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = connection.pump_one().await.expect("pump derived frame");
@@ -1166,6 +1183,170 @@ async fn a_row_a_derived_delete_removed_goes_again_at_the_end_when_nothing_holds
         effect_rows(&mut connection),
         vec![(10, "accepted".to_owned())]
     );
+}
+
+async fn refuse(connection: &mut ConnettoConnection<Script>, server: &Script, sequence: u64) {
+    server.say(IncomingFrame::Control(ControlMessage::MutationReject(
+        MutationReject {
+            client_seq: sequence,
+            reason: MutationRejectReason::Unauthorized,
+        },
+    )));
+    pump_until(connection, |event| {
+        matches!(event, ClientEvent::MutationRejected { client_seq, .. } if *client_seq == sequence)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_equal_server_insert_on_a_derived_key_before_the_ahead_mark_survives_a_refusal() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    let sequence = queued(&mut connection).await;
+    live_patch(
+        &mut connection,
+        &server,
+        snapshot_payload(&[(31, "provisional")]),
+        2,
+    )
+    .await;
+    assert_eq!(effect_rows(&mut connection), provisional());
+    refuse(&mut connection, &server, sequence).await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![
+            (10, "waiting".to_owned()),
+            (20, "retained".to_owned()),
+            (31, "provisional".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_restores_a_row_its_derived_delete_removed_after_a_server_update_of_it() {
+    let (mut connection, server) = connected().await;
+    subscribe_effects(&mut connection, &server).await;
+    let sequence = queued(&mut connection).await;
+    live_patch(&mut connection, &server, label_update(20, "renamed"), 2).await;
+    assert_eq!(effect_rows(&mut connection), provisional());
+    refuse(&mut connection, &server, sequence).await;
+    let keys: Vec<i64> = effect_rows(&mut connection)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(keys, [10, 20]);
+}
+
+#[tokio::test]
+async fn every_row_derived_deletes_removed_from_one_table_goes_again_at_the_end() {
+    const DELETES: &str = "
+CREATE TABLE actions (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE TABLE effects (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+CREATE TRIGGER derive_action AFTER INSERT ON actions
+WHEN connetto_write_exempt() = 0
+BEGIN
+    SELECT connetto_derived_write(1);
+    DELETE FROM effects WHERE id IN (10, 20);
+    SELECT connetto_derived_write(-1);
+END;";
+    let (mut connection, server) = connected_with(DELETES).await;
+    subscribe_effects(&mut connection, &server).await;
+    insert_action(&mut connection, 1);
+    let sequence = connection
+        .push()
+        .await
+        .expect("push")
+        .expect("queued action");
+    assert_eq!(effect_rows(&mut connection), []);
+    acknowledge(&mut connection, &server, sequence).await;
+    server.say(IncomingFrame::Control(ControlMessage::FullResyncRequired(
+        FullResyncRequired {
+            sub_id: "effects".to_owned(),
+            reason: FullResyncReason::CursorBeyondHistory,
+        },
+    )));
+    settle(&mut connection, &server, sequence, SettlementKind::Ahead).await;
+    send_snapshot(&server, &[(40, "server")], 2);
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::SnapshotEnd { sub_id, .. } if sub_id == "effects"),
+    )
+    .await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(40, "server".to_owned())]
+    );
+    settle(&mut connection, &server, sequence, SettlementKind::End).await;
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(40, "server".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn an_attach_frontier_ends_a_write_whose_end_was_lost_with_the_connection() {
+    let mut connection = ClientBuilder::new(
+        support::bundle(DDL),
+        support::NeverDial::<FakeTransport>::default(),
+    )
+    .signed_in(support::held("derived-writer"))
+    .open_driven()
+    .expect("open offline");
+    seed(&mut connection);
+    connection.track_relay_notices();
+    connection
+        .attach(FakeTransport::accepting())
+        .await
+        .expect("first attach");
+    insert_action(&mut connection, 1);
+    let sequence = connection
+        .push()
+        .await
+        .expect("push")
+        .expect("queued action");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            connection.pump_one().await.expect("pump"),
+            ClientEvent::Closed
+        ) {}
+    })
+    .await
+    .expect("the first connection drops");
+    assert_eq!(effect_rows(&mut connection), provisional());
+    connection.take_relay_notices();
+    connection
+        .attach(
+            FakeTransport::accepting_then_delivering([IncomingFrame::Control(
+                ControlMessage::MutationApplied(MutationApplied {
+                    client_seq: sequence,
+                }),
+            )])
+            .with_frontier(sequence),
+        )
+        .await
+        .expect("second attach");
+    pump_until(&mut connection, |event| {
+        matches!(event, ClientEvent::MutationApplied { .. })
+    })
+    .await;
+    let settlements: Vec<(u64, SettlementKind)> = connection
+        .take_relay_notices()
+        .into_iter()
+        .filter_map(|notice| match notice {
+            connetto_client::RelayNotice::WritesSettled {
+                through_seq, kind, ..
+            } => Some((through_seq, kind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settlements,
+        [
+            (sequence, SettlementKind::Ahead),
+            (sequence, SettlementKind::End)
+        ]
+    );
+    assert_eq!(effect_rows(&mut connection), baseline());
 }
 
 #[tokio::test]
