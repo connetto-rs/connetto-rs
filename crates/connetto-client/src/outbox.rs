@@ -146,7 +146,7 @@ fn uploaded_columns(
 
 /// The schema holding `table`, an outbox record's table: the shared store
 /// for a table the build shares, `main` otherwise.
-fn schema_of(shared: &HashSet<String>, table: &str) -> &'static str {
+pub(crate) fn schema_of(shared: &HashSet<String>, table: &str) -> &'static str {
     if is_shared(shared, table) {
         SHARED_SCHEMA
     } else {
@@ -719,6 +719,20 @@ pub(crate) fn clear_through(db: &mut SqliteConnection, through: i64) -> Result<(
 pub(crate) fn holds_writes(db: &mut SqliteConnection) -> Result<bool, ClientError> {
     Ok(diesel::select(diesel::dsl::exists(
         _connetto_outbox::table.select(_connetto_outbox::seq),
+    ))
+    .get_result(db)?)
+}
+
+/// Whether the outbox holds a write a server-derived run captured.
+///
+/// # Errors
+///
+/// [`ClientError`] when the outbox cannot be read.
+pub(crate) fn holds_derived(db: &mut SqliteConnection) -> Result<bool, ClientError> {
+    Ok(diesel::select(diesel::dsl::exists(
+        _connetto_outbox::table
+            .filter(_connetto_outbox::marked)
+            .select(_connetto_outbox::seq),
     ))
     .get_result(db)?)
 }

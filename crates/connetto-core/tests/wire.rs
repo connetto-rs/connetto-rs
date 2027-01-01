@@ -27,11 +27,11 @@ use connetto_core::{
         MembershipOpened, MutationApplied, MutationConflict, MutationHeader, MutationPatch,
         MutationReject, MutationRejectReason, NonFatalError, PauseCause, Ping, Pong, Presence,
         Provenance, ProvisionalStatus, ProvisionalVerdicts, PushBinding, RateLimited, RegisterBot,
-        ReplaceShareKeys, RetireWriter, RevocationUpdate, RevokeDeviceRequest, ShareKeysReplaced,
-        SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue, Subscribe,
-        SubscriptionCursor, SubscriptionShape, SubscriptionSpec, TabReset, TabResetAnswer,
-        TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant, WriterOutcome, WriterRef,
-        WriterRequest, WriterSecret, WritesSettled,
+        ReplaceShareKeys, RetireWriter, RevocationUpdate, RevokeDeviceRequest, SettlementKind,
+        ShareKeysReplaced, SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch, SqliteValue,
+        Subscribe, SubscriptionCursor, SubscriptionShape, SubscriptionSpec, TabReset,
+        TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WriterAnswer, WriterGrant,
+        WriterOutcome, WriterRef, WriterRequest, WriterSecret, WritesSettled,
     },
     version::PROTOCOL_VERSION,
 };
@@ -72,22 +72,22 @@ fn round_trip_bulk(message: &BulkMessage) {
 
 #[test]
 fn number_writer_settled_high_water_round_trips() {
-    for before_patch in [false, true] {
+    for kind in [SettlementKind::Ahead, SettlementKind::End] {
         round_trip_control(&ControlMessage::WritesSettled(WritesSettled {
             writer: WriterRef::Number(42),
             through_seq: u64::MAX,
-            before_patch,
+            kind,
         }));
     }
 }
 
 #[test]
 fn device_writer_settled_high_water_round_trips() {
-    for before_patch in [false, true] {
+    for kind in [SettlementKind::Ahead, SettlementKind::End] {
         round_trip_control(&ControlMessage::WritesSettled(WritesSettled {
             writer: WriterRef::Device([0xa5; 32]),
             through_seq: 0,
-            before_patch,
+            kind,
         }));
     }
 }

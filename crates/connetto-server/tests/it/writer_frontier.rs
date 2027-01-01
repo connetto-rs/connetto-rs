@@ -35,8 +35,8 @@ use connetto_core::device_cert::{AttestationLevel, KeyId};
 use connetto_core::exchange::Origin;
 use connetto_core::messages::{
     BindDevice, ConflictRow, ControlMessage, FatalError, FatalErrorReason, Grant, Handshake,
-    MutationRejectReason, PriorRefusal, Provenance, WriterGrant, WriterOutcome, WriterRef,
-    WriterRequest, WriterSecret, writer_bind_message,
+    MutationRejectReason, PriorRefusal, Provenance, SettlementKind, WriterGrant, WriterOutcome,
+    WriterRef, WriterRequest, WriterSecret, writer_bind_message,
 };
 use connetto_core::schema::{ReplicaCopy, SchemaBundle};
 use connetto_core::test_support::TestGrantChecker;
@@ -4932,7 +4932,7 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
                 connetto_core::messages::WriterRef::Number(number)
             );
             assert_eq!(marker.through_seq, 1);
-            assert!(marker.before_patch);
+            assert_eq!(marker.kind, SettlementKind::Ahead);
             for _ in 0..2 {
                 assert!(matches!(
                     client.recv().await,
@@ -4941,12 +4941,18 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
                     ))
                 ));
             }
+            let ControlMessage::WritesSettled(end) = client.next_control().await else {
+                panic!("expected the end after the last patch");
+            };
+            assert_eq!(end.through_seq, 1);
+            assert_eq!(end.kind, SettlementKind::End);
         }
         author.upload(2, insert_changeset(3, "three", "t2")).await;
         let mut applied = false;
         let mut settled = false;
+        let mut ended = false;
         let mut patches = 0;
-        while !applied || patches < 2 {
+        while !applied || !ended {
             match author.recv().await {
                 Some(IncomingFrame::Control(ControlMessage::MutationApplied(answer))) => {
                     assert_eq!(answer.client_seq, 2);
@@ -4958,9 +4964,13 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
                         connetto_core::messages::WriterRef::Number(number)
                     );
                     assert_eq!(marker.through_seq, 2);
-                    assert!(!settled);
-                    assert!(marker.before_patch);
-                    settled = true;
+                    if marker.kind == SettlementKind::Ahead {
+                        assert!(!settled);
+                        settled = true;
+                    } else {
+                        assert_eq!(patches, 2);
+                        ended = true;
+                    }
                 }
                 Some(IncomingFrame::Bulk(connetto_core::messages::BulkMessage::LivePatch(_))) => {
                     assert!(settled);
@@ -4977,7 +4987,7 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
             connetto_core::messages::WriterRef::Number(number)
         );
         assert_eq!(marker.through_seq, 2);
-        assert!(marker.before_patch);
+        assert_eq!(marker.kind, SettlementKind::Ahead);
         for _ in 0..2 {
             assert!(matches!(
                 other.recv().await,
@@ -4986,6 +4996,11 @@ async fn a_fresh_commit_marks_both_writer_sessions_before_their_first_patch() {
                 ))
             ));
         }
+        let ControlMessage::WritesSettled(end) = other.next_control().await else {
+            panic!("expected the end after the other session's last patch");
+        };
+        assert_eq!(end.through_seq, 2);
+        assert_eq!(end.kind, SettlementKind::End);
         author.close().await;
         other.close().await;
         author_task
@@ -5060,7 +5075,7 @@ async fn patchless_commit(published: &[&str]) {
             panic!("expected patchless settling");
         };
         assert_eq!(marker.through_seq, 1);
-        assert!(!marker.before_patch);
+        assert_eq!(marker.kind, SettlementKind::End);
         author.close().await;
         serving.await.expect("author task").expect("author session");
         ingest.abort();
@@ -5161,7 +5176,7 @@ async fn snapshot_frontier(device_writer: bool) {
         };
         assert_eq!(marker.writer, writer);
         assert_eq!(marker.through_seq, 1);
-        assert!(marker.before_patch);
+        assert_eq!(marker.kind, SettlementKind::Ahead);
         assert!(matches!(
             author.recv().await,
             Some(IncomingFrame::Bulk(
@@ -5199,7 +5214,7 @@ async fn snapshot_frontier(device_writer: bool) {
         };
         assert_eq!(marker.writer, writer);
         assert_eq!(marker.through_seq, 2);
-        assert!(marker.before_patch);
+        assert_eq!(marker.kind, SettlementKind::Ahead);
         assert!(matches!(
             author.recv().await,
             Some(IncomingFrame::Bulk(
@@ -5289,7 +5304,7 @@ async fn catchup_marks_the_writer_frontier_before_replayed_rows() {
         };
         assert_eq!(marker.writer, WriterRef::Number(number));
         assert_eq!(marker.through_seq, 1);
-        assert!(marker.before_patch);
+        assert_eq!(marker.kind, SettlementKind::Ahead);
         assert!(matches!(
             author.recv().await,
             Some(IncomingFrame::Bulk(

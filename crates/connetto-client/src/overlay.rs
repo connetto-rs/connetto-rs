@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use diesel::connection::SimpleConnection;
 use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
 
@@ -109,6 +111,75 @@ pub(crate) fn drop_through(
         _connetto_overlay_tags::seq.eq(None::<i64>),
     ))
     .execute(database)?;
+    delete_rows(database, rows)
+}
+
+/// The overlay rows the shared-table rows of `patch` replace, each as its
+/// overlay table and the key clause its tag holds.
+pub(crate) fn patched_keys(
+    database: &mut SqliteConnection,
+    config: &crate::ClientConfig,
+    patch: &crate::holdings::ParsedPatch,
+) -> Result<Vec<(String, String)>, ClientError> {
+    let Some(layout) = config.shared_layout.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let mut overlay_keys: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut keys = Vec::new();
+    for operation in patch.iter() {
+        let table = operation.table().name();
+        let Some(entry) = layout
+            .overlays()
+            .iter()
+            .find(|entry| entry.logical().eq_ignore_ascii_case(table))
+        else {
+            continue;
+        };
+        let overlay = entry.overlay();
+        if !overlay_keys.contains_key(overlay) {
+            let columns = crate::outbox::columns(database, "main", overlay)?;
+            let key_names = crate::outbox::key_columns(&columns)
+                .into_iter()
+                .map(|column| quote_ident(&column.name))
+                .collect();
+            overlay_keys.insert(overlay, key_names);
+        }
+        let clause = overlay_keys[overlay]
+            .iter()
+            .zip(operation.primary_key())
+            .map(|(name, value)| format!("{name} IS {}", crate::holdings::key_literal(&value)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        keys.push((overlay.to_owned(), format!("({clause})")));
+    }
+    Ok(keys)
+}
+
+/// Drop the overlay rows `writer`'s entries through `sequence` tagged under
+/// `keys`. `noted` sees each row before it goes.
+pub(crate) fn drop_keys(
+    database: &mut SqliteConnection,
+    writer: &str,
+    sequence: i64,
+    keys: &[(String, String)],
+    mut noted: impl FnMut(&mut SqliteConnection, &str, &str) -> Result<(), ClientError>,
+) -> Result<(), ClientError> {
+    let tagged: Vec<(String, String)> = _connetto_overlay_tags::table
+        .filter(_connetto_overlay_tags::writer.eq(writer))
+        .filter(_connetto_overlay_tags::seq.le(sequence))
+        .filter(_connetto_overlay_tags::dirty.eq(false))
+        .select((_connetto_overlay_tags::tbl, _connetto_overlay_tags::key))
+        .load(database)?;
+    let mut rows = Vec::new();
+    for (table, key) in tagged {
+        if keys
+            .iter()
+            .any(|(overlay, clause)| *overlay == table && *clause == key)
+        {
+            noted(database, &table, &key)?;
+            rows.push((table, key));
+        }
+    }
     delete_rows(database, rows)
 }
 

@@ -5385,7 +5385,7 @@ where
                             marker: Some(connetto_core::messages::WritesSettled {
                                 writer: binding.writer,
                                 through_seq: *sequence,
-                                before_patch: true,
+                                kind: connetto_core::messages::SettlementKind::Ahead,
                             }),
                             owner,
                         });
@@ -5407,7 +5407,7 @@ where
         }
         let writers = self.writer_sessions.lock().await;
         let sessions = self.sessions.lock().await;
-        let Some(mut write) = self.pending_writes.lock().remove(&transaction.0) else {
+        let Some(write) = self.pending_writes.lock().remove(&transaction.0) else {
             return;
         };
         for (writer, sequence) in &write.writers {
@@ -5421,15 +5421,13 @@ where
                 else {
                     continue;
                 };
-                if write.delivered.insert(session.connection_num) {
-                    let _ = session.tx.send(Outbound::WritesSettled(
-                        connetto_core::messages::WritesSettled {
-                            writer: binding.writer,
-                            through_seq: *sequence,
-                            before_patch: false,
-                        },
-                    ));
-                }
+                let _ = session.tx.send(Outbound::WritesSettled(
+                    connetto_core::messages::WritesSettled {
+                        writer: binding.writer,
+                        through_seq: *sequence,
+                        kind: connetto_core::messages::SettlementKind::End,
+                    },
+                ));
             }
         }
     }
@@ -11050,7 +11048,7 @@ where
         let marker = connetto_core::messages::WritesSettled {
             writer,
             through_seq: u64::try_from(bound.row.frontier).unwrap_or(0),
-            before_patch: true,
+            kind: connetto_core::messages::SettlementKind::Ahead,
         };
         state
             .outbound
@@ -14494,7 +14492,7 @@ mod tests {
         let marker = connetto_core::messages::WritesSettled {
             writer: connetto_core::messages::WriterRef::Number(7),
             through_seq: 3,
-            before_patch: false,
+            kind: connetto_core::messages::SettlementKind::End,
         };
         let mut pending =
             std::collections::VecDeque::from([super::Deliverable::WritesSettled(marker)]);

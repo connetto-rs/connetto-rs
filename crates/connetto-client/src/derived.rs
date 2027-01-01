@@ -1,9 +1,13 @@
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, SqliteConnection};
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use crate::{
     _connetto_pending, ClientError, HashSet, invert_changeset, replay, rollback_omit, shared_route,
 };
 use diesel_sqlite_session::SqliteSessionExt;
+use sqlite_diff_rs::ChangesetOp;
 
 diesel::table! {
     _connetto_derived (writer, seq) {
@@ -228,6 +232,68 @@ pub(crate) fn drop_through(
     }
     crate::overlay::drop_through(database, writer, through)?;
     record_mark(database, writer, through)
+}
+
+/// The rows deletes removed from one table.
+pub(crate) struct Restored {
+    /// The SQL spelling the key of the table's row aliased `r` as a holding
+    /// spells it.
+    pub(crate) key: String,
+    /// Each row's key, spelled the same way.
+    pub(crate) rows: Vec<String>,
+}
+
+/// The rows the deletes among `writer`'s captures through `through`
+/// removed, which undoing them puts back, by lowercased table.
+pub(crate) fn deleted_rows(
+    database: &mut SqliteConnection,
+    shared: &HashSet<String>,
+    writer: &str,
+    through: i64,
+) -> Result<BTreeMap<String, Restored>, ClientError> {
+    let changesets: Vec<Vec<u8>> = _connetto_derived::table
+        .filter(_connetto_derived::writer.eq(writer))
+        .filter(_connetto_derived::seq.le(through))
+        .select(_connetto_derived::changeset)
+        .load(database)?;
+    let mut tables: BTreeMap<String, (Vec<String>, Restored)> = BTreeMap::new();
+    for changeset in changesets.iter().filter(|changeset| !changeset.is_empty()) {
+        for operation in crate::derived_composition::parse_capture(changeset)?.iter() {
+            let ChangesetOp::Delete { .. } = operation else {
+                continue;
+            };
+            let (names, restored) = match tables.entry(operation.table().name().to_lowercase()) {
+                Entry::Occupied(occupied) => occupied.into_mut(),
+                Entry::Vacant(vacant) => {
+                    let schema = crate::outbox::schema_of(shared, vacant.key());
+                    let columns = crate::outbox::columns(database, schema, vacant.key())?;
+                    let names = crate::outbox::key_columns(&columns)
+                        .into_iter()
+                        .map(|column| crate::quote_ident(&column.name))
+                        .collect();
+                    let key = crate::outbox::key_clause("r", &columns);
+                    vacant.insert((
+                        names,
+                        Restored {
+                            key,
+                            rows: Vec::new(),
+                        },
+                    ))
+                }
+            };
+            let clause = names
+                .iter()
+                .zip(operation.primary_key())
+                .map(|(name, value)| format!("{name} IS {}", crate::holdings::key_literal(&value)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            restored.rows.push(format!("({clause})"));
+        }
+    }
+    Ok(tables
+        .into_iter()
+        .map(|(table, (_, restored))| (table, restored))
+        .collect())
 }
 
 pub(crate) fn invert(

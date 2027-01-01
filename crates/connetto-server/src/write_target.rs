@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 /// Fresh applies indexed by the low 32 bits of their PostgreSQL transaction ids.
 pub(crate) type PendingWrites = parking_lot::Mutex<HashMap<u32, PendingWrite>>;
 
-/// Writer sequences and the live connections already sent their settling marker.
+/// Writer sequences and the live connections already sent the mark ahead of
+/// the transaction's first patch.
 pub(crate) struct PendingWrite {
     pub writers: Vec<(i64, u64)>,
     pub delivered: HashSet<u64>,

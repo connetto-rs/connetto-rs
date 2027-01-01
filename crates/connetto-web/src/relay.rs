@@ -88,7 +88,7 @@ use connetto_core::messages::{
     CourierAuditRequest, CourierNotice, FatalError, FatalErrorReason, FullResyncReason,
     FullResyncRequired, GateState, HandshakeAck, LivePatch, MutationApplied, MutationConflict,
     MutationReject, MutationRejectReason, NonFatalError, Pong, RateLimited, SUBSCRIPTION_REFUSED,
-    SnapshotBegin, SnapshotEnd, SnapshotPatch, Subscribe, SubscriptionNotGranted,
+    SettlementKind, SnapshotBegin, SnapshotEnd, SnapshotPatch, Subscribe, SubscriptionNotGranted,
     SubscriptionShape, SubscriptionSpec, SyncStatus, TabDeclaration, TabDeclarationConflict,
     TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabDismissAnswer, TabDismissOutcome,
     TabDismissRefusal, TabRelease, TabReset, TabResetAnswer, TabResetOutcome, TabShareKeyAnswer,
@@ -601,9 +601,9 @@ struct WriteRoute {
 struct HubState {
     tabs: HashMap<TabId, TabState>,
     audits: AuditRequests,
-    /// Routes remain until both the acknowledgement and settling point arrive.
+    /// Routes remain until both the acknowledgement and the end of the
+    /// settlement arrive.
     seq_map: BTreeMap<(WriterRef, u64), WriteRoute>,
-    settling_tabs: HashMap<TabId, u64>,
     /// Tables whose dropped provisional rows a tab may still hold.
     dropped_tables: HashSet<String>,
     blank: BlankState,
@@ -2926,7 +2926,6 @@ where
     state.audits.reap(&state.tabs);
     state.tabs.remove(&id);
     state.seq_map.retain(|_, route| route.tab != id);
-    state.settling_tabs.remove(&id);
     state.pending_resolve.retain(|resolve| resolve.tab != id);
     state.pending_fetch.retain(|fetch| fetch.tab != id);
     state.fetch_arrived.retain(|(tab, _), _| *tab != id);
@@ -3641,7 +3640,6 @@ fn finish_tab_frame(
         )));
     }
     state.seq_map.retain(|_, route| route.tab != id);
-    state.settling_tabs.remove(&id);
     state.pending_resolve.retain(|resolve| resolve.tab != id);
     state.pending_fetch.retain(|fetch| fetch.tab != id);
     state.fetch_arrived.retain(|(tab, _), _| *tab != id);
@@ -3798,7 +3796,6 @@ where
         tab,
         &subscribe.sub_id,
         &tables,
-        None,
     ) {
         Ok(unsettled) => unsettled,
         Err(err) => {
@@ -4522,13 +4519,17 @@ fn fan_out_effect<U>(
                 effect.payload.clone(),
             )))
         });
-        if let Some((writer, tab_seq)) = settled
-            && writer == *identifier
-        {
-            enqueue_tab_settlement(tab, tab_seq, message.is_some());
-        }
+        let settled = settled
+            .filter(|(writer, _)| writer == identifier)
+            .map(|(_, tab_seq)| tab_seq);
         if let Some(message) = message {
+            if let Some(tab_seq) = settled {
+                enqueue_tab_settlement(tab, tab_seq, SettlementKind::Ahead);
+            }
             enqueue_tab_frame(tab, TabDeliverable::Rows(message));
+        }
+        if let Some(tab_seq) = settled {
+            enqueue_tab_settlement(tab, tab_seq, SettlementKind::End);
         }
     }
 }
@@ -5895,8 +5896,8 @@ fn handle_relay_notice(state: &mut HubState, notice: RelayNotice) {
         RelayNotice::WritesSettled {
             writer,
             through_seq,
-            before_patch,
-        } => forward_writes_settled(state, writer, through_seq, before_patch),
+            kind,
+        } => forward_writes_settled(state, writer, through_seq, kind),
         RelayNotice::ProvisionalDropped { tables } => state.dropped_tables.extend(tables),
     }
 }
@@ -5984,7 +5985,6 @@ where
             if let Some(reason) = state.resyncing.remove(&sub_id) {
                 resnapshot_after_resync(worker, state, &sub_id, &reason)?;
             }
-            flush_tab_settlements(state);
             Ok(())
         }
         ClientEvent::NonFatal { related_to, detail } => {
@@ -6141,34 +6141,30 @@ fn forward_courier_notice(state: &HubState, notice: &CourierNotice) {
     }
 }
 
-/// Drop earlier provisional effects across writers without acknowledging their pending uploads.
+/// Queue the worker's settlement mark to each tab whose writes it covers, in
+/// the order of the worker's frames, without acknowledging their uploads.
 fn forward_writes_settled(
     state: &mut HubState,
     writer: WriterRef,
     through_seq: u64,
-    before_patch: bool,
+    kind: SettlementKind,
 ) {
+    let mut frontiers: HashMap<TabId, u64> = HashMap::new();
     state.seq_map.retain(|(route_writer, sequence), route| {
-        if *route_writer != writer || *sequence > through_seq {
+        if *route_writer != writer || *sequence > through_seq || route.settled {
             return true;
         }
-        if !route.settled {
-            route.settled = true;
-            let frontier = state.settling_tabs.entry(route.tab).or_default();
-            *frontier = (*frontier).max(route.tab_sequence);
+        let frontier = frontiers.entry(route.tab).or_default();
+        *frontier = (*frontier).max(route.tab_sequence);
+        if kind == SettlementKind::Ahead {
+            return true;
         }
+        route.settled = true;
         !route.acknowledged
     });
-    if !before_patch {
-        flush_tab_settlements(state);
-    }
-}
-
-/// Flush frontiers whose next worker frame contains no tab rows.
-fn flush_tab_settlements(state: &mut HubState) {
-    for (identifier, through_seq) in state.settling_tabs.drain() {
+    for (identifier, through_seq) in frontiers {
         if let Some(tab) = state.tabs.get_mut(&identifier) {
-            enqueue_tab_settlement(tab, through_seq, false);
+            enqueue_tab_settlement(tab, through_seq, kind);
         }
     }
 }
@@ -6185,7 +6181,7 @@ fn rekey_tab_mutation(state: &mut HubState, rekey: connetto_client::MutationReke
 }
 
 /// Queue a frontier under the writer granted to this tab.
-fn enqueue_tab_settlement(tab: &mut TabState, through_seq: u64, before_patch: bool) {
+fn enqueue_tab_settlement(tab: &mut TabState, through_seq: u64, kind: SettlementKind) {
     let Some(client_id) = tab.client_id else {
         return;
     };
@@ -6194,7 +6190,7 @@ fn enqueue_tab_settlement(tab: &mut TabState, through_seq: u64, before_patch: bo
         TabDeliverable::WritesSettled(WritesSettled {
             writer: WriterRef::Number(tab_writer_number(client_id)),
             through_seq,
-            before_patch,
+            kind,
         }),
     );
 }
@@ -6209,7 +6205,7 @@ fn forward_live_patch(
     // Each tab holds ONE replica, so a patch is forwarded at most
     // once per tab, under the first subscription reading a touched
     // table. The tab's own update hook refreshes every affected handle.
-    for (identifier, tab) in &mut state.tabs {
+    for tab in state.tabs.values_mut() {
         let subscription = tab.subs.iter().find(|sub| !sub.tables.is_disjoint(&tables));
         let message = subscription.map(|subscription| {
             BulkMessage::LivePatch(LivePatch::new(
@@ -6218,9 +6214,6 @@ fn forward_live_patch(
                 patchset_zstd.to_vec(),
             ))
         });
-        if let Some(through_seq) = state.settling_tabs.remove(identifier) {
-            enqueue_tab_settlement(tab, through_seq, message.is_some());
-        }
         if let Some(message) = message {
             enqueue_tab_frame(tab, TabDeliverable::Rows(message));
         }
@@ -6340,7 +6333,6 @@ where
             tab,
             &tab_sub,
             &tab_tables,
-            state.settling_tabs.remove(&tab_id),
         )?;
         if let Some(sub) = tab.subs.iter_mut().find(|sub| sub.sub_id == tab_sub) {
             sub.unsettled = unsettled;
@@ -6577,7 +6569,6 @@ fn serve_snapshot<U>(
     tab: &mut TabState,
     sub_id: &str,
     tables: &HashSet<String>,
-    settling_through: Option<u64>,
 ) -> Result<bool, RelayError>
 where
     U: Transport,
@@ -6626,9 +6617,6 @@ where
             sub_id: sub_id.to_owned(),
         },
     )));
-    if let Some(through_seq) = settling_through {
-        enqueue_tab_settlement(tab, through_seq, !payloads.is_empty());
-    }
     for payload in payloads {
         enqueue_tab_frame(
             tab,
@@ -7151,7 +7139,7 @@ mod tests {
                 IncomingFrame::Control(ControlMessage::WritesSettled(WritesSettled {
                     writer: super::WriterRef::Number(1),
                     through_seq: 1,
-                    before_patch: false,
+                    kind: super::SettlementKind::End,
                 })),
             ]))
             .await
@@ -7175,7 +7163,12 @@ mod tests {
             }
         }
         assert!(saw_marker);
-        expect_settled(&mut author, tab_writer(&state, 1), 42, false);
+        expect_settled(
+            &mut author,
+            tab_writer(&state, 1),
+            42,
+            super::SettlementKind::End,
+        );
     }
 
     #[wasm_bindgen_test]
@@ -7198,7 +7191,7 @@ mod tests {
         reason = "keeps the worker marker, relay routing and tab replica in one proof"
     )]
     #[wasm_bindgen_test]
-    async fn relay_worker_marker_drops_tab_provisional_rows_before_patch() {
+    async fn relay_worker_marks_replace_tab_provisional_rows_by_row_then_drop_the_rest() {
         use connetto_core::messages::{
             BulkMessage, ControlMessage, LivePatch, SubscriptionSpec, WritesSettled,
         };
@@ -7244,13 +7237,18 @@ mod tests {
                 IncomingFrame::Control(ControlMessage::WritesSettled(WritesSettled {
                     writer: super::WriterRef::Number(1),
                     through_seq: 1,
-                    before_patch: true,
+                    kind: super::SettlementKind::Ahead,
                 })),
                 IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
                     "audit",
                     Cursor::new(Vec::new()),
                     patch,
                 ))),
+                IncomingFrame::Control(ControlMessage::WritesSettled(WritesSettled {
+                    writer: super::WriterRef::Number(1),
+                    through_seq: 1,
+                    kind: super::SettlementKind::End,
+                })),
             ]))
             .await
             .expect("attach worker");
@@ -7266,7 +7264,7 @@ mod tests {
             unsettled: false,
         });
         settled_route(&mut state, 1, 1, 1);
-        let mut saw_marker = false;
+        let mut markers = 0;
         let mut saw_patch = false;
         for _ in 0..8 {
             let event = worker.pump_relay_step().await.expect("worker step");
@@ -7274,25 +7272,29 @@ mod tests {
             if let Some(event) = event {
                 let is_patch = matches!(event, connetto_client::ClientEvent::LivePatch { .. });
                 if is_patch {
-                    assert!(saw_marker);
+                    assert_eq!(markers, 1);
+                    saw_patch = true;
                 }
                 super::handle_worker_event(&mut worker, &mut state, event).expect("route event");
-                if is_patch {
-                    saw_patch = true;
+            } else {
+                markers += 1;
+                if saw_patch {
                     break;
                 }
-            } else {
-                assert_eq!(state.settling_tabs.get(&1), Some(&1));
-                saw_marker = true;
             }
         }
         assert!(saw_patch);
+        assert_eq!(markers, 2);
         let mut frames = Vec::new();
         while let Ok(frame) = receiver.try_recv() {
             match frame {
                 super::TabOut::Control(ControlMessage::WritesSettled(marker)) => {
-                    assert_eq!(frames, []);
-                    assert!(marker.before_patch);
+                    let expected = if frames.is_empty() {
+                        super::SettlementKind::Ahead
+                    } else {
+                        super::SettlementKind::End
+                    };
+                    assert_eq!(marker.kind, expected);
                     frames.push(IncomingFrame::Control(ControlMessage::WritesSettled(
                         marker,
                     )));
@@ -7301,7 +7303,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.len(), 3);
         let mut replica = offline_signed_in(DERIVED_DDL);
         replica
             .subscribe_spec("audit", SubscriptionSpec::new("SELECT * FROM audit"))
@@ -7330,13 +7332,26 @@ mod tests {
             }
         }
         assert!(applied);
-        assert_eq!(
+        let audit_rows = |replica: &mut connetto_client::ConnettoConnection<FakeTransport>| {
             audit::table
-                .count()
-                .get_result::<i64>(replica.conn())
-                .expect("audit rows"),
-            1
+                .select(audit::id)
+                .order(audit::id)
+                .load::<i32>(replica.conn())
+                .expect("audit rows")
+        };
+        assert_eq!(
+            audit_rows(&mut replica),
+            [1, 101],
+            "the patch replaces only the row it carries"
         );
+        assert!(
+            replica
+                .pump_one_or(core::future::pending())
+                .await
+                .expect("tab end")
+                .is_none()
+        );
+        assert_eq!(audit_rows(&mut replica), [1], "the end drops the rest");
     }
 
     #[wasm_bindgen_test]
@@ -7381,7 +7396,7 @@ mod tests {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<super::TabOut>,
         writer: connetto_core::messages::WriterRef,
         through_seq: u64,
-        before_patch: bool,
+        kind: super::SettlementKind,
     ) {
         let super::TabOut::Control(connetto_core::messages::ControlMessage::WritesSettled(marker)) =
             receiver.try_recv().expect("settling marker")
@@ -7390,7 +7405,7 @@ mod tests {
         };
         assert_eq!(marker.writer, writer);
         assert_eq!(marker.through_seq, through_seq);
-        assert_eq!(marker.before_patch, before_patch);
+        assert_eq!(marker.kind, kind);
     }
 
     fn tab_writer(state: &super::HubState, identifier: u64) -> connetto_core::messages::WriterRef {
@@ -7418,10 +7433,10 @@ mod tests {
             connetto_client::RelayNotice::WritesSettled {
                 writer: super::WriterRef::Number(2),
                 through_seq: 1,
-                before_patch: true,
+                kind: super::SettlementKind::Ahead,
             },
         );
-        assert!(author.try_recv().is_err());
+        expect_settled(&mut author, author_writer, 43, super::SettlementKind::Ahead);
         let changeset = mirror_changeset(|connection| {
             connection
                 .batch_execute("DELETE FROM folders WHERE id = 1")
@@ -7436,7 +7451,6 @@ mod tests {
             &compressed,
         )
         .expect("later writer patch");
-        expect_settled(&mut author, author_writer, 43, true);
         assert!(matches!(
             author.try_recv().expect("later writer rows"),
             super::TabOut::Bulk(_)
@@ -7492,10 +7506,15 @@ mod tests {
                 connetto_client::RelayNotice::WritesSettled {
                     writer,
                     through_seq: 10,
-                    before_patch: false,
+                    kind: super::SettlementKind::End,
                 },
             );
-            expect_settled(receiver, tab_writer, tab_sequence, false);
+            expect_settled(
+                receiver,
+                tab_writer,
+                tab_sequence,
+                super::SettlementKind::End,
+            );
             super::handle_worker_event(
                 &mut worker,
                 &mut state,
@@ -7551,7 +7570,7 @@ mod tests {
             connetto_client::RelayNotice::WritesSettled {
                 writer: super::WriterRef::Number(1),
                 through_seq: 10,
-                before_patch: false,
+                kind: super::SettlementKind::End,
             },
         );
         assert!(author.try_recv().is_err());
@@ -7560,14 +7579,14 @@ mod tests {
             connetto_client::RelayNotice::WritesSettled {
                 writer: super::WriterRef::Number(2),
                 through_seq: 3,
-                before_patch: false,
+                kind: super::SettlementKind::End,
             },
         );
-        expect_settled(&mut author, author_writer, 42, false);
+        expect_settled(&mut author, author_writer, 42, super::SettlementKind::End);
     }
 
     #[wasm_bindgen_test]
-    fn relay_resnapshot_settlement_precedes_relevant_rows() {
+    fn relay_resnapshot_rows_follow_the_ahead_mark_and_precede_the_end() {
         let (mut worker, mut state, mut author, mut sibling) = folders_hub();
         let author_writer = tab_writer(&state, 1);
         let sibling_writer = tab_writer(&state, 2);
@@ -7590,7 +7609,7 @@ mod tests {
             connetto_client::RelayNotice::WritesSettled {
                 writer: super::WriterRef::Number(1),
                 through_seq: 11,
-                before_patch: true,
+                kind: super::SettlementKind::Ahead,
             },
         );
         super::handle_worker_event(
@@ -7601,6 +7620,15 @@ mod tests {
             },
         )
         .expect("snapshot event");
+        super::handle_relay_notice(
+            &mut state,
+            connetto_client::RelayNotice::WritesSettled {
+                writer: super::WriterRef::Number(1),
+                through_seq: 11,
+                kind: super::SettlementKind::End,
+            },
+        );
+        expect_settled(&mut author, author_writer, 42, super::SettlementKind::Ahead);
         assert!(matches!(
             author.try_recv().expect("resync"),
             super::TabOut::Control(connetto_core::messages::ControlMessage::FullResyncRequired(
@@ -7611,12 +7639,22 @@ mod tests {
             author.try_recv().expect("begin"),
             super::TabOut::Control(connetto_core::messages::ControlMessage::SnapshotBegin(_))
         ));
-        expect_settled(&mut author, author_writer, 42, true);
         assert!(matches!(
             author.try_recv().expect("snapshot rows"),
             super::TabOut::Bulk(connetto_core::messages::BulkMessage::SnapshotPatch(_))
         ));
-        expect_settled(&mut sibling, sibling_writer, 43, false);
+        assert!(matches!(
+            author.try_recv().expect("snapshot end"),
+            super::TabOut::Control(connetto_core::messages::ControlMessage::SnapshotEnd(_))
+        ));
+        expect_settled(&mut author, author_writer, 42, super::SettlementKind::End);
+        expect_settled(
+            &mut sibling,
+            sibling_writer,
+            43,
+            super::SettlementKind::Ahead,
+        );
+        expect_settled(&mut sibling, sibling_writer, 43, super::SettlementKind::End);
     }
 
     #[wasm_bindgen_test]
@@ -7648,11 +7686,11 @@ mod tests {
             connetto_client::RelayNotice::WritesSettled {
                 writer: connetto_core::messages::WriterRef::Number(1),
                 through_seq: 12,
-                before_patch: false,
+                kind: super::SettlementKind::End,
             },
         );
-        expect_settled(&mut author, author_writer, 44, false);
-        expect_settled(&mut sibling, sibling_writer, 43, false);
+        expect_settled(&mut author, author_writer, 44, super::SettlementKind::End);
+        expect_settled(&mut sibling, sibling_writer, 43, super::SettlementKind::End);
         assert!(
             !state
                 .seq_map
@@ -7681,11 +7719,11 @@ mod tests {
                 connetto_client::RelayNotice::WritesSettled {
                     writer: connetto_core::messages::WriterRef::Number(1),
                     through_seq,
-                    before_patch: false,
+                    kind: super::SettlementKind::End,
                 },
             );
         }
-        expect_settled(&mut author, author_writer, 42, false);
+        expect_settled(&mut author, author_writer, 42, super::SettlementKind::End);
         assert!(author.try_recv().is_err());
         super::handle_worker_event(
             &mut worker,
@@ -7757,18 +7795,23 @@ mod tests {
             connetto_client::RelayNotice::WritesSettled {
                 writer: connetto_core::messages::WriterRef::Number(1),
                 through_seq: 11,
-                before_patch: true,
+                kind: super::SettlementKind::Ahead,
             },
         );
         assert!(author.try_recv().is_err());
-        assert!(sibling.try_recv().is_err());
+        expect_settled(
+            &mut sibling,
+            sibling_writer,
+            43,
+            super::SettlementKind::Ahead,
+        );
         super::forward_live_patch(
             &mut state,
             &connetto_core::Cursor::new(Vec::new()),
             &compressed,
         )
         .expect("settled patch");
-        expect_settled(&mut sibling, sibling_writer, 43, false);
+        assert!(sibling.try_recv().is_err());
         assert!(author.try_recv().is_err());
         let tab = state.tabs.get_mut(&1).expect("author");
         tab.credits = 1;
@@ -7777,7 +7820,7 @@ mod tests {
             author.try_recv().expect("older patch"),
             super::TabOut::Bulk(_)
         ));
-        expect_settled(&mut author, author_writer, 42, true);
+        expect_settled(&mut author, author_writer, 42, super::SettlementKind::Ahead);
         assert!(author.try_recv().is_err());
         tab.credits = 1;
         super::flush_tab_bulk(tab);
@@ -9188,6 +9231,138 @@ mod tests {
         session.changeset().expect("changeset")
     }
 
+    /// A tab write whose end the hub's lost connection never delivered ends
+    /// at the next attach's frontier, so the tab drops what the write derived
+    /// and the hub retires the write's route.
+    #[wasm_bindgen_test]
+    async fn an_attach_frontier_ends_a_tab_write_whose_end_was_lost() {
+        use connetto_core::IncomingFrame;
+        use connetto_core::messages::{ControlMessage, MutationApplied};
+        use connetto_core::test_support::FakeTransport;
+
+        let mut worker = overlaid_worker();
+        worker.track_relay_notices();
+        connetto_client::harden::attach_in_window(
+            worker.conn(),
+            ":memory:",
+            super::HUB_SCHEMA,
+            connetto_client::harden::AttachPermits::CreateAndWrite,
+        )
+        .expect("attach the hub metadata");
+        worker
+            .conn()
+            .batch_execute(super::HUB_META_DDL)
+            .expect("the tab watermark");
+        let mut state = super::HubState::default();
+        let mut author = subscribe_tab(&mut worker, &mut state, 1).await;
+        let written = super::handle_synced_mutation(
+            &mut worker,
+            &mut state,
+            1,
+            1,
+            &action_changeset(),
+            Vec::new(),
+            None,
+            &mut super::WalkState::default(),
+        )
+        .await;
+        assert!(written.is_ok(), "the hub takes the write");
+        worker
+            .attach(FakeTransport::accepting())
+            .await
+            .expect("first attach");
+        for _ in 0..8 {
+            if !worker.is_connected() {
+                break;
+            }
+            let event = worker.pump_relay_step().await.expect("worker step");
+            super::drain_relay_notices(&mut worker, &mut state).expect("route notices");
+            if let Some(event) = event {
+                super::handle_worker_event(&mut worker, &mut state, event).expect("route event");
+            }
+        }
+        assert!(
+            !worker.is_connected(),
+            "the connection drops before the end"
+        );
+        while author.try_recv().is_ok() {}
+        worker
+            .attach(
+                FakeTransport::accepting_then_delivering([IncomingFrame::Control(
+                    ControlMessage::MutationApplied(MutationApplied { client_seq: 1 }),
+                )])
+                .with_frontier(1),
+            )
+            .await
+            .expect("attach worker");
+        super::drain_relay_notices(&mut worker, &mut state).expect("route notices");
+        for _ in 0..8 {
+            let event = worker.pump_relay_step().await.expect("worker step");
+            let applied = matches!(
+                event,
+                Some(connetto_client::ClientEvent::MutationApplied { .. })
+            );
+            super::drain_relay_notices(&mut worker, &mut state).expect("route notices");
+            if let Some(event) = event {
+                super::handle_worker_event(&mut worker, &mut state, event).expect("route event");
+            }
+            if applied {
+                break;
+            }
+        }
+        let mut settlements = Vec::new();
+        while let Ok(frame) = author.try_recv() {
+            if let super::TabOut::Control(ControlMessage::WritesSettled(marker)) = frame {
+                settlements.push((marker.through_seq, marker.kind));
+            }
+        }
+        assert_eq!(
+            settlements,
+            [
+                (1, super::SettlementKind::Ahead),
+                (1, super::SettlementKind::End)
+            ]
+        );
+        assert!(state.seq_map.is_empty(), "the ended write's route retires");
+    }
+
+    /// Route the worker's frames to the hub until the server refused the
+    /// write or ended it.
+    async fn route_until_refused_or_ended(
+        worker: &mut connetto_client::ConnettoConnection<
+            connetto_core::test_support::FakeTransport,
+        >,
+        state: &mut super::HubState,
+    ) {
+        for _ in 0..8 {
+            let event = worker.pump_relay_step().await.expect("worker step");
+            let notices = worker.take_relay_notices();
+            let ended = notices.iter().any(|notice| {
+                matches!(
+                    notice,
+                    connetto_client::RelayNotice::WritesSettled {
+                        kind: super::SettlementKind::End,
+                        ..
+                    }
+                )
+            });
+            for notice in notices {
+                super::handle_relay_notice(state, notice);
+            }
+            super::drain_relay_notices(worker, state).expect("route notices");
+            let rejected = matches!(
+                event,
+                Some(connetto_client::ClientEvent::MutationRejected { .. })
+            );
+            if let Some(event) = event {
+                super::handle_worker_event(worker, state, event).expect("route event");
+            }
+            if rejected || ended {
+                break;
+            }
+        }
+    }
+
     /// A tab that subscribed while a write was unsettled loses the write's
     /// provisional rows when the server refuses it or derives them under
     /// another key, and a tab that subscribed before never holds them.
@@ -9210,13 +9385,18 @@ mod tests {
             IncomingFrame::Control(ControlMessage::WritesSettled(WritesSettled {
                 writer: super::WriterRef::Number(1),
                 through_seq: 1,
-                before_patch: true,
+                kind: super::SettlementKind::Ahead,
             })),
             IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
                 "coded",
                 connetto_core::Cursor::new(Vec::new()),
                 rekeying_patch(),
             ))),
+            IncomingFrame::Control(ControlMessage::WritesSettled(WritesSettled {
+                writer: super::WriterRef::Number(1),
+                through_seq: 1,
+                kind: super::SettlementKind::End,
+            })),
         ];
         // The rekeyed write is still unacknowledged when its rows arrive.
         for (answer, expected, pending) in [
@@ -9253,20 +9433,7 @@ mod tests {
                 .attach(FakeTransport::accepting_then_delivering(answer))
                 .await
                 .expect("attach worker");
-            for _ in 0..8 {
-                let event = worker.pump_relay_step().await.expect("worker step");
-                super::drain_relay_notices(&mut worker, &mut state).expect("route notices");
-                let Some(event) = event else { continue };
-                let last = matches!(
-                    event,
-                    connetto_client::ClientEvent::MutationRejected { .. }
-                        | connetto_client::ClientEvent::LivePatch { .. }
-                );
-                super::handle_worker_event(&mut worker, &mut state, event).expect("route event");
-                if last {
-                    break;
-                }
-            }
+            route_until_refused_or_ended(&mut worker, &mut state).await;
             assert!(
                 !replay_tab(&mut early, &mut early_rows).contains(&"int:101".to_owned()),
                 "the hub never sends the early tab the provisional row"

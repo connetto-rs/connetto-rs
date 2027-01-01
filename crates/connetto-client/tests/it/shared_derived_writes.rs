@@ -4,7 +4,8 @@ use connetto_client::{ClientBuilder, ClientEvent, ConnettoConnection, DataDir, S
 use connetto_core::Cursor;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, FullResyncReason, FullResyncRequired, LivePatch, MutationApplied,
-    MutationReject, MutationRejectReason, SnapshotBegin, SnapshotEnd, SnapshotPatch, WritesSettled,
+    MutationReject, MutationRejectReason, SettlementKind, SnapshotBegin, SnapshotEnd,
+    SnapshotPatch, WritesSettled,
 };
 use connetto_core::traits::IncomingFrame;
 use diesel::prelude::*;
@@ -183,14 +184,19 @@ async fn derive(connection: &mut ConnettoConnection<Script>) -> u64 {
     sequence
 }
 
-async fn settle(connection: &mut ConnettoConnection<Script>, server: &Script, sequence: u64) {
+async fn settle(
+    connection: &mut ConnettoConnection<Script>,
+    server: &Script,
+    sequence: u64,
+) -> Vec<String> {
+    let mut dropped = Vec::new();
     let writer = connection.bound_writer().unwrap();
     connection.track_relay_notices();
     server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
         WritesSettled {
             writer,
             through_seq: sequence,
-            before_patch: false,
+            kind: SettlementKind::End,
         },
     )));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -199,13 +205,20 @@ async fn settle(connection: &mut ConnettoConnection<Script>, server: &Script, se
                 .pump_one_or(core::future::pending())
                 .await
                 .expect("pump settlement frame");
-            let settled = connection.take_relay_notices().into_iter().any(|notice| {
-                matches!(notice, connetto_client::RelayNotice::WritesSettled {
-                    writer: settled_writer,
-                    through_seq,
-                    before_patch: false,
-                } if settled_writer == writer && through_seq == sequence)
-            });
+            let mut settled = false;
+            for notice in connection.take_relay_notices() {
+                match notice {
+                    connetto_client::RelayNotice::WritesSettled {
+                        writer: settled_writer,
+                        through_seq,
+                        kind: SettlementKind::End,
+                    } if settled_writer == writer && through_seq == sequence => settled = true,
+                    connetto_client::RelayNotice::ProvisionalDropped { tables } => {
+                        dropped.extend(tables);
+                    }
+                    _ => {}
+                }
+            }
             if settled {
                 assert!(event.is_none(), "settlement has no public event");
                 return;
@@ -215,6 +228,8 @@ async fn settle(connection: &mut ConnettoConnection<Script>, server: &Script, se
     })
     .await
     .expect("OVERLAY-TEST-4 settlement deadline");
+    dropped.sort();
+    dropped
 }
 
 async fn server_update(
@@ -528,6 +543,170 @@ async fn application_update_of_overlay_uploads_sparse_logical_change_until_its_o
 }
 
 #[tokio::test]
+async fn an_unsent_edit_of_a_derived_overlay_row_survives_a_settling_patch_and_the_earlier_end() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    let derived_sequence = derive(&mut connection).await;
+    diesel::update(effects::table.filter(effects::id.eq(10)))
+        .set(effects::label.eq("application"))
+        .execute(connection.conn())
+        .unwrap();
+    let edited = vec![
+        (10, "application".to_owned(), Some("stamped".to_owned())),
+        (31, "provisional".to_owned(), Some("stamped".to_owned())),
+    ];
+    assert_eq!(rows(&mut connection), edited);
+    server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
+        WritesSettled {
+            writer: connection.bound_writer().unwrap(),
+            through_seq: derived_sequence,
+            kind: SettlementKind::Ahead,
+        },
+    )));
+    server_update(&mut connection, &server, "derived", 2).await;
+    assert_eq!(rows(&mut connection), edited);
+    let edit_sequence = derived_sequence + 1;
+    let physical = connection
+        .policy_tables()
+        .physical("effects")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        support::queued_ops(connection.conn(), edit_sequence),
+        [format!(
+            "update {physical} [(Some(Integer(10)), None), (Some(Text(\"derived\")), Some(Text(\"application\"))), (None, None)]"
+        )]
+    );
+    settle(&mut connection, &server, derived_sequence).await;
+    assert_eq!(
+        rows(&mut connection),
+        vec![
+            (10, "application".to_owned(), Some("stamped".to_owned())),
+            (20, "retained".to_owned(), Some("server-stamp".to_owned())),
+        ]
+    );
+    server_update(&mut connection, &server, "application", 3).await;
+    settle(&mut connection, &server, edit_sequence).await;
+    assert_eq!(
+        rows(&mut connection),
+        vec![
+            (
+                10,
+                "application".to_owned(),
+                Some("server-stamp".to_owned())
+            ),
+            (20, "retained".to_owned(), Some("server-stamp".to_owned())),
+        ]
+    );
+    assert_eq!(connection.push().await.unwrap(), None);
+}
+
+fn live(
+    sub_id: &str,
+    patch: &PatchSet<SimpleTable, String, Vec<u8>>,
+    position: u8,
+) -> IncomingFrame {
+    IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
+        sub_id.to_owned(),
+        Cursor::new(vec![position]),
+        zstd::encode_all(patch.build().as_slice(), 3).unwrap(),
+    )))
+}
+
+#[tokio::test]
+async fn a_settling_patch_replaces_only_the_overlay_rows_on_its_own_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut connection, server) =
+        open(directory.path(), support::SharedKeys::default(), "alice").await;
+    seed(&mut connection, &server).await;
+    let actions = SimpleTable::new("actions", &[("id", "")], &[0]);
+    let action = |identifier| {
+        PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
+            Insert::from(actions.clone())
+                .set(0, Value::Integer(identifier))
+                .unwrap(),
+        )
+    };
+    connection
+        .subscribe("actions", "SELECT * FROM actions")
+        .await
+        .unwrap();
+    server.say(IncomingFrame::Control(ControlMessage::SnapshotBegin(
+        SnapshotBegin {
+            sub_id: "actions".to_owned(),
+        },
+    )));
+    server.say(IncomingFrame::Bulk(BulkMessage::SnapshotPatch(
+        SnapshotPatch::new(
+            "actions".to_owned(),
+            zstd::encode_all(action(5).build().as_slice(), 3).unwrap(),
+        ),
+    )));
+    server.say(IncomingFrame::Control(ControlMessage::SnapshotEnd(
+        SnapshotEnd {
+            sub_id: "actions".to_owned(),
+            cursor: Cursor::new(vec![1]),
+        },
+    )));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::SnapshotEnd { sub_id, .. } if sub_id == "actions"),
+    )
+    .await;
+    let sequence = derive(&mut connection).await;
+    server.say(IncomingFrame::Control(ControlMessage::WritesSettled(
+        WritesSettled {
+            writer: connection.bound_writer().unwrap(),
+            through_seq: sequence,
+            kind: SettlementKind::Ahead,
+        },
+    )));
+    server.say(live("actions", &action(1), 2));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::LivePatch { sub_id, .. } if sub_id == "actions"),
+    )
+    .await;
+    let action_ids: Vec<i64> = actions::table
+        .select(actions::id)
+        .order(actions::id)
+        .load(connection.conn())
+        .unwrap();
+    assert_eq!(action_ids, [1, 5]);
+    assert_eq!(rows(&mut connection), provisional());
+    let effect = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
+        Insert::from(table())
+            .set(0, Value::Integer(31))
+            .unwrap()
+            .set(1, Value::Text("provisional".to_owned()))
+            .unwrap()
+            .set(2, Value::Text("server".to_owned()))
+            .unwrap(),
+    );
+    server.say(live("effects", &effect, 2));
+    pump_until(
+        &mut connection,
+        |event| matches!(event, ClientEvent::LivePatch { sub_id, .. } if sub_id == "effects"),
+    )
+    .await;
+    let server_row = (31, "provisional".to_owned(), Some("server".to_owned()));
+    assert_eq!(
+        rows(&mut connection),
+        vec![
+            (10, "derived".to_owned(), Some("stamped".to_owned())),
+            server_row.clone(),
+        ]
+    );
+    settle(&mut connection, &server, sequence).await;
+    assert_eq!(
+        rows(&mut connection),
+        [baseline(), vec![server_row]].concat()
+    );
+}
+
+#[tokio::test]
 async fn a_refusal_names_the_shared_table_its_overlay_rows_left() {
     let directory = tempfile::tempdir().unwrap();
     let (mut connection, server) =
@@ -552,10 +731,10 @@ async fn a_refusal_names_the_shared_table_its_overlay_rows_left() {
 #[tokio::test]
 async fn a_settling_patch_names_the_shared_table_only_when_an_overlay_row_differs() {
     // The key the server derived, whether it wrote the stamp, what is named.
-    for (key, stamped, dropped) in [
-        (31, true, vec![]),
-        (77, true, vec!["effects"]),
-        (31, false, vec!["effects"]),
+    for (key, stamped, dropped, ended) in [
+        (31, true, vec![], vec![]),
+        (77, true, vec![], vec!["effects"]),
+        (31, false, vec!["effects"], vec![]),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let (mut connection, server) =
@@ -590,7 +769,7 @@ async fn a_settling_patch_names_the_shared_table_only_when_an_overlay_row_differ
             WritesSettled {
                 writer: connection.bound_writer().unwrap(),
                 through_seq: sequence,
-                before_patch: true,
+                kind: SettlementKind::Ahead,
             },
         )));
         server.say(IncomingFrame::Bulk(BulkMessage::LivePatch(LivePatch::new(
@@ -606,6 +785,11 @@ async fn a_settling_patch_names_the_shared_table_only_when_an_overlay_row_differ
             support::dropped_tables(&mut connection),
             dropped,
             "key {key}"
+        );
+        assert_eq!(
+            settle(&mut connection, &server, sequence).await,
+            ended,
+            "key {key} at the end"
         );
     }
 }
