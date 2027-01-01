@@ -5,7 +5,6 @@ use connetto_core::DERIVED_WRITE_FUNCTION;
 use connetto_core::schema::ACTING_ROLE_FUNCTION;
 use connetto_translate::{
     Documents, KindRoles, UnsetSettings, cap_policies, query_options, replica_options, translate,
-    with_registry,
 };
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
@@ -70,9 +69,8 @@ fn a_deployment_over_the_exported_set_builds_the_shipped_replica() {
             .with_seed_rows_omitted(),
         Pg2SqliteOptions::with_session_variable,
     );
-    let schema = with_registry(SCHEMA);
     let cap = cap_policies(SCHEMA, POLICIES).expect("the cap generates");
-    let built = [schema.as_str(), ROLES, POLICIES, &cap]
+    let built = [SCHEMA, ROLES, POLICIES, &cap]
         .into_iter()
         .try_fold(Pg2Sqlite::default(), Pg2Sqlite::sql)
         .expect("the documents parse")

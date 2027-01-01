@@ -492,18 +492,3 @@ impl<S: ConnettoBotSchema> PgBotRegistry<S> {
         )
     }
 }
-
-/// Generate the deployment's bot registry member, the core one.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! connetto_bots_tables {
-    () => {
-        connetto_core::connetto_registry_tables!(pg);
-
-        /// Apply before accepting bot registrations.
-        pub const BOTS_DDL: &str = connetto_core::bots::REGISTRY_DDL_UUID;
-
-        /// The default bot registry member, on connetto-schema's core tables.
-        pub type ConnettoBots = $crate::bots::CoreBots;
-    };
-}

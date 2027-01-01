@@ -1365,17 +1365,6 @@ fn value_literal(value: &PgValue<Postgres>) -> Option<Expr> {
     Some(Expr::Value(literal.into()))
 }
 
-/// Whether `table` is a bot registry table a client writes (R91), the codes
-/// and the installations.
-///
-/// connetto appends the registry tables to every schema, so a deployment's
-/// writable catalog never names them. These are still admitted as mutation
-/// targets, and their rows are gated by the deployment's rules and the cap.
-/// A bot and its list are written by the server alone and stay refused.
-fn registry_table(table: &str) -> bool {
-    connetto_core::bots::CLIENT_WRITTEN_REGISTRY_TABLES.contains(&table)
-}
-
 impl<W, C> Materializer<W, C>
 where
     W: WritableCatalog,
@@ -2822,7 +2811,7 @@ where
         }) {
             return Err(MaterializerError::NotWritable(table.to_owned()));
         }
-        if !self.write.is_writable(table) && !registry_table(table) {
+        if !self.write.is_writable(table) {
             return Err(MaterializerError::NotWritable(table.to_owned()));
         }
         match subql::RefusalView::refusal(&self.refused, table) {
@@ -3935,39 +3924,6 @@ pub(crate) fn compress(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 /// Propagates the underlying [`std::io::Error`].
 pub(crate) fn decompress(payload_zstd: &[u8]) -> std::io::Result<Vec<u8>> {
     zstd::decode_all(payload_zstd)
-}
-
-#[cfg(test)]
-mod registry_write_tests {
-    //! Which of connetto's bot registry tables a client mutation may target.
-
-    use super::registry_table;
-
-    /// A client writes its registration codes and its installations, so the
-    /// write path admits those whatever the deployment's write policy names.
-    #[test]
-    fn the_client_written_registry_tables_are_admitted() {
-        for table in [
-            "connetto_registration_codes",
-            "connetto_installations",
-            "connetto_installation_optional_tables",
-        ] {
-            assert!(registry_table(table), "{table} is written by a client");
-        }
-    }
-
-    /// Only the server writes a bot and its list, at registration. A client
-    /// mutation on either would let a permissive deployment rule forge a bot
-    /// or widen its list, so the write path refuses them.
-    #[test]
-    fn the_server_written_registry_tables_are_refused() {
-        for table in ["connetto_bots", "connetto_bot_lists"] {
-            assert!(
-                !registry_table(table),
-                "{table} is written by the server only"
-            );
-        }
-    }
 }
 
 #[cfg(test)]

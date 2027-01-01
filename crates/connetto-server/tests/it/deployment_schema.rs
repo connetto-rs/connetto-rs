@@ -11,11 +11,10 @@ use connetto_test_harness::{Fixture, RowValue, insert_changeset, isolated_sessio
 use diesel::QueryDsl;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl as _;
-use diesel_async::pooled_connection::bb8::Pool;
 use tokio::net::TcpListener;
 
 use super::lifecycle::{admin_pool, builder_over, live_session, next_control, wait_ready};
-use connetto_test_harness::server_fixture::{PG_SERIAL, exec, mint_tokens, reset_fixture};
+use connetto_test_harness::server_fixture::{PG_SERIAL, mint_tokens, reset_fixture};
 
 /// The deployment's schema.
 mod app {
@@ -29,7 +28,7 @@ mod app {
 
     impl ConnettoSchema for AppSchema {
         type Push = ConnettoPush;
-        type Bots = ConnettoBots;
+        type Bots = connetto_server::bots::CoreBots;
         type Files = connetto_file_server::DefaultFileSchema;
     }
 }
@@ -60,33 +59,6 @@ impl AuthHooks<app::AppSchema> for UuidHooks {
     }
 }
 
-/// Recreate the bot registry tables over the deployment's `UUID` ids, with
-/// what a deployment's migration gives them, the cap rules, the reader grant
-/// and the publication.
-async fn recreate_registry_over_uuid(pool: &Pool<AsyncPgConnection>) {
-    for statement in app::BOTS_DDL.split(';') {
-        if !statement.trim().is_empty() {
-            exec(pool, statement).await;
-        }
-    }
-    let registry_cap =
-        connetto_translate::cap_policies("", "").expect("the registry's own cap document");
-    connetto_test_harness::exec(pool, &registry_cap).await;
-    let registry = connetto_core::bots::REGISTRY_TABLES.join(", ");
-    exec(pool, &format!("GRANT SELECT ON {registry} TO PUBLIC")).await;
-    for table in connetto_core::bots::REGISTRY_TABLES {
-        exec(pool, &format!("ALTER TABLE {table} REPLICA IDENTITY FULL")).await;
-    }
-    exec(
-        pool,
-        &format!(
-            "ALTER PUBLICATION {} ADD TABLE {registry}",
-            connetto_test_harness::PUBLICATION
-        ),
-    )
-    .await;
-}
-
 #[tokio::test]
 async fn a_deployment_schema_of_its_own_serves_through_the_builder() {
     let _keyring = isolated_session_keyring();
@@ -94,16 +66,6 @@ async fn a_deployment_schema_of_its_own_serves_through_the_builder() {
     let fixture = Fixture::acquire().await;
     let pool = admin_pool(&fixture).await;
     reset_fixture(&pool, &fixture).await;
-    for stmt in [
-        "DROP TABLE connetto_installation_optional_tables",
-        "DROP TABLE connetto_installations",
-        "DROP TABLE connetto_bot_lists",
-        "DROP TABLE connetto_registration_codes",
-        "DROP TABLE connetto_bots",
-    ] {
-        exec(&pool, stmt).await;
-    }
-    recreate_registry_over_uuid(&pool).await;
     fixture
         .setup_roles(connetto_test_harness::FIXTURE_ROLES)
         .await;

@@ -8,7 +8,6 @@ use connetto_core::{CallerKind, KindRoles, ReplicaCopy};
 use connetto_translate::{
     Acknowledgements, Artifact, Documents, SchemaError, ServerStep, StepReport, TierSource,
     WarningPlace, cap_policies, export_tier, export_tier_on_server, roles_beside, translate,
-    with_registry,
 };
 use diesel::connection::SimpleConnection;
 use diesel::{Connection, ConnectionResult, PgConnection, QueryDsl, RunQueryDsl};
@@ -74,7 +73,7 @@ fn documents() -> Documents<'static> {
 /// last.
 fn applied_sql(extra: &str) -> String {
     let cap = cap_policies(SCHEMA, POLICIES).expect("the cap is generated");
-    [&with_registry(SCHEMA), ROLES, POLICIES, &cap, extra].join(";\n")
+    [SCHEMA, ROLES, POLICIES, &cap, extra].join(";\n")
 }
 
 /// A leased cluster beside the databases and roles it held at the start.
@@ -175,7 +174,7 @@ fn a_read_artifact_holds_the_bundle_the_sql_and_the_owned_catalog() {
         "{:?}",
         artifact.extensions()
     );
-    assert_eq!(artifact.schema_sql(), with_registry(SCHEMA));
+    assert_eq!(artifact.schema_sql(), SCHEMA);
     assert_eq!(
         artifact.cap_policies(),
         cap_policies(SCHEMA, POLICIES).expect("the cap is generated")
@@ -187,7 +186,6 @@ fn a_read_artifact_holds_the_bundle_the_sql_and_the_owned_catalog() {
     let owners = owners(&artifact);
     let names: Vec<&str> = owners.iter().map(|(table, _)| table.as_str()).collect();
     assert!(names.contains(&"notes"), "{names:?}");
-    assert!(names.contains(&"connetto_bots"), "{names:?}");
     assert!(owners.iter().all(|(_, owner)| owner == OWNER), "{owners:?}");
     server.assert_left_as_found();
 }
@@ -732,7 +730,7 @@ fn the_demo_deployment_translates_as_it_does_without_a_server() {
     let roles = roles_beside(&core, documents.roles()).expect("the roles parse");
     let applied = [
         core.as_str(),
-        &with_registry(documents.schema()),
+        documents.schema(),
         &roles,
         documents.policies(),
         &cap,

@@ -3210,7 +3210,7 @@ mod tests {
     }
 
     /// The deployment's tables in the order a deployment writes them, where
-    /// connetto's registry tables sort ahead of `items` in a catalog.
+    /// core's tables sort ahead of `items` in a catalog.
     const NUMBERED: &str = "-- connetto:major 1\nCREATE TABLE items (id INT PRIMARY KEY, \
                             team INT); CREATE TABLE crew_members (team INT, member TEXT);";
 
@@ -3264,15 +3264,15 @@ mod tests {
         assert_eq!(names(&served, mapped), names(&declared, every));
     }
 
-    /// A live database without the registry tables cannot serve the
-    /// artifact, so startup refuses and names a missing one.
+    /// A live database without core's tables cannot serve the artifact, so
+    /// startup refuses and names a missing one.
     #[test]
-    fn a_catalog_without_the_registry_refuses_startup() {
+    fn a_catalog_without_the_core_refuses_startup() {
         let declared = connetto_test_harness::catalog(&crate::schema::engine_ddl(NUMBERED));
         let served = connetto_test_harness::catalog(NUMBERED);
         let refused = guard_catalog(declared, served)
             .err()
-            .expect("a database without the registry tables is refused");
+            .expect("a database without core's tables is refused");
         assert!(
             matches!(&refused, BuildError::CatalogMismatch { table } if table == "account_events"),
             "{refused}"

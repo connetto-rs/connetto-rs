@@ -194,7 +194,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -348,6 +348,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "connetto-core",
+ "connetto-schema",
  "diesel",
  "diesel-sqlite-session",
  "getrandom 0.3.4",
@@ -358,6 +359,7 @@ dependencies = [
  "pg2sqlite-runtime",
  "rmp",
  "rmp-serde",
+ "rosetta-utc",
  "rosetta-uuid",
  "rustix",
  "send_wrapper",
@@ -443,6 +445,21 @@ dependencies = [
  "iroh-io",
  "thiserror 2.0.24",
  "zstd",
+]
+
+[[package]]
+name = "connetto-schema"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#c8fbed2f9912e737c6014dd336eb1d6ee4b69d5a"
+dependencies = [
+ "diesel",
+ "diesel-builders",
+ "regex",
+ "rosetta-utc",
+ "rosetta-uuid",
+ "serde",
+ "serde_json",
+ "validation-errors",
 ]
 
 [[package]]
@@ -661,6 +678,31 @@ dependencies = [
  "sqlstate",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "diesel-builders"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b0868f958b7db6b402dc5da795c633a97b9de5e1873fa1dd3ecc649c50f75ac"
+dependencies = [
+ "diesel",
+ "diesel-builders-derive",
+ "serde",
+ "thiserror 2.0.24",
+ "tuplities",
+ "typenum",
+]
+
+[[package]]
+name = "diesel-builders-derive"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05a723713cc25019206a65d0e3bc50faf0cd20ca3bb0c0354990cba9c523229d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2139,6 +2181,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rosetta-utc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5364f256e2b3564853a65c79d99084fc5c7ab4365a926193ef5255ed1121ad82"
+dependencies = [
+ "diesel",
+ "jiff",
+ "serde",
+]
+
+[[package]]
 name = "rosetta-uuid"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2893,6 +2946,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuplities"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "858331f5e5080803f141b9611438da74c75722175807425dc287e61910ea9e24"
+dependencies = [
+ "typenum",
+]
+
+[[package]]
 name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2992,6 +3054,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d90d96a7f8195eef73b28dbfe2934da0b4c8b605407bf8c6abd58d7e00ed68cb"
 dependencies = [
  "getrandom 0.4.4",
+]
+
+[[package]]
+name = "validation-errors"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9312efd473081f4d1d7d0cbdba3318cbff925974512f1b216f2d0ae058ad9606"
+dependencies = [
+ "diesel",
+ "diesel-builders",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

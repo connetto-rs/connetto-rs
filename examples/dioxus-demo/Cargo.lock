@@ -1297,6 +1297,7 @@ dependencies = [
  "connetto-peer",
  "connetto-peer-android",
  "connetto-peer-apple",
+ "connetto-schema",
  "core-foundation",
  "diesel",
  "diesel-sqlite-session",
@@ -1316,6 +1317,7 @@ dependencies = [
  "ring",
  "rmp",
  "rmp-serde",
+ "rosetta-utc",
  "rosetta-uuid",
  "rustix",
  "security-framework",
@@ -6862,7 +6864,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d6494575ec08af53ffe8caea2c1b56c38615f477"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#90a521f7db60c4cfaaad89e86a0a35a147aa9afc"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
@@ -6881,7 +6883,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d6494575ec08af53ffe8caea2c1b56c38615f477"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#90a521f7db60c4cfaaad89e86a0a35a147aa9afc"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -9325,7 +9327,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#accf82d1e589f07e2a496e2fb2fab73a520d5c63"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#59a1a8a1c423f4bc72084ddfa6834101afeeb285"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",

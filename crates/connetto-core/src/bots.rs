@@ -1,43 +1,5 @@
-//! The bot registry tables' DDL, the one source the translation step appends
-//! to a deployment's schema document (R91).
-//!
-//! connetto adds the five registry tables (`connetto_bots`,
-//! `connetto_registration_codes`, `connetto_bot_lists`,
-//! `connetto_installations`, `connetto_installation_optional_tables`) to the
-//! schema document the build translates, so a deployment's Postgres migration
-//! and every replica carry them as synced tables and the cap rules cover them
-//! like any other synced table. A deployment that omits them still gets them.
-/// The registry DDL over `UUID` ids.
-pub const REGISTRY_DDL_UUID: &str = "CREATE TABLE connetto_bots (id UUID PRIMARY KEY, owner UUID NOT NULL, name TEXT NOT NULL, public_key BYTEA NOT NULL CHECK (octet_length(public_key) = 32), list_version INT NOT NULL, wake_url TEXT); CREATE TABLE connetto_registration_codes (code_hash BYTEA PRIMARY KEY, creator UUID NOT NULL, bot UUID REFERENCES connetto_bots (id), expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ); CREATE TABLE connetto_bot_lists (bot UUID NOT NULL REFERENCES connetto_bots (id), version INT NOT NULL, table_name TEXT NOT NULL, verb TEXT NOT NULL CHECK (verb IN ('read', 'insert', 'update', 'delete')), optional BOOLEAN NOT NULL, PRIMARY KEY (bot, version, table_name, verb)); CREATE TABLE connetto_installations (id UUID PRIMARY KEY, bot UUID NOT NULL REFERENCES connetto_bots (id), owner UUID NOT NULL, accepted_version INT NOT NULL); CREATE TABLE connetto_installation_optional_tables (installation UUID NOT NULL REFERENCES connetto_installations (id), table_name TEXT NOT NULL, PRIMARY KEY (installation, table_name));";
-
-/// The registry tables' deployment schema.
-#[must_use]
-pub fn registry_ddl() -> &'static str {
-    REGISTRY_DDL_UUID
-}
-
-/// The five bot registry tables' names (R91), which connetto appends to every
-/// deployment's schema.
-pub const REGISTRY_TABLES: &[&str] = &[
-    "connetto_bots",
-    "connetto_registration_codes",
-    "connetto_bot_lists",
-    "connetto_installations",
-    "connetto_installation_optional_tables",
-];
-
-/// The registry tables a client writes through the ordinary sync path, the
-/// creator's registration codes and the admin's installations. The write path
-/// admits them whatever the deployment's write policy names, because the
-/// deployment's catalog never lists connetto's own tables, and their rows are
-/// gated by the deployment's rules and the cap. `connetto_bots` and
-/// `connetto_bot_lists` are absent on purpose, since only the server writes
-/// them, at registration.
-pub const CLIENT_WRITTEN_REGISTRY_TABLES: &[&str] = &[
-    "connetto_registration_codes",
-    "connetto_installations",
-    "connetto_installation_optional_tables",
-];
+//! A bot's registration code and the list a bot session carries, the registry
+//! itself being connetto-schema core's tables.
 
 /// The code's canonical form: uppercase, group separators and whitespace
 /// removed. The client and the server both hash this one form, so a code
@@ -54,8 +16,8 @@ pub fn canonical_code(code: &str) -> String {
 /// One of the four verbs a bot list entry declares.
 ///
 /// Named once here rather than per side, so the entries a session carries
-/// and the rows the registry stores name the same verb, and a spelling
-/// outside the four the registry's `CHECK` allows parses to `None` on both.
+/// and the rows core's registry stores name the same verb, and a spelling
+/// outside the four, core's `propose` included, parses to `None` on both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verb {
     /// The `read` verb, `FOR SELECT`.
@@ -81,7 +43,7 @@ impl Verb {
     }
 
     /// The verb a wire or column spelling names, or `None` for a spelling
-    /// outside the four the registry's `CHECK` allows.
+    /// outside the four.
     #[must_use]
     pub fn parse(spelled: &str) -> Option<Self> {
         match spelled {
@@ -228,115 +190,6 @@ impl BotList {
             .collect::<Option<Vec<_>>>()
             .and_then(|entries| Self::new(entries).ok())
     }
-}
-
-/// The five bot registry tables' diesel `table!` definitions, one column list
-/// parameterized by the backend's SQL types.
-///
-/// The `pg` preset uses Postgres types and `replica` uses translated SQLite types.
-#[macro_export]
-macro_rules! connetto_registry_tables {
-    (pg) => {
-        $crate::__connetto_registry_tables_inner!(
-            diesel::sql_types::Uuid,
-            diesel::sql_types::Timestamptz,
-            diesel::sql_types::Bytea
-        );
-    };
-    (replica) => {
-        $crate::__connetto_registry_tables_inner!(
-            diesel::sql_types::Binary,
-            diesel::sql_types::Timestamp,
-            diesel::sql_types::Binary
-        );
-    };
-}
-
-/// The column list shared by the backend presets.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __connetto_registry_tables_inner {
-    ($uuid_sql:ty, $timestamptz_sql:ty, $bytea_sql:ty) => {
-        diesel::table! {
-            /// One row per registered bot.
-            connetto_bots (id) {
-                /// The id connetto minted at the first registration.
-                id -> $uuid_sql,
-                /// The registration code's creator, the bot's owner.
-                owner -> rosetta_uuid::sql_types::Uuid,
-                /// The name the registration gave it.
-                name -> diesel::sql_types::Text,
-                /// Its Ed25519 public key, 32 bytes.
-                public_key -> $bytea_sql,
-                /// The current list version.
-                list_version -> diesel::sql_types::Integer,
-                /// The wake URL R103 registers for it, absent until then.
-                wake_url -> diesel::sql_types::Nullable<diesel::sql_types::Text>,
-            }
-        }
-
-        diesel::table! {
-            /// One row per one-time registration code, its SHA-256 as the key.
-            connetto_registration_codes (code_hash) {
-                /// The SHA-256 of the code, which the code itself never is.
-                code_hash -> $bytea_sql,
-                /// The signed-in person who created it.
-                creator -> rosetta_uuid::sql_types::Uuid,
-                /// The bot it names, absent for a first registration.
-                bot -> diesel::sql_types::Nullable<$uuid_sql>,
-                /// When it stops being usable.
-                expires_at -> $timestamptz_sql,
-                /// When a registration spent it.
-                used_at -> diesel::sql_types::Nullable<$timestamptz_sql>,
-            }
-        }
-
-        diesel::table! {
-            /// One row per table and verb of one bot's list version.
-            connetto_bot_lists (bot, version, table_name, verb) {
-                /// The bot the version belongs to.
-                bot -> $uuid_sql,
-                /// The version the row belongs to.
-                version -> diesel::sql_types::Integer,
-                /// The table the entry names.
-                table_name -> diesel::sql_types::Text,
-                /// The verb, one of `read`, `insert`, `update` and `delete`.
-                verb -> diesel::sql_types::Text,
-                /// Whether the entry's table is optional for an installation.
-                optional -> diesel::sql_types::Bool,
-            }
-        }
-
-        diesel::table! {
-            /// One row per bot installed for an owner.
-            connetto_installations (id) {
-                /// The deployment's id of the installation, minted by the
-                /// admin's app.
-                id -> rosetta_uuid::sql_types::Uuid,
-                /// The bot it runs.
-                bot -> $uuid_sql,
-                /// The owner it serves.
-                owner -> rosetta_uuid::sql_types::Uuid,
-                /// The list version the admin accepted.
-                accepted_version -> diesel::sql_types::Integer,
-            }
-        }
-
-        diesel::table! {
-            /// One row per optional table an installation accepted.
-            connetto_installation_optional_tables (installation, table_name) {
-                /// The installation the acceptance belongs to.
-                installation -> rosetta_uuid::sql_types::Uuid,
-                /// The optional table it accepted.
-                table_name -> diesel::sql_types::Text,
-            }
-        }
-
-        diesel::allow_tables_to_appear_in_same_query!(
-            connetto_installations,
-            connetto_installation_optional_tables,
-        );
-    };
 }
 
 #[cfg(test)]

@@ -329,11 +329,6 @@ pub fn schema_tables(schema_sql: &str) -> Result<Vec<String>, SchemaError> {
 ///
 /// [`SchemaError::Translate`] when either document does not parse.
 pub fn cap_policies(schema_sql: &str, policies_sql: &str) -> Result<String, SchemaError> {
-    let schema_sql = with_registry(schema_sql);
-    cap_policies_inner(&schema_sql, policies_sql)
-}
-
-fn cap_policies_inner(schema_sql: &str, policies_sql: &str) -> Result<String, SchemaError> {
     let tables = schema_tables(schema_sql)?;
     // A table is secured when either document enables row-level security on
     // it, so the schema document's own `ENABLE ROW LEVEL SECURITY` counts the
@@ -360,19 +355,6 @@ fn cap_policies_inner(schema_sql: &str, policies_sql: &str) -> Result<String, Sc
         }
     }
     Ok(statements.join(";\n"))
-}
-
-/// The schema document connetto translates, the deployment's own document
-/// with the registry tables connetto appends, a `;` between the deployment's
-/// last statement and the registry DDL.
-pub fn with_registry(schema_sql: &str) -> String {
-    let mut out = schema_sql.trim_end().to_owned();
-    if !out.ends_with(';') {
-        out.push(';');
-    }
-    out.push('\n');
-    out.push_str(connetto_core::bots::registry_ddl());
-    out
 }
 
 /// `roles` without the `CREATE ROLE` statements of roles `base` creates
@@ -423,8 +405,7 @@ pub fn roles_beside(base: &str, roles: &str) -> Result<String, SchemaError> {
 /// not declare, and [`SchemaError::Translate`] when the schema does not
 /// parse.
 pub fn shared_tables(schema_sql: &str, tables: &[&str]) -> Result<Vec<String>, SchemaError> {
-    let schema_sql = with_registry(schema_sql);
-    let declared = schema_tables(&schema_sql)?;
+    let declared = schema_tables(schema_sql)?;
     let mut shared: Vec<String> = Vec::new();
     for listed in tables {
         let table = declared
@@ -702,10 +683,10 @@ pub fn translate_shared(
     translated(documents, &shared, None).map(|report| report.bundle)
 }
 
-/// The documents the synced tier translates from, the registry, the core and
-/// the generated cap included.
+/// The documents the synced tier translates from, the core and the generated
+/// cap included.
 struct SyncedDocuments<'a> {
-    /// The core, the deployment's schema and the registry tables.
+    /// The core and the deployment's schema.
     schema: String,
     /// The roles the core does not create already.
     roles: std::borrow::Cow<'a, str>,
@@ -717,19 +698,21 @@ struct SyncedDocuments<'a> {
 
 impl<'a> SyncedDocuments<'a> {
     fn new(documents: Documents<'a>) -> Result<Self, SchemaError> {
-        let own_sql = with_registry(documents.schema);
         // The core carries its own policies, so the cap covers the deployment's
         // tables alone, as the server's catalog does.
-        let cap = cap_policies_inner(&own_sql, documents.policies)?;
+        let cap = cap_policies(documents.schema, documents.policies)?;
         let (schema, roles) = if documents.core.trim().is_empty() {
-            (own_sql, std::borrow::Cow::Borrowed(documents.roles))
+            (
+                documents.schema.to_owned(),
+                std::borrow::Cow::Borrowed(documents.roles),
+            )
         } else {
             let mut sql = documents.core.trim_end().to_owned();
             if !sql.ends_with(';') {
                 sql.push(';');
             }
             sql.push('\n');
-            sql.push_str(&own_sql);
+            sql.push_str(documents.schema);
             (
                 sql,
                 std::borrow::Cow::Owned(roles_beside(documents.core, documents.roles)?),
@@ -2033,7 +2016,7 @@ mod tests {
     /// The cap document is the four `AS RESTRICTIVE` policies per table the
     /// schema document creates, in document order, with the row-level
     /// security enabling pair only on a table the policies document leaves
-    /// without it, and it reaches the registry tables connetto appends.
+    /// without it.
     #[test]
     fn cap_policies_cover_every_table_and_enable_rls_where_absent() {
         let schema = majored(
@@ -2048,17 +2031,9 @@ mod tests {
                  OR '*' = ANY(string_to_array(current_setting('app.bot_list', true), ','))"
             )
         };
-        // The deployment's tables in document order, then the five registry
-        // tables connetto appends. `orders` is secured; the rest are not.
-        let tables = [
-            ("orders", false),
-            ("notes", true),
-            ("connetto_bots", true),
-            ("connetto_registration_codes", true),
-            ("connetto_bot_lists", true),
-            ("connetto_installations", true),
-            ("connetto_installation_optional_tables", true),
-        ];
+        // The deployment's tables in document order. `orders` is secured,
+        // `notes` is not.
+        let tables = [("orders", false), ("notes", true)];
         let mut expected = Vec::new();
         for (table, needs_enable) in tables {
             if needs_enable {
@@ -2135,27 +2110,6 @@ mod tests {
             replica_ddl.contains("current_bot_list"),
             "the replica DDL names the bot list function: {replica_ddl}"
         );
-        // connetto adds the registry tables to the document it translates, so
-        // the Postgres source and the replica DDL both carry them.
-        for table in [
-            "connetto_bots",
-            "connetto_registration_codes",
-            "connetto_bot_lists",
-            "connetto_installations",
-            "connetto_installation_optional_tables",
-        ] {
-            assert!(
-                bundle
-                    .schema_source()
-                    .contains(&format!("CREATE TABLE {table} ")),
-                "the Postgres source carries {table}: {}",
-                bundle.schema_source()
-            );
-            assert!(
-                replica_ddl.contains(table),
-                "the replica DDL carries {table}"
-            );
-        }
     }
 
     /// A policy for one kind's role holds for a connection acting as that role
