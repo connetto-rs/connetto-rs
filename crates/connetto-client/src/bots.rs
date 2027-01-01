@@ -1,210 +1,212 @@
-//! The person's app side of the bot registry (R91).
+//! The person's app side of the bot registry (R91), on connetto-schema's
+//! core tables.
 //!
-//! [`install`] writes connetto's rows for an add beside the app's own
-//! membership row in the app's local transaction, so the one uploaded change
-//! lands whole or is refused whole by the deployment's rule.
-//! [`create_registration_code`] mints a one-time code, stores only its
-//! SHA-256, and returns the code to show once.
-//!
-//! [`connetto_bot_tables!`](crate::connetto_bot_tables) supplies the registry's typed SQLite writes.
+//! Both writers run inside the client's `write`, whose commit checks core's
+//! deferred triggers need. [`install`] writes the installation and its
+//! accepted optional tables beside the app's own rows, so the one uploaded
+//! change lands whole or is refused whole by core's policies.
+//! [`store_registration_code`] stores only the SHA-256 of a
+//! [`RegistrationCode`] minted before the write, which the app shows once.
 
 use std::collections::BTreeSet;
 #[cfg(any(feature = "native-transport", feature = "native-auth"))]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use diesel::{Connection, sqlite::Sqlite};
+use connetto_core::auth::NamespacedId;
+use connetto_schema::{app_installations, installation_optional_tables};
+use diesel::query_dsl::methods::ExecuteDsl;
+use diesel::{Connection, ExpressionMethods as _, sqlite::Sqlite};
 #[cfg(any(feature = "native-transport", feature = "native-auth"))]
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::ClientError;
 
-/// The client's typed SQLite bot registry writes.
-pub trait ClientBotTables {
-    /// Write the installations row and its optional-table children. The caller
-    /// owns the surrounding transaction, so a refused change rolls the app's
-    /// membership row and these rows back together.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the installations row or an optional-table child cannot be
-    /// written, or if the installation is already present.
-    fn write_installation<C: Connection<Backend = Sqlite>>(
-        conn: &mut C,
-        installation: rosetta_uuid::Uuid,
-        bot: Vec<u8>,
-        owner: rosetta_uuid::Uuid,
-        accepted_version: i32,
-        optional_tables: &[String],
-    ) -> diesel::QueryResult<()>;
-    /// Write a registration code row, storing only the SHA-256 of the code's
-    /// canonical form.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the code row cannot be written or the code is already present.
-    fn write_code<C: Connection<Backend = Sqlite>>(
-        conn: &mut C,
-        code_hash: Vec<u8>,
-        creator: rosetta_uuid::Uuid,
-        bot: Option<Vec<u8>>,
-        expires_at: String,
-    ) -> diesel::QueryResult<()>;
+/// An installation of an app in an organization the person administers,
+/// with the list version and optional tables its admin accepted, each
+/// optional table named once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Install {
+    installation: NamespacedId,
+    app: NamespacedId,
+    organization: NamespacedId,
+    accepted_version: i64,
+    optional_tables: Vec<String>,
 }
 
-/// Declare the client's bot registry tables and typed writes.
-#[macro_export]
-macro_rules! connetto_bot_tables {
-    () => {
-        connetto_core::connetto_registry_tables!(replica);
-        /// The default client bot registry tables.
-        #[derive(Debug, Clone, Copy, Default)]
-        pub struct ConnettoBots;
-        impl $crate::bots::ClientBotTables for ConnettoBots {
-            fn write_installation<C: diesel::Connection<Backend = diesel::sqlite::Sqlite>>(
-                conn: &mut C,
-                installation: rosetta_uuid::Uuid,
-                bot: Vec<u8>,
-                owner: rosetta_uuid::Uuid,
-                accepted_version: i32,
-                optional_tables: &[String],
-            ) -> diesel::QueryResult<()> {
-                let row = diesel::insert_into(connetto_installations::table).values((
-                    connetto_installations::id.eq(&installation),
-                    connetto_installations::bot.eq(bot),
-                    connetto_installations::owner.eq(owner),
-                    connetto_installations::accepted_version.eq(accepted_version),
-                ));
-                diesel::query_dsl::methods::ExecuteDsl::<C>::execute(row, conn)?;
-                for table_name in optional_tables {
-                    let row = diesel::insert_into(connetto_installation_optional_tables::table)
-                        .values((
-                            connetto_installation_optional_tables::installation.eq(&installation),
-                            connetto_installation_optional_tables::table_name.eq(table_name),
-                        ));
-                    diesel::query_dsl::methods::ExecuteDsl::<C>::execute(row, conn)?;
-                }
-                Ok(())
+impl Install {
+    /// The installation `installation`, in the person's own namespace, of
+    /// `app` in `organization`, accepting list `accepted_version` and the
+    /// optional tables `optional_tables`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InstallRefused`] when an optional table is empty or
+    /// named twice.
+    pub fn new(
+        installation: NamespacedId,
+        app: NamespacedId,
+        organization: NamespacedId,
+        accepted_version: i64,
+        optional_tables: Vec<String>,
+    ) -> Result<Self, ClientError> {
+        let mut named = BTreeSet::new();
+        for (index, table) in optional_tables.iter().enumerate() {
+            if table.is_empty() {
+                return Err(ClientError::InstallRefused(format!(
+                    "the optional table at position {index} names no table"
+                )));
             }
-            fn write_code<C: diesel::Connection<Backend = diesel::sqlite::Sqlite>>(
-                conn: &mut C,
-                code_hash: Vec<u8>,
-                creator: rosetta_uuid::Uuid,
-                bot: Option<Vec<u8>>,
-                expires_at: String,
-            ) -> diesel::QueryResult<()> {
-                let row = diesel::insert_into(connetto_registration_codes::table).values((
-                    connetto_registration_codes::code_hash.eq(code_hash),
-                    connetto_registration_codes::creator.eq(creator),
-                    connetto_registration_codes::bot.eq(bot),
-                    connetto_registration_codes::expires_at.eq(expires_at),
-                    connetto_registration_codes::used_at.eq(None::<String>),
-                ));
-                diesel::query_dsl::methods::ExecuteDsl::<C>::execute(row, conn)?;
-                Ok(())
+            if !named.insert(table.as_str()) {
+                return Err(ClientError::InstallRefused(format!(
+                    "the optional table '{table}' is named twice"
+                )));
             }
         }
-    };
+        Ok(Self {
+            installation,
+            app,
+            organization,
+            accepted_version,
+            optional_tables,
+        })
+    }
+
+    /// The installation.
+    #[must_use]
+    pub const fn installation(&self) -> NamespacedId {
+        self.installation
+    }
 }
 
-/// The connetto side of an add: the installations row and its optional tables.
-///
-/// The app writes its membership row beside these in the same local
-/// transaction and uploads the one change, which lands whole or is refused
-/// whole. connetto never learns the deployment's membership table.
-pub struct Install {
-    /// The installation's UUID.
-    pub installation: rosetta_uuid::Uuid,
-    /// The bot it runs.
-    pub bot: Uuid,
-    /// The owner it serves.
-    pub owner: rosetta_uuid::Uuid,
-    /// The list version the admin accepted.
-    pub accepted_version: i32,
-    /// The optional tables the installation accepted. [`install`] refuses an
-    /// entry that is empty or named twice.
-    pub optional_tables: Vec<String>,
-}
-
-/// Write connetto's rows for an add. The app writes its membership row beside
-/// this in the same local transaction and uploads the one change.
-///
-/// The optional tables are validated before a row is written, so an install
-/// that names an empty table or the same table twice is refused with nothing
-/// written, and the app's transaction rolls back whole.
+/// Write the installation and its optional tables. The caller's `write`
+/// owns the surrounding transaction, so a refused change rolls every row
+/// back together.
 ///
 /// # Errors
 ///
-/// [`ClientError::InstallRefused`] when an optional table is empty or named
-/// twice, and [`ClientError::Db`] when a write fails.
-pub fn install<T: ClientBotTables, C: Connection<Backend = Sqlite>>(
+/// The write's failure, a policy refusal included.
+pub fn install<C: Connection<Backend = Sqlite>>(
     conn: &mut C,
     install: &Install,
-) -> Result<(), ClientError> {
-    for (index, table) in install.optional_tables.iter().enumerate() {
-        if table.is_empty() {
-            return Err(ClientError::InstallRefused(format!(
-                "the optional table at position {index} names no table"
-            )));
-        }
+) -> diesel::QueryResult<()> {
+    let installation = diesel::insert_into(app_installations::table).values((
+        app_installations::namespace_id.eq(install.installation.namespace_id),
+        app_installations::id.eq(install.installation.id),
+        app_installations::app_namespace_id.eq(install.app.namespace_id),
+        app_installations::app_id.eq(install.app.id),
+        app_installations::organization_namespace_id.eq(install.organization.namespace_id),
+        app_installations::organization_id.eq(install.organization.id),
+        app_installations::accepted_version.eq(install.accepted_version),
+    ));
+    ExecuteDsl::<C>::execute(installation, conn)?;
+    for table_name in &install.optional_tables {
+        let row = diesel::insert_into(installation_optional_tables::table).values((
+            installation_optional_tables::installation_namespace_id
+                .eq(install.installation.namespace_id),
+            installation_optional_tables::installation_id.eq(install.installation.id),
+            installation_optional_tables::organization_namespace_id
+                .eq(install.organization.namespace_id),
+            installation_optional_tables::organization_id.eq(install.organization.id),
+            installation_optional_tables::table_name.eq(table_name),
+        ));
+        ExecuteDsl::<C>::execute(row, conn)?;
     }
-    let mut named = BTreeSet::new();
-    for table in &install.optional_tables {
-        if !named.insert(table.as_str()) {
-            return Err(ClientError::InstallRefused(format!(
-                "the optional table '{table}' is named twice"
-            )));
-        }
-    }
-    T::write_installation(
-        conn,
-        install.installation,
-        install.bot.as_bytes().to_vec(),
-        install.owner,
-        install.accepted_version,
-        &install.optional_tables,
-    )?;
     Ok(())
 }
 
-/// Mint a registration code, store the SHA-256 of the code's canonical form,
-/// and return the code to show once. The registration carries the code on the
-/// wire, and the registry looks it up by the hash of its canonical form, so a
-/// code the operator types in lowercase or without its dashes settles.
-/// `creator` is the signed-in person; `for_bot` names the bot the code admits
-/// a list or key for, absent for a first registration; `valid_for` bounds how
-/// long it stays usable.
+/// A one-time registration code, its display form to show once, the SHA-256
+/// of its canonical form and its expiry. The bot presents the code, and core
+/// redeems it by the hash of its canonical form, so a code the operator
+/// types in lowercase or without its dashes settles.
+#[cfg(any(feature = "native-transport", feature = "native-auth"))]
+pub struct RegistrationCode {
+    display: String,
+    hash: [u8; 32],
+    expires_at: rosetta_utc::TimestampUTC,
+}
+
+#[cfg(any(feature = "native-transport", feature = "native-auth"))]
+impl core::fmt::Debug for RegistrationCode {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RegistrationCode")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(feature = "native-transport", feature = "native-auth"))]
+impl RegistrationCode {
+    /// A fresh code of 16 random bytes, usable for `valid_for`, which core
+    /// holds to one hour.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Session`] when the platform RNG or the clock fails.
+    pub fn mint(valid_for: Duration) -> Result<Self, ClientError> {
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).map_err(|err| ClientError::Session(err.to_string()))?;
+        let display = base32_groups(&raw);
+        let hash = Sha256::digest(connetto_core::bots::canonical_code(&display).as_bytes()).into();
+        let mut expires_at = rosetta_utc::TimestampUTC::now();
+        *expires_at.as_mut() = expires_at
+            .as_ref()
+            .checked_add(valid_for)
+            .map_err(|err| ClientError::Session(err.to_string()))?;
+        Ok(Self {
+            display,
+            hash,
+            expires_at,
+        })
+    }
+
+    /// The display form to show once, base32 in groups of four.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.display
+    }
+}
+
+/// Store `code` for `app`, its SHA-256 alone. `creator` is the signed-in
+/// person, whose own namespace holds the code row, read with the app's
+/// organization from the replica.
 ///
 /// # Errors
 ///
-/// [`ClientError::Session`] when the platform RNG or the clock fails, and
-/// [`ClientError::Db`] when the write fails.
+/// The write's failure, including the replica holding no row for `creator`
+/// or `app` and a policy refusal.
 #[cfg(any(feature = "native-transport", feature = "native-auth"))]
-pub fn create_registration_code<T: ClientBotTables, C: Connection<Backend = Sqlite>>(
+pub fn store_registration_code<C: diesel::connection::LoadConnection<Backend = Sqlite>>(
     conn: &mut C,
     creator: rosetta_uuid::Uuid,
-    for_bot: Option<Uuid>,
-    valid_for: Duration,
-) -> Result<String, ClientError> {
-    let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).map_err(|err| ClientError::Session(err.to_string()))?;
-    let code = base32_groups(&raw);
-    let canonical = connetto_core::bots::canonical_code(&code);
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.as_bytes());
-    let code_hash = hasher.finalize().to_vec();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| ClientError::Session(err.to_string()))?;
-    let expires_at = timestamptz_text(now.as_secs() + valid_for.as_secs());
-    T::write_code(
-        conn,
-        code_hash,
-        creator,
-        for_bot.map(|bot| bot.as_bytes().to_vec()),
-        expires_at,
-    )?;
-    Ok(code)
+    app: NamespacedId,
+    code: &RegistrationCode,
+) -> diesel::QueryResult<()> {
+    use connetto_schema::{app_registration_codes, apps, users};
+    use diesel::{QueryDsl as _, RunQueryDsl as _};
+
+    let namespace: rosetta_uuid::Uuid = users::table
+        .filter(users::id.eq(creator))
+        .select(users::owned_namespace_id)
+        .first(conn)?;
+    let (organization_namespace, organization): (rosetta_uuid::Uuid, rosetta_uuid::Uuid) =
+        apps::table
+            .filter(apps::namespace_id.eq(app.namespace_id))
+            .filter(apps::id.eq(app.id))
+            .select((apps::organization_namespace_id, apps::organization_id))
+            .first(conn)?;
+    let row = diesel::insert_into(app_registration_codes::table).values((
+        app_registration_codes::namespace_id.eq(namespace),
+        app_registration_codes::id.eq(rosetta_uuid::Uuid::from(uuid::Uuid::new_v4())),
+        app_registration_codes::app_namespace_id.eq(app.namespace_id),
+        app_registration_codes::app_id.eq(app.id),
+        app_registration_codes::organization_namespace_id.eq(organization_namespace),
+        app_registration_codes::organization_id.eq(organization),
+        app_registration_codes::code_hash.eq(code.hash.to_vec()),
+        app_registration_codes::created_by_id.eq(creator),
+        app_registration_codes::expires_at.eq(&code.expires_at),
+    ));
+    ExecuteDsl::<C>::execute(row, conn).map(drop)
 }
 
 #[cfg(any(feature = "native-transport", feature = "native-auth"))]
@@ -242,37 +244,6 @@ fn base32_groups(input: &[u8]) -> String {
         .join("-")
 }
 
-#[cfg(any(feature = "native-transport", feature = "native-auth"))]
-/// Format a unix timestamp as the replica's canonical `timestamptz` text,
-/// `YYYY-MM-DD HH:MM:SS.ffffff+00:00`, which text comparison orders as the
-/// instants are ordered.
-fn timestamptz_text(secs: u64) -> String {
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let hour = rem / 3_600;
-    let min = (rem % 3_600) / 60;
-    let s = rem % 60;
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{s:02}.000000+00:00")
-}
-
-#[cfg(any(feature = "native-transport", feature = "native-auth"))]
-/// Howard Hinnant's days-since-1970 to a civil date, unsigned since a replica
-/// timestamp is never before the epoch.
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d)
-}
-
 #[cfg(test)]
 #[cfg(any(feature = "native-transport", feature = "native-auth"))]
 mod tests {
@@ -296,29 +267,5 @@ mod tests {
         for c in code.chars().filter(|c| *c != '-') {
             assert!(B32_ALPHABET.contains(&(c as u8)));
         }
-    }
-
-    /// The timestamp formatter writes the replica's canonical `timestamptz`
-    /// text, which sorts as the instants do.
-    #[test]
-    fn the_timestamp_formatter_writes_the_canonical_text() {
-        assert_eq!(timestamptz_text(0), "1970-01-01 00:00:00.000000+00:00");
-        assert_eq!(timestamptz_text(86_400), "1970-01-02 00:00:00.000000+00:00");
-        // The day after a leap day, so a dropped 29th would surface.
-        assert_eq!(
-            timestamptz_text(1_709_251_200),
-            "2024-03-01 00:00:00.000000+00:00"
-        );
-        assert_eq!(
-            timestamptz_text(1_791_590_400),
-            "2026-10-10 00:00:00.000000+00:00"
-        );
-    }
-
-    /// A whole second of expiry lands in the format, not clipped.
-    #[test]
-    fn the_timestamp_formatter_keeps_the_time_of_day() {
-        assert_eq!(timestamptz_text(86_399), "1970-01-01 23:59:59.000000+00:00");
-        assert_eq!(timestamptz_text(86_400), "1970-01-02 00:00:00.000000+00:00");
     }
 }

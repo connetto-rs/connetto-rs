@@ -78,6 +78,10 @@ test-support = ["peer"]
 # and every replica connection registers its acting role.
 connetto-core = { workspace = true, features = ["sqlite-shape", "sqlite-functions"] }
 rosetta-uuid = { version = "0.2.0", features = ["diesel", "sqlite", "serde"] }
+# The registration code's expiry, a `timestamptz` column of core's.
+rosetta-utc = { version = "0.3.0", features = ["diesel", "serde", "sqlite"] }
+# Core's registry tables the bot registry writes.
+connetto-schema = { workspace = true, features = ["sqlite"] }
 # The `uuidv4()` installer the builder registers: the translated DDL may call
 # it, and the v5 id the native-auth tests mint stays covered here. `js`
 # supplies the v4 randomness on wasm32-unknown-unknown (Web Crypto); on
@@ -296,9 +300,7 @@ uuid = { version = "1", default-features = false, features = ["js"] }
 send_wrapper = "0.6"
 
 [dev-dependencies]
-# The core's device tables and the connetto layer's writer tables the enrolment
-# tests read.
-connetto-schema = { workspace = true }
+# The connetto layer's writer tables the enrolment tests read.
 connetto-schema-sync = { workspace = true }
 parking_lot = "0.12"
 # The bot registration tests mint and verify the Ed25519 key the exchange signs with.
@@ -334,9 +336,6 @@ pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main",
   "std",
 ] }
 rosetta-uuid = { version = "0.2.0", features = ["postgres"] }
-# The typed aggregate proof watches the maximum of a `timestamptz` column
-# decoded into `rosetta_utc::TimestampUTC`.
-rosetta-utc = { version = "0.2.0", features = ["diesel", "serde", "sqlite"] }
 # The native-auth test serves connetto-server's auth router on a real port and
 # drives the browser round-trip with a redirect-following-disabled HTTP client.
 axum = { workspace = true }

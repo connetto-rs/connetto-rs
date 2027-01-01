@@ -113,7 +113,7 @@ The full discussion is in [05](05-aggregate-queries.md).
 | Write gate | Applied to every mutation before it is executed. Reliability is in [10](10-subscription-materializer.md) |
 | Auth batching | Policies are evaluated in batch per CDC event, to avoid per-row round-trips |
 | File session token | A short-lived token issued for a specific file. Gates chunk upload and download without per-chunk auth calls |
-| Bot registry | Five synced tables under row-level security (`connetto_bots`, `connetto_registration_codes`, `connetto_bot_lists`, `connetto_installations`, `connetto_installation_optional_tables`), the four `AS RESTRICTIVE` cap policies per synced and registry table that hold a bot to its declared tables and verbs, and registration that spends one code as the first frame of a fresh connection, signed over the connection's nonce. The entities are in [12](12-identity-session-capability.md) |
+| Bot registry | connetto-schema core's registry tables (`apps`, `app_registration_codes`, `app_list_versions`, `app_list_entries`, `app_installations`, `installation_optional_tables`, `app_blocks`) under core's policies and caps, the four `AS RESTRICTIVE` cap policies per deployment table that hold a bot to its declared tables and verbs, and registration that spends one code as the first frame of a fresh connection, signed over the connection's nonce. The entities are in [12](12-identity-session-capability.md) |
 
 Planned in [R99](../../plans/master-implementation-plan.md#r99-bot-login-and-lifetime), the bot login over the challenge the server opens every connection with. The login is in [11](11-authentication.md), the metering keys in [16](16-server-capacity.md).
 

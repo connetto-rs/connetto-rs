@@ -33,7 +33,8 @@ pub fn replica_key() -> ReplicaKey {
 /// can reach it and no constructor installs it by default.
 ///
 /// A grant is `user:<id>`, `user:<id>#<run>`, a serialized share link,
-/// a serialized share link followed by `@<unix seconds>`, or `bot:<id>#<entries>`.
+/// a serialized share link followed by `@<unix seconds>`, or a bot grant
+/// [`bot_grant`] renders.
 /// Anything else is refused. The prefix stands in for
 /// the `knd` claim the real checker reads out of a verified token: this
 /// stand-in has no signature to carry one, so the string is all there is, and
@@ -51,15 +52,47 @@ pub fn replica_key() -> ReplicaKey {
 /// store, which mints a fresh one per login, so two devices of one person never
 /// collide.
 ///
-/// A `bot:<id>#<entries>` grant binds a bot's session settings the way a bot
-/// login resolves them, with the identity before the `#` and the effective
-/// list after it as `table:verb` entries joined by commas, and any other shape
-/// is refused like a bad grant.
+/// A bot grant binds an app's session the way a bot login resolves it, with
+/// no person, the app pair, the installation pair when it acts for one, and
+/// the effective list as `table:verb` entries joined by commas. An app acting
+/// as itself binds the empty list, so a grant naming entries without an
+/// installation is refused, as is a list [`crate::bots::BotList`] refuses
+/// and any other shape.
 ///
 /// It keeps no store, so every session it is asked about is live, the way a
 /// login stays live in a real store until something ends it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TestGrantChecker;
+
+/// The grant [`TestGrantChecker`] resolves to an app acting as `app`, for
+/// `installation` when it names one, holding `entries`, `table:verb` entries
+/// joined by commas: `bot:<app>[@<installation>]#<entries>`, each pair as
+/// [`crate::auth::NamespacedId`] displays it.
+#[must_use]
+pub fn bot_grant(
+    app: crate::auth::NamespacedId,
+    installation: Option<crate::auth::NamespacedId>,
+    entries: &str,
+) -> String {
+    installation.map_or_else(
+        || format!("bot:{app}#{entries}"),
+        |installation| format!("bot:{app}@{installation}#{entries}"),
+    )
+}
+
+/// The pair a bot grant spells as `<namespace>/<id>`.
+fn granted_pair(spelled: &str) -> Result<crate::auth::NamespacedId, crate::traits::GrantRefused> {
+    let refused = || {
+        crate::traits::GrantRefused::Invalid(format!(
+            "a bot grant pair is no <namespace>/<id>: {spelled:?}"
+        ))
+    };
+    let (namespace_id, id) = spelled.split_once('/').ok_or_else(refused)?;
+    Ok(crate::auth::NamespacedId {
+        namespace_id: namespace_id.parse().map_err(|_| refused())?,
+        id: id.parse().map_err(|_| refused())?,
+    })
+}
 
 /// Returns a deterministic share link for a named test fixture.
 #[must_use]
@@ -105,12 +138,21 @@ impl crate::traits::HandshakeAuthority for TestGrantChecker {
                 });
             }
             if let Some(bot) = token.strip_prefix("bot:") {
-                let (user_id, entries) = bot.split_once('#').ok_or_else(|| {
+                let (pairs, entries) = bot.split_once('#').ok_or_else(|| {
                     crate::traits::GrantRefused::Invalid("a bot grant names no entries".to_owned())
                 })?;
-                let user_id = user_id
-                    .parse::<rosetta_uuid::Uuid>()
-                    .map_err(|error| crate::traits::GrantRefused::Invalid(error.to_string()))?;
+                let acting_app = match pairs.split_once('@') {
+                    None => crate::auth::ActingApp::new(granted_pair(pairs)?, None),
+                    Some((app, installation)) => crate::auth::ActingApp::new(
+                        granted_pair(app)?,
+                        Some(granted_pair(installation)?),
+                    ),
+                };
+                if acting_app.installation().is_none() && !entries.is_empty() {
+                    return Err(crate::traits::GrantRefused::Invalid(
+                        "an app acting as itself holds the empty list".to_owned(),
+                    ));
+                }
                 let mut list = Vec::new();
                 if !entries.is_empty() {
                     for entry in entries.split(crate::schema::BOT_LIST_SEPARATOR) {
@@ -132,11 +174,14 @@ impl crate::traits::HandshakeAuthority for TestGrantChecker {
                         list.push((table.to_owned(), verb));
                     }
                 }
+                let list = crate::bots::BotList::new(list)
+                    .map_err(|refusal| crate::traits::GrantRefused::Invalid(refusal.to_string()))?;
                 return Ok(crate::traits::CheckedGrant {
                     subject: crate::auth::Subject::Identity(crate::auth::VerifiedSession {
-                        context: crate::auth::AuthContext::new(user_id),
+                        context: None,
+                        acting_app: Some(acting_app),
                         session_id: crate::SessionId::from_token_hash(token),
-                        bot_list: Some(crate::bots::BotList::new(list)),
+                        bot_list: Some(list),
                         verified_email: None,
                     }),
                     expires_at: None,
@@ -153,7 +198,8 @@ impl crate::traits::HandshakeAuthority for TestGrantChecker {
                 .map_err(|error| crate::traits::GrantRefused::Invalid(error.to_string()))?;
             Ok(crate::traits::CheckedGrant {
                 subject: crate::auth::Subject::Identity(crate::auth::VerifiedSession {
-                    context: crate::auth::AuthContext::new(user_id),
+                    context: Some(crate::auth::AuthContext::new(user_id)),
+                    acting_app: None,
                     session_id: crate::SessionId::from_token_hash(token),
                     bot_list: None,
                     verified_email: None,
@@ -624,10 +670,27 @@ mod tests {
     use crate::messages::Grant;
     use crate::traits::{CheckedGrant, GrantRefused, HandshakeAuthority};
 
-    use super::{TestGrantChecker, share_link};
+    use super::{TestGrantChecker, bot_grant, share_link};
+    use crate::auth::{CallerKind, NamespacedId, Principal};
 
     fn user(name: &str) -> rosetta_uuid::Uuid {
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).into()
+    }
+
+    fn pair(name: &str) -> NamespacedId {
+        NamespacedId {
+            namespace_id: user("namespace"),
+            id: user(name),
+        }
+    }
+
+    /// The principal a resolved grant makes.
+    fn principal(grant: &str) -> Principal {
+        let mut principal = Principal::unidentified(crate::SessionId::from_token_hash("minted"));
+        principal
+            .accept(check(grant).expect("the grant resolves").subject)
+            .expect("one login");
+        principal
     }
 
     fn check(grant: &str) -> Result<CheckedGrant, GrantRefused> {
@@ -637,25 +700,38 @@ mod tests {
         runtime.block_on(async { TestGrantChecker.check_grant(&Grant::new(grant)).await })
     }
 
-    /// A `bot:` grant resolves to an identity carrying the list it names, and
-    /// a person's grant resolves none.
+    /// An installation's grant resolves to no person, both pairs and the
+    /// list it names, an app's grant to the app pair and the empty list, and
+    /// a person's grant resolves no list.
     #[test]
-    fn a_bot_grant_binds_the_list_it_names() {
-        let subject = check("bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t:read,t:insert")
-            .expect("the grant resolves")
-            .subject;
-        let Subject::Identity(session) = subject else {
-            panic!("a bot grant resolves a login");
-        };
-        assert_eq!(session.context.user_id, user("bot-a"));
-        let list = session.bot_list.expect("the grant names a list");
+    fn a_bot_grant_binds_the_pairs_and_the_list_it_names() {
+        let installation = principal(&bot_grant(
+            pair("app"),
+            Some(pair("installation")),
+            "t:read,t:insert",
+        ));
+        assert_eq!(installation.kind(), CallerKind::BotInstallation);
+        assert!(installation.identity().is_none());
         assert_eq!(
-            list.entries(),
+            installation
+                .acting_app()
+                .map(|app| (app.app(), app.installation())),
+            Some((pair("app"), Some(pair("installation"))))
+        );
+        assert_eq!(
+            installation
+                .bot_list()
+                .expect("the grant names a list")
+                .entries(),
             &[
                 ("t".to_owned(), crate::bots::Verb::Read),
                 ("t".to_owned(), crate::bots::Verb::Insert),
             ]
         );
+
+        let app = principal(&bot_grant(pair("app"), None, ""));
+        assert_eq!(app.kind(), CallerKind::Bot);
+        assert!(app.bot_list().expect("the grant names a list").is_empty());
 
         let subject = check("user:f7d8be13-2a72-5104-bd02-7a5964737a91")
             .expect("the grant resolves")
@@ -666,30 +742,45 @@ mod tests {
         assert!(person.bot_list.is_none());
     }
 
-    /// A bot grant naming no entries binds the empty list, which sees nothing.
+    /// An installation's grant naming no entries binds the empty list, which
+    /// sees nothing.
     #[test]
     fn a_bot_grant_with_no_entries_is_an_empty_list() {
-        let subject = check("bot:b99f4831-57bf-50f4-a895-92dd36b6357e#")
-            .expect("the grant resolves")
-            .subject;
-        let Subject::Identity(session) = subject else {
-            panic!("a bot grant resolves a login");
-        };
-        assert!(session.bot_list.expect("the grant names a list").is_empty());
+        let installation = principal(&bot_grant(pair("app"), Some(pair("installation")), ""));
+        assert!(
+            installation
+                .bot_list()
+                .expect("the grant names a list")
+                .is_empty()
+        );
     }
 
-    /// An entry outside the shape is refused like any other bad grant.
+    /// A grant whose list holds a `delete` without a `read` of its table is
+    /// refused, as the list is at declaration.
+    #[test]
+    fn a_bot_grant_with_a_delete_without_read_is_refused() {
+        let grant = bot_grant(pair("app"), Some(pair("installation")), "t:delete");
+        assert!(check(&grant).is_err(), "{grant:?} is refused");
+    }
+
+    /// An entry or a pair outside the shape is refused like any other bad
+    /// grant, and so is an app acting as itself that names entries.
     #[test]
     fn a_bot_grant_entry_outside_the_shape_is_refused() {
+        let app = pair("app");
+        let installation = Some(pair("installation"));
         for grant in [
-            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e",
-            "bot:#t:read",
-            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t:drop",
-            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t",
-            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#:read",
-            "bot:b99f4831-57bf-50f4-a895-92dd36b6357e#t:read,,",
+            format!("bot:{app}"),
+            "bot:#t:read".to_owned(),
+            format!("bot:{}#", app.id),
+            format!("bot:{app}@{}#", app.id),
+            bot_grant(app, installation, "t:drop"),
+            bot_grant(app, installation, "t"),
+            bot_grant(app, installation, ":read"),
+            bot_grant(app, installation, "t:read,,"),
+            bot_grant(app, None, "t:read"),
         ] {
-            assert!(check(grant).is_err(), "{grant:?} is refused");
+            assert!(check(&grant).is_err(), "{grant:?} is refused");
         }
     }
 

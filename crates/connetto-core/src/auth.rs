@@ -130,6 +130,101 @@ impl CallerKind {
     pub const fn index(self) -> usize {
         self as usize
     }
+
+    /// The kind of a caller that is `identified` as a person and acts
+    /// through `acting_app`.
+    ///
+    /// A person acting through an app acts for the person, so it is
+    /// delegated. An app with no person behind it acts for its installation
+    /// when it names one and as itself otherwise.
+    #[must_use]
+    pub const fn of(identified: bool, acting_app: Option<&ActingApp>) -> Self {
+        match (identified, acting_app) {
+            (true, Some(_)) => Self::Delegated,
+            (true, None) => Self::Authenticated,
+            (false, Some(app)) if app.installation.is_some() => Self::BotInstallation,
+            (false, Some(_)) => Self::Bot,
+            (false, None) => Self::Anon,
+        }
+    }
+}
+
+/// A row of connetto-schema's namespaced tables, named by its namespace and
+/// its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NamespacedId {
+    /// The namespace holding the row.
+    pub namespace_id: rosetta_uuid::Uuid,
+    /// The row's id within its namespace.
+    pub id: rosetta_uuid::Uuid,
+}
+
+impl Display for NamespacedId {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(formatter, "{}/{}", self.namespace_id, self.id)
+    }
+}
+
+/// The app a caller acts through, and the installation it acts for when it
+/// acts for one, each as connetto-schema's `apps` and `app_installations`
+/// name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActingApp {
+    app: NamespacedId,
+    installation: Option<NamespacedId>,
+}
+
+impl ActingApp {
+    /// Name the app and the installation it acts for, if any.
+    #[must_use]
+    pub const fn new(app: NamespacedId, installation: Option<NamespacedId>) -> Self {
+        Self { app, installation }
+    }
+
+    /// The app.
+    #[must_use]
+    pub const fn app(&self) -> NamespacedId {
+        self.app
+    }
+
+    /// The installation the app acts for, `None` for an app acting as
+    /// itself.
+    #[must_use]
+    pub const fn installation(&self) -> Option<NamespacedId> {
+        self.installation
+    }
+
+    /// The four values the acting settings hold, in the order of
+    /// [`crate::schema::ACTING_APP_SETTINGS`], `None` for a half `acting_app`
+    /// does not hold.
+    #[must_use]
+    pub fn values(acting_app: Option<&Self>) -> [Option<rosetta_uuid::Uuid>; 4] {
+        let app = acting_app.map(Self::app);
+        let installation = acting_app.and_then(Self::installation);
+        [
+            installation.map(|pair| pair.namespace_id),
+            installation.map(|pair| pair.id),
+            app.map(|pair| pair.namespace_id),
+            app.map(|pair| pair.id),
+        ]
+    }
+
+    /// The four values the acting settings bind, [`Self::values`] rendered,
+    /// `''` for a half `acting_app` does not hold.
+    #[must_use]
+    pub fn bindings(acting_app: Option<&Self>) -> [String; 4] {
+        Self::values(acting_app).map(|value| value.map(|id| id.to_string()).unwrap_or_default())
+    }
+
+    /// The key an app caller owns rows and meters under, its installation
+    /// when it acts for one and its app otherwise.
+    #[must_use]
+    pub fn storage_key(&self) -> String {
+        self.installation.map_or_else(
+            || format!("app:{}", self.app),
+            |installation| format!("installation:{installation}"),
+        )
+    }
 }
 
 /// The value [`crate::schema::VERIFIED_EMAIL_SETTING`] binds for a caller of
@@ -227,9 +322,13 @@ impl AuthContext {
     }
 }
 
-/// A checked login grant: the identity it names, the auth store's handle for
-/// the run it belongs to, and the bot list the login bound when it resolved
-/// one.
+/// A checked login grant: the person it names, the app it acts through, the
+/// auth store's handle for the run it belongs to, and the bot list the login
+/// bound when it resolved one.
+///
+/// A person's login names the person alone, an app's login names the app
+/// alone, and a login acting for a person through an app names both, which
+/// [`CallerKind::of`] reads as the caller's kind.
 ///
 /// The session id is connetto-owned (minted at login, carried in the signed
 /// token's `sid` claim), never the client-fabricated `client_id`, so it
@@ -239,8 +338,11 @@ impl AuthContext {
 /// session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSession {
-    /// The identity the session carries.
-    pub context: AuthContext,
+    /// The person the session carries, `None` for an app acting with no
+    /// person behind it.
+    pub context: Option<AuthContext>,
+    /// The app the session acts through, `None` for a person's own login.
+    pub acting_app: Option<ActingApp>,
     /// The connetto-minted session id, keyed on by the durable watermark.
     pub session_id: crate::SessionId,
     /// The bot list the login bound, when it resolved one.
@@ -303,6 +405,7 @@ pub enum Subject {
 pub struct Principal {
     session_id: SessionId,
     identity: Option<AuthContext>,
+    acting_app: Option<ActingApp>,
     capabilities: Vec<CapabilitySubject>,
     bot_list: Option<crate::bots::BotList>,
     verified_email: Option<String>,
@@ -319,6 +422,7 @@ impl Principal {
         Self {
             session_id,
             identity: None,
+            acting_app: None,
             capabilities: Vec::new(),
             bot_list: None,
             verified_email: None,
@@ -342,8 +446,9 @@ impl Principal {
                 self.capabilities.push(subject);
                 Ok(())
             }
-            Subject::Identity(session) if self.identity.is_none() => {
-                self.identity = Some(session.context);
+            Subject::Identity(session) if !self.logged_in() => {
+                self.identity = session.context;
+                self.acting_app = session.acting_app;
                 self.session_id = session.session_id;
                 self.bot_list = session.bot_list;
                 self.verified_email = session.verified_email;
@@ -351,6 +456,7 @@ impl Principal {
             }
             Subject::Identity(_) => {
                 self.identity = None;
+                self.acting_app = None;
                 self.bot_list = None;
                 self.verified_email = None;
                 Err(AmbiguousIdentity)
@@ -375,6 +481,7 @@ impl Principal {
         Self {
             session_id: self.session_id,
             identity: self.identity.clone(),
+            acting_app: self.acting_app,
             capabilities: held,
             bot_list: self.bot_list.clone(),
             verified_email: self.verified_email.clone(),
@@ -398,15 +505,34 @@ impl Principal {
         self.identity.as_ref()
     }
 
-    /// The kind this caller acts as, signed in when a login resolved and
-    /// anonymous otherwise.
+    /// The kind this caller acts as, as [`CallerKind::of`] reads its person
+    /// and its app.
     #[must_use]
     pub const fn kind(&self) -> CallerKind {
-        if self.identity.is_some() {
-            CallerKind::Authenticated
-        } else {
-            CallerKind::Anon
+        CallerKind::of(self.identity.is_some(), self.acting_app.as_ref())
+    }
+
+    /// The identity of a person acting for themselves, the one a device, its
+    /// enrolment and the courier belong to, `None` for a caller acting
+    /// through an app.
+    #[must_use]
+    pub const fn own_identity(&self) -> Option<&AuthContext> {
+        match self.acting_app {
+            None => self.identity.as_ref(),
+            Some(_) => None,
         }
+    }
+
+    /// Whether a login resolved on this run, a person's or an app's.
+    #[must_use]
+    pub const fn logged_in(&self) -> bool {
+        self.identity.is_some() || self.acting_app.is_some()
+    }
+
+    /// The app the caller acts through, when its login named one.
+    #[must_use]
+    pub const fn acting_app(&self) -> Option<&ActingApp> {
+        self.acting_app.as_ref()
     }
 
     /// The bot list a login bound on this run, when one resolved it.
@@ -457,6 +583,7 @@ fn identity_key(identity: &rosetta_uuid::Uuid) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentCaller {
     identity: Option<rosetta_uuid::Uuid>,
+    acting_app: Option<ActingApp>,
     session: Option<SessionId>,
     links: Vec<ShareLinkKey>,
     bot_list: String,
@@ -480,6 +607,7 @@ impl ContentCaller {
     ) -> Self {
         Self {
             identity,
+            acting_app: None,
             session,
             links: {
                 let mut links: Vec<ShareLinkKey> = links.into_iter().collect();
@@ -499,6 +627,19 @@ impl ContentCaller {
         self
     }
 
+    /// The same caller, acting through `acting_app`.
+    #[must_use]
+    pub const fn with_acting_app(mut self, acting_app: Option<ActingApp>) -> Self {
+        self.acting_app = acting_app;
+        self
+    }
+
+    /// The app the caller acts through, when its login named one.
+    #[must_use]
+    pub const fn acting_app(&self) -> Option<&ActingApp> {
+        self.acting_app.as_ref()
+    }
+
     /// The value the caller's connection binds into
     /// [`crate::schema::VERIFIED_EMAIL_SETTING`], as
     /// [`verified_email_binding`] answers it for the caller's kind.
@@ -513,15 +654,11 @@ impl ContentCaller {
         self.identity.as_ref()
     }
 
-    /// The kind this caller acts as, signed in when a login resolved and
-    /// anonymous otherwise.
+    /// The kind this caller acts as, as [`CallerKind::of`] reads its person
+    /// and its app.
     #[must_use]
     pub const fn kind(&self) -> CallerKind {
-        if self.identity.is_some() {
-            CallerKind::Authenticated
-        } else {
-            CallerKind::Anon
-        }
+        CallerKind::of(self.identity.is_some(), self.acting_app.as_ref())
     }
 
     /// The login's session, `None` for a caller holding no login.
@@ -564,6 +701,7 @@ impl ContentCaller {
     pub fn storage_key(&self) -> Option<String> {
         self.identity()
             .map(identity_key)
+            .or_else(|| self.acting_app.as_ref().map(ActingApp::storage_key))
             .or_else(|| self.link_ids().map(|links| format!("keys:{links}")))
     }
 }
@@ -572,6 +710,7 @@ impl Default for ContentCaller {
     fn default() -> Self {
         Self {
             identity: None,
+            acting_app: None,
             session: None,
             links: Vec::new(),
             bot_list: crate::BOT_LIST_WILDCARD.to_owned(),
@@ -646,7 +785,8 @@ mod tests {
 
     fn login(byte: u8, name: &str) -> Subject {
         Subject::Identity(VerifiedSession {
-            context: AuthContext::new(user(name)),
+            context: Some(AuthContext::new(user(name))),
+            acting_app: None,
             session_id: handle(byte),
             bot_list: None,
             verified_email: None,
@@ -729,9 +869,10 @@ mod tests {
         let mut principal: Principal = Principal::unidentified(handle(1));
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(user("bot-a")),
+                context: Some(AuthContext::new(user("bot-a"))),
+                acting_app: None,
                 session_id: handle(2),
-                bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)])),
+                bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)]).unwrap()),
                 verified_email: None,
             }))
             .unwrap();
@@ -784,12 +925,13 @@ mod tests {
         let mut principal: Principal = Principal::unidentified(handle(1));
         principal
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(user("bot-a")),
+                context: Some(AuthContext::new(user("bot-a"))),
+                acting_app: None,
                 session_id: handle(2),
-                bot_list: Some(BotList::new([
-                    ("t".to_owned(), Verb::Read),
-                    ("t".to_owned(), Verb::Insert),
-                ])),
+                bot_list: Some(
+                    BotList::new([("t".to_owned(), Verb::Read), ("t".to_owned(), Verb::Insert)])
+                        .unwrap(),
+                ),
                 verified_email: None,
             }))
             .unwrap();
@@ -807,9 +949,10 @@ mod tests {
         let mut ambiguous: Principal = Principal::unidentified(handle(5));
         ambiguous
             .accept(Subject::Identity(VerifiedSession {
-                context: AuthContext::new(user("bot-a")),
+                context: Some(AuthContext::new(user("bot-a"))),
+                acting_app: None,
                 session_id: handle(6),
-                bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)])),
+                bot_list: Some(BotList::new([("t".to_owned(), Verb::Read)]).unwrap()),
                 verified_email: None,
             }))
             .unwrap();

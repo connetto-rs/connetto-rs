@@ -145,7 +145,7 @@ pub struct EnrolRefused {
 /// Why an enrolment was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnrolRefusal {
-    /// The session names no signed-in account.
+    /// The session names no signed-in person acting for themselves.
     Unidentified,
     /// The server holds no device certificate issuer.
     IssuerUnavailable,

@@ -15,7 +15,7 @@
 //! struct NoPush;
 //!
 //! impl connetto_server::schema::ConnettoSchema for NoPush {
-//!     type Bots = connetto_server::defaults::ConnettoBots;
+//!     type Bots = connetto_server::bots::CoreBots;
 //! #   #[cfg(feature = "content")]
 //! #   type Files = connetto_file_server::DefaultFileSchema;
 //! }
@@ -24,12 +24,10 @@
 //! Naming it compiles:
 //!
 //! ```
-//! use connetto_server::defaults::ConnettoBots;
-//!
 //! struct Complete;
 //!
 //! impl connetto_server::schema::ConnettoSchema for Complete {
-//!     type Bots = ConnettoBots;
+//!     type Bots = connetto_server::bots::CoreBots;
 //!     type Push = connetto_server::defaults::ConnettoPush;
 //! #   #[cfg(feature = "content")]
 //! #   type Files = connetto_file_server::DefaultFileSchema;
@@ -58,12 +56,12 @@ pub fn standard_schema() -> &'static str {
     SQL.get_or_init(|| format!("{}\n{}", connetto_schema::SQL, connetto_schema_sync::SQL))
 }
 
-/// Composes the core, layer, application and registry catalog.
+/// Composes the core, layer and application catalog.
 #[must_use]
 pub fn engine_ddl(pg_ddl: &str) -> String {
     let mut ddl = standard_schema().to_owned();
     ddl.push('\n');
-    ddl.push_str(&connetto_translate::with_registry(pg_ddl));
+    ddl.push_str(pg_ddl);
     ddl
 }
 
@@ -103,7 +101,6 @@ macro_rules! connetto_schema {
         $vis:vis struct $name:ident;
     ) => {
         $crate::connetto_push_table!();
-        $crate::connetto_bots_tables!();
 
         /// The deployment's tables, every member named.
         #[derive(Debug, Clone, Copy, Default)]
@@ -111,7 +108,7 @@ macro_rules! connetto_schema {
 
         impl $crate::schema::ConnettoSchema for $name {
             type Push = ConnettoPush;
-            type Bots = ConnettoBots;
+            type Bots = $crate::bots::CoreBots;
             $crate::__connetto_schema_files!();
         }
     };

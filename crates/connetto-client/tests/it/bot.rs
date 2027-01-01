@@ -7,6 +7,7 @@
 
 use connetto_client::bot::{Registration, register};
 use connetto_client::{ClientBuilder, ClientError, ClientEvent, SyncSchema};
+use connetto_core::auth::NamespacedId;
 use connetto_core::messages::{
     BotListEntry, BotRegistered, BulkMessage, Challenge, ControlMessage, FatalErrorReason,
     HandshakeAck, SnapshotPatch, bot_registration_message,
@@ -133,7 +134,6 @@ fn mint_key_pair() -> Ed25519KeyPair {
 fn registration(key_pair: Ed25519KeyPair) -> Registration {
     Registration {
         code: "K7QX-2M9P-WF4D-8H3T-6CRN-A5".to_owned(),
-        name: "bot-a".to_owned(),
         key_pair,
         list: vec![BotListEntry {
             table: "orders".to_owned(),
@@ -144,16 +144,19 @@ fn registration(key_pair: Ed25519KeyPair) -> Registration {
 }
 
 /// `register` waits for the challenge, signs the connection's nonce under the
-/// registration's domain separator, and ends with the bot id the server names.
+/// registration's domain separator, and ends with the app the server names.
 #[tokio::test]
-async fn register_signs_the_domain_separated_nonce_and_lands_the_bot_id() {
+async fn register_signs_the_domain_separated_nonce_and_lands_the_app() {
     let (mut server, mut client_end) = loopback();
     let nonce = [0x42; 32];
     let key_pair = mint_key_pair();
     let mut public_key = [0_u8; 32];
     public_key.copy_from_slice(key_pair.public_key().as_ref());
     let bare_signature = key_pair.sign(nonce.as_ref()).as_ref().to_vec();
-    let bot_id = Uuid::new_v4();
+    let app = NamespacedId {
+        namespace_id: Uuid::new_v4().into(),
+        id: Uuid::new_v4().into(),
+    };
     let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         server
@@ -166,20 +169,17 @@ async fn register_signs_the_domain_separated_nonce_and_lands_the_bot_id() {
             other => panic!("the registration arrived as {other:?}"),
         };
         server
-            .send_control(ControlMessage::BotRegistered(BotRegistered {
-                bot_id: bot_id.to_string(),
-            }))
+            .send_control(ControlMessage::BotRegistered(BotRegistered { app }))
             .await
             .expect("send the settled registration");
         sent_tx.send(sent).expect("hand the frame back");
     });
-    let id = register(&mut client_end, &registration(key_pair))
+    let registered = register(&mut client_end, &registration(key_pair))
         .await
         .expect("the registration settles");
-    assert_eq!(id, bot_id, "the bot id is what the server minted");
+    assert_eq!(registered, app, "the app is the one the server names");
     let sent = sent_rx.await.expect("the frame came back");
     assert_eq!(sent.code, "K7QX-2M9P-WF4D-8H3T-6CRN-A5");
-    assert_eq!(sent.name, "bot-a");
     assert_eq!(
         sent.public_key, public_key,
         "the key the bot goes by is the one it registered"
@@ -412,42 +412,6 @@ async fn register_with_a_bulk_first_frame_is_a_protocol_error() {
     assert!(
         why.starts_with("expected the connection's challenge"),
         "the violation names the wrong first frame, got {why}"
-    );
-}
-
-/// A settled answer whose bot id is not a UUID is a broken exchange, not a
-/// bot the caller can be handed.
-#[tokio::test]
-async fn register_with_a_non_uuid_answer_is_a_protocol_error() {
-    let (mut server, mut client_end) = loopback();
-    let nonce = [0x46; 32];
-    let key_pair = mint_key_pair();
-    tokio::spawn(async move {
-        server
-            .send_control(ControlMessage::Challenge(Challenge { nonce }))
-            .await
-            .expect("send the challenge");
-        let Some(IncomingFrame::Control(ControlMessage::RegisterBot(_))) =
-            server.recv().await.expect("recv the registration")
-        else {
-            panic!("the registration did not arrive");
-        };
-        server
-            .send_control(ControlMessage::BotRegistered(BotRegistered {
-                bot_id: "not-a-uuid".to_owned(),
-            }))
-            .await
-            .expect("send the broken answer");
-    });
-    let broken = register(&mut client_end, &registration(key_pair))
-        .await
-        .expect_err("an answer without a uuid breaks the exchange");
-    let ClientError::Protocol(why) = broken else {
-        panic!("the broken answer is a protocol violation, got {broken:?}");
-    };
-    assert!(
-        why.starts_with("the registered bot id is not a uuid"),
-        "the violation names the broken id, got {why}"
     );
 }
 

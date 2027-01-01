@@ -924,7 +924,8 @@ impl PortabilityState {
         let session_id = session.unwrap_or_else(|| SessionId::from_uuid(uuid::Uuid::nil()));
         let mut caller = Principal::unidentified(session_id);
         let accepted = caller.accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(*person),
+            context: Some(AuthContext::new(*person)),
+            acting_app: None,
             session_id,
             bot_list: None,
             verified_email,

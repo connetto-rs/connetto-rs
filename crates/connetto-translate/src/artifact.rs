@@ -195,8 +195,7 @@ impl Artifact {
         &self.contents.schemas
     }
 
-    /// The schema document the deployment applies, with the registry tables
-    /// connetto appends.
+    /// The schema document the deployment applies.
     #[must_use]
     pub fn schema_sql(&self) -> &str {
         &self.contents.schema_sql

@@ -367,8 +367,8 @@ impl CourierRun {
 pub(crate) fn author_bot_list(stored: Option<&str>) -> Option<BotList> {
     match stored {
         Some(connetto_core::BOT_LIST_WILDCARD) => None,
-        Some(text) => Some(BotList::from_text(text).unwrap_or_else(|| BotList::new([]))),
-        None => Some(BotList::new([])),
+        Some(text) => Some(BotList::from_text(text).unwrap_or_else(BotList::empty)),
+        None => Some(BotList::empty()),
     }
 }
 
@@ -617,9 +617,9 @@ mod tests {
         );
         assert_eq!(
             author_bot_list(Some("orders:read")),
-            Some(BotList::new([("orders".to_owned(), Verb::Read)]))
+            Some(BotList::new([("orders".to_owned(), Verb::Read)]).unwrap())
         );
-        assert_eq!(author_bot_list(None), Some(BotList::new([])));
-        assert_eq!(author_bot_list(Some("orders:drop")), Some(BotList::new([])));
+        assert_eq!(author_bot_list(None), Some(BotList::empty()));
+        assert_eq!(author_bot_list(Some("orders:drop")), Some(BotList::empty()));
     }
 }

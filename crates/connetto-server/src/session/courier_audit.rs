@@ -126,7 +126,7 @@ where
         request: CourierAuditRequest,
         state: &SessionState,
     ) {
-        if !request.is_well_formed() || state.principal.identity().is_none() {
+        if !request.is_well_formed() || state.principal.own_identity().is_none() {
             self.cancel_courier_audit(&request.request_id, state).await;
             answer(
                 &state.outbound,
@@ -273,7 +273,7 @@ where
                     return;
                 }
             };
-        let Some(identity) = state.principal.identity() else {
+        let Some(identity) = state.principal.own_identity() else {
             answer(
                 &state.outbound,
                 request.request_id,

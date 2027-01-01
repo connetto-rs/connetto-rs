@@ -124,7 +124,8 @@ impl Judge {
     async fn visible(&self, user: &str, table: &str, cells: &[Value<Postgres>]) -> bool {
         let mut principal: Principal = Principal::unidentified(SessionId::from_token_hash(user));
         let _ = principal.accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(connetto_test_harness::ids::user(user)),
+            context: Some(AuthContext::new(connetto_test_harness::ids::user(user))),
+            acting_app: None,
             session_id: SessionId::from_token_hash(user),
             bot_list: None,
             verified_email: None,

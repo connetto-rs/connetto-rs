@@ -64,6 +64,7 @@ pub mod native_client;
 pub mod peer_devices;
 pub mod peer_proof;
 pub mod recipes;
+pub mod registry;
 pub mod relay;
 pub mod roster;
 pub mod router;
@@ -107,9 +108,10 @@ pub const FIXTURE_ROLES: &str = "CREATE ROLE app_reader LOGIN;\n\
      CREATE ROLE account_auditor NOLOGIN;\n\
      CREATE ROLE abuse_service NOLOGIN;\n\
      CREATE ROLE identity_writer NOLOGIN;\n\
+     CREATE ROLE app_registrar NOLOGIN;\n\
      GRANT anon, authenticated, bot_installation, bot, delegated TO app_reader \
        WITH INHERIT FALSE, SET TRUE;\n\
-     GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer \
+     GRANT connetto_sync_service, account_service, enrolment_service, account_auditor, abuse_service, identity_writer, app_registrar \
        TO app_reader WITH INHERIT FALSE, SET TRUE;\n\
      GRANT USAGE ON SCHEMA public TO anon, authenticated, bot_installation, bot, delegated;\n\
      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
@@ -813,33 +815,6 @@ pub async fn drop_slot(pool: &Pool<AsyncPgConnection>) {
     panic!("replication slot {SLOT} could not be dropped");
 }
 
-/// The bot registry tables required by every server.
-pub const BOTS_DDL: &str = connetto_server::defaults::BOTS_DDL;
-
-/// Create the bot registry tables, as admin, readable by every role a test
-/// connects as.
-///
-/// The server loads the authorization facts behind the registry as its reader
-/// role, the way it does a deployment's own tables, so a deployment grants
-/// that role `SELECT` on them. A fixture creates its reader roles per test, so
-/// the grant goes to `PUBLIC`, and the cap and the deployment's rules still
-/// decide which rows a role sees.
-pub async fn provision_bot_tables(pool: &Pool<AsyncPgConnection>) {
-    for statement in BOTS_DDL.split(';') {
-        if !statement.trim().is_empty() {
-            exec(pool, statement).await;
-        }
-    }
-    exec(
-        pool,
-        &format!(
-            "GRANT SELECT ON {} TO PUBLIC",
-            connetto_core::bots::REGISTRY_TABLES.join(", ")
-        ),
-    )
-    .await;
-}
-
 /// Apply the cap document the build generates beside the schema and policies,
 /// as a deployment migration would, so the fixture is held to the bot cap the
 /// way a real deployment is. A fixture whose tables the server boots against
@@ -857,12 +832,10 @@ pub async fn provision_cap_policies(
     let cap = connetto_translate::cap_policies(schema_sql, policies_sql)
         .unwrap_or_else(|err| panic!("the cap document generates: {err}"));
     if !cap.is_empty() {
-        // The document is not idempotent, and the registry tables it caps
-        // persist across the tests that share one Postgres, so a re-provision
-        // would refuse the re-create. Drop the rules it (re)creates first.
-        let tables =
-            connetto_translate::schema_tables(&connetto_translate::with_registry(schema_sql))
-                .expect("the schema with the registry parses");
+        // The document is not idempotent, and the tables it caps persist
+        // across the tests that share one Postgres, so a re-provision would
+        // refuse the re-create. Drop the rules it (re)creates first.
+        let tables = connetto_translate::schema_tables(schema_sql).expect("the schema parses");
         for table in &tables {
             for suffix in ["open", "cap_read", "cap_insert", "cap_update", "cap_delete"] {
                 exec(
@@ -946,9 +919,9 @@ pub async fn setup_roles(pool: &Pool<AsyncPgConnection>, roles: &str) {
 /// Set up the publication, slot, and oplog table for logical replication.
 ///
 /// The publication is connetto-schema's, core and layer as `install.sql`
-/// creates it, carrying `tables`, connetto's bot registry tables, and the
-/// bookkeeping tables the server settles writes into, since preflight refuses
-/// to boot while the publication lacks one (R77 decision 11).
+/// creates it, carrying `tables` and the bookkeeping tables the server
+/// settles writes into, since preflight refuses to boot while the
+/// publication lacks one (R77 decision 11).
 ///
 /// # Panics
 ///
@@ -958,11 +931,7 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
     exec(pool, &format!("DROP PUBLICATION IF EXISTS {PUBLICATION}")).await;
     standard_schema::install(pool, PUBLICATION, OPLOG_MAJOR).await;
     let mut published: Vec<&str> = Vec::with_capacity(tables.len());
-    for table in tables
-        .iter()
-        .copied()
-        .chain(connetto_core::bots::REGISTRY_TABLES.iter().copied())
-    {
+    for &table in tables {
         if table != connetto_server::epoch::POLICY_CHANGES_TABLE && !published.contains(&table) {
             published.push(table);
         }
@@ -979,14 +948,16 @@ pub async fn start_replication_on(pool: &Pool<AsyncPgConnection>, tables: &[&str
                 .any(|name| name.strip_prefix("public.") == Some(*table))
         })
         .collect();
-    exec(
-        pool,
-        &format!(
-            "ALTER PUBLICATION {PUBLICATION} ADD TABLE {}",
-            added.join(", ")
-        ),
-    )
-    .await;
+    if !added.is_empty() {
+        exec(
+            pool,
+            &format!(
+                "ALTER PUBLICATION {PUBLICATION} ADD TABLE {}",
+                added.join(", ")
+            ),
+        )
+        .await;
+    }
     exec(
         pool,
         &format!("SELECT pg_create_logical_replication_slot('{SLOT}', 'pgoutput')"),
@@ -1073,7 +1044,6 @@ impl Fixture {
     ) -> Self {
         let admin = pool_when_ready(&admin_url).await;
         standard_schema::provision(&admin).await;
-        provision_bot_tables(&admin).await;
         Self {
             admin_url,
             admin,

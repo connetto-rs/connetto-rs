@@ -198,7 +198,8 @@ fn identified(mut state: State) -> State {
     let mut principal = (*state.principal).clone();
     principal
         .accept(Subject::Identity(VerifiedSession {
-            context: AuthContext::new(connetto_test_harness::ids::user(CALLER)),
+            context: Some(AuthContext::new(connetto_test_harness::ids::user(CALLER))),
+            acting_app: None,
             session_id: state.session_id,
             bot_list: None,
             verified_email: None,

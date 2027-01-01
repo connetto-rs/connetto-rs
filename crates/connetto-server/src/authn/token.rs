@@ -432,9 +432,10 @@ impl TokenAuthority {
         Ok(match data.claims {
             GrantClaims::User(claims) => CheckedGrant {
                 subject: Subject::Identity(VerifiedSession {
-                    context: AuthContext {
+                    context: Some(AuthContext {
                         user_id: claims.sub,
-                    },
+                    }),
+                    acting_app: None,
                     session_id: claims.sid,
                     bot_list: None,
                     verified_email: None,

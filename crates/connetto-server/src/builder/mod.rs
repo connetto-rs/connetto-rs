@@ -30,6 +30,7 @@ use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin
 
 use crate::audit::{AccountEventStore, MintedKey, SyncOp, SyncStore, pg_audit_hook, pg_sync_hook};
 use crate::auth::{Authorization, WatcherContext};
+use crate::capability::{BindingSettings, CallerBinding};
 
 use crate::bots::{ConnettoBotSchema, InstalledApp, pg_bot_registry};
 use crate::defaults::ConnettoDefaults;
@@ -50,6 +51,7 @@ use crate::session::{
 };
 use crate::throttle::{ThrottleConfig, Tier};
 use crate::writer_schema;
+use connetto_core::auth::{AuthContext, KindRoles, Principal, Subject};
 use connetto_core::device_cert::KeyId;
 use connetto_core::messages::{ContentVerb, FatalErrorReason};
 use connetto_core::traits::{ContentTicketSigner, HandshakeAuthority};
@@ -777,9 +779,9 @@ pub struct Ended {
     pub sessions: Vec<SessionId>,
     /// The share links those sessions minted.
     pub share_keys: Vec<MintedKey>,
-    /// Every installation the person owns, since an installation records no
-    /// session. The person removes one they did not make by deleting its
-    /// row.
+    /// Every installation of an organization the person administers, since
+    /// an installation records no session. The person removes one they did
+    /// not make by deleting its row.
     pub installations: Vec<InstalledApp>,
 }
 
@@ -1087,9 +1089,29 @@ where
         let share_keys = AccountEventStore::minted_by(&self.pool, &sessions)
             .await
             .map_err(|err| failed(&err))?;
-        let installations = <D::Bots as ConnettoBotSchema>::installations_of(&mut conn, *user)
+        let mut person = Principal::unidentified(sessions[0]);
+        person
+            .accept(Subject::Identity(VerifiedSession {
+                context: Some(AuthContext::new(*user)),
+                acting_app: None,
+                session_id: sessions[0],
+                bot_list: None,
+                verified_email: None,
+            }))
+            .expect("an unidentified principal takes one identity");
+        // Core's policies read core's settings and roles, whatever the
+        // deployment renames.
+        let binding = CallerBinding::of(
+            &person,
+            &BindingSettings::default().with_kind_roles(KindRoles::defaults().clone()),
+        );
+        let installations = conn
+            .transaction(async move |conn| {
+                binding.apply(conn).await?;
+                <D::Bots as ConnettoBotSchema>::installations_of(conn).await
+            })
             .await
-            .map_err(|err| failed(&err))?;
+            .map_err(|err: diesel::result::Error| failed(&err))?;
         Ok(Ended {
             sessions,
             share_keys,
@@ -3188,7 +3210,7 @@ mod tests {
     }
 
     /// The deployment's tables in the order a deployment writes them, where
-    /// connetto's registry tables sort ahead of `items` in a catalog.
+    /// core's tables sort ahead of `items` in a catalog.
     const NUMBERED: &str = "-- connetto:major 1\nCREATE TABLE items (id INT PRIMARY KEY, \
                             team INT); CREATE TABLE crew_members (team INT, member TEXT);";
 
@@ -3242,15 +3264,15 @@ mod tests {
         assert_eq!(names(&served, mapped), names(&declared, every));
     }
 
-    /// A live database without the registry tables cannot serve the
-    /// artifact, so startup refuses and names a missing one.
+    /// A live database without core's tables cannot serve the artifact, so
+    /// startup refuses and names a missing one.
     #[test]
-    fn a_catalog_without_the_registry_refuses_startup() {
+    fn a_catalog_without_the_core_refuses_startup() {
         let declared = connetto_test_harness::catalog(&crate::schema::engine_ddl(NUMBERED));
         let served = connetto_test_harness::catalog(NUMBERED);
         let refused = guard_catalog(declared, served)
             .err()
-            .expect("a database without the registry tables is refused");
+            .expect("a database without core's tables is refused");
         assert!(
             matches!(&refused, BuildError::CatalogMismatch { table } if table == "account_events"),
             "{refused}"

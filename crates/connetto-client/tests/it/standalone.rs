@@ -10,7 +10,7 @@ use connetto_client::{
     CoreClient, LiveGroups, LiveQuery, LiveRows, LiveValue, Snapshot, StandaloneRefusal,
     SyncSchema, SyncStatus,
 };
-use connetto_core::auth::CapabilitySubject;
+use connetto_core::auth::{ActingApp, CapabilitySubject, NamespacedId};
 use connetto_core::bots::{BotList, Verb};
 use diesel::prelude::*;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable, Value};
@@ -75,7 +75,10 @@ CREATE POLICY fields_update ON fields
 CREATE FUNCTION refuse_held_field() RETURNS TRIGGER AS $$
 BEGIN
     IF OLD.editor_id IS NOT NULL
-        AND OLD.editor_id <> NULLIF(current_setting('app.user_id', true), '')::uuid THEN
+        AND OLD.editor_id <> COALESCE(
+            NULLIF(current_setting('app.user_id', true), '')::uuid,
+            NULLIF(current_setting('app.installation_id', true), '')::uuid
+        ) THEN
         RAISE EXCEPTION 'field % is held by %', OLD.id, OLD.editor_id;
     END IF;
     RETURN NEW;
@@ -87,7 +90,10 @@ CREATE TRIGGER fields_held BEFORE UPDATE ON fields
 
 CREATE FUNCTION stamp_field_editor() RETURNS TRIGGER AS $$
 BEGIN
-    NEW.editor_id := NULLIF(current_setting('app.user_id', true), '')::uuid;
+    NEW.editor_id := COALESCE(
+        NULLIF(current_setting('app.user_id', true), '')::uuid,
+        NULLIF(current_setting('app.installation_id', true), '')::uuid
+    );
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -101,6 +107,25 @@ const ALICE: &str = "alice";
 const BOB: &str = "bob";
 
 const SEEDED: [(i64, &str, i64); 2] = [(1, "alice", 5), (2, "bob", 7)];
+
+/// The installation the app colleagues act for.
+fn installation() -> ActingApp {
+    let pair = |name: &str| NamespacedId {
+        namespace_id: connetto_test_harness::ids::user("namespace"),
+        id: connetto_test_harness::ids::user(name),
+    };
+    ActingApp::new(pair("app-7"), Some(pair("installation-7")))
+}
+
+/// A list reading and updating each of `tables`.
+fn list(tables: &[&str]) -> BotList {
+    BotList::new(
+        tables
+            .iter()
+            .flat_map(|table| [Verb::Read, Verb::Update].map(|verb| ((*table).to_owned(), verb))),
+    )
+    .expect("a list reading every table it updates")
+}
 
 diesel::table! {
     orders (id) {
@@ -816,10 +841,7 @@ fn insert_memo(connection: &mut SqliteConnection, id: i64) -> diesel::QueryResul
 fn a_colleague_writes_what_its_own_kind_may_write() {
     let mut connection = open_split_grants();
     let person = Colleague::person(&connetto_test_harness::ids::user(BOB));
-    let app = Colleague::app(
-        &connetto_test_harness::ids::user("app-7"),
-        &BotList::new([("memos".to_owned(), Verb::Update)]),
-    );
+    let app = Colleague::app(installation(), &list(&["memos"]));
     connection
         .write_as(&person, |connection| insert_note(connection, 1))
         .expect("a person may write notes");
@@ -871,10 +893,7 @@ fn a_colleague_is_refused_a_table_its_kind_may_not_read() {
             connetto_test_harness::FIXTURE_READER,
         ),
     )));
-    let app = Colleague::app(
-        &connetto_test_harness::ids::user("app-7"),
-        &BotList::new([("notes".to_owned(), Verb::Update)]),
-    );
+    let app = Colleague::app(installation(), &list(&["notes"]));
     let refused = connection.write_as(&app, |connection| insert_note(connection, 1));
     assert!(
         matches!(
@@ -895,10 +914,7 @@ fn a_colleague_is_refused_a_table_its_kind_may_not_read() {
 fn a_colleague_reads_what_its_own_kind_may_read() {
     let mut connection = open_split_grants();
     let person = Colleague::person(&connetto_test_harness::ids::user(BOB));
-    let app = Colleague::app(
-        &connetto_test_harness::ids::user("app-7"),
-        &BotList::new([("memos".to_owned(), Verb::Update)]),
-    );
+    let app = Colleague::app(installation(), &list(&["memos"]));
     let read = |connection: &mut SqliteConnection| {
         tags::table.select(tags::label).load::<String>(connection)
     };
@@ -924,10 +940,7 @@ fn a_colleague_reads_what_its_own_kind_may_read() {
 #[test]
 fn the_replica_kind_judges_again_after_a_colleague_call() {
     let mut connection = open_split_grants();
-    let app = Colleague::app(
-        &connetto_test_harness::ids::user("app-7"),
-        &BotList::new([("memos".to_owned(), Verb::Update)]),
-    );
+    let app = Colleague::app(installation(), &list(&["memos"]));
     connection
         .write_as(&app, |connection| insert_memo(connection, 1))
         .expect("an installation may write memos");
@@ -953,10 +966,7 @@ fn a_colleague_whose_copy_records_nothing_for_its_role_writes_nothing() {
         ),
     ));
     let mut connection = open_empty(schema);
-    let app = Colleague::app(
-        &connetto_test_harness::ids::user("app-7"),
-        &BotList::new([("memos".to_owned(), Verb::Update)]),
-    );
+    let app = Colleague::app(installation(), &list(&["memos"]));
     connection
         .write_as(&app, |connection| insert_memo(connection, 1))
         .expect_err("no refusals judge the installation");
@@ -973,10 +983,7 @@ fn a_colleague_of_a_bundle_naming_no_roles_is_refused_nothing() {
     let mut connection = open_empty(support::bundle(
         "CREATE TABLE notes (id BIGINT PRIMARY KEY);",
     ));
-    let app = Colleague::app(
-        &connetto_test_harness::ids::user("app-7"),
-        &BotList::new([("notes".to_owned(), Verb::Update)]),
-    );
+    let app = Colleague::app(installation(), &list(&["notes"]));
     connection
         .write_as(&app, |connection| insert_note(connection, 1))
         .expect("nothing refuses the installation");
@@ -1007,10 +1014,7 @@ fn a_failure_that_is_no_missing_grant_reaches_the_caller_unchanged() {
 #[test]
 fn an_app_colleague_writes_as_its_installation() {
     let mut connection = open();
-    let app = Colleague::app(
-        &connetto_test_harness::ids::user("app-7"),
-        &BotList::new([("fields".to_owned(), Verb::Update)]),
-    );
+    let app = Colleague::app(installation(), &list(&["fields"]));
     connection
         .write_as(&app, |connection| {
             insert_field(connection, 1)?;
@@ -1021,7 +1025,7 @@ fn an_app_colleague_writes_as_its_installation() {
         field(connection.conn(), 1),
         (
             "the app's text".to_owned(),
-            Some(connetto_test_harness::ids::user("app-7"))
+            installation().installation().map(|pair| pair.id)
         ),
         "the claim trigger stamped the installation as the editor"
     );

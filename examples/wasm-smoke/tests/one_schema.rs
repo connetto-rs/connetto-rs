@@ -15,6 +15,7 @@ use core::time::Duration;
 use connetto_client::{
     ClientBuilder, ClientError, ClientEvent, Colleague, ConnettoConnection, Snapshot, SyncSchema,
 };
+use connetto_core::auth::{ActingApp, NamespacedId};
 use connetto_core::bots::BotList;
 use connetto_core::messages::{
     BulkMessage, ControlMessage, Handshake, HandshakeAck, LivePatch, MutationApplied,
@@ -475,7 +476,11 @@ async fn a_standalone_hub_serves_what_an_app_colleague_and_a_tab_write() {
     let mut tab = attach_to_booted("one-schema-first").await;
     assert_eq!(identifiers(&mut tab), [1, 2], "the seed");
 
-    let app = Colleague::app(&standalone_colleague(), &BotList::new([]));
+    let pair = NamespacedId {
+        namespace_id: standalone_user(),
+        id: standalone_colleague(),
+    };
+    let app = Colleague::app(ActingApp::new(pair, Some(pair)), &BotList::empty());
     session
         .worker
         .write_as(app.clone(), |connection| {

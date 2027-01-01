@@ -207,6 +207,41 @@ impl AccountEventStore {
             .await
     }
 
+    /// Append `operation` about `app` on `connection`, inside the caller's
+    /// transaction, which acts as `account_auditor` already.
+    ///
+    /// # Errors
+    ///
+    /// When the function fails.
+    pub(crate) async fn insert_app_event(
+        connection: &mut AsyncPgConnection,
+        operation: AccountOperation,
+        app: connetto_core::auth::NamespacedId,
+    ) -> diesel::QueryResult<()> {
+        let none = None::<rosetta_uuid::Uuid>;
+        diesel::select(record_account_event(
+            operation,
+            none,
+            none,
+            Some(app.namespace_id),
+            Some(app.id),
+            none,
+            none,
+            none,
+            None::<&str>,
+            none,
+            none,
+            none,
+            none,
+            None::<&str>,
+            None::<&str>,
+            None::<&str>,
+        ))
+        .get_result::<i64>(connection)
+        .await
+        .map(drop)
+    }
+
     /// The share links `sessions` were handed tokens for, in session order.
     ///
     /// # Errors

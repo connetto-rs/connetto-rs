@@ -24,7 +24,7 @@ use crate::artifact::{self, Artifact, Contents, InstalledExtension};
 use crate::{
     Acknowledgements, Documents, ExportOutcome, SchemaError, SyncedDocuments, TierSource,
     TranslatedTier, Translation, assembled, assembled_tier, boundary, copy_options, export_ddl,
-    options, parsed_documents, shared_tables, with_registry, with_tier,
+    options, parsed_documents, shared_tables, with_tier,
 };
 
 /// The database every cluster holds, which the step creates its own from.
@@ -212,7 +212,7 @@ impl<'a> ServerStep<'a> {
             extensions,
             reader_role: documents.reader_role.to_owned(),
             schemas: self.schemas.iter().map(ToString::to_string).collect(),
-            schema_sql: with_registry(documents.schema),
+            schema_sql: documents.schema.to_owned(),
             cap_policies: synced.cap,
             tier_exports,
         };
