@@ -201,6 +201,16 @@ impl PushWaker {
         self.wake_with(session, WakeContent::default()).await
     }
 
+    /// Why a wake of `session` would send nothing now, `None` when it would send.
+    pub(crate) async fn withheld(&self, session: SessionId) -> Result<Option<Wake>, PushError> {
+        Ok(match self.dispatch.store.target(session).await? {
+            None => Some(Wake::Unbound),
+            Some(WakeTarget::Ended) => Some(Wake::Ended),
+            Some(WakeTarget::Foreground) => Some(Wake::Foreground),
+            Some(WakeTarget::Live { .. }) => None,
+        })
+    }
+
     /// [`wake`](Self::wake) with a note telling `content`, and what a pending
     /// wake it replaces told.
     pub(crate) async fn wake_with(

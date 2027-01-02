@@ -101,7 +101,8 @@ pub enum DurableRefusal {
     /// The session is no longer live.
     Expired,
     /// The declaration's name or query, or the read rule its caller reads
-    /// it under, is one the durable engine cannot hold.
+    /// it under, is one the durable engine cannot hold, or its alert is
+    /// [`DurableAlert::Server`] and the deployment makes no text for its name.
     Unsupported,
 }
 

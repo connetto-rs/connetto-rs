@@ -522,6 +522,22 @@ The situations are per owner session. Idle has no window, Open has one with its 
 
 A mark never moves back. A wake replacing a pending one for the same session keeps the names and texts the pending one told. With push off no window opens and no mark is read or written.
 
+A deployment registers, per query name, a function making the alert text from at most 100 rows by default, read under the RLS policies of the query's owner, with a fixed text for when it fails. At the deadline, an owed instance whose alert the server makes contributes as follows.
+
+| Situation | Its part of the note | Its mark |
+|---|---|---|
+| The function answers a text | its name and that text | moves |
+| The function answers an empty text | its name | moves |
+| The function fails or panics, or the rows do not decode | its name and the fixed text | moves |
+| The stored query no longer translates | its name and the fixed text | moves |
+| The read passes its time limit | its name and the fixed text | moves |
+| The connection is lost | nothing is sent, and the window opens again after the read backoff | stays |
+| No function is registered any more | its name | moves |
+| The session has ended or has no binding | nothing is read or sent | moves |
+| The session is in the foreground | nothing is read or sent, and the window opens again for one presence lease | stays |
+
+A declaration asking for a server-made text under a name without a function is refused.
+
 ### Steps
 
 1. Done, the design, agreed as the decisions and inputs above.

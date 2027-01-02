@@ -365,6 +365,10 @@ pub struct OwedWake {
     pub instance: u64,
     /// The declaration's stable name.
     pub name: String,
+    /// The query as the client wrote it.
+    pub query: String,
+    /// The query's binds, as stored.
+    pub binds: serde_json::Value,
     /// What its part of an alert shows.
     pub alert: connetto_core::messages::DurableAlert,
     /// The newest change a wake sent now reflects.
@@ -899,17 +903,29 @@ impl PgDurableStore {
                 .select((
                     unread::instance,
                     instances::name,
+                    instances::query,
+                    instances::binds,
                     instances::alert,
                     unread::commit_lsn,
                     unread::xid,
                 ))
-                .load::<(i64, String, serde_json::Value, i64, i64)>(conn)
+                .load::<(
+                    i64,
+                    String,
+                    String,
+                    serde_json::Value,
+                    serde_json::Value,
+                    i64,
+                    i64,
+                )>(conn)
                 .await?
                 .into_iter()
-                .map(|(instance, name, alert, commit_lsn, xid)| {
+                .map(|(instance, name, query, binds, alert, commit_lsn, xid)| {
                     Ok(OwedWake {
                         instance: unsigned(instance),
                         name,
+                        query,
+                        binds,
                         alert: serde_json::from_value(alert)?,
                         at: boundary_from(commit_lsn, xid),
                     })

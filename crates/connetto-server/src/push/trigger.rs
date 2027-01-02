@@ -1,8 +1,9 @@
 //! Turns the unread changes of waking queries into wakes, one window per owner session.
 
 use super::note::WakeContent;
+use super::text::{AlertTextError, TextMaker};
 use super::{PushError, PushWaker, Wake};
-use crate::durable::{DurableStoreError, PgDurableStore};
+use crate::durable::{DurableStoreError, OwedWake, PgDurableStore};
 use connetto_core::{RetryPolicy, SessionId, messages::DurableAlert};
 use core::time::Duration;
 use std::collections::HashMap;
@@ -40,6 +41,8 @@ enum DeadlineError {
     Store(#[from] DurableStoreError),
     #[error(transparent)]
     Push(#[from] PushError),
+    #[error(transparent)]
+    Text(#[from] AlertTextError),
 }
 
 /// Sends one wake per session for the changes of its waking queries.
@@ -49,6 +52,7 @@ enum DeadlineError {
 pub(crate) struct WakeTrigger {
     store: PgDurableStore,
     waker: PushWaker,
+    texts: TextMaker,
     window: Duration,
     /// How long a foreground mark lasts without renewal.
     lease: Duration,
@@ -60,12 +64,14 @@ impl WakeTrigger {
     pub(crate) fn new(
         store: PgDurableStore,
         waker: PushWaker,
+        texts: TextMaker,
         window: Duration,
         lease: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
             waker,
+            texts,
             window,
             lease,
             retry: RetryPolicy::new(),
@@ -185,18 +191,51 @@ impl WakeTrigger {
             return Ok(None);
         }
         let reflected: Vec<_> = owed.iter().map(|owed| (owed.instance, owed.at)).collect();
-        let mut content = WakeContent::default();
-        for owed in owed {
-            let text = match owed.alert {
-                DurableAlert::Fixed(text) => Some(text),
-                DurableAlert::App | DurableAlert::Server => None,
-            };
-            content.add(owed.name, text);
-        }
-        let wake = self.waker.wake_with(session, content).await?;
+        let reads = owed
+            .iter()
+            .any(|owed| owed.alert == DurableAlert::Server && self.texts.makes(&owed.name));
+        let withheld = if reads {
+            self.waker.withheld(session).await?
+        } else {
+            None
+        };
+        let wake = if let Some(wake) = withheld {
+            wake
+        } else {
+            let content = self.content(session, owed, reads).await?;
+            self.waker.wake_with(session, content).await?
+        };
         if wake != Wake::Foreground {
             self.store.mark_notified(reflected).await?;
         }
         Ok(Some(wake))
+    }
+
+    /// What a wake for `owed` tells, reading the rows of `session`'s queries when `reads`.
+    async fn content(
+        &self,
+        session: SessionId,
+        owed: Vec<OwedWake>,
+        reads: bool,
+    ) -> Result<WakeContent, AlertTextError> {
+        let caller = if reads {
+            self.texts.caller(session).await?
+        } else {
+            None
+        };
+        let mut content = WakeContent::default();
+        for owed in owed {
+            let text = match (owed.alert, &caller) {
+                (DurableAlert::Fixed(text), _) => Some(text),
+                (DurableAlert::Server, Some(caller)) => {
+                    self.texts
+                        .text(caller, &owed.name, &owed.query, owed.binds)
+                        .await?
+                }
+                (DurableAlert::App | DurableAlert::Server, _) => None,
+            };
+            content.add(owed.name, text);
+        }
+        Ok(content)
     }
 }

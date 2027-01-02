@@ -6,9 +6,9 @@ use std::sync::Arc;
 use connetto_core::SessionId;
 use connetto_core::auth::Principal;
 use connetto_core::messages::{
-    ControlMessage, DurableAcknowledge, DurableAnswer, DurableBoundary, DurableChanged,
-    DurableDeclare, DurableEnd, DurableList, DurableListAnswer, DurableListed, DurableOutcome,
-    DurableRefusal, DurableRetired, DurableState, SubscriptionSpec,
+    ControlMessage, DurableAcknowledge, DurableAlert, DurableAnswer, DurableBoundary,
+    DurableChanged, DurableDeclare, DurableEnd, DurableList, DurableListAnswer, DurableListed,
+    DurableOutcome, DurableRefusal, DurableRetired, DurableState, SubscriptionSpec,
 };
 use connetto_core::traits::ContentTicketSigner;
 use subql::backend::Pg18;
@@ -257,6 +257,12 @@ where
             return DurableOutcome::Declared {
                 instance: current.instance,
             };
+        }
+        if declaration.alert == DurableAlert::Server
+            && !self.config.alert_texts.contains_key(&declaration.name)
+        {
+            tracing::debug!(name = %declare.name, "no function makes the text a waking query asks for");
+            return DurableOutcome::Refused(DurableRefusal::Unsupported);
         }
         if live.is_empty() {
             match store.live_count(caller.owner).await {
