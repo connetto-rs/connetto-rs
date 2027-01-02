@@ -45,9 +45,11 @@ where
         else {
             return Ok(());
         };
+        let retry = connetto_core::RetryPolicy::new()
+            .with_max_total_backoff(Some(self.config.write_retry_budget));
         let outcome = self
             .target
-            .settle_suggestion(&state.principal, request, self.config.open_fork_cap)
+            .settle_suggestion(&state.principal, request, self.config.open_fork_cap, &retry)
             .await;
         if matches!(
             outcome,
