@@ -8,10 +8,12 @@ use std::sync::Arc;
 use connetto_schema_sync::public_connetto_retirement_cause::ConnettoRetirementCause;
 use connetto_schema_sync::{
     connetto_durable_failures as failures, connetto_durable_instances as instances,
-    connetto_durable_receipts as receipts, connetto_durable_retirements as retirements,
-    connetto_durable_unread_changes as unread, connetto_oplog_commits as commits,
+    connetto_durable_notified_changes as notified, connetto_durable_receipts as receipts,
+    connetto_durable_retirements as retirements, connetto_durable_unread_changes as unread,
+    connetto_oplog_commits as commits,
 };
 use diesel::prelude::*;
+use diesel::upsert::excluded;
 use diesel::{IntoSql, QueryableByName, sql_query};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
@@ -30,6 +32,24 @@ use crate::authn::provider::BoxFuture;
 use crate::capability::{ServiceRole, act_as};
 use crate::oplog::{Oplog, PgOplog, PgOplogError, write_commit};
 use crate::reexec::{ReadFailure, diesel_failure};
+
+/// Whether no wake has reflected the change of an unread row.
+macro_rules! unreflected {
+    () => {
+        diesel::dsl::not(diesel::dsl::exists(
+            notified::table
+                .filter(notified::major.eq(unread::major))
+                .filter(notified::instance.eq(unread::instance))
+                .filter(
+                    notified::notified_lsn
+                        .gt(unread::commit_lsn)
+                        .or(notified::notified_lsn
+                            .eq(unread::commit_lsn)
+                            .and(notified::notified_xid.ge(unread::xid))),
+                ),
+        ))
+    };
+}
 
 /// The receipt of the engine that durable admission or source progress published last.
 pub type DurableReceipt = DurableCommit<DefaultIds, PgCommitPosition>;
@@ -336,6 +356,19 @@ fn boundary_from(commit_lsn: i64, xid: i64) -> PgCommitPosition {
         PgLsn(unsigned(commit_lsn)),
         PgXid(u32::try_from(xid).unwrap_or(0)),
     )
+}
+
+/// An unread change of a waking query no wake has reflected yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedWake {
+    /// The engine's instance id.
+    pub instance: u64,
+    /// The declaration's stable name.
+    pub name: String,
+    /// What its part of an alert shows.
+    pub alert: connetto_core::messages::DurableAlert,
+    /// The newest change a wake sent now reflects.
+    pub at: PgCommitPosition,
 }
 
 /// The durable engine's storage beside a [`PgOplog`] major.
@@ -810,6 +843,138 @@ impl PgDurableStore {
                 .await
                 .optional()?
                 .map(|(commit_lsn, xid)| boundary_from(commit_lsn, xid)))
+        })
+        .await
+    }
+
+    /// The sessions holding an unread change no wake has reflected.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the read fails.
+    pub async fn owed_owners(&self) -> Result<Vec<SessionId>, DurableStoreError> {
+        let major = self.major;
+        let mut conn = self.connection().await?;
+        conn.transaction::<_, DurableStoreError, _>(async move |conn| {
+            act_as(conn, ServiceRole::Log).await?;
+            Ok(instances::table
+                .filter(instances::major.eq(major))
+                .filter(diesel::dsl::exists(
+                    unread::table
+                        .filter(unread::major.eq(instances::major))
+                        .filter(unread::instance.eq(instances::instance))
+                        .filter(unreflected!()),
+                ))
+                .select(instances::owner)
+                .distinct()
+                .load::<rosetta_uuid::Uuid>(conn)
+                .await?
+                .into_iter()
+                .map(session)
+                .collect())
+        })
+        .await
+    }
+
+    /// The unread changes of `owner`'s instances no wake has reflected, by instance.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the read fails, or a stored alert does not decode.
+    pub async fn owed(&self, owner: SessionId) -> Result<Vec<OwedWake>, DurableStoreError> {
+        let major = self.major;
+        let mut conn = self.connection().await?;
+        conn.transaction::<_, DurableStoreError, _>(async move |conn| {
+            act_as(conn, ServiceRole::Log).await?;
+            unread::table
+                .inner_join(
+                    instances::table.on(instances::major
+                        .eq(unread::major)
+                        .and(instances::instance.eq(unread::instance))),
+                )
+                .filter(unread::major.eq(major))
+                .filter(instances::owner.eq(owner_column(owner)))
+                .filter(unreflected!())
+                .order(unread::instance)
+                .select((
+                    unread::instance,
+                    instances::name,
+                    instances::alert,
+                    unread::commit_lsn,
+                    unread::xid,
+                ))
+                .load::<(i64, String, serde_json::Value, i64, i64)>(conn)
+                .await?
+                .into_iter()
+                .map(|(instance, name, alert, commit_lsn, xid)| {
+                    Ok(OwedWake {
+                        instance: unsigned(instance),
+                        name,
+                        alert: serde_json::from_value(alert)?,
+                        at: boundary_from(commit_lsn, xid),
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Record that a wake reflected each instance's change at its position, never moving a mark back.
+    ///
+    /// An instance without an unread change any more gets no mark.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the write fails.
+    pub async fn mark_notified(
+        &self,
+        reflected: impl IntoIterator<Item = (u64, PgCommitPosition)>,
+    ) -> Result<(), DurableStoreError> {
+        let marks = reflected
+            .into_iter()
+            .map(|(instance, at)| Ok((bigint(instance)?, boundary_parts(at)?)))
+            .collect::<Result<Vec<_>, DurableStoreError>>()?;
+        let major = self.major;
+        let mut conn = self.connection().await?;
+        conn.transaction::<_, DurableStoreError, _>(async move |conn| {
+            act_as(conn, ServiceRole::Log).await?;
+            for (instance, (lsn, xid)) in marks {
+                let mark = unread::table
+                    .filter(unread::major.eq(major))
+                    .filter(unread::instance.eq(instance))
+                    .select((
+                        unread::major,
+                        unread::instance,
+                        lsn.into_sql::<diesel::sql_types::BigInt>(),
+                        xid.into_sql::<diesel::sql_types::BigInt>(),
+                    ))
+                    .for_key_share()
+                    .insert_into(notified::table)
+                    .into_columns((
+                        notified::major,
+                        notified::instance,
+                        notified::notified_lsn,
+                        notified::notified_xid,
+                    ))
+                    .on_conflict((notified::major, notified::instance))
+                    .do_update()
+                    .set((
+                        notified::notified_lsn.eq(excluded(notified::notified_lsn)),
+                        notified::notified_xid.eq(excluded(notified::notified_xid)),
+                    ));
+                // The upsert's condition is not reachable through `QueryDsl`.
+                diesel::query_dsl::methods::FilterDsl::filter(
+                    mark,
+                    notified::notified_lsn
+                        .lt(excluded(notified::notified_lsn))
+                        .or(notified::notified_lsn
+                            .eq(excluded(notified::notified_lsn))
+                            .and(notified::notified_xid.lt(excluded(notified::notified_xid)))),
+                )
+                .execute(conn)
+                .await?;
+            }
+            Ok(())
         })
         .await
     }

@@ -2,11 +2,12 @@
 //! held and dropped as the sender situations of the push wake plan say.
 
 use super::credentials::{MintError, Minted, Minter};
+use super::note::WakeContent;
 use super::{PushConfig, PushError, WakeStore, WakeTarget};
 use connetto_core::{
     SessionId,
     codec::encode_note,
-    messages::push::{PUSH_NOTE_PADDED_LEN, PushNote, Token},
+    messages::push::{PUSH_NOTE_PADDED_LEN, Token},
 };
 use core::future::Future;
 use core::pin::Pin;
@@ -197,6 +198,16 @@ impl PushWaker {
     ///
     /// [`PushError`] when the binding cannot be read.
     pub async fn wake(&self, session: SessionId) -> Result<Wake, PushError> {
+        self.wake_with(session, WakeContent::default()).await
+    }
+
+    /// [`wake`](Self::wake) with a note telling `content`, and what a pending
+    /// wake it replaces told.
+    pub(crate) async fn wake_with(
+        &self,
+        session: SessionId,
+        content: WakeContent,
+    ) -> Result<Wake, PushError> {
         let Some(target) = self.dispatch.store.target(session).await? else {
             return Ok(Wake::Unbound);
         };
@@ -206,15 +217,15 @@ impl PushWaker {
             WakeTarget::Live { token, alerts } => {
                 let parsed: Token =
                     serde_json::from_str(&token).map_err(|error| PushError(error.to_string()))?;
-                Ok(self.dispatch.queue(session, parsed, token, alerts))
+                Ok(self.dispatch.queue(session, parsed, token, alerts, content))
             }
         }
     }
 
     /// Stops every pending wake and credential retry.
     pub(crate) fn close(&self) {
-        for (_, (_, task)) in self.dispatch.pending.lock().drain() {
-            task.abort();
+        for (_, pending) in self.dispatch.pending.lock().drain() {
+            pending.task.abort();
         }
         let authorities = [&self.dispatch.fcm, &self.dispatch.apns, &self.dispatch.wns];
         for authority in authorities.into_iter().flatten() {
@@ -340,10 +351,17 @@ struct Dispatch {
     wns: Option<Arc<Authority>>,
     vapid: Option<super::VapidCredentials>,
     origins: parking_lot::Mutex<HashMap<String, Arc<Authority>>>,
-    pending: parking_lot::Mutex<HashMap<SessionId, (u64, AbortHandle)>>,
+    pending: parking_lot::Mutex<HashMap<SessionId, Pending>>,
     generation: AtomicU64,
     settled: Notify,
     unconfigured: [AtomicBool; 4],
+}
+
+/// A wake its provider has not settled.
+struct Pending {
+    generation: u64,
+    task: AbortHandle,
+    content: WakeContent,
 }
 
 /// One binding's wake, as read when it was asked for.
@@ -355,6 +373,7 @@ struct Delivery {
     transport: Transport,
     authority: Arc<Authority>,
     deadline: Instant,
+    content: WakeContent,
 }
 
 /// How a delivery ends or continues after one step.
@@ -370,6 +389,7 @@ impl Dispatch {
         token: Token,
         stored: String,
         alerts: bool,
+        mut content: WakeContent,
     ) -> Wake {
         let Some(transport) = Transport::of(&token) else {
             return Wake::Unconfigured;
@@ -395,6 +415,12 @@ impl Dispatch {
             }
             return Wake::Unconfigured;
         };
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        let mut pending = self.pending.lock();
+        if let Some(replaced) = pending.remove(&session) {
+            replaced.task.abort();
+            content.merge(replaced.content);
+        }
         let delivery = Delivery {
             session,
             token,
@@ -403,17 +429,21 @@ impl Dispatch {
             transport,
             authority,
             deadline: Instant::now() + self.ttl,
+            content: content.clone(),
         };
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
         let dispatch = Arc::clone(self);
-        let mut pending = self.pending.lock();
         let task = tokio::spawn(async move {
             dispatch.deliver(delivery).await;
             dispatch.finish(session, generation);
         });
-        if let Some((_, replaced)) = pending.insert(session, (generation, task.abort_handle())) {
-            replaced.abort();
-        }
+        pending.insert(
+            session,
+            Pending {
+                generation,
+                task: task.abort_handle(),
+                content,
+            },
+        );
         Wake::Queued
     }
 
@@ -442,7 +472,7 @@ impl Dispatch {
         let mut pending = self.pending.lock();
         if pending
             .get(&session)
-            .is_some_and(|(current, _)| *current == generation)
+            .is_some_and(|current| current.generation == generation)
         {
             pending.remove(&session);
         }
@@ -455,7 +485,7 @@ impl Dispatch {
             self.forget(&delivery).await;
             return;
         }
-        let sealed = match encode_note(&PushNote::default()) {
+        let sealed = match encode_note(&delivery.content.note()) {
             Ok(note) => {
                 match pushups_sender::encrypt_padded(&delivery.token, &note, PUSH_NOTE_PADDED_LEN) {
                     Ok(sealed) => Some(sealed),
@@ -1172,6 +1202,25 @@ mod tests {
         assert_eq!(pushes.len(), 2);
         assert!(pushes[1].at - pushes[0].at >= HOLD);
         assert!(store.bound(session(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_replacing_a_pending_one_keeps_what_it_told() {
+        let http = provider(|_| Ok(answer(429, &[("retry-after", "120")], "")));
+        let store = FakeStore::with(session(1), live(&web_push_token("a", None), true));
+        let waker = waker(&config(), store, http);
+        let mut both = WakeContent::default();
+        for name in ["first", "second"] {
+            let mut content = WakeContent::default();
+            content.add(name.to_owned(), None);
+            both.merge(content.clone());
+            waker
+                .wake_with(session(1), content)
+                .await
+                .expect("the store answers");
+        }
+        assert_eq!(waker.dispatch.pending.lock()[&session(1)].content, both);
+        waker.close();
     }
 
     #[tokio::test(start_paused = true)]

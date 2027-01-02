@@ -501,6 +501,27 @@ The situations are the tab's, as the hub sees it. Handshaking (connected, no ack
 
 A tab receiving `TabDeclaration` adds or updates one entry, or drops it on `Released`, and raises `ClientEvent::Declaration`. Only a release removes a declaration, and the locked gate answers every release `Locked`, so a tab's list never holds one the unlock leaves unstated. `TabDeclarationConflict` raises `ClientEvent::DeclarationConflict` on the tab, which does not retry (design decision 8).
 
+#### A change wakes its owner, every event against every situation
+
+The situations are per owner session. Idle has no window, Open has one with its deadline, and Sending is between the deadline and the stored mark. `connetto_durable_notified_changes` holds the position of each unread change a wake has reflected, and a session is owed a wake for each unread change past its mark.
+
+| Event | Idle | Open | Sending |
+|---|---|---|---|
+| A commit's receipt persisted with a changed instance | a window opens, its deadline one window away | the deadline stays | another window opens |
+| The owners of a commit's changes cannot be read, or a fold restored a receipt another engine published | every session owed a wake gets a window | the deadline stays | another window opens |
+| A fold answered `Duplicate` | nothing | nothing | nothing |
+| An acknowledgement or a retirement of an instance | nothing | the deadline leaves the instance out | its mark is not written |
+| The deadline passes with nothing owed | not reachable | the window closes with no wake | not reachable |
+| The deadline passes | not reachable | the owed instances read from the store and one note handed to `PushWaker` | not reachable |
+| The session is in the foreground | not reachable | not reachable | no mark moves, and the window opens again for one presence lease |
+| The foreground ends | nothing | a window the foreground held starts again at its full length | nothing |
+| The wake is queued, or the session has no usable binding | not reachable | not reachable | each mark moves to the change the note reflects |
+| The wake or the mark fails | not reachable | not reachable | the window opens again after the read backoff |
+| The durable engine settles | every session owed a wake gets a window | the deadline stays | another window opens |
+| The server stops | nothing | the window is lost, its changes still owed in the store | the same, and a queued wake may go out twice |
+
+A mark never moves back. A wake replacing a pending one for the same session keeps the names and texts the pending one told. With push off no window opens and no mark is read or written.
+
 ### Steps
 
 1. Done, the design, agreed as the decisions and inputs above.

@@ -44,15 +44,20 @@ async fn served(fixture: &Fixture, enabled: bool) -> Served {
     .await
 }
 
+/// Drop the push bindings of earlier tests, creating the table anew when `push` is on.
+pub(super) async fn provision_bindings(pool: &Pool<AsyncPgConnection>, push: bool) {
+    exec(pool, "DROP TABLE IF EXISTS connetto_push_bindings").await;
+    if push {
+        exec(pool, "CREATE TABLE connetto_push_bindings (session_id UUID PRIMARY KEY, user_id UUID, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL, alerts BOOLEAN NOT NULL, anonymous_until TIMESTAMPTZ, foreground_until TIMESTAMPTZ, foreground_by UUID, bound_at TIMESTAMPTZ NOT NULL, CHECK ((user_id IS NULL) = (anonymous_until IS NOT NULL)))").await;
+    }
+}
+
 /// A served deployment with push turned on by `config`, or off without it.
 pub(super) async fn served_with(fixture: &Fixture, config: Option<PushConfig>) -> Served {
     let pool = admin_pool(fixture).await;
     reset_fixture(&pool, fixture).await;
     fixture.provision_auth_tables().await;
-    exec(&pool, "DROP TABLE IF EXISTS connetto_push_bindings").await;
-    if config.is_some() {
-        exec(&pool, "CREATE TABLE connetto_push_bindings (session_id UUID PRIMARY KEY, user_id UUID, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL, alerts BOOLEAN NOT NULL, anonymous_until TIMESTAMPTZ, foreground_until TIMESTAMPTZ, foreground_by UUID, bound_at TIMESTAMPTZ NOT NULL, CHECK ((user_id IS NULL) = (anonymous_until IS NOT NULL)))").await;
-    }
+    provision_bindings(&pool, config.is_some()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let port = listener.local_addr().expect("address").port();
     let (builder, provider, keys) = builder_over(fixture, port).await;

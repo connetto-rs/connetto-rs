@@ -38,6 +38,8 @@ A deployment holds state in three places. Its Postgres cluster, the stores besid
 
 `with_fcm`, `with_apns`, `with_web_push` and `with_wns` give `PushConfig` each provider's credentials, and a binding on a transport without them gets no wake. `ServerHandle::push_waker` returns the `PushWaker` whose `wake(session)` sends one wake, living `with_ttl` long, a day by default. A provider that refuses the credentials is held and asked again each hour, and the wakes waiting on it are sent once it accepts.
 
+A change of a waking query wakes its owner's session by itself. The changes of `with_wake_window`, a second by default, gather into one push from the first of them, whose sealed note names the changed queries and carries their fixed texts. A session in the foreground gets the push once its foreground ends, unless it acknowledged the change first. `connetto_durable_notified_changes`, in connetto-schema's layer, records what each push reflected, so a server that stopped before sending does so after its next start.
+
 A Postgres backup restores every file manifest and no chunk bytes, as [18-file-handling.md](18-file-handling.md#server-storage) states, so the chunk store is backed up separately, and the next section shows what happens where the two disagree.
 
 ## What a restore does to connected clients

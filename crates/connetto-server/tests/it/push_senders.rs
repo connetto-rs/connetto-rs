@@ -35,11 +35,11 @@ const SEALED_LEN: usize = 86 + 2048 + 1 + 16;
 
 /// One request a provider double received.
 #[derive(Debug, Clone)]
-struct Received {
+pub(super) struct Received {
     version: Version,
-    path: String,
+    pub(super) path: String,
     headers: HeaderMap,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 impl Received {
@@ -66,9 +66,9 @@ type Answerer = Arc<dyn Fn(&str) -> (StatusCode, String) + Send + Sync>;
 type Log = Arc<parking_lot::Mutex<Vec<Received>>>;
 
 /// A provider served on a local port, answering each path through `answer`.
-struct Double {
-    base: String,
-    received: Log,
+pub(super) struct Double {
+    pub(super) base: String,
+    pub(super) received: Log,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -79,7 +79,9 @@ impl Drop for Double {
 }
 
 impl Double {
-    async fn new(answer: impl Fn(&str) -> (StatusCode, String) + Send + Sync + 'static) -> Self {
+    pub(super) async fn new(
+        answer: impl Fn(&str) -> (StatusCode, String) + Send + Sync + 'static,
+    ) -> Self {
         let received = Log::default();
         let answerer: Answerer = Arc::new(answer);
         let router = axum::Router::new()
@@ -98,7 +100,7 @@ impl Double {
     }
 
     /// The first `count` requests, waiting ten seconds at most for them.
-    async fn arrived(&self, count: usize) -> Vec<Received> {
+    pub(super) async fn arrived(&self, count: usize) -> Vec<Received> {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 {
@@ -135,7 +137,7 @@ async fn record(
     answered
 }
 
-fn p256_pem() -> Vec<u8> {
+pub(super) fn p256_pem() -> Vec<u8> {
     let document = EcdsaKeyPair::generate_pkcs8(
         &ECDSA_P256_SHA256_FIXED_SIGNING,
         &ring::rand::SystemRandom::new(),

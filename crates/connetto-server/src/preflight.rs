@@ -145,7 +145,7 @@ pub enum Artifact<'a> {
     },
 }
 
-const MAJOR_PARTITIONED: [&str; 10] = [
+const MAJOR_PARTITIONED: [&str; 11] = [
     "connetto_oplog_entries",
     "connetto_oplog_commits",
     "connetto_oplog_xids",
@@ -155,6 +155,7 @@ const MAJOR_PARTITIONED: [&str; 10] = [
     "connetto_durable_instances",
     "connetto_durable_retirements",
     "connetto_durable_unread_changes",
+    "connetto_durable_notified_changes",
     "connetto_durable_failures",
 ];
 

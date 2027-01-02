@@ -872,6 +872,7 @@ where
             sweep.stop();
         }
         self.writer_sweep.stop();
+        self.manager.close_wakes();
         if let Some(push) = &self.push {
             push.close();
         }
@@ -2115,6 +2116,14 @@ where
             (manager, write_side.boot_rules)
         };
         let owners: Arc<dyn crate::durable::DurableOwners> = service.clone();
+        if let Some((config, waker)) = &push {
+            manager.install_wakes(crate::push::WakeTrigger::new(
+                crate::durable::PgDurableStore::new(pool.clone(), major.get()),
+                waker.clone(),
+                config.wake_window(),
+                config.presence_lease(),
+            ));
+        }
         // The manager was built a moment ago, so nothing installed one before.
         let _ = manager.install_durable(
             crate::durable::DurableHost::new(
@@ -2400,7 +2409,7 @@ fn install_device_identity<D: ConnettoSchema>(
 }
 
 /// What the log service writes of the reconnect log's and the durable engine's tables.
-const LOG_ACCESS: [Artifact<'static>; 10] = [
+const LOG_ACCESS: [Artifact<'static>; 11] = [
     Artifact::ServiceAccess {
         role: crate::capability::ServiceRole::Log.name(),
         table: "connetto_oplog_entries",
@@ -2499,6 +2508,13 @@ const LOG_ACCESS: [Artifact<'static>; 10] = [
         insert: &["major", "instance", "commit_lsn", "xid"],
         update: &["commit_lsn", "xid"],
         delete: true,
+    },
+    Artifact::ServiceAccess {
+        role: crate::capability::ServiceRole::Log.name(),
+        table: "connetto_durable_notified_changes",
+        insert: &["major", "instance", "notified_lsn", "notified_xid"],
+        update: &["notified_lsn", "notified_xid"],
+        delete: false,
     },
     Artifact::ServiceAccess {
         role: crate::capability::ServiceRole::Log.name(),
