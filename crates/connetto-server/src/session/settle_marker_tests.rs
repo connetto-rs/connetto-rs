@@ -205,6 +205,40 @@ async fn a_patchless_commit_settles_after_earlier_credit_blocked_patches() {
     assert_eq!(outbound.queue.queued.load(Ordering::Acquire), 0);
 }
 
+/// A change whose owners the store cannot name is told to nobody, and the connection stays open.
+#[tokio::test]
+async fn a_change_whose_owners_cannot_be_read_is_told_to_nobody() {
+    let manager = manager().await;
+    let (outbound, mut receiver) = outbound_channel(4096);
+    manager.sessions.lock().await.insert(
+        SessionId::from_token_hash("attached"),
+        LiveSession {
+            connection_num: 1,
+            tx: outbound.clone(),
+            user: None,
+            links: BTreeSet::new(),
+        },
+    );
+    let unreachable = Pool::builder()
+        .max_size(1)
+        .connection_timeout(Duration::from_millis(50))
+        .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+            "postgres://nobody@127.0.0.1:9/none",
+        ))
+        .await
+        .expect("pool");
+    waking::tell_changed(
+        &crate::durable::PgDurableStore::new(unreachable, 1),
+        &manager.sessions,
+        [(7, PgCommitPosition::at_commit(subql::PgLsn(700), PgXid(9)))].into(),
+    )
+    .await;
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
 /// A waking query's change waits behind the rows the client's credits hold back, and leaves the send budget once sent.
 #[tokio::test]
 async fn a_waking_change_follows_credit_blocked_rows() {
