@@ -13,11 +13,16 @@ use diesel_async::{
 use crate::Fixture;
 use crate::invitations::{InvitationServer, Login};
 
-/// The fixture's tables and the migration connetto-schema generates for them.
+/// The fixture's tables and the two documents connetto-schema generates for them.
 const SCHEMA: &str = concat!(
     include_str!(concat!(env!("OUT_DIR"), "/recipes.sql")),
     "\n",
     include_str!(concat!(env!("OUT_DIR"), "/recipes_generated.sql")),
+    "\n",
+    include_str!(concat!(
+        env!("OUT_DIR"),
+        "/recipes_generated_server_only.sql"
+    )),
 );
 
 /// The functions connetto-schema's own tests seed the core with.

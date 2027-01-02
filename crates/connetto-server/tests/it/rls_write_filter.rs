@@ -53,8 +53,8 @@ pub(crate) async fn setup(fixture: &Fixture) -> Pool<AsyncPgConnection> {
             "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
             "CREATE POLICY notes_p ON notes USING ( \
                owner = current_setting('app.user_id', true) \
-               OR owner IN (SELECT id::text FROM authz.residual_read_resources('writer', true) \
-                 WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid))",
+               OR EXISTS (SELECT 1 FROM authz.residual_writer_resources reached \
+                 WHERE reached.namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid AND reached.id::text = notes.owner))",
             "GRANT anon, authenticated TO app_writer",
             "GRANT USAGE ON SCHEMA public TO app_writer",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO app_writer, anon, authenticated",

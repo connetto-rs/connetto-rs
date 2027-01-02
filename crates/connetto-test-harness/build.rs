@@ -28,6 +28,10 @@ fn main() {
     for (name, document) in [
         ("recipes.sql", "roots/fixture/up.sql"),
         ("recipes_generated.sql", "roots/fixture/generated.sql"),
+        (
+            "recipes_generated_server_only.sql",
+            "roots/fixture/generated_server_only.sql",
+        ),
         ("schema_test_functions.sql", "tests/fixture.sql"),
     ] {
         std::fs::copy(roots.join(document), out.join(name))

@@ -26,7 +26,8 @@ CREATE POLICY photos_resource_live ON photos AS RESTRICTIVE USING (
 CREATE POLICY photos_read ON photos FOR SELECT USING (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid
   OR (organization_namespace_id, organization_id) IN (SELECT * FROM authz.organization_resources_with('ownable', 'reader'))
-  OR (namespace_id, id) IN (SELECT * FROM authz.residual_read_resources('reader', true))
+  OR EXISTS (SELECT 1 FROM authz.residual_reader_resources reached
+    WHERE reached.namespace_id = photos.namespace_id AND reached.id = photos.id)
 );
 CREATE POLICY photos_insert ON photos FOR INSERT TO authenticated WITH CHECK (
   owner_id = NULLIF(current_setting('app.user_id', true), '')::uuid

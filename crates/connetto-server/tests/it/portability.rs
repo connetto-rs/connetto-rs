@@ -91,8 +91,8 @@ const POLICIES: &str = "ALTER TABLE records ENABLE ROW LEVEL SECURITY;\n\
      CREATE POLICY records_p ON records USING (\
          owner = current_setting('app.user_id', true) \
          OR owner = NULLIF(current_setting('app.verified_email', true), '') \
-         OR owner IN (SELECT id::text FROM authz.residual_read_resources('reader', true) \
-             WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid));\n\
+         OR EXISTS (SELECT 1 FROM authz.residual_reader_resources reached \
+             WHERE reached.namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid AND reached.id::text = records.owner));\n\
      ALTER TABLE mod_notes ENABLE ROW LEVEL SECURITY;\n\
      CREATE POLICY notes_p ON mod_notes USING (\
          about = current_setting('app.user_id', true) AND kind = 'visible');\n\
