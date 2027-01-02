@@ -63,8 +63,8 @@ async fn manager_for(
             "GRANT SELECT ON notes TO rebootstrap_reader, anon, authenticated",
             "GRANT anon, authenticated TO rebootstrap_reader",
             "CREATE POLICY notes_p ON notes USING \
-             (owner IN (SELECT id::text FROM authz.residual_read_resources('reader', true) \
-             WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid))",
+             (EXISTS (SELECT 1 FROM authz.residual_reader_resources reached \
+             WHERE reached.namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid AND reached.id::text = notes.owner))",
         ])
         .await;
     let shares = ShareFixture::new(connetto_test_harness::ids::user("share-owner"));

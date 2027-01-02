@@ -522,7 +522,7 @@ dependencies = [
 [[package]]
 name = "connetto-schema"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#c8fbed2f9912e737c6014dd336eb1d6ee4b69d5a"
+source = "git+https://github.com/connetto-rs/connetto-schema?branch=main#9f1cd0410040881383c0b66944f1b4f216e2741b"
 dependencies = [
  "diesel",
  "diesel-builders",
@@ -2397,7 +2397,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#90a521f7db60c4cfaaad89e86a0a35a147aa9afc"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#37e43522d40cd221aaad7b310f1f23cc0372f858"
 dependencies = [
  "pg2sqlite-runtime",
  "recursive",
@@ -2414,7 +2414,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#90a521f7db60c4cfaaad89e86a0a35a147aa9afc"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#37e43522d40cd221aaad7b310f1f23cc0372f858"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -3380,7 +3380,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#5d26da9238d6aed0ca057b9443caafe11bc24428"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#fd5dcc33bc7411bc54fba69efd49f1be2640fabf"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3456,7 +3456,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2a7cdba023a440f6b27c49167e842fae1037044a"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#7a9ef87bbcd9ec158a9c5ceb178be388598f3b74"
 dependencies = [
  "log",
  "recursive",
@@ -3480,7 +3480,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#59a1a8a1c423f4bc72084ddfa6834101afeeb285"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#82ab36a0acd071d90e100d9f2f92be132e011522"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3526,7 +3526,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2a7cdba023a440f6b27c49167e842fae1037044a"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#7a9ef87bbcd9ec158a9c5ceb178be388598f3b74"
 dependencies = [
  "proc-macro2",
  "quote",

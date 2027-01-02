@@ -49,7 +49,7 @@ type Manager = SessionManager<PgSnapshotSource, RosterAuth, ConnettoDefaults, Pg
 /// The policy every identity-only case installs.
 const OWNER_IS_CALLER: &str = "owner = current_setting('app.user_id', true)";
 
-const OWNER_IS_CALLER_OR_SUBJECT: &str = "owner = current_setting('app.user_id', true) OR owner IN (SELECT id::text FROM authz.residual_read_resources('reader', true) WHERE namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid)";
+const OWNER_IS_CALLER_OR_SUBJECT: &str = "owner = current_setting('app.user_id', true) OR EXISTS (SELECT 1 FROM authz.residual_reader_resources reached WHERE reached.namespace_id = 'a18f0000-0000-4000-8000-000000000000'::uuid AND reached.id::text = notes.owner)";
 
 diesel::table! {
     notes (id) {
