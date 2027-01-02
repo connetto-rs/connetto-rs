@@ -675,6 +675,41 @@ impl PgDurableStore {
         .await
     }
 
+    /// The live instances among `instances`, each with its owner.
+    ///
+    /// # Errors
+    ///
+    /// [`DurableStoreError`] when the pool or the read fails.
+    pub async fn owners(
+        &self,
+        instances: impl IntoIterator<Item = u64>,
+    ) -> Result<Vec<(u64, SessionId)>, DurableStoreError> {
+        let wanted = instances
+            .into_iter()
+            .map(bigint)
+            .collect::<Result<Vec<_>, _>>()?;
+        let major = self.major;
+        let mut conn = self.connection().await?;
+        conn.transaction::<_, DurableStoreError, _>(async move |conn| {
+            act_as(conn, ServiceRole::Log).await?;
+            Ok(instances::table
+                .filter(instances::major.eq(major))
+                .filter(instances::instance.eq_any(wanted))
+                .filter(diesel::dsl::not(diesel::dsl::exists(
+                    retirements::table
+                        .filter(retirements::major.eq(instances::major))
+                        .filter(retirements::instance.eq(instances::instance)),
+                )))
+                .select((instances::instance, instances::owner))
+                .load::<(i64, rosetta_uuid::Uuid)>(conn)
+                .await?
+                .into_iter()
+                .map(|(instance, owner)| (unsigned(instance), session(owner)))
+                .collect())
+        })
+        .await
+    }
+
     /// The live instances whose query reads one of `tables`, each with its owner.
     ///
     /// # Errors
@@ -1275,6 +1310,8 @@ pub struct DurableHost {
     generation: u64,
     /// The instances a settle or a replacement retired with their owners and cause, until [`Self::take_retired`] hands them on.
     retired: Vec<(u64, SessionId, Retirement)>,
+    /// The instances the last folds changed with their newest change, until [`Self::take_changed`] hands them on.
+    changed: BTreeMap<u64, PgCommitPosition>,
     /// The tables whose RLS policies changed since the ones the published engine judges by, by the names the catalog stores.
     edited: BTreeSet<String>,
 }
@@ -1312,6 +1349,7 @@ impl DurableHost {
             instance_limit: DEFAULT_INSTANCE_LIMIT,
             generation: 0,
             retired: Vec::new(),
+            changed: BTreeMap::new(),
             edited: BTreeSet::new(),
         }
     }
@@ -1375,6 +1413,11 @@ impl DurableHost {
     /// Hand on the instances a settle or a replacement retired since the last call, each with its owner and cause, so their owners can be told.
     pub fn take_retired(&mut self) -> Vec<(u64, SessionId, Retirement)> {
         core::mem::take(&mut self.retired)
+    }
+
+    /// Hand on the instances the folds since the last call changed, each with its newest change, so their owners can be told.
+    pub fn take_changed(&mut self) -> BTreeMap<u64, PgCommitPosition> {
+        core::mem::take(&mut self.changed)
     }
 
     /// Hold `event`, a row event the live dispatch handled, for the commit that closes its transaction.
@@ -1897,6 +1940,12 @@ impl DurableHost {
                 Err(error) => return Err(error.into()),
             }
         }
+        self.changed.extend(
+            receipt
+                .changed
+                .iter()
+                .map(|change| (change.instance, change.at)),
+        );
         let Ok(()) = prepared.persist(|_| Ok::<_, core::convert::Infallible>(()));
         Ok(Fold::Published)
     }

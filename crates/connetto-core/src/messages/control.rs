@@ -95,7 +95,7 @@ use super::{
         CourierNoticeAck, CourierRange,
     },
     durable::{
-        DurableAcknowledge, DurableAnswer, DurableDeclare, DurableEnd, DurableList,
+        DurableAcknowledge, DurableAnswer, DurableChanged, DurableDeclare, DurableEnd, DurableList,
         DurableListAnswer, DurableRetired, TabDeclaration, TabDeclarationConflict, TabDeclare,
         TabDeclareAnswer, TabRelease,
     },
@@ -303,6 +303,8 @@ pub enum ControlMessage {
     DurableListAnswer(DurableListAnswer),
     /// Server tells the session an instance of its retired.
     DurableRetired(DurableRetired),
+    /// Server tells the session an instance of its changed.
+    DurableChanged(DurableChanged),
     /// Client acknowledges an instance's changes through a boundary.
     DurableAcknowledge(DurableAcknowledge),
 

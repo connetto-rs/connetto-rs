@@ -1887,6 +1887,8 @@ enum Outbound {
         owner: RowOwner,
     },
     WritesSettled(connetto_core::messages::WritesSettled),
+    /// A change of one of the session's waking queries (R101).
+    DurableChanged(connetto_core::messages::DurableChanged),
     /// An aggregate value update (control plane, never credit-gated) for the
     /// computed subscription `owner`.
     Aggregate {
@@ -1977,12 +1979,30 @@ async fn send_settled<T: Transport>(
     state: &mut SessionState,
     marker: connetto_core::messages::WritesSettled,
 ) -> Result<(), SessionError> {
+    send_behind_rows(transport, state, Deliverable::WritesSettled(marker)).await
+}
+
+/// Hand a waking query's change to the client behind the patches its credits hold back.
+async fn send_changed<T: Transport>(
+    transport: &mut T,
+    state: &mut SessionState,
+    changed: connetto_core::messages::DurableChanged,
+) -> Result<(), SessionError> {
+    send_behind_rows(transport, state, Deliverable::DurableChanged(changed)).await
+}
+
+/// Hand `deliverable` to the client behind the patches its credits hold back.
+async fn send_behind_rows<T: Transport>(
+    transport: &mut T,
+    state: &mut SessionState,
+    deliverable: Deliverable,
+) -> Result<(), SessionError> {
     enqueue_and_flush(
         transport,
         &mut state.credits,
         &mut state.pending,
         &state.outbound.queue,
-        Deliverable::WritesSettled(marker),
+        deliverable,
     )
     .await
     .map_err(transport_err)
@@ -2174,7 +2194,7 @@ impl Outbound {
                 .saturating_add(len_bytes(sub_id.len()))
                 .saturating_add(len_bytes(detail.len())),
             Self::Fatal(_) | Self::Drop => 0,
-            Self::RefreshShareLink(_) => OUTBOUND_ITEM_BYTES,
+            Self::RefreshShareLink(_) | Self::DurableChanged(_) => OUTBOUND_ITEM_BYTES,
             // Rare and of any shape, so it is measured by its encoding.
             Self::Control(msg) => OUTBOUND_ITEM_BYTES.saturating_add(
                 connetto_core::codec::encode_control(msg).map_or(0, |frame| len_bytes(frame.len())),
@@ -2191,7 +2211,10 @@ impl Outbound {
     /// The bytes released once the run loop has handled this item. A live patch is released later, when it leaves the credit queue for the socket.
     fn released_when_handled(&self) -> u64 {
         match self {
-            Self::Live { .. } | Self::SnapshotLive { .. } | Self::WritesSettled(_) => 0,
+            Self::Live { .. }
+            | Self::SnapshotLive { .. }
+            | Self::WritesSettled(_)
+            | Self::DurableChanged(_) => 0,
             other => other.budgeted(),
         }
     }
@@ -2360,6 +2383,8 @@ enum Deliverable {
     /// The frame closing a snapshot. Ordered, never charged.
     SnapshotComplete(SnapshotEnd),
     WritesSettled(connetto_core::messages::WritesSettled),
+    /// A waking query's change, behind the rows that changed it.
+    DurableChanged(connetto_core::messages::DurableChanged),
 }
 
 impl Deliverable {
@@ -2376,7 +2401,8 @@ impl Deliverable {
             }
             Self::Rows(BulkMessage::SnapshotPatch(patch)) => Some(&patch.sub_id),
             Self::Rows(BulkMessage::MutationPatch(_) | BulkMessage::CourierBody(_))
-            | Self::WritesSettled(_) => None,
+            | Self::WritesSettled(_)
+            | Self::DurableChanged(_) => None,
             Self::SnapshotComplete(end) => Some(&end.sub_id),
         }
     }
@@ -6420,6 +6446,15 @@ where
                 "the durable engine could not fold a commit, so every waking query was retired"
             );
         }
+        let (changed, store) = {
+            let mut host = durable.lock().await;
+            let changed = host.take_changed();
+            if changed.is_empty() {
+                return Ok(());
+            }
+            (changed, host.store().clone())
+        };
+        waking::tell_changed(&store, &self.sessions, changed).await;
         Ok(())
     }
 
@@ -8136,6 +8171,7 @@ where
     ) -> Result<bool, SessionError> {
         match outbound {
             Outbound::WritesSettled(marker) => send_settled(transport, state, marker).await?,
+            Outbound::DurableChanged(changed) => send_changed(transport, state, changed).await?,
             Outbound::RefreshShareLink(link) => self.refresh_held_link(state, link).await?,
             Outbound::Live {
                 patch,
@@ -14197,6 +14233,12 @@ async fn flush<T: Transport>(
                     .send_control(ControlMessage::WritesSettled(marker))
                     .await?;
                 queue.release(bytes);
+            }
+            Deliverable::DurableChanged(changed) => {
+                transport
+                    .send_control(ControlMessage::DurableChanged(changed))
+                    .await?;
+                queue.release(OUTBOUND_ITEM_BYTES);
             }
             Deliverable::Rows(msg) => {
                 transport.send_bulk(msg).await?;

@@ -1,14 +1,14 @@
 //! The waking declarations a connection keeps at the server (R101).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use connetto_core::SessionId;
 use connetto_core::auth::Principal;
 use connetto_core::messages::{
-    ControlMessage, DurableAcknowledge, DurableAnswer, DurableBoundary, DurableDeclare, DurableEnd,
-    DurableList, DurableListAnswer, DurableListed, DurableOutcome, DurableRefusal, DurableRetired,
-    DurableState, SubscriptionSpec,
+    ControlMessage, DurableAcknowledge, DurableAnswer, DurableBoundary, DurableChanged,
+    DurableDeclare, DurableEnd, DurableList, DurableListAnswer, DurableListed, DurableOutcome,
+    DurableRefusal, DurableRetired, DurableState, SubscriptionSpec,
 };
 use connetto_core::traits::ContentTicketSigner;
 use subql::backend::Pg18;
@@ -411,6 +411,32 @@ pub(super) async fn tell_retired(
                         cause: cause.into(),
                     },
                 )));
+        }
+    }
+}
+
+/// Tell each owner attached here the newest change of its instances in `changed`, behind the rows already queued for it.
+///
+/// An owner that cannot be told finds the change unread in its next list.
+pub(super) async fn tell_changed(
+    store: &PgDurableStore,
+    sessions: &tokio::sync::Mutex<HashMap<SessionId, LiveSession>>,
+    changed: BTreeMap<u64, PgCommitPosition>,
+) {
+    let owners = match store.owners(changed.keys().copied()).await {
+        Ok(owners) => owners,
+        Err(error) => {
+            tracing::warn!(%error, "the owners of changed waking queries could not be read");
+            return;
+        }
+    };
+    let sessions = sessions.lock().await;
+    for (instance, owner) in owners {
+        if let (Some(live), Some(through)) = (sessions.get(&owner), changed.get(&instance)) {
+            let _ = live.tx.send(Outbound::DurableChanged(DurableChanged {
+                instance,
+                through: boundary(*through),
+            }));
         }
     }
 }
