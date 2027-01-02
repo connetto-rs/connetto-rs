@@ -22,19 +22,20 @@ use connetto_core::{
         BotListEntry, BotRegistered, BulkMessage, Challenge, ColumnType, ConflictRow,
         ConflictingCell, ControlMessage, CourierAnswer, CourierBody, CourierNotice,
         CourierNoticeAck, CourierNoticeRow, CourierRange, DeviceAttestation, DeviceRevokedAck,
-        DeviceSummary, DevicesList, DevicesRequest, DismissProposal, EnrolChallenge,
-        EnrolChallengeRequest, EnrolGrant, EnrolRefusal, EnrolRefused, EnrolRequest, FatalError,
-        FatalErrorReason, ForkRoot, FullResyncReason, FullResyncRequired, Grant, Handshake,
-        HandshakeAck, LivePatch, MembershipClosed, MembershipOpened, MutationApplied,
-        MutationConflict, MutationHeader, MutationPatch, MutationReject, MutationRejectReason,
-        NonFatalError, PauseCause, Ping, Pong, Presence, Provenance, ProvisionalStatus,
-        ProvisionalVerdicts, PublishRoot, PushBinding, RateLimited, RefreshFork, RegisterBot,
-        ReplaceShareKeys, ResourceKey, RetireWriter, RevocationUpdate, RevokeDeviceRequest,
-        SettlementKind, ShareKeysReplaced, SignedList, SnapshotBegin, SnapshotEnd, SnapshotPatch,
-        SqliteValue, SubmitFork, Subscribe, SubscriptionCursor, SubscriptionShape,
-        SubscriptionSpec, SuggestionAnswer, SuggestionOutcome, SuggestionRefusal, TabReset,
-        TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict, WithdrawFork, WriterAnswer,
-        WriterGrant, WriterOutcome, WriterRef, WriterRequest, WriterSecret, WritesSettled,
+        DeviceSummary, DevicesList, DevicesRequest, DismissProposal, DurableBoundary,
+        DurableChanged, EnrolChallenge, EnrolChallengeRequest, EnrolGrant, EnrolRefusal,
+        EnrolRefused, EnrolRequest, FatalError, FatalErrorReason, ForkRoot, FullResyncReason,
+        FullResyncRequired, Grant, Handshake, HandshakeAck, LivePatch, MembershipClosed,
+        MembershipOpened, MutationApplied, MutationConflict, MutationHeader, MutationPatch,
+        MutationReject, MutationRejectReason, NonFatalError, PauseCause, Ping, Pong, Presence,
+        Provenance, ProvisionalStatus, ProvisionalVerdicts, PublishRoot, PushBinding, RateLimited,
+        RefreshFork, RegisterBot, ReplaceShareKeys, ResourceKey, RetireWriter, RevocationUpdate,
+        RevokeDeviceRequest, SettlementKind, ShareKeysReplaced, SignedList, SnapshotBegin,
+        SnapshotEnd, SnapshotPatch, SqliteValue, SubmitFork, Subscribe, SubscriptionCursor,
+        SubscriptionShape, SubscriptionSpec, SuggestionAnswer, SuggestionOutcome,
+        SuggestionRefusal, TabReset, TabResetAnswer, TabResetOutcome, Unsubscribe, Verdict,
+        WithdrawFork, WriterAnswer, WriterGrant, WriterOutcome, WriterRef, WriterRequest,
+        WriterSecret, WritesSettled,
     },
     version::PROTOCOL_VERSION,
 };
@@ -642,6 +643,14 @@ fn resync_control_round_trips() {
             reason,
         }));
     }
+}
+
+#[test]
+fn durable_changed_control_round_trips() {
+    round_trip_control(&ControlMessage::DurableChanged(DurableChanged {
+        instance: 7,
+        through: DurableBoundary::new(700, 9),
+    }));
 }
 
 #[test]

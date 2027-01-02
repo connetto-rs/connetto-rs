@@ -204,3 +204,81 @@ async fn a_patchless_commit_settles_after_earlier_credit_blocked_patches() {
     assert!(pending.is_empty());
     assert_eq!(outbound.queue.queued.load(Ordering::Acquire), 0);
 }
+
+/// A change whose owners the store cannot name is told to nobody, and the connection stays open.
+#[tokio::test]
+async fn a_change_whose_owners_cannot_be_read_is_told_to_nobody() {
+    let manager = manager().await;
+    let (outbound, mut receiver) = outbound_channel(4096);
+    manager.sessions.lock().await.insert(
+        SessionId::from_token_hash("attached"),
+        LiveSession {
+            connection_num: 1,
+            tx: outbound.clone(),
+            user: None,
+            links: BTreeSet::new(),
+        },
+    );
+    let unreachable = Pool::builder()
+        .max_size(1)
+        .connection_timeout(Duration::from_millis(50))
+        .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+            "postgres://nobody@127.0.0.1:9/none",
+        ))
+        .await
+        .expect("pool");
+    waking::tell_changed(
+        &crate::durable::PgDurableStore::new(unreachable, 1),
+        &manager.sessions,
+        [(7, PgCommitPosition::at_commit(subql::PgLsn(700), PgXid(9)))].into(),
+    )
+    .await;
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+/// A waking query's change waits behind the rows the client's credits hold back, and leaves the send budget once sent.
+#[tokio::test]
+async fn a_waking_change_follows_credit_blocked_rows() {
+    let (outbound, mut receiver) = outbound_channel(4096);
+    assert!(outbound.send(Outbound::Live {
+        patch: patch("rows"),
+        marker: None,
+        owner: OWNER,
+    }));
+    let change = connetto_core::messages::DurableChanged {
+        instance: 7,
+        through: connetto_core::messages::DurableBoundary::new(700, 9),
+    };
+    assert!(outbound.send(Outbound::DurableChanged(change)));
+    let mut pending = VecDeque::new();
+    while let Ok(queued) = receiver.try_recv() {
+        pending.push_back(match queued {
+            Outbound::Live { patch, .. } => Deliverable::Budgeted(patch),
+            Outbound::DurableChanged(change) => Deliverable::DurableChanged(change),
+            _ => panic!("rows and a change were queued"),
+        });
+    }
+    let (mut server, mut client) = loopback();
+    let mut credits = 0;
+    flush(&mut server, &mut credits, &mut pending, &outbound.queue)
+        .await
+        .expect("blocked flush");
+    assert_eq!(pending.len(), 2);
+    credits = 1;
+    flush(&mut server, &mut credits, &mut pending, &outbound.queue)
+        .await
+        .expect("flush");
+    assert!(matches!(
+        receive(&mut client).await,
+        IncomingFrame::Bulk(BulkMessage::LivePatch(_))
+    ));
+    let IncomingFrame::Control(ControlMessage::DurableChanged(told)) = receive(&mut client).await
+    else {
+        panic!("expected the change behind its rows");
+    };
+    assert_eq!(told, change);
+    assert_eq!(outbound.queue.queued.load(Ordering::Acquire), 0);
+}

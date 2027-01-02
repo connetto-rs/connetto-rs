@@ -38,10 +38,10 @@ pub use courier::{
     CourierAuditRequest, CourierNotice, CourierNoticeAck, CourierNoticeRow, CourierRange,
 };
 pub use durable::{
-    DurableAcknowledge, DurableAlert, DurableAnswer, DurableBoundary, DurableCause, DurableDeclare,
-    DurableEnd, DurableList, DurableListAnswer, DurableListed, DurableOutcome, DurableRefusal,
-    DurableRetired, DurableState, Lifetime, Retirement, TabDeclaration, TabDeclarationConflict,
-    TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabRelease,
+    DurableAcknowledge, DurableAlert, DurableAnswer, DurableBoundary, DurableCause, DurableChanged,
+    DurableDeclare, DurableEnd, DurableList, DurableListAnswer, DurableListed, DurableOutcome,
+    DurableRefusal, DurableRetired, DurableState, Lifetime, Retirement, TabDeclaration,
+    TabDeclarationConflict, TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabRelease,
 };
 pub use enrolment::{
     DeviceAttestation, DeviceRevokedAck, DeviceSummary, DevicesList, DevicesRequest,

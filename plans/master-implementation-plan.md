@@ -429,7 +429,7 @@ The boot check runs at every connect of the change feed, after `settle_resume` h
 3. **`Element` and `App` bind to Leptos first.** `Element` ends with the Leptos owner that declared it and `App` with the root. `connetto-dioxus` gets the same hooks where the shared code allows.
 4. **Stored declarations reopen at startup.** The client resubscribes every stored `Kept` and `Waking` declaration before app code runs, and app code gets a handle by declaring the same struct again.
 5. **A retirement after a fresh server engine is redeclared by the client.** For `Context`, `FeedGap` and `Engine` the client declares the same struct again by itself. For `PoliciesChanged`, `Operator`, `Denied` and `TableRefused` the declaration stays `Kept` and the handle reports the cause to the app.
-6. **The client acknowledges.** Once a reopened declaration's handle holds the new answer, the client acknowledges through the boundary that answer reflects, with no app call.
+6. **The client acknowledges on screen.** Once the replica holds the new answer and the app is on screen, the client acknowledges through the boundary that answer reflects, with no app call.
 7. **Declarations stay with their caller.** When another caller signs in on the device, or the caller signs out, the client stops the previous caller's declarations and keeps them in the store under that caller, reopening them when the caller signs in again. Their server registrations expire with the old login.
 8. **`pin`, `unpin` and `pins` fold into `Kept`.** A pin is a `Kept` declaration of a raw SQL `LiveSpec`, so the three methods go and their callers move to `Kept` and `release`. Pins a replica already stores end at the upgrade. `pin_content` is a file-content pin and stays.
 9. **A browser tab declares through its worker.** The worker stores a tab's `Kept` and `Waking` declarations in its replica and sends them, and the first slice includes this route.
@@ -475,10 +475,12 @@ The situations are Owed (a declaration is owed, with no live instance stored), S
 | Listed `Retired` with any other cause | not reachable | not reachable | Held with the cause | not reachable | not reachable |
 | Listed `Unknown` | not reachable | not reachable | the instance cleared, the declaration owed and sent | not reachable | not reachable |
 | `DurableRetired` for the stored instance | not reachable | the answer settles it | as the listed retirement of that cause | a release deletes the row, a move to `Kept` leaves a `Kept` row | not reachable |
-| The first coverage published after the list answer | nothing | nothing | `DurableAcknowledge` through the held boundary sent, the boundary dropped | nothing | nothing |
+| `DurableChanged` for an instance | not reachable | its boundary held unless a newer one is | the same | the same | the same |
+| The list answered, coverage published, no subscription waiting on a snapshot, a resync or a fence, and the app on screen | nothing | nothing | `DurableAcknowledge` through each held boundary sent, the boundaries dropped | the same | nothing |
+| The app hidden | nothing | nothing | boundaries held until it is on screen again | the same | nothing |
 | Process start | the subscriptions sent again at the first attach | not reachable | the same | the same | the same |
 
-An identical declaration keeps a Held cause, so an app that declares the same struct at every start sees the cause and sends nothing, and a changed query or alert, or a release followed by a declaration, declares again. The acknowledgement waits for the client's next published coverage, the moment every subscription sent at the attach has its snapshot in the replica, so the declaration's rows hold the answer the boundary reflects whether or not the app holds a handle yet.
+An identical declaration keeps a Held cause, so an app that declares the same struct at every start sees the cause and sends nothing, and a changed query or alert, or a release followed by a declaration, declares again. The acknowledgement waits until every subscription has its snapshot in the replica, so the declaration's rows hold the answer the boundary reflects whether or not the app holds a handle yet. It also waits until the app is on screen, which holds until the app reports otherwise and never in a background run, so a change that came while the app was hidden stays unread and wakes it. An attached client hears of each change through `DurableChanged`, which the server sends behind the rows of the commit that made it, and a disconnect drops the held boundaries, which the next list names again.
 
 #### A browser tab's declarations, every event against every situation
 

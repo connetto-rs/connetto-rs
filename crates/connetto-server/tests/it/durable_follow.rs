@@ -5,8 +5,8 @@
 use core::time::Duration;
 
 use connetto_core::messages::{
-    ControlMessage, DurableAcknowledge, DurableBoundary, DurableCause, DurableDeclare,
-    DurableOutcome, DurableRetired, DurableState, PauseCause, SubscriptionSpec,
+    ControlMessage, DurableAcknowledge, DurableBoundary, DurableCause, DurableChanged,
+    DurableDeclare, DurableOutcome, DurableRetired, DurableState, PauseCause, SubscriptionSpec,
 };
 use connetto_core::traits::Transport as _;
 use connetto_schema::login_sessions;
@@ -172,6 +172,74 @@ impl Scene {
             instance,
         }
     }
+}
+
+/// The next change `client` is told of.
+async fn next_changed(client: &mut Client) -> DurableChanged {
+    loop {
+        if let ControlMessage::DurableChanged(changed) = next_control(client).await {
+            return changed;
+        }
+    }
+}
+
+/// An attached owner is told each change of its waking query with the boundary that acknowledges it, and a session whose query did not change is told nothing.
+#[tokio::test]
+async fn an_attached_owner_is_told_each_change() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_owned(&fixture).await;
+    let (berlin_grant, berlin, _refresh) = mint_tokens(&served.base, "berlin").await;
+    let (paris_grant, paris, _refresh) = mint_tokens(&served.base, "paris").await;
+    let (mut client, _) = attach(&served, &berlin_grant, None).await;
+    let (mut bystander, _) = attach(&served, &paris_grant, None).await;
+    let instance = admitted(declare(&mut client, "d1", "owned", QUERY, None).await);
+    let other = admitted(declare(&mut bystander, "d1", "owned", QUERY, None).await);
+
+    let first = insert(&served, 1, berlin, "first").await;
+    let told = next_changed(&mut client).await;
+    assert_eq!(told.instance, instance);
+    assert!(told.through.commit_lsn() >= first);
+    assert_eq!(
+        list(&mut client, "l1", &["owned"]).await,
+        vec![DurableState::Live {
+            instance,
+            unread: Some(told.through)
+        }],
+        "the boundary told is the one stored"
+    );
+    client
+        .send_control(ControlMessage::DurableAcknowledge(DurableAcknowledge {
+            instance,
+            through: told.through,
+        }))
+        .await
+        .expect("acknowledge");
+    assert_eq!(
+        list(&mut client, "l2", &["owned"]).await,
+        vec![DurableState::Live {
+            instance,
+            unread: None
+        }],
+        "a connection's calls run in order, so the acknowledgement landed first"
+    );
+
+    insert(&served, 2, berlin, "second").await;
+    let later = next_changed(&mut client).await;
+    assert_eq!(later.instance, instance);
+    assert!(later.through > told.through);
+
+    insert(&served, 3, paris, "third").await;
+    assert_eq!(
+        next_changed(&mut bystander).await.instance,
+        other,
+        "the first change told to paris is its own"
+    );
+    let unread = list(&mut bystander, "l1", &["owned"]).await;
+    assert!(
+        matches!(unread[..], [DurableState::Live { unread: Some(through), .. }] if through > later.through),
+        "berlin's changes left nothing on paris's query: {unread:?}"
+    );
 }
 
 /// After `owned_p` stops showing berlin its `secret` rows, a `secret` row of berlin's leaves no unread change, and the waking query keeps its id.

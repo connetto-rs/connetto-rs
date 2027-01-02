@@ -7153,7 +7153,8 @@ where
         Ok(())
     }
 
-    /// Remember the owner's presence and report it to a push-enabled server.
+    /// Remember the owner's presence and report it to a push-enabled server,
+    /// then acknowledge the changes a foreground owner now sees.
     ///
     /// # Errors
     ///
@@ -7163,7 +7164,8 @@ where
         self.send_push_control(ControlMessage::Presence(
             connetto_core::messages::Presence { foreground },
         ))
-        .await
+        .await?;
+        self.acknowledge_unread().await
     }
 
     async fn send_push_control(&mut self, message: ControlMessage) -> Result<(), ClientError> {
@@ -10802,18 +10804,21 @@ where
         Ok(())
     }
 
+    /// Whether a live wire has fenced every preceding delivery, so the replica holds every row sent before the last frame.
+    fn rows_current(&self) -> bool {
+        self.wire.is_some()
+            && self.share_key_request.is_none()
+            && self.declaration_fence.is_none()
+            && self.unfenced_count == 0
+            && self.unfenced_computed.is_empty()
+            && self.share_key_generation == self.share_key_settled
+            && self.resyncing.is_empty()
+            && self.open_snapshots.is_empty()
+    }
+
     /// Publish durable coverage only after a live wire has fenced every preceding delivery.
     fn publish_coverage(&mut self) -> Result<(), ClientError> {
-        if self.wire.is_none()
-            || self.cursor_subjects.is_some()
-            || self.share_key_request.is_some()
-            || self.declaration_fence.is_some()
-            || self.unfenced_count != 0
-            || !self.unfenced_computed.is_empty()
-            || self.share_key_generation != self.share_key_settled
-            || !self.resyncing.is_empty()
-            || !self.open_snapshots.is_empty()
-        {
+        if self.cursor_subjects.is_some() || !self.rows_current() {
             return Ok(());
         }
         let Some(cursor) = &self.last_cursor else {
@@ -14758,6 +14763,10 @@ where
             }
             ControlMessage::DurableRetired(retired) => {
                 self.durable_retired(&retired)?;
+                Ok(None)
+            }
+            ControlMessage::DurableChanged(changed) => {
+                self.durable_run.changed(changed.instance, changed.through);
                 Ok(None)
             }
             other => Err(ClientError::Protocol(format!(

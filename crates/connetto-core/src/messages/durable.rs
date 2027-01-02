@@ -158,6 +158,16 @@ pub struct DurableRetired {
     pub cause: DurableCause,
 }
 
+/// Server tells the attached session an instance of its changed, behind the
+/// rows of the commit that changed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableChanged {
+    /// The changed instance.
+    pub instance: u64,
+    /// The newest change, which the client acknowledges through.
+    pub through: DurableBoundary,
+}
+
 /// Why an instance retired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DurableCause {
@@ -186,7 +196,8 @@ pub enum DurableCause {
 }
 
 /// Client acknowledges the changes of an instance through a boundary the
-/// server sent, once it caught up and its `on_wake` ran.
+/// server sent, once its replica holds their rows and the application is on
+/// screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableAcknowledge {
     /// The instance.
@@ -301,8 +312,9 @@ pub struct TabDeclarationConflict {
     pub current: u64,
 }
 
-/// A position in the server's change stream, which a client only echoes back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A position in the server's change stream, in its order, which a client
+/// compares and echoes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DurableBoundary {
     commit_lsn: u64,
     xid: u32,

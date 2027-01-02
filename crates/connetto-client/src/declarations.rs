@@ -12,7 +12,7 @@
 //! tab.
 
 use core::time::Duration;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use connetto_core::messages::{
     ControlMessage, DurableAcknowledge, DurableAlert, DurableAnswer, DurableBoundary, DurableCause,
@@ -385,8 +385,9 @@ pub(crate) struct DurableRun {
     listed: bool,
     /// Coverage was published on this attach.
     covered: bool,
-    /// Unread boundaries the list named, acknowledged once covered.
-    unread: Vec<(u64, DurableBoundary)>,
+    /// The newest unread boundary of each instance, acknowledged once the
+    /// replica holds its rows and the application is on screen.
+    unread: BTreeMap<u64, DurableBoundary>,
     /// Declarations whose answer was unsettled, waiting for the next attach.
     parked: HashSet<i32>,
     /// A rate limit's end, before which nothing is declared or ended.
@@ -422,6 +423,13 @@ impl DurableRun {
         self.listed = false;
         self.covered = false;
         self.unread.clear();
+    }
+
+    /// Hold `through` as `instance`'s unread boundary unless a newer one is
+    /// held, since a list read before a change can be answered after it.
+    pub(crate) fn changed(&mut self, instance: u64, through: DurableBoundary) {
+        let held = self.unread.entry(instance).or_insert(through);
+        *held = through.max(*held);
     }
 
     /// Coverage was published.
@@ -831,18 +839,33 @@ where
                 frames.extend(self.owed_frame(stored, op, now)?);
             }
         }
-        if self.durable_run.listed && self.durable_run.covered {
-            frames.extend(
-                core::mem::take(&mut self.durable_run.unread)
-                    .into_iter()
-                    .map(|(instance, through)| {
-                        ControlMessage::DurableAcknowledge(DurableAcknowledge { instance, through })
-                    }),
-            );
-        }
         self.recompute_share_key_deadline();
         for frame in frames {
             self.send_durable(frame).await?;
+        }
+        self.acknowledge_unread().await
+    }
+
+    /// Acknowledge every unread boundary whose rows the replica holds, while
+    /// the application is on screen.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a frame cannot be sent.
+    pub(crate) async fn acknowledge_unread(&mut self) -> Result<(), ClientError> {
+        if !self.foreground
+            || !self.durable_run.listed
+            || !self.durable_run.covered
+            || !self.rows_current()
+        {
+            return Ok(());
+        }
+        for (instance, through) in core::mem::take(&mut self.durable_run.unread) {
+            self.send_durable(ControlMessage::DurableAcknowledge(DurableAcknowledge {
+                instance,
+                through,
+            }))
+            .await?;
         }
         Ok(())
     }
@@ -1031,7 +1054,7 @@ where
                 DurableState::Live { instance, unread } => {
                     stored.instance = Some(instance);
                     if let Some(through) = unread {
-                        self.durable_run.unread.push((instance, through));
+                        self.durable_run.changed(instance, through);
                     }
                     self.change_subscriptions(|db| save(db, &stored))?;
                 }
@@ -1054,9 +1077,7 @@ where
     ///
     /// [`ClientError`] when the replica rejects the write.
     pub(crate) fn durable_retired(&mut self, retired: &DurableRetired) -> Result<(), ClientError> {
-        self.durable_run
-            .unread
-            .retain(|(instance, _)| *instance != retired.instance);
+        self.durable_run.unread.remove(&retired.instance);
         let Some(stored) = all(&mut self.db)?
             .into_iter()
             .find(|stored| stored.instance == Some(retired.instance))

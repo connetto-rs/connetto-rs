@@ -5,10 +5,11 @@ use connetto_client::{
     LiveQuery, LiveSource, LiveSpec, MemoryRefreshStore, SyncSchema, Watchable, follow,
 };
 use connetto_core::messages::{
-    ControlMessage, DurableAlert, DurableAnswer, DurableBoundary, DurableCause, DurableDeclare,
-    DurableListAnswer, DurableOutcome, DurableRefusal, DurableRetired, DurableState, Pong,
-    Retirement, SnapshotBegin, SnapshotEnd, SubscriptionSpec, TabDeclaration,
-    TabDeclarationConflict, TabDeclare, TabDeclareAnswer, TabDeclareOutcome, TabRelease,
+    ControlMessage, DurableAlert, DurableAnswer, DurableBoundary, DurableCause, DurableChanged,
+    DurableDeclare, DurableListAnswer, DurableOutcome, DurableRefusal, DurableRetired,
+    DurableState, FullResyncReason, FullResyncRequired, Pong, Retirement, SnapshotBegin,
+    SnapshotEnd, SubscriptionSpec, TabDeclaration, TabDeclarationConflict, TabDeclare,
+    TabDeclareAnswer, TabDeclareOutcome, TabRelease,
 };
 use connetto_core::schema::SchemaBundle;
 use connetto_core::traits::IncomingFrame;
@@ -1324,6 +1325,170 @@ async fn unread_boundaries_are_acknowledged_only_after_rows_are_covered_and_neve
             retired.then_some(Retirement::Retired(DurableCause::PoliciesChanged))
         );
     }
+}
+
+/// A server frame naming `through` as the newest change of `instance`.
+fn changed(instance: u64, through: DurableBoundary) -> IncomingFrame {
+    IncomingFrame::Control(ControlMessage::DurableChanged(DurableChanged {
+        instance,
+        through,
+    }))
+}
+
+/// The acknowledgements `script` carried, in order.
+fn acknowledged(script: &Script) -> Vec<(u64, DurableBoundary)> {
+    script.sent(|message| match message {
+        ControlMessage::DurableAcknowledge(answer) => Some((answer.instance, answer.through)),
+        _ => None,
+    })
+}
+
+/// Deliver an empty snapshot of `subscription`.
+fn snapshot(script: &Script, subscription: &str, cursor: u8) {
+    script.say(IncomingFrame::Control(ControlMessage::SnapshotBegin(
+        SnapshotBegin {
+            sub_id: subscription.to_owned(),
+        },
+    )));
+    script.say(IncomingFrame::Control(ControlMessage::SnapshotEnd(
+        SnapshotEnd {
+            sub_id: subscription.to_owned(),
+            cursor: connetto_core::Cursor::new(vec![cursor]),
+        },
+    )));
+}
+
+/// Answer every ping `script` carried.
+fn answer_pings(script: &Script) {
+    for nonce in script.sent(|message| match message {
+        ControlMessage::Ping(request) => Some(request.nonce),
+        _ => None,
+    }) {
+        script.say(IncomingFrame::Control(ControlMessage::Pong(Pong { nonce })));
+    }
+}
+
+/// A reattached worker whose rows are current, its list answered with `unread` after the server sent `early`, and its declaration's subscription.
+async fn current_worker(
+    early: Option<DurableBoundary>,
+    unread: Option<DurableBoundary>,
+) -> (connetto_client::ConnettoConnection<Script>, Script, String) {
+    let (mut worker, _) = declared_worker().await;
+    worker.disconnect();
+    let script = durable_script();
+    worker.attach(script.clone()).await.expect("reattached");
+    answered_through(&mut worker, &script, 500).await;
+    if let Some(early) = early {
+        script.say(changed(73, early));
+    }
+    let list = script
+        .sent(|message| match message {
+            ControlMessage::DurableList(request) => Some(request.clone()),
+            _ => None,
+        })
+        .pop()
+        .expect("list sent");
+    script.say(IncomingFrame::Control(ControlMessage::DurableListAnswer(
+        DurableListAnswer {
+            request_id: list.request_id,
+            states: vec![DurableState::Live {
+                instance: 73,
+                unread,
+            }],
+        },
+    )));
+    let subscription = script
+        .sent(|message| match message {
+            ControlMessage::Subscribe(request) => Some(request.sub_id.clone()),
+            _ => None,
+        })
+        .pop()
+        .expect("the declaration follows rows");
+    snapshot(&script, &subscription, 42);
+    answered_through(&mut worker, &script, 501).await;
+    answer_pings(&script);
+    answered_through(&mut worker, &script, 502).await;
+    (worker, script, subscription)
+}
+
+#[tokio::test]
+async fn a_change_is_acknowledged_while_connected_and_on_screen() {
+    let (mut worker, script, _) = Box::pin(current_worker(None, None)).await;
+    assert_eq!(acknowledged(&script), []);
+    let first = DurableBoundary::new(700, 9);
+    script.say(changed(73, first));
+    answered_through(&mut worker, &script, 503).await;
+    assert_eq!(acknowledged(&script), [(73, first)]);
+    let second = DurableBoundary::new(800, 10);
+    script.say(changed(73, second));
+    answered_through(&mut worker, &script, 504).await;
+    assert_eq!(acknowledged(&script), [(73, first), (73, second)]);
+}
+
+#[tokio::test]
+async fn changes_behind_a_hidden_application_are_acknowledged_when_it_returns() {
+    let (mut worker, script, _) = Box::pin(current_worker(None, None)).await;
+    worker.set_presence(false).await.expect("hidden");
+    let newest = DurableBoundary::new(900, 11);
+    script.say(changed(73, DurableBoundary::new(800, 10)));
+    script.say(changed(73, newest));
+    script.say(changed(74, newest));
+    script.say(changed(75, newest));
+    script.say(IncomingFrame::Control(ControlMessage::DurableRetired(
+        DurableRetired {
+            instance: 75,
+            cause: DurableCause::PoliciesChanged,
+        },
+    )));
+    answered_through(&mut worker, &script, 503).await;
+    assert_eq!(acknowledged(&script), []);
+    worker.set_presence(true).await.expect("on screen");
+    assert_eq!(acknowledged(&script), [(73, newest), (74, newest)]);
+    worker.set_presence(true).await.expect("still on screen");
+    assert_eq!(acknowledged(&script), [(73, newest), (74, newest)]);
+}
+
+#[tokio::test]
+async fn a_change_during_a_resync_is_acknowledged_once_the_rows_are_replaced() {
+    let (mut worker, script, subscription) = Box::pin(current_worker(None, None)).await;
+    script.say(IncomingFrame::Control(ControlMessage::FullResyncRequired(
+        FullResyncRequired {
+            sub_id: subscription.clone(),
+            reason: FullResyncReason::SnapshotInterrupted,
+        },
+    )));
+    let boundary = DurableBoundary::new(700, 9);
+    script.say(changed(73, boundary));
+    answered_through(&mut worker, &script, 503).await;
+    worker.set_presence(true).await.expect("on screen");
+    assert_eq!(acknowledged(&script), []);
+    snapshot(&script, &subscription, 43);
+    answered_through(&mut worker, &script, 504).await;
+    assert_eq!(acknowledged(&script), [(73, boundary)]);
+}
+
+#[tokio::test]
+async fn an_older_list_answer_does_not_replace_a_newer_change() {
+    let newer = DurableBoundary::new(800, 2);
+    let (_worker, script, _) = Box::pin(current_worker(
+        Some(newer),
+        Some(DurableBoundary::new(700, 9)),
+    ))
+    .await;
+    assert_eq!(acknowledged(&script), [(73, newer)]);
+}
+
+#[tokio::test]
+async fn a_disconnect_forgets_the_changes_it_held() {
+    let (mut worker, script, _) = Box::pin(current_worker(None, None)).await;
+    worker.set_presence(false).await.expect("hidden");
+    script.say(changed(73, DurableBoundary::new(700, 9)));
+    answered_through(&mut worker, &script, 503).await;
+    worker.disconnect();
+    let resumed = durable_script();
+    worker.attach(resumed.clone()).await.expect("reattached");
+    worker.set_presence(true).await.expect("on screen");
+    assert_eq!(acknowledged(&resumed), []);
 }
 
 #[tokio::test]
