@@ -321,6 +321,42 @@ async fn a_foreground_holds_the_push_until_it_ends() {
     assert_eq!(service.arrived(3).await[2].path, "/berlin");
 }
 
+/// A push the store could not record is sent again until it can.
+#[tokio::test]
+async fn a_push_the_store_cannot_record_is_sent_again() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let service = Double::new(|_| (StatusCode::CREATED, String::new())).await;
+    let served = served_push(&fixture, Duration::from_millis(200)).await;
+    let store = store_of(&served);
+    let mut berlin = Owner::attached(
+        &served,
+        "berlin",
+        Device::new().token(&service.base, "berlin"),
+    )
+    .await;
+    berlin.declare("rows", DurableAlert::App).await;
+    exec(
+        &served.pool,
+        "CREATE OR REPLACE FUNCTION refuse_mark() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'no mark'; END $$",
+    )
+    .await;
+    exec(
+        &served.pool,
+        "CREATE TRIGGER refuse_mark BEFORE INSERT ON connetto_durable_notified_changes \
+         FOR EACH ROW EXECUTE FUNCTION refuse_mark()",
+    )
+    .await;
+
+    insert(&served, 1, berlin.user).await;
+    service.arrived(2).await;
+    assert_eq!(store.owed(berlin.session).await.expect("owed").len(), 1);
+
+    exec(&served.pool, "DROP FUNCTION refuse_mark() CASCADE").await;
+    owed_until(&store, berlin.session, 0).await;
+}
+
 /// A change whose window a stopped server lost is pushed by the next one.
 #[tokio::test]
 async fn a_restart_sends_the_push_a_stopped_server_owed() {
