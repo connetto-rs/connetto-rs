@@ -1230,11 +1230,10 @@ async fn a_refusal_restores_a_row_its_derived_delete_removed_after_a_server_upda
     live_patch(&mut connection, &server, label_update(20, "renamed"), 2).await;
     assert_eq!(effect_rows(&mut connection), provisional());
     refuse(&mut connection, &server, sequence).await;
-    let keys: Vec<i64> = effect_rows(&mut connection)
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
-    assert_eq!(keys, [10, 20]);
+    assert_eq!(
+        effect_rows(&mut connection),
+        vec![(10, "waiting".to_owned()), (20, "renamed".to_owned())]
+    );
 }
 
 #[tokio::test]

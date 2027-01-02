@@ -56,8 +56,8 @@ pub(crate) fn invert(
 enum Patched {
     /// The whole row, by an insert or a delete.
     Whole,
-    /// The columns an update sets.
-    Columns(Vec<bool>),
+    /// The value an update sets in each column, `None` where it sets none.
+    Columns(Vec<Option<Value<String, Vec<u8>>>>),
 }
 
 /// The rows one patch writes, by stored table and key.
@@ -80,7 +80,7 @@ impl PatchKeys {
                     .to_lowercase();
                 let effect = match &row {
                     sqlite_diff_rs::PatchsetOp::Update { entries, .. } => {
-                        Patched::Columns(entries.iter().map(|((), new)| new.is_some()).collect())
+                        Patched::Columns(entries.iter().map(|((), new)| new.clone()).collect())
                     }
                     _ => Patched::Whole,
                 };
@@ -115,7 +115,7 @@ fn overwrites(patched: &Patched, operation: &Operation<'_>) -> bool {
         (Patched::Columns(set), ChangesetOp::Update { values, .. }) => values
             .iter()
             .zip(set)
-            .all(|((_, changed), set)| changed.is_none() || *set),
+            .all(|((_, changed), set)| changed.is_none() || set.is_some()),
         (Patched::Columns(_), _) => false,
     }
 }
@@ -153,9 +153,12 @@ pub(crate) fn settle_rows(
         let parsed = parse_capture(&changeset)?;
         let fates: Vec<Fate> = parsed
             .iter()
-            .map(|operation| match keys.get(&operation) {
-                Some(_) if settled => Fate::Undone,
-                Some(patched) if overwrites(patched, &operation) => Fate::Absorbed,
+            .map(|operation| match (keys.get(&operation), &operation) {
+                (Some(_), _) if settled => Fate::Undone,
+                (Some(patched), _) if overwrites(patched, &operation) => Fate::Absorbed,
+                (Some(Patched::Columns(set)), ChangesetOp::Delete { old_values, .. }) => {
+                    Fate::Rebased(rebased_row(old_values, set))
+                }
                 _ => Fate::Kept,
             })
             .collect();
@@ -164,11 +167,20 @@ pub(crate) fn settle_rows(
         }
         let mut selected = Capture::new();
         let mut kept = Capture::new();
-        for (operation, fate) in parsed.iter().zip(&fates) {
+        for (operation, fate) in parsed.iter().zip(fates) {
             let capture = match fate {
                 Fate::Undone => &mut selected,
                 Fate::Kept => &mut kept,
                 Fate::Absorbed => continue,
+                Fate::Rebased(row) => {
+                    let mut delete = ChangeDelete::from(operation.table().clone())
+                        .indirect(operation.indirect());
+                    for (column, value) in row.into_iter().enumerate() {
+                        delete = delete.set(column, value).map_err(apply_error)?;
+                    }
+                    kept = core::mem::replace(&mut kept, Capture::new()).delete(delete);
+                    continue;
+                }
             };
             *capture = append_selected(
                 core::mem::replace(capture, Capture::new()),
@@ -203,6 +215,9 @@ enum Fate {
     Undone,
     /// Dropped from its capture, the patch writing all of it.
     Absorbed,
+    /// A delete held for its write's end, restoring this row, the one the
+    /// patch's update left.
+    Rebased(Vec<Value<String, Vec<u8>>>),
     /// Held for its write's end.
     Kept,
 }
@@ -490,6 +505,24 @@ fn old_value<'operation>(
         ChangesetOp::Delete { old_values, .. } => old_values.get(column),
         ChangesetOp::Update { values, .. } => values.get(column).and_then(|(old, _)| old.as_ref()),
     }
+}
+
+/// The deleted row `old_values` with the value `set` gives each column an
+/// update set.
+fn rebased_row(
+    old_values: &[Value<String, Vec<u8>>],
+    set: &[Option<Value<String, Vec<u8>>>],
+) -> Vec<Value<String, Vec<u8>>> {
+    old_values
+        .iter()
+        .enumerate()
+        .map(|(column, old)| {
+            set.get(column)
+                .and_then(Option::as_ref)
+                .unwrap_or(old)
+                .clone()
+        })
+        .collect()
 }
 
 fn append_selected(
