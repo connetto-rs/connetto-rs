@@ -417,26 +417,28 @@ pub(super) async fn tell_retired(
 
 /// Tell each owner attached here the newest change of its instances in `changed`, behind the rows already queued for it.
 ///
-/// An owner that cannot be told finds the change unread in its next list.
+/// An owner that cannot be told finds the change unread in its next list. Answers the owners, absent when they could not be read.
 pub(super) async fn tell_changed(
     store: &PgDurableStore,
     sessions: &tokio::sync::Mutex<HashMap<SessionId, LiveSession>>,
     changed: BTreeMap<u64, PgCommitPosition>,
-) {
+) -> Option<Vec<(u64, SessionId)>> {
     let owners = match store.owners(changed.keys().copied()).await {
         Ok(owners) => owners,
         Err(error) => {
             tracing::warn!(%error, "the owners of changed waking queries could not be read");
-            return;
+            return None;
         }
     };
     let sessions = sessions.lock().await;
-    for (instance, owner) in owners {
-        if let (Some(live), Some(through)) = (sessions.get(&owner), changed.get(&instance)) {
+    for (instance, owner) in &owners {
+        if let (Some(live), Some(through)) = (sessions.get(owner), changed.get(instance)) {
             let _ = live.tx.send(Outbound::DurableChanged(DurableChanged {
-                instance,
+                instance: *instance,
                 through: boundary(*through),
             }));
         }
     }
+    drop(sessions);
+    Some(owners)
 }

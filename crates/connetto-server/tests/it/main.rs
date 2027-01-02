@@ -353,4 +353,6 @@ mod courier_wire;
 
 mod push_binding;
 
+mod push_trigger;
+
 mod push_senders;

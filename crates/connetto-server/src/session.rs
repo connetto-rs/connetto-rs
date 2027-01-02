@@ -3145,6 +3145,8 @@ where
     device_enrolment: OnceLock<Arc<crate::device_cert::DeviceEnrolment<D>>>,
     /// The durable engine of the Postgres change log (R101), absent for an in-memory one. Locked before the materializer, never while holding it.
     durable: OnceLock<Mutex<crate::durable::DurableHost>>,
+    /// Wakes the owners of changed waking queries (R101), absent with push off.
+    wakes: OnceLock<Arc<crate::push::WakeTrigger>>,
     /// The capture aligned with the feed in flight, a waking-query registration or an RLS policy follow (R101). Locked before the durable host.
     in_flight: Mutex<Option<crate::registration::InFlight>>,
     /// Held by the registration in flight until its deferred commits folded, so a second one waits for it.
@@ -3367,6 +3369,7 @@ where
         withdrawal_source: withdrawal_source.map(OnceLock::from).unwrap_or_default(),
         device_enrolment: OnceLock::new(),
         durable: OnceLock::new(),
+        wakes: OnceLock::new(),
         in_flight: Mutex::new(None),
         registration_turn: Arc::new(Mutex::new(())),
         registration_wake: Arc::new(Notify::new()),
@@ -3465,6 +3468,18 @@ where
             .map_err(|refused| Box::new(refused.into_inner()))
     }
 
+    /// Wake the owners of changed waking queries through `wakes` (R101), set once after construction.
+    pub(crate) fn install_wakes(&self, wakes: Arc<crate::push::WakeTrigger>) {
+        let _ = self.wakes.set(wakes);
+    }
+
+    /// Drop every wake still gathering and start no other.
+    pub(crate) fn close_wakes(&self) {
+        if let Some(wakes) = self.wakes.get() {
+            wakes.close();
+        }
+    }
+
     /// Settle the durable engine against the change log's commit row for the feed of cluster `system`, after the resume settled and the access rules were followed (R101).
     ///
     /// # Errors
@@ -3491,6 +3506,9 @@ where
         };
         tracing::info!(?settled, "settled the durable engine");
         waking::tell_retired(&self.sessions, retired).await;
+        if let Some(wakes) = self.wakes.get() {
+            wakes.scan();
+        }
         Ok(())
     }
 
@@ -6428,6 +6446,7 @@ where
         let Some(durable) = self.durable.get() else {
             return self.oplog.record_commit(commit).await.map_err(oplog_err);
         };
+        let generation = durable.lock().await.generation();
         // Boxed, so the ingest future stays small when no durable engine is hosted.
         let folded = Box::pin(self.retrying_durable(durable, on_event, |mut host| {
             Box::pin(async move {
@@ -6448,13 +6467,29 @@ where
         }
         let (changed, store) = {
             let mut host = durable.lock().await;
+            // A restored receipt of another engine names no changed instance, so the store tells who is owed.
+            if host.generation() != generation
+                && let Some(wakes) = self.wakes.get()
+            {
+                wakes.scan();
+            }
             let changed = host.take_changed();
             if changed.is_empty() {
                 return Ok(());
             }
             (changed, host.store().clone())
         };
-        waking::tell_changed(&store, &self.sessions, changed).await;
+        let owners = waking::tell_changed(&store, &self.sessions, changed).await;
+        if let Some(wakes) = self.wakes.get() {
+            match owners {
+                Some(owners) => {
+                    for (_, owner) in owners {
+                        wakes.changed(owner);
+                    }
+                }
+                None => wakes.scan(),
+            }
+        }
         Ok(())
     }
 
@@ -8077,6 +8112,9 @@ where
                 .map_err(SessionError::from),
             None => Ok(()),
         };
+        if let Some(wakes) = self.wakes.get() {
+            wakes.foreground_ended(state.session_id);
+        }
         self.unregister_connection(state.session_id, state.connection_num)
             .await;
         self.drop_provisional_questions(state.session_id, state.connection_num)
@@ -9252,6 +9290,9 @@ where
             } else {
                 state.presence_renewal = None;
                 store.clear(state.session_id, state.foreground_mark).await?;
+                if let Some(wakes) = self.wakes.get() {
+                    wakes.foreground_ended(state.session_id);
+                }
             }
         }
         Ok(())

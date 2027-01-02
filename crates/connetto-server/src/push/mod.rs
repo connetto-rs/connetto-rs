@@ -17,13 +17,16 @@
 //! ```
 
 mod credentials;
+mod note;
 mod sender;
+mod trigger;
 
 pub use credentials::{
     ApnsAlert, ApnsCredentials, ApnsEnvironment, CredentialError, FcmCredentials, VapidCredentials,
     WnsCredentials,
 };
 pub use sender::{PushWaker, Wake};
+pub(crate) use trigger::WakeTrigger;
 
 use crate::authn::{
     DbAuthStore,
@@ -45,6 +48,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct PushConfig {
     presence_lease: Duration,
+    wake_window: Duration,
     ttl: Duration,
     fcm: Option<FcmCredentials>,
     apns: Option<ApnsCredentials>,
@@ -56,6 +60,7 @@ impl Default for PushConfig {
     fn default() -> Self {
         Self {
             presence_lease: Duration::from_mins(1),
+            wake_window: Duration::from_secs(1),
             ttl: Duration::from_hours(24),
             fcm: None,
             apns: None,
@@ -85,6 +90,20 @@ impl PushConfig {
     #[must_use]
     pub const fn presence_lease(&self) -> Duration {
         self.presence_lease
+    }
+
+    /// Sets how long a session's changes gather into one wake, counted from the
+    /// first. A second by default.
+    #[must_use]
+    pub const fn with_wake_window(mut self, window: Duration) -> Self {
+        self.wake_window = window;
+        self
+    }
+
+    /// Returns how long a session's changes gather into one wake.
+    #[must_use]
+    pub const fn wake_window(&self) -> Duration {
+        self.wake_window
     }
 
     /// Sets how long a wake lives, both at a provider holding it for an

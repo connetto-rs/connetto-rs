@@ -121,6 +121,56 @@ async fn an_acknowledgement_clears_only_the_evidence_it_covers() {
     assert_eq!(store.revision().await.expect("revision"), revision);
 }
 
+/// A notified mark settles the change it reflects, never moves back, goes with its change, and is not written once the change is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notified_mark_settles_only_the_change_it_reflects() {
+    let fixture = Fixture::acquire().await;
+    let (store, mut host, _owners, change) = changed(&fixture, "r101_calls_notified").await;
+    let owed = |owner_byte: u8| {
+        let store = store.clone();
+        async move {
+            store
+                .owed(owner(owner_byte))
+                .await
+                .expect("owed")
+                .into_iter()
+                .map(|owed| (owed.instance, owed.at))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(owed(1).await, [(1, change.position())]);
+
+    let earlier = commit(1_050, 700).position();
+    store.mark_notified([(1, earlier)]).await.expect("mark");
+    assert_eq!(
+        owed(1).await,
+        [(1, change.position())],
+        "a mark behind the change leaves it owed"
+    );
+    store
+        .mark_notified([(1, change.position())])
+        .await
+        .expect("mark");
+    store.mark_notified([(1, earlier)]).await.expect("mark");
+    assert_eq!(owed(1).await, [], "an older mark does not replace a newer");
+    assert_eq!(store.owed_owners().await.expect("owners"), [owner(2)]);
+
+    acknowledge(&mut host, 1, 1, change.position())
+        .await
+        .expect("acknowledge");
+    store
+        .mark_notified([(1, change.position())])
+        .await
+        .expect("a mark without its change writes nothing");
+
+    let next = commit(1_200, 702);
+    host.hold(insert(next, 1, 3, 9));
+    host.fold(next, || async { compiler(ITEMS) })
+        .await
+        .expect("fold");
+    assert_eq!(owed(1).await, [(1, next.position())]);
+}
+
 /// An acknowledgement or removal by anyone but the instance's live owner is refused, persisting nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_live_owner_acknowledges_or_removes() {
