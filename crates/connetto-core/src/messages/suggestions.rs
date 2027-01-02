@@ -178,9 +178,11 @@ pub enum SuggestionRefusal {
         /// The broken rule, from the database.
         detail: String,
     },
-    /// The database could not be reached or gave up the transaction. A lost
-    /// connection can hide a commit, so a client reads the current state
-    /// before it repeats the request.
+    /// The database could not be reached or gave up the transaction. The
+    /// server has already repeated a request PostgreSQL cancelled for a
+    /// deadlock or a serialization failure for as long as its retry budget
+    /// allowed. A lost connection can hide a commit, so a client reads the
+    /// current state before it repeats the request.
     Unavailable,
     /// The server could not run the request, for a reason its log holds.
     Failed,

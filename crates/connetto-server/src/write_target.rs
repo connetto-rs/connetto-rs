@@ -1154,18 +1154,21 @@ impl<D: ConnettoSchema> PgWriteTarget<D> {
     }
 
     /// Settle `request` as `caller` through the fixed function of its
-    /// operation, admitting `open_fork_cap` undecided forks per creator.
+    /// operation, admitting `open_fork_cap` undecided forks per creator and
+    /// running a cancelled request again while `retry` allows.
     pub(crate) async fn settle_suggestion(
         &self,
         caller: &Principal,
         request: SuggestionRequest,
         open_fork_cap: u32,
+        retry: &connetto_core::RetryPolicy,
     ) -> SuggestionOutcome {
         suggestions::settle(
             &self.pool,
             CallerBinding::of(caller, &self.binding),
             request,
             open_fork_cap,
+            retry,
         )
         .await
     }

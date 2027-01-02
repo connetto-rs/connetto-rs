@@ -5,6 +5,7 @@
 //! table with forks. Each one refuses what the caller may not do and takes
 //! the root's table as a value, so the server holds no application code.
 
+use connetto_core::RetryPolicy;
 use connetto_core::messages::{
     AcceptProposal, ConflictingCell, DismissProposal, ForkRoot, PublishRoot, RefreshFork,
     ResourceKey, SubmitFork, SuggestionOutcome, SuggestionRefusal, WithdrawFork,
@@ -19,6 +20,7 @@ use rosetta_uuid::sql_types::Uuid as IdentifierSql;
 
 use crate::capability::CallerBinding;
 use crate::reexec::{ReadFailure, diesel_failure};
+use crate::session::retry_ms;
 
 /// PostgreSQL's `void`, the return type of a function that answers nothing.
 #[derive(Debug, Clone, Copy, SqlType)]
@@ -119,7 +121,7 @@ impl SuggestionRequest {
     /// Call the operation's function on `connection`, inside the caller's
     /// transaction.
     async fn call(
-        self,
+        &self,
         connection: &mut AsyncPgConnection,
         open_fork_cap: u32,
     ) -> QueryResult<SuggestionOutcome> {
@@ -149,7 +151,7 @@ impl SuggestionRequest {
                 ..
             }) => {
                 let (grantee_namespaces, grantee_ids): (Vec<_>, Vec<_>) = grantees
-                    .into_iter()
+                    .iter()
                     .map(|grantee| (grantee.namespace_id, grantee.id))
                     .unzip();
                 diesel::select(connetto_submit(
@@ -221,38 +223,68 @@ fn key((namespace_id, id): (rosetta_uuid::Uuid, rosetta_uuid::Uuid)) -> Resource
     ResourceKey { namespace_id, id }
 }
 
-/// Settle `request` as the caller `binding` renders, in one transaction.
+/// Settle `request` as the caller `binding` renders, one transaction per run.
 ///
 /// The functions wait for each other's locks and then read what the other
 /// committed, which only `READ COMMITTED` shows them, so the transaction
-/// names it whatever the database's default is.
+/// names it whatever the database's default is. A run PostgreSQL cancelled
+/// for a deadlock or a serialization failure rolled back whole, so the
+/// request runs again while `retry` allows. Every other failure is answered
+/// at once.
 pub(crate) async fn settle(
     pool: &Pool<AsyncPgConnection>,
     binding: CallerBinding,
     request: SuggestionRequest,
     open_fork_cap: u32,
+    retry: &RetryPolicy,
 ) -> SuggestionOutcome {
-    let request_id = request.request_id().to_owned();
-    let forks = matches!(request, SuggestionRequest::Fork(_));
-    let mut connection = match pool.get().await {
-        Ok(connection) => connection,
-        Err(error) => {
-            tracing::warn!(request_id, %error, "a suggestion request could not reach the database");
-            return SuggestionOutcome::Refused(SuggestionRefusal::Unavailable);
+    let request_id = request.request_id();
+    let mut episode = retry.start();
+    let error = loop {
+        let mut connection = match pool.get().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                tracing::warn!(request_id, %error, "a suggestion request could not reach the database");
+                return SuggestionOutcome::Refused(SuggestionRefusal::Unavailable);
+            }
+        };
+        let settled = connection
+            .build_transaction()
+            .read_committed()
+            .run::<_, Error, _>(async |connection| {
+                binding.apply(connection).await?;
+                request.call(connection, open_fork_cap).await
+            })
+            .await;
+        drop(connection);
+        let error = match settled {
+            Ok(outcome) => return outcome,
+            Err(error) => error,
+        };
+        if !cancelled(&error) {
+            break error;
         }
+        let Some(wait) = episode.next_wait() else {
+            break error;
+        };
+        tracing::warn!(request_id, %error, wait_ms = retry_ms(wait), "PostgreSQL cancelled a suggestion request, running it again");
+        // The backoff is the wait itself, which no event ends.
+        tokio::time::sleep(wait).await;
     };
-    let settled = connection
-        .build_transaction()
-        .read_committed()
-        .run::<_, Error, _>(async move |connection| {
-            binding.apply(connection).await?;
-            request.call(connection, open_fork_cap).await
-        })
-        .await;
-    settled.unwrap_or_else(|error| {
-        let refusal = refusal(&error, forks.then_some(open_fork_cap));
-        log_refusal(&request_id, &error, &refusal);
-        SuggestionOutcome::Refused(refusal)
+    let forks = matches!(request, SuggestionRequest::Fork(_));
+    let refusal = refusal(&error, forks.then_some(open_fork_cap));
+    log_refusal(request_id, &error, &refusal);
+    SuggestionOutcome::Refused(refusal)
+}
+
+/// Whether PostgreSQL cancelled the transaction to break a deadlock or to
+/// keep transactions serializable, which rolls it back whole.
+fn cancelled(error: &Error) -> bool {
+    let Error::DatabaseError(_, information) = error else {
+        return false;
+    };
+    information.sqlstate().is_some_and(|state| {
+        state == sql_state::T_R_DEADLOCK_DETECTED || state == sql_state::T_R_SERIALIZATION_FAILURE
     })
 }
 
@@ -397,6 +429,24 @@ mod tests {
         assert_eq!(refusal(&Error::NotFound, None), SuggestionRefusal::Failed);
     }
 
+    /// Only a transaction PostgreSQL rolled back whole runs again. A lost
+    /// connection can hide a commit, so running it again could apply a
+    /// request twice.
+    #[test]
+    fn only_a_cancelled_transaction_runs_again() {
+        for code in ["40P01", "40001"] {
+            let error = coded_error(DatabaseErrorKind::Unknown, code, "detail");
+            assert!(cancelled(&error), "{code}");
+        }
+        for code in [
+            "08006", "08000", "57014", "57P01", "55P03", "40002", "XX000",
+        ] {
+            let error = coded_error(DatabaseErrorKind::Unknown, code, "detail");
+            assert!(!cancelled(&error), "{code}");
+        }
+        assert!(!cancelled(&Error::NotFound));
+    }
+
     #[tokio::test]
     async fn an_unreachable_database_answers_unavailable() {
         let pool = Pool::builder()
@@ -420,6 +470,7 @@ mod tests {
             CallerBinding::of(&caller, &BindingSettings::default()),
             request,
             1,
+            &RetryPolicy::new(),
         )
         .with_subscriber(log.subscriber())
         .await;

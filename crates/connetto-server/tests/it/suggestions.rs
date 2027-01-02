@@ -16,6 +16,7 @@ use connetto_test_harness::invitations::Login;
 use connetto_test_harness::recipes::{ROOT_TABLE, RecipeServer};
 use connetto_test_harness::server_fixture::{PG_SERIAL, served_major};
 use connetto_test_harness::{Fixture, isolated_session_keyring};
+use core::time::Duration;
 use diesel::{ExpressionMethods as _, QueryDsl as _};
 use diesel_async::RunQueryDsl as _;
 use tokio::net::TcpStream;
@@ -212,6 +213,37 @@ async fn name(fixture: &Fixture, recipe: ResourceKey) -> String {
         .expect("read the recipe")
 }
 
+/// Fail every write of `recipe` with the SQLSTATE `code` answers, an SQL
+/// expression over the write's 1-based `run` answering `NULL` to let it pass.
+async fn fail_writes(fixture: &Fixture, recipe: ResourceKey, code: &str) {
+    fixture
+        .exec(&format!(
+            "DROP SEQUENCE IF EXISTS public.failed_writes; \
+             CREATE SEQUENCE public.failed_writes; \
+             CREATE OR REPLACE FUNCTION public.fail_write() RETURNS trigger \
+             LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+             DECLARE run BIGINT := nextval('public.failed_writes'); code TEXT := {code}; \
+             BEGIN IF code IS NOT NULL THEN \
+                 RAISE EXCEPTION 'failed run %', run USING ERRCODE = code; \
+               END IF; RETURN NEW; END $$; \
+             CREATE OR REPLACE TRIGGER fail_write BEFORE UPDATE ON recipes FOR EACH ROW \
+               WHEN (OLD.id = '{}') EXECUTE FUNCTION public.fail_write();",
+            recipe.id
+        ))
+        .await;
+}
+
+/// How many writes [`fail_writes`] has seen since it was last installed.
+async fn write_runs(fixture: &Fixture) -> i64 {
+    let mut connection = fixture.admin().get().await.expect("admin connection");
+    diesel::dsl::sql::<diesel::sql_types::BigInt>(
+        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM public.failed_writes",
+    )
+    .get_result(&mut *connection)
+    .await
+    .expect("read the runs")
+}
+
 const fn refused(refusal: SuggestionRefusal) -> SuggestionOutcome {
     SuggestionOutcome::Refused(refusal)
 }
@@ -318,6 +350,85 @@ async fn an_acceptance_writes_as_its_acceptor() {
         .expect("the acceptance is audited");
     assert_eq!(actor, Some(served.recipient.user_id));
     drop(connection);
+    served.server.stop().await;
+}
+
+/// An acceptance PostgreSQL cancelled for a deadlock and then for a
+/// serialization failure runs again as its acceptor, and its client hears
+/// the run that passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_acceptance_runs_again() {
+    let _keyring = isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = RecipeServer::start(&fixture, |builder| builder).await;
+    let soup = served.soup;
+    let mut author = Requester::connect(&served, Some(&served.author)).await;
+    let fork = author.forked(soup).await;
+    rename(&fixture, fork, "broth").await;
+    let proposal = author.submitted(fork, &[&served.recipient]).await;
+    fail_writes(
+        &fixture,
+        soup,
+        "CASE run WHEN 1 THEN '40P01' WHEN 2 THEN '40001' END",
+    )
+    .await;
+    let mut recipient = Requester::connect(&served, Some(&served.recipient)).await;
+    assert_eq!(
+        recipient.accept(proposal).await,
+        SuggestionOutcome::Accepted
+    );
+    assert_eq!(write_runs(&fixture).await, 3);
+    assert_eq!(name(&fixture, soup).await, "broth");
+
+    let mut connection = fixture.admin().get().await.expect("admin connection");
+    let actor: Option<rosetta_uuid::Uuid> = audit_events::table
+        .filter(audit_events::resource_id.eq(soup.id))
+        .filter(audit_events::table_name.eq(ROOT_TABLE))
+        .order(audit_events::id.desc())
+        .select(audit_events::actor_id)
+        .first(&mut *connection)
+        .await
+        .expect("the acceptance is audited");
+    assert_eq!(actor, Some(served.recipient.user_id));
+    drop(connection);
+    served.server.stop().await;
+}
+
+/// A request cancelled on every run is answered `Unavailable` once the write
+/// retry budget is spent, and one that lost its connection at once, since
+/// that loss can hide a commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_cancelled_request_runs_again_within_the_budget() {
+    let _keyring = isolated_session_keyring();
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = RecipeServer::start(&fixture, |builder| {
+        builder.session_config(
+            SessionConfig::new().with_write_retry_budget(Duration::from_millis(500)),
+        )
+    })
+    .await;
+    let soup = served.soup;
+    let mut author = Requester::connect(&served, Some(&served.author)).await;
+    let fork = author.forked(soup).await;
+    rename(&fixture, fork, "broth").await;
+    let proposal = author.submitted(fork, &[&served.recipient]).await;
+    let mut recipient = Requester::connect(&served, Some(&served.recipient)).await;
+    fail_writes(&fixture, soup, "'40P01'").await;
+    assert_eq!(
+        recipient.accept(proposal).await,
+        refused(SuggestionRefusal::Unavailable)
+    );
+    let runs = write_runs(&fixture).await;
+    assert!(runs > 1, "the cancelled acceptance ran {runs} times");
+    fail_writes(&fixture, soup, "'08006'").await;
+    assert_eq!(
+        recipient.accept(proposal).await,
+        refused(SuggestionRefusal::Unavailable)
+    );
+    assert_eq!(write_runs(&fixture).await, 1);
+    assert_ne!(name(&fixture, soup).await, "broth");
     served.server.stop().await;
 }
 

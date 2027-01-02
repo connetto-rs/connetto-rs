@@ -245,10 +245,10 @@ impl CallerBinding {
     /// ROLE` sets it, so PostgreSQL holds every later statement to the kind's
     /// grants and policies until the transaction ends or
     /// [`reset_role`] returns it to the reader.
-    pub(crate) async fn apply(self, conn: &mut AsyncPgConnection) -> diesel::QueryResult<()> {
+    pub(crate) async fn apply(&self, conn: &mut AsyncPgConnection) -> diesel::QueryResult<()> {
         let (user, subjects) = self.values();
-        let role = self.role().to_owned();
-        let email = self.caller.verified_email_binding().to_owned();
+        let role = self.role();
+        let email = self.caller.verified_email_binding();
         let [
             (installation_namespace_setting, _),
             (installation_setting, _),
@@ -261,7 +261,11 @@ impl CallerBinding {
             set_config(self.settings.user.to_string(), user, true),
             set_config(DEFAULT_LINK_IDS_SETTING, subjects, true),
             set_config(VERIFIED_EMAIL_SETTING, email, true),
-            set_config(connetto_core::BOT_LIST_SETTING, self.bot_list, true),
+            set_config(
+                connetto_core::BOT_LIST_SETTING,
+                self.bot_list.as_str(),
+                true,
+            ),
             set_config(installation_namespace_setting, installation_namespace, true),
             set_config(installation_setting, installation, true),
             set_config(app_namespace_setting, app_namespace, true),

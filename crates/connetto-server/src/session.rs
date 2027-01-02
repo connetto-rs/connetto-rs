@@ -754,7 +754,7 @@ pub struct SessionConfig {
     resume_read_budget: Duration,
     /// Tagged encoded bytes of peer input a catch-up may hold before ending its connection.
     catchup_input_budget: usize,
-    /// How long one mutation may keep retrying an apply the database failed transiently before it is answered `Indeterminate`.
+    /// How long one mutation may keep retrying an apply the database failed transiently before it is answered `Indeterminate`, and a suggestion request PostgreSQL cancelled before it is answered `Unavailable`.
     write_retry_budget: Duration,
     /// The time one connection may stay open at its first frame before the registration gate closes it (R91).
     first_frame_budget: Duration,
@@ -882,7 +882,7 @@ impl SessionConfig {
         self
     }
 
-    /// Sets how long one mutation may keep retrying an apply the database failed transiently before it is answered `Indeterminate`.
+    /// Sets how long one mutation may keep retrying an apply the database failed transiently before it is answered `Indeterminate`, and a suggestion request PostgreSQL cancelled before it is answered `Unavailable`.
     #[must_use]
     pub const fn with_write_retry_budget(mut self, budget: Duration) -> Self {
         self.write_retry_budget = budget;
@@ -1606,7 +1606,7 @@ impl ContentTicketSigner for NoSigner {
 }
 
 /// A refusal's wait as the wire's milliseconds, saturating.
-fn retry_ms(wait: Duration) -> u64 {
+pub(crate) fn retry_ms(wait: Duration) -> u64 {
     u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
 }
 
