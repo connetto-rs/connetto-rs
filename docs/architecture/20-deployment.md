@@ -40,6 +40,8 @@ A deployment holds state in three places. Its Postgres cluster, the stores besid
 
 A change of a waking query wakes its owner's session by itself. The changes of `with_wake_window`, a second by default, gather into one push from the first of them, whose sealed note names the changed queries and carries their fixed texts. A session in the foreground gets the push once its foreground ends, unless it acknowledged the change first. `connetto_durable_notified_changes`, in connetto-schema's layer, records what each push reflected, so a server that stopped before sending does so after its next start.
 
+`ServerBuilder::alert_text` registers, by query name, a function that makes a query's alert text from its current rows, read as the login of the session that declared it, without its share links. The function gets at most `with_row_limit` rows, 100 by default, and a flag saying whether there are more. When it fails or panics, or the rows cannot be read in the identified tier's read timeout, the alert shows the fixed text registered with it. A lost connection delays the push until the rows can be read. A query asking for a server-made text under a name without a function is refused.
+
 A Postgres backup restores every file manifest and no chunk bytes, as [18-file-handling.md](18-file-handling.md#server-storage) states, so the chunk store is backed up separately, and the next section shows what happens where the two disagree.
 
 ## What a restore does to connected clients

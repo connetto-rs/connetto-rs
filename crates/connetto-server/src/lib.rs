@@ -98,9 +98,9 @@ pub use courier::CourierEntry;
 pub use fence::{ReadFence, Unseen, UnseenIds, snapshot_cursor, split_snapshot_cursor};
 pub use guard::{BannedSessions, PersonCloseHook, RequestGuard};
 pub use push::{
-    ApnsAlert, ApnsCredentials, ApnsEnvironment, BindingRun, BindingState, ConnettoPushSchema,
-    CredentialError, FcmCredentials, PushConfig, PushStore, PushWaker, VapidCredentials, Wake,
-    WnsCredentials, pg_push_store,
+    AlertRows, AlertText, ApnsAlert, ApnsCredentials, ApnsEnvironment, BindingRun, BindingState,
+    ConnettoPushSchema, CredentialError, FcmCredentials, PushConfig, PushStore, PushWaker,
+    VapidCredentials, Wake, WnsCredentials, pg_push_store,
 };
 pub use subql::visibility::WriteOp;
 // Re-exported so `connetto_schema!` can name it as

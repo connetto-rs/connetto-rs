@@ -19,6 +19,7 @@
 mod credentials;
 mod note;
 mod sender;
+mod text;
 mod trigger;
 
 pub use credentials::{
@@ -26,6 +27,8 @@ pub use credentials::{
     WnsCredentials,
 };
 pub use sender::{PushWaker, Wake};
+pub use text::{AlertRows, AlertText};
+pub(crate) use text::{AlertTexts, TextMaker, Translate};
 pub(crate) use trigger::WakeTrigger;
 
 use crate::authn::{

@@ -766,6 +766,8 @@ pub struct SessionConfig {
     courier: bool,
     /// The foreground lease of push presence, absent when the deployment accepts no push bindings.
     presence_lease: Option<Duration>,
+    /// The alert texts the deployment makes, by the name of their waking query.
+    alert_texts: Arc<crate::push::AlertTexts>,
     /// How often the manager rereads the membership terms whose member
     /// policies read the clock, the longest a term set lags time. Zero turns
     /// the rereads off.
@@ -791,6 +793,7 @@ impl Default for SessionConfig {
             send_queue_bytes: 64 * 1024 * 1024,
             courier: false,
             presence_lease: None,
+            alert_texts: Arc::default(),
             clock_term_period: Duration::from_secs(60),
             open_fork_cap: 100,
             #[cfg(feature = "test-seams")]
@@ -858,6 +861,13 @@ impl SessionConfig {
     #[must_use]
     pub const fn with_open_fork_cap(mut self, cap: u32) -> Self {
         self.open_fork_cap = cap;
+        self
+    }
+
+    /// Accepts waking queries whose alert shows one of `texts`.
+    #[must_use]
+    pub(crate) fn with_alert_texts(mut self, texts: Arc<crate::push::AlertTexts>) -> Self {
+        self.alert_texts = texts;
         self
     }
 
@@ -3466,6 +3476,11 @@ where
         self.durable
             .set(Mutex::new(host))
             .map_err(|refused| Box::new(refused.into_inner()))
+    }
+
+    /// What translates a stored waking query as this manager's subscriptions are.
+    pub(crate) fn translator(&self) -> Arc<dyn crate::push::Translate> {
+        Arc::clone(&self.materializer) as Arc<dyn crate::push::Translate>
     }
 
     /// Wake the owners of changed waking queries through `wakes` (R101), set once after construction.

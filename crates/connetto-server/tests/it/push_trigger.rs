@@ -2,23 +2,30 @@
 //!
 //! Needs Docker: the fixture starts its own Postgres.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use connetto_core::SessionId;
 use connetto_core::codec::decode_note;
 use connetto_core::messages::push::{PushNote, Token};
 use connetto_core::messages::{
-    ControlMessage, DurableAcknowledge, DurableAlert, DurableBoundary, DurableDeclare, Presence,
-    PushBinding, SubscriptionSpec,
+    ControlMessage, DurableAcknowledge, DurableAlert, DurableBoundary, DurableDeclare,
+    DurableOutcome, DurableRefusal, Presence, PushBinding, SubscriptionSpec,
 };
 use connetto_core::traits::Transport as _;
 use connetto_server::durable::PgDurableStore;
-use connetto_server::{PushConfig, ServerBuilder, VapidCredentials};
+use connetto_server::{
+    AlertRows, AlertText, PushConfig, ServerBuilder, ThrottleConfig, TierLimits, VapidCredentials,
+};
 use connetto_test_harness::Fixture;
 use connetto_test_harness::server_fixture::{
     OWNED_PG_DDL, OWNED_POLICIES, PG_SERIAL, exec, mint_tokens, served_major,
 };
+use diesel::sql_types::{Bool, Integer, Text};
+use diesel::{QueryableByName, sql_query};
+use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
 use ring::{aead, agreement, hkdf};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
@@ -124,13 +131,22 @@ fn push_config(window: Duration) -> PushConfig {
 
 /// The `owned` fixture with push on, its changes gathering for `window`.
 async fn served_push(fixture: &Fixture, window: Duration) -> Served {
+    served_push_with(fixture, window, |builder| builder).await
+}
+
+/// [`served_push`] with its server builder passed through `configure`.
+async fn served_push_with(
+    fixture: &Fixture,
+    window: Duration,
+    configure: impl FnOnce(ServerBuilder) -> ServerBuilder,
+) -> Served {
     provision_bindings(&admin_pool(fixture).await, true).await;
     served_schema_with(
         fixture,
         OWNED_PG_DDL,
         OWNED_POLICIES,
         &[],
-        |builder: ServerBuilder| builder.push(push_config(window)),
+        |builder: ServerBuilder| configure(builder.push(push_config(window))),
     )
     .await
 }
@@ -166,6 +182,10 @@ impl Owner {
     }
 
     async fn declare(&mut self, name: &str, alert: DurableAlert) -> u64 {
+        admitted(self.declared(name, alert).await)
+    }
+
+    async fn declared(&mut self, name: &str, alert: DurableAlert) -> DurableOutcome {
         self.client
             .send_control(ControlMessage::DurableDeclare(DurableDeclare {
                 request_id: name.to_owned(),
@@ -176,7 +196,7 @@ impl Owner {
             }))
             .await
             .expect("declare");
-        admitted(answered(&mut self.client, name).await)
+        answered(&mut self.client, name).await
     }
 
     async fn presence(&mut self, foreground: bool) {
@@ -355,6 +375,289 @@ async fn a_push_the_store_cannot_record_is_sent_again() {
 
     exec(&served.pool, "DROP FUNCTION refuse_mark() CASCADE").await;
     owed_until(&store, berlin.session, 0).await;
+}
+
+#[derive(QueryableByName)]
+struct Row {
+    #[diesel(sql_type = Integer)]
+    id: i32,
+    #[diesel(sql_type = Text)]
+    body: String,
+}
+
+/// A struct the query's columns do not fill.
+#[derive(QueryableByName)]
+struct Misfit {
+    #[diesel(sql_type = Text)]
+    #[expect(dead_code, reason = "no row decodes into it")]
+    missing: String,
+}
+
+/// The ids and bodies `rows` holds, and whether there are more.
+fn listed(rows: AlertRows<'_, Row>) -> Result<String, &'static str> {
+    if rows.rows.is_empty() && !rows.more {
+        return Err("no row");
+    }
+    let mut rows_shown: Vec<_> = rows
+        .rows
+        .iter()
+        .map(|row| format!("{} {}", row.id, row.body))
+        .collect();
+    rows_shown.sort();
+    if rows.more {
+        rows_shown.push("more".to_owned());
+    }
+    Ok(rows_shown.join(", "))
+}
+
+/// A server-made text comes from the rows its owner may read, up to its row limit.
+#[tokio::test]
+async fn a_server_text_shows_the_rows_its_owner_may_read() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let service = Double::new(|_| (StatusCode::CREATED, String::new())).await;
+    let served = served_push_with(&fixture, Duration::from_secs(2), |builder| {
+        builder
+            .alert_text("all", AlertText::new("fixed", listed))
+            .alert_text("none", AlertText::new("fixed", listed).with_row_limit(0))
+    })
+    .await;
+    let store = store_of(&served);
+    let device = Device::new();
+    let mut berlin =
+        Owner::attached(&served, "berlin", device.token(&service.base, "berlin")).await;
+    berlin.declare("all", DurableAlert::Server).await;
+    berlin.declare("none", DurableAlert::Server).await;
+
+    insert(&served, 1, rosetta_uuid::Uuid::new_v4()).await;
+    insert(&served, 2, berlin.user).await;
+    insert(&served, 3, berlin.user).await;
+    let push = service.arrived(1).await.remove(0);
+    assert_eq!(
+        device.open(&push.body),
+        PushNote {
+            instances: vec!["all".to_owned(), "none".to_owned()],
+            alert: Some("2 row, 3 row\nmore".to_owned()),
+        }
+    );
+    owed_until(&store, berlin.session, 0).await;
+}
+
+/// A text that cannot be made shows its fixed text, and a query without one or with an empty one keeps its name alone.
+#[tokio::test]
+async fn a_failed_server_text_shows_its_fixed_text() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let service = Double::new(|_| (StatusCode::CREATED, String::new())).await;
+    let served = served_push_with(&fixture, Duration::from_secs(4), |builder| {
+        builder
+            .alert_text(
+                "empty",
+                AlertText::new("empty fixed", |_: AlertRows<'_, Row>| {
+                    Ok::<_, &str>(String::new())
+                }),
+            )
+            .alert_text(
+                "errs",
+                AlertText::new("errs fixed", |_: AlertRows<'_, Row>| Err("no text")),
+            )
+            .alert_text(
+                "misfit",
+                AlertText::new("misfit fixed", |_: AlertRows<'_, Misfit>| {
+                    Ok::<_, &str>("made".to_owned())
+                }),
+            )
+            .alert_text(
+                "panics",
+                AlertText::new("panics fixed", |_: AlertRows<'_, Row>| {
+                    assert_eq!(1, 2, "a function that panics");
+                    Ok::<_, &str>("made".to_owned())
+                }),
+            )
+            .alert_text("unregistered", AlertText::new("unregistered fixed", listed))
+            .alert_text(
+                "untranslatable",
+                AlertText::new("untranslatable fixed", listed),
+            )
+    })
+    .await;
+    let store = store_of(&served);
+    let device = Device::new();
+    let mut berlin =
+        Owner::attached(&served, "berlin", device.token(&service.base, "berlin")).await;
+    for name in [
+        "empty",
+        "errs",
+        "misfit",
+        "panics",
+        "unregistered",
+        "untranslatable",
+    ] {
+        berlin.declare(name, DurableAlert::Server).await;
+    }
+    for change in [
+        "UPDATE connetto_durable_instances SET name = 'removed' WHERE name = 'unregistered'",
+        "UPDATE connetto_durable_instances SET query = 'SELECT id FROM nowhere' \
+         WHERE name = 'untranslatable'",
+    ] {
+        exec(&served.pool, change).await;
+    }
+
+    insert(&served, 1, berlin.user).await;
+    let push = service.arrived(1).await.remove(0);
+    assert_eq!(
+        device.open(&push.body),
+        PushNote {
+            instances: [
+                "empty",
+                "errs",
+                "misfit",
+                "panics",
+                "removed",
+                "untranslatable"
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            alert: Some("errs fixed\nmisfit fixed\npanics fixed\nuntranslatable fixed".to_owned()),
+        }
+    );
+    owed_until(&store, berlin.session, 0).await;
+}
+
+#[derive(QueryableByName)]
+struct Ended {
+    #[diesel(sql_type = Bool)]
+    ended: bool,
+}
+
+/// A read past its time limit shows the fixed text, and one whose connection is lost sends nothing until it can read.
+#[tokio::test]
+async fn a_lost_connection_is_retried_and_a_slow_read_is_not() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let service = Double::new(|_| (StatusCode::CREATED, String::new())).await;
+    let limit = Duration::from_secs(4);
+    let served = served_push_with(&fixture, Duration::from_secs(1), |builder| {
+        builder
+            .throttle(
+                ThrottleConfig::new()
+                    .with_identified(TierLimits::identified().with_read_timeout(limit)),
+            )
+            .alert_text("rows", AlertText::new("fixed", listed))
+    })
+    .await;
+    let store = store_of(&served);
+    let (lost, slow) = (Device::new(), Device::new());
+    let mut berlin = Owner::attached(&served, "berlin", lost.token(&service.base, "berlin")).await;
+    let mut paris = Owner::attached(&served, "paris", slow.token(&service.base, "paris")).await;
+    berlin.declare("rows", DurableAlert::Server).await;
+    paris.declare("rows", DurableAlert::Server).await;
+    let mut lock = served.pool.get().await.expect("a connection to lock on");
+    let mut admin = served.pool.get().await.expect("a connection to watch on");
+
+    insert(&served, 1, berlin.user).await;
+    owed_until(&store, berlin.session, 1).await;
+    lock.batch_execute("BEGIN; LOCK TABLE owned IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock");
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let ended: Vec<Ended> = sql_query(
+            "SELECT pg_terminate_backend(pid, 5000) AS ended FROM pg_stat_activity \
+             WHERE usename = 'app_reader' AND wait_event_type = 'Lock'",
+        )
+        .load(&mut admin)
+        .await
+        .expect("terminate");
+        if ended.iter().any(|backend| backend.ended) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no read waits for the lock");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(service.received.lock().is_empty());
+    assert_eq!(store.owed(berlin.session).await.expect("owed").len(), 1);
+    lock.batch_execute("COMMIT").await.expect("unlock");
+    let push = service.arrived(1).await.remove(0);
+    assert_eq!(lost.open(&push.body).alert.as_deref(), Some("1 row"));
+
+    insert(&served, 2, paris.user).await;
+    owed_until(&store, paris.session, 1).await;
+    lock.batch_execute("BEGIN; LOCK TABLE owned IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock");
+    let push = service.arrived(2).await.remove(1);
+    assert_eq!(slow.open(&push.body).alert.as_deref(), Some("fixed"));
+    lock.batch_execute("COMMIT").await.expect("unlock");
+    owed_until(&store, paris.session, 0).await;
+}
+
+/// No text is made while the session is in the foreground.
+#[tokio::test]
+async fn a_foreground_session_gets_its_server_text_once_it_leaves() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let service = Double::new(|_| (StatusCode::CREATED, String::new())).await;
+    let made = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&made);
+    let served = served_push_with(&fixture, Duration::from_millis(200), |builder| {
+        builder.alert_text(
+            "rows",
+            AlertText::new("fixed", move |rows: AlertRows<'_, Row>| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                listed(rows)
+            }),
+        )
+    })
+    .await;
+    let device = Device::new();
+    let mut berlin =
+        Owner::attached(&served, "berlin", device.token(&service.base, "berlin")).await;
+    let mut paris = Owner::attached(
+        &served,
+        "paris",
+        Device::new().token(&service.base, "paris"),
+    )
+    .await;
+    berlin.declare("rows", DurableAlert::Server).await;
+    paris.declare("rows", DurableAlert::App).await;
+    berlin.presence(true).await;
+
+    insert(&served, 1, berlin.user).await;
+    // Each later commit's push shows a window of berlin's passed before it.
+    insert(&served, 2, paris.user).await;
+    service.arrived(1).await;
+    insert(&served, 3, paris.user).await;
+    service.arrived(2).await;
+    assert_eq!(made.load(Ordering::Relaxed), 0);
+
+    berlin.presence(false).await;
+    let push = service.arrived(3).await.remove(2);
+    assert_eq!(device.open(&push.body).alert.as_deref(), Some("1 row"));
+    assert_eq!(made.load(Ordering::Relaxed), 1);
+}
+
+/// A declaration asking for a server-made text is refused under a name without one.
+#[tokio::test]
+async fn a_server_text_nobody_makes_is_refused() {
+    let _serial = PG_SERIAL.lock().await;
+    let fixture = Fixture::acquire().await;
+    let served = served_push_with(&fixture, Duration::from_secs(1), |builder| {
+        builder.alert_text("made", AlertText::new("fixed", listed))
+    })
+    .await;
+    let mut berlin = Owner::attached(
+        &served,
+        "berlin",
+        Device::new().token("https://push.connetto.test", "berlin"),
+    )
+    .await;
+    assert_eq!(
+        berlin.declared("unmade", DurableAlert::Server).await,
+        DurableOutcome::Refused(DurableRefusal::Unsupported)
+    );
+    berlin.declare("made", DurableAlert::Server).await;
+    berlin.declare("unmade", DurableAlert::App).await;
 }
 
 /// A change whose window a stopped server lost is pushed by the next one.

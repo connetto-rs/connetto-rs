@@ -1326,6 +1326,7 @@ pub struct ServerBuilder<D: ConnettoSchema = ConnettoDefaults> {
     courier: bool,
     /// Boxed, so its credentials stay out of every `build` future.
     push: Option<Box<crate::PushConfig>>,
+    alert_texts: crate::push::AlertTexts,
     oplog_config: OplogConfig,
     reader_reserve: ReaderReserve,
     throttle: ThrottleConfig,
@@ -1501,6 +1502,7 @@ impl ServerBuilder {
             sunset: None,
             courier: false,
             push: None,
+            alert_texts: crate::push::AlertTexts::new(),
             oplog_config: OplogConfig::default(),
             reader_reserve: ReaderReserve::new(),
             throttle: ThrottleConfig::default(),
@@ -1550,6 +1552,7 @@ where
             sunset,
             courier,
             push,
+            alert_texts,
             oplog_config,
             reader_reserve,
             throttle,
@@ -1584,6 +1587,7 @@ where
             sunset,
             courier,
             push,
+            alert_texts,
             oplog_config,
             reader_reserve,
             throttle,
@@ -1696,6 +1700,17 @@ where
     #[must_use]
     pub fn push(mut self, config: crate::PushConfig) -> Self {
         self.push = Some(Box::new(config));
+        self
+    }
+
+    /// Makes the alert text of the waking query `name` with `text`, replacing
+    /// an earlier one for that name.
+    ///
+    /// A query asking for a server-made text under a name without one is
+    /// refused.
+    #[must_use]
+    pub fn alert_text(mut self, name: impl Into<String>, text: crate::AlertText) -> Self {
+        self.alert_texts.insert(name.into(), text);
         self
     }
 
@@ -1882,6 +1897,7 @@ where
             sunset,
             courier,
             push,
+            alert_texts,
             oplog_config,
             reader_reserve,
             throttle,
@@ -2073,6 +2089,7 @@ where
             })
             .transpose()
             .map_err(BuildError::PushClient)?;
+        let alert_texts = Arc::new(alert_texts);
         // Scoped, so the write side's storage ends here rather than staying in
         // the future across the wiring below.
         let (manager, boot_rules) = {
@@ -2104,7 +2121,8 @@ where
                     .with_schema_major(Some(major))
                     .with_sunset(sunset)
                     .with_courier(courier)
-                    .with_presence_lease(push.as_ref().map(|(config, _)| config.presence_lease())),
+                    .with_presence_lease(push.as_ref().map(|(config, _)| config.presence_lease()))
+                    .with_alert_texts(Arc::clone(&alert_texts)),
             )
             .with_watchers(write_side.watchers)
             .with_rules(write_side.rules)
@@ -2120,6 +2138,16 @@ where
             manager.install_wakes(crate::push::WakeTrigger::new(
                 crate::durable::PgDurableStore::new(pool.clone(), major.get()),
                 waker.clone(),
+                crate::push::TextMaker {
+                    texts: alert_texts,
+                    callers: service.clone(),
+                    queries: manager.translator(),
+                    reader: reexec_pool,
+                    binding: BindingSettings::default()
+                        .with_unset(unset)
+                        .with_kind_roles(kind_roles.clone()),
+                    timeout: guard.read_limits(Tier::Identified).timeout,
+                },
                 config.wake_window(),
                 config.presence_lease(),
             ));

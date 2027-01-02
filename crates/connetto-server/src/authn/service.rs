@@ -454,6 +454,14 @@ impl<D: ConnettoSchema> AuthService<D> {
         Ok(self.store.revoke_every_session().await?)
     }
 
+    /// The origin of `session`, `None` when it has no login.
+    pub(crate) async fn session_record(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<SessionRecord>, AuthStoreError> {
+        self.store.session_record(session).await
+    }
+
     /// Every live session of `user`, oldest first.
     pub(crate) async fn sessions_of(
         &self,
